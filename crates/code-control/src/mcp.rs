@@ -2213,17 +2213,11 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
             }
         };
         // Outside text reaches a bot's turn only once its threads in full_access ask before a
-        // command (docs/code/bots.md, "Its own sandbox"): the lowering the mark started is waited
-        // for, a few seconds at most. Not marked, not lowered in time, or unknown: withheld.
-        let held = outside
-            && (unmarked
-                || match g.turn() {
-                    Ok(Some(turn)) => !crate::bots::lower::settled(&m.code, &turn).await,
-                    Ok(None) => false,
-                    Err(_) => true,
-                });
+        // command (docs/code/bots.md, "Its own sandbox"): the daemon's Ok to `bot.lower`, a few
+        // seconds at most. Not marked, not lowered in time, or unknown: withheld.
+        let held = outside && (unmarked || !crate::bots::lower::before_outside(&m.code, crate::bots::lower::Holder::Token(g.token_hash().to_string())).await);
         if held {
-            let text = crate::bots::lower::HELD;
+            let text = roll_auth::lockdown::HELD;
             result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });
         }
     }

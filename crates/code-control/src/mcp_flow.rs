@@ -364,10 +364,8 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
         return ASKING.scope(asking, next.run(req)).await;
     }
     let resp = ASKING.scope(asking, handed(code.clone(), req, next)).await;
-    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14),
-    // and outside text it handed lowers the turn's threads in full_access ("Its own sandbox").
+    // What it handed a running turn's token reaches the turn's grant now its write is in (§5.14).
     crate::bots::platform::flush_marks(&code);
-    crate::bots::lower::flush(&code);
     resp
 }
 
@@ -460,8 +458,8 @@ fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     for hash in &hashes {
         m.add_to(c, Table::Token, hash)?;
     }
-    // A running turn's token handed outside text: its threads in full_access are lowered
-    // (docs/code/bots.md, "Its own sandbox"; sent after the write, `bots::lower::flush`).
+    // A running turn's token handed outside text holds it for good (docs/code/bots.md, "Its own
+    // sandbox"; its threads are lowered when it next reads outside text through roll).
     if m.untrusted.is_some() && !hashes.is_empty() {
         crate::bots::lower::mark(c, id)?;
     }
@@ -501,7 +499,7 @@ pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, privat
         for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [turn], |r| r.get::<_, String>(0))? {
             m.add_to(c, Table::Token, &hash)?;
         }
-        // Outside text read on roll's platform lowers the turn's threads in full_access too.
+        // Outside text read on roll's platform: the turn holds it for good.
         if untrusted.is_some() {
             crate::bots::lower::mark(c, turn)?;
         }
@@ -510,7 +508,6 @@ pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, privat
     if let Err(e) = r {
         tracing::warn!(error = %e, turn, "marking a turn's token from its platform grant");
     }
-    crate::bots::lower::flush(code);
 }
 
 /// The live marks of the platform grant of the turn `token_hash` is a token of, when it has one:
@@ -1011,9 +1008,9 @@ impl<'a> Guard<'a> {
         result["isError"] != true && (TRANSCRIPTS.contains(&self.tool) || (!lockdown && outside_record(&result["structuredContent"])))
     }
 
-    /// The bot turn this call's token belongs to, if it's a turn's.
-    pub(crate) fn turn(&self) -> crate::Result<Option<String>> {
-        Ok(self.code.db.sql().query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?)
+    /// sha256 of the call's token.
+    pub(crate) fn token_hash(&self) -> &str {
+        &self.token
     }
 
     pub(crate) fn mark(&self, bearer: &str, args: &Value, reads: &Reads, result: &Value, lockdown: bool) -> crate::Result<bool> {
@@ -1035,7 +1032,11 @@ impl<'a> Guard<'a> {
             m => (due(m), self.tool),
         };
         let private = self.read_only && due_private && reads.private(self.code, self.tool, args, &result["structuredContent"]);
-        if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
+        if !(untrusted || private) {
+            return Ok(false);
+        }
+        // A caller that can't be read is an error, never "nothing to mark": the answer is held.
+        if !matches!(self.code.caller(Some(bearer))?, Caller::Owner { .. } | Caller::App { .. }) {
             return Ok(false);
         }
         let sql = self.code.db.sql();
@@ -1047,16 +1048,14 @@ impl<'a> Guard<'a> {
                      ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
                     params![self.token, now, what],
                 )?;
-                // A bot's trusted turn that read outside text: its threads in full_access drop to
-                // auto_edit, the running ones before their next tool call (docs/code/bots.md, "Its
-                // own sandbox"), sent once this write is in.
+                // A bot's turn that read outside text holds it for good (docs/code/bots.md, "Its
+                // own sandbox"; the answer waits for its threads to ask, `bots::lower`).
                 let turn: Option<String> = c.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
                 match turn {
                     Some(turn) => crate::bots::lower::mark(c, &turn),
                     None => Ok(()),
                 }
             })?;
-            crate::bots::lower::flush(self.code);
         }
         if private {
             sql.execute(

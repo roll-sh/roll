@@ -439,6 +439,7 @@ impl StartAgent {
             prompt: Some(prompt),
             attachments: vec![],
             orchestrator: c.orchestrator,
+            bot_turn: None,
         };
         let Reply::Created { id: thread } = ctx.command(&machine, "thread", cmd).await? else { return fail("the machine didn't answer with a thread") };
         ctx.started_thread(&MachineId(machine.clone()), &ThreadId(thread.clone()));

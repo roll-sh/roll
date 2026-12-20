@@ -95,6 +95,13 @@ pub trait GrantEvents: Send + Sync + 'static {
     /// A person decided an approval, wherever they did (the approvals page, chat, the CLI): a card
     /// of it follows at once.
     fn decided(&self, approval: &store::Approval);
+    /// An answer bringing outside text is about to reach the grant's holder: whether it may now
+    /// (roll code holds it until a bot's turn's threads ask before a command, docs/code/bots.md
+    /// "Its own sandbox"). `false` withholds it. The one hook awaited on the request's path.
+    fn before_outside(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let _ = grant;
+        Box::pin(async { true })
+    }
 }
 
 impl Access {
@@ -118,6 +125,15 @@ impl Access {
     pub(crate) fn told_decided(&self, a: &store::Approval) {
         if let Some(e) = self.grant_events.get() {
             e.decided(a);
+        }
+    }
+
+    /// Whether an answer bringing outside text may reach `grant`'s holder now
+    /// ([`GrantEvents::before_outside`]; nobody listening: yes).
+    pub async fn before_outside(&self, grant: &str) -> bool {
+        match self.grant_events.get() {
+            Some(e) => e.before_outside(grant).await,
+            None => true,
         }
     }
 

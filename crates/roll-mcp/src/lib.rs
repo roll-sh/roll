@@ -2239,8 +2239,11 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         s["withheld"] = json!(notice);
         result["content"] = json!([{ "type": "text", "text": notice }]);
     }
-    // Before lockdown takes outside text out: what reaches the model is what marks the grant.
-    mark_flow(ctx, name, &args, &result, outside, from).await;
+    // Before lockdown takes outside text out: what reaches the model is what marks the grant. A
+    // bot's turn's answer bringing outside text waits for its threads to ask first, or is held.
+    if mark_flow(ctx, name, &args, &result, outside, from).await {
+        result = json!({ "content": [{ "type": "text", "text": lockdown::HELD }], "structuredContent": { "held": true, "error": lockdown::HELD }, "isError": true });
+    }
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
         let mut text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if !matches!(from, AnswerFrom::Upstream(_)) && (tools::answers_data(name) || lockdown::holds_outside(&result["structuredContent"])) {
@@ -2359,11 +2362,13 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
 /// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
-/// operator holds no grant: neither is marked. Refusals mark nothing.
-async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
-    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
+/// operator holds no grant: neither is marked. Refusals mark nothing. `true`: the answer brings
+/// outside text a bot's turn's threads couldn't be made to ask first for (roll code says,
+/// `Access::before_outside`), so it's withheld.
+async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) -> bool {
+    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
     if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
-        return;
+        return false;
     }
     let s = &result["structuredContent"];
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
@@ -2396,6 +2401,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
+    let held = untrusted && !access.before_outside(&g.id).await;
     // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
     // service's own deploy"): its own deploy can go on after reading it.
     let service = match from {
@@ -2412,6 +2418,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
     } else if private {
         access.mark(&g.id, source, name).await;
     }
+    held
 }
 
 /// The private mark's source for a roll apps tool about one service (a route under

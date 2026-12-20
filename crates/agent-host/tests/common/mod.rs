@@ -99,6 +99,7 @@ impl World {
                 prompt: prompt.map(String::from),
                 attachments: Vec::new(),
                 orchestrator: false,
+                bot_turn: None,
             })
             .await;
         let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };

@@ -438,6 +438,7 @@ fn commands() -> Vec<Command> {
             prompt: Some("Add a --json flag to roll code status".into()),
             attachments: vec![],
             orchestrator: false,
+            bot_turn: None,
         },
         Command::ThreadCreate {
             project: prj(),
@@ -452,6 +453,7 @@ fn commands() -> Vec<Command> {
             prompt: Some("Add dark mode to the settings page, with tests".into()),
             attachments: vec![],
             orchestrator: true,
+            bot_turn: None,
         },
         Command::BotStart {
             project: Some(prj()),
@@ -462,11 +464,11 @@ fn commands() -> Vec<Command> {
             prompt: "You are @rev.".into(),
             thread: None,
             branch: "bot/rev/a1b2c3".into(),
-            mcp: BotMcp {
+            mcp: Box::new(BotMcp {
                 name: "roll".into(),
                 url: "https://roll.sh/v1/code/mcp".into(),
                 headers: std::collections::BTreeMap::from([("Authorization".into(), "Bearer rlo_example".into())]),
-            },
+            }),
             more_mcp: vec![BotMcp {
                 name: "platform".into(),
                 url: "https://roll.sh/v1/mcp".into(),
@@ -479,7 +481,9 @@ fn commands() -> Vec<Command> {
             agents: 2,
             private_to: Some("own_ana".into()),
             runtime_mode: Some(RuntimeMode::FullAccess),
+            turn: Some("btn_0123456789abcdef".into()),
         },
+        Command::BotLower { turn: "btn_0123456789abcdef".into() },
         Command::BotStart {
             project: None,
             provider: ProviderId::claude(),
@@ -489,7 +493,7 @@ fn commands() -> Vec<Command> {
             prompt: "You are @lead.".into(),
             thread: None,
             branch: String::new(),
-            mcp: BotMcp { name: "roll".into(), url: "https://roll.sh/v1/code/mcp".into(), headers: std::collections::BTreeMap::new() },
+            mcp: Box::new(BotMcp { name: "roll".into(), url: "https://roll.sh/v1/code/mcp".into(), headers: std::collections::BTreeMap::new() }),
             more_mcp: Vec::new(),
             isolated: true,
             pool: None,
@@ -498,6 +502,7 @@ fn commands() -> Vec<Command> {
             agents: 0,
             private_to: None,
             runtime_mode: None,
+            turn: None,
         },
         Command::ThreadConfigure {
             thread: thr(),
@@ -509,7 +514,7 @@ fn commands() -> Vec<Command> {
             runtime_mode: Some(RuntimeMode::Ask),
             interaction_mode: None,
         },
-        Command::ThreadFork { thread: thr(), at: Some(run()), worktree: true },
+        Command::ThreadFork { thread: thr(), at: Some(run()), worktree: true, runtime_mode: Some(RuntimeMode::AutoEdit), bot_turn: Some("btn_0123456789abcdef".into()) },
         Command::ThreadArchive { thread: thr() },
         Command::ThreadUnarchive { thread: thr() },
         Command::ThreadDelete { thread: thr() },
@@ -631,6 +636,7 @@ fn covered_command(c: &Command) {
         | Command::ProjectCleanup { .. }
         | Command::ThreadCreate { .. }
         | Command::BotStart { .. }
+        | Command::BotLower { .. }
         | Command::ThreadConfigure { .. }
         | Command::ThreadFork { .. }
         | Command::ThreadArchive { .. }
@@ -1752,7 +1758,7 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 83, "commands");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 84, "commands");
     assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 30, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()

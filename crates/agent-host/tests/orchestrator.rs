@@ -131,6 +131,7 @@ async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_c
         prompt: Some(" ".into()),
         attachments: vec![screenshot(0), screenshot(1)],
         orchestrator: false,
+        bot_turn: None,
     }).await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
     let session = fake.session(1).await;
@@ -530,6 +531,7 @@ async fn command_ids_are_idempotent() {
         prompt: Some("hi".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let (a, b) = tokio::join!(
         w.host.run("same".into(), "owner".into(), create.clone()),
@@ -915,6 +917,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
             prompt: Some("plan the refactor".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await
     else {
@@ -976,6 +979,7 @@ async fn a_completed_plan_is_ready_until_the_next_run() {
             prompt: Some("plan the refactor".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await
     else {
@@ -1222,6 +1226,7 @@ async fn a_checkout_an_agent_works_in_is_never_pulled_under_it() {
         prompt: Some("work".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     })
     .await
     {
@@ -1404,6 +1409,7 @@ async fn machine_settings_are_checked_stored_applied_and_reported_without_creden
         prompt: Some("go".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let ids = |info: &MachineInfo| info.providers.iter().map(|p| p.id.0.clone()).collect::<Vec<_>>();
 

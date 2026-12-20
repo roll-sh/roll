@@ -21,8 +21,8 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// `bot.start` decide it. Every other agent token, an unattended or untrusted turn, and any turn on
 /// another machine are `false`. Once the token takes the mark, the turn holds outside text for good
 /// (`bot_turns.untrusted`, so `trusted_turn` is `false` after the mark's hour too), and its threads
-/// already in `full_access` drop to `auto_edit` (`bots::lower`); a thread once lowered never runs
-/// in `full_access` again (`bots::lower::thread_lowered`, asked by the callers that name one).
+/// already in `full_access` drop to `auto_edit` (`bots::lower`). This is only roll's upper bound:
+/// the daemon holds a lowered turn's threads, agents and forks at `auto_edit` whatever it's sent.
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
@@ -98,6 +98,7 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         Command::FsList { project: None, .. } => owner_only("list the machine's files outside a project"),
         Command::FsWrite { .. } => owner_only("write files"),
         Command::BotStart { .. } => Err("bot.start comes from roll's relay only".into()),
+        Command::BotLower { .. } => Err("bot.lower comes from roll's relay only".into()),
         Command::PoolSetup { .. }
         | Command::PoolSettings { .. }
         | Command::PoolStatus {}

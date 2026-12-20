@@ -688,8 +688,6 @@ impl Code {
         // that ended (a stop, a session that closed) has none left (§5.14).
         super::platform::flush_marks(self);
         super::platform::sweep(self);
-        // Turns lowered after outside text (`lower::mark`) send their threads auto_edit.
-        super::lower::flush(self);
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
         let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
@@ -1426,10 +1424,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
     // turn's `untrusted` is written above.
     // A home that can't take it (`no_full`) never gets it.
-    // A conversation that went on after outside text was lowered for good ("Its own sandbox").
-    let full_access = !no_full
-        && !continuing.as_deref().is_some_and(|th| super::lower::named_thread_lowered(code, &m.id, th))
-        && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    // A thread a lowered turn ran stays lowered on its daemon, whatever this says.
+    let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    if full_access {
+        // Before the thread can run so: outside text it reads waits for `bot.lower` (`bots::lower`).
+        super::lower::may_run_full(code, &t.id, &m.id).map_err(retry)?;
+    }
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1439,7 +1439,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         prompt,
         thread: continuing.map(ThreadId),
         branch: branch.clone(),
-        mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
+        mcp: Box::new(BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) }),
         more_mcp,
         isolated: true,
         pool,
@@ -1450,6 +1450,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         // A person's chat is theirs alone, and so are the agents it starts.
         private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
         runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
+        turn: Some(t.id.clone()),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),
@@ -1487,8 +1488,6 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                 params![at, credential.to_string(), home.to_string(), thread, loaded.to_string(), bot.model, t.id],
             )?;
             c.execute("UPDATE bot_sessions SET machine_id = ?, thread_id = ?, branch = ?, updated_at = ? WHERE id = ?", params![m.id, thread, branch, at, s.id])?;
-            // The thread this turn runs, lowered with it if it reads outside text ("Its own sandbox").
-            super::lower::started(c, &t.id, &m.id, &thread, full_access)?;
             let mut kept: Vec<Kept> = Vec::new();
             if starting {
                 kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.started", Some(&t.id))?);

@@ -126,7 +126,12 @@
     },
     "agents": 2,
     "private_to": "own_ana",
-    "runtime_mode": "full_access"
+    "runtime_mode": "full_access",
+    "turn": "btn_0123456789abcdef"
+  },
+  {
+    "type": "bot.lower",
+    "turn": "btn_0123456789abcdef"
   },
   {
     "type": "bot.start",
@@ -166,7 +171,9 @@
     "type": "thread.fork",
     "thread": "thr_a1b2c3d4e5f60718",
     "at": "run_0011223344556677",
-    "worktree": true
+    "worktree": true,
+    "runtime_mode": "auto_edit",
+    "bot_turn": "btn_0123456789abcdef"
   },
   {
     "type": "thread.archive",

@@ -11,6 +11,10 @@ use serde_json::Value;
 
 /// What a withheld field says instead.
 pub const WITHHELD: &str = "[withheld: written by someone who can't push to this repo (lockdown)]";
+/// What a bot's turn's tool call answers instead of outside text while its threads in
+/// `full_access` couldn't be made to ask before a command (roll code's `bots::lower`;
+/// docs/code/bots.md, "Its own sandbox"): an error result, so the agent tries again.
+pub const HELD: &str = "held: commands on your sandbox couldn't be made to ask first; try again";
 /// What a field a tool marks as anyone's to write (`Tool::outside`) says instead.
 pub const WITHHELD_SENT: &str = "[withheld: sent by someone outside, e.g. through a site's form (lockdown)]";
 /// What an outside picture (a fork's page, as roll's browser took it) says instead: a page can

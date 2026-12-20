@@ -1298,12 +1298,12 @@ pub mod feature {
     pub const BOT_MORE_MCP: &str = "bot.more_mcp";
     /// `bot.start`'s `runtime_mode`: a trusted turn's `full_access` on its own sandbox.
     pub const BOT_RUNTIME_MODE: &str = "bot.runtime_mode";
-    /// `thread.configure`'s `runtime_mode`, lowered, reaches a running turn before its next tool
-    /// call (an older daemon applies it only from the thread's next run): a bot's turn gets
-    /// `full_access` only where roll can take it back when the turn reads outside text.
-    pub const THREAD_LOWERS_RUNNING: &str = "thread.lowers_running";
+    /// `bot.lower`, with the turn a thread is (`bot.start`'s `turn`, `thread.create`'s and
+    /// `thread.fork`'s `bot_turn`): a bot's turn gets `full_access` only where roll can take it
+    /// back, in the running thread too, when the turn reads outside text.
+    pub const BOT_LOWER: &str = "bot.lower";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, THREAD_LOWERS_RUNNING];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER];
 
     /// [`ALL`], as a hello carries it.
     pub fn all() -> Vec<String> {
@@ -2286,6 +2286,10 @@ pub enum Command {
         /// delegates to subagents.
         #[serde(default, skip_serializing_if = "is_false")]
         orchestrator: bool,
+        /// The roll bot's turn whose token made it (the relay sets it, never the caller): the
+        /// thread is that turn's, and `bot.lower` for the turn lowers it too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
     /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
@@ -2311,7 +2315,7 @@ pub enum Command {
         thread: Option<ThreadId>,
         /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
         branch: String,
-        mcp: BotMcp,
+        mcp: Box<BotMcp>,
         /// More MCP servers for the turn beside `mcp`, each with the turn's own credential: roll's
         /// platform MCP (`platform`, `{api}/v1/mcp` with the turn's grant, docs/code/bots.md §5.14).
         /// A daemon that doesn't know the field starts the turn with `mcp` alone, so the relay sends
@@ -2348,7 +2352,21 @@ pub enum Command {
         /// `full_access` only on the bot's own sandbox. Unset: `auto_edit`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime_mode: Option<RuntimeMode>,
+        /// The turn (roll's `bot_turns.id`): its thread, the agents it starts and their forks are
+        /// that turn's, and `bot.lower` for it lowers them. A thread that was a lowered turn's
+        /// stays lowered when a later turn goes on in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
     },
+    /// A roll bot's turn read outside text (docs/code/bots.md, "Its own sandbox"): the daemon
+    /// keeps the turn lowered for good, lowers every thread of the turn (and every agent and fork
+    /// of one) to `auto_edit` at most, a running one in its live session, and answers Ok only once
+    /// each holds: in place where the provider takes a mode in its running turn, else after its
+    /// process ended and the run went on in a new session under the lower mode. From then on every
+    /// thread of the turn starts, resumes and forks at `auto_edit` at most. Only roll's relay sends
+    /// it (the commands route refuses it).
+    #[serde(rename = "bot.lower")]
+    BotLower { turn: String },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
     #[serde(rename = "thread.configure")]
@@ -2379,6 +2397,13 @@ pub enum Command {
         at: Option<RunId>,
         #[serde(default)]
         worktree: bool,
+        /// The most the fork may run in (the caller's: the relay sets it for an agent's token); the
+        /// fork takes the stricter of this and its source's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_mode: Option<RuntimeMode>,
+        /// The roll bot's turn whose token forked it (the relay sets it, as for `thread.create`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_turn: Option<String>,
     },
     #[serde(rename = "thread.archive")]
     ThreadArchive { thread: ThreadId },
@@ -2815,7 +2840,7 @@ impl Command {
     /// Commands only roll's relay sends (the commands route refuses them): the pool's, forwarded
     /// ports, and moving the gateway.
     pub fn is_relay_only(&self) -> bool {
-        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. } | Command::GatewayExport { .. } | Command::GatewayImport { .. })
+        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. } | Command::GatewayExport { .. } | Command::GatewayImport { .. } | Command::BotLower { .. })
     }
 
     /// Queries only answer; they never change state. The relay may retry them freely.

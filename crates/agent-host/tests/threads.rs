@@ -4,7 +4,7 @@
 mod common;
 
 use agent_host::provider::fake::{Call, FakeProvider, FakeSession, Script};
-use agent_host::provider::{ForkAt, ForkFrom, ProviderEvent, RollbackStyle, TurnEnd};
+use agent_host::provider::{ForkAt, ForkFrom, Item, ProviderEvent, RollbackStyle, TurnEnd};
 use agent_proto::*;
 use common::*;
 use std::path::Path;
@@ -49,6 +49,7 @@ async fn publishing_in_a_repository_with_no_commits_makes_its_first_commit() {
         prompt: Some("Write the app".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
 
     // An empty roll code repo, cloned: the relay's grant names the branch the first commit goes on
@@ -250,9 +251,9 @@ async fn mode_changes_switch_live_or_restart_with_resume() {
 
 /// A lower runtime mode reaches a running turn before its next tool call, never only from the
 /// next run (roll lowers a bot's turn that read outside text, docs/code/bots.md "Its own
-/// sandbox"): a session that takes it in the running turn (Claude) has it at once; a turn that
-/// takes its policy at its start (Codex) is interrupted and the run goes on in a new turn under
-/// it; a provider that only takes modes at its start (Pi) goes on in a new session that has it.
+/// sandbox"): a session that takes it in the running turn (Claude) has it at once; any other's
+/// process ends before the command answers (Codex takes its policy per turn, Pi only at its
+/// start), and the same run goes on in a new session that has it.
 #[tokio::test]
 async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
     let live = manual("claude", Capabilities { mode_switch: true, ..Capabilities::default() });
@@ -276,24 +277,19 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         let first = fake.session(0).await;
         assert_eq!(first.config.runtime_mode, RuntimeMode::FullAccess);
         w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+        // Its native conversation is known (events arrive in order: an item after it is recorded).
+        first.emit(ProviderEvent::Item(Item { id: first.next_item(), parent: None, status: NodeStatus::Running, body: NodeBody::Message { text: "working".into() } }));
+        w.wait("the item", |s| (!s.nodes(&thread).is_empty()).then_some(())).await;
         assert_eq!(w.run(lower(&thread)).await, Reply::Ok);
         match provider {
             "claude" => {
                 let calls = first.wait_calls(|c| c.contains(&Call::SetModes(RuntimeMode::AutoEdit, InteractionMode::Default))).await;
                 assert!(!calls.contains(&Call::Interrupt), "{calls:?}");
             }
-            "codex" => {
-                let calls = first.wait_calls(|c| c.iter().any(lowered)).await;
-                let at = |p: &dyn Fn(&Call) -> bool| calls.iter().position(p).unwrap();
-                assert!(
-                    at(&|c| *c == Call::SetModes(RuntimeMode::AutoEdit, InteractionMode::Default)) < at(&|c| *c == Call::Interrupt) && at(&|c| *c == Call::Interrupt) < at(&lowered),
-                    "{calls:?}"
-                );
-                assert_eq!(per_turn.sessions().len(), 1);
-            }
             _ => {
+                // Ended before the command answered.
+                assert!(first.calls().contains(&Call::Close), "{:?}", first.calls());
                 let second = fake.session(1).await;
-                assert!(first.calls().contains(&Call::Interrupt) && first.calls().contains(&Call::Close));
                 assert_eq!((second.config.runtime_mode, second.config.resume.as_deref()), (RuntimeMode::AutoEdit, Some(first.native())));
                 assert!(second.wait_calls(|c| c.iter().any(lowered)).await.iter().any(lowered));
             }
@@ -315,7 +311,7 @@ async fn forks_carry_a_summary_and_the_files_of_their_run() {
     turn(&w, &session, &thread, &[("two.txt", "2\n")]).await;
     let runs = w.state().await.runs(&thread);
 
-    let Reply::Created { id } = w.run(Command::ThreadFork { thread: thread.clone(), at: Some(runs[0].id.clone()), worktree: true }).await else {
+    let Reply::Created { id } = w.run(Command::ThreadFork { thread: thread.clone(), at: Some(runs[0].id.clone()), worktree: true, runtime_mode: None, bot_turn: None }).await else {
         panic!()
     };
     let fork = ThreadId(id);
@@ -344,13 +340,13 @@ async fn forks_carry_a_summary_and_the_files_of_their_run() {
     assert_eq!(noted, vec!["Forked with a summary: codex starts fresh with a summary of the parent thread"]);
 
     // A fork of a fork keeps the root.
-    let Reply::Created { id } = w.run(Command::ThreadFork { thread: fork.clone(), at: None, worktree: false }).await else { panic!() };
+    let Reply::Created { id } = w.run(Command::ThreadFork { thread: fork.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None }).await else { panic!() };
     let grandchild = w.state().await.thread(&ThreadId(id)).cloned().unwrap();
     assert_eq!(grandchild.lineage.as_ref().unwrap().root, thread);
     assert_eq!(grandchild.cwd, f.cwd);
     // Unfinished runs can't be forked.
     let active = w.state().await.thread(&fork).unwrap().active_run.clone().unwrap();
-    let refused = w.run(Command::ThreadFork { thread: fork.clone(), at: Some(active), worktree: false }).await;
+    let refused = w.run(Command::ThreadFork { thread: fork.clone(), at: Some(active), worktree: false, runtime_mode: None, bot_turn: None }).await;
     assert!(is_err(&refused, ErrorCode::Conflict));
 }
 
@@ -364,7 +360,7 @@ fn forking(id: &str) -> Arc<FakeProvider> {
 }
 
 async fn fork(w: &World, thread: &ThreadId, at: Option<RunId>) -> ThreadId {
-    let reply = w.run(Command::ThreadFork { thread: thread.clone(), at, worktree: false }).await;
+    let reply = w.run(Command::ThreadFork { thread: thread.clone(), at, worktree: false, runtime_mode: None, bot_turn: None }).await;
     let Reply::Created { id } = reply else { panic!("thread.fork: {reply:?}") };
     ThreadId(id)
 }
@@ -477,7 +473,7 @@ async fn forks_at_a_turn_work_after_a_restart() {
         attachments: Vec::new(),
         mode: SendMode::Queue,
     };
-    let Reply::Created { id } = run(&host, Command::ThreadFork { thread: thread.clone(), at: Some(runs[0].id.clone()), worktree: false }).await else {
+    let Reply::Created { id } = run(&host, Command::ThreadFork { thread: thread.clone(), at: Some(runs[0].id.clone()), worktree: false, runtime_mode: None, bot_turn: None }).await else {
         panic!()
     };
     let late = ThreadId(id);
@@ -782,6 +778,7 @@ async fn non_git_projects_run_without_checkpoints_or_diffs() {
             prompt: None,
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await;
     assert!(is_err(&worktree, ErrorCode::Invalid));
@@ -1218,6 +1215,7 @@ async fn model_options_reach_the_session_and_follow_the_model() {
             prompt: Some("go".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await;
     let Reply::Created { id } = reply else { panic!("{reply:?}") };
@@ -1348,7 +1346,7 @@ async fn cleaning_up_now_says_what_it_kept_and_a_terminal_or_rollback_brings_a_w
     let (_open, open_dir) = idle_worktree(&w, "Open").await;
     // A fork without a worktree of its own works in its parent's folder.
     let (parent, parent_dir) = idle_worktree(&w, "Parent").await;
-    let Reply::Created { .. } = w.run(Command::ThreadFork { thread: parent.clone(), at: None, worktree: false }).await else { panic!() };
+    let Reply::Created { .. } = w.run(Command::ThreadFork { thread: parent.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None }).await else { panic!() };
     settle(&w, &parent).await;
 
     let Reply::Cleaned(report) = w.run(Command::ProjectCleanup { project: w.project.clone() }).await else { panic!() };
@@ -1447,6 +1445,7 @@ async fn keep_changes_holds_a_published_thread_until_its_change_ends() {
         prompt: Some(title.into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let Reply::Created { id: published } = w.run(create("Published")).await else { panic!() };
     let Reply::Created { id: quiet } = w.run(create("Quiet")).await else { panic!() };
@@ -1492,6 +1491,7 @@ async fn publish_to_github_child() {
         prompt: Some("Fix it".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let Reply::Created { id: thread } = w.run(create).await else { panic!() };
     let thread = ThreadId(thread);
@@ -1579,7 +1579,7 @@ async fn a_leads_turn_gets_no_checkout() {
         prompt: "Plan the goal.".into(),
         thread: None,
         branch: String::new(),
-        mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
         more_mcp: Vec::new(),
         isolated: true,
         pool: None,
@@ -1588,6 +1588,7 @@ async fn a_leads_turn_gets_no_checkout() {
         agents: 0,
         private_to: None,
         runtime_mode: None,
+        turn: None,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
     let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };

@@ -723,12 +723,9 @@ async fn command(
     let o = drivable(&code, &caller, &owner)?;
     let m = live_machine(&code, &o, &machine)?;
     // A bot's trusted turn on its own sandbox runs its threads in full_access (docs/code/bots.md,
-    // "Its own sandbox"); every other agent caller is held to auto_edit.
-    // A thread a lowered turn ran (and its forks: the same transcript) never gets it back.
-    let named = b["command"]["thread"].as_str().map(str::to_string);
-    let full_access = caller.agent().is_some()
-        && !named.as_deref().is_some_and(|t| crate::bots::lower::named_thread_lowered(&code, &m.id, t))
-        && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
+    // "Its own sandbox"); every other agent caller is held to auto_edit. The daemon holds a lowered
+    // turn's threads at auto_edit whatever this says.
+    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
@@ -775,6 +772,7 @@ async fn command(
         agent_proto::Command::EndpointKey { .. } => return Err(Error::Forbidden("endpoint.key comes from roll's relay only".into())),
         // A bot's turn carries its token for roll code's MCP: only the bot's own dispatch sends it.
         agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
+        agent_proto::Command::BotLower { .. } => return Err(Error::Forbidden("bot.lower comes from roll's relay only".into())),
         // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
         c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
         // A move seals the gateway's sign-ins to a machine's own seal key, never one a caller
@@ -812,16 +810,26 @@ async fn command(
         }
         _ => {}
     }
+    // The turn a thread is, and a fork's most, are the relay's to say, never the caller's: a bot
+    // turn's threads and forks are its (`bot.lower` reaches them), and an agent's fork runs in what
+    // the agent may have at most.
+    let turn = caller.bot().and_then(|b| b.turn.clone());
+    match &mut req.command {
+        agent_proto::Command::ThreadCreate { bot_turn, .. } => *bot_turn = turn.clone(),
+        agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
+            *bot_turn = turn.clone();
+            *runtime_mode = caller.agent().is_some().then(|| super::policy::default_runtime(full_access));
+        }
+        _ => {}
+    }
+    if let (true, Some(turn)) = (full_access, &turn) {
+        // Before any of its threads can run so: outside text it reads waits for `bot.lower`.
+        crate::bots::lower::may_run_full(&code, turn, &m.id)?;
+    }
     super::code::follow(&code);
     let granted = super::code::grant_for(&code, &caller, &m, &req.command).await?;
     let (grant, repo) = granted.map_or((None, None), |(g, r)| (Some(g), Some(r)));
     let reply = code.machine_command(&m, req.id, sender(&caller), req.command.clone(), grant).await;
-    // A bot turn's threads (made, or raised to full_access) drop to auto_edit with the turn when it
-    // reads outside text (docs/code/bots.md, "Its own sandbox").
-    if let (Some(turn), Some((thread, full))) = (caller.bot().and_then(|b| b.turn.as_deref()), turn_thread(&req.command, &reply, full_access)) {
-        code.db.sql().write(|c| crate::bots::lower::started(c, turn, &m.id, &thread, full))?;
-        crate::bots::lower::flush(&code);
-    }
     if !matches!(reply, Reply::Error(_)) {
         match &req.command {
             agent_proto::Command::EndpointRemove { endpoint } => super::endpoint_refs::unbind(&code, &m.id, &super::endpoint_refs::Slot::Endpoint(endpoint.clone()))?,
@@ -834,18 +842,6 @@ async fn command(
         None => reply,
     };
     Ok(reply_response(reply))
-}
-
-/// The thread a bot turn's command made or raised to `full_access`, and whether it may run there
-/// (`full_access`: the turn's, as [`super::policy::full_access`] said).
-fn turn_thread(command: &agent_proto::Command, reply: &Reply, full_access: bool) -> Option<(String, bool)> {
-    use agent_proto::{Command as C, RuntimeMode};
-    match (command, reply) {
-        (C::ThreadCreate { runtime_mode, .. }, Reply::Created { id }) => Some((id.clone(), *runtime_mode == RuntimeMode::FullAccess)),
-        (C::ThreadFork { .. }, Reply::Created { id }) => Some((id.clone(), full_access)),
-        (C::ThreadConfigure { thread, runtime_mode: Some(RuntimeMode::FullAccess), .. }, Reply::Ok) => Some((thread.0.clone(), true)),
-        _ => None,
-    }
 }
 
 /// A machine's seal key as `hello` says it, base64url without padding: X25519's 32 bytes, or a

@@ -2661,6 +2661,8 @@ export class DemoOwner implements AgentsTransport {
         return { type: "error", code: "invalid", message: "endpoint.key comes from roll's relay only" };
       case "bot.start":
         return { type: "error", code: "invalid", message: "bot.start comes from roll's relay only" };
+      case "bot.lower":
+        return { type: "error", code: "invalid", message: "bot.lower comes from roll's relay only" };
       case "pool.setup":
       case "pool.settings":
       case "pool.status":

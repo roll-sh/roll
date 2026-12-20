@@ -91,9 +91,6 @@ impl Code {
         {
             return reply;
         }
-        // A thread of a bot's turn that read outside text drops to auto_edit before anything else
-        // reaches it (docs/code/bots.md, "Its own sandbox").
-        crate::bots::lower::before(self, m, &command).await;
         self.agents.command(&m.id, id, by, command, grant, self.agents.command_timeout()).await
     }
 

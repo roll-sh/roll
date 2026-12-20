@@ -390,8 +390,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
-    // When the turn's token read outside text and its threads in full_access were lowered to
-    // auto_edit (`bots::lower`; "Its own sandbox"), unix ms.
+    // The machine where the turn may run threads in full_access (`bots::lower`; "Its own
+    // sandbox"), written before any could; when its daemon lowered the turn after outside text.
+    ("bot_turns", "full_on", "TEXT"),
     ("bot_turns", "lowered_at", "INTEGER"),
     // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
     // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).

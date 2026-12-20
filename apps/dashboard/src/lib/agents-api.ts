@@ -1736,6 +1736,8 @@ export type Command =
       attachments?: Attachment[];
       /** Start an orchestrator: `prompt` is a goal it plans and delegates to subagents. */
       orchestrator?: boolean;
+      /** The roll bot's turn whose token made it (the relay sets it): `bot.lower` reaches it. */
+      bot_turn?: string;
     }
   /**
    * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
@@ -1770,7 +1772,11 @@ export type Command =
       private_to?: string;
       /** The turn's thread's runtime mode, which its agents inherit: `full_access` on the bot's own sandbox; `auto_edit` when absent. */
       runtime_mode?: RuntimeMode;
+      /** The turn (roll's id): its threads, agents and forks are its, and `bot.lower` lowers them. */
+      turn?: string;
     }
+  /** A bot's turn read outside text: its threads run in `auto_edit` at most from now on (roll's relay only). */
+  | { type: "bot.lower"; turn: string }
   | {
       type: "thread.configure";
       thread: ThreadId;
@@ -1783,7 +1789,7 @@ export type Command =
       runtime_mode?: RuntimeMode;
       interaction_mode?: InteractionMode;
     }
-  | { type: "thread.fork"; thread: ThreadId; at?: RunId; worktree?: boolean }
+  | { type: "thread.fork"; thread: ThreadId; at?: RunId; worktree?: boolean; runtime_mode?: RuntimeMode; bot_turn?: string }
   | { type: "thread.archive"; thread: ThreadId }
   | { type: "thread.unarchive"; thread: ThreadId }
   | { type: "thread.delete"; thread: ThreadId }
@@ -3010,6 +3016,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       prompt: optional(str),
       attachments: optional(array(attachmentD)),
       orchestrator: optional(bool),
+      bot_turn: optional(str),
     }),
   ),
   "bot.start": cmd<"bot.start">(
@@ -3031,8 +3038,10 @@ export const commandD: Decoder<Command> = tagged("type", {
       agents: optional(int),
       private_to: optional(str),
       runtime_mode: optional(runtimeModeD),
+      turn: optional(str),
     }),
   ),
+  "bot.lower": cmd<"bot.lower">(obj({ turn: str })),
   "thread.configure": cmd<"thread.configure">(
     obj({
       thread: str,
@@ -3045,7 +3054,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       interaction_mode: optional(interactionModeD),
     }),
   ),
-  "thread.fork": cmd<"thread.fork">(obj({ thread: str, at: optional(str), worktree: optional(bool) })),
+  "thread.fork": cmd<"thread.fork">(obj({ thread: str, at: optional(str), worktree: optional(bool), runtime_mode: optional(runtimeModeD), bot_turn: optional(str) })),
   "thread.archive": cmd<"thread.archive">(obj({ thread: str })),
   "thread.unarchive": cmd<"thread.unarchive">(obj({ thread: str })),
   "thread.delete": cmd<"thread.delete">(obj({ thread: str })),

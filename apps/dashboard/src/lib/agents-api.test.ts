@@ -128,6 +128,7 @@ describe("agent-proto fixtures", () => {
       "project.cleanup": true,
       "thread.create": true,
       "bot.start": true,
+      "bot.lower": true,
       "thread.configure": true,
       "thread.fork": true,
       "thread.archive": true,

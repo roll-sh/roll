@@ -602,7 +602,9 @@ impl Host {
             completed_at: None,
             body: NodeBody::Subagent { agent: provider.0.clone(), prompt: d.task.clone(), child: Some(id.clone()), result: None, progress: None, model: thread.model.clone() },
         };
-        self.store.put_thread_state(&id, &Private { bot_child: bot.as_ref().map(|(_, c)| c.clone()), ..Private::default() })?;
+        // The parent's bot turn, and whether it's lowered: `bot.lower` reaches its agents too.
+        let (bot_turn, lowered) = (prt.private.bot_turn.clone(), self.is_lowered(&prt.private));
+        self.store.put_thread_state(&id, &Private { bot_child: bot.as_ref().map(|(_, c)| c.clone()), bot_turn, lowered, ..Private::default() })?;
         self.tasks
             .state
             .lock()

@@ -516,7 +516,7 @@
         "features": [
           "bot.more_mcp",
           "bot.runtime_mode",
-          "thread.lowers_running"
+          "bot.lower"
         ]
       },
       "sandbox": {

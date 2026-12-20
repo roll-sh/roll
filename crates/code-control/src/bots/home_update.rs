@@ -48,7 +48,7 @@ pub(crate) fn missing(m: &MachineRow, needs: &[&'static str]) -> Vec<&'static st
 
 /// What a home's daemon must name for a turn's `full_access` on it: `bot.start`'s mode, and a
 /// running thread lowered when the turn reads outside text (`bots::lower`).
-pub(crate) const FULL_ACCESS: [&str; 2] = [feature::BOT_RUNTIME_MODE, feature::THREAD_LOWERS_RUNNING];
+pub(crate) const FULL_ACCESS: [&str; 2] = [feature::BOT_RUNTIME_MODE, feature::BOT_LOWER];
 
 /// Whether `m`'s daemon can take a turn's `full_access` ([`FULL_ACCESS`]).
 pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
@@ -67,7 +67,7 @@ fn what(missing: &[&str]) -> String {
         .iter()
         .map(|f| match *f {
             feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
-            feature::BOT_RUNTIME_MODE | feature::THREAD_LOWERS_RUNNING => "full access on its own sandbox",
+            feature::BOT_RUNTIME_MODE | feature::BOT_LOWER => "full access on its own sandbox",
             other => other,
         })
         .collect();
