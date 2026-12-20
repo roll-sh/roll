@@ -46220,6 +46220,15 @@ model, then one measure_rows of all of them. ALTER TYPE -13%, ADD COLUMN volatil
 cand/a351-68 (BENCH). Left: compaction and collect_ranges over files the rewrite's range deletion
 covers in part (~19 G).
 
+**A rewrite's measure taken from the rows it wrote** (cand/a351-72). The end of the ALTER read
+every row back to measure the table and its indexes; where the rewrite laid a row-id table out,
+it keeps its rows (`Ddl::laid_out_rows`) and `measure_rows_from` sizes them as the scan would
+(`row_tuple_size`). Debug builds assert the scan's measure equal. ALTER TYPE -12%, ADD COLUMN
+volatile -15% (BENCH). Correction to a351-71's "Left" line above: that compaction share went with
+cand/a351-68 (rows written once as linked runs: nothing on the background thread for a rewrite,
+profile of 12-20); TRUNCATE and reload's went with 356's FreshUnique. Left in ADD COLUMN (~17 G vs
+18.6's 8.3): the sink's run writing (zstd, ~1/5) and the rewrite loop itself.
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
