@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { namesViewer, parseChangeQuery, parseWorkQuery, workMatches } from "./change-query";
+import { sortIn, withSort } from "./list-sort";
 
 describe("parseChangeQuery", () => {
   it("reads GitHub's qualifiers and leaves the rest to the title", () => {
@@ -23,6 +24,8 @@ describe("parseChangeQuery", () => {
     expect(namesViewer("review-requested:@ME")).toBe(true);
     expect(namesViewer("assignee:@me")).toBe(true);
     expect(namesViewer("author:ana @me")).toBe(false);
+    expect(namesViewer('author:"@me" label:bug')).toBe(true);
+    expect(namesViewer("-author:@me")).toBe(false);
   });
 });
 
@@ -41,6 +44,16 @@ describe("issue searches", () => {
     expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("no:assignee"), "bo")).toBe(false);
     // Signed out, @me is nobody.
     expect(workMatches(item({ assignee: { name: "bo" } }), parseWorkQuery("assignee:@me"), null)).toBe(false);
+  });
+
+  it("reads GitHub's sort: and puts another in its place", () => {
+    expect(parseChangeQuery("login sort:updated")).toEqual({ q: "login", sort: "updated", direction: "desc" });
+    expect(parseWorkQuery("sort:comments-asc")).toEqual({ sort: "comments", direction: "asc" });
+    // An order the lists don't have stays words.
+    expect(parseChangeQuery("sort:hearts")).toEqual({ q: "sort:hearts" });
+    expect(sortIn("label:bug sort:created")).toBe("created-desc");
+    expect(withSort("label:bug sort:created-desc", "updated-asc")).toBe("label:bug sort:updated-asc");
+    expect(withSort("sort:updated-asc", null)).toBe("");
   });
 
   it("reads a milestone by its number, none or any, and matches on it", () => {

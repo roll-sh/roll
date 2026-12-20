@@ -57,7 +57,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -639,6 +639,9 @@ pub struct Code {
     pub(crate) platform: std::sync::OnceLock<Arc<dyn Platform>>,
     /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
+    /// roll apps and roll-access as routines read them ([`Code::set_apps_reach`]); through rolld's
+    /// gate as the person when unset.
+    pub(crate) apps_reach: std::sync::OnceLock<Arc<dyn ext::AppsReach>>,
     /// Told when a repo's import starts, ends or fails ([`Code::on_provisioning`]).
     pub(crate) provisioning: std::sync::OnceLock<ProvisioningHook>,
     pub(crate) queues: queue::Queues,
@@ -831,6 +834,7 @@ impl Code {
             flow_policy: std::sync::OnceLock::new(),
             platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
+            apps_reach: std::sync::OnceLock::new(),
             provisioning: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
@@ -953,6 +957,12 @@ impl Code {
     /// Plug in roll-access's flow guard policy and catalogue (roll code's own MCP server's guard).
     pub fn set_flow_policy(&self, p: Arc<dyn FlowPolicy>) {
         let _ = self.flow_policy.set(p);
+    }
+
+    /// Plug in how routines read roll apps and roll-access as their maker (docs/code/bots.md
+    /// §5.12): tests' fake; rolld leaves it to its gate.
+    pub fn set_apps_reach(&self, r: Arc<dyn ext::AppsReach>) {
+        let _ = self.apps_reach.set(r);
     }
 
     /// Plug in roll's platform for bots' turns (docs/code/bots.md §5.14).

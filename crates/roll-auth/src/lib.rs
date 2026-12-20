@@ -267,6 +267,13 @@ pub struct InProject(pub String);
 /// The header naming the storage account a request acts in ([`account_named`]).
 pub const ACCOUNT_HEADER: &str = "x-roll-account";
 
+/// What the gate checked of a service's own deploy (docs/mcp.md, "A service's own deploy"),
+/// pinned for roll apps: `<head sha> <live deployment>`. Set only by the gate (it removes any a
+/// request brought); roll apps deploys that commit, refuses when the live deployment moved, and
+/// fails the deploy if the settings it goes live with aren't the ones checked. It only ever
+/// narrows what a request does.
+pub const OWN_DEPLOY_HEADER: &str = "x-roll-own-deploy";
+
 /// The storage account a request names: `X-Roll-Account`, else `?account=`, else none (the
 /// default account). The one reader of it: roll-access decides by what this returns and storage
 /// acts in it, so the two never read a request differently.
@@ -894,6 +901,13 @@ impl Gate {
     }
 }
 
+/// Whether `token` has the shape roll-accounts gives a session's token: `rls_` and 64 lowercase hex
+/// digits (32 random bytes). Only such a cookie a read region's replica doesn't know yet goes home:
+/// anything else can't be a session anywhere, so it's no session, answered where it came.
+pub fn session_shaped(token: &str) -> bool {
+    token.strip_prefix("rls_").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// In a read region: a request this node's replica can't decide (a session cookie it doesn't know
 /// yet). Its layer sends it to the home as it came (`roll_region::READ_ONLY_HEADER`).
 fn error_to_home() -> Response {
@@ -995,7 +1009,8 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
                     let session = match sessions.resolve(token).await {
                         // A read region's replica may not have it yet (a sign-in a moment ago):
                         // the region's layer sends the request home as it came, which decides it.
-                        Ok(None) if sessions.replica() => return error_to_home(),
+                        // A cookie that can't be a session is no session, here as at home.
+                        Ok(None) if sessions.replica() && session_shaped(token) => return error_to_home(),
                         Ok(s) => s,
                         Err(e) => {
                             tracing::warn!(error = %e, "sessions: lookup failed");

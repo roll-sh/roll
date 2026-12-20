@@ -229,7 +229,8 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind, \
+                         r.land_methods, r.default_land_method";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -250,6 +251,9 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         remote: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
         owner_kind: OwnerKind::parse(&r.get::<_, String>(16)?),
+        // None stored: both, rebasing unless chosen (as every repo did before they were kept).
+        land_methods: r.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| vec!["rebase".into(), "squash".into()]),
+        default_land_method: r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "rebase".into()),
     })
 }
 
@@ -327,10 +331,62 @@ pub struct WorkFilter<'a> {
     pub unassigned: bool,
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
+    /// In this order (none: the board's, finished ones newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
     /// Numbered below it: the next page.
     pub before: Option<i64>,
     /// The title holds it, any case.
     pub q: Option<&'a str>,
+}
+
+/// What a list of a repo's pull requests or issues is ordered by (`?sort=&direction=`, GitHub's):
+/// when it was opened (its number), last updated, or how many comments its conversation has; the
+/// number breaks ties, in the same direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListSort {
+    pub by: SortBy,
+    pub asc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Created,
+    Updated,
+    Comments,
+}
+
+impl ListSort {
+    /// `sort` (`created`, `updated`, `comments`) and `direction` (`desc`, the default, or `asc`).
+    pub fn parse(sort: Option<&str>, direction: Option<&str>) -> std::result::Result<Option<ListSort>, String> {
+        let asc = match direction {
+            None | Some("desc") => false,
+            Some("asc") => true,
+            Some(d) => return Err(format!("direction is asc or desc, not {d:?}")),
+        };
+        let by = match sort {
+            None if direction.is_none() => return Ok(None),
+            None | Some("created") => SortBy::Created,
+            Some("updated") => SortBy::Updated,
+            Some("comments") => SortBy::Comments,
+            Some(s) => return Err(format!("sort is created, updated or comments, not {s:?}")),
+        };
+        Ok(Some(ListSort { by, asc }))
+    }
+
+    /// The `ORDER BY` clause for `table`'s rows (`kind`: their comments' `subject_kind`).
+    fn order(self, table: &str, kind: &str) -> String {
+        let dir = if self.asc { "ASC" } else { "DESC" };
+        let key = match self.by {
+            SortBy::Created => return format!(" ORDER BY number {dir}"),
+            SortBy::Updated => "updated_at".to_string(),
+            SortBy::Comments => format!(
+                "(SELECT COUNT(*) FROM comments WHERE comments.subject_kind = '{kind}' AND comments.subject_id = {table}.id AND comments.tracking = 0 AND comments.deleted_at IS NULL)"
+            ),
+        };
+        format!(" ORDER BY {key} {dir}, number {dir}")
+    }
 }
 
 /// What a repo's change list narrows to (`GET …/changes`); unset fields don't narrow.
@@ -355,6 +411,10 @@ pub struct ChangeFilter<'a> {
     /// In this milestone (or none, or any).
     pub milestone: Option<crate::milestones::Narrow>,
     pub draft: Option<bool>,
+    /// In this order (none: newest first).
+    pub sort: Option<ListSort>,
+    /// Rows skipped (a sorted list's next page).
+    pub offset: usize,
 }
 
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
@@ -757,6 +817,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "land_method", "TEXT"),
     // The person who answers for a change (an owner id; GitHub's assignee).
     ("changes", "assignee", "TEXT"),
+    // How a repo's pull requests may land (a JSON list of `squash::METHODS`) and which by default;
+    // none: both, rebasing.
+    ("repos", "land_methods", "TEXT"),
+    ("repos", "default_land_method", "TEXT"),
     // The default branch's head a change landed onto (a changeset id): a revert undoes what's
     // between it and `landed_as`. NULL for a change that landed before roll kept it.
     ("changes", "landed_onto", "TEXT"),
@@ -764,6 +828,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("attachments", "linked", "INTEGER NOT NULL DEFAULT 1"),
     // Uploaded by someone who didn't write the repo then: theirs share a small part of it.
     ("attachments", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    // When the sweep last found a picture's link (unix ms), and when it found it gone: an unlinked
+    // picture waits from then, not from its upload.
+    ("attachments", "checked_ms", "INTEGER"),
+    ("attachments", "unlinked_ms", "INTEGER"),
     // The milestone a change or an issue is in (a `milestones` row's id; `milestones.rs`).
     ("changes", "milestone", "TEXT"),
     ("work_items", "milestone", "TEXT"),
@@ -1311,13 +1379,15 @@ impl Db {
         self.write(|c| {
             c.execute(
                 "UPDATE repos SET description = ?, visibility = ?, default_branch = ?, land_policy = ?, required_checks = ?, \
-                 github = ?, import = ?, updated_at = ? WHERE id = ?",
+                 land_methods = ?, default_land_method = ?, github = ?, import = ?, updated_at = ? WHERE id = ?",
                 params![
                     r.description,
                     r.visibility.as_str(),
                     r.default_branch,
                     r.land_policy.as_str(),
                     json(&r.required_checks),
+                    json(&r.land_methods),
+                    r.default_land_method,
                     r.github.as_ref().map(json),
                     r.import.as_ref().map(json),
                     now(),
@@ -1528,8 +1598,10 @@ impl Db {
             sql.push_str(" AND draft = ?");
             args.push(code_sql::Value::Int(draft as i64));
         }
-        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        sql.push_str(&f.sort.map_or_else(|| " ORDER BY number DESC".to_string(), |s| s.order("changes", "change")));
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, change_row)?;
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
@@ -2175,13 +2247,14 @@ impl Db {
         }
         title_words(&mut sql, &mut args, f.q);
         let finished = !f.states.is_empty() && f.states.iter().all(|s| matches!(s, WorkState::Done | WorkState::Closed));
-        sql.push_str(if finished {
-            " ORDER BY number DESC"
-        } else {
-            " ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"
-        });
-        sql.push_str(" LIMIT ?");
+        match f.sort {
+            Some(s) => sql.push_str(&s.order("work_items", "work")),
+            None if finished => sql.push_str(" ORDER BY number DESC"),
+            None => sql.push_str(" ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, priority, number"),
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        args.push(code_sql::Value::Int(f.offset as i64));
         let rows = self.sql.query(&sql, args, work_row)?;
         rows.into_iter().map(|w| self.with_changes(w)).collect()
     }

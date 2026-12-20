@@ -60,16 +60,16 @@ export const loadChangeset = createServerFn({ method: "GET" })
   .handler(({ data: { repo, id } }) => readChangeset(serverCode(), repo, id));
 
 export const loadChanges = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; tab: ChangeTab; before?: number; q?: string }) => d)
-  .handler(({ data: { repo, tab, before, q } }) => readChanges(serverCode(), repo, tab, { before, q }));
+  .validator((d: { repo: string; tab: ChangeTab; before?: number; page?: number; q?: string }) => d)
+  .handler(({ data: { repo, tab, before, page, q } }) => readChanges(serverCode(), repo, tab, { before, page, q }));
 
 export const loadChange = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: string }) => d)
   .handler(({ data: { repo, number } }) => readChange(serverCode(), repo, number));
 
 export const loadWork = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; tab: WorkTab; before?: number; q?: string }) => d)
-  .handler(({ data: { repo, tab, before, q } }) => readWork(serverCode(), repo, tab, { before, q }));
+  .validator((d: { repo: string; tab: WorkTab; before?: number; page?: number; q?: string }) => d)
+  .handler(({ data: { repo, tab, before, page, q } }) => readWork(serverCode(), repo, tab, { before, page, q }));
 
 export const loadWorkItem = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: number }) => d)

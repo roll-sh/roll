@@ -1152,6 +1152,8 @@ export interface NewDeploy {
   no_cache?: boolean;
   /** Built and health-checked, never put live: tried at its own URL first, then put live from the list. */
   no_traffic?: boolean;
+  /** Fails unless it goes live with this settings and variables hash (roll's gate sets it for a service's own deploy). */
+  expect_vars?: string;
 }
 
 /** Where a linked database was before a deployment's pre-deploy ran: what a rollback with its data rewinds it to. */

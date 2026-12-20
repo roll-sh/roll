@@ -1386,6 +1386,83 @@ async fn milestones_gather_issues_and_pull_requests() {
     assert_eq!(a.ok("POST", &format!("{p}/milestones"), Some(json!({ "title": "v2" }))).await["number"].as_i64(), Some(3));
 }
 
+// ── merge methods ──
+
+/// A repo's merge methods (GitHub's "Allow squash merging", "Allow rebase merging"): which ways its
+/// pull requests may land, and the one they land by unless they chose another. A pull request
+/// asked to land another way is refused; one that chose a way since taken away lands by the
+/// default.
+#[tokio::test]
+async fn a_repos_merge_methods_decide_how_its_pull_requests_land() {
+    let a = app(None);
+    a.repo("acme", "mm").await;
+    let p = "/v1/code/repos/acme/mm";
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } }))).await;
+    let r = a.ok("GET", p, None).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["rebase", "squash"]), Some("rebase")), "{r}");
+    for bad in [json!({ "land_methods": [] }), json!({ "land_methods": ["merge"] }), json!({ "land_methods": ["rebase"], "default_land_method": "squash" })] {
+        assert_eq!(a.req("PATCH", p, Some(bad.clone()), None).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // Squash only: the default goes with it.
+    let r = a.ok("PATCH", p, Some(json!({ "land_methods": ["squash"] }))).await;
+    assert_eq!((&r["land_methods"], r["default_land_method"].as_str()), (&json!(["squash"]), Some("squash")), "{r}");
+    let c = a.ok("POST", &format!("{p}/changes"), Some(json!({ "title": "Two", "message": "one", "files": { "a": { "content": "a\n" } } }))).await;
+    let cid = c["id"].as_str().unwrap();
+    assert_eq!(c["land_method"].as_str(), Some("squash"), "it lands by the repo's default: {c}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/revise"), Some(json!({ "message": "two", "files": { "b": { "content": "b\n" } } }))).await;
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{cid}/land"), Some(json!({ "method": "rebase" })), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("method_not_allowed")), "{v}");
+    a.ok("POST", &format!("/v1/code/changes/{cid}/land"), None).await;
+    let log = a.ok("GET", &format!("{p}/log?limit=3"), None).await;
+    let subjects: Vec<String> = log["items"].as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(subjects[0].starts_with("Two (#"), "one squashed commit: {subjects:?}");
+    assert_eq!(subjects[1], "init", "{subjects:?}");
+}
+
+// ── list order ──
+
+/// Lists sort as GitHub's do (`sort=created|updated|comments`, `direction=asc|desc`), the number
+/// breaking ties, a page at a time (`page`); `before` pages only the newest-first order.
+#[tokio::test]
+async fn lists_sort_by_created_updated_and_comments() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "sorted" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let p = "/v1/code/repos/ada/sorted";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": { "README.md": { "content": "hi\n" } } })), ada).await;
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": format!("c{n}"), "message": "m", "files": { format!("f{n}"): { "content": "x\n" } } })), ada).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        ids.push(c["id"].as_str().unwrap().to_string());
+        a.req("POST", &format!("{p}/work"), Some(json!({ "title": format!("w{n}") })), ada).await;
+    }
+    // #1 has the most comments; #2 was updated last.
+    for body in ["one", "two"] {
+        let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/comments", ids[0]), Some(json!({ "body": body })), bob).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    a.req("POST", &format!("/v1/code/changes/{}/comments", ids[2]), Some(json!({ "body": "three" })), bob).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    a.req("PATCH", &format!("/v1/code/changes/{}", ids[1]), Some(json!({ "title": "c2 again" })), ada).await;
+    let titles = async |q: &str| -> Vec<String> {
+        let (s, v) = a.req("GET", &format!("{p}/changes?{q}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{q}: {v}");
+        v.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap().trim_end_matches(" again").to_string()).collect()
+    };
+    assert_eq!(titles("").await, ["c3", "c2", "c1"]);
+    assert_eq!(titles("sort=comments").await, ["c1", "c3", "c2"]);
+    assert_eq!(titles("sort=updated").await[0], "c2");
+    assert_eq!(titles("sort=created&direction=asc").await, ["c1", "c2", "c3"]);
+    assert_eq!(titles("sort=created&direction=asc&limit=1&page=2").await, ["c2"]);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=updated&before=3"), None, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.req("GET", &format!("{p}/changes?sort=hearts"), None, None).await.0, StatusCode::BAD_REQUEST);
+    let (_, w) = a.req("GET", &format!("{p}/work?sort=created&direction=asc"), None, None).await;
+    let titles: Vec<&str> = w.as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["w1", "w2", "w3"], "{w}");
+}
+
 // ── pictures in comments ──
 
 /// Pictures in comments: anyone signed in who reads the repo uploads one (told by its bytes,
@@ -1461,6 +1538,21 @@ async fn comment_pictures_are_the_repos_own() {
     assert_eq!(a.req("GET", &at(&took[0]), None, None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.raw("GET", path, None, None).await, (StatusCode::OK, png.clone()));
     assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0, "a linked one stays");
+    // Its writers list the repo's pictures (who uploaded each, linked or not); nobody else does.
+    let list = a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(ada)).await.1;
+    let mine = list["items"].as_array().unwrap().iter().find(|i| i["id"] == pic["id"]).cloned().unwrap_or_default();
+    assert_eq!((mine["linked"].as_bool(), mine["by"].as_str(), mine["outside"].as_bool()), (Some(true), Some("bob"), Some(true)), "{list}");
+    assert_eq!(a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(bob)).await.0, StatusCode::FORBIDDEN);
+    // Its comment edited away, a picture stops counting at the next look, and waits a week from then.
+    let cid = v["id"].as_str().unwrap();
+    let (s, e) = a.req("PATCH", &format!("/v1/code/work/{}/comments/{cid}", issue["id"].as_str().unwrap()), Some(json!({ "body": "never mind" })), Some(bob)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    assert_eq!(a.code.sweep_attachments_at(code_store::now_ms(), i64::MAX, 0).await.unwrap(), 0, "unlinked, not gone yet");
+    let list = a.req("GET", "/v1/code/repos/ada/pics/attachments", None, Some(ada)).await.1;
+    assert_eq!(list["items"].as_array().unwrap().iter().find(|i| i["id"] == pic["id"]).unwrap()["linked"], false, "{list}");
+    // Linked again before the week is out: it counts again.
+    a.req("PATCH", &format!("/v1/code/work/{}/comments/{cid}", issue["id"].as_str().unwrap()), Some(json!({ "body": pic["markdown"] })), Some(bob)).await;
+    assert_eq!(a.code.sweep_attachments(i64::MAX).await.unwrap(), 0);
     // Renamed, the repo's pictures still answer where comments link them, and a browser's copy
     // is still good.
     a.req("PATCH", "/v1/code/repos/ada/pics", Some(json!({ "name": "photos" })), Some(ada)).await;

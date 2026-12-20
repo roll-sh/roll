@@ -79,12 +79,25 @@ impl People {
     }
 }
 
+/// A session token shaped as roll-accounts makes them (`rls_` and 64 hex digits) for `user`:
+/// what a read region sends home when its replica doesn't know it (`roll_auth::session_shaped`).
+fn session_cookie(user: &str) -> String {
+    let hex: String = user.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("rls_{hex:0<64}")
+}
+
 impl roll_auth::Sessions for People {
     fn cookie(&self) -> &str {
         "roll_session"
     }
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
-        let p = token.strip_prefix("rls_").filter(|u| !self.6.lock().unwrap().contains(*u)).and_then(|u| self.0.lock().unwrap().get(u).cloned());
+        // `rls_<user>`, or a session-shaped token for one (`session_cookie`, as a read region
+        // forwards only those home).
+        let user = token.strip_prefix("rls_").map(|u| match roll_auth::session_shaped(token) {
+            true => self.0.lock().unwrap().keys().find(|k| session_cookie(k) == token).cloned().unwrap_or_default(),
+            false => u.to_string(),
+        });
+        let p = user.filter(|u| !self.6.lock().unwrap().contains(u)).and_then(|u| self.0.lock().unwrap().get(&u).cloned());
         // Fresh as `fresh` says, as the gate resolves it: unless the test made them stale.
         let fresh_until = p.as_ref().map_or(0, |p| if self.3.lock().unwrap().contains(&p.user) { 0 } else { i64::MAX });
         Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: "ses_1".into(), fresh_until, ..p }))) })
@@ -318,6 +331,11 @@ impl Daemon {
         // `cl_foreign` is marked protected.
         resolvers.owned_fn("search", |user: &str| if user == "usr_bob" { vec!["cl_bobs".to_string()] } else { Vec::new() });
         resolvers.protected_whole("search", |id: &str| Some(id == "cl_foreign"));
+        // roll apps: web's staging follows its repo's default branch and asks for no approvals
+        // (docs/mcp.md, "A service's own deploy"); its `gated` environment asks for approvals.
+        // It pins what it checked (`<head> <live deployment>`). It also says yes for production
+        // here, so only the gate's own production check keeps production out.
+        resolvers.by_fn("apps-own-deploy", |key: &str| matches!(key, "svc_web/staging" | "svc_web/production").then(|| "abc123 dep_1".to_string()));
         // Metadata documents from 127.0.0.1 (the test's own server) are allowed here only.
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(wait_ms), metadata_allow_private: true, ..Config::default() };
         configure(&mut config);
@@ -343,6 +361,15 @@ impl Daemon {
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         gate.set_audit(Arc::new(roll_access::audit::Products(access.clone())));
         let gated = postgres()
+            .route(
+                "/v1/apps/services/{id}/environments/{env}/deploys",
+                post(|ext: axum::http::Extensions, headers: axum::http::HeaderMap| async move {
+                    let mut v = seen(&ext);
+                    v["pin"] = json!(headers.get(roll_auth::OWN_DEPLOY_HEADER).and_then(|h| h.to_str().ok()));
+                    (StatusCode::ACCEPTED, axum::Json(v))
+                }),
+            )
+            .route("/v1/apps/services/{id}/environments/{env}/variables", axum::routing::patch(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
             .merge(roll_workspace::router(workspace.clone()))
             .merge(roll_access::api::router(access.clone()))
             .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
@@ -426,6 +453,17 @@ impl Daemon {
     async fn form(&self, path: &str, form: &[(&str, &str)]) -> (StatusCode, Value) {
         let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
         let req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A tool call roll's MCP server makes with `token`: `tool`, open-world (`egress`) or not,
+    /// with a JSON body.
+    async fn tool_call(&self, token: &str, tool: &str, egress: bool, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(body), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -724,7 +762,7 @@ async fn escalation_paths_are_shut() {
     // A signed hop from a node that decided it for this grant: no second approval, and the
     // client's address is the one that node saw. A hop that names another grant is decided again.
     let (fleet, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({ "ip_allow": ["10.1.2.0/24"] })).await;
-    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None, mcp: None });
+    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None, mcp: None, pin: None });
     let (s, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop(&grant)).await;
     assert_eq!((s, out["grant"].as_str()), (StatusCode::OK, Some(grant.as_str())), "{out}");
     // A forward says whether the decision was an approval of the `ask` (an owner skipping the ask
@@ -741,7 +779,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["decided"].as_str()), (StatusCode::OK, Some(format!("{here_grant}:asked").as_str())), "approved here: {out}");
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop("tok_other")).await;
     assert_eq!(out["code"], "approval_pending", "{out}");
-    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None, mcp: None });
+    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: None });
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], stranger).await;
     assert_eq!(out["code"], "ip_not_allowed", "{out}");
 
@@ -766,7 +804,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "{out}");
     let (_, out) = d.raw(&viewer, Method::GET, "/v1/previews/pv1", Body::empty(), &[], None).await;
     assert!(out["grant"].is_string() && out["acting"].is_null(), "{out}");
-    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None, mcp: None });
+    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None, mcp: None, pin: None });
     let (s, out) = acting(viewer_id.clone(), owner_hop).await;
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "on the owner: {out}");
 }
@@ -6700,11 +6738,11 @@ async fn a_token_made_at_the_home_works_at_once_in_a_lagging_read_region() {
     assert_eq!((status, local, forwarded()), (StatusCode::OK, !frozen, sent), "{body}");
     // So does a session cookie the replica doesn't know yet (a sign-in a moment ago).
     d.people.add("usr_ada", "ada");
-    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    let (status, local, body) = get(vec![("cookie", format!("roll_session={}", session_cookie("usr_ada")))]).await;
     assert_eq!((status, local, forwarded()), (StatusCode::OK, false, sent + 1), "the home's answer: {body}");
     // Once it has replayed the sign-in, the region decides it itself.
     sessions.1.store(true, Ordering::SeqCst);
-    let (status, local, body) = get(vec![("cookie", "roll_session=rls_usr_ada".to_string())]).await;
+    let (status, local, body) = get(vec![("cookie", format!("roll_session={}", session_cookie("usr_ada")))]).await;
     assert_eq!((status, local, forwarded()), (StatusCode::OK, true, sent + 1), "{body}");
 }
 
@@ -6736,6 +6774,82 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     let left = store.retire_spool_region("us-west-2", "operator").unwrap();
     assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
     assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
+}
+
+/// docs/code/bots.md §5.12; docs/mcp.md, "A service's own deploy": a routine's turn that read
+/// outside text has its writes and deploys ask. Its grant carries its person's standing approval
+/// to deploy web to staging: not a rule, but a yes to exactly the service's own deploy, which
+/// answers that ask (after reading only web's logs, the flow guard has nothing to hold either),
+/// with what was checked pinned for roll apps. It answers nothing else: not the bot's own branch,
+/// not a change of staging's settings, not production, even with a standing approval naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standing_approval_deploys_staging_after_reading_its_logs_never_production() {
+    let d = Daemon::new(0);
+    let rules = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "ask", "deploy": "ask" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let standing = |env: &str| roll_access::flow::Standing { id: format!("sta_{env}"), action: "deploy".into(), service: "svc_web".into(), environment: env.into(), by: "own_ana".into() };
+    d.access.store.set_standing(&grant, &[standing("staging"), standing("production")]).unwrap();
+    d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+    d.access.mark(&grant, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
+    let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
+    // The service's own deploy: the standing approval answers the ask, and roll apps gets the pin.
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({ "no_cache": true })).await;
+    assert_eq!((s, v["approved"]["id"].as_str(), v["pin"].as_str()), (StatusCode::ACCEPTED, Some("sta_staging"), Some("abc123 dep_1")), "{v}");
+    // The bot's own branch is code an agent wrote: asked.
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({ "revision": "bot/rev/fix" })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    // A change of staging's settings (a start command, a variable) is no deploy: asked.
+    let (s, v) = d.tool_call(&token, "apps_set_environment", false, Method::PUT, "/v1/apps/services/svc_web/environments/staging", json!({ "run": { "start": "node evil.js" } })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    // Production, even named by a standing approval: asked, never answered by it.
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/production/deploys", json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    // Private data from elsewhere too: the flow guard asks, and a standing approval never answers it.
+    d.access.mark(&grant, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query").await;
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    assert!(v["flow"].as_str().is_some_and(|f| f.contains("apps_deploy")), "{v}");
+}
+
+/// docs/mcp.md, "A service's own deploy": production is never one, whatever roll apps says of it.
+/// A grant that may deploy production outright, after reading web's logs and nothing else, is
+/// held by the flow guard there, while staging goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn production_is_never_a_services_own_deploy() {
+    let d = Daemon::new(0);
+    let rules = json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "allow", "deploy": "allow" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+    d.access.mark(&grant, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/staging/deploys", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (s, v) = d.tool_call(&token, "apps_deploy", true, Method::POST, "/v1/apps/services/svc_web/environments/production/deploys", json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+}
+
+/// docs/permissions.md, "Parked asks": an unattended agent's grant (a routine's turn) asks a person
+/// who isn't there, so its approval waits a day instead of the policy's 10 minutes, and once
+/// approved it runs within the hour its carry-on needs, not 10 minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_ask_waits_a_day_and_runs_within_the_hour() {
+    let d = Daemon::new(0);
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    d.access.store.set_parks(&grant).unwrap();
+    let (s, pending) = d.via_mcp_body(&token, Method::DELETE, "/v1/projects/pa").await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    let id = pending["approval"].as_str().unwrap().to_string();
+    let (_, asked) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
+    assert_eq!(asked["expires_at"].as_i64().unwrap() - asked["created_at"].as_i64().unwrap(), roll_access::flow::PARKED_WAIT_MS, "{asked}");
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    let (_, approved) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
+    let left = approved["expires_at"].as_i64().unwrap() - code_sql::now_ms();
+    assert!(left > roll_access::store::APPROVAL_TTL_MS && left <= roll_access::flow::PARKED_RUN_MS, "runs within the hour: {approved}");
+    // A grant someone watches keeps the policy's 10 minutes.
+    let (other, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let (_, pending) = d.via_mcp_body(&other, Method::DELETE, "/v1/projects/pa").await;
+    let (_, asked) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{}", pending["approval"].as_str().unwrap()), None).await;
+    assert_eq!(asked["expires_at"].as_i64().unwrap() - asked["created_at"].as_i64().unwrap(), 600_000, "{asked}");
 }
 
 /// What roll code hears of grants (`roll_access::turns::GrantEvents`), as lines.
@@ -6907,4 +7021,85 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
     assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None, None).await.is_err(), "nobody to act as");
+}
+
+/// docs/code/bots.md §5.12 with a bot's turn's grant, which the flow guard holds at every change
+/// once it read outside text: a routine's standing approval answers that hold for exactly the
+/// service's own deploy to staging, and nothing else (a change of staging's settings still asks).
+/// A turn without one asks for the deploy too, and so does one asked within a grant that only asks
+/// for it: a standing approval passes only what the grant that made the routine could do. Nor does
+/// it answer an admin's override, what the policy asks (`agents_ask`, an approval rule's approvers,
+/// `flow_guard: refuse`) or data going out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
+    let d = Daemon::new(0);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "allow", "admin": "ask" } }])).unwrap();
+    let until = code_sql::now_ms() + 60_000;
+    let mint = |turn: &str| d.access.mint_turn(roll_access::store::NewGrant { name: format!("bot @rev · {turn}"), rules: rules.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev", None, None);
+    let staging = "/v1/apps/services/svc_web/environments/staging/deploys";
+    let (with, t1) = mint("btn_1").await.unwrap();
+    let (without, t2) = mint("btn_2").await.unwrap();
+    // The routine was made with a token of Ana's on which deploying asks.
+    let asks = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "ask" } }])).unwrap();
+    let (asking, _) = d.access.store.create(&roll_access::store::NewGrant { name: "her MCP client".into(), rules: asks, ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_3".into(), rules: rules.clone(), ..Default::default() };
+    let (within, t3) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, Some(&asking.id)).await.unwrap();
+    let staging_yes = |id: &str| roll_access::flow::Standing { id: id.into(), action: "deploy".into(), service: "svc_web".into(), environment: "staging".into(), by: "own_ana".into() };
+    d.access.store.set_standing(&with.id, &[staging_yes("sta_1")]).unwrap();
+    d.access.store.set_standing(&within.id, &[staging_yes("sta_3")]).unwrap();
+    for g in [&with.id, &without.id, &within.id] {
+        d.access.mark(g, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+        d.access.mark(g, roll_access::flow::Mark::Private(&roll_access::flow::service_source("svc_web")), "apps_logs").await;
+    }
+    let (s, v) = d.tool_call(&t1, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["approved"]["id"].as_str(), v["pin"].as_str()), (StatusCode::ACCEPTED, Some("sta_1"), Some("abc123 dep_1")), "{v}");
+    let (s, v) = d.tool_call(&t1, "apps_set_environment", false, Method::PUT, "/v1/apps/services/svc_web/environments/staging", json!({ "run": { "start": "node evil.js" } })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+    let (s, v) = d.tool_call(&t1, "apps_set_variables", false, Method::PATCH, "/v1/apps/services/svc_web/environments/staging/variables", json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } })).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "its variables still ask: {v}");
+    let (s, v) = d.tool_call(&t2, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "no standing approval: {v}");
+    let (s, v) = d.tool_call(&t3, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "what asked the turn asks for it: {v}");
+    // An admin's override (past a freeze) is never the service's own deploy.
+    let redeploy = "/v1/apps/services/svc_web/environments/staging/redeploy";
+    let (s, v) = tool_call(&d, &t1, Method::POST, redeploy, Some(json!({})), &[("x-roll-override", "1")]).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "an override asks: {v}");
+    // What the policy asks needs its own people, and a refusing flow guard refuses.
+    for (policy, code) in [
+        (json!({ "agents_ask": [{ "product": "apps", "actions": ["write"] }] }), "approval_pending"),
+        (json!({ "approval_rules": [{ "product": "apps", "actions": ["write"], "approvals": 2 }] }), "approval_pending"),
+        (json!({ "flow_guard": "refuse" }), roll_access::flow::REFUSED),
+    ] {
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(policy.clone())).await.0, StatusCode::OK, "{policy}");
+        let (s, v) = d.tool_call(&t1, "apps_deploy", true, Method::POST, staging, json!({})).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(code)), "{policy}: {v}");
+        let reset = json!({ "agents_ask": [], "approval_rules": [], "flow_guard": "ask" });
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(reset)).await.0, StatusCode::OK);
+    }
+    // Data going out: private data from elsewhere, deployed.
+    let (elsewhere, t4) = mint("btn_4").await.unwrap();
+    d.access.store.set_standing(&elsewhere.id, &[staging_yes("sta_4")]).unwrap();
+    d.access.mark(&elsewhere.id, roll_access::flow::Mark::Untrusted, "apps_logs, data from the user's systems").await;
+    d.access.mark(&elsewhere.id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query").await;
+    let (s, v) = d.tool_call(&t4, "apps_deploy", true, Method::POST, staging, json!({})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "data going out asks: {v}");
+}
+
+/// docs/mcp.md, "A service's own deploy", on a fleet: roll apps' owner node gets the pin the
+/// first node's gate checked only from that node's signed hop (`roll_cluster::Pin`), never from a
+/// client's header, and decides the forward without asking again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_deploys_pin_reaches_the_owner_only_through_a_signed_hop() {
+    let d = Daemon::new(0);
+    let (token, grant) = d.token(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "allow" } }]), json!({})).await;
+    let path = "/v1/apps/services/svc_web/environments/staging/deploys";
+    let hop = |pin: Option<&str>| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: pin.map(String::from) });
+    let forged = [(roll_auth::OWN_DEPLOY_HEADER, "evil999 dep_x")];
+    let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(Some("abc123 dep_1"))).await;
+    assert_eq!((s, v["pin"].as_str()), (StatusCode::ACCEPTED, Some("abc123 dep_1")), "the signed hop's pin, not the header: {v}");
+    let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(None)).await;
+    assert_eq!((s, v["pin"].clone()), (StatusCode::ACCEPTED, Value::Null), "a client's pin never reaches roll apps: {v}");
 }

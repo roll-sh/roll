@@ -13,8 +13,7 @@ pub mod agg_scripts;
 mod target;
 
 pub use target::Target;
-use target::loopback_targets;
-pub use target::check_loopbacks;
+pub use target::{check_loopbacks, reader_targets};
 pub mod aggregate_metric;
 pub mod aggs;
 pub mod computed_sort;
@@ -4552,7 +4551,7 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
             return Err(EsError::action_request_validation(&errs));
         }
         // OpenSearch leaves the shards outside a slice out of the request.
-        let targets = crate::opensearch::slice_targets(ctx, &req, shard_targets(ctx.cluster, &st, &req)?);
+        let targets = crate::opensearch::slice_targets(ctx, &req, reader_targets(ctx, &st, &req)?);
         drop(st);
         let total = targets.len();
         // Elasticsearch pre-filters scrolls like any search; skipped shards get no scroll
@@ -4589,7 +4588,7 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
             crate::meta::resolve::reject_remote(&req.indices)?;
             shard_targets(ctx.cluster, &st, &req)?
         }
-        Some(plan) => ccs_targets(ctx, &st, &req, plan)?,
+        Some(plan) => target::planned_targets(ctx, &st, &req, plan)?,
     };
     drop(st);
     let total = targets.len();
@@ -4621,25 +4620,6 @@ pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
         let mrt = ctx.query("ccs_minimize_roundtrips").is_none_or(|v| v != "false");
         ctx.cluster.ccs.record(plan, out.took_ms, out.failures.is_empty(), mrt);
         out.clusters = Some(crate::remote::clusters_for(ctx.cluster.dialect, clusters_section(plan, &per_cluster, &out)));
-    }
-    Ok(out)
-}
-
-/// The shards a cross-cluster search runs on: the local expressions' and, for each loopback
-/// remote, its expressions' shards, shown as `alias:index` ([`Target::cluster`]). A loopback's
-/// expressions are authorized here, on the state they are planned and resolved with
-/// ([`crate::xpack::security::authorize_loopback`]), so a remote that became a loopback after
-/// the request's own check is checked too.
-fn ccs_targets(ctx: &Ctx, st: &ClusterState, req: &SearchRequest, plan: &crate::remote::Plan) -> EsResult<Vec<Target>> {
-    let cluster = ctx.cluster;
-    let mut out = Vec::new();
-    if let Some(local) = &plan.local {
-        let mut r = req.clone();
-        r.indices = local.clone();
-        out.extend(shard_targets(cluster, st, &r)?);
-    }
-    for (alias, exprs) in &plan.remote {
-        out.extend(loopback_targets(ctx, st, req, alias, exprs)?);
     }
     Ok(out)
 }
@@ -5180,7 +5160,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
         req.source.min_score = Some(v as f32);
     }
     let st = ctx.state();
-    let targets = shard_targets(ctx.cluster, &st, &req)?;
+    let targets = reader_targets(ctx, &st, &req)?;
     let mut total = 0u64;
     let mut failures = Vec::new();
     let mut terminated_early = false;

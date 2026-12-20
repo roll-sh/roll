@@ -20,7 +20,7 @@ impl SandboxBackend for Instances {
         HourlyCost::default()
     }
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
-        self.0.lock().entry(spec.id.clone()).or_insert((BackendState::Running, spec.env.clone(), self.image().unwrap().into()));
+        self.0.lock().entry(spec.id.clone()).or_insert((BackendState::Running, spec.env.clone(), self.image().unwrap()));
         Ok(spec.id.clone())
     }
     async fn tagged(&self) -> Result<Vec<Tagged>, BackendError> {
@@ -29,12 +29,12 @@ impl SandboxBackend for Instances {
     async fn status(&self, id: &str) -> Result<BackendState, BackendError> {
         Ok(self.0.lock().get(id).map_or(BackendState::Gone, |i| i.0.clone()))
     }
-    fn image(&self) -> Option<&str> {
+    fn image(&self) -> Option<String> {
         Some(match self.1.load(Ordering::Relaxed) {
             0 => "image-v1",
             1 => "image-v2",
             _ => "image-v3",
-        })
+        }.into())
     }
     async fn inspect(&self, id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
         Ok(match self.0.lock().get(id) {
@@ -43,7 +43,7 @@ impl SandboxBackend for Instances {
         })
     }
     async fn update_image(&self, id: &str, _: &SandboxSpec, _: bool) -> Result<BackendImage, BackendError> {
-        let name = self.image().unwrap().to_string();
+        let name = self.image().unwrap();
         self.0.lock().get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?.2 = name.clone();
         Ok(BackendImage { name, pending: false })
     }

@@ -158,7 +158,35 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
         r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
-        r.in_projects_fn("apps-transfer-sides", move |tid: &str| apps.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        let a = apps.clone();
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        // The flow guard's (roll_access::flow, "A service's own deploy"), and what a routine's
+        // standing approval answers: `<head sha> <live deployment>`, the pin roll apps checks
+        // again, for `<service>/<env>` when a deploy of the environment's own branch puts only
+        // what people put there live: roll apps says the environment qualifies (not a preview,
+        // production, approvals or tags; settings as what's live went live with), it follows its
+        // repo's default branch, and roll itself landed that head (a host's push isn't). Anything
+        // it can't read isn't. (A blocking thread: the gate resolves off the runtime.)
+        let code = p.code.cloned();
+        let rt = tokio::runtime::Handle::current();
+        r.by_fn("apps-own-deploy", move |key: &str| {
+            let (service, env) = key.split_once('/')?;
+            let code = code.as_ref()?;
+            let state = match rt.block_on(apps.own_deploy_state(service, env)) {
+                Ok(s) => s,
+                Err(why) => {
+                    tracing::debug!(service, env, why, "not a service's own deploy");
+                    return None;
+                }
+            };
+            match code.roll_landed_head(&state.repo, state.branch.as_deref()) {
+                Ok(sha) => Some(format!("{sha} {}", state.active)),
+                Err(why) => {
+                    tracing::debug!(service, env, why, "not a service's own deploy");
+                    None
+                }
+            }
+        });
     }
     r
 }

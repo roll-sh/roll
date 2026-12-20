@@ -36,6 +36,7 @@ pub(crate) const KINDS: &[Kind] = &[
     Kind { name: "gateway", table: "gateways", id: "id", maker: "created_by", what: "gateway", remove: "delete it (DELETE …/gateways/{id})" },
     Kind { name: "acme_binding", table: "acme_bindings", id: "id", maker: "created_by", what: "ACME binding", remove: "revoke it" },
     Kind { name: "est_binding", table: "est_bindings", id: "id", maker: "created_by", what: "EST binding", remove: "revoke it" },
+    Kind { name: "est_proxy", table: "est_proxies", id: "id", maker: "created_by", what: "EST TLS proxy", remove: "remove it" },
     Kind { name: "identity", table: "identities", id: "id", maker: "created_by", what: "workload identity", remove: "delete it (DELETE …/identities/{id})" },
     Kind { name: "backup_schedule", table: "backup_schedules", id: "project_id", maker: "created_by", what: "backup schedule", remove: "delete it (DELETE …/backup/schedule)" },
     Kind { name: "placeholder", table: "placeholders", id: "id", maker: "issued_by", what: "placeholder", remove: "revoke it" },
