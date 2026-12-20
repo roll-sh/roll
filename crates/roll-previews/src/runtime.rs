@@ -1228,8 +1228,11 @@ impl Runtime {
     /// ([`code_preview::Can::closed_egress`]) such code is refused, said once in the preview's
     /// activity (`what`: the service, or a command of its project's): it never runs open
     /// instead. The engine refuses the same rules before it gets here (`Engine::refuse_unkept`);
-    /// this is what holds whoever asks.
-    async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+    /// this is what holds whoever asks. A shut-in job's (`shut_in`: a run on a copy that acts,
+    /// [`crate::shut_in`]) on the fleet is a network of its own
+    /// ([`fleet_egress::shut_in_network`]), the name its task is tagged with, so the nodes' proxy
+    /// gives it no host and no key of its preview's.
+    async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule, shut_in: bool) -> anyhow::Result<Option<code_preview::isolation::Network>> {
         let closed = egress == crate::settings::EgressRule::Roll;
         let down = self.fleet_egress_down.lock().clone().filter(|_| closed && self.iso.name() != "docker");
         if let Some(down) = down {
@@ -1246,6 +1249,9 @@ impl Runtime {
             }
             anyhow::bail!("{why}");
         }
+        if shut_in && self.iso.name() != "docker" {
+            return self.network(&fleet_egress::shut_in_network(preview), closed).await;
+        }
         self.network(preview, closed).await
     }
 
@@ -1254,6 +1260,9 @@ impl Runtime {
     async fn start_job(&self, preview: &str, service: &str, live: &Live) -> anyhow::Result<(Target, Job)> {
         let engine = self.engine()?;
         let (t, env) = engine.env(preview, service).await?;
+        // A run on a copy that acts (a replay's, a flows run's): held to roll's products with no
+        // host of its preview's ([`crate::engine`]'s env), on the fleet a network of its own.
+        let shut_in = service.split_once('@').is_some_and(|(_, tag)| crate::shut_in(tag));
         *live.sleep_after.lock() = t.sleep_after;
         live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
         let name = container_name(&t.host);
@@ -1287,7 +1296,7 @@ impl Runtime {
             // The preview's own network, whatever its project's egress: with no route out when
             // the project limits what its previews' code reaches, or no start at all where this
             // runtime closes none.
-            network: self.closed_network(preview, service, t.egress).await?,
+            network: self.closed_network(preview, service, t.egress, shut_in).await?,
             hardened: false,
             disk_bytes: Some(self.cfg.service_disk_max_bytes).filter(|b| *b > 0),
             keep: false,
@@ -1296,24 +1305,33 @@ impl Runtime {
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
         let mut job = job;
+        self.egress_way_out(preview, shut_in, &t.egress_hosts, &mut job).await?;
+        Ok((t, job))
+    }
+
+    /// A service's job's way out of its closed network ([`Self::start_job`]): its preview's
+    /// egress proxy for the listed `hosts`, and the interception's CA to trust. A shut-in job
+    /// has none listed (the engine's env) and leaves its preview's proxy as it is: on Docker it
+    /// shares its preview's network, whose own services still reach their hosts through it.
+    async fn egress_way_out(&self, preview: &str, shut_in: bool, hosts: &[String], job: &mut code_preview::isolation::Job) -> anyhow::Result<()> {
         // No hosts listed (any more): no proxy left on the network with an old list.
         let closed = job.network.clone().filter(|n| n.closed);
         let closed = closed.as_ref();
         let docker = self.iso.name() == "docker";
-        if docker && closed.is_some() && t.egress_hosts.is_empty() {
+        if docker && closed.is_some() && hosts.is_empty() && !shut_in {
             self.drop_egress_proxy(preview).await;
         }
         // On the fleet the proxy is the nodes' own ([`fleet_egress`]) and the isolation tells
         // the job of it: only the interception's certificate is the preview's to trust.
-        if !docker && closed.is_some() && !t.egress_hosts.is_empty() {
-            self.fleet_trust_intercept_ca(preview, &mut job).await;
+        if !docker && closed.is_some() && !hosts.is_empty() {
+            self.fleet_trust_intercept_ca(preview, job).await;
         }
-        if let Some(n) = closed.cloned().filter(|_| docker && !t.egress_hosts.is_empty()) {
-            self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
-            self.trust_intercept_ca(preview, &mut job);
+        if let Some(n) = closed.cloned().filter(|_| docker && !hosts.is_empty()) {
+            self.egress_proxy(preview, &n.name, hosts).await?;
+            self.trust_intercept_ca(preview, job);
             job.env.extend(egress_proxy_env());
         }
-        Ok((t, job))
+        Ok(())
     }
 
     /// The build a start of `service` runs from: the preview's own, or, for a service whose repo
@@ -4900,7 +4918,7 @@ impl Runtime {
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
-        let network = self.closed_network(&job.preview, "its command", job.egress).await?;
+        let network = self.closed_network(&job.preview, "its command", job.egress, false).await?;
         // On the fleet the isolation tells it of the nodes' proxy ([`fleet_egress`]).
         if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty() && self.iso.name() == "docker") {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
@@ -6085,6 +6103,58 @@ mod tests {
         assert_eq!(nets, wanted, "its preview's network and the way out, not `bridge`");
         assert!(sysctls.contains("\"net.ipv4.ip_forward\":\"0\""), "{sysctls}");
         assert!(docker(&["inspect", "-f", "{{.Name}}", &egress_name(&preview)]).await.is_err() && docker(&["network", "inspect", "-f", "{{.Name}}", &net.name]).await.is_err(), "gone with the preview");
+    }
+
+    /// A shut-in job on Docker (a replay's run on a copy: no host listed) shares its preview's
+    /// closed network and leaves the preview's egress proxy as it is, so the preview's own
+    /// services keep their listed hosts; one of the preview's own with none listed any more takes
+    /// it away. Needs Docker and the proxy's image; skipped without.
+    #[tokio::test]
+    async fn a_copys_start_on_docker_leaves_its_previews_egress_proxy() {
+        use code_preview::docker::docker;
+        if docker(&["image", "inspect", "-f", "ok", super::SCREENSHOT_IMAGE]).await.is_err() {
+            eprintln!("no Docker or {} here: skipped", super::SCREENSHOT_IMAGE);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let rt = Runtime::new(RuntimeConfig::default(), Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let preview = format!("pv_roll-test-cp{}", &crate::store::new_token()[..10]);
+        let net = code_preview::docker::preview_network(&preview, super::NETWORKS, true).await.unwrap();
+        let job = |name: &str| code_preview::isolation::Job {
+            kind: code_preview::isolation::Kind::Preview,
+            name: name.into(),
+            image: "node:22".into(),
+            run: String::new(),
+            env: Vec::new(),
+            memory_mb: 256,
+            cpus: 1.0,
+            port: Some(3000),
+            change: Some(preview.clone()),
+            deadline: Duration::from_secs(60),
+            cache: None,
+            network: Some(net.clone()),
+            hardened: false,
+            disk_bytes: None,
+            keep: false,
+            own_image: false,
+        };
+        let proxy_name = egress_name(&preview);
+        let running = ["inspect", "-f", "{{.State.Running}}", proxy_name.as_str()];
+        let made = rt.egress_proxy(&preview, &net.name, &["api.stripe.com".to_string()]).await;
+        let mut copy = job("copy");
+        let copys = rt.egress_way_out(&preview, true, &[], &mut copy).await;
+        let after_copy = docker(&running).await;
+        let mut own = job("own");
+        let owns = rt.egress_way_out(&preview, false, &[], &mut own).await;
+        let after_own = docker(&running).await;
+        rt.drop_network(&preview).await;
+        made.unwrap();
+        copys.unwrap();
+        owns.unwrap();
+        assert_eq!(after_copy.ok().as_deref().map(str::trim), Some("true"), "the copy's start leaves the preview's proxy");
+        assert!(!copy.env.iter().any(|(k, _)| k.eq_ignore_ascii_case("https_proxy")), "and isn't told of it: {:?}", copy.env);
+        assert!(after_own.is_err(), "a list emptied for the preview's own takes it away");
     }
 
     use super::*;

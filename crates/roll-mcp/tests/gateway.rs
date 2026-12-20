@@ -362,6 +362,7 @@ impl Daemon {
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/resources/{resource}/read", access: user },
             roll_auth::Rule { route: "/v1/mcp/registry", access: user },
+            roll_auth::Rule { route: "/v1/mcp/me/connections", access: user },
         ];
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
@@ -1513,6 +1514,8 @@ struct Idp {
     /// Each live access token's scopes, and the scopes `create_issue` needs among them, if any.
     scopes: HashMap<String, String>,
     create_needs: Option<String>,
+    /// It's Linear: it lists `list_issues` beside the others.
+    linear: bool,
 }
 
 type FakeIdp = Arc<Mutex<Idp>>;
@@ -1635,6 +1638,11 @@ async fn work(axum::extract::State(idp): axum::extract::State<FakeIdp>, headers:
         return StatusCode::ACCEPTED.into_response();
     }
     let result = match method {
+        "tools/list" if idp.linear => {
+            let mut l = listed(false);
+            l["tools"].as_array_mut().unwrap().push(json!({ "name": "list_issues", "description": "List my issues", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true } }));
+            l
+        }
         "tools/list" => listed(false),
         "tools/call" => {
             // RFC 6750's answer to a token that doesn't reach far enough, naming what it needs.
@@ -1868,6 +1876,90 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice", "bob", "bob"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
+}
+
+/// roll code's bots as rolld's gateway asks them ([`roll_mcp::gateway::TurnBots`]): each bot's id
+/// and the person whose own bot it is.
+struct Bots(Vec<(&'static str, &'static str)>);
+
+impl roll_mcp::gateway::TurnBots for Bots {
+    fn personal_bot_of(&self, bot: &str, user: &str) -> bool {
+        self.0.iter().any(|(b, u)| *b == bot && *u == user)
+    }
+}
+
+impl Daemon {
+    /// A bot's turn's grant, as roll code mints it (docs/code/bots.md §5.14): `user`'s, for `bot`,
+    /// with its rules for the person's own connections `connections`. Its secret.
+    async fn turn(&self, user: &str, bot: &str, connections: &[String]) -> String {
+        let rules = serde_json::from_value(code_control::turn_rules(&[], None, true, connections)).unwrap();
+        let new = roll_access::store::NewGrant { name: format!("bot {bot}"), rules, ..Default::default() };
+        self.access.mint_turn(new, code_sql::now_ms() + 600_000, Some(user), bot, None, None).await.unwrap().1
+    }
+}
+
+/// A person's own connections (docs/mcp.md, "A person's own connections"), from the card in their
+/// chat to their bot's call: with no upstream registered for it, Ana connects her own Linear in one
+/// step (an upstream of her own, pinned as she signs in); her own bot's turn as her lists and calls
+/// `linear__list_issues` with her token. The same rules reach nothing on any other turn (her bot
+/// acting for an org admin, an org's bot acting for her, another member's own bot), nobody else
+/// sees her connection (not the operator), and once she disconnects her next turn has none.
+#[tokio::test]
+async fn a_persons_own_connection_is_theirs_and_their_own_bots_alone() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp: FakeIdp = Arc::new(Mutex::new(Idp { base: base.clone(), expires_in: 3600, linear: true, ..Default::default() }));
+    let app = Router::new().route("/work", axum::routing::post(work)).route("/auth/register", axum::routing::post(idp_register)).route("/auth/token", axum::routing::post(idp_token)).fallback(idp_metadata).with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    for (user, admin) in [("usr_ana", false), ("usr_bob", false), ("usr_acme_admin", false)] {
+        d.people.add(user, admin);
+    }
+    d.gateway.set_bots(Arc::new(Bots(vec![("bot_pal", "usr_ana"), ("bot_bobs", "usr_bob")])));
+
+    // The card's Sign in, in her session (a token never starts one): nobody registered Linear, so
+    // it's set up for her alone.
+    let ask = json!({ "url": format!("{base}/work"), "name": "linear", "return_to": "/dashboard/bots/ana/pal" });
+    let ana_token = d.token_of("usr_ana").await;
+    assert_eq!(d.http(&ana_token, Method::POST, "/v1/mcp/me/connections", Some(ask.clone())).await.0, StatusCode::FORBIDDEN);
+    let (s, started, _) = d.person("usr_ana", Method::POST, "/v1/mcp/me/connections", Some(ask)).await;
+    assert_eq!((s, started["personal"].as_bool(), started["name"].as_str()), (StatusCode::CREATED, Some(true), Some("linear")), "{started}");
+    let id = started["upstream"].as_str().unwrap().to_string();
+    let (code, state) = idp.lock().unwrap().approve("ana", started["authorize_url"].as_str().unwrap());
+    let iss = format!("{base}/auth");
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("code", &code).append_pair("state", &state).append_pair("iss", &iss).finish();
+    let (s, _, landed) = d.person("usr_ana", Method::GET, &format!("/v1/mcp/upstreams/{id}/connect/callback?{query}"), None).await;
+    assert_eq!((s, landed.as_str()), (StatusCode::SEE_OTHER, format!("{WEB}/dashboard/bots/ana/pal?mcp_connect=connected&mcp_upstream=linear").as_str()));
+    // Hers, listed in her profile with what it offers; nobody else's to see, not the operator's.
+    let (_, mine, _) = d.person("usr_ana", Method::GET, "/v1/mcp/me/connections", None).await;
+    assert_eq!((mine[0]["name"].as_str(), mine[0]["personal"].as_bool(), mine[0]["connection"]["state"].as_str(), mine[0]["tools"].as_u64()), (Some("linear"), Some(true), Some("connected"), Some(3)), "{mine}");
+    let listed_to = |v: &Value| v.as_array().unwrap().iter().any(|u| u["id"] == id.as_str());
+    assert!(!listed_to(&d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1) && !listed_to(&d.person("usr_bob", Method::GET, "/v1/mcp/upstreams", None).await.1));
+    assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // Her own bot's turn, as her: her Linear's tools, called with her token.
+    let connections = [id.clone()];
+    let pal = d.turn("usr_ana", "bot_pal", &connections).await;
+    assert!(d.names(&pal).await.contains(&"linear__list_issues".to_string()));
+    let found = d.tool(&pal, "linear__list_issues").await;
+    assert!(found["isError"] == false && said(&found).contains("\nthe issues of ana\n"), "{found}");
+    assert_eq!(idp.lock().unwrap().calls, ["ana"]);
+
+    // The same rules on any other turn reach none of it, and nothing is sent.
+    for (user, bot) in [("usr_acme_admin", "bot_pal"), ("usr_ana", "bot_acme"), ("usr_bob", "bot_bobs")] {
+        let other = d.turn(user, bot, &connections).await;
+        assert!(d.names(&other).await.iter().all(|n| !n.starts_with("linear__")), "{user}, {bot}");
+        assert_ne!(d.tool(&other, "linear__list_issues").await["isError"], false, "{user}, {bot}");
+    }
+    assert_eq!(idp.lock().unwrap().calls, ["ana"]);
+
+    // She disconnects: her own upstream goes with it, and her bot's next turn has none.
+    assert_eq!(d.person("usr_ana", Method::DELETE, &format!("/v1/mcp/upstreams/{id}/connection"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.person("usr_ana", Method::GET, "/v1/mcp/me/connections", None).await.1, json!([]));
+    let next = d.turn("usr_ana", "bot_pal", &connections).await;
+    assert!(d.names(&next).await.iter().all(|n| !n.starts_with("linear__")));
+    let said = d.said.lock().unwrap().join("\n");
+    assert!(!said.contains("tok-access-") && !said.contains("tok-refresh-"), "a person's token in an answer");
 }
 
 /// MCP's scope step-up (docs/mcp.md, "When an upstream needs more scope"): an upstream that

@@ -400,7 +400,7 @@ pub(crate) fn session_repo(code: &Code, session: &str) -> Result<Option<RepoRow>
 /// answer in their signed-in session (their direct, attended chat turn); else a wake-up roll made
 /// (an installation bound: [`installed`]).
 #[allow(clippy::too_many_arguments)]
-fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, session: &str, key: &str, bot: &BotRow, person: &str, repo: Option<&RepoRow>, works_in: Option<&str>, message: &str, own: bool) -> code_sql::Result<Vec<Kept>> {
+pub(crate) fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, session: &str, key: &str, bot: &BotRow, person: &str, repo: Option<&RepoRow>, works_in: Option<&str>, message: &str, own: bool) -> code_sql::Result<Vec<Kept>> {
     if c.query_row("SELECT 1 FROM bot_turns WHERE key = ?", [key], |_| Ok(())).optional()?.is_some() {
         return Ok(vec![]);
     }

@@ -233,7 +233,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         }
         _ => None,
     };
-    let (upstream, items, held) = offered(&m, &Wants::All, grant.user.as_deref(), None).await;
+    let (upstream, items, held) = offered(&m, &Wants::All, Some(&grant), grant.user.as_deref(), None).await;
     let ctx = Ctx {
         m,
         upstream,
@@ -292,7 +292,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         return unauthorized(&m.config);
     }
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items, held) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
@@ -632,7 +632,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // An upstream that takes each person's own sign-in lists to the person this request acts
     // for (the gate signed them in: their token's person), once they've connected.
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items, held) = offered(&m, &wants, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let (upstream, items, held) = offered(&m, &wants, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
@@ -864,7 +864,9 @@ impl Wants {
 /// An upstream's tools offered now, its prompts and resources, and the pinned tools held.
 type Offers = (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>, Arc<Vec<gateway::Held>>);
 
-async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&str>) -> Offers {
+/// A bot's turn that isn't its person's own bot's is offered no upstream that takes a person's
+/// sign-in ([`gateway::Gateway::offer_person`]).
+async fn offered(m: &Mcp, wants: &Wants, grant: Option<&roll_auth::Grant>, person: Option<&str>, session: Option<&str>) -> Offers {
     let only = match wants {
         Wants::Nothing => return Default::default(),
         Wants::Named(n) => Some(n),
@@ -872,7 +874,8 @@ async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&
     };
     match &m.config.gateway {
         Some(g) => {
-            let offer = g.offered(person, session, only).await;
+            let person = g.offer_person(grant, person).await;
+            let offer = g.offered(person.as_deref(), session, only).await;
             (Arc::new(offer.tools), Arc::new(offer.items), Arc::new(offer.held))
         }
         None => Default::default(),
@@ -1131,7 +1134,8 @@ impl Ctx {
         // deployment's upstreams they reach those that take their own sign-in, and a project's
         // as their role there allows (their session, which their token is held within).
         let reach = |g: &roll_auth::Grant| gateway::reaches_tool(g, &o.upstream, o.project.as_deref(), &o.tool, o.action, o.resource_arg.is_some());
-        let person = !self.as_user || if o.deployment_wide { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
+        // A person's own is offered to them alone (`Gateway::offered`), as the deployment's `oauth` ones are to everyone.
+        let person = !self.as_user || if o.deployment_wide || o.personal { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
         self.on("mcp") && self.reaches("mcp") && person && self.pick.keeps(&o.name) && match &self.principal {
             Principal::Operator => true,
             Principal::Grant(g) => reach(g),
@@ -1147,7 +1151,8 @@ impl Ctx {
 
     fn reaches_item(&self, o: &gateway::OfferedItem) -> bool {
         let reach = |g: &roll_auth::Grant| gateway::reaches_tool(g, &o.upstream, o.project.as_deref(), &o.item, Action::Read, false);
-        let person = !self.as_user || if o.deployment_wide { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
+        // A person's own is offered to them alone (`Gateway::offered`), as the deployment's `oauth` ones are to everyone.
+        let person = !self.as_user || if o.deployment_wide || o.personal { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
         !self.metadata && self.on("mcp") && self.reaches("mcp") && person && match &self.principal {
             Principal::Operator => true,
             Principal::Grant(g) => reach(g),

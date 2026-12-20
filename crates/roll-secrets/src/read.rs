@@ -2912,7 +2912,6 @@ impl<'a> Resolver<'a> {
             return Err(Error::Db(code_sql::Error::ReadOnly("a read of a live link or a dynamic credential goes to the home region".into())));
         }
         self.s.note_read(self.project, &self.read, self.caller);
-        self.s.flush_lasting_uses();
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {
             return Ok(BTreeMap::new());

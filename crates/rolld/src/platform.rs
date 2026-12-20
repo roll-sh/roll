@@ -169,6 +169,20 @@ impl code_control::Platform for BotPlatform {
         self.workspace.get(Scope::All, id).ok().map(|p| p.owner)
     }
 
+    fn connections(&self, account: &str) -> Vec<(String, String)> {
+        match self.access.connected_for_bots(account) {
+            Ok(ups) => ups.into_iter().map(|u| (u.id, u.name)).collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading a person's own connections for their bot's turn");
+                Vec::new()
+            }
+        }
+    }
+
+    fn connected(&self, account: &str, name: &str) -> bool {
+        self.access.connected_for_bots(account).is_ok_and(|ups| ups.iter().any(|u| u.name == name))
+    }
+
     fn namespace_of(&self, owner_id: &str) -> Option<String> {
         if let Some(user) = self.accounts.user_of_code_owner(owner_id).ok().flatten() {
             return Some(user);
@@ -181,6 +195,16 @@ impl code_control::Platform for BotPlatform {
             true => self.workspace.org(Scope::All, namespace).ok()?.code_owner,
             false => self.accounts.code_owner_id(namespace).ok().flatten(),
         }
+    }
+}
+
+/// roll code's bots, for the MCP gateway: whether a turn's bot is its person's own, asked on every
+/// call that would use their sign-in.
+pub struct GatewayBots(pub Weak<code_control::Code>);
+
+impl roll_mcp::gateway::TurnBots for GatewayBots {
+    fn personal_bot_of(&self, bot: &str, user: &str) -> bool {
+        self.0.upgrade().is_some_and(|c| c.personal_bot_of(bot, user))
     }
 }
 

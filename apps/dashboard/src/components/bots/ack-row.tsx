@@ -2,6 +2,7 @@ import { Link } from "@/components/link";
 import type { Comment, SessionView, Turn } from "@/lib/bots-api";
 import { ackText, displayState, live } from "@/lib/bot-state";
 import { BotAvatar } from "./bot-avatar";
+import { ViaBot } from "./bot-chip";
 import { Clock } from "./clock";
 
 /**
@@ -32,6 +33,14 @@ export function turnFor(comment: Pick<Comment, "created_at">, ack: Pick<Comment[
  * request (or at once from the page, before the API answers). It links to the bot's own comment.
  */
 export function AckRow({ comment, ack, sessions, now }: { comment: Comment; ack: Comment["acks"][number]; sessions: readonly SessionView[]; now: number }) {
+  // A person's own bot in an org (§4.7): who it works for, and nothing to open.
+  if (ack.via)
+    return (
+      <li className="bot-arrive flex min-w-0 items-center gap-2 text-[12.5px]">
+        <ViaBot via={ack.via} />
+        <span className="text-subtle">· took it</span>
+      </li>
+    );
   const found = turnFor(comment, ack, sessions);
   const own = found ? { turns: [found.turn], requests: found.session.requests.filter((r) => r.turn === found.turn.id || !r.turn), live: found.session.live, logs: found.session.logs } : null;
   // Not found a while after the comment: the session isn't readable here; say it was taken, no clock.

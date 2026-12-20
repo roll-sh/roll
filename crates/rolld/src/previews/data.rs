@@ -555,15 +555,17 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
         _ => Takes::Nothing,
     };
     let carries = c["carries"].as_array().into_iter().flatten().filter_map(s).collect();
-    Some(roll_previews::mask::Column { path: s(&c["path"])?, r#type: s(&c["type"]), not_null: c["not_null"] == true, unique: c["unique"] == true, takes, carries })
+    Some(roll_previews::mask::Column { path: s(&c["path"])?, r#type: s(&c["type"]), not_null: c["not_null"] == true, unique: c["unique"] == true, takes, carries, dotted: c["dotted"] == true })
 }
 
 /// The user's tables' columns (a partitioned table's, not each partition's), one JSON object
-/// each (`{path, type, not_null, unique, takes}`), for mask suggestions: what a mask may write
-/// into each without failing (`roll_previews::mask::Takes`). A name with a dot in it can't be
-/// named by a mask (`schema.table.column`), and a generated or `GENERATED ALWAYS` identity column
-/// can't be written, so they're left out. What holds a column is read across its table's
-/// partitions (by name):
+/// each (`{path, type, not_null, unique, takes, dotted}`), for mask suggestions and what's masked
+/// by default: what a mask may write into each without failing (`roll_previews::mask::Takes`). A
+/// name with a dot in it can't be named by a mask (`schema.table.column`): such a column is
+/// `dotted`, its path's dots in a name as `_` (`roll_previews::mask::Column::dotted`), never left
+/// out, so one that looks like people's data fails what's masked by default closed. A generated
+/// or `GENERATED ALWAYS` identity column can't be written, so it's left out. What holds a column
+/// is read across its table's partitions (by name):
 /// - `none` (nothing): a CHECK, an exclusion constraint, a unique index's expression or
 ///   predicate, a partition key, a domain with constraints; and a key that a foreign key `ON
 ///   UPDATE SET NULL` or `SET DEFAULT` points at, or one whose referencing column wouldn't take
@@ -603,7 +605,8 @@ held (rel, k, how) AS (
 hows AS (
   SELECT tree.top, ca.attname, array_agg(held.how) AS hows FROM tree JOIN held ON held.rel = tree.rel
     JOIN pg_attribute ca ON ca.attrelid = held.rel AND ca.attnum = held.k GROUP BY 1, 2)
-SELECT json_build_object('path', tbl.nspname || '.' || tbl.relname || '.' || a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+SELECT json_build_object('path', replace(tbl.nspname, '.', '_') || '.' || replace(tbl.relname, '.', '_') || '.' || replace(a.attname, '.', '_'),
+       'dotted', strpos(tbl.nspname || tbl.relname || a.attname, '.') > 0, 'type', format_type(a.atttypid, a.atttypmod),
        'not_null', a.attnotnull OR 'nnd' = ANY (h.hows), 'unique', coalesce(h.hows && ARRAY['unique', 'nnd'], false),
        'takes', CASE WHEN 'none' = ANY (h.hows) OR t.typtype = 'd' AND (t.typnotnull OR EXISTS (SELECT 1 FROM pg_constraint d WHERE d.contypid = t.oid)) THEN 'nothing'
                      WHEN 'null' = ANY (h.hows) OR t.typcategory = 'A' OR t.typtype <> 'b' THEN 'null' ELSE 'any' END,
@@ -614,7 +617,6 @@ SELECT json_build_object('path', tbl.nspname || '.' || tbl.relname || '.' || a.a
   FROM tbl JOIN pg_attribute a ON a.attrelid = tbl.oid JOIN pg_type t ON t.oid = a.atttypid
   LEFT JOIN hows h ON h.top = tbl.oid AND h.attname = a.attname
  WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity <> 'a'
-   AND strpos(tbl.nspname || tbl.relname || a.attname, '.') = 0
  ORDER BY tbl.nspname, tbl.relname, a.attnum"
 );
 
@@ -2333,15 +2335,21 @@ mod tests {
                ('ann@corp.example', '123-45-6789', '123456789', '{555}', '{555}', '[1990-01-01,1990-01-02)', 'Ann', 'Lee', '12345', 1, '555', '1990-01-01'),
                ('bob@corp.example', '987-65-4321', NULL, '{}', NULL, NULL, 'Bob', 'Ray', NULL, 2, NULL, '1980-02-02');
              INSERT INTO contacts VALUES (1, 'ann@corp.example', 1, NULL), (2, NULL, 2, '07700');
-             INSERT INTO visits VALUES (1, '10.0.0.1', '2001-01-01', '1 Main St'), (2, '10.0.0.2', '2002-01-01', NULL);",
+             INSERT INTO visits VALUES (1, '10.0.0.1', '2001-01-01', '1 Main St'), (2, '10.0.0.2', '2002-01-01', NULL);
+             CREATE TABLE \"crm.people\" (id int, email text);
+             CREATE TABLE notes (id int, \"contact.email\" text);",
         )
         .await
         .unwrap();
 
         let rows = pg.simple_query(&super::columns_sql(1000)).await.unwrap();
         let columns: Vec<_> = rows.iter().filter_map(|m| if let tokio_postgres::SimpleQueryMessage::Row(r) = m { super::column(r.get(0)?) } else { None }).collect();
+        // A name with a dot no rule can name: read, said dotted (its dots as `_`), never left out.
+        let dotted: Vec<&str> = columns.iter().filter(|c| c.dotted).map(|c| c.path.as_str()).collect();
+        assert_eq!(dotted, ["public.crm_people.id", "public.crm_people.email", "public.notes.contact_email"]);
+        assert!(columns.iter().filter(|c| c.dotted && c.path.ends_with("email")).all(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).is_some()), "they look like people's data");
         let suggested: std::collections::BTreeMap<String, String> =
-            columns.iter().filter_map(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).map(|x| (c.path.clone(), x.rule))).collect();
+            columns.iter().filter(|c| !c.dotted).filter_map(|c| roll_previews::mask::suggest(roll_previews::Kind::Postgres, c).map(|x| (c.path.clone(), x.rule))).collect();
         let rule = |path: &str| suggested.get(path).map(String::as_str);
         // What it found and offered (so masking below isn't trivially all nulls).
         assert_eq!(rule("public.users.email"), Some("email"));

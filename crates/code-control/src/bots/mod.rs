@@ -10,6 +10,7 @@
 
 pub(crate) mod access;
 pub(crate) mod api;
+pub(crate) mod assistant;
 pub(crate) mod authority;
 pub(crate) mod comments;
 pub(crate) mod credential;
@@ -23,6 +24,7 @@ pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod lower;
 pub(crate) mod manage;
+pub(crate) mod orgs;
 pub(crate) mod memory;
 pub(crate) mod platform;
 pub(crate) mod place;

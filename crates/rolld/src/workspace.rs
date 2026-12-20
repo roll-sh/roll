@@ -157,6 +157,32 @@ impl code_control::OrgReach for OrgReach {
     fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {
         self.workspace.member_machines(code_owner).map_err(|e| e.to_string())
     }
+
+    /// An org for the person behind a roll code owner, made as them (docs/code/bots.md §4.7): the
+    /// same write as their `POST /v1/orgs`, they its maker and owner, on their own yes in their
+    /// signed-in session (roll code checked that). A disabled account makes nothing.
+    fn make_org(&self, code_owner: &str, name: &str, display_name: &str) -> Result<code_control::MadeOrg, code_control::OrgRefusal> {
+        let refuse = |status: u16, code: &str, message: String| code_control::OrgRefusal { status, code: code.into(), message };
+        let user = match self.accounts.user_of_code_owner(code_owner) {
+            Ok(Some(u)) => u,
+            Ok(None) => return Err(refuse(404, "not_found", "no account makes this org".into())),
+            Err(e) => return Err(refuse(503, "unavailable", format!("reading accounts: {e}"))),
+        };
+        match self.accounts.user(&user) {
+            Ok(u) if !u.disabled => {}
+            Ok(_) | Err(roll_accounts::Error::NotFound(_)) => return Err(refuse(403, "refused", "this account can't make an org".into())),
+            Err(e) => return Err(refuse(503, "unavailable", format!("reading accounts: {e}"))),
+        }
+        let actor = roll_workspace::Actor { id: user.clone(), user: Some(user.clone()), ..Default::default() };
+        match self.workspace.create_org(&actor, Some(&user), name, Some(display_name)) {
+            Ok(org) => Ok(code_control::MadeOrg { id: org.id, name: org.name, display_name: org.display_name, code_owner: org.code_owner }),
+            Err(roll_workspace::Error::Conflict(m)) => Err(refuse(409, "taken", m)),
+            Err(roll_workspace::Error::BadRequest(m)) => Err(refuse(400, "invalid", m)),
+            Err(roll_workspace::Error::Limit(m) | roll_workspace::Error::TooMany(m)) => Err(refuse(429, "limit", m)),
+            Err(roll_workspace::Error::Refused(r)) => Err(refuse(r.status, &r.code, r.message)),
+            Err(e) => Err(refuse(503, "unavailable", e.to_string())),
+        }
+    }
 }
 
 /// Whose namespace a roll code owner or a workspace project is, for the account its sandboxes on
