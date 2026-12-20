@@ -420,6 +420,24 @@ describe("bots working together in the chat", () => {
     expect(bots.say).not.toHaveBeenCalled();
   });
 
+  it("ends a parked turn with its report and a link to each card still waiting on a yes", async () => {
+    const ask = (id: string, title: string) =>
+      request({ id, session: "bss_c", turn: "btn_43", kind: "approval", title, body: "", options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }] });
+    const deploy = { ...ask("brq_ship", "@rev asks to: deploy apps svc_web (POST /v1/apps/services/{id}/environments/{env}/deploys, tool apps_deploy)"), platform: { approval: "apr_1", tool: "apps_deploy", product: "apps", action: "deploy", resource: "svc_web", outside: false, environment: "production" } };
+    const drop = { ...ask("brq_drop", "@rev wants to delete @ivy"), manage: { action: "delete" as const, bot: "ivy", by: "rev", lead: null } };
+    const c = chat();
+    c.turns[1] = { ...c.turns[1], reason: "parked", reason_text: "Waiting on @ada: deploy web to staging; delete @ivy", reply: "Built web. Deploying it and deleting @ivy wait on your yes." };
+    bots.chat.mockResolvedValue({ ...c, requests: [deploy, drop] });
+    show();
+    const line = (await screen.findByText(/Waits on your yes/)).closest("p")!;
+    // A platform card in the words its card uses, never its route.
+    const ship = within(line).getByRole("link", { name: /^Deploy .* · production$/ });
+    expect(ship).toHaveAttribute("href", "#request-brq_ship");
+    expect(line).not.toHaveTextContent("/v1/");
+    expect(within(line).getByRole("link", { name: "delete @ivy" })).toHaveAttribute("href", "#request-brq_drop");
+    expect(document.getElementById("request-brq_drop")).not.toBeNull();
+  });
+
   it("names what a platform card makes, the project it goes in and its environment", async () => {
     const r = request({
       session: "bss_c", turn: "btn_43", kind: "approval",

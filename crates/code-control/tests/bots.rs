@@ -4941,6 +4941,109 @@ async fn an_ask_parks_and_resumes_on_yes() {
     assert!(v["turns"].as_array().unwrap().iter().any(|t| t["id"] == next.as_str() && t["attended"] == false), "{v}");
 }
 
+/// §5.14, "Parked steps": a chat turn Ana waits on asks twice (a deploy on roll's platform, and
+/// deleting a bot), reads outside text, goes on, and ends with one report, parked on both cards
+/// ("Waiting on @ana: …"); each yes wakes it (durably, through `bot_inbox`) in the same
+/// conversation to finish what waited on it: no one waits on that follow-up (it changes no bots),
+/// it's paid and asked as her turn was, and it holds what her turn read after the marks lapse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_needs_a_yes_parks_and_the_yes_finishes_it() {
+    let w = world().await;
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "ivy" })), A).await.0, StatusCode::CREATED);
+    let (_, t) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Ship web to staging and drop ivy.", "key": "p1" }))).await;
+    let chat = t["session"].as_str().unwrap().to_string();
+    let (_, prompt, token) = home.start_of("rev", 1).await;
+    assert!(prompt.contains("## Steps that wait on a yes") && prompt.contains("park that step"), "{prompt}");
+    let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
+    assert!(attended, "Ana waits on it");
+    // Two steps ask: the deploy (a platform card) and deleting ivy (a manage card).
+    w.a.code.platform_asked(&json!({ "id": "apr_ship", "grant_id": grant, "summary": "deploy web to staging", "product": "apps", "action": "deploy", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    let (s, r) = w.a.req("DELETE", "/v1/code/agents/acme/bots/ivy", None, Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{r}");
+    let manage = r["approval"]["id"].as_str().unwrap().to_string();
+    let v = w.chat_until("ana", "both cards", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 2)).await;
+    let ship = v["requests"].as_array().unwrap().iter().find(|r| r["platform"].is_object()).unwrap()["id"].as_str().unwrap().to_string();
+    // It reads an outsider's words: its grant narrows.
+    w.a.code.platform_marked(&grant, true, "an outsider's issue");
+    // It goes on with the rest and reports once.
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Built web. Waiting on your yes to deploy it and to delete @ivy." })).await, StatusCode::NO_CONTENT);
+    let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
+    let said = v["turns"][0]["reason_text"].as_str().unwrap_or_default();
+    let mut waits: Vec<&str> = said.strip_prefix("Waiting on @ana: ").unwrap_or_default().split("; ").collect();
+    waits.sort();
+    assert_eq!((v["turns"][0]["state"].as_str(), waits), (Some("done"), vec!["delete @ivy", "deploy web to staging"]), "one line, every card: {v}");
+    assert!(v["requests"].as_array().unwrap().iter().all(|r| r["parked"] == true && r["state"] == "open"), "both cards stay open: {v}");
+    // Hours later the live marks have lapsed, and nothing kept them; the turn itself still says.
+    let db = w.a.code.db.sql();
+    for table in ["mcp_flow_marks", "mcp_flow_handed"] {
+        db.execute(&format!("UPDATE {table} SET untrusted_at = untrusted_at - 7200000 WHERE untrusted_at IS NOT NULL"), ()).unwrap();
+    }
+    db.execute("DELETE FROM mcp_flow_kept", ()).unwrap();
+    // Her yes to the deploy wakes it to send the call again.
+    let (s, answered) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{ship}/answer"), Some(json!({ "option": "approve" }))).await;
+    assert_eq!(s, StatusCode::OK, "{answered}");
+    let first = answered["answer"]["turn"].as_str().expect("the carry-on").to_string();
+    let inbox: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE key = ?", [format!("resume:{ship}")], |r| r.get(0)).unwrap();
+    assert_eq!(inbox, 1, "its wake-up is durable");
+    let (thread, prompt, token) = home.start_of("rev", 2).await;
+    assert!(prompt.contains("parked on a person's yes") && prompt.contains("approval apr_ship"), "{prompt}");
+    assert_eq!(thread, "thr_bot1", "the same conversation");
+    let follow = p.minted.lock().unwrap()[1].clone();
+    let rules = follow.rules.to_string();
+    assert!(!follow.attended && rules.contains(r#""write":"ask""#) && !rules.contains(r#""write":"allow""#), "what her turn read holds: {rules}");
+    let v = w.chat_until("ana", "the carry-on", |v| v["turns"].as_array().unwrap().iter().any(|t| t["id"] == first.as_str())).await;
+    let turns = v["turns"].as_array().unwrap();
+    let (asked, next) = (turns.iter().find(|x| x["id"] == t["id"]).unwrap(), turns.iter().find(|x| x["id"] == first.as_str()).unwrap());
+    assert_eq!(
+        (next["origin"].as_str(), next["attended"].as_bool(), &next["asked_by"], &next["credential"]["mode"]),
+        (Some("carry_on"), Some(false), &asked["asked_by"], &asked["credential"]["mode"]),
+        "no one waits on it; her ask's asker and payer: {v}"
+    );
+    let (s, e) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "avatar": { "kind": "generated", "seed": "zz", "color": "teal" } })), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("beyond_your_rights")), "changing bots waits for a person: {e}");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Deployed web to staging." })).await, StatusCode::NO_CONTENT);
+    w.chat_until("ana", "the carry-on finished", |v| v["turns"].as_array().unwrap().iter().any(|t| t["id"] == first.as_str() && t["state"] == "done")).await;
+    // Her yes to deleting ivy: roll deletes it as her, and the bot finishes what depended on it.
+    let (s, answered) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{manage}/answer"), Some(json!({ "option": "approve" }))).await;
+    assert_eq!(s, StatusCode::OK, "{answered}");
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy", None, A).await.0, StatusCode::NOT_FOUND);
+    let (_, prompt, _) = home.start_of("rev", 3).await;
+    assert!(prompt.contains("@ana approved what you were waiting for: delete @ivy, and roll made that change"), "{prompt}");
+}
+
+/// §5.14, "Parked steps": stopping a turn withdraws its cards; a decision made elsewhere on one
+/// afterwards (the approvals page) changes no card and starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_turns_card_decided_elsewhere_starts_nothing() {
+    let w = world().await;
+    let p = Arc::new(Platform::default());
+    w.a.code.set_platform(p.clone());
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Make a cache.", "key": "s1" }))).await;
+    home.start_of("rev", 1).await;
+    let grant = p.minted.lock().unwrap()[0].grant.clone();
+    w.a.code.platform_asked(&json!({ "id": "apr_stop", "grant_id": grant, "summary": "create redis cache", "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/stop", None).await.0, StatusCode::OK);
+    home.nth("run.interrupt", 1).await;
+    w.chat_until("ana", "stopped, its card withdrawn", |v| v["turns"][0]["state"] == "stopped" && v["requests"][0]["state"] == "withdrawn").await;
+    p.decided.lock().unwrap().push(("apr_stop".into(), true, format!("usr_{}", w.ids["ana"])));
+    w.a.code.platform_decided("apr_stop", "approved", Some(&format!("usr_{}", w.ids["ana"])));
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let v = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await.1;
+    assert_eq!((v["requests"][0]["state"].as_str(), v["turns"].as_array().map(Vec::len)), (Some("withdrawn"), Some(1)), "{v}");
+    assert_eq!(home.sent("bot.start").len(), 1, "nothing follows a stopped turn");
+}
+
 // ── roll's platform in a turn (§5.14) ──
 
 /// A grant's flow guard marks in the fake: (untrusted, private), each by what set it.
@@ -4984,6 +5087,8 @@ struct Platform {
     /// Approvals whose second person says yes once roll code has read them pending (a yes
     /// landing between a turn's end's read and its write).
     yes_after_a_read: Mutex<Vec<String>>,
+    /// Approvals the bot sent its call again with, so they ran (roll-access says `used`).
+    used: Mutex<Vec<String>>,
     reads: Mutex<BTreeMap<String, usize>>,
     /// Each person's own connections, as the MCP gateway keeps them: (account, upstream id, name).
     connected: Mutex<Vec<(String, String, String)>>,
@@ -5071,6 +5176,8 @@ impl code_control::Platform for Platform {
         let yes = d.iter().filter(|(a, y, _)| a == id && *y).count();
         let state = if d.iter().any(|(a, y, _)| a == id && !*y) {
             "denied"
+        } else if self.used.lock().unwrap().iter().any(|u| u == id) {
+            "used"
         } else if yes >= if self.two_people.lock().unwrap().iter().any(|t| t == id) { 2 } else { 1 } {
             "approved"
         } else {
@@ -5173,6 +5280,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("answered")), "{a}");
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{ana}"))]);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::CONFLICT, "once");
+    p.used.lock().unwrap().push("apr_1".into());
 
     // A create card names what it makes, where (by the project's name) and the environment; a
     // credential the request carries never reaches it, and a long name is cut.
@@ -5209,6 +5317,8 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_work": true })), A).await.0, StatusCode::OK);
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "space:ana" }))).await.0, StatusCode::OK);
     assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_2".to_string(), true, format!("usr_{ana}"))));
+    // The call waiting on it runs (an unused yes would carry the turn on once it ends).
+    p.used.lock().unwrap().push("apr_2".into());
 
     // What it makes is a receipt linking the canvas, undone only while nothing uses it.
     w.a.code.platform_created(&grant, "redis", "redis", "rds_1", Some("cache"), Some("prj_shop"), Some("redis_create_database"), "/v1/redis/databases");
@@ -5513,6 +5623,8 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let (s, a) = w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await;
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(p.decided.lock().unwrap().clone(), vec![("apr_1".to_string(), true, format!("usr_{bo}"))]);
+    // The bot sends its call again with the approval (an unused yes would carry its turn on).
+    p.used.lock().unwrap().push("apr_1".into());
     // His own words steer his turn; Ana's are her own chat, signed in as an admin or not.
     let (_, again) = w.as_admin("bo", "POST", &chat("mate"), Some(json!({ "message": "Call it cache", "key": "b1b" }))).await;
     assert_eq!(again["id"], t1["id"], "a steer: {again}");
@@ -5527,6 +5639,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::NOT_FOUND, "an admin doesn't decide another person's platform card");
     assert_eq!(w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::OK);
     assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_2".to_string(), true, format!("usr_{ana}"))));
+    p.used.lock().unwrap().push("apr_2".into());
     w.chat_with_until("ana", "mate", "her turn running", |v| v["turns"].as_array().is_some_and(|l| l.iter().any(|t| t["id"] == own["id"] && t["state"] == "running"))).await;
     let (_, mine) = w.as_admin("ana", "POST", &chat("mate"), Some(json!({ "message": "Make it bigger", "key": "a2" }))).await;
     assert_eq!(mine["id"], own["id"], "signed in as an admin, still her own chat: her steer: {mine}");
@@ -5601,6 +5714,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::FORBIDDEN, "no roll account to decide as");
     assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), A).await.0, StatusCode::OK);
     assert_eq!(p.decided.lock().unwrap().last().cloned(), Some(("apr_op".to_string(), true, "operator".to_string())));
+    p.used.lock().unwrap().push("apr_op".into());
     let ci_until = |what: &'static str, id: Value| {
         let w = &w;
         async move {
