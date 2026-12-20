@@ -2230,6 +2230,84 @@ impl Block {
         }
     }
 
+    /// Starting entry for a batched seek. A restart is exact (the usual search from
+    /// `restart_for`). Between restarts, try the position a run of consecutive integer
+    /// keys would give the row, counting back from the block's last key. The guess costs
+    /// no space in the block and is checked by `try_row_at` before it is used.
+    #[inline]
+    pub(super) fn plan_seek(&self, key: &[u8]) -> usize {
+        let guess = || {
+            let last = super::keys::rowid_of(user_key(self.last_key()?))?;
+            let id = super::keys::rowid_of(user_key(key))?;
+            let back = usize::try_from(last.checked_sub(id)?).ok()?;
+            let i = (self.len - 1).checked_sub(back)?;
+            (!i.is_multiple_of(1 << self.rlog)).then_some(i)
+        };
+        let i = guess().unwrap_or_else(|| self.restart_for(key) << self.rlog);
+        self.prefetch_restart(i >> self.rlog);
+        i
+    }
+
+    /// `seek` with the starting entry from `plan_seek`.
+    #[inline]
+    pub(super) fn seek_planned(&self, i: usize, key: &[u8], pos: &mut BlockPos) {
+        let mut r = i >> self.rlog;
+        if i != r << self.rlog {
+            if self.try_row_at(i, key, pos) {
+                return;
+            }
+            r = self.restart_for(key);
+        }
+        self.seek_from(r, key, pos);
+    }
+
+    /// Check a predicted row strictly inside a restart interval. From the restart up
+    /// to and including this row, require one 16-byte prefix, one version visible to
+    /// the snapshot and only the last user-key byte changing. Thus the previous entry
+    /// is strictly below the sought user key on a hit. At a restart itself an earlier
+    /// visible version could end the previous interval, so those use the normal seek.
+    fn try_row_at(&self, i: usize, key: &[u8], pos: &mut BlockPos) -> bool {
+        let r = i >> self.rlog;
+        debug_assert!(i > r << self.rlog && i < self.len && key.len() == 25);
+        if self.version() > key_ts(key) {
+            return false;
+        }
+        let b = &self.data[..];
+        let mut p = self.restart(r) as u32 as usize;
+        let (shared, us, vf) = head_word(b, &mut p);
+        if shared != 0 || us != (17 << 2 | F_TS) || b[p..p + 16] != key[..16] {
+            return false;
+        }
+        p += 17;
+        let mut end = self.rval(r) + vf.saturating_sub(1) as u32;
+        let mut len = 0;
+        for _ in r << self.rlog..i {
+            let [shared, us, lo, hi] = *b[p..].first_chunk::<4>().unwrap();
+            if shared != 16 || us != (1 << 2 | F_TS as u8) {
+                return false;
+            }
+            // The value field takes one or two bytes. In the first case hi is
+            // the key suffix, so it contributes nothing to the length.
+            let extra = (lo >> 7) as u32;
+            let vf = (lo & 127) as u32 | ((hi as u32 * extra) << 7);
+            if vf == 0 || vf >= 1 << 14 {
+                return false;
+            }
+            p += 4 + extra as usize;
+            len = vf - 1;
+            end += len;
+        }
+        if b[p - 1] != key[16] {
+            return false;
+        }
+        pos.key.clear();
+        pos.key.extend_from_slice(&key[..17]);
+        pos.key.extend_from_slice(&self.ts);
+        (pos.i, pos.shared, pos.next, pos.vnext) = (i, 16, p as u32, end);
+        (pos.val_off, pos.val_len) = (end - len, len);
+        true
+    }
+
     /// `pos` at the first entry whose key is >= `key` (`len`: none).
     pub fn seek(&self, key: &[u8], pos: &mut BlockPos) {
         self.seek_from(self.restart_for(key), key, pos)
@@ -6591,6 +6669,54 @@ mod tests {
             prev = k;
         }
         out
+    }
+
+    /// A guessed entry is usable only if the visible version of the requested key is
+    /// actually there. Check the following step too, as the next key can use seek_on.
+    #[test]
+    fn planned_seeks_find_the_first_visible_entry() {
+        use crate::storage::keys::{index_prefix, put_int_key};
+
+        let key = |table, id, ts| {
+            let mut k = index_prefix(table, 0);
+            put_int_key(&mut k, id);
+            mvcc(&k, ts)
+        };
+        let mut entries = Vec::new();
+        for id in 225..321 {
+            // A hole, a newer version just before a restart and an older one
+            // on it, a deletion, and lengths on either side of the varint boundary.
+            if id == 232 {
+                continue;
+            }
+            if id == 241 {
+                entries.push((key(42, id, 11), Some(vec![1])));
+            }
+            let v = (id != 277).then(|| vec![id as u8; [0, 126, 127, 245][id as usize % 4]]);
+            entries.push((key(42, id, 7), v));
+        }
+        let raw = block_bytes(&entries, RESTART);
+        for rlog in [2, RLOG, 6] {
+            let b = Block::decode_with(&raw, None, rlog).unwrap();
+            let mut p = BlockPos::default();
+            let hit = key(42, 299, 12);
+            let at = b.plan_seek(&hit);
+            assert_eq!(at, 74);
+            assert!(b.try_row_at(at, &hit, &mut p));
+            for id in 224..323 {
+                for sk in [key(42, id, 6), key(42, id, 7), key(42, id, 12), key(41, id, 12)] {
+                    let i = b.plan_seek(&sk);
+                    b.seek_planned(i, &sk, &mut p);
+                    let want = entries.partition_point(|(k, _)| k < &sk);
+                    assert_eq!(p.index(), want, "id {id}, rlog {rlog}, plan {i}");
+                    for (k, v) in entries[want..].iter().take(2) {
+                        assert_eq!(p.key(), k);
+                        assert_eq!(b.value_ref(&p), v.as_deref());
+                        b.step(&mut p);
+                    }
+                }
+            }
+        }
     }
 
     /// Seeks, steps and positions of a block agree with its entries, whichever way it was
