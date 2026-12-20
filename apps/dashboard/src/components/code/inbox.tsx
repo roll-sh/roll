@@ -10,6 +10,7 @@ import { refreshInboxCount, useInboxCount, useInboxLatest } from "@/lib/inbox-co
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { label, NotificationRow, ReviewRow, WorkRow } from "./inbox-rows";
 import { InboxActions, InboxViews, type InboxView } from "./inbox-bar";
+import { InvitationsStrip } from "./invitations";
 import { useNow } from "./shared";
 
 const LIVE_MS = 15_000;
@@ -306,6 +307,7 @@ export function CodeInbox() {
           <YourWork kind={view} />
         ) : (
           <>
+            <InvitationsStrip />
             {reviews.length > 0 && (
               <section aria-label="Waiting on your review">
                 <h2>

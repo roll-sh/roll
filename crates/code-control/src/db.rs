@@ -913,6 +913,7 @@ impl Db {
             crate::squash::SCHEMA,
             crate::releases::SCHEMA,
             crate::milestones::SCHEMA,
+            crate::collaborators::SCHEMA,
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::gateway::SCHEMA,
@@ -1131,6 +1132,7 @@ impl Db {
             c.execute("DELETE FROM person_profile WHERE person = ?", [id])?;
             c.execute("DELETE FROM person_profile_settings WHERE person = ?", [id])?;
             crate::ci_runners::store::forget_owner(c, id)?;
+            crate::collaborators::forget_person(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -1450,6 +1452,7 @@ impl Db {
             c.execute("DELETE FROM repo_watches WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM inbox_fanout WHERE repo_id = ?", [id])?;
             crate::milestones::forget_repo(c, id)?;
+            crate::collaborators::forget_repo(c, id)?;
             c.execute("DELETE FROM change_closes WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM change_squash WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM review_requests WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;

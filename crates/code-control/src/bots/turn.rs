@@ -965,6 +965,7 @@ impl Code {
             token: format!("agent:{}", bot.handle),
             orgs: Default::default(),
             bot: Some(b.clone()),
+            repos: Default::default(),
         };
         Ok((b, caller))
     }
