@@ -53,6 +53,7 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "deploy.vulnerable", label: "New known vulnerabilities" },
   { value: "alert.acked", label: "Someone acknowledged an alert" },
   { value: "link.revoke_failed", label: "A rotated credential wasn't revoked for an hour" },
+  { value: "apps.egress_ips.changed", label: "roll's outbound IPs changed" },
   { value: "audit", label: "Every change people make (audit log)" },
 ];
 
@@ -711,7 +712,7 @@ const GROUPS: { title: string; events: NotifyEvent[] }[] = [
   { title: "Domains", events: ["domain.active", "domain.expiring", "domain.expired", "domain.tls_failed"] },
   { title: "Data", events: ["volume.backup_failed", "volume.full", "data.link_stopped"] },
   { title: "Spend", events: ["spend.alert", "spend.spike", "spend.limit"] },
-  { title: "Security and access", events: ["alert.csp", "attack.mode", "visit.admitted", "visit.denied", "link.revoke_failed", "audit"] },
+  { title: "Security and access", events: ["alert.csp", "attack.mode", "visit.admitted", "visit.denied", "link.revoke_failed", "apps.egress_ips.changed", "audit"] },
 ];
 
 /** Every event as a checkbox, a fieldset per group; a group's title ticks or clears all of it. */

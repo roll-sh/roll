@@ -1627,7 +1627,7 @@ static TOOLS: &[Tool] = &[
         ENV,
         b("branch", Ty::Str, "The git branch it deploys"),
         b("ephemeral", Ty::Bool, "A preview environment"),
-        b("run", Ty::Obj, "Its own run settings (min/max instances, cpu, memory, concurrency, suspend, sleep)"),
+        b("run", Ty::Obj, "Its own run settings (min/max instances, cpu, memory, concurrency, suspend, sleep, region: one of GET /v1/apps/regions' available)"),
         b("follow_tag", Ty::Bool, "An image service: redeploy when its tag points at a new digest"),
         bnull("deploy_tags", Ty::Str, "A Git URL service: deploy the repository's new tags matching this pattern (v*) from its hook, each once (clear it: stop)"),
         b("wait_for_ci", Ty::Bool, "Deploy a commit only once its checks pass"),
@@ -1674,7 +1674,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; release_after names another service of the project whose release (pre-deploy, then live) a push's deploy waits for before it goes live, release_wait_s bounding the wait; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, region, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; release_after names another service of the project whose release (pre-deploy, then live) a push's deploy waits for before it goes live, release_wait_s bounding the wait; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
     ]),
     t(
         "apps_deploy",
