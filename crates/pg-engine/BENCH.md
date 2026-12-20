@@ -3424,6 +3424,25 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Direct encoding for plain text COPY (cand/a367-2, 2026-12-20)
+
+| TPC-H SF 0.05, plain dist, format 4, lane A | Baseline | Candidate | Candidate | Baseline | Mean change |
+|---|---:|---:|---:|---:|---:|
+| Schema and COPY, approximate G user instructions | 10.772 | 6.528 | 6.528 | 10.772 | -39.4% |
+| Full load, G user instructions | 21.465 | 17.232 | 17.224 | 21.470 | -19.7% |
+| Full load, G user cycles | 11.232 | 9.264 | 8.993 | 10.612 | -16.4% |
+| Peak RSS through COPY, MiB | 136.4 | 133.4 | 134.3 | 131.9 | |
+| Peak RSS through load, MiB | 238.7 | 225.6 | 239.0 | 216.4 | |
+| Peak anonymous memory and shmem, MiB | 200.4 | 189.6 | 199.4 | 180.5 | |
+
+| Conditions | Reading |
+|---|---|
+| Versions | 69cb241121 and 843c6ddc7a before replay onto d776d967d3. Fresh servers, 2 GiB cache, synchronous commit, default maintenance settings. |
+| Gate | 1.56 and 1.33 foreign cores. Server cgroup instructions decide both pairs. Cycles only indicative. No timing or PGO claim. |
+| Windows | perf stat every 20 ms, split at the last COPY report. RSS and cgroup samples every 10 ms. Every full-load peak fell during index builds, 0.49–0.65 s after COPY. Peak differences changed sign. |
+| PostgreSQL 18.6 | Same SF and generator. COPY TO output of all eight tables matched byte for byte by digest. All 23 table and index relpages and reltuples matched in every arm. Reference lane 1.28 foreign cores. |
+| Remaining gap | Earlier PostgreSQL 18.6 profile at period 4000003 and 6.42 foreign cores sampled ~6.46 G for schema and COPY, ~4.20 G for indexes and ~15.08 G total. Candidate index windows still ~6.46–6.58 G. |
+
 ## Modelled integer and date index builds (cand/a367, 2026-12-20)
 
 | Plain dist, format 4, lane A, G server user instructions | 9c550d698d | candidate | candidate | 9c550d698d | mean change |
@@ -12970,6 +12989,29 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 / 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
+
+## Index prefix probes (cand/a365-2, 2026-12-20)
+
+| SF1 format 4, lane C, plain dist | 88f91b6e09 G user instructions | n2 G user instructions | B/N % | N/B % | both % | cycles % |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 1.45498 | 1.45395 | -0.039 | -0.102 | -0.071 | +6.28 |
+| q08 | 0.95602 | 0.94072 | -1.600 | -1.600 | -1.600 | +1.54 |
+| q09 | 6.51795 | 6.39602 | -1.856 | -1.885 | -1.871 | +8.85 |
+| q11 | 0.45060 | 0.44917 | -0.208 | -0.426 | -0.317 | +4.21 |
+| q20 | 0.50311 | 0.50319 | +0.014 | +0.017 | +0.015 | -6.94 |
+| all | 64.49604 | 64.37420 | -0.191 | -0.187 | -0.189 | +0.91 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n2 = source of `ca7ab260da`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | B/N 2.04, N/B 2.30. N/B ran first. Use instructions only, as load affected cycles. Excluded an earlier B/N (1.67) that overlapped the full suite. |
+| Peak anon + shmem (MiB), B/N and N/B | 1618.7 / 1621.0 / 1618.3 / 1618.8 |
+| VmHWM (MiB), B/N and N/B | 1659.1 / 1658.2 / 1657.6 / 1657.5 |
+| Other queries, combined instruction deltas | q01 -0.004%, q03 +0.033%, q04 +0.003%, q05 -0.009%, q06 -0.002%, q07 +0.002% |
+| Other queries, combined instruction deltas | q10 -0.043%, q12 +0.042%, q13 +0.119%, q14 +0.049%, q15 +0.107%, q16 +0.036% |
+| Other queries, combined instruction deltas | q17 +0.078%, q18 +0.064%, q19 -0.020%, q21 +0.003%, q22 +0.015% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 1.2517, q08 1.0168, q11 1.1874, q20 1.1496 |
 
 ## Batched row seeks by integer key (cand/a365, 2026-12-20)
 
@@ -35036,6 +35078,22 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | Same maint3 input and window as cand/a364, fresh base copy per arm, 900k live rows, two indexes, 200 ms memory sampling |
 | Lane B foreign cores | 3.74 / 3.67, instruction comparison only |
 | Mean G user instructions | 11.390 to 8.243 (−27.63%), 7.39% below the earlier 8.9 G PostgreSQL 18.6 reference |
+
+## ALTER reuses converted rows and encoded keys (cand/a364-3, 2026-12-20)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 23.7187 / 17.2958 / 17.2981 / 23.7187 | 856.7 / 492.6 / 492.5 / 855.6 | 900.6 / 523.2 / 522.5 / 900.3 |
+| `ALTER COLUMN c TYPE numeric` | 2 | 23.7187 / 17.2982 / 17.2981 / 23.7186 | 858.0 / 491.3 / 491.9 / 858.3 | 898.9 / 523.1 / 523.3 / 900.0 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 17.1375 / 14.3935 / 14.3934 / 17.1374 | 906.9 / 602.7 / 601.1 / 914.0 | 947.3 / 633.8 / 634.4 / 946.2 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 2 | 17.1376 / 14.3935 / 14.3937 / 17.1374 | 907.9 / 603.7 / 601.4 / 907.6 | 946.6 / 633.6 / 631.8 / 946.7 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `12f9ad37ab`, new `a7ee5cddd4` (same delta as `b63d87b9aa`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 1.35 / 1.26, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 

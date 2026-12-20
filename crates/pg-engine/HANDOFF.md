@@ -13903,6 +13903,18 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Plain text COPY of dates, decimals and character fields (agent 367, cand/a367-2, 2026-12-20)
+
+Stored COPY lines now encode valid four-digit ISO dates, short decimals already at
+their target scale, fitting varchar and padded char directly. Other values use the
+same input functions, including year zero, rounding, overflow and space truncation.
+The test compares escaped lines, CTIDs and full errors with PostgreSQL 18.6 SQLSTATEs.
+BENCH has both orders. At SF 0.05 the full load fell from 21.47 to 17.23 G user
+instructions. All eight tables and all 23 relation counts matched 18.6. Peak RSS
+through COPY averaged 134 MiB on both. The full-load peaks still vary during index
+builds. Next reduce temporary row-key copies and reuse the merge order there.
+OLTP and analytic generated rows and pgbench init remain separate work.
+
 ## Modelled integer and date index builds (agent 367, cand/a367, 2026-12-20)
 
 Bulk 100k was below the parallel threshold. On modelled row-id heaps from 128 pages,
@@ -41355,6 +41367,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Index prefix probes (agent 365, cand/a365-2, 2026-12-20)
+
+In the q08 profile 155/1,737 samples went through `file_first`, 74 to `Block::seek`.
+A probe of a 17-byte prefix can check the first 16 bytes once, then the last byte per entry
+while the headers confirm derived row keys and one version. A different encoding falls back
+to the general seek from the same restart. Compare files by their first eight bytes before
+full keys and keep the block position by swapping buffers. No new index or file changes.
+BENCH "Index prefix probes" has SF1 format 4, plain dist. q08 −1.60% in both orders, q09
+−1.87% overall and the 22 −0.19%. Judge instructions only at 2.04 / 2.30 foreign cores.
+All 22 hashes matched. The first pair overlapped the full suite and was replaced.
+The four results and EXPLAIN (COSTS OFF) match 18.6. Costed plans equal the base and differ
+from 18.6. Sampled ps_suppkey n_distinct (10029 vs 10020) explains q02's 159537 vs 159681 rows
+and q11's 31907 vs 31936. q08's Sort projects a product instead of its inputs (width 90 vs 70).
+q08 is still 1.017× 18.6. Next try predicting blocks in the sorted row lookups all four use.
+
 ## Batched row seeks by integer key (agent 365, cand/a365, 2026-12-20)
 
 On the first lookup in a block, try the position consecutive row IDs would give, counting back
@@ -46745,6 +46772,20 @@ ties by input order fails on row one. Checked builds still verify placement and 
 Two plain dist pairs on lane B (3.74 / 3.67 foreign cores) averaged 11.390 to 8.243 G user
 instructions, below the 18.6 reference of 8.9 G. Peak anon + shmem averaged 400 to 365 MiB.
 No timing claim. Next are ALTER TYPE, ADD COLUMN volatile and CREATE TABLE AS.
+
+**ALTER reuses converted rows and encoded keys** (cand/a364-3, 2026-12-20).
+Read in batches, map in place and use those rows for placement, writes and the final measure.
+Keep old keys for reattachment only with a modelled heap. Pack index entries in row order,
+reading plain columns directly and checking unique prefixes without the row id. Keep new
+row ids and rebuild entries because the linked runs require fresh keys. The sink is unchanged.
+Skip the type conversion's validation scan when only already-checked NOT NULLs apply.
+For CHECK failures match 18.6's constraint name, object fields and omission of row detail.
+big_tables covers partial entries, sequence defaults and rollback on either side of the model
+limit. It catches skipping CHECKs and including row ids in duplicate checks.
+Two lane B plain dist pairs at 1.35 / 1.26 foreign cores averaged 23.719 to 17.298 G user
+instructions for TYPE and 17.137 to 14.394 G for volatile ADD. Peak anon + shmem fell from
+857 to 492 and 909 to 602 MiB. No timing claim. Still 5.70 / 6.09 G over the 18.6 references.
+Next are float8 to numeric conversion, heap placement and CREATE TABLE AS.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
