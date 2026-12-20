@@ -1060,12 +1060,13 @@ impl AccessInput {
         if !v.is_null() {
             return Self::parse(code, caller, o, v);
         }
-        // The gate already checked that a person manages this owner. A bot with Full access makes
-        // its owner's bots with Full access too (each turn still at the least of its own, its
-        // asker's and its person's rights); a narrowed one passes on only its current rights,
-        // never a rule covering future repositories.
+        // The gate already checked that the waiting person manages this owner (`manage::gate`). A
+        // bot with Full access makes bots with Full access in any owner they manage, its own or
+        // another (the user's request: a bot made in their company's org works without a grant),
+        // each turn still at the least of its own, its asker's and its person's rights; a narrowed
+        // one passes on only its current rights, never a rule covering future repositories.
         let Some(me) = caller.bot() else { return Ok(Self::Full) };
-        if me.bot.full_access && me.bot.owner_id == o.id {
+        if me.bot.full_access {
             return Ok(Self::Full);
         }
         let repos = me.access.repos(code)?;

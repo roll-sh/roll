@@ -705,8 +705,8 @@ pub struct BotCaller {
 
 **A bot works without a grant** (the user's request: "every permission by default so I don't
 have to grant and grant"). Every bot starts with Full access: a new one from a person, the
-dashboard, the CLI, and one a Full-access bot makes in its own owner (a narrowed bot, or one making a
-bot in another owner, passes on only its current repos; that bot's admins turn Full access on). Bots from before that nobody narrowed took Full access once, with an
+dashboard, the CLI, and one a Full-access bot makes in any owner its waiting person manages, its own
+or another (a narrowed bot passes on only its current repos; that bot's admins turn Full access on). Bots from before that nobody narrowed took Full access once, with an
 `access` audit row (`access::full_by_default`): narrowed is a selected repo, a `PUT …/access`, a
 selection at creation (`"mode":"selected"` in the `created` row, since #2961) or being made by a
 narrowed bot; only an empty selection from before #2961 (a `created` row with no mode) counts as
