@@ -41355,6 +41355,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Index prefix probes (agent 365, cand/a365-2, 2026-12-20)
+
+In the q08 profile 155/1,737 samples went through `file_first`, 74 to `Block::seek`.
+A probe of a 17-byte prefix can check the first 16 bytes once, then the last byte per entry
+while the headers confirm derived row keys and one version. A different encoding falls back
+to the general seek from the same restart. Compare files by their first eight bytes before
+full keys and keep the block position by swapping buffers. No new index or file changes.
+BENCH "Index prefix probes" has SF1 format 4, plain dist. q08 −1.60% in both orders, q09
+−1.87% overall and the 22 −0.19%. Judge instructions only at 2.04 / 2.30 foreign cores.
+All 22 hashes matched. The first pair overlapped the full suite and was replaced.
+The four results and EXPLAIN (COSTS OFF) match 18.6. Costed plans equal the base and differ
+from 18.6. Sampled ps_suppkey n_distinct (10029 vs 10020) explains q02's 159537 vs 159681 rows
+and q11's 31907 vs 31936. q08's Sort projects a product instead of its inputs (width 90 vs 70).
+q08 is still 1.017× 18.6. Next try predicting blocks in the sorted row lookups all four use.
+
 ## Batched row seeks by integer key (agent 365, cand/a365, 2026-12-20)
 
 On the first lookup in a block, try the position consecutive row IDs would give, counting back
