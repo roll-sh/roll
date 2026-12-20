@@ -20,7 +20,16 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// the relay and the turn's `bot.start` decide it. Every other agent token, an unattended or
 /// untrusted turn, and any turn on another machine are `false`. A thread already running keeps
 /// its mode: the mark narrows only threads made after it.
+/// Whether a bot's trusted turn may run in `full_access` on its own sandbox at all ([`full_access`]).
+const BOT_FULL_ACCESS: bool = false;
+
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
+    // Off until a running thread is lowered when its turn reads outside text (MCP gap review 18,
+    // item 1): a turn's first thread started in full_access kept it after reading an issue someone
+    // outside wrote, so injected commands ran without asking. Fail closed meanwhile.
+    if !BOT_FULL_ACCESS {
+        return Ok(false);
+    }
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
     Ok(crate::bots::trusted_turn(code, turn)? && crate::mcp_flow::untrusted_now(code, bearer)?.is_none() && crate::bots::own_sandbox(code, &b.bot.id, m)?)

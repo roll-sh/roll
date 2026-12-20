@@ -81,7 +81,7 @@ impl Link {
         Link { from_env: from.id.clone(), from_path: String::new(), from_key: String::new(), to_env: to.id.clone(), to_path: "/".into(), to_key: String::new() }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         if self.from_path.is_empty() {
             BASE
         } else if self.from_key.is_empty() {
@@ -93,7 +93,7 @@ impl Link {
 
     /// Its id as a registration (`lasting_approvals.registration_id`, the lasting-access list's
     /// `id`): the same for the same link, whoever makes it.
-    fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         use roll_crypto::sha2::Digest as _;
         let mut h = roll_crypto::sha2::Sha256::new();
         for p in [&self.from_env, &self.from_path, &self.from_key, &self.to_env, &self.to_path, &self.to_key] {
@@ -117,9 +117,11 @@ impl Link {
         }
     }
 
-    /// Why a value through it isn't handed out: it has no record here. Names only.
+    /// Why a value through it isn't handed out: it has no record here, or its lasting approval
+    /// ended. Names only.
     pub(crate) fn unrecorded(&self, from_slug: &str, to_slug: &str) -> String {
-        match self.kind() {
+        let ended = format!("; or its lasting approval in {to_slug} ended, and its maker renews it (POST …/environments/{to_slug}/lasting-access/{}/{}/renew)", self.kind(), self.id());
+        let why = match self.kind() {
             BASE => format!(
                 "{from_slug} is a trusted ephemeral environment on {to_slug}, which asks for approved reveals, with no lasting approval for it: it reads as an untrusted one until it's made again by someone who may reveal there, with one"
             ),
@@ -131,7 +133,8 @@ impl Link {
                 "{from_slug} reaches {to_slug}, which asks for approved reveals, through a reference with no lasting approval: someone who may reveal there writes {} again with one ({to_slug}'s approvers see it in what reads it as people)",
                 self.from_key
             ),
-        }
+        };
+        why + &ended
     }
 
     fn insert(&self, c: &Conn<'_>, project: &str, by: &str, made_at: i64) -> Result<bool> {
@@ -152,27 +155,26 @@ impl Link {
     }
 }
 
-/// Whether `l` is recorded: a value through it is handed out only then, where its target asks for
-/// approved reveals. One indexed row.
+/// Whether `l` is recorded and its lasting approval hasn't ended (`crate::lasting::lapsed`): a
+/// value through it is handed out only then, where its target asks for approved reveals. Two
+/// indexed rows.
 pub(crate) fn recorded(c: &Conn<'_>, l: &Link) -> Result<bool> {
-    Ok(c
-        .query_row(
-            "SELECT 1 FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
-            [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    Ok(made_by(c, l)?.is_some())
 }
 
-/// Who made `l`, if it's recorded.
+/// Who made `l`, if it's recorded and its lasting approval hasn't ended.
 pub(crate) fn made_by(c: &Conn<'_>, l: &Link) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT made_by FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
-        [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
-        |r| r.get(0),
-    )
-    .optional()?)
+    let by: Option<String> = c
+        .query_row(
+            "SELECT made_by FROM gated_links WHERE from_env_id = ? AND from_path = ? AND from_key = ? AND to_env_id = ? AND to_path = ? AND to_key = ?",
+            [&l.from_env, &l.from_path, &l.from_key, &l.to_env, &l.to_path, &l.to_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match by {
+        Some(_) if crate::lasting::lapsed(c, l.kind(), &l.id(), Some(&l.to_env), code_sql::now_ms())?.is_some() => Ok(None),
+        by => Ok(by),
+    }
 }
 
 pub(crate) fn gated(e: &EnvRow) -> bool {
@@ -454,8 +456,37 @@ pub(crate) enum Before {
     /// Every project not done (`secrets-gated-links-before-2`).
     All,
     /// Those `-2`, run at this time before a deleted project in its window counted, passed over
-    /// (`secrets-gated-links-before-3`).
+    /// (`secrets-gated-links-before-3`), and in them only the environments that already asked
+    /// then ([`turned_on_since`]).
     PassedOverBy(i64),
+}
+
+/// Whether approved reveals were turned on in environment `slug` of `project` after `at`: its
+/// `environment.policy` audit row saying "reveal approval on" (the one write that turns them on
+/// writes it, in its transaction), under the slug it had then (renames since followed back). That
+/// write recorded the links already there as made before it, and every link since is recorded as
+/// it's made: recording them again would bring back what went. The audit decides it, not
+/// `gated_links`: a reference recorded at turning on keeps its value's own time (`made_at`), and an
+/// environment with no links then left no row at all.
+fn turned_on_since(c: &Conn<'_>, project: &str, slug: &str, at: i64) -> Result<bool> {
+    let rows: Vec<(String, Option<String>, String)> = c.query(
+        "SELECT action, env, summary FROM audit WHERE project_id = ? AND at > ? AND action IN ('environment.policy', 'environment.rename') ORDER BY id DESC",
+        params![project, at],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut names = BTreeSet::from([slug.to_string()]);
+    for (action, env, summary) in rows {
+        let Some(env) = env.filter(|e| names.contains(e)) else { continue };
+        if action == "environment.rename" {
+            // "renamed <old> to <new>", written under <new>.
+            if let Some(old) = summary.strip_prefix("renamed ").and_then(|r| r.strip_suffix(&format!(" to {env}"))) {
+                names.insert(old.to_string());
+            }
+        } else if summary.contains(", reveal approval on") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `secrets-gated-links-before-2`, project by project: every environment that asks for approved
@@ -514,6 +545,11 @@ pub(crate) fn record_before_projects(db: &code_sql::Db, open: Option<&OpenDek<'_
             let gated: Vec<String> = c.query(GATED, [&project], |r| r.get(0))?;
             for id in gated {
                 let env = envs::by_id(c, &id)?;
+                if let Before::PassedOverBy(at) = which
+                    && turned_on_since(c, &project, &env.slug, at)?
+                {
+                    continue;
+                }
                 match (state, &dek) {
                     (None, dek) => {
                         record_before(c, dek.as_ref(), &env, now)?;

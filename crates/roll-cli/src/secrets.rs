@@ -1361,6 +1361,17 @@ pub enum Envs {
         /// Stop asking for approved reveals here.
         #[arg(long = "no-reveal-approval", conflicts_with = "folder")]
         no_reveal_approval: bool,
+        /// Where reveals wait on approval: each lasting approval lasts this many days (1–365), then
+        /// its maker renews it (`envs renew-lasting`). Not given: kept as it is.
+        #[arg(long = "lasting-days", conflicts_with_all = ["folder", "no_lasting_days"])]
+        lasting_days: Option<i64>,
+        /// Lasting approvals last until what they were for is removed.
+        #[arg(long = "no-lasting-days", conflicts_with = "folder")]
+        no_lasting_days: bool,
+        /// Flag lasting access with no use for this many days (1–365; 30 by default). Not given:
+        /// kept as it is.
+        #[arg(long = "unused-after-days", conflicts_with = "folder")]
+        unused_after_days: Option<i64>,
     },
     Unprotect {
         slug: String,
@@ -1369,9 +1380,20 @@ pub enum Envs {
         folder: Option<String>,
     },
     /// What reads an environment as people (syncs, identities, hosts, shares, gateways), with the
-    /// lasting approval each was made under, or none: made before approved reveals were turned on
-    /// (its standing admins').
+    /// lasting approval each was made under, or none: made before approved reveals were turned on,
+    /// its last use and when its approval ends (its standing admins').
     LastingAccess { slug: String },
+    /// Renew one row of `lasting-access` where its lasting approvals end (`--lasting-days`): ask
+    /// for a new lasting approval for it first (`reveal-requests open --lasting` with the row's
+    /// `lasting`), which this spends.
+    RenewLasting {
+        slug: String,
+        /// The row's `lasting.registration` (sync, identity, hosts, export, gateway, backup,
+        /// preview, value-reference, import, base).
+        registration: String,
+        /// The row's `id`.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2385,6 +2407,10 @@ pub enum EstCmd {
         /// proof. By default a reenroll keeps the certificate's key, which its CSR proves.
         #[arg(long)]
         allow_new_key: bool,
+        /// Take enrolments and reenrolls only through a TLS proxy the CA trusts (a binding turns
+        /// this on by itself at its first request through one).
+        #[arg(long)]
+        proxy_only: bool,
         /// Enrolling needs (`required`) or checks when presented (`optional`) a device certificate
         /// from --client-issuer, passed on by a TLS proxy the CA trusts.
         #[arg(long, value_parser = ["required", "optional"], requires = "client_issuer")]
@@ -2399,16 +2425,24 @@ pub enum EstCmd {
     /// The CA's EST base URLs, bindings and TLS proxies.
     #[command(alias = "list")]
     Ls { ca: String },
-    /// Change a binding: whether a reenroll may move a device onto a new key.
+    /// Change a binding: whether a reenroll may move a device onto a new key, and whether it takes
+    /// requests only through a TLS proxy the CA trusts.
     Set {
         ca: String,
         id: String,
         /// A reenroll keeps the certificate's key (its CSR's signature proves the device holds it).
-        #[arg(long, conflicts_with = "allow_new_key", required_unless_present = "allow_new_key")]
+        #[arg(long, conflicts_with = "allow_new_key", required_unless_present_any = ["allow_new_key", "proxy_only", "allow_direct"])]
         same_key: bool,
-        /// A reenroll may move onto a new key, with the binding's password as the only proof.
+        /// A reenroll may move onto a new key, with the binding's password as the only proof
+        /// where it isn't proxy-only.
         #[arg(long)]
         allow_new_key: bool,
+        /// Take enrolments and reenrolls only through a TLS proxy the CA trusts.
+        #[arg(long, conflicts_with = "allow_direct")]
+        proxy_only: bool,
+        /// No longer proxy-only: a request straight to roll, with the binding's password, works again.
+        #[arg(long)]
+        allow_direct: bool,
     },
     /// Revoke a binding: its next request is refused.
     Rm { ca: String, id: String },
@@ -2426,7 +2460,8 @@ pub enum EstProxyCmd {
         /// How it passes the certificate: `pem` (Roll-EST-Client-Cert, nginx) or `xfcc` (Envoy).
         #[arg(long, value_parser = ["pem", "xfcc"], default_value = "pem")]
         header: String,
-        /// Its address or network: recognised by where it connects from, not a secret.
+        /// Its address, one host each (no ranges): recognised by where it connects from, not a
+        /// secret. Nothing else may connect to rolld from it.
         #[arg(long = "from")]
         addresses: Vec<String>,
     },
@@ -6196,7 +6231,7 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up, reveal_approval, no_reveal_approval } => {
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up, reveal_approval, no_reveal_approval, lasting_days, no_lasting_days, unused_after_days } => {
             let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
             if let Some(d) = approval_ttl_days {
                 body["approval_ttl_days"] = json!(d);
@@ -6209,6 +6244,12 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             if reveal_approval || no_reveal_approval {
                 body["reveal_approval"] = json!(reveal_approval);
+            }
+            if lasting_days.is_some() || no_lasting_days {
+                body["lasting_days"] = json!(lasting_days);
+            }
+            if let Some(d) = unused_after_days {
+                body["unused_after_days"] = json!(d);
             }
             c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
         }
@@ -6231,8 +6272,23 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
                 for r in rows {
                     let approval = r["approval"].as_str().map_or_else(|| "no approval (made before)".to_string(), |a| format!("approved {a}"));
                     let stopped = if r["active"] == false { "  (stopped)" } else { "" };
-                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {}{stopped}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, s(&r["what"]));
+                    let used = r["last_used_at"].as_i64().map_or_else(|| "never used".to_string(), |t| format!("used {}", ago(t)));
+                    let unused = if r["unused"] == true { "  (unused)" } else { "" };
+                    let ends = match r["expires_at"].as_i64() {
+                        Some(_) if r["expired"] == true => "  (expired: renew it)".to_string(),
+                        Some(t) => format!("  (ends {})", utc_ms(t)),
+                        None => String::new(),
+                    };
+                    println!("{:<9} {:<22} {:<20} {:>8}  {:<28} {:<16} {}{stopped}{unused}{ends}", s(&r["lasting"]["registration"]), s(&r["id"]), s(&r["maker"]), ago(r["made_at"].as_i64().unwrap_or(0)), approval, used, s(&r["what"]));
                 }
+                return Ok(());
+            }
+            v
+        }
+        Envs::RenewLasting { slug, registration, id } => {
+            let v = c.call(Method::POST, &format!("{}/lasting-access/{}/{}/renew", c.env(&slug), enc(&registration), enc(&id)), None).await?;
+            if !json_out {
+                println!("Renewed {registration} {id} in {slug} until {}", utc_ms(v["expires_at"].as_i64().unwrap_or(0)));
                 return Ok(());
             }
             v
@@ -9800,7 +9856,7 @@ async fn devices(c: &Client<'_>, cmd: DevicesCmd, json_out: bool) -> anyhow::Res
 async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> {
     let at = |ca: &str| format!("{}/cas/{}/est", c.base(), enc(ca));
     match cmd {
-        EstCmd::Add { ca, names, days, max_uses, reusable, count, out, label, allow_new_key, client_cert, client_issuer } => {
+        EstCmd::Add { ca, names, days, max_uses, reusable, count, out, label, allow_new_key, proxy_only, client_cert, client_issuer } => {
             // Codes go to a terminal or a file of the caller's, never into a pipe or a log: checked
             // before anything is made, so no code is made that can't be shown.
             if out.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -9816,7 +9872,7 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
                 None => None,
             };
             let id = ca_id(c, &ca).await?;
-            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "label": label, "renew_same_key": !allow_new_key, "client_cert": client_cert, "client_issuer": issuer });
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "label": label, "renew_same_key": !allow_new_key, "proxied_only": proxy_only.then_some(true), "client_cert": client_cert, "client_issuer": issuer });
             let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
             let mut made: Vec<Value> = match v {
                 Value::Array(list) => list,
@@ -9883,6 +9939,7 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
                     None => format!("{} enrolment(s)", b["uses"]),
                 };
                 let rekey = if b["renew_same_key"] == true { "same key" } else { "new key allowed" };
+                let rekey = if b["proxied_only"] == true { format!("{rekey}  proxy-only") } else { rekey.to_string() };
                 let device = match b["client_cert"].as_str() {
                     Some(m) => format!("  device certificate {m}"),
                     None => String::new(),
@@ -9894,7 +9951,9 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
                     Some(a) => format!("from {}", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
                     None => "hmac".into(),
                 };
-                println!("proxy {}  {:<16} {how}  {}", s(&p["id"]), s(&p["label"]), s(&p["header"]));
+                let wide: Vec<&str> = p["too_wide"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let wide = if wide.is_empty() { String::new() } else { format!("  ranges that match nothing now: {} (add it again with single hosts)", wide.join(",")) };
+                println!("proxy {}  {:<16} {how}  {}{wide}", s(&p["id"]), s(&p["label"]), s(&p["header"]));
             }
         }
         EstCmd::Proxy(EstProxyCmd::Add { ca, label, header, addresses }) => {
@@ -9922,17 +9981,24 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
             c.call(Method::DELETE, &format!("{}/proxies/{}", at(&ca_id), enc(&id)), None).await?;
             println!("Removed {id}: the CA no longer trusts it");
         }
-        EstCmd::Set { ca, id, same_key, allow_new_key: _ } => {
+        EstCmd::Set { ca, id, same_key, allow_new_key, proxy_only, allow_direct } => {
             let ca_id = ca_id(c, &ca).await?;
-            let v = c.call(Method::PATCH, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), Some(json!({ "renew_same_key": same_key }))).await?;
+            let renew_same_key = (same_key || allow_new_key).then_some(same_key);
+            let proxied_only = (proxy_only || allow_direct).then_some(proxy_only);
+            let v = c.call(Method::PATCH, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), Some(json!({ "renew_same_key": renew_same_key, "proxied_only": proxied_only }))).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&v)?);
                 return Ok(());
             }
-            if same_key {
-                println!("{id} renews onto the same key only: a reenroll's CSR carries the key of the certificate it renews");
-            } else {
-                println!("{id} renews onto a new key too: its password is the only proof a reenroll comes from the device");
+            match renew_same_key {
+                Some(true) => println!("{id} renews onto the same key only: a reenroll's CSR carries the key of the certificate it renews"),
+                Some(false) => println!("{id} renews onto a new key too: where it isn't proxy-only, its password is the only proof a reenroll comes from the device"),
+                None => {}
+            }
+            match proxied_only {
+                Some(true) => println!("{id} is proxy-only: it takes requests only through a TLS proxy the CA trusts"),
+                Some(false) => println!("{id} takes requests straight to roll again, with its password"),
+                None => {}
             }
         }
         EstCmd::Rm { ca, id } => {

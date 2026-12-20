@@ -137,7 +137,7 @@ handlers! { ctx;
     IndicesFieldUsageStats => disk_usage::field_usage_stats(ctx),
     RankEval => rank_eval::rank_eval(ctx),
     KnnSearch => crate::search::knn::knn_search(ctx).await,
-    Count => crate::search::count(ctx),
+    Count => Box::pin(crate::search::count_route(ctx)).await,
     Msearch => crate::search::msearch(ctx).await,
     Explain => crate::search::explain(ctx),
     IndicesValidateQuery => crate::search::misc::validate_query(ctx),

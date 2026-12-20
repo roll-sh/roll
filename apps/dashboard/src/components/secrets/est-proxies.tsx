@@ -50,6 +50,11 @@ export function EstProxies({ ca, proxies, onChange }: { ca: Ca; proxies: EstProx
               <span className="font-mono text-fg">{p.id}</span>
               {p.label && <span className="text-muted">{p.label}</span>}
               <span className="font-mono text-[11px] text-subtle">{p.addresses ? `from ${p.addresses.join(", ")}` : "signed with its secret"}</span>
+              {!!p.too_wide?.length && (
+                <span className="text-danger" title="An address proxy is one host per address now: anything else in a range could pass a device's certificate header as the proxy">
+                  {p.too_wide.join(", ")} match nothing: add it again with single hosts
+                </span>
+              )}
               <span className="font-mono text-[11px] text-subtle">{p.header === "xfcc" ? "X-Forwarded-Client-Cert" : "Roll-EST-Client-Cert"}</span>
               <span className="ml-auto text-subtle">added {ago(p.created_at)}</span>
               {confirm === p.id ? (

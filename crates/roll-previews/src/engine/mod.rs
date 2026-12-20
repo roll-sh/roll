@@ -1384,7 +1384,9 @@ pub(super) fn mask_digest(s: &Settings, res: &ResourceRow) -> String {
 /// The rules a branch's data was made by (`kind:parent`'s): its masks, and where the project's
 /// rules make the Postgres resource a subset, the subset's rules too; with either, its relations
 /// (what masks are carried along and a subset follows). A branch whose rules moved is made again,
-/// and one with a subset's rules is never reset in place: its rows are chosen anew.
+/// and one with a subset's rules is never reset in place: its rows are chosen anew. roll apps'
+/// lasting environments are told when to do the same by it ([`Engine::mask_digest`]): one
+/// function, so the two can't drift.
 pub(super) fn rules_digest(s: &Settings, key: &str) -> String {
     let subset = key.strip_prefix("postgres:").is_some_and(|parent| s.mode_of(Kind::Postgres, parent) == Some(Mode::Subset));
     let mut all = s.masking.get(key).cloned().unwrap_or_default();
@@ -1542,6 +1544,7 @@ fn short(rev: &str) -> &str {
 pub mod ask;
 pub(crate) mod budget;
 mod converge;
+pub use converge::MaskedBranch;
 mod discover;
 mod drains;
 mod env;

@@ -1259,6 +1259,10 @@ impl Secrets {
         if let Err(e) = self.sweep_audit_chain(crate::audit::RETENTION_DAYS * 86_400_000) {
             tracing::warn!("signing the audit log's digests failed: {e}");
         }
+        // Lasting access's last uses, and its ends: mailed a week before, audited when passed.
+        if let Err(e) = self.sweep_lasting() {
+            tracing::warn!("sweeping lasting access's uses and ends failed: {e}");
+        }
         Ok(out)
     }
 

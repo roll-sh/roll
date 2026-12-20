@@ -5559,9 +5559,9 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 `{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
 (an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
 - **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
-  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}`,
-  audited; `roll secrets cas est add NAME [--name D…] [--days N] [--uses N | --reusable | --count N]
-  [--out FILE] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a password, shown
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?,
+  proxied_only?}`, audited; `roll secrets cas est add NAME [--name D…] [--days N] [--uses N |
+  --reusable | --count N] [--out FILE] [--label L] [--allow-new-key] [--proxy-only]`): an id (`est_…`, the username) and a password, shown
   once and kept sealed with the project's data key. A binding is tied to its CA and optionally to
   narrower `names` (each takes itself and every name under it, within the CA's domains), an end, and
   a cap on enrolments. Every request looks its binding up, never cached: revoking it (`DELETE
@@ -5652,7 +5652,10 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   default) the CSR carries the presented certificate's own key (403 "renews onto the same key
   only" otherwise). Onto a new key only where the binding allows one, and only with a `v=2` proof
   ("Behind your own TLS proxy"), which covers the CSR: a `v1` proof covers no body, so anything on
-  the path could put its own key in it. Without a proxy: No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  the path could put its own key in it. That holds for every reenroll through a proxy onto a new
+  key, whether the device presented a certificate or sent the binding's password instead. Through
+  an address proxy, which is recognised only by where it connects from, a reenroll onto a new key
+  takes the binding's password too (HTTP Basic), not only the certificate it passed on. Without a proxy: No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
   the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
   So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
   binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
@@ -5664,10 +5667,26 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   regenerate one (Cisco IOS's `auto-enroll … regenerate`). A device that wants a new key enrols
   it (`simpleenroll`, one use; a spent one-time binding can't, so it gets a new code). A binding that allows a new key (`renew_same_key: false`: every
   binding made before the setting existed, so devices that rekey on renewal keep working, or one
-  an admin set so) takes the old key or a new one, with the binding's password as the only proof. An admin
-  changes it on a binding at any time (`PATCH …/est/bindings/{id} {renew_same_key}`, audited as
-  `ca.est.edit`; `roll secrets cas est set NAME ID --same-key|--allow-new-key`; the switch on the
-  binding's row): its next reenroll follows it. A certificate issued before roll kept keys has none
+  an admin set so) takes the old key or a new one, with the binding's password as the only proof.
+  **So a binding that allows a new key and isn't proxy-only (below) can be rekeyed by anyone who
+  holds its password**: a stolen password renews the device's certificate onto the thief's key
+  (once: the old one is revoked, and the device notices). An admin changes it on a binding at any
+  time (`PATCH …/est/bindings/{id} {renew_same_key?, proxied_only?}`, audited as `ca.est.edit`;
+  `roll secrets cas est set NAME ID --same-key|--allow-new-key`; the switch on the binding's row):
+  its next reenroll follows it.
+- **Proxy-only bindings.** A binding whose devices go through your TLS proxy ("Behind your own TLS
+  proxy") takes requests only through a proxy the CA trusts, with that proxy's proof
+  (`proxied_only`): otherwise whatever ends TLS between the proxy and rolld (a CDN, a load
+  balancer) could strip `Roll-EST-Proxy` and the certificate header, put its own CSR in, and pass
+  the request on as a direct one, whose only proof is the password the device sends along (libest
+  sends it on every request). A binding turns proxy-only by itself at its first enrolment or
+  reenroll through a proxy, in that request's write, and its audit row (`ca.est.enroll` or
+  `ca.est.reenroll`) says so. An admin can set it when making the binding (`proxied_only: true`,
+  `--proxy-only`) or later (`PATCH … {proxied_only: true}`, `roll secrets cas est set NAME ID
+  --proxy-only`, the "proxy only" switch on its row). Turning it off is an admin's explicit act,
+  audited as `ca.est.edit` (`{proxied_only: false}`, `--allow-direct`; the dashboard asks first):
+  a request straight to roll then works with the password again. A request without a valid proxy
+  proof on a proxy-only binding is refused (403, "proxy-only"). A certificate issued before roll kept keys has none
   to compare, so a same-key binding doesn't renew it (403: enrol it again); certificates live 30
   days unless the CA's `max_days` says otherwise, so that passes with them.
 - **A renewal ends what it renews**, in the write that issues the
@@ -5711,13 +5730,21 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
       the body. It's still taken where a changed CSR gains nothing: an enrolment that doesn't rest
       on a device certificate (the password is its proof), and a reenroll onto the same key, so an
       nginx set up before `v2` keeps working there. It's refused (403, naming `v=2`) for an
-      enrolment on a `client_cert` binding that checks a device certificate, and for a reenroll
-      onto a new key (a binding with `renew_same_key: false`).
-  - **Its address** (`proof: "address"`, `addresses`: 1–8 IP addresses or networks no wider than an
-    IPv4 /24 or an IPv6 /64; never loopback, unspecified or link-local, which anything on rolld's
-    own host or link connects from; an IPv4-mapped IPv6 address is its IPv4 one, on both sides):
-    the TCP connection's own source address, never X-Forwarded-For. It covers the body as it is:
-    the connection is rolld's own, with nothing between. Only where nothing is in front of rolld:
+      enrolment on a `client_cert` binding that checks a device certificate, and for every
+      reenroll onto a new key (on a binding with `renew_same_key: false`), whether the device
+      presented a certificate or not.
+  - **Its address** (`proof: "address"`, `addresses`: 1–8 IP addresses, each a single host: a bare
+    address, an IPv4 /32 or an IPv6 /128; never loopback, unspecified or link-local, which anything
+    on rolld's own host or link connects from; an IPv4-mapped IPv6 address is its IPv4 one, on both
+    sides): the TCP connection's own source address, never X-Forwarded-For. It covers the body as
+    it is: the connection is rolld's own, with nothing between. **Nothing else may connect to rolld
+    from that address**: anything that does (a general nginx or load balancer of yours on the same
+    host that passes client headers through) can send any device's certificate header as the
+    proxy. So a range is refused (400): a /24 would take every host in it. A proxy registered with
+    a range before this matches nothing from those entries now; the CA's list flags them
+    (`too_wide` on the proxy, "match nothing" in the dashboard, `roll secrets cas est ls`), so an
+    admin registers it again with its hosts. A reenroll onto a new key through an address proxy
+    takes the binding's password too. Only where nothing is in front of rolld:
     behind roll's edge (`ROLL_EDGE=1`, as on roll.sh, decided as roll's access gate decides it) or
     where rolld trusts X-Forwarded-For (`--code-trust-forwarded-for`: a CDN or load balancer), an
     address proves nothing, so such a proxy is refused when it's registered and never matched.
@@ -10570,11 +10597,19 @@ reads any key there alone.
   **withdraw** an approval that isn't used yet, held or not: `POST
   …/reveal-requests/{id}/withdraw {note?}` (`roll secrets -e production reveal-requests withdraw
   ID`, or the dashboard), from their signed-in session (403 `needs_session` otherwise), audited as
-  `reveal_request.withdraw`; it's `withdrawn` then, and nothing spends it. A held approval counts
-  as its approver is now, as a change request's approvals do: one whose approver can no longer
-  decide it (left the project, no longer an admin of the folder on their standing role, or no
-  longer an approver of its changes) makes applying the request 409 `stale`, and the request is
-  marked so. Applying it uses the held one (else one of the author's, free and within the
+  `reveal_request.withdraw`; it's `withdrawn` then, and nothing spends it. Only while it still
+  waits: past its hour (a held one, past its hold's end) it's `expired`, and withdrawing it is 409.
+  Its person is mailed (as approvers are of a request): who withdrew it, what it was for, and for a
+  held one the change request that can't be applied with it now. The dashboard shows a held
+  approval, to its person and its approvers, as "held for request req_… until <its end>", linking
+  to the request, and asks before withdrawing one, saying it blocks that request's apply. **Every
+  approval counts as its approver is now, at each use**, as a change request's approvals do: a
+  look approval at the reveal that would use it, a lasting one at the registration, an author's
+  free one at an apply. One whose approver can no longer decide it (left the project, no longer an
+  admin of the folder on their standing role, or no longer an approver of its changes) is never
+  used: the reveal or registration is refused as with none (a look's refusal names the approver).
+  A held one whose approver can't makes applying the request 409 `stale`, and the request is
+  marked so; a hold past its end is `expired`, not stale. Applying it uses the held one (else one of the author's, free and within the
   hour), in the apply's write, whoever applies, and records the link as the author's; the audit
   rows (`reveal_request.use`, `link.record`) name the applier and say "for" the author. With none,
   applying is 403 `author_lasting_approval_required`, naming the author and the link and carrying
@@ -10651,7 +10686,46 @@ reads any key there alone.
   (previews' own rules route), remove an import (`PUT …/imports` of the folder in `lasting.to`), or
   have the writer change the referencing key (`lasting.name` in `lasting.to`). References a product bound (`roll://`, read as its maker) are that
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
-  maker.
+  maker. Each row also says when it last read the environment (`last_used_at`) and whether it's
+  `unused`, and, where lasting approvals end, when its own ends (`expires_at`, `expired`): see
+  "Lasting access that ends".
+- **Lasting access that ends.** Like Infisical's temporary access, Vault's TTLs and AWS IAM Access
+  Analyzer's unused-access findings, an environment that asks for approved reveals may set
+  `lasting_days` (1–365; `PUT …/policy`, `roll secrets envs protect production --reveal-approval
+  --lasting-days 90`; `null` or `--no-lasting-days`: until removed, the default). Every lasting
+  approval recorded there then carries an end, `lasting_days` after it's recorded (`expires_at` on
+  its row). Setting it cuts nothing off at once: every row of the list without an end, made
+  before approved reveals or under an approval, gets the full term from then, and the policy's
+  audit row says how many. Changing it applies to what's recorded or renewed after; clearing it,
+  or ending approved reveals there, clears every end. Past its end a registration reads that
+  environment no more, failing closed as one with no record does, through the check each kind
+  already makes that it's held: a link's (a reference, an import, a base) resolves for nobody, a
+  preview rule's previews read as untrusted, a share counts for nothing, a sync pushes nothing
+  (an error, and after a day it's paused), an identity doesn't log in (one that reads every
+  environment, or a gateway's, stops when any of its rows ends), a key's hosts swap nothing, a
+  gateway's link drops within 30 seconds and doesn't connect, and the backups don't run. To
+  renew it, its maker asks for a new lasting approval for exactly that registration (`kind:
+  "lasting"` with the row's `lasting`, as a `lasting_approval_required` answer gives it), and once
+  it's approved spends it with `POST …/environments/{env}/lasting-access/{registration}/{id}/renew`
+  (`roll secrets envs renew-lasting production sync syn_…`; the dashboard's "Renew" on the row):
+  the end moves `lasting_days` from now, under that approval, audited `lasting.renew`, and an
+  expired row reads again. Only the row's person renews it, needing reveal where it reads; someone
+  who waits on no one (the operator, an admin) renews it with no approval. It's a person's call:
+  roll's MCP server is refused, as every spend of an approval is. A week before an end, the
+  environment's approvers and the row's person are mailed once for that end (the notifier that
+  mails reveal requests), and the sweep audits `lasting.expired` once when it finds a row past its
+  end, each row claimed in its own write.
+- **Last use.** Each row says when it last read the environment (`last_used_at`): a sync's last
+  push, an identity's last login, a gateway's link's last report (every 30 seconds while it's up)
+  and a backup schedule's last run, from their own records; a key's hosts' last swap, a share's
+  and a link's last resolve through it and a preview rule's last read, kept in `lasting_uses`. Those
+  are noted in memory where the read happens and written at most once an hour per row per node,
+  never per read, and the database keeps a newer use only an hour past the one it has; a read
+  region's reads aren't counted. Names and times only, never a value. A row with no recorded use
+  for the environment's `unused_after_days` (1–365, 30 by default; `--unused-after-days`) is
+  `unused: true`, counted from the last of its last use, when it was made or renewed, and when
+  roll began keeping uses (`secrets-lasting-uses-1`), so nothing is flagged for want of a record.
+  A paused or stopped row isn't flagged.
 - **Copies out of it.** A person whose reveals wait there can't promote its values into an
   environment that doesn't ask (403): they'd read them there alone. Into another environment that
   asks, the copy stays where it lands (under that environment's approvers, and after it stops
@@ -11271,7 +11345,7 @@ region:
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?, reveal_approval?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. `reveal_approval` ("Approved reveals"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it); turning it off asks a recent sign-in as step-up's off does. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?, reveal_approval?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. `reveal_approval` ("Approved reveals"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it); turning it off asks a recent sign-in as step-up's off does. `lasting_days` (1–365, "Lasting access that ends"): kept when absent, `null` clears it, only with `reveal_approval` (400 otherwise; ending approved reveals clears it). `unused_after_days` (1–365): kept when absent, `null` is 30. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -11330,7 +11404,8 @@ region:
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used`, `expired` or `withdrawn`) ("Approved reveals") |
-| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind); its standing admins and the operator, 404 for anyone else ("Reviewing lasting access") |
+| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind), each with `last_used_at`, `unused`, and `expires_at` and `expired` where lasting approvals end; its standing admins and the operator, 404 for anyone else ("Reviewing lasting access", "Last use") |
+| `POST /environments/{env}/lasting-access/{registration}/{id}/renew` | | `{registration, id, approval?, expires_at}`: the row's lasting approval ends `lasting_days` from now, spending the caller's approved lasting request for exactly the row's `lasting` (403 `lasting_approval_required` carrying it when there's none), or none for a caller who waits on no one; 404 for a row the list doesn't have, 400 where lasting approvals don't end, 403 for anyone but the row's person or without reveal there; audited `lasting.renew` ("Lasting access that ends") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |

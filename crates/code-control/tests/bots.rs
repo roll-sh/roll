@@ -1382,7 +1382,9 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let start = home.nth("bot.start", 1).await;
     let (_, _, _, _, token) = started(&start);
     let Command::BotStart { runtime_mode, .. } = start.1 else { unreachable!() };
-    assert_eq!(runtime_mode, Some(RuntimeMode::FullAccess), "its turn never stops to ask on its own sandbox");
+    // Full access is off until a running thread is lowered when its turn reads outside text (MCP
+    // gap review 18, item 1): the turn asks before commands, on its own sandbox too.
+    assert_eq!(runtime_mode, None, "full access is off: its turn asks before commands");
     let b = bot().await;
     assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(true)), "{b}");
     // The threads its turn starts there: full_access by default. The bot's token outside a turn,
@@ -1401,7 +1403,7 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     };
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-1", None)), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(mode(home.nth("thread.create", 1).await), RuntimeMode::FullAccess);
+    assert_eq!(mode(home.nth("thread.create", 1).await), RuntimeMode::AutoEdit);
     let plain = w.token("acme", "agent:rev").await;
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-2", Some("full_access"))), Some(&plain)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "not a turn: {v}");
@@ -1500,7 +1502,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let start = home.nth("bot.start", 2).await;
     let (_, _, prompt, _, turn_token) = started(&start);
     assert!(has_platform(&start) && prompt.contains("## roll's platform") && !prompt.contains("## Not on your home"), "{prompt}");
-    assert!(matches!(start.1, Command::BotStart { runtime_mode: Some(RuntimeMode::FullAccess), .. }));
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "full access is off (review 18 item 1)");
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Platform's here." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 2, "completed");
     w.turn_until("ana", &second, "answered", |t| t["state"] == "done").await;

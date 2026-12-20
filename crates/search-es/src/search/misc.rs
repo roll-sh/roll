@@ -235,6 +235,14 @@ pub async fn search_template(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if let Some(p) = profile {
         req.source.profile = p;
     }
+    // A template that names a linked remote cluster is the search it renders to, there too:
+    // the remote authorizes a search, under the link's ceiling and its own document and
+    // field level security (`crate::remote::links::search`). It rendered here, and the
+    // documents its queries name were checked here, as a search's are.
+    if let Some(out) = Box::pin(crate::remote::links::search(ctx, &req, Some(&rendered))).await? {
+        super::analytics_record(ctx, watch, &req, &out);
+        return Reply::ok(render(&out, &req));
+    }
     let out = run(ctx, req.clone())?;
     super::analytics_record(ctx, watch, &req, &out);
     Reply::ok(render(&out, &req))
