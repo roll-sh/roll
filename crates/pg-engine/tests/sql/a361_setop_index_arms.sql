@@ -4,8 +4,9 @@
 -- Only Scans, a UNION's Merge Append of them. roll sorted a Seq Scan for every arm. An INTERSECT's and an
 -- EXCEPT's arms take the index order now where the form over it costs less, for columns whose equal values
 -- are the same value (ints, dates, text under a deterministic collation); numeric and bpchar arms stay sorted
--- (which of 1.0 and 1.00 is kept must not follow an index's order among equal keys). A UNION's arms are left
--- as they were until its executor merges ordered arms.
+-- (which of 1.0 and 1.00 is kept must not follow an index's order among equal keys). A UNION's arms too, when
+-- every one of them has such an index (an arm of a UNION under it, or of a UNION ALL, is one of its arms):
+-- the executor merges them as it reads them.
 CREATE TABLE a361z_a (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4), w int) WITH (autovacuum_enabled = off);
 CREATE TABLE a361z_b (id int PRIMARY KEY, v int, t text, d date, n numeric, c char(4), w int) WITH (autovacuum_enabled = off);
 INSERT INTO a361z_a SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 300 END, 't' || g % 200, DATE '2026-01-01' + g % 90, (g % 40) + 0.0, 'c' || g % 30, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 300 END FROM generate_series(1, 3000) g;
@@ -25,20 +26,24 @@ VACUUM (ANALYZE) a361z_a;
 VACUUM (ANALYZE) a361z_b;
 SET max_parallel_workers_per_gather = 0;
 SET enable_hashagg = off;
--- INTERSECT and EXCEPT: a SetOp over the arms' index scans.
+-- INTERSECT and EXCEPT: a SetOp over the arms' index scans; a UNION: their Merge Append.
 EXPLAIN (COSTS OFF) SELECT id FROM a361z_a INTERSECT SELECT id FROM a361z_b;
 EXPLAIN (COSTS OFF) SELECT v FROM a361z_a EXCEPT ALL SELECT v FROM a361z_b;
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1;
 EXPLAIN (COSTS OFF) SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b;
 EXPLAIN (COSTS OFF) SELECT d FROM a361z_a EXCEPT SELECT d FROM a361z_b;
 EXPLAIN (COSTS OFF) SELECT v, t FROM a361z_a INTERSECT SELECT v, t FROM a361z_b;
 -- An index whose NULLs come first isn't in the set operation's order: sorted.
 EXPLAIN (COSTS OFF) SELECT w FROM a361z_a INTERSECT SELECT w FROM a361z_b;
 EXPLAIN SELECT id FROM a361z_a INTERSECT SELECT id FROM a361z_b;
+EXPLAIN SELECT id FROM a361z_a UNION SELECT id FROM a361z_b;
 -- Rows: NULLs (last in the index's order as in the Sort's) and duplicates.
 SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s;
 SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a INTERSECT ALL SELECT v FROM a361z_b) s;
 SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a EXCEPT ALL SELECT v FROM a361z_b) s;
 SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_b EXCEPT SELECT v FROM a361z_a) s;
+SELECT count(*), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s;
+SELECT * FROM (SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 5 OFFSET 298;
 SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b) s;
 SELECT min(d), max(d), count(*) FROM (SELECT d FROM a361z_a EXCEPT SELECT d FROM a361z_b) s;
 SELECT * FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s ORDER BY v NULLS FIRST LIMIT 3;
@@ -48,6 +53,16 @@ SELECT count(*), sum(v), md5(string_agg(t, ',' ORDER BY v, t)) FROM (SELECT v, t
 SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_a INTERSECT SELECT n FROM a361z_b) s;
 SELECT md5(string_agg(n::text, ',' ORDER BY n)), count(*) FROM (SELECT n FROM a361z_b INTERSECT SELECT n FROM a361z_a) s;
 SELECT md5(string_agg('[' || c || ']', ',' ORDER BY c)), sum(octet_length(c::text)), count(*) FROM (SELECT c FROM a361z_a INTERSECT SELECT c FROM a361z_b) s;
+-- A UNION of a UNION, and a UNION ALL under a UNION, are one list of arms; an index of few values.
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a;
+EXPLAIN (COSTS OFF) SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT id FROM a361z_a;
+SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a) s;
+SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT id FROM a361z_a) s;
+SELECT * FROM (SELECT v FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 6 OFFSET 296;
 RESET enable_hashagg;
 -- Hashing on: hashed, the arms as they were.
 EXPLAIN (COSTS OFF) SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b;
+-- Under an ORDER BY the sorted form wins with hashing on, and a UNION of a UNION's three arms are ordered as
+-- one list (the UNION under it, planned alone, is hashed).
+EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a ORDER BY 1;
+SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a ORDER BY 1) s;

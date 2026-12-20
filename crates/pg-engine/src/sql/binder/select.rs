@@ -1747,7 +1747,8 @@ impl Binder<'_, '_> {
         // (A UNION ALL's arms are planned; its order may merge them.)
         if !self.deparse {
             self.planned_in_analysis += 1;
-            crate::sql::paths::plan_ordered_append(self.ctx, &mut plan);
+            // (`setop_leaves`: Some while a set operation's own arms are bound.)
+            crate::sql::paths::plan_ordered_append(self.ctx, &mut plan, self.setop_leaves.is_some());
         }
         Ok((plan, cols))
     }

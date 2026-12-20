@@ -76,8 +76,8 @@ fn leaves<'p>(
 }
 
 /// A set operation's ORDER BY (and LIMIT), over arms planned on their own: an ordered
-/// UNION ALL may merge them.
-pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan) {
+/// UNION ALL may merge them. `nested`: the set operation is an arm of another.
+pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan, nested: bool) {
     let planner = Planner::new(ctx);
     let (sort, lim) = match &mut *plan {
         Plan::Limit { input, limit, offset, .. } => {
@@ -102,7 +102,11 @@ pub fn plan_ordered_append(ctx: &ExecCtx, plan: &mut Plan) {
         Plan::Sort { input, .. } => grouped(input),
         x => grouped(x),
     };
-    if over_setop {
+    // (A UNION that is an arm of a set operation is decided there: under a UNION its arms are
+    // that UNION's (plan_union_children), ordered with the others or not at all; planned as
+    // if it stood alone it could take an order the list as a whole doesn't.)
+    let arm_union = nested && matches!(&*level, Plan::SetOp { kind: crate::sql::plan::SetOpKind::Union, all: false, .. });
+    if over_setop && !arm_union {
         planner.setop_arms_in_order(level);
     }
 }

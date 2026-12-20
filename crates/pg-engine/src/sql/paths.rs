@@ -6330,72 +6330,105 @@ impl Planner<'_, '_> {
         let Plan::SetOp { kind, all, left, right, nondet, .. } = so else {
             return false;
         };
-        // (A UNION ALL is an Append: no order of its own. A UNION's arms stay as they are for
-        // now: for the types arms are ordered for, the executor hashes and sorts a UNION
-        // whatever order its arms come in (`SetOpNode::sorted_union`), so an index scan's
-        // order would cost its scan and buy nothing, 5% on a million-row UNION under an
-        // ORDER BY. They follow once such a UNION is merged as its arms are read.)
-        if *kind == SetOpKind::Union {
-            let _ = all;
+        // (A UNION ALL is an Append: no order of its own.)
+        if *kind == SetOpKind::Union && *all {
             return false;
         }
-        let types = analyzejoins::col_types(left);
+        // (A UNION's left input may be a UNION itself, or a UNION ALL: its first arm's types.)
+        let mut typed: &Plan = left;
+        loop {
+            match typed {
+                Plan::SetOp { left, .. } => typed = left,
+                Plan::Append { inputs, inh: None, .. } if !inputs.is_empty() => typed = &inputs[0],
+                _ => break,
+            }
+        }
+        let types = analyzejoins::col_types(typed);
         if nondet.iter().any(Option::is_some) || types.is_empty() || !types.iter().all(setop_arm_plain) {
             return false;
         }
-        let union = *kind == SetOpKind::Union;
-        let mut changed = false;
-        for arm in [left, right] {
-            // (A UNION's arm that is a UNION: one list of arms.)
-            if union && matches!(&**arm, Plan::SetOp { kind: SetOpKind::Union, all: false, .. }) {
-                changed |= self.order_setop_arms(take(arm));
-                continue;
+        // A UNION's arms are ordered together or not at all: its executor merges arms that
+        // all come in order (`setop_sorted::union_merged`) and hashes any other list whatever
+        // order some of its arms come in, where an index scan would cost its scan and buy
+        // nothing. (PostgreSQL orders each arm it can and sorts the rest under the Merge
+        // Append; that plan is left for when a mixed list is merged at no loss.)
+        if *kind == SetOpKind::Union {
+            let (mut l, mut r) = (left.clone(), right.clone());
+            if !(self.order_setop_arm(&mut l, &types, true) && self.order_setop_arm(&mut r, &types, true)) {
+                return false;
             }
-            // A sequential scan through projections of its columns.
-            let mut q: &Plan = arm;
-            let scan = loop {
-                match q {
-                    Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => q = input,
-                    Plan::Scan(s) => break matches!(s.access, Access::Seq) && s.index.is_none(),
-                    _ => break false,
+            (*left, *right) = (l, r);
+            return true;
+        }
+        let l = self.order_setop_arm(left, &types, false);
+        let r = self.order_setop_arm(right, &types, false);
+        l || r
+    }
+
+    /// `order_setop_arms` for one arm of a set operation of columns `types`. Whether it is in
+    /// the order now (a UNION's arm that is a list of arms: whether they all are).
+    fn order_setop_arm(&self, arm: &mut Arc<Plan>, types: &[DataType], union: bool) -> bool {
+        use crate::sql::plan::SetOpKind;
+        // (A UNION's arm that is a UNION, or a UNION ALL: one list of arms, as
+        // plan_union_children folds them into the UNION's own.)
+        if union {
+            match &**arm {
+                Plan::SetOp { kind: SetOpKind::Union, all: false, .. } => return self.order_setop_arms(take(arm)),
+                Plan::SetOp { kind: SetOpKind::Union, all: true, nondet, .. } if nondet.iter().all(Option::is_none) => {
+                    let Plan::SetOp { left, right, .. } = take(arm) else { return false };
+                    return self.order_setop_arm(left, types, union) && self.order_setop_arm(right, types, union);
                 }
-            };
-            if !scan || analyzejoins::col_types(arm) != types {
-                continue;
-            }
-            let keys: Vec<SortKey> = types
-                .iter()
-                .enumerate()
-                .map(|(i, t)| SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None })
-                .collect();
-            // (The arm was planned with its level: its scan's path chosen again, for the order,
-            // by a planner that has the ends that planning read and counts none of its own,
-            // `Planner::rederiving`: PostgreSQL plans the arm once.)
-            let mut fresh = (**arm).clone();
-            let mut q = &mut fresh;
-            let mut again_by = None;
-            loop {
-                match q {
-                    Plan::Project { input, .. } => q = take(input),
-                    Plan::Scan(s) => {
-                        again_by = Some(Planner::rederiving(self.ctx, s));
-                        let mut again = unchosen(s, s.filter.clone());
-                        again.written = s.written.clone();
-                        again.access = Access::Unplanned;
-                        **s = again;
-                        break;
-                    }
-                    _ => break,
+                Plan::Append { inh: None, .. } => {
+                    let Plan::Append { inputs, .. } = take(arm) else { return false };
+                    return inputs.iter_mut().all(|a| self.order_setop_arm(a, types, union));
                 }
-            }
-            let Some(again_by) = again_by else { continue };
-            let mut tmp = Plan::Sort { input: Arc::new(fresh), keys };
-            if again_by.ordered_scan(&mut tmp, &vec![true; types.len()], None) && !matches!(tmp, Plan::Sort { .. }) {
-                *arm = Arc::new(tmp);
-                changed = true;
+                _ => {}
             }
         }
-        changed
+        // A sequential scan through projections of its columns.
+        let mut q: &Plan = arm;
+        let scan = loop {
+            match q {
+                Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => q = input,
+                Plan::Scan(s) => break matches!(s.access, Access::Seq) && s.index.is_none(),
+                _ => break false,
+            }
+        };
+        if !scan || analyzejoins::col_types(arm) != types {
+            return false;
+        }
+        let keys: Vec<SortKey> = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None })
+            .collect();
+        // (The arm was planned with its level: its scan's path chosen again, for the order,
+        // by a planner that has the ends that planning read and counts none of its own,
+        // `Planner::rederiving`: PostgreSQL plans the arm once.)
+        let mut fresh = (**arm).clone();
+        let mut q = &mut fresh;
+        let mut again_by = None;
+        loop {
+            match q {
+                Plan::Project { input, .. } => q = take(input),
+                Plan::Scan(s) => {
+                    again_by = Some(Planner::rederiving(self.ctx, s));
+                    let mut again = unchosen(s, s.filter.clone());
+                    again.written = s.written.clone();
+                    again.access = Access::Unplanned;
+                    **s = again;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(again_by) = again_by else { return false };
+        let mut tmp = Plan::Sort { input: Arc::new(fresh), keys };
+        if again_by.ordered_scan(&mut tmp, &vec![true; types.len()], None) && !matches!(tmp, Plan::Sort { .. }) {
+            *arm = Arc::new(tmp);
+            return true;
+        }
+        false
     }
 
     /// pull_up_simple_union_all / set_append_rel_size: a filter over a UNION ALL of arms

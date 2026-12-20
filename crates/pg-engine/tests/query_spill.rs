@@ -1053,3 +1053,74 @@ fn set_operations_read_their_inputs_as_they_come() {
     drop(s);
     eng.shutdown();
 }
+
+/// A UNION whose arms all come in an index's order is merged as it is read
+/// (`setop_sorted::union_merged`), nothing hashed or sorted, and gives the rows the hashed form
+/// gives: two arms, three (a UNION of a UNION), ids each once and a column of seven values. One
+/// with an arm that has no such index is hashed as before, with no arm read from an index: its
+/// arms are ordered together or not at all.
+#[test]
+fn a_unions_ordered_arms_are_merged() {
+    use pg_engine::exec::nodes::UNIONS_MERGED;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "CREATE TABLE um_a (id int PRIMARY KEY, v int) WITH (autovacuum_enabled = off)",
+        "CREATE TABLE um_b (id int PRIMARY KEY, v int) WITH (autovacuum_enabled = off)",
+        "CREATE TABLE um_c (id int, v int) WITH (autovacuum_enabled = off)",
+        "INSERT INTO um_a SELECT g, g % 7 FROM generate_series(1, 20000) g",
+        "INSERT INTO um_b SELECT g, g % 5 + 4 FROM generate_series(10001, 30000) g",
+        // (No index, its ids in no order and each twice.)
+        "INSERT INTO um_c SELECT 25001 + (g * 7919) % 10000, g FROM generate_series(1, 20000) g",
+        "CREATE INDEX um_av ON um_a (v)",
+        "CREATE INDEX um_bv ON um_b (v)",
+        "VACUUM (ANALYZE) um_a",
+        "VACUUM (ANALYZE) um_b",
+        "VACUUM (ANALYZE) um_c",
+        "SET max_parallel_workers_per_gather = 0",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    let sum = |arms: &str| format!("SELECT count(*) * 1000003 + sum(x) FROM ({arms} ORDER BY 1) s");
+    // (The distinct ids 1..30000, twice; the values 0..6 and 4..8.)
+    let merged = [
+        ("SELECT id AS x FROM um_a UNION SELECT id FROM um_b", 30_000i64, 30_000i64 * 30_001 / 2),
+        ("SELECT id AS x FROM um_a UNION SELECT id FROM um_b UNION SELECT id FROM um_a", 30_000, 30_000 * 30_001 / 2),
+        ("SELECT v AS x FROM um_a UNION SELECT v FROM um_b", 9, 36),
+    ];
+    // (The ids 1..20000 and 25001..35000.)
+    let mixed = [
+        ("SELECT id AS x FROM um_a UNION SELECT id FROM um_c", 30_000i64, 20_000i64 * 20_001 / 2 + (25_001 + 35_000) * 10_000 / 2),
+        ("SELECT id AS x FROM um_a UNION SELECT id FROM um_b UNION SELECT id FROM um_c", 35_000, 35_000 * 35_001 / 2),
+    ];
+    for hashagg in ["on", "off"] {
+        q(&mut s, &format!("SET enable_hashagg = {hashagg}")).unwrap();
+        for (arms, rows, xs) in merged {
+            let before = UNIONS_MERGED.load(Relaxed);
+            let got = int(&mut s, &sum(arms));
+            // (The count is the process's: it only rises, so only a rise is checked.)
+            assert!(UNIONS_MERGED.load(Relaxed) > before, "the arms' index order merged: {arms} (hashagg {hashagg})");
+            assert_eq!(got, rows * 1_000_003 + xs, "{arms} (hashagg {hashagg})");
+        }
+        for (arms, rows, xs) in mixed {
+            let plan = format!("{:?}", q(&mut s, &format!("EXPLAIN (COSTS OFF) {arms} ORDER BY 1")).unwrap());
+            assert!(!plan.contains("Index"), "an arm read from an index in a list that isn't merged (hashagg {hashagg}): {plan}");
+            assert_eq!(int(&mut s, &sum(arms)), rows * 1_000_003 + xs, "{arms} (hashagg {hashagg})");
+        }
+    }
+    q(&mut s, "RESET enable_hashagg").unwrap();
+    // The same rows where the arms are sequential scans, hashed.
+    q(&mut s, "SET enable_indexscan = off").unwrap();
+    q(&mut s, "SET enable_indexonlyscan = off").unwrap();
+    q(&mut s, "SET enable_bitmapscan = off").unwrap();
+    let before = UNIONS_MERGED.load(Relaxed);
+    for (arms, rows, xs) in merged {
+        assert_eq!(int(&mut s, &sum(arms)), rows * 1_000_003 + xs, "{arms}");
+    }
+    // (No other test of this binary merges a UNION's arms.)
+    assert_eq!(UNIONS_MERGED.load(Relaxed), before, "no index order, nothing merged");
+    drop(s);
+    eng.shutdown();
+}

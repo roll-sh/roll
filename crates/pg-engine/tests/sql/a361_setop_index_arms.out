@@ -69,6 +69,15 @@ SetOp Except All
   ->  Index Only Scan Backward using a361z_bv on a361z_b
 -- EXPLAIN
 
+> EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.id
+        ->  Index Only Scan using a361z_a_pkey on a361z_a
+        ->  Index Only Scan Backward using a361z_bv on a361z_b
+-- EXPLAIN
+
 > EXPLAIN (COSTS OFF) SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b
 QUERY PLAN:text
 SetOp Intersect All
@@ -110,6 +119,15 @@ SetOp Intersect  (cost=0.56..226.56 rows=3000 width=4)
   ->  Index Only Scan using a361z_b_pkey on a361z_b  (cost=0.28..112.28 rows=4000 width=4)
 -- EXPLAIN
 
+> EXPLAIN SELECT id FROM a361z_a UNION SELECT id FROM a361z_b
+QUERY PLAN:text
+Unique  (cost=0.57..289.07 rows=7000 width=4)
+  ->  Merge Append  (cost=0.57..271.57 rows=7000 width=4)
+        Sort Key: a361z_a.id
+        ->  Index Only Scan using a361z_a_pkey on a361z_a  (cost=0.28..89.28 rows=3000 width=4)
+        ->  Index Only Scan using a361z_b_pkey on a361z_b  (cost=0.28..112.28 rows=4000 width=4)
+-- EXPLAIN
+
 > SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a INTERSECT SELECT v FROM a361z_b) s
 count:int8 | count:int8 | sum:int8
 246 | 245 | 30625
@@ -129,6 +147,20 @@ count:int8 | count:int8 | sum:int8
 count:int8 | count:int8 | sum:int8
 5 | 5 | 500
 -- SELECT 1
+
+> SELECT count(*), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s
+count:int8 | sum:int8
+3002 | 4501500
+-- SELECT 1
+
+> SELECT * FROM (SELECT id FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 5 OFFSET 298
+id:int4
+298
+299
+300
+301
+302
+-- SELECT 5
 
 > SELECT md5(string_agg(t, ',')), count(*) FROM (SELECT t FROM a361z_a INTERSECT ALL SELECT t FROM a361z_b) s
 md5:text | count:int8
@@ -172,6 +204,44 @@ md5:text | sum:int8 | count:int8
 1dac47d2c3e14395e54ffaa53491947a | 50 | 20
 -- SELECT 1
 
+> EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.id
+        ->  Index Only Scan using a361z_a_pkey on a361z_a
+        ->  Index Only Scan using a361z_b_pkey on a361z_b
+        ->  Index Only Scan using a361z_av on a361z_a a361z_a_1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT id FROM a361z_a
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.v
+        ->  Index Only Scan using a361z_av on a361z_a
+        ->  Index Only Scan using a361z_b_pkey on a361z_b
+        ->  Index Only Scan using a361z_a_pkey on a361z_a a361z_a_1
+-- EXPLAIN
+
+> SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a) s
+count:int8 | count:int8 | sum:int8
+4001 | 4000 | 8002000
+-- SELECT 1
+
+> SELECT count(*), count(v), sum(v) FROM (SELECT v FROM a361z_a UNION ALL SELECT id FROM a361z_b UNION SELECT id FROM a361z_a) s
+count:int8 | count:int8 | sum:int8
+4001 | 4000 | 8002000
+-- SELECT 1
+
+> SELECT * FROM (SELECT v FROM a361z_a UNION SELECT v FROM a361z_b ORDER BY 1) s LIMIT 6 OFFSET 296
+v:int4
+297
+298
+299
+NULL
+-- SELECT 4
+
 > RESET enable_hashagg
 -- RESET
 
@@ -181,4 +251,19 @@ HashSetOp Intersect
   ->  Seq Scan on a361z_b
   ->  Seq Scan on a361z_a
 -- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361z_a.id
+        ->  Index Only Scan using a361z_a_pkey on a361z_a
+        ->  Index Only Scan using a361z_b_pkey on a361z_b
+        ->  Index Only Scan using a361z_av on a361z_a a361z_a_1
+-- EXPLAIN
+
+> SELECT count(*), count(id), sum(id) FROM (SELECT id FROM a361z_a UNION SELECT id FROM a361z_b UNION SELECT v FROM a361z_a ORDER BY 1) s
+count:int8 | count:int8 | sum:int8
+4001 | 4000 | 8002000
+-- SELECT 1
 

@@ -5259,6 +5259,9 @@ impl SortNode {
 #[doc(hidden)]
 pub static SORT_SKIPPED: crate::counter::Counter = crate::counter::Counter::new();
 
+/// UNIONs whose arms came in order and were merged as read (`setop_sorted::union_merged`; tests).
+pub static UNIONS_MERGED: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Rows a projection handed up as stored bytes, its columns picked (`ProjectNode::next_stored_batch`; tests).
 pub static STORED_PICKED: crate::counter::Counter = crate::counter::Counter::new();
 
@@ -6913,6 +6916,16 @@ impl SetOpNode {
     /// the Unique's output).
     fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<super::setop_sorted::Rows> {
         let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        // (Every arm comes in the form's order, an index's, `SetOpOrder::presorted`: merged
+        // as they are read, the first row of each run kept; nothing is hashed, sorted or
+        // held. The planner orders arms only where equal rows are the same row, so which is
+        // kept doesn't show; under EXPLAIN ANALYZE the form runs with its figures.)
+        if !ctx.instrumented() && !self.ties_differ() && !o.presorted.is_empty() && o.presorted.iter().all(|p| *p) {
+            let list = self.union_arms();
+            if o.presorted.len() == list.len() {
+                return super::setop_sorted::union_merged(&list, order, self.key_norms(ctx), ctx);
+            }
+        }
         if self.ties_differ() || ctx.instrumented() {
             let list = self.union_arms();
             // (The Sort over the arms, or their Merge Append, is counted at the set
