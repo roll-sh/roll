@@ -34,7 +34,7 @@ const TOOLS: [&str; 133] = [
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 57;
+const AGENT_TOOLS: usize = 58;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 53] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",

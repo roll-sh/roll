@@ -1172,11 +1172,11 @@ fn every_tool() -> Vec<Value> {
         tool(
             "save_to_profile",
             "Save to your person's profile",
-            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. Refused outside their chat (not_your_chat) and from a turn that read outside words (untrusted_turn).",
+            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. Refused outside their chat (not_your_chat) and from a turn that read outside words (untrusted_turn). Kind fact (the person's own bot, in any of its turns for them): one short line about their setup, kept at once with no card (status learned); never a secret (looks_secret).",
             json!({
                 "owner": s("Owner of the bot (you)"), "bot": s("Your handle"),
-                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret"] }),
-                "text": s("The preference or note (at most 2 KiB); not for kind secret"),
+                "kind": json!({ "type": "string", "enum": ["preference", "note", "secret", "fact"] }),
+                "text": s("The preference or note (at most 2 KiB), or the fact (one line, at most 280 bytes); not for kind secret"),
                 "name": s("kind secret only: the key's name (letters, digits, _), never its value"),
             }),
             &["owner", "bot", "kind"],
