@@ -3789,8 +3789,8 @@ impl Ddl<'_, '_> {
         let scope = IndexScope::enter(&bix, self);
         progress.scanning();
         // (With workers, as max_parallel_maintenance_workers has it: `parbuild`.)
-        // (A modelled table's btree in the workers too: its model laid out from the keys they
-        // take, `sizing::btree_from_build`, as the serial pass below takes them.)
+        // The parallel build makes the btree model during the merge for integer
+        // keys, or from the workers' separate keys for other types.
         let ctx = self.ctx;
         let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
@@ -3799,7 +3799,7 @@ impl Ddl<'_, '_> {
                 // A modelled row-id heap of at least 1 MiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
                 0 if measures || !t.has_rowid() || blocks.unwrap_or(0) < 128 => None,
-                w => self.build_index_parallel(t, ix, &bix, w, &progress, !measures, given)?,
+                w => self.build_index_parallel(t, ix, &bix, w, &progress, if measures { None } else { writes }, given)?,
             },
             false => None,
         };
@@ -3815,6 +3815,7 @@ impl Ddl<'_, '_> {
         let serial = parallel.is_none();
         let mut model_keys = writes.map(|w| (w, Vec::new()));
         let mut par_counted = None;
+        let mut par_tree = None;
         let mut clustered = None;
         let measured = match parallel {
             Some(super::parbuild::ParBuilt::Measured(m)) => {
@@ -3824,9 +3825,10 @@ impl Ddl<'_, '_> {
                 }
                 Some(m)
             }
-            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, keys }) => {
+            Some(super::parbuild::ParBuilt::Modelled { rows, tuples, tree }) => {
                 par_counted = Some((rows, tuples));
-                model_keys = model_keys.map(|(w, _)| (w, keys));
+                model_keys = None;
+                par_tree = tree.map(|b| *b);
                 None
             }
             None if measures => self.measure_rows_with(t, Some(Some(ix.oid)), Some(&mut step))?,
@@ -3881,7 +3883,7 @@ impl Ddl<'_, '_> {
             progress.loaded(entries);
         }
         let counted = par_counted.or_else(|| measured.is_none().then_some((rows, entries as usize)));
-        let prebuilt = model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db));
+        let prebuilt = par_tree.or_else(|| model_keys.and_then(|(w, keys)| crate::exec::sizing::btree_from_build(t, &bix, keys, w, &ctx.sess.db)));
         self.note_index_built(t, ix)?;
         self.index_built_from(t, ix, measured, counted, prebuilt)?;
         Ok(clustered)
