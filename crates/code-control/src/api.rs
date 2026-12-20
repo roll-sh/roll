@@ -75,12 +75,20 @@ pub enum Via {
     /// A bearer token roll code reads itself (an owner's `rlc_`, an agent's or a bot's, an
     /// automation's, a review app's, the operator's own), or none.
     Bearer,
+    /// A call through roll's MCP server (`roll_auth::mcp::through_mcp_server`: `/v1/mcp`'s tool
+    /// calls, `/v1/code/mcp`'s, and either's on the repo's owner after a fleet's forward), whatever
+    /// it carries: an agent may be acting through a person's open session or the operator's token,
+    /// so it's never the person themselves, as rolld's gate refuses it a `session_only` route.
+    McpServer,
 }
 
 impl<St: Send + Sync> FromRequestParts<St> for Via {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &St) -> Result<Self, Self::Rejection> {
+        if roll_auth::mcp::through_mcp_server(&parts.extensions) {
+            return Ok(Via::McpServer);
+        }
         Ok(match roll_auth::Grant::on(&parts.extensions) {
             Some(g) if g.kind == roll_auth::GrantKind::Session => Via::Session,
             Some(_) => Via::Grant,

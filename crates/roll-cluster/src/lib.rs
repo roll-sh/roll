@@ -120,7 +120,8 @@
 //! in-process callers made it), `x-roll-code-mark`; and, when it came through roll's MCP server
 //! (`roll_auth::mcp::hop_mark`: a person's session's call too), `x-roll-code-mcp`, which
 //! [`accept_forwarded`] and [`require_signed`] turn back into its mark on the owner
-//! (`roll_auth::mcp::from_hop`). Bodies with a known length up to
+//! (`roll_auth::mcp::from_hop`). A product that builds its own request to forward (roll search's
+//! API, roll tasks) puts all of that on it with [`carry`] first. Bodies with a known length up to
 //! `forward_buffer` (4 MiB) are buffered so the forward can be retried once, after routing
 //! again, on a connection error or on an Unavailable answer (a 503 carrying
 //! `x-roll-code-unavailable`, from [`unavailable`]); bigger or unsized bodies stream with one
@@ -151,7 +152,7 @@ pub mod sign;
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore, Postgres};
 pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats};
 pub use config::ClusterConfig;
-pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, MAX_HOPS, Mark, Pin, accept_forwarded, client_addr, hops, is_upgrade, require_signed, unavailable};
+pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

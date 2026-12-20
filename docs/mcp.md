@@ -46,7 +46,14 @@ token, through the same gate as any other request. So:
   ask `roll_auth::mcp::through_mcp_server`, which reads all three, so roll secrets never lets an
   agent spend a person's approved reveal on the owner either (docs/secrets.md, "Approved reveals").
   roll code's own `/v1/code/mcp` puts `McpCall` on every request its tools make too, and the
-  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A hop
+  agents relay keeps the mark on the calls it makes for a request (`agents::code::Forward`). A
+  product that builds a new request to forward, rather than passing on the one it took (roll
+  search's branch of a cluster owned by another node, roll tasks' hop to its cell's leader), puts
+  the same things on it with `roll_cluster::carry`: the gate's decision, the client's address and
+  the mark. Without the decision, the owner's gate decided the hop again as a plain request, and
+  refused an OAuth connector's (MCP-only) grant there with a 401 (fixed 2026-12-19, gap review 17).
+  `/v1/code/mcp` has no decision to pass on: it is the operator's route, and no grant reaches it. A
+  hop
   without the attribute stays unmarked. A client that sends the header, or a hop with the
   attribute added after signing, gets a 401, and a forward never copies a client's header. Why:
   before 2026-12-17 only a token's call kept its mark (in its signed decision), so an agent on a
@@ -873,7 +880,11 @@ into the list in the same transaction (on the whole family).
     untrusted anyway.
 
   A person saving it in their signed-in session (or the operator's own token) clears what it
-  keeps: they've read what it says. A clean token's change keeps what was kept. Routines and
+  keeps: they've read what it says. Not their session's call through roll's MCP server, or the
+  operator token's (`Code::in_person` is false wherever `roll_auth::mcp::through_mcp_server`
+  holds, as rolld's gate refuses such a call a `session_only` route): an agent may be driving the
+  session, so the routine or automation keeps its marks (decided 2026-12-19, gap review 17). A
+  clean token's change keeps what was kept. Routines and
   automations made by clean tokens don't change, and a marked one is held only where a run would
   send private data somewhere public.
 
