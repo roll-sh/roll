@@ -478,6 +478,7 @@ fn commands() -> Vec<Command> {
             lead: false,
             agents: 2,
             private_to: Some("own_ana".into()),
+            runtime_mode: Some(RuntimeMode::FullAccess),
         },
         Command::BotStart {
             project: None,
@@ -496,6 +497,7 @@ fn commands() -> Vec<Command> {
             lead: true,
             agents: 0,
             private_to: None,
+            runtime_mode: None,
         },
         Command::ThreadConfigure {
             thread: thr(),
@@ -1186,6 +1188,7 @@ fn info() -> MachineInfo {
         })),
         seal_key: Some("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into()),
         pool: Some("v8.1.4".into()),
+        features: agent_proto::feature::all(),
     }
 }
 
@@ -1585,6 +1588,7 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::BotSession { session: Box::new(serde_json::json!({ "id": "bss_1", "bot": "bot_1", "handle": "rev", "live": { "step": { "id": "nod_1", "kind": "test", "arg": "cargo test", "count": null, "result": null, "status": "running", "started_at": 1_700_000_000, "ended_at": null, "output": null, "lines": null }, "plan": [] } })) },
         StreamEvent::Bot { bot: Box::new(serde_json::json!({ "id": "bot_1", "owner": "acme", "handle": "rev", "state": "active", "busy": 1, "display": "blocked", "waiting": { "reason": "plan_paced", "resume_at": 1_700_000_600 } })) },
         StreamEvent::BotRequest { item: Box::new(serde_json::json!({ "owner": "acme", "bot": { "id": "bot_1", "handle": "rev" }, "request": { "id": "brq_1", "session": "bss_1", "kind": "question", "state": "open" }, "subject": { "kind": "chat", "id": "bss_1" } })) },
+        StreamEvent::BotRoutine { routine: Box::new(serde_json::json!({ "id": "bsc_1", "bot": "bot_1", "note": "Skipped: web's staging is healthy.", "updated_at": 1_700_000_000 })) },
         StreamEvent::Profile { profile: Box::new(serde_json::json!({ "preferences": [{ "id": "ppf_1", "kind": "preference", "text": "I prefer pnpm", "source": { "kind": "person" }, "created_at": 1_700_000_000, "updated_at": 1_700_000_000 }], "notes": [], "other_bots": true })) },
     ]
 }
@@ -1592,7 +1596,7 @@ fn stream() -> Vec<StreamEvent> {
 fn covered_stream(e: &StreamEvent) {
     match e {
         StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
-        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::Profile { .. } => {}
+        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => {}
     }
 }
 

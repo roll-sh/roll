@@ -6,6 +6,7 @@ import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, saveText, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
 import { Switch } from "../ui";
+import { EstProxies } from "./est-proxies";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
 
@@ -781,6 +782,11 @@ function Est({ ca }: { ca: Ca }) {
         {b.uses}
         {b.max_uses !== null && `/${b.max_uses}`} enrolled
       </span>
+      {b.client_cert && (
+        <span className="text-subtle" title={`Enrolling ${b.client_cert === "required" ? "needs" : "checks"} a device certificate from ${(b.client_issuers ?? []).join(" or ")}, passed on by a TLS proxy below`}>
+          device certificate {b.client_cert}
+        </span>
+      )}
       {b.revoked_at ? (
         <span className="ml-auto text-danger">revoked {day(b.revoked_at)}</span>
       ) : (
@@ -889,6 +895,7 @@ function Est({ ca }: { ca: Ca }) {
             </div>
           )}
           {s.total > s.bindings.length && <p className="text-[11px] text-subtle">The newest {s.bindings.length} of {s.total} bindings.</p>}
+          <EstProxies ca={ca} proxies={s.proxies} onChange={settings.reload} />
         </>
       )}
     </div>

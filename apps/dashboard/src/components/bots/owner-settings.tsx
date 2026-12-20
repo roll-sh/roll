@@ -108,8 +108,8 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
 
 // ── How bots pay ──
 
-type PayFields = Pick<OwnerBotSettings, "default_credential" | "default_endpoint" | "unattended" | "unattended_endpoint" | "asker_fallback" | "personal_bots" | "second_person" | "digest_hour" | "tz" | "agents_per_turn">;
-const PAY_KEYS: (keyof PayFields)[] = ["default_credential", "default_endpoint", "unattended", "unattended_endpoint", "asker_fallback", "personal_bots", "second_person", "digest_hour", "tz", "agents_per_turn"];
+type PayFields = Pick<OwnerBotSettings, "default_credential" | "default_endpoint" | "unattended" | "unattended_endpoint" | "asker_fallback" | "personal_bots" | "personal_work" | "second_person" | "digest_hour" | "tz" | "agents_per_turn">;
+const PAY_KEYS: (keyof PayFields)[] = ["default_credential", "default_endpoint", "unattended", "unattended_endpoint", "asker_fallback", "personal_bots", "personal_work", "second_person", "digest_hour", "tz", "agents_per_turn"];
 
 function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { owner: string; org: boolean; admin: boolean; settings: OwnerBotSettings; pool: Pool | null; options: BotOptions | null; onSaved: () => void }) {
   const pick = (s: OwnerBotSettings) => Object.fromEntries(PAY_KEYS.map((k) => [k, s[k]])) as PayFields;
@@ -247,6 +247,7 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
               [v.personal_bots ? "Members' own bots allowed" : "No members' own bots", v.second_person ? "a second person approves" : null].filter(Boolean).join(" · "),
               <div className={`${sheet} divide-y divide-line`}>
                 <Toggle label="Members' own bots" means="Members' personal bots may work in this org's repositories, with what each member may do there." checked={v.personal_bots} onChange={(b) => set({ personal_bots: b })} />
+                <Toggle label="Members' own work" means="This org's bots may make things in a member's own space, for them and on their yes. The org pays for that work." checked={v.personal_work} onChange={(b) => set({ personal_work: b })} />
                 <Toggle label="A second person" means="A bot's change lands only after a writer other than whoever asked for it approves it." checked={v.second_person} onChange={(b) => set({ second_person: b })} />
               </div>,
             )}

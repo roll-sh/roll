@@ -343,7 +343,9 @@ impl SandboxConfig {
     ///   `docker` or `fargate` (rolld,
     ///   with `ROLL_CODE_RUNNER=fargate`; docs/cloud/README.md, "Isolated work")
     /// - machines: `ROLL_MACHINES_API_KEY`, `ROLL_MACHINES_IMAGE` (digest-pinned), `ROLL_MACHINES_URL`
-    ///   (no region: machines places them; no prices: roll billing's)
+    ///   (no region: machines places them; no prices: roll billing's), `ROLL_MACHINES_IMAGE_FROM`
+    ///   (where the deploy publishes a newer image, [`machines::PIN_KEY`]; default `ROLL_SWAP_SOURCE`,
+    ///   the fleet's releases)
     /// - docker: `ROLL_SANDBOX_IMAGE`, `ROLL_SANDBOX_RUNTIME` (`auto`: `runsc` when Docker has it),
     ///   `ROLL_SANDBOX_DOCKER_NETWORK` (default: `roll-sandboxes`, made on first use),
     ///   `ROLL_SANDBOX_DOCKER_HOST_GATEWAY` (`1`: `host.docker.internal`), `ROLL_SANDBOX_DOCKER_DISK_LIMIT`
@@ -371,6 +373,7 @@ impl SandboxConfig {
                 if let Some(u) = get("ROLL_MACHINES_URL") {
                     m.url = u;
                 }
+                m.image_from = get("ROLL_MACHINES_IMAGE_FROM").or_else(|| get("ROLL_SWAP_SOURCE"));
                 Some(BackendConfig::Machines(m))
             }
             Some("docker") => {
@@ -636,8 +639,13 @@ pub trait SandboxBackend: Send + Sync {
     async fn tagged(&self) -> Result<Vec<Tagged>, BackendError>;
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError>;
     /// The configured image, when a sandbox can move to it.
-    fn image(&self) -> Option<&str> {
+    fn image(&self) -> Option<String> {
         None
+    }
+    /// Read where the image is published again (machines: the deploy's pin). `true`: [`Self::image`]
+    /// changed.
+    async fn refresh_image(&self) -> Result<bool, BackendError> {
+        Ok(false)
     }
     /// Read the actual image with the state, including for sandboxes made before it was recorded.
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {

@@ -2039,15 +2039,31 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     highlight on a masked field, an alias of one, and `_plugins/_sql`, which roll doesn't
     serve. A masked field's values are read from `_source` a document at a time: an
     aggregation or a sort on one over a large index is slow, and wasn't measured;
-  - the next pull request, the linked and loopback remote rows. Over a linked remote:
-    `_search/template` and `_rank_eval` answer 200 with nothing searched, for every reader (Elasticsearch: the hits, or a 403 without remote
-    privileges); `_count`, `_terms_enum` and `_mvt` are a 400 or 403; SQL over a
-    multi-valued column is a 400; an EQL sequence answers its sequences with each event
-    `"missing": true`; and a mixed local and remote `terms` aggregation on a field that is
-    text locally answers the buckets of the side that has them, where Elasticsearch is a 400;
-  - over a loopback remote (the cluster naming itself): `_count`, `_field_caps`,
-    `_resolve`, ES|QL, SQL, EQL, `_pit` and a scroll are a 400, and `_terms_enum`, `_mvt`
-    and `_graph/explore` a 403, where Elasticsearch answers under the reader's roles;
+  - over a linked remote, each run on two linked Elasticsearch 9.5.5 nodes:
+    `_search/template` answers 200 with nothing searched, where Elasticsearch answers the
+    hits; `_count` is a 400 and `_terms_enum` and `_mvt` a 403, where Elasticsearch answers
+    them; and an EQL sequence answers its sequences with each event `"missing": true`, where
+    Elasticsearch answers the events with their `_id` and `_index` (`far:items`). This list
+    was wrong in four places: `_rank_eval` over a remote is a 403 on 9.5.5 for everyone but a
+    superuser (roll answers that now; a superuser's is searched and rated by the index's own
+    name, run over a loopback, to confirm over a link); SQL over a
+    multi-valued column is Elasticsearch's own 400, local or remote; a mixed local and
+    remote `terms` aggregation on a field that is text locally is a 400 on both (in process
+    over a fake link; to confirm on real links); and a reader without remote privileges gets
+    a 200 with the remote skipped there, never a 403;
+  - over a loopback remote (the cluster naming itself) a reader with no privilege on the
+    index is refused as on the local name (a 403, or `Unknown index` from SQL and ES|QL),
+    where Elasticsearch answers 200 with the remote skipped; and `_resolve/cluster` over a
+    loopback wasn't compared with 9.5.5. Everything else that reads one answers as 9.5.5
+    does (compatibility.md);
+  - `_terms_enum` narrows no wildcard: a reader of one index asking `it*` is a 403 naming
+    the others, on the local name and through a loopback alike, where 9.5.5 narrows the
+    wildcard to what the reader may enumerate, as it does for a search (200 over the one
+    index, on both names);
+  - what a masked field costs (review 3021-r1, L4): `FieldTable::masked_names` walks the
+    mapping once a shard when a search's scope is built and once a hit where a fetch has no
+    scope, and every aggregation by a reader with masks rebuilds its restricted table a
+    target; the names are worth computing once a table;
   - Smile is answered (`format=smile`, `Accept: application/smile`) but not read: a Smile
     request body is a 400 (JSON, YAML and CBOR are read), and an answer's floats are all
     8-byte doubles, where Elasticsearch writes a score in 5 (the same number to a reader);

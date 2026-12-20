@@ -720,6 +720,10 @@ impl Code {
     /// closed after [`FAILS_CLOSE`] failures in a row. Nothing when it has ended already.
     pub(crate) fn end_turn(&self, turn: &str, end: End) -> Result<()> {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
+        // An unattended turn's platform asks (§5.12, "Parked asks"): each has its card, and what
+        // roll-access says of each, read before the write that decides whether it parks.
+        let unattended = !t.attended && matches!(end.state, "done" | "failed");
+        let asks = if unattended { super::unattended::asks_at_end(self, &t.id) } else { Default::default() };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
         // The agents it started outlive it in its record (§5.13), as private as the turn.
@@ -729,14 +733,24 @@ impl Code {
         let done = self.db.sql().write(|c| -> code_sql::Result<Ended> {
             let mut promised = Promises::default();
             let at = now();
-            let n = c.execute(
-                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
-                params![end.state, end.reason, end.reason_text, at, t.id],
-            )?;
-            if n == 0 {
+            let state: String = c.query_row("SELECT state FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
+            if ENDED.contains(&state.as_str()) {
                 return Ok(None);
             }
+            // An unattended turn that leaves an ask open parks on it, decided in this write: its
+            // yes carries the turn on, so it ends waiting, not failed. A yes it got while it ran
+            // and never used carries it on now.
+            let (parked, resumed) = if unattended { super::unattended::parks_on(c, self, &mut promised, &bot, &t.id, &asks)? } else { (None, vec![]) };
+            let (state, reason, reason_text, tracking) = match &parked {
+                Some((_, text)) => ("done", Some(super::unattended::PARKED.to_string()), Some(text.clone()), text.clone()),
+                None => (end.state, end.reason.clone(), end.reason_text.clone(), end.tracking.clone()),
+            };
+            c.execute(
+                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
+                params![state, reason, reason_text, at, t.id],
+            )?;
             let mut kept: Vec<Kept> = super::events::turn(c, &mut promised, &s.id, "turn.finished", Some(&t.id))?.into_iter().collect();
+            kept.extend(resumed);
             if let Some(r) = &stopped {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
             }
@@ -752,7 +766,7 @@ impl Code {
             super::limits::release(c, &t.id)?;
             c.execute("DELETE FROM owner_tokens WHERE turn_id IS NOT NULL AND expires_at < ?", [at - 86_400])?;
             if let Some(tc) = &s.tracking {
-                kept.extend(edit_tracking(self, c, &mut promised, tc, &end.tracking)?);
+                kept.extend(edit_tracking(self, c, &mut promised, tc, &tracking)?);
             }
             // A question (§2.1): the person who asked answers it, else whoever started the session.
             if end.reason.as_deref() == Some("needs_input") {
@@ -783,8 +797,8 @@ impl Code {
             if let Some(l) = &end.carry_on {
                 let next = new_id("btn");
                 let n = c.execute(
-                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread) \
-                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread \
+                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread, routine) \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread, routine \
                      FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
                     params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
@@ -812,6 +826,8 @@ impl Code {
             super::exchanges::after(self, moved);
             // A chat report, sent at once rather than at the worker's next pass.
             crate::chatops::bots::send_reports(self, &t.id);
+            // A routine's run ended (done, failed, or waiting on someone): its routine says so live.
+            self.push_routine_of(&t.id);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
             // A plan's session ended: one waiting for it may start (§6.6, 8).
@@ -1105,9 +1121,18 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
     }
-    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
+    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1); a
+    // routine's turn in its routine's repo, when it names one (§5.12).
     let chat = s.subject_kind == "chat";
     if chat {
+        // A routine's turn works in its routine's repo (§5.12), refused when its maker can't reach it.
+        let routine_repo: Option<String> = code
+            .db
+            .sql()
+            .query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_schedules s ON s.id = t.routine WHERE t.id = ?", [t.id.as_str()], |r| r.get(0))
+            .optional()
+            .map_err(retry)?
+            .flatten();
         // A turn roll queued for one repo (an import's next turn, §4.6) works there while the bot
         // reaches it; else the best one.
         let wanted: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).optional().map_err(retry)?.flatten();
@@ -1115,9 +1140,14 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             let repo = code.db.repo_by_id(id).ok().flatten();
             repo.is_some_and(|r| code.bot_caller_with(bot.clone(), None, Some(t.principal.clone())).is_ok_and(|b| b.permission_on(&r).is_some()))
         };
-        let r = match wanted.filter(|w| reaches(w)) {
-            Some(w) => Some(w),
-            None => super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id),
+        let r = match (routine_repo, wanted.filter(|w| reaches(w))) {
+            (Some(routine_repo), _) => match code.routine_repo(&bot, &(Some(routine_repo), t.principal.clone())) {
+                Ok(r) => r.map(|r| r.id),
+                Err(Error::Forbidden(why) | Error::NotFound(why)) => return refused(code, &t, "no_access", why),
+                Err(e) => return Err(retry(e)),
+            },
+            (None, Some(w)) => Some(w),
+            (None, None) => super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id),
         };
         if s.repo_id != r {
             code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
@@ -1233,6 +1263,34 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             super::gateway::OnGateway::Again(after) => return Ok(StepOutcome::Wait { after }),
         }
     }
+    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
+    let mut platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
+    // What it uses that its home's roll may be too old for ("An older home"): its own sandbox
+    // moves to the current image first; anywhere else it runs without, and says so.
+    // `full_access` is decided below, once the turn's `untrusted` is written; an attended chat on
+    // its own sandbox may get it, and that's enough to bring the sandbox up to date for.
+    let wants_full = t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
+    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full));
+    let mut outdated = None;
+    if !lacking.is_empty() {
+        let mut st = ctx.state().clone();
+        let on = super::home_update::bring_up(code, &bot, &m, &lacking, &mut st).await.map_err(retry)?;
+        ctx.set_state(st);
+        match on {
+            super::home_update::OnHome::Hold { text, after } => {
+                code.hold_turn(&t, &s, "home_updating", &text).map_err(retry)?;
+                return Ok(StepOutcome::Wait { after });
+            }
+            super::home_update::OnHome::Again(after) => return Ok(StepOutcome::Wait { after }),
+            super::home_update::OnHome::Without(line) => {
+                if lacking.contains(&agent_proto::feature::BOT_MORE_MCP) {
+                    platform = None;
+                }
+                outdated = Some(line);
+            }
+        }
+    }
+    let no_full = !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_RUNTIME_MODE));
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
@@ -1296,11 +1354,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now. A turn with no checkout starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
-    // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
-    let platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
     let ask = super::prompt::Ask {
         agents,
         platform: platform.as_ref(),
+        outdated: outdated.as_deref(),
         rights: &rights,
         bot: &bot,
         chat_with: chat_with.as_deref(),
@@ -1362,6 +1419,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let api = code.config.api_url.trim_end_matches('/');
     let gateway_client = gateway.as_ref().map(|g| g.client.clone());
+    // A trusted turn on its own sandbox: its thread, and the agents it starts, never stop to ask
+    // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
+    // turn's `untrusted` is written above.
+    // A home that can't take it (`no_full`) never gets it.
+    let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1381,6 +1443,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         agents: agents as u8,
         // A person's chat is theirs alone, and so are the agents it starts.
         private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
+        runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),

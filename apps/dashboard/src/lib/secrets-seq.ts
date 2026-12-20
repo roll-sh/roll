@@ -47,7 +47,8 @@ export function withMinSeq(path: string, headers: Record<string, string> | undef
   return seq ? { ...headers, "x-roll-min-seq": String(seq) } : headers;
 }
 
-/** Forget every `seq` (tests). */
+/** Forget every `seq`: on sign-out and when the signed-in account changes (lib/accounts-session.ts),
+ *  so what one account read or wrote never holds another's reads. */
 export function forgetSeqs() {
   seen.clear();
 }

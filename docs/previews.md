@@ -2026,14 +2026,25 @@ every app, which only has to read one variable.
   authorize request and the token exchange alike: Auth.js's `redirectProxyUrl`, Passport's
   `callbackURL`, arctic's `redirectURI`. Outside a preview the variable is unset, and the app's
   usual one applies.
-- **Not yet.** Only a service's own redirect and a page's start are wrapped: a roll apps service's
-  isn't (roll apps' ingress serves those, not previews' proxy). The callback is on roll's preview
-  domain only, so a project with its own preview domain registers roll's.
+- **On roll apps.** A preview whose project runs roll apps services is served by apps' ingress at
+  its `pv-…` environments, which does the same through roll previews (`Engine::oauth_wrap`,
+  `Engine::oauth_start`, asked through the port apps' proxy has for notes and feedback): a trusted
+  preview's environment gets `ROLL_OAUTH_REDIRECT_URI` with its other variables (one of those roll
+  set, listed with them), apps' proxy wraps the `Location` of an app's 3xx on the environment's own
+  host (not a deployment's URL, nor roll's own answers) and nothing else, and it answers
+  `/_roll/oauth/start` after the environment's gate (its sign-in, link, share or password). Any
+  other environment's redirects, and an untrusted preview's, pass as they came. The path is the
+  same on both: apps' own paths are `/__roll/…` and its `/_roll/` ones (`otlp/`, `oidc/`,
+  `config/`…) don't take `oauth/`.
+- **Not yet.** The callback is on roll's preview domain only, so a project with its own preview
+  domain registers roll's.
 
 `an_oauth_answer_comes_back_to_the_trusted_preview_that_asked`,
 `each_providers_sign_in_comes_back_to_its_own_path_and_a_page_can_start_one`,
 `an_app_path_is_the_projects_before_roll_guesses`,
-`only_a_trusted_previews_services_get_the_projects_oauth_callback`.
+`only_a_trusted_previews_services_get_the_projects_oauth_callback`,
+`a_roll_apps_preview_gets_the_projects_oauth_callback_while_trusted`, and apps'
+`a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback`.
 
 ## Git URL services on roll apps
 
@@ -2677,7 +2688,7 @@ the address it comes from, read from ECS.**
   branches reached over another protocol (Postgres, Neon, Redis, streams' Kafka, NoSQL's CQL,
   queues) aren't. Such a preview doesn't start there, its error naming the branches
   (`Settings::unkept_products`, `Can::closed_products`), rather than start with its data out of
-  reach; `## Next` item 6 lifts that. Its pages aren't screenshotted either: a browser task has
+  reach; `## Next`'s "roll's products from a closed task on the fleet" lifts that. Its pages aren't screenshotted either: a browser task has
   the internet, so no browser key is made for it ("Checks on the fleet"), the activity says so
   once, and `visual_review: "required"` is refused at save for a project under `egress: "roll"`
   there and holds no change, as where no browser runs (`Settings::browser_for`). An approved
@@ -3658,6 +3669,11 @@ rotation"), `unopened` how many no key here opens.
       preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
+    - **roll apps' lasting environments** (staging and the like) branch the project's databases
+      through the same call (`Engine::masked_branch`): branched, masked by these rules and what's
+      masked by default under the project's salt, then settled (a subset), and deleted if any of
+      that fails, before roll apps starts code on it or hands out its credentials. New rules mean
+      a fresh branch through it again, never a mask in place.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
       nothing serves the branch meanwhile. Large tables can take long: a mask request has the
       adapter's 600 s budget.
@@ -9134,6 +9150,9 @@ come back to their own; and a single-page app sends the browser through `/_roll/
 its own host, behind its gate, which wraps the `state` of an authorize URL on a provider host the
 project named or roll knows whose one `redirect_uri` is the project's callback, and refuses
 anything else with a 400 ("OAuth callbacks").
+Then the same on roll apps: a trusted preview's `pv-` environment gets `ROLL_OAUTH_REDIRECT_URI`,
+and apps' proxy wraps its app's redirects and answers `/_roll/oauth/start` behind the
+environment's gate, through roll previews (self-hosted; roll apps is off on roll.sh).
 Then roll-only egress on the fleet: with the stack's `PreviewsClosedEgress`, a preview whose code
 is held to roll's products (`egress: "roll"`, and approved forks' by default) runs on roll.sh in a
 VPC of its own with no public IP, whose only ways out are an egress proxy every node serves (the
@@ -9143,20 +9162,18 @@ DNS firewall for those endpoints only and its images pulled through ECR's pull-t
 needs the operator's stack update, and until then nothing changes ("Roll-only egress on the
 fleet").
 
-1. **Sign-ins for roll apps services**: apps' proxy wraps a `pv-` environment's redirects
-   (self-hosted; roll apps is off on roll.sh).
-2. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-3. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+2. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-4. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+3. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-5. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -9174,13 +9191,13 @@ fleet").
       polyfill only they ask for), so theirs replay;
     - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
       would start it from other data than main's.
-6. **roll's products from a closed task on the fleet** ("Roll-only egress on the fleet"): a
+5. **roll's products from a closed task on the fleet** ("Roll-only egress on the fleet"): a
    closed preview's branches answer at the edge's public names, which its task can't reach; a
    private way in the closed security group may use (an internal load balancer in the fleet's
    VPC, or a PrivateLink endpoint in the closed one) and names for it that the closed VPC's DNS
    firewall answers, so its Postgres, Redis, streams, NoSQL and queues branches work there as on
    Docker. Until then such a preview doesn't start there (`Settings::unkept_products`).
-7. **A closed task's way out that outlives its node** ("Roll-only egress on the fleet", "A node
+6. **A closed task's way out that outlives its node** ("Roll-only egress on the fleet", "A node
    that goes"): a task is told its launching node's proxy, so one whose node is replaced has no
    way out until its preview's next start. An internal NLB on 3128 in the fleet's VPC, with
    client IP preservation so the proxy still knows the task by its address, and every node
@@ -9191,7 +9208,7 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); a database from Neon ("A database that isn't roll's") and item 4 above
+   import, template data); a database from Neon ("A database that isn't roll's") and item 3 above
    are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.

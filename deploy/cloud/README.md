@@ -351,7 +351,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
   `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by
   digest, once `roll-cloud/machines-api-key` holds a tenant API key (`MachinesUrl` is the service,
-  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). The
+  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). `MachinesImage` is
+  only the fallback: `.github/workflows/agent-image.yml` builds the image on every merge that
+  changes it and publishes its digest to `releases/agent-image.json` in the data bucket, which the
+  nodes read each minute, so a new image needs no stack update. The
   defaults are the testing size in docs/cloud/README.md, "Cost".
 - roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
   `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`
