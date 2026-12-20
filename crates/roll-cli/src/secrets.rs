@@ -1461,6 +1461,12 @@ pub enum RevealRequests {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Take an approval back before it's used (whoever may approve it, signed in).
+    Withdraw {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4260,6 +4266,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 RevealRequests::Approve { id, note } => (Method::POST, format!("{env}/reveal-requests/{}/approve", enc(&id)), json!({ "note": note })),
                 RevealRequests::Deny { id, note } => (Method::POST, format!("{env}/reveal-requests/{}/deny", enc(&id)), json!({ "note": note })),
+                RevealRequests::Withdraw { id, note } => (Method::POST, format!("{env}/reveal-requests/{}/withdraw", enc(&id)), json!({ "note": note })),
             };
             let v = c.call(method, &path, Some(body)).await?;
             if json_out {

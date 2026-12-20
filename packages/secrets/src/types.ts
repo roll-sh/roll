@@ -324,7 +324,7 @@ export type ChangeRequest = {
 };
 
 /** A person's request to reveal in an environment whose protection asks for approved reveals (docs/secrets.md, "Approved reveals"): names, never a value. */
-export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired";
+export type RevealRequestState = "open" | "approved" | "denied" | "used" | "expired" | "withdrawn";
 /** What a lasting-access approval is for: one registration that reads an environment as its maker until it's removed. Names and places, never a credential; sent back as a `lasting_approval_required` answer gave it. */
 export type Lasting = {
   /** `bootstrap` (one more machine of a workload identity) and `promote` (a copy into another environment) are made once; `backup` is the project's schedule; `preview` is one of roll previews' rules its trusted previews read by (`secrets.allow_production`); `value-reference` (a value's `${env.KEY}`) and `import` (a folder's import) let another environment's readers read it; `base` (a trusted ephemeral environment on it) lets that one's readers read all of it. */
@@ -371,7 +371,7 @@ export type RevealRequest = {
   person: string;
   state: RevealRequestState;
   created_at: number;
-  /** Open: until a decision (a day). Approved: until its one use (an hour; an hour from now while `held_by` holds it). */
+  /** Open: until a decision (a day). Approved: until its one use (an hour; while `held_by` holds it, the hold's end: 14 days after its approval). */
   expires_at: number;
   decided_by?: string;
   decided_at?: number;
@@ -383,6 +383,8 @@ export type RevealRequest = {
   yours: boolean;
   /** The caller may approve or deny it now. */
   may_decide: boolean;
+  /** The caller may withdraw its approval now (`…/withdraw`): approved, not used yet, theirs to decide. */
+  may_withdraw: boolean;
 };
 export type NewRevealRequest = { path?: string; keys?: string[]; reason: string } | { kind: "lasting"; lasting: Lasting; reason: string };
 /** One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`, docs/secrets.md "Reviewing lasting access"): names and hosts, never a value or a credential. */

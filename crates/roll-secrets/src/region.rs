@@ -332,6 +332,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/lasting-access/{registration}/{id}/renew", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny", Home),
+    ("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/withdraw", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/resolve", Values),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/rollback", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/purge", Home),

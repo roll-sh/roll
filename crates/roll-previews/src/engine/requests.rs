@@ -2540,7 +2540,7 @@ impl Engine {
     /// role and read-only, so its masks hold. Only a branch that's ready and masked with today's
     /// rules, as `connect` gives.
     pub async fn browse(&self, id: &str, resource: &str, table: Option<&str>) -> Result<crate::Browse> {
-        let (res, branch) = self.masked_branch(id, resource)?;
+        let (res, branch) = self.ready_masked_branch(id, resource)?;
         let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
         match b.browse(&res.parent, &branch, table).await {
             Ok(Some(v)) => Ok(v),
@@ -2551,7 +2551,7 @@ impl Engine {
 
     /// One of the preview's data branches (`resource` is `kind:parent`) and its id in its
     /// product, only once it's ready and masked with today's rules, as `connect` gives it.
-    fn masked_branch(&self, id: &str, resource: &str) -> Result<(crate::store::ResourceRow, String)> {
+    fn ready_masked_branch(&self, id: &str, resource: &str) -> Result<(crate::store::ResourceRow, String)> {
         let r = self.store.row(id)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -2579,7 +2579,7 @@ impl Engine {
         if !self.store.row(id)?.trusted {
             return Err(Error::Forbidden("a fork's preview takes no SQL".into()));
         }
-        let (res, branch) = self.masked_branch(id, resource)?;
+        let (res, branch) = self.ready_masked_branch(id, resource)?;
         let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
         let out = match b.query(&res.parent, &branch, sql).await {
             Ok(Some(v)) => v,

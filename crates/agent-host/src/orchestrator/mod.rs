@@ -364,6 +364,7 @@ impl Host {
                 settings: None,
                 seal_key: None,
                 pool: None,
+                features: agent_proto::feature::all(),
             }),
             probes,
             publishing: AsyncMutex::new(()),

@@ -1035,6 +1035,12 @@ impl Secrets {
             s => return Err(Error::Conflict("conflict", format!("{id} is {s}"))),
         }
         self.author_still_may(project, slug, &r)?;
+        // An approval held for its author counts as its approver is now, as the request's own
+        // approvals do: one who can no longer decide it leaves the request stale.
+        if let Some((approval, by)) = self.held_approvers_gone(project, id)?.into_iter().next() {
+            self.mark_stale(&r)?;
+            return Err(Error::Conflict("stale", format!("{by}, who approved {approval} (the lasting approval {id} holds for its author), can no longer approve reveals there: it isn't spent on their word; its author asks for a new approval and opens a new request")));
+        }
         if r.action.as_deref() == Some(DELETE_ENVIRONMENT) {
             return self.apply_env_delete(project, slug, r, bypass.then(|| without(id)), &st, caller);
         }
@@ -1152,13 +1158,18 @@ impl Secrets {
             return Ok(());
         }
         let id = &r.id;
+        self.mark_stale(r)?;
+        Err(Error::Conflict("stale", format!("{author}, who opened {id}, may no longer make the changes it carries in {slug} (they left the project, or their role there was narrowed): it isn't applied on their word; someone who may opens a new request")))
+    }
+
+    /// `r` marked stale (from the state it was read in), its values dropped.
+    fn mark_stale(&self, r: &RequestRow) -> Result<()> {
         self.db.write(|c| {
-            if c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id.as_str(), r.state.as_str()])? == 1 {
-                drop_values(c, id)?;
+            if c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [r.id.as_str(), r.state.as_str()])? == 1 {
+                drop_values(c, &r.id)?;
             }
             Ok::<_, Error>(())
-        })?;
-        Err(Error::Conflict("stale", format!("{author}, who opened {id}, may no longer make the changes it carries in {slug} (they left the project, or their role there was narrowed): it isn't applied on their word; someone who may opens a new request")))
+        })
     }
 
     /// With a `bypass` list on the environment's protection, only those on it apply without
@@ -1212,6 +1223,9 @@ impl Secrets {
             let gates = request_gates(c, &env, &r)?;
             let round: i64 = c.query_row("SELECT round FROM requests WHERE id = ?", [id], |x| x.get(0))?;
             c.execute("UPDATE requests SET reviews = '[]', state = 'open', round = ? WHERE id = ? AND state = 'rejected'", params![round + 1, id])?;
+            // A hold is made only when a request is opened, by its author's own write: the one it
+            // lost when it was rejected isn't taken back by whoever reopens it.
+            crate::reveal_requests::let_go(c, id)?;
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
             audit::record_event(c, self.keys()?, project, caller, "request.reopen", Some(slug), Some(&r.path), &[], &format!("reopened {id}: its reviews are cleared, every approver decides it again"), now, event)?;
             queue_mails(c, &env, id, round + 1, &mailed(&gates, r.author(&st), &st), now)?;

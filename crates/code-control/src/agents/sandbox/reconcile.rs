@@ -118,6 +118,8 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
 
 /// The cluster-wide worker that sweeps the backend for strays.
 const SWEEP: &str = "sandbox-sweep";
+/// How often a server reads the published sandbox image again (seconds).
+const IMAGE_EVERY: u64 = 60;
 
 impl Code {
     /// Resume the reconcilers of owners with sandboxes on a single node (in a cluster an owner's
@@ -142,19 +144,32 @@ impl Code {
         if self.sandboxes.sweeping.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Once per server, including nodes without the sweep lease. A rolling deployment
-        // mustn't wait on the fleet, or on a slow first pull.
+        // On every server, including nodes without the sweep lease: the image the deploy published
+        // (read again every minute; a deploy needn't restart anything for a new one), then the
+        // fleet warmed with it, again each time it moves. A rolling deployment mustn't wait on the
+        // fleet, or on a slow first pull.
         if let Some(backend) = self.sandboxes.backend.clone() {
             let weak = Arc::downgrade(&me);
             rt.spawn(async move {
-                let mut delay = 1;
+                let (mut warm, mut delay) = (true, 1);
                 while weak.strong_count() > 0 {
-                    match backend.warm_images().await {
-                        Ok(()) => break,
-                        Err(e) => tracing::warn!(error = %e, delay, "warming sandbox images"),
+                    match backend.refresh_image().await {
+                        Ok(true) => {
+                            tracing::info!(image = %backend.image().unwrap_or_default(), "the sandbox image moved to the one the deploy published");
+                            (warm, delay) = (true, 1);
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!(error = %e, image = %backend.image().unwrap_or_default(), "reading the published sandbox image; keeping this one"),
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    if warm {
+                        match backend.warm_images().await {
+                            Ok(()) => warm = false,
+                            Err(e) => tracing::warn!(error = %e, delay, "warming sandbox images"),
+                        }
+                    }
+                    let wait = if warm { delay } else { IMAGE_EVERY };
                     delay = (delay * 2).min(60);
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                 }
             });
         }

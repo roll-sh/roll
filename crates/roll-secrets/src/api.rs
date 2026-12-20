@@ -99,6 +99,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{E}/reveal-requests/{{id}}"), get(reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/approve"), post(approve_reveal_request))
         .route(&format!("{E}/reveal-requests/{{id}}/deny"), post(deny_reveal_request))
+        .route(&format!("{E}/reveal-requests/{{id}}/withdraw"), post(withdraw_reveal_request))
         .route(&format!("{P}/links"), get(links))
         .route(&format!("{P}/leases"), get(leases))
         .route(&format!("{P}/leases/{{id}}"), axum::routing::delete(revoke_lease))
@@ -1381,6 +1382,11 @@ async fn approve_reveal_request(State(s): S, Who(c): Who, Path((project, env, id
 async fn deny_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let d: crate::reveal_requests::Decision = if b.is_empty() { Default::default() } else { body(&b)? };
     Ok(ok(blocking(s, move |s| s.decide_reveal_request(&project, &env, &id, false, d, &c)).await?))
+}
+
+async fn withdraw_reveal_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let d: crate::reveal_requests::Decision = if b.is_empty() { Default::default() } else { body(&b)? };
+    Ok(ok(blocking(s, move |s| s.withdraw_reveal_request(&project, &env, &id, d, &c)).await?))
 }
 
 async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {

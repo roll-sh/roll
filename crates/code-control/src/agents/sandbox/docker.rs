@@ -355,8 +355,8 @@ impl SandboxBackend for Docker {
         Ok(self.inspect(backend_id).await?.0)
     }
 
-    fn image(&self) -> Option<&str> {
-        Some(&self.config.image)
+    fn image(&self) -> Option<String> {
+        Some(self.config.image.clone())
     }
 
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {

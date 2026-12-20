@@ -9052,6 +9052,87 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
     assert_eq!(send("GET", "/pricing", jar, None, "").await.unwrap().status(), StatusCode::UNAUTHORIZED);
 }
 
+/// Sign in with Google in a preview roll apps serves (docs/previews.md, "OAuth callbacks"): a
+/// trusted preview's redirect to a provider has its `Location` wrapped by roll previews and
+/// nothing else changed; an untrusted preview's and production's pass as they came (production's
+/// never asked about). `/_roll/oauth/start` is behind the preview's gate: a stranger gets its 401,
+/// a visitor with the link the 302 roll previews answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
+    use apps_control::integrations::{FeedbackNotes, Note};
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let token = "t".repeat(32);
+    let mut hosts = BTreeMap::new();
+    for env in ["pv-ok", "pv-fork"] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": {"token": token}}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    hosts.insert("production", host(&call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1["url"]));
+    // roll previews, which says whose code is a fork's (`pv-fork`): it wraps what it's asked about
+    // but a fork's, and starts a sign-in.
+    #[derive(Default)]
+    struct Previews(Mutex<Vec<String>>);
+    #[async_trait]
+    impl FeedbackNotes for Previews {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            false
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn oauth_wrap(&self, _service: &str, env: &str, location: &str) -> Option<String> {
+            self.0.lock().push(env.to_string());
+            (env != "pv-fork").then(|| location.replace("state=app-1", "state=roll1.wrapped"))
+        }
+        async fn oauth_start(&self, _service: &str, env: &str, query: Option<&str>) -> Result<String, String> {
+            self.0.lock().push(format!("start {env}"));
+            assert_eq!(query, Some("to=https%3A%2F%2Faccounts.google.com%2Fo"));
+            Ok("https://accounts.google.com/o?state=roll1.started".into())
+        }
+    }
+    let previews = Arc::new(Previews::default());
+    w.apps.set_feedback_notes(previews.clone());
+    let ask = |env: &'static str, path: &'static str, with_link: bool| {
+        let mut r = Request::builder().uri(path).header("host", &hosts[env]);
+        if with_link {
+            r = r.header("cookie", format!("roll_access_{env}={token}"));
+        }
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+            let (parts, body) = resp.into_parts();
+            (parts.status, parts.headers, String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+    };
+    let app = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=app-1";
+    let (st, wrapped, body) = ask("pv-ok", "/oauth/login", true).await;
+    assert_eq!((st, wrapped["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=roll1.wrapped", "to the provider"));
+    let (st, fork, body) = ask("pv-fork", "/oauth/login", true).await;
+    assert_eq!((st, fork["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, app, "to the provider"), "an untrusted preview's passes as it came");
+    let others = |h: &axum::http::HeaderMap| h.iter().filter(|(k, _)| !matches!(k.as_str(), "location" | "date")).map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(others(&wrapped), others(&fork), "only Location changes");
+    let (st, prod, _) = ask("production", "/oauth/login", false).await;
+    assert_eq!((st, prod["location"].to_str().unwrap()), (StatusCode::FOUND, app), "production's passes as it came");
+    assert_eq!(*previews.0.lock(), ["pv-ok", "pv-fork"], "production's never asked about");
+    // A page's start: the gate first.
+    previews.0.lock().clear();
+    let (st, h, _) = ask("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", false).await;
+    assert_eq!((st, h.get("location")), (StatusCode::UNAUTHORIZED, None), "a stranger can't have one wrapped");
+    assert!(previews.0.lock().is_empty(), "nor is roll previews asked");
+    let (st, h, _) = ask("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", true).await;
+    assert_eq!((st, h["location"].to_str().unwrap(), h["cache-control"].to_str().unwrap()), (StatusCode::FOUND, "https://accounts.google.com/o?state=roll1.started", "no-store"));
+    assert_eq!(*previews.0.lock(), ["start pv-ok"]);
+}
+
 /// A team visitor's note on a roll apps preview carries a session replay, as on previews' own
 /// proxy: their button records, their upload goes to roll previews and its token comes back;
 /// anyone else's upload is a 404 (a cookie by the link's name proves nothing), and one past
@@ -15294,6 +15375,78 @@ async fn only_the_mcp_gateway_changes_the_mcp_environment() {
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{web}"), Some(json!({ "name": "mcp-web" }))).await.0, StatusCode::FORBIDDEN);
     // Removing it stays open.
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+}
+
+/// A POST with headers (a request roll's gate passed on, with what it set).
+async fn call_with(r: &axum::Router, path: &str, body: Value, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+    let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = r.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+/// docs/mcp.md, "A service's own deploy": a staging deploy qualifies only while staging runs with
+/// the settings, variables and source its live deployment went live with (a source moved, a start
+/// command or a variable changed since is refused); never production. With the gate's pin, roll apps deploys exactly the
+/// commit checked, refuses one whose live deployment moved (409 `stale`), and fails a deploy whose
+/// settings changed after the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_services_own_deploy_is_pinned_to_what_was_checked() {
+    let w = world().await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/staging"), Some(json!({}))).await;
+    assert!(st.is_success(), "{e}");
+    let base = format!("/v1/apps/services/{id}/environments/staging/deploys");
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let live = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "staging", &live).await["status"], "active");
+    let state = w.apps.own_deploy_state(&id, "staging").await.unwrap();
+    assert_eq!((state.repo.as_str(), state.active.as_str()), ("acme/site", live.as_str()));
+    assert!(w.apps.own_deploy_state(&id, "production").await.is_err(), "production never is");
+    // Another live deployment than the one checked: refused.
+    let (st, v) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, "a1a1a1a1a1a1 dep_other")]).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    // What was checked: that commit goes live, with the settings checked.
+    let pin = format!("a1a1a1a1a1a1 {live}");
+    let (st, d) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, &pin)]).await;
+    assert_eq!((st, d["revision"].as_str()), (StatusCode::ACCEPTED, Some("a1a1a1a1a1a1")), "{d}");
+    let again = d["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "staging", &again).await["status"], "active");
+    // Its source moved to another folder of the repo since: no longer what went live.
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": { "kind": "repo", "repo": "acme/site", "root": "web" } }))).await;
+    assert!(st.is_success(), "{v}");
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("source changed"), "{why}");
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": { "kind": "repo", "repo": "acme/site" } }))).await;
+    assert!(st.is_success(), "{v}");
+    assert!(w.apps.own_deploy_state(&id, "staging").await.is_ok(), "back as it went live");
+    // A `roll://` reference nobody is bound to (kept from before roll bound them): refused, as
+    // its next start wouldn't resolve it.
+    let set = std::collections::BTreeMap::from([("TOKEN".to_string(), "roll://staging/TOKEN".to_string())]);
+    w.apps.store.change_variables(&id, "staging", &set, &[], &Default::default()).unwrap();
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("nobody is bound to"), "{why}");
+    w.apps.store.change_variables(&id, "staging", &Default::default(), &["TOKEN".to_string()], &Default::default()).unwrap();
+    assert!(w.apps.own_deploy_state(&id, "staging").await.is_ok(), "unset again");
+    // A variable set since: it no longer qualifies.
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/staging/variables"), Some(json!({ "set": { "NODE_OPTIONS": "--require /tmp/x.js" } }))).await;
+    assert!(st.is_success(), "{v}");
+    let why = w.apps.own_deploy_state(&id, "staging").await.unwrap_err();
+    assert!(why.contains("changed since"), "{why}");
+    let (st, v) = call_with(&w.api, &base, json!({}), &[(roll_auth::OWN_DEPLOY_HEADER, &format!("a1a1a1a1a1a1 {again}"))]).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    // A deploy told the settings it must go live with fails when they differ.
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({ "expect_vars": "4:not-these" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let failed = settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
 }
 
 /// Link makers for the held deployments' tests: every person may deploy but `cannot`.

@@ -1,4 +1,4 @@
-import { Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { Pencil, Play, Plus, Trash2, X } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 import { Collapse } from "@/components/agents/animated-height";
 import { ScheduleField } from "@/components/agents/automations/schedule-field";
@@ -6,8 +6,10 @@ import { Segmented } from "@/components/agents/ui/toggle-group";
 import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
-import { viewerBots, type BotRow, type RoutineCondition, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
-import { CONDITIONS, routineWhen } from "@/lib/bot-together";
+import { viewerBots, type BotRow, type RoutineCondition, type ScheduledAsk, type ScheduledAskInput, type StandingApprovalInput } from "@/lib/bots-api";
+import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
+import { useWorkspace } from "@/lib/workspace-store";
+import { routineWhen } from "@/lib/bot-together";
 import { ApiError } from "@/lib/code-call";
 import { botAppHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
@@ -15,6 +17,16 @@ import { DotLine, Failed, field, ghost, Rows, Section, solid, useLoad } from "./
 import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
+
+const CONDITIONS: Record<Extract<RoutineCondition, string>, string> = {
+  default_branch_moved: "only if the default branch moved",
+  open_changes: "only if there are open changes",
+};
+
+/** A routine's check before the model, in words. */
+function conditionText(c: RoutineCondition): string {
+  return typeof c === "string" ? CONDITIONS[c] : `only if ${c.service}'s ${c.environment} is failing`;
+}
 
 const localZone = () => {
   try {
@@ -44,7 +56,18 @@ function nextText(at: number, now: number): string {
  * schedule and an automation's read and parse the same. A roll without bots has no section.
  */
 export function Schedules({ bot: b, manage, bare = false }: { bot: BotRow; manage: boolean; bare?: boolean }) {
-  const list = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle], 60_000);
+  const list = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle]);
+  // Live on the owner's stream (`bot_routine`): made, changed, run, skipped, parked or removed.
+  const live = useBotStream([b.owner], (ev) => {
+    if (ev.type !== "bot_routine" || ev.routine.bot !== b.id || list.status !== "ready") return;
+    const r = ev.routine;
+    const rows = list.data ?? [];
+    if ("deleted" in r) return list.set(rows.filter((x) => x.id !== r.id));
+    const shown = rows.find((x) => x.id === r.id);
+    if (shown && shown.updated_at > r.updated_at) return;
+    list.set(shown ? rows.map((x) => (x.id === r.id ? r : x)) : [...rows, r]);
+  });
+  usePollWhenDown(live, () => void list.reload(), 60_000);
   if (list.status === "absent") return bare ? <p className="text-[13px] text-muted">Schedules aren&apos;t on this roll yet.</p> : null;
   if (bare) return <ScheduleList bot={b} list={list} manage={manage} />;
   return (
@@ -169,7 +192,8 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
               {when}
               {!x.once && x.timezone !== localZone() ? `, ${x.timezone.replace(/_/g, " ")}` : ""}
             </span>
-            {x.only_if && <span>{CONDITIONS[x.only_if]}</span>}
+            {x.only_if && <span>{conditionText(x.only_if)}</span>}
+            {x.standing.length > 0 && <span>{standingLine(x.standing)}</span>}
             <span>set up by @{x.created_by}</span>
             {x.enabled && x.next_run_at ? !x.once && <span title={formatDateTime(x.next_run_at)}>next {nextText(x.next_run_at, now)}</span> : <span>{x.once ? "Done" : "Paused"}</span>}
             {x.last && (
@@ -179,7 +203,19 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
               </Link>
             )}
           </DotLine>
-          {x.note && !x.enabled && <p className="mt-1 text-[12px] text-muted">{x.note}</p>}
+          {x.waiting ? (
+            <p className="mt-1.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted">
+              <StateGlyph state="needs_you" word={false} />
+              <span className="min-w-0 truncate">
+                Waits on @{x.waiting.on}: {x.waiting.what}
+              </span>
+              <Link href={botAppHref(b.owner, b.handle)} className="shrink-0 text-fg/85 underline-offset-2 hover:text-fg hover:underline">
+                Answer
+              </Link>
+            </p>
+          ) : (
+            x.note && <p className="mt-1 text-[12px] text-muted">{x.note}</p>
+          )}
           {manage && (
             <div className="mt-2 -ml-1.5 flex items-center gap-0.5">
               <button type="button" onClick={() => void run()} disabled={!!busy || b.estop} className="inline-flex h-7 items-center gap-1.5 rounded-lg px-1.5 text-[12px] text-muted transition-colors duration-150 outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-40" aria-label={`Run now: ${x.message}`}>
@@ -260,6 +296,13 @@ interface Draft {
   timezone: string;
   at: string;
   only_if: RoutineCondition | null;
+  standing: StandingApprovalInput[];
+}
+
+/** "deploys web to staging without asking". */
+function standingLine(xs: ScheduledAsk["standing"]): string {
+  const one = (s: ScheduledAsk["standing"][number]) => `${s.service_name} to ${s.environment}`;
+  return `deploys ${xs.length <= 2 ? xs.map(one).join(" and ") : `${one(xs[0])} and ${xs.length - 1} more`} without asking`;
 }
 
 function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: BotRow; initial: ScheduledAsk | null; onSaved: (x: ScheduledAsk) => void; onCancel: () => void; onRemoved?: () => void }) {
@@ -270,12 +313,13 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
     timezone: initial && !initial.once ? initial.timezone : localZone(),
     at: initial?.once && initial.next_run_at ? localInput(new Date(initial.next_run_at * 1000)) : tomorrowAtNine(),
     only_if: initial?.only_if ?? null,
+    standing: (initial?.standing ?? []).map((s) => ({ action: s.action, service: s.service, environment: s.environment })),
   });
   const [v, setV] = useState<Draft>(fresh);
   const [busy, setBusy] = useState<"save" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const was = initial ? fresh() : null;
-  const dirty = !was || (Object.keys(v) as (keyof Draft)[]).some((k) => v[k] !== was[k]);
+  const dirty = !was || (Object.keys(v) as (keyof Draft)[]).some((k) => JSON.stringify(v[k]) !== JSON.stringify(was[k]));
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!v.message.trim()) return setError(`Say what @${b.handle} is asked.`);
@@ -284,7 +328,7 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
     setBusy("save");
     setError(null);
     try {
-      const body: ScheduledAskInput = { message: v.message.trim(), ...(v.repeat === "once" ? { at } : { cron: v.cron, timezone: v.timezone }), only_if: v.only_if, ...(initial ? {} : { enabled: true }) };
+      const body: ScheduledAskInput = { message: v.message.trim(), ...(v.repeat === "once" ? { at } : { cron: v.cron, timezone: v.timezone }), only_if: v.only_if, standing: v.standing, ...(initial ? {} : { enabled: true }) };
       const saved = initial ? await viewerBots.editSchedule(b.owner, b.handle, initial.id, body) : await viewerBots.addSchedule(b.owner, b.handle, body);
       if (!initial) setV(fresh());
       onSaved(saved);
@@ -350,17 +394,20 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
         <span className="block text-[12.5px] font-medium">Only if</span>
         <Select
           label="Only if"
-          value={v.only_if ?? "always"}
-          onChange={(c) => setV({ ...v, only_if: c === "always" ? null : (c as RoutineCondition) })}
+          value={typeof v.only_if === "string" ? v.only_if : v.only_if ? "service_failing" : "always"}
+          onChange={(c) => setV({ ...v, only_if: c === "always" ? null : c === "service_failing" ? v.only_if : (c as RoutineCondition) })}
           className="w-[17rem] max-w-full"
           options={[
             { value: "always", label: "Every time" },
             { value: "default_branch_moved", label: "The default branch moved" },
             { value: "open_changes", label: "There are open changes" },
+            // Set by a bot or the API; kept as it is here.
+            ...(v.only_if && typeof v.only_if === "object" ? [{ value: "service_failing", label: conditionText(v.only_if) }] : []),
           ]}
         />
         <p className="text-[11.5px] text-subtle">Checked before it runs: when it fails, nothing runs and the routine says why. Run now skips it.</p>
       </div>
+      <Standing value={v.standing} names={Object.fromEntries((initial?.standing ?? []).map((s) => [s.service, s.service_name]))} onChange={(standing) => setV({ ...v, standing })} />
       <div className="flex flex-wrap items-center gap-2 pt-1">
         {initial && (
           <button type="button" onClick={() => void remove()} disabled={!!busy} className="mr-auto inline-flex h-7 items-center rounded-lg px-2 text-[12.5px] text-muted transition-colors duration-150 outline-none hover:text-danger focus-visible:ring-2 focus-visible:ring-accent/70">
@@ -382,5 +429,52 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
         </span>
       </div>
     </form>
+  );
+}
+
+/**
+ * What its runs may do without asking (§5.12): deploy a service to an environment that isn't
+ * production or protected, given now so a night's run can finish. Each still runs within the maker's
+ * rights at the time; the server refuses one it can't take in advance and says which.
+ */
+function Standing({ value, names, onChange }: { value: StandingApprovalInput[]; names: Record<string, string>; onChange: (v: StandingApprovalInput[]) => void }) {
+  const ws = useWorkspace();
+  const services = [...ws.inventory.values()].filter((r) => r.kind === "service");
+  const name = (id: string) => services.find((s) => s.ref === id)?.name ?? names[id] ?? id;
+  const [service, setService] = useState<string | null>(null);
+  const [env, setEnv] = useState("staging");
+  const add = () => {
+    const e = env.trim();
+    if (!service || !e || value.some((x) => x.service === service && x.environment === e)) return;
+    onChange([...value, { action: "deploy", service, environment: e }]);
+    setService(null);
+  };
+  return (
+    <div className="space-y-1.5">
+      <span className="block text-[12.5px] font-medium">Without asking</span>
+      {value.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5">
+          {value.map((x) => (
+            <li key={`${x.service}:${x.environment}`} className="inline-flex h-7 items-center gap-1 rounded-full border border-line-2 bg-fg/[0.05] pr-1 pl-2.5 text-[12.5px]">
+              Deploy {name(x.service)} to {x.environment}
+              <button type="button" aria-label={`Ask again before deploying ${name(x.service)} to ${x.environment}`} onClick={() => onChange(value.filter((y) => y !== x))} className="grid size-5 place-items-center rounded-full text-subtle transition-colors hover:bg-fg/[0.08] hover:text-fg">
+                <X className="size-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {value.length < 5 && services.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Select label="Service it may deploy" value={service} placeholder="Deploy a service…" onChange={setService} className="w-[13rem] max-w-full" options={services.map((s) => ({ value: s.ref, label: s.name }))} />
+          <span className="text-[12.5px] text-muted">to</span>
+          <input aria-label="Environment" value={env} onChange={(e) => setEnv(e.target.value)} className={`${field} w-[8rem] font-mono text-[12.5px]`} />
+          <button type="button" onClick={add} disabled={!service || !env.trim()} className={ghost}>
+            Add
+          </button>
+        </div>
+      )}
+      <p className="text-[11.5px] text-subtle">Never production, a protected environment, a delete or a password: those still ask you.</p>
+    </div>
   );
 }

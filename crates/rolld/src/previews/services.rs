@@ -990,6 +990,24 @@ impl apps_control::integrations::FeedbackNotes for Notes {
         let proxied = roll_previews::recording::Proxied { own: named(lines.own), named: named(lines.named), received: lines.received, ..Default::default() };
         answered(engine.keep_session(&preview, user, visitor, &name, why, bytes, proxied).await)
     }
+
+    /// The app's redirect wrapped as previews' own proxy wraps a service's
+    /// (`Engine::oauth_wrap`: a trusted preview's, naming the project's callback), for a preview
+    /// that runs on `service` only, under the name previews knows that service by (the callback
+    /// sends the browser back to its URL).
+    async fn oauth_wrap(&self, service: &str, env: &str, location: &str) -> Option<String> {
+        let engine = self.engine.upgrade()?;
+        let (preview, name) = preview_service_on(&engine, &self.apps, service, env).await?;
+        engine.oauth_wrap(&preview, &name, location)
+    }
+
+    /// A sign-in the preview's page starts, answered as previews' own proxy answers it
+    /// (`Engine::oauth_start`), for a preview that runs on `service` only.
+    async fn oauth_start(&self, service: &str, env: &str, query: Option<&str>) -> Result<String, String> {
+        let engine = self.engine.upgrade().ok_or("roll previews is stopping: try again.")?;
+        let (preview, name) = preview_service_on(&engine, &self.apps, service, env).await.ok_or("This preview doesn't run here.")?;
+        engine.oauth_start(&preview, &name, query)
+    }
 }
 
 /// An upload's outcome as previews' own proxy answers it: a rate limit a 429, anything else its

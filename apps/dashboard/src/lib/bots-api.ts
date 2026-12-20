@@ -504,6 +504,13 @@ export interface PlatformAsk {
   resource: string | null;
   /** The turn holds outside text (the flow guard asked, or it read an outsider's words): the card says so, since its words may be a stranger's. */
   outside: boolean;
+  /** The call makes something (its route is a create). */
+  creates?: boolean;
+  /** What it makes: the request's name, at most 64 characters; never a field that holds a value. */
+  name?: string | null;
+  /** The project it goes in, by name. */
+  project?: string | null;
+  environment?: string | null;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**
@@ -1095,6 +1102,18 @@ export interface ScheduledAsk {
   once: boolean;
   /** Checked before the model runs; a firing whose check fails asks nothing (`note` says why). */
   only_if: RoutineCondition | null;
+  /** The repo its turns check out (`owner/name`); null: the chat's best repo (§2.1). */
+  repo: string | null;
+  /** Its maker's yes, given in advance, to these actions in its runs (§5.12): never production, a protected environment, a delete or a reveal. */
+  standing: StandingApproval[];
+  /** Its last run ended waiting on this card (§5.12, "Parked asks"): its next firings skip until it's answered. Only its maker and the bot's admins see it. */
+  waiting: { on: string; request: string; what: string } | null;
+  /** Changed by a token that read outside text: paused, its standing approvals off, until its person confirms it (`confirm: true`). */
+  untrusted: { what: string } | null;
+  /** A bot's turn's change: the cards it opened for its person (approvals in advance, a confirmation). */
+  asked?: BotRequest[];
+  /** A change by a new maker: the standing approvals another person gave, gone. */
+  dropped?: string[];
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -1109,8 +1128,36 @@ export interface ScheduledAsk {
    * with them. Saving it in the person's session clears them. Null when it keeps none. */
   flow_marks?: { untrusted: string | null; private: string | null; why: string } | null;
 }
-/** `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has open changes. */
-export type RoutineCondition = "default_branch_moved" | "open_changes";
+/**
+ * `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has
+ * open changes; `service_failing`: that roll apps environment's `attention` holds `crash_loop` or
+ * `deploy_failed`, read as the routine's maker (a healthy night runs no model).
+ */
+export type RoutineCondition = "default_branch_moved" | "open_changes" | { kind: "service_failing"; service: string; environment: string };
+/**
+ * A routine's standing approval (docs/code/bots.md §5.12): its maker's yes, given in advance in
+ * their session, to the service's own deploy to this environment (landed code, the settings
+ * what's live went live with), within their rights at each request. Never a rule: nothing else
+ * the run does there. Production, an environment that asks for approvals and a preview's are
+ * refused (400 `not_standing`).
+ */
+export interface StandingApproval {
+  id: string;
+  action: "deploy";
+  service: string;
+  /** The service's name when it was given, for the card. */
+  service_name: string;
+  environment: string;
+  /** Who gave it and when (Unix seconds). */
+  by: string;
+  at: number;
+}
+export interface StandingApprovalInput {
+  action: "deploy";
+  /** The service's id. */
+  service: string;
+  environment: string;
+}
 /** `cron` or `at`; at most 20 a bot, 5 of them one person's (409 `too_many`). */
 export interface ScheduledAskInput {
   message: string;
@@ -1119,6 +1166,12 @@ export interface ScheduledAskInput {
   /** Unix seconds, at least a minute ahead: once, at that minute. */
   at?: number;
   only_if?: RoutineCondition | null;
+  /** `owner/name`; the bot must reach it for the routine's maker (400 `no_access`); null clears it. */
+  repo?: string | null;
+  /** Replaces the list (at most 5). Adding one takes its person's signed-in session (403 `needs_session`); a bot's turn opens a card instead. */
+  standing?: StandingApprovalInput[];
+  /** PATCH, in its person's session: confirm a change made after reading outside text. */
+  confirm?: boolean;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */
