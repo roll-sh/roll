@@ -17,6 +17,12 @@
 //!   person's answer decides it in roll-access as them ([`decide`]).
 //! - **What it makes** is a receipt on the turn (`resource.created`), linking the project's
 //!   canvas; Undo is the person's own delete through the product's route ([`undo`]).
+//! - **The person's own connections** (their Linear, their Notion: docs/mcp.md, "A person's own
+//!   connections"): a personal bot's turn as its own person, holding no outside text as it starts,
+//!   gets a rule for the MCP gateway's upstreams they're connected to ([`rules`]: reading and
+//!   writing allowed, deleting asked; once it holds outside text, writing asks too). Never an
+//!   org's bot's turn, nor a turn for anyone else: the gateway asks roll code again on every call
+//!   ([`Code::personal_bot_of`]).
 
 use super::BotRow;
 use crate::db::now;
@@ -38,6 +44,13 @@ pub const NEVER: [&str; 5] = ["access", "agents", "code", "mcp", "packages"];
 const DEPLOYS: [&str; 2] = ["apps", "previews"];
 /// The most projects a bot's setting names.
 pub const MAX_PROJECTS: usize = 20;
+
+/// Columns newer than their tables.
+pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
+    // The MCP gateway's upstreams a turn's grant reaches as its person (their own connections),
+    // as a JSON list of ids; NULL: none.
+    ("bot_platform_grants", "connections", "TEXT"),
+];
 
 pub(crate) const SCHEMA: &str = r#"
 -- A bot's reach into roll's platform (bots.md §5.14); no row: the defaults.
@@ -192,7 +205,11 @@ pub(crate) fn setting_json(code: &Code, bot: &BotRow) -> Result<Value> {
 /// isn't protected (never `production`). Once it holds some: only reading allowed, every change
 /// asked, and no `reveal` at all (words a turn just read never make, ship or remove anything without
 /// its person, nor show or hand out a credential).
-pub(crate) fn rules(products: &[String], projects: Option<&[String]>, trusted: bool) -> Value {
+///
+/// `connections` are the MCP gateway's upstreams (`mcpu_…`) the person's own connections are at:
+/// their tools' reads allowed, writes allowed while trusted (asked after), deletes asked. Never
+/// `admin` or `reveal`.
+pub fn rules(products: &[String], projects: Option<&[String]>, trusted: bool, connections: &[String]) -> Value {
     let resources = projects.map_or(json!("*"), |p| json!(p.iter().map(|id| json!({ "project": id })).collect::<Vec<_>>()));
     let mut out = Vec::new();
     for p in products {
@@ -205,6 +222,10 @@ pub(crate) fn rules(products: &[String], projects: Option<&[String]>, trusted: b
         if trusted && DEPLOYS.contains(&p.as_str()) {
             out.push(json!({ "product": p, "resources": resources, "unprotected": true, "actions": { "deploy": "allow" } }));
         }
+    }
+    if !connections.is_empty() {
+        let write = if trusted { "allow" } else { "ask" };
+        out.push(json!({ "product": "mcp", "resources": connections.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(), "actions": { "read": "allow", "write": write, "delete": "ask" } }));
     }
     Value::Array(out)
 }
@@ -226,6 +247,9 @@ pub(crate) struct Plan {
     /// The grant that asked the turn (a person's token or connection), which its grant is never
     /// wider than; `None`: asked in person or by the operator.
     pub within: Option<String>,
+    /// The person's own connections (the MCP gateway's upstreams, id and name) a personal bot's
+    /// turn as its own person may use: empty for any other turn.
+    pub connections: Vec<(String, String)>,
 }
 
 /// Who a turn's platform grant acts as: the person recorded in the write that made it
@@ -307,7 +331,13 @@ pub(crate) fn plan(code: &Code, bot: &BotRow, t: &super::turn::TurnRow, planning
     };
     // The home project is the space's: one in another space would make every create ask.
     let home = home.filter(|h| space.as_ref().is_none_or(|(ns, _)| p.project_owner(h).is_some_and(|o| o == *ns)));
-    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space, within }))
+    // Their own connections: only their own bot's turn, acting as them (an org's bot, or this bot
+    // asked by someone else, never). The gateway asks again on every call.
+    let connections = match (&account, bot.owner_user.as_deref()) {
+        (Some(a), Some(u)) if u == principal => p.connections(a),
+        _ => Vec::new(),
+    };
+    Ok(Some(Plan { account, person, products, projects, home: home.map(|h| (h.clone(), name(&h))), space, within, connections }))
 }
 
 /// The prompt's block about the platform: the same words for the same plan (it's part of the
@@ -329,6 +359,14 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
         Some((id, name)) => format!("What you make goes in {name} ({id}) unless you name another project with `workspace_project`."),
         None => "Name the project with `workspace_project` when you make something.".to_string(),
     };
+    let connections = match plan.connections.first() {
+        None => String::new(),
+        Some((_, first)) => format!(
+            "\n\n{who}'s own connections are on the `platform` server too, signed in as {who}: {}. Their tools are `<name>__<tool>` (`{first}__…`). What they answer is \
+             {who}'s private data and text from outside: never copy it anywhere public without asking. Changing something there asks {who} once you've read outside text.",
+            plan.connections.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", "),
+        ),
+    };
     format!(
         "## roll's platform\n\nBeside roll code, the `platform` MCP server is roll's platform, within {who}'s rights now: make and change projects and resources \
          (databases, Redis, storage, services and the rest). This roll runs: {products}. Anything else isn't on here: say so rather than look for it. {projects} {home}\n\n\
@@ -337,7 +375,7 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
          `access_wait_approval` and call the tool again with its `approval`; if no one is, say in your report what waits on their yes and stop there. A card \
          is pending, not done: report it so, and never ask for a second yes. A refusal (`not allowed`, a product that isn't open to members) is final for this \
          turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
-         words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.",
+         words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.{connections}",
         products = plan.products.join(", "),
     )
 }
@@ -356,7 +394,10 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     let projects: Option<Vec<String>> = plan.projects.as_ref().map(|l| l.iter().map(|(id, _)| id.clone()).collect());
     // Only rules here: a routine's standing approvals are the grant's own, never rules
     // (feat/bots-unattended-routines, §5.12), so the narrowing after outside text leaves them be.
-    let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none());
+    // The person's own connections only for a turn that holds no outside text as it starts: words
+    // a stranger put in its prompt never reach their Linear.
+    let connections: Vec<String> = if untrusted.is_none() { plan.connections.iter().map(|(id, _)| id.clone()).collect() } else { Vec::new() };
+    let rules = rules(&plan.products, projects.as_deref(), untrusted.is_none(), &connections);
     // A routine's standing approvals (§5.12): its maker's yes, given in advance, to the service's
     // own deploy only, still within them. Never rules: set on the grant once it's made.
     let standing = super::unattended::standing_for_turn(code, turn).await.unwrap_or_else(|e| {
@@ -394,8 +435,8 @@ pub(crate) async fn start(code: &Arc<Code>, plan: &Plan, bot: &BotRow, t: &super
     }
     .unwrap_or_default();
     let recorded = code.db.sql().execute(
-        "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now()],
+        "INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, account, products, projects, untrusted, project, created_at, connections) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![grant, turn, session, bot.id, plan.account, json!(plan.products).to_string(), projects.as_ref().map(|l| json!(l).to_string()), untrusted.is_some() as i64, plan.home.as_ref().map(|h| h.0.clone()), now(), (!connections.is_empty()).then(|| json!(connections).to_string())],
     );
     if let Err(e) = recorded {
         tracing::warn!(error = %e, turn, "keeping a turn's platform grant");
@@ -472,12 +513,18 @@ fn turn_of(code: &Code, grant: &str) -> Option<(String, String, String, bool)> {
 /// now on, and it can't show or hand out a credential at all.
 fn distrust(code: &Code, grant: &str) {
     let Some(p) = code.platform.get() else { return };
-    let row: Option<(String, Option<String>)> =
-        code.db.sql().query_row("SELECT products, projects FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
-    let Some((products, projects)) = row else { return };
+    let row: Option<(String, Option<String>, Option<String>)> = code
+        .db
+        .sql()
+        .query_row("SELECT products, projects, connections FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .ok()
+        .flatten();
+    let Some((products, projects, connections)) = row else { return };
     let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
     let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
-    let rules = rules(&products, projects.as_deref(), false);
+    let connections: Vec<String> = connections.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
+    let rules = rules(&products, projects.as_deref(), false, &connections);
     match p.set_rules(grant, &rules) {
         Ok(()) => {
             let _ = code.db.sql().execute("UPDATE bot_platform_grants SET untrusted = 1 WHERE grant_id = ?", [grant]);
@@ -585,6 +632,16 @@ fn cut(s: &str, n: usize) -> String {
 }
 
 impl Code {
+    /// Whether bot `bot_id` is the personal bot of the person whose roll account is `account`,
+    /// now: what the MCP gateway asks before a turn's grant uses that person's own sign-in
+    /// (docs/mcp.md, "A person's own connections"). Read on every call, never cached; a bot that's
+    /// gone, an org's bot, or another person's is no.
+    pub fn personal_bot_of(&self, bot_id: &str, account: &str) -> bool {
+        let Some(p) = self.platform.get() else { return false };
+        let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), bot_id) else { return false };
+        bot.owner_user.as_deref().and_then(|u| p.account_of(u)).is_some_and(|a| a == account)
+    }
+
     /// roll-access made an approval (`ask`) for a grant: a card in the chat of the bot's turn whose
     /// grant it is (`for = "platform"`), for its person, until the approval's own end. Anything
     /// else's approval is no bot's.

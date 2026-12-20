@@ -206,14 +206,17 @@ Parameters:
     Description: >-
       With PreviewsClosedEgress: the ARN of a Secrets Manager secret named
       `ecr-pullthroughcache/<anything>` holding a Docker Hub `username` and `accessToken`, so a
-      closed preview's Docker Hub images (`node:22`) come through the stack's ECR. Empty: they
-      don't (ECR Public, Quay and registry.k8s.io are mirrored without one).
+      closed preview's Docker Hub images (`node:22`) come through the stack's ECR. Use an account
+      made for this that can see no private image: every closed preview pulls through it, so an
+      image only it reads reaches any preview that names it. Empty: they don't (ECR Public, Quay
+      and registry.k8s.io are mirrored without one).
   PreviewsMirrorGitHubSecret:
     Type: String
     Default: ""
     Description: >-
       With PreviewsClosedEgress: the same for ghcr.io (a GitHub `username` and a classic token
-      with `read:packages` as `accessToken`). Empty: ghcr.io images aren't mirrored.
+      with `read:packages` as `accessToken`), of an account that can see no private package:
+      every closed preview pulls through it. Empty: ghcr.io images aren't mirrored.
   SandboxImage:
     Type: String
     Default: ""

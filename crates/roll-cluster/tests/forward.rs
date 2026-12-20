@@ -63,6 +63,7 @@ async fn handle(s: AppState, req: Request, guard: Guard) -> Response {
             format!("from={}", fwd.as_ref().map_or("-".into(), |f| f.node.clone())),
             format!("hops={}", fwd.as_ref().map_or(0, |f| f.hops)),
             format!("client={}", fwd.as_ref().and_then(|f| f.client.clone()).unwrap_or("-".into())),
+            format!("signed={}", req.headers().keys().filter(|k| k.as_str().starts_with("x-roll-code-")).map(|k| k.as_str()).collect::<Vec<_>>().join(",")),
         ];
         for h in ["x-custom", "x-drop", "host", "transfer-encoding", "content-length"] {
             let v: Vec<&str> = req.headers().get_all(h).iter().map(|v| v.to_str().unwrap()).collect();
@@ -207,6 +208,7 @@ async fn forwards_methods_headers_and_queries_to_the_owner() {
         assert_eq!(m["from"], "a");
         assert_eq!(m["hops"], "1");
         assert_eq!(m["client"], "127.0.0.1");
+        assert_eq!(m["signed"], "", "{method}: the hop's signature stops at accept_forwarded (a minute's replay anywhere)");
         assert_eq!(m["x-custom"], "v1");
         assert_eq!(m["x-drop"], "", "headers named in Connection are hop-by-hop");
         assert_eq!(m["host"], format!("{}", a.addr), "the original Host is kept");

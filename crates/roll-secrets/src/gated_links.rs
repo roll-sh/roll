@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS gated_links_before (
 pub(crate) const VALUE_REFERENCE: &str = "value-reference";
 pub(crate) const IMPORT: &str = "import";
 pub(crate) const BASE: &str = "base";
+/// Every kind of link.
+pub(crate) const LINKS: &[&str] = &[VALUE_REFERENCE, IMPORT, BASE];
 
 /// One link: a shared value's reference (`from_key` its key, `to_key` the key it names), a
 /// folder's import (both keys empty), or a trusted ephemeral environment's base (`from_path`
@@ -172,7 +174,7 @@ pub(crate) fn made_by(c: &Conn<'_>, l: &Link) -> Result<Option<String>> {
         )
         .optional()?;
     match by {
-        Some(_) if crate::lasting::lapsed(c, l.kind(), &l.id(), Some(&l.to_env), code_sql::now_ms())?.is_some() => Ok(None),
+        Some(_) if crate::lasting::lapsed(c, l.kind(), &l.id(), Some(&l.to_env), crate::lasting::clock(c)?)?.is_some() => Ok(None),
         by => Ok(by),
     }
 }
@@ -339,7 +341,7 @@ fn make(c: &Conn<'_>, mac: &crate::Keyring, caller: &Caller, maker: &Maker<'_>, 
         None => Lasted::default(),
     };
     l.insert(c, &from.project_id, maker.by, now)?;
-    lasted.record(c, &from.project_id, l.kind(), &l.id(), Some(&to.id), now)?;
+    lasted.record(c, &crate::lasting::Recording { project: &from.project_id, caller, mac, now }, l.kind(), &l.id(), Some(&to.id))?;
     let what = if maker.by == caller.did() { lasting.what() } else { format!("{} (for {})", lasting.what(), maker.by) };
     crate::audit::record(c, mac, &from.project_id, caller, "link.record", Some(&to.slug), Some(&l.to_path), &key_of(l), &what, now)
 }

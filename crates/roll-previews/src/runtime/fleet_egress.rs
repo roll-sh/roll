@@ -11,7 +11,10 @@
 //! **Whose list a connection gets** is the isolation's to say, by the address it comes from
 //! ([`Isolation::closed_at`]: on Fargate, the closed task with that address, from ECS, and its
 //! tag, which rolld wrote and the task can't): never by anything the connection sends. An
-//! address that isn't a closed task's is closed before a byte is read.
+//! address that isn't a closed task's is closed before a byte is read. A shut-in job's task (a
+//! run on a copy that acts: a replay's, a flows run's) is tagged with a network of its own
+//! ([`shut_in_network`]): it gets no host and no key of its preview's, so a replayed `POST` to a
+//! listed payment provider goes nowhere.
 
 use super::Runtime;
 use crate::intercept::Interceptor;
@@ -60,6 +63,26 @@ const BOUND_KEY: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\
 const BAD: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 const UNREACHED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
 const TUNNEL: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+/// What a shut-in job's closed network's name ends in ([`shut_in_network`]). A preview's id has
+/// no `@`.
+const SHUT_IN: &str = "@shut-in";
+
+/// The closed network a shut-in job of `preview` runs on on the fleet ([`crate::shut_in`]: a
+/// replay's or a flows run's copy): what its task is tagged with, so the nodes' proxy tells it
+/// from its preview's own services.
+pub(super) fn shut_in_network(preview: &str) -> String {
+    format!("{preview}{SHUT_IN}")
+}
+
+/// Whose a closed network is ([`Isolation::closed_at`]'s answer): its preview, and whether it's a
+/// shut-in job's ([`shut_in_network`]).
+fn whose(network: &str) -> (&str, bool) {
+    match network.strip_suffix(SHUT_IN) {
+        Some(preview) => (preview, true),
+        None => (network, false),
+    }
+}
 
 /// What a connection asks for: a tunnel, or one plain HTTP request (its head rewritten to the
 /// origin's form).
@@ -248,8 +271,11 @@ impl Runtime {
     }
 
     async fn egress_connection(&self, mut s: TcpStream, ip: IpAddr) {
-        // Whose it is, from the isolation's own records; nothing it sent.
-        let Some(preview) = self.iso.closed_at(ip).await else { return };
+        // Whose it is, from the isolation's own records; nothing it sent. A shut-in job's gets no
+        // host and no interception of its preview's: what it refused is still its preview's.
+        let Some(network) = self.iso.closed_at(ip).await else { return };
+        let (preview, shut_in) = whose(&network);
+        let preview = preview.to_string();
         let Ok(Ok((head, rest))) = tokio::time::timeout(HEAD_WITHIN, read_head(&mut s)).await else { return };
         let Some(ask) = parse(&head) else {
             let _ = s.write_all(BAD).await;
@@ -257,12 +283,13 @@ impl Runtime {
         };
         let (host, port) = ask.target();
         let (host, port) = (host.to_string(), port);
-        if !matches!(port, 443 | 80) || !crate::settings::egress_allows(&self.fleet_egress_hosts(&preview), &host) {
+        let hosts = if shut_in { Vec::new() } else { self.fleet_egress_hosts(&preview) };
+        if !matches!(port, 443 | 80) || !crate::settings::egress_allows(&hosts, &host) {
             self.fleet_refused(&preview, &host, false);
             let _ = s.write_all(FORBIDDEN).await;
             return;
         }
-        let intercepting = self.fleet_interceptor(&preview).await.map(|(it, _)| it).filter(|it| it.covers(&host));
+        let intercepting = if shut_in { None } else { self.fleet_interceptor(&preview).await.map(|(it, _)| it).filter(|it| it.covers(&host)) };
         match ask {
             Ask::Connect { .. } => {
                 // rolld swaps the placeholders, then dials a public address itself.
@@ -429,6 +456,11 @@ mod tests {
         async fn closed_at(&self, ip: IpAddr) -> Option<String> {
             self.0.lock().clone().filter(|_| ip.is_loopback())
         }
+        /// As Fargate's: the stack's one closed network, named as asked (what the task is tagged
+        /// with).
+        async fn network(&self, of: &str, closed: bool) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+            Ok(closed.then(|| code_preview::isolation::Network { name: of.to_string(), gateway: "http://node:3128".into(), closed: true }))
+        }
     }
 
     struct NoTrees;
@@ -498,6 +530,101 @@ mod tests {
         assert!(listed.starts_with("HTTP/1.1 403") && listed.contains("no public address"), "{listed}");
         use crate::ports::Apps;
         assert_eq!(rt.egress_refused(&mine.id).await, ["theirs.invalid", "listed.invalid", "listed.invalid private"]);
+    }
+
+    /// The head of what the proxy answered (a tunnel it intercepts says no more until spoken
+    /// to).
+    async fn head(addr: std::net::SocketAddr, line: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("{line}\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !out.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tokio::time::timeout(Duration::from_secs(20), s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// A replay's run on a copy (`web@replay-…`, a shut-in job) gets a closed network of its
+    /// own on the fleet, the name its task is tagged with, and the nodes' proxy gives that no
+    /// host and no key of its preview's: a kept `POST` to a listed payment provider, replayed,
+    /// goes nowhere. Its preview's own services keep both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replays_copy_on_the_fleet_gets_no_host_and_no_key_of_its_previews() {
+        struct Swaps;
+        impl crate::intercept::Interception for Swaps {
+            fn live(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn covers(&self, host: &str) -> bool {
+                host == "api.stripe.invalid"
+            }
+            fn leaf(&self, _: &str) -> anyhow::Result<crate::intercept::Leaf> {
+                anyhow::bail!("not in this test")
+            }
+            fn filter(&self, _: crate::intercept::Outgoing<'_>) -> Result<crate::intercept::Filtered, String> {
+                Ok(Default::default())
+            }
+        }
+        /// A key bound to the listed host, and whose interception was read.
+        struct Keys(Mutex<Vec<String>>);
+        impl crate::ports::Intercepts for Keys {
+            fn of(&self, preview: &str) -> anyhow::Result<Option<crate::ports::Intercepted>> {
+                self.0.lock().push(preview.to_string());
+                Ok(Some(crate::ports::Intercepted { id: "ica_1".into(), hosts: vec!["api.stripe.invalid".into()], ca_pem: String::new(), interception: Arc::new(Swaps) }))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let new = crate::store::New {
+            project_id: "prj_1".into(),
+            key: "pr1".into(),
+            project_name: "prj_1".into(),
+            repo: "acme/shop".into(),
+            change_id: Some("chg_1".into()),
+            branch: None,
+            number: Some(1),
+            title: "t".into(),
+            github_pr: Some(1),
+            head: "cs_1".into(),
+            trusted: true,
+            state: crate::State::Ready,
+            expires_at: None,
+            created_by: "roll".into(),
+        };
+        let (p, _) = store.create(&new).unwrap();
+        let held = crate::Settings { egress: crate::settings::EgressRule::Roll, egress_hosts: vec!["api.stripe.invalid".into()], replay_writes: true, ..Default::default() };
+        store.put_settings("prj_1", &held).unwrap();
+        let iso = Arc::new(Closed(Mutex::new(None)));
+        let rt = Runtime::new(super::super::RuntimeConfig::default(), iso.clone(), Arc::new(NoTrees), store);
+        let keys = Arc::new(Keys(Mutex::new(Vec::new())));
+        rt.set_intercepts(keys.clone());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(rt.clone().serve_fleet_egress(l));
+        let roll = crate::settings::EgressRule::Roll;
+        let own = rt.closed_network(&p.id, "web", roll, false).await.unwrap().expect("the preview's closed network");
+        let copy = rt.closed_network(&p.id, &format!("web@replay-{}", p.id), roll, true).await.unwrap().expect("the copy's closed network");
+        assert!(copy.closed && copy.name != own.name, "a network of its own: {copy:?} {own:?}");
+
+        // The copy's task: neither the listed host nor its key.
+        *iso.0.lock() = Some(copy.name.clone());
+        for line in ["CONNECT api.stripe.invalid:443 HTTP/1.1", "POST http://api.stripe.invalid/v1/charges HTTP/1.1"] {
+            let said = head(addr, line).await;
+            assert!(said.starts_with("HTTP/1.1 403") && said.contains("egress_hosts"), "{line}: {said}");
+        }
+        assert!(keys.0.lock().is_empty(), "its preview's interception is never read for it");
+        use crate::ports::Apps;
+        assert_eq!(rt.egress_refused(&p.id).await, ["api.stripe.invalid"], "what it was refused is its preview's to read");
+
+        // The preview's own service: its listed host, with the key swapped in.
+        *iso.0.lock() = Some(own.name.clone());
+        let said = head(addr, "CONNECT api.stripe.invalid:443 HTTP/1.1").await;
+        assert!(said.starts_with("HTTP/1.1 200"), "intercepted: {said}");
+        assert_eq!(*keys.0.lock(), vec![p.id.clone()]);
     }
 
     /// One closed task can't take the node's proxy from the others: past [`MAX_PER_TASK`]

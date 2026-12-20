@@ -228,7 +228,7 @@ fn confirm_key(id: &str) -> String {
 /// 429 `too_many_cards` when the person already has [`CARDS_MAX`] profile cards open.
 fn room_for_card(code: &Code, person: &str) -> Result<()> {
     let open: i64 = code.db.sql().query_row(
-        "SELECT COUNT(*) FROM bot_requests WHERE for_user = ? AND state = 'open' AND (key LIKE 'profile_confirm:%' OR key LIKE 'profile_secret:%')",
+        "SELECT COUNT(*) FROM bot_requests WHERE for_user = ? AND state = 'open' AND (key LIKE 'profile_confirm:%' OR key LIKE 'profile_secret:%' OR key LIKE 'profile_connect:%')",
         [person],
         |r| r.get(0),
     )?;
@@ -484,10 +484,13 @@ async fn bot_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
 async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (me, p) = turn_person(&code, &caller, &owner, &handle)?;
     may_write(&code, me, &p, &headers)?;
-    let kind = body_kind(&b, &["preference", "note", "secret"])?;
+    let kind = body_kind(&b, &["preference", "note", "secret", "connection"])?;
     let turn = me.turn.clone().unwrap_or_default();
     if kind == "secret" {
         return secret_card(&code, me, &p, &turn, &b).await;
+    }
+    if kind == "connection" {
+        return connection_card(&code, me, &p, &turn, &b);
     }
     let text = body_text(&b)?;
     // An org's bot reaches only its org's repos, so what it read that isn't public is the org's.
@@ -569,6 +572,77 @@ async fn secret_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &
     let (status, Json(mut v)) = super::requests::approval(code, &session, turn, person, &payload, None, &key)?;
     v["status"] = json!("waiting_on_person");
     Ok((status, Json(v)))
+}
+
+/// A connection's card (docs/mcp.md, "A person's own connections"): the person signs in to the
+/// service themselves, from the card, and it's theirs and their own bots' alone. Only their own
+/// bot asks (an org's bot never uses their sign-ins); it names a service roll knows (`service`) or
+/// an MCP server's URL (`url`, https), which roll checks again when they press it.
+fn connection_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Value) -> Result<(StatusCode, Json<Value>)> {
+    let name_shaped = |s: &str| (1..=32).contains(&s.len()) && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    if me.bot.owner_user.as_deref() != Some(person) {
+        return Err(Error::Coded(403, "not_personal", format!("Only @{}'s own bots use their own connections: @{} is {}'s.", code.owner_name_of(person), me.bot.handle, code.owner_name_of(&me.bot.owner_id))));
+    }
+    if code.platform.get().is_none() {
+        return Err(Error::Coded(409, "no_platform", "roll's platform isn't on here, so there's nothing to connect a service to.".into()));
+    }
+    let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let (service, url) = (text("service").map(str::to_ascii_lowercase), text("url"));
+    let name = match (&service, url, text("name")) {
+        (_, _, Some(n)) => n.to_string(),
+        (Some(s), None, None) => s.clone(),
+        (None, Some(u), None) => url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.split('.').find(|l| !matches!(*l, "mcp" | "www" | "api")).unwrap_or(h).to_string())).unwrap_or_default(),
+        _ => String::new(),
+    };
+    match (&service, url) {
+        (Some(s), None) if name_shaped(s) => {}
+        (None, Some(u)) if u.len() <= 2048 && url::Url::parse(u).is_ok_and(|x| x.scheme() == "https" && x.host_str().is_some() && x.username().is_empty() && x.password().is_none()) => {}
+        _ => return Err(Error::Invalid("a connection names a service (service: \"linear\") or an MCP server's https URL (url), one of the two".into())),
+    }
+    if !name_shaped(&name) {
+        return Err(Error::Invalid("name is the connection's name: lowercase letters, digits and -, at most 32".into()));
+    }
+    room_for_card(code, person)?;
+    let shown = match (&service, url) {
+        (Some(s), _) => { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default() }
+        (None, Some(u)) => url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
+        _ => name.clone(),
+    };
+    let session: String = code.db.sql().query_row("SELECT session_id FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+    let payload = json!({
+        "title": format!("Connect your {shown}"),
+        "body": format!(
+            "@{} asks to use your own {shown} account. You sign in at {shown} itself; roll keeps the sign-in sealed, for you and your own bots, acting as you, and \
+             nobody else: not an org's bots, its admins or its other members. Once you're connected, @{} finds its tools as `{name}__…` from its next turn. Disconnect \
+             it any time in your profile.",
+            me.bot.handle, me.bot.handle
+        ),
+        "options": [{ "id": "connected", "label": "Connected", "primary": true }, { "id": "decline", "label": "Not now" }],
+        "data": { "for": "profile_connect", "service": service, "url": url, "name": name, "shown": shown, "by": me.bot.id },
+    });
+    let key = format!("profile_connect:{turn}:{name}");
+    let (status, Json(mut v)) = super::requests::approval(code, &session, turn, person, &payload, None, &key)?;
+    v["status"] = json!("waiting_on_person");
+    Ok((status, Json(v)))
+}
+
+/// Before a connection card's `connected` answer is kept: the person is connected to it now (409
+/// `not_connected` otherwise).
+pub(crate) fn check_connected(code: &Code, person: &str, data: &Value) -> Result<()> {
+    let name = data["name"].as_str().unwrap_or_default();
+    let connected = code.platform.get().is_some_and(|p| p.account_of(person).is_some_and(|a| p.connected(&a, name)));
+    if connected {
+        return Ok(());
+    }
+    Err(Error::Coded(409, "not_connected", format!("You aren't connected to {name} yet: press Sign in on this card, then answer Connected.")))
+}
+
+/// `BotRequest.profile_connect`: the service or server a connection card connects, and its name.
+pub(crate) fn connect_json(data: &Value) -> Value {
+    if data["for"] != "profile_connect" {
+        return Value::Null;
+    }
+    json!({ "service": data["service"], "url": data["url"], "name": data["name"], "shown": data["shown"] })
 }
 
 /// The person's profile project, made once: the call that claims the person's row (one write,
@@ -694,6 +768,15 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Resul
         }
     }
     let handle = &rights.bot.handle;
+    // Their own bot connects their own tools (docs/mcp.md, "A person's own connections").
+    let connect = match rights.bot.owner_user.as_deref() == Some(p) && code.platform.get().is_some() {
+        true => format!(
+            " When {name} asks you to use their own Linear, Notion, GitHub, Sentry or another service (\"connect my Linear\"), call `save_to_profile` with kind \
+             \"connection\" and service (\"linear\"), or url (an MCP server's https URL) and a name: roll's card has them sign in there themselves, and its tools are \
+             yours as `<name>__…` on the `platform` server from your next turn. Never ask them for a token or a password."
+        ),
+        false => String::new(),
+    };
     parts.push(match rights.chat.is_some() {
         true => format!(
             "## {name}'s profile\n\n{name} keeps a profile of their own, whatever org they work in: it's theirs, not {owner}'s. When they ask you to remember a \
@@ -701,7 +784,7 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str) -> Resul
              \"preference\" or \"note\" and the text: {name} confirms it in a card before it counts. `read_my_profile` reads it and `forget_from_profile` forgets \
              an entry. For a key, a token or a password, call `save_to_profile` with kind \"secret\" and only its name: roll's card tells {name} how to set the \
              value. Never put a secret's value in a tool call, a note, a comment or your report. A note about this repo or {owner}'s work belongs in `remember`, \
-             not in {name}'s profile."
+             not in {name}'s profile.{connect}"
         ),
         false => format!("## {name}'s profile\n\nTo keep something in {name}'s own profile, ask them to tell you in their own chat with you."),
     });

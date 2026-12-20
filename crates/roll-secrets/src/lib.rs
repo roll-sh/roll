@@ -1177,6 +1177,21 @@ impl Secrets {
             }
             Ok(())
         })?;
+        // `proxied_only` is three-way since the 95th review (est.rs): NULL undecided (it turns on at
+        // a binding's first request through a TLS proxy), 0 an admin's off (it stays off), 1 on.
+        // Before, every binding was made with 0, which read as undecided. An admin's off is the one
+        // `ca.est.edit` row that says the binding "is no longer proxy-only" (the only way 0 was
+        // written by a person: the CLI and the dashboard never sent `false` when making one), so
+        // a 0 with no such row in its project's audit log is undecided again. A `false` sent when
+        // making one by hand left no row, and reads as undecided: the first request through a
+        // proxy turns it on, as it did before that binding existed.
+        db.migrate("secrets-est-proxied-only-undecided", |c| {
+            c.execute_batch(
+                "UPDATE est_bindings SET proxied_only = NULL WHERE proxied_only = 0 AND NOT EXISTS (
+                    SELECT 1 FROM audit a WHERE a.project_id = est_bindings.project_id AND a.action = 'ca.est.edit'
+                    AND a.summary LIKE '%EST binding ' || est_bindings.id || ' is no longer proxy-only%')",
+            )
+        })?;
         // References and imports into an environment that already asked for approved reveals
         // when roll began recording them, links nodes from before it wrote while a rolling deploy
         // put it on, values from before references were kept, and trusted ephemeral environments'
@@ -1301,6 +1316,24 @@ impl Secrets {
         }
         let gate_keys = opts.keyring.as_ref().ok().map(|k| Arc::new(k.clone()));
         let stand = stand::Stand { db: db.clone(), grants: opts.grants.clone(), people: opts.people.clone(), workspace: workspace.clone() };
+        // Deleting a sync, an identity, a gateway, a key's hosts, a share or a backup schedule
+        // left its lasting approvals and uses behind until the 95th review (each delete now takes
+        // them in its own write, lasting.rs `forget`): what they name is gone, so they go, once.
+        // (Here, after every table it reads is made.)
+        db.migrate("secrets-lasting-orphans", |c| {
+            for t in ["lasting_approvals", "lasting_uses"] {
+                c.execute_batch(&format!(
+                    "DELETE FROM {t} WHERE
+                        (registration = 'sync' AND NOT EXISTS (SELECT 1 FROM syncs x WHERE x.id = {t}.registration_id))
+                     OR (registration = 'identity' AND NOT EXISTS (SELECT 1 FROM identities x WHERE x.id = {t}.registration_id))
+                     OR (registration = 'gateway' AND NOT EXISTS (SELECT 1 FROM gateways x WHERE x.id = {t}.registration_id))
+                     OR (registration = 'hosts' AND NOT EXISTS (SELECT 1 FROM key_hosts x WHERE x.secret_id = {t}.registration_id))
+                     OR (registration = 'export' AND NOT EXISTS (SELECT 1 FROM exports x WHERE x.env_id = {t}.env_id AND x.to_project || ':' || x.path = {t}.registration_id))
+                     OR (registration = 'backup' AND NOT EXISTS (SELECT 1 FROM backup_schedules x WHERE x.project_id = {t}.registration_id))"
+                ))?;
+            }
+            Ok(())
+        })?;
         Ok(Secrets { db, stand, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), lasting_uses: Default::default(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default(), behind_proxy: opts.trust_forwarded_for.into() })
     }
 
