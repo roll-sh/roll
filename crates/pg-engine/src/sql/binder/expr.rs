@@ -219,7 +219,7 @@ impl Binder<'_, '_> {
                         .map(|a| b.bind_expr(a))
                         .collect::<Result<Vec<_>>>()
                 })?;
-                let (args, ty) = self.unify(args, "COALESCE")?;
+                let (args, ty) = self.unify(args, "COALESCE").map_err(|e| self.unmatched_at(e, &c.args))?;
                 if self.deparse || self.unplanned {
                     return Ok(Expr::Coalesce(args, ty));
                 }
@@ -253,7 +253,7 @@ impl Binder<'_, '_> {
                     .iter()
                     .map(|a| self.bind_expr(a))
                     .collect::<Result<Vec<_>>>()?;
-                let (args, ty) = self.unify(args, name)?;
+                let (args, ty) = self.unify(args, name).map_err(|e| self.unmatched_at(e, &m.args))?;
                 let op = resolve_binop(if greatest { ">" } else { "<" }, &ty, &ty)?;
                 let def = self.collated(op.def, &args.iter().collect::<Vec<_>>());
                 Ok(Expr::MinMax(args, greatest, ty, def))
@@ -4089,7 +4089,14 @@ impl Binder<'_, '_> {
         if has_else {
             results.rotate_right(1);
         }
-        let (mut results, ty) = self.unify(results, "CASE")?;
+        let (mut results, ty) = self.unify(results, "CASE").map_err(|e| {
+            // (In the order they were matched: the ELSE first.)
+            let whens = c.args.iter().filter_map(|w| match inner(w) {
+                Some(NodeEnum::CaseWhen(w)) => w.result.as_deref(),
+                _ => None,
+            });
+            self.unmatched_at(e, c.defresult.as_deref().into_iter().chain(whens))
+        })?;
         if has_else {
             results.rotate_left(1);
         }
@@ -4279,7 +4286,7 @@ impl Binder<'_, '_> {
                     .collect::<Result<Vec<_>>>()?;
                 (items, h)
             }
-            _ => self.unify(items, "ARRAY")?,
+            _ => self.unify(items, "ARRAY").map_err(|e| self.unmatched_at(e, &a.elements))?,
         };
         if ty.array_oid() == 0 && ty.oid() < crate::catalog::FIRST_USER_OID && !ty.is_array() {
             return Err(with_pos(
@@ -7050,8 +7057,13 @@ impl Binder<'_, '_> {
                             args[1] = self.coerce_implicit(args[1].clone(), &DataType::Int4)?;
                         }
                         if n == 3 {
+                            // (lag(anycompatible, integer, anycompatible): values that
+                            // have no common type match no function.)
                             let (u, t) =
-                                self.unify(vec![args[0].clone(), args[2].clone()], "lag")?;
+                                self.unify(vec![args[0].clone(), args[2].clone()], "lag").map_err(|_| {
+                                    let types: Vec<DataType> = args.iter().map(Expr::ty).collect();
+                                    with_pos(func::no_function(name, &types), loc)
+                                })?;
                             args[0] = u[0].clone();
                             args[2] = u[1].clone();
                             t

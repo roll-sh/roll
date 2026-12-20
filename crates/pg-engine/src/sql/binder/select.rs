@@ -760,8 +760,16 @@ impl Binder<'_, '_> {
             let e = Expr::Col(i, rc.ty.clone());
             // The UNION's type (select_common_type, the non-recursive term's first) must be
             // the non-recursive term's.
-            let overall = crate::types::cast::common_type(&[c.ty.clone(), rc.ty.clone()], "UNION")
-                .ok();
+            // (Types that cannot be matched at all are the UNION's own error, at the
+            // recursive term's column: transformSetOperationTree runs first.)
+            let overall = match crate::types::cast::common_type(&[c.ty.clone(), rc.ty.clone()], "UNION") {
+                Ok(t) => Some(t),
+                Err(e) if !rc.ty.same_base(&c.ty) && !matches!(rc.ty, DataType::Unknown) => {
+                    let at = target_locations(&s.rarg.as_deref().unwrap().target_list, cols.len()).get(i).copied().filter(|&l| l >= 0);
+                    return Err(with_pos(e, at.unwrap_or(loc)));
+                }
+                Err(_) => None,
+            };
             // And its typmod (the sides' when they agree, else none).
             let typmod_lost = rc.ty.same_base(&c.ty)
                 && rc.ty != c.ty
@@ -1208,6 +1216,14 @@ impl Binder<'_, '_> {
         };
         let union_all = kind == SetOpKind::Union && s.all;
         let leaf = |b: &mut Self, n: &pb::SelectStmt| {
+            // (transformSetOperationTree: the statement's INTO is taken off its leftmost
+            // SELECT before this; any left is another arm's.)
+            if let Some(into) = &n.into_clause {
+                return Err(with_pos(
+                    Error::new(code::SYNTAX_ERROR, "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT"),
+                    into.rel.as_ref().map_or(-1, |r| r.location),
+                ));
+            }
             let nested = !matches!(
                 pb::SetOperation::try_from(n.op).unwrap_or(pb::SetOperation::SetopNone),
                 pb::SetOperation::SetopNone | pb::SetOperation::Undefined
@@ -1580,7 +1596,15 @@ impl Binder<'_, '_> {
         let mut types = Vec::new();
         for c in 0..ncols {
             let col: Vec<DataType> = rows.iter().map(|r| r[c].ty()).collect();
-            types.push(super::unify_types(&col, "VALUES")?);
+            types.push(super::unify_types(&col, "VALUES").map_err(|e| {
+                // (select_common_type's position: the row's value that could not be matched.)
+                let at = super::unmatched(&col, "VALUES").and_then(|r| match lists.get(r).and_then(inner) {
+                    // (Not where an item spread into several columns, `t.*`.)
+                    Some(NodeEnum::List(l)) if l.items.len() == ncols => l.items.get(c).map(ast::location),
+                    _ => None,
+                });
+                with_pos(e, at.unwrap_or(-1))
+            })?);
         }
         // (select_common_type keeps a domain all the rows' values have.)
         let domains: Vec<Option<u32>> = (0..ncols)
@@ -1657,6 +1681,7 @@ impl Binder<'_, '_> {
             ));
         }
         let mut plan = plan;
+        let mut ties = None;
         if !s.sort_clause.is_empty() {
             // The set operation's leaf queries (`*SELECT* n`), which an ORDER BY can't
             // reference but a missing column's error names.
@@ -1710,6 +1735,7 @@ impl Binder<'_, '_> {
                 },
             );
             let mut keys = Vec::new();
+            let mut not_a_column = None;
             let r = (|| -> Result<()> {
                 for sb in &s.sort_clause {
                     let Some(NodeEnum::SortBy(sb)) = inner(sb) else {
@@ -1722,15 +1748,25 @@ impl Binder<'_, '_> {
                     {
                         Some(p) => {
                             if p < 1 || p as usize > cols.len() {
-                                return Err(Error::new(
-                                    code::INVALID_COLUMN_REFERENCE,
-                                    format!("ORDER BY position {p} is not in select list"),
+                                return Err(with_pos(
+                                    Error::new(
+                                        code::INVALID_COLUMN_REFERENCE,
+                                        format!("ORDER BY position {p} is not in select list"),
+                                    ),
+                                    ast::location(node),
                                 ));
                             }
                             Expr::Col(p as usize - 1, cols[p as usize - 1].ty.clone())
                         }
                         None => self.in_clause(Clause::OrderBy, |b| b.bind_expr(node))?,
                     };
+                    // (transformSetOperationStmt: a set operation's ORDER BY names its result
+                    // columns; anything else would be a resjunk target, which it refuses once
+                    // the whole clause is analyzed. A VALUES list sorts by expressions as a
+                    // SELECT does.)
+                    if s.larg.is_some() && !matches!(e, Expr::Col(..)) && not_a_column.is_none() {
+                        not_a_column = Some(ast::location(node));
+                    }
                     keys.push(self.sort_key_for(e, sb)?);
                 }
                 Ok(())
@@ -1738,12 +1774,22 @@ impl Binder<'_, '_> {
             self.level().scope = saved;
             self.unreachable.truncate(unreachable);
             r?;
+            if let Some(at) = not_a_column {
+                return Err(with_pos(
+                    Error::new(code::FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+                        .detail("Only result column names can be used, not expressions or functions.")
+                        .hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."),
+                    at,
+                ));
+            }
+            // (FETCH FIRST ... WITH TIES goes by this ORDER BY.)
+            ties = Some(keys.clone());
             plan = Plan::Sort {
                 input: Arc::new(plan),
                 keys,
             };
         }
-        plan = self.apply_limit(plan, s, None)?;
+        plan = self.apply_limit(plan, s, ties)?;
         // (A UNION ALL's arms are planned; its order may merge them.)
         if !self.deparse {
             self.planned_in_analysis += 1;

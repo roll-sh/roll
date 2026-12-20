@@ -812,6 +812,9 @@ pub struct Binder<'b, 'a> {
     pub(crate) fn_levels: Vec<usize>,
     /// Source positions of string literals (keyed by their text's address), for input errors.
     pub(crate) lit_locs: HashMap<usize, i32>,
+    /// After `unify` failed: which of its expressions could not be matched with those before
+    /// it (select_common_type's error position, `unmatched_at`).
+    pub(crate) unmatched: Option<usize>,
     /// Folded string constants whose collation isn't their type's default (keyed by their
     /// text's address; the value keeps it alive): Postgres's folded Const keeps the
     /// collation its expression derived.
@@ -1081,6 +1084,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             future_ctes: Vec::new(),
             fn_levels: Vec::new(),
             lit_locs: HashMap::new(),
+            unmatched: None,
             const_colls: HashMap::new(),
             sub_colls: HashMap::new(),
             sub_domains: HashMap::new(),
@@ -2962,10 +2966,25 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
+    /// `e`, an error of `unify` over the expressions of `nodes`, with select_common_type's
+    /// position: the expression that could not be matched with those before it.
+    pub(crate) fn unmatched_at<'n>(&mut self, e: Error, nodes: impl IntoIterator<Item = &'n pb::Node>) -> Error {
+        match self.unmatched.take().and_then(|i| nodes.into_iter().nth(i)) {
+            Some(n) => ast::with_pos(e, ast::location(n)),
+            None => e,
+        }
+    }
+
     /// Resolve a common type for `exprs` (CASE, COALESCE, UNION, ARRAY[], VALUES) and coerce.
     pub fn unify(&mut self, exprs: Vec<Expr>, context: &str) -> Result<(Vec<Expr>, DataType)> {
         let types: Vec<DataType> = exprs.iter().map(|e| e.ty()).collect();
-        let ty = unify_types(&types, context)?;
+        let ty = match unify_types(&types, context) {
+            Ok(ty) => ty,
+            Err(e) => {
+                self.unmatched = unmatched(&types, context);
+                return Err(e);
+            }
+        };
         let ctx = context.to_string();
         let out = exprs
             .into_iter()
@@ -3036,6 +3055,12 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
         coll: None,
     };
     Expr::Call(Arc::new(def), vec![e], to.clone())
+}
+
+/// The first of `types` that `unify_types` cannot match with those before it (the expression
+/// select_common_type's error points at).
+pub fn unmatched(types: &[DataType], context: &str) -> Option<usize> {
+    (1..types.len()).find(|&i| unify_types(&types[..=i], context).is_err())
 }
 
 /// common_type with enums and rows (which `common_type` doesn't know).

@@ -973,8 +973,8 @@ pub fn common_type(types: &[DataType], context: &str) -> Result<DataType> {
             return Err(err!(
                 DATATYPE_MISMATCH,
                 "{context} types {} and {} cannot be matched",
-                result.display(),
-                t.display()
+                result.without_typmod().display(),
+                t.without_typmod().display()
             ));
         }
         // Like PG: switch only when the current type isn't preferred and the
@@ -990,8 +990,8 @@ pub fn common_type(types: &[DataType], context: &str) -> Result<DataType> {
             return Err(err!(
                 DATATYPE_MISMATCH,
                 "{context} types {} and {} cannot be matched",
-                result.display(),
-                t.display()
+                result.without_typmod().display(),
+                t.without_typmod().display()
             ));
         }
     }
