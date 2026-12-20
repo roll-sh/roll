@@ -16,6 +16,15 @@ export function ago(ts: number, now: number) {
   return `${Math.round(d / 365)}y ago`;
 }
 
+/** Until a time in Unix milliseconds: "in 42m", "in 3d", or "expired". */
+export function untilMs(ms: number, now = Date.now()) {
+  const s = Math.floor((ms - now) / 1000);
+  if (s <= 0) return "expired";
+  if (s < 3600) return `in ${Math.max(1, Math.round(s / 60))}m`;
+  if (s < 86400) return `in ${Math.round(s / 3600)}h`;
+  return `in ${Math.round(s / 86400)}d`;
+}
+
 /** `ago` for Unix milliseconds. */
 export function agoMs(ms: number, now = Date.now()) {
   return ago(ms / 1000, now / 1000);

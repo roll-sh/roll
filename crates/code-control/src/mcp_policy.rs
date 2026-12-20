@@ -68,18 +68,24 @@ pub(crate) struct Conn {
     pub agents_ask: bool,
     /// The request's caller, its token looked up once for the request (never kept past it).
     pub caller: std::sync::Arc<crate::Result<Caller>>,
+    /// The id (`tok_…`) of the owner token the caller is, read by the same lookup.
+    pub token_id: Option<String>,
 }
 
 impl Conn {
     /// The policy's hold on a request by `caller` that asked for `lockdown`; `Err`: the 401's
     /// message under `mcp_require_grant`.
-    pub(crate) fn of(code: &Code, caller: crate::Result<Caller>, lockdown: bool) -> Result<Conn, &'static str> {
+    pub(crate) fn of(code: &Code, caller: crate::Result<(Caller, Option<String>)>, lockdown: bool) -> Result<Conn, &'static str> {
         let p = policy(code);
         if p.require_grant() {
             return Err(REQUIRE_GRANT);
         }
+        let (caller, token_id) = match caller {
+            Ok((c, id)) => (Ok(c), id),
+            Err(e) => (Err(e), None),
+        };
         let held = !matches!(caller, Ok(Caller::Admin));
-        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held, caller: std::sync::Arc::new(caller) })
+        Ok(Conn { lockdown: lockdown || (held && p.lockdown()), read_only: held && p.read_only(), agents_ask: held, caller: std::sync::Arc::new(caller), token_id })
     }
 
     /// The token didn't resolve: revoked, expired or never valid.

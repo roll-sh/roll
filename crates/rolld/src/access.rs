@@ -32,6 +32,9 @@ pub struct Products<'a> {
     pub storage: Option<Arc<s3_server::cluster::StorageNode>>,
 }
 
+/// How long the gate waits for storage's metadata owner to say whether a bucket is public.
+const PUBLIC_BUCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// roll packages, set once it's open.
 #[derive(Clone, Default)]
 pub struct PackagesSlot(pub Arc<std::sync::OnceLock<Arc<packages_control::Packages>>>);
@@ -117,11 +120,18 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         });
     }
     // The flow guard's (roll_access::flow): a write to a bucket anyone reads sends data out. Only
-    // the metadata's owner has the store; elsewhere it can't be checked, so it counts.
+    // the metadata's owner has the store, so another node asks it (one signed hop); an answer
+    // that doesn't come in time counts as public.
     if let Some(node) = p.storage {
-        r.by_fn("public-bucket", move |name: &str| match node.store() {
-            Some(store) => s3_server::anyone_reads(&store, name).filter(|p| *p).map(|_| format!("public bucket {name}")),
-            None => Some(format!("bucket {name}, which roll couldn't check on this node")),
+        r.check_fn("public-bucket", move |name: String| {
+            let node = node.clone();
+            Box::pin(async move {
+                match tokio::time::timeout(PUBLIC_BUCKET_WAIT, node.anyone_reads(&name)).await {
+                    Ok(Ok(public)) => public.filter(|p| *p).map(|_| format!("public bucket {name}")),
+                    Ok(Err(e)) => Some(format!("bucket {name}, which roll couldn't check ({e})")),
+                    Err(_) => Some(format!("bucket {name}, which roll couldn't check in time")),
+                }
+            })
         });
     }
     // A package by its full name (`{owner}` and the decoded `{name}`), lowercase; an unknown one

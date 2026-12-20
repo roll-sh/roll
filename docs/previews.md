@@ -3613,19 +3613,26 @@ rotation"), `unopened` how many no key here opens.
         seconds. A mask request has the adapter's 600 s (below): a shape-keeping rule reaches
         it at about a quarter of the rows `hash` does. Masked bases pay it once a day, not
         once a preview.
-    - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): where
-      a parent has rules, every column of it that looks like people's data (the suggestions'
-      reading, `mask::suggest`: emails, names, phones, addresses, dates of birth, IPs, national
-      ids, bank and card numbers, secrets) and has none is masked too, with the rule suggested for
-      it, so a column production gains never reaches a preview in the clear. The preview's
+    - **Safe by default** (Tonic flags new sensitive columns, Neosync needs a rule for each): every
+      Postgres, NoSQL and search parent branched with its rows (`branch` or `subset`; `schema`
+      copies none), rules or not, has every column that looks like people's data (the
+      suggestions' reading, `mask::suggest`: emails, names, phones, addresses, dates of birth,
+      IPs, national ids, bank and card numbers, secrets) and has no rule masked, with the rule
+      suggested for it, so a column production gains never reaches a preview in the clear, and a
+      project that never thought about masking doesn't hand its previews production's people
+      (a developer, who may not read production's data, would read it there). A project that
+      wants real data says so per column: `keep` (below). The preview's
       activity names them, and `masked_by_default` (`[{resource, column, why}]`) has them for the
       sheet. The project's repos are told of each such column once, the first time a preview masks
       it (production gained it, or the project's first rules), as their `masking` event
       (webhooks, the event stream, automations; docs/code/http-api.md), so a person who can write
       its rule hears of it: how many each resource has, never their names (a repo's readers may
       not read the resource's schema), with the dashboard's link, which names them. `keep` is a rule that leaves a column as it is (the project's word that it isn't
-      people's data); it's never sent as a mask. A parent with no rules hands over its data as its
-      `data` says (`real`). NoSQL and search parents the same way: a NoSQL table's columns
+      people's data); it's never sent as a mask. It's the only way to real data in a column that
+      looks like people's (there's no switch per resource; `schema`, `skip` or a seed keep the
+      rows out instead), and only the project's admins save rules (the settings' `PUT` is
+      `admin`, docs/members.md): a developer can't `keep` production's columns. NoSQL and search
+      parents the same way: a NoSQL table's columns
       outside its keys and its views' keys (`mask_default()`, a secret's `mask_null()`), and a
       search index's fields (`email` or `redact` into a text-like field, `remove` otherwise). A
       NoSQL column masked by default is a mask like any other, so a query that compares it is
@@ -3634,7 +3641,13 @@ rotation"), `unopened` how many no key here opens.
       Columns that can't be read (or not within 10 s) fail it, as Neosync's and Tonic's do:
       what's masked by default isn't known, so the preview fails with why and tries again rather
       than hand anything over, and a masked base isn't made. Masked bases are masked the same way
-      when they're made (`engine.rs::columns_that_look_like_peoples_data_are_masked_by_default`).
+      when they're made, so the first branch of a parent with no rules reads its columns and
+      may rewrite once a day, as one with rules does
+      (`engine.rs::columns_that_look_like_peoples_data_are_masked_by_default`,
+      `engine.rs::a_project_with_no_masking_rules_is_masked_by_default`,
+      `engine.rs::a_masked_branch_with_no_rules_is_masked_by_default`). A preview made before
+      this was the default (a parent with no rules, handed over as it was) is masked when it
+      next converges: its rules' digest moved, so it's branched again, as with changed rules.
     - **Masked once, branched many** (Neon's anonymized branches): a masked Postgres branch comes
       from its parent's masked base, a branch of the parent masked once by the rules (the rewrite
       and `VACUUM (FULL)` above, once; with no role of its own, which would take the tables, so
@@ -3670,8 +3683,9 @@ rotation"), `unopened` how many no key here opens.
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
     - **roll apps' lasting environments** (staging and the like) branch the project's databases
-      through the same call (`Engine::masked_branch`): branched, masked by these rules and what's
-      masked by default under the project's salt, then settled (a subset), and deleted if any of
+      through the same call (`Engine::masked_branch`), so they get the same default: branched,
+      masked by these rules and what's masked by default (with no rules too) under the project's
+      salt, then settled (a subset), and deleted if any of
       that fails, before roll apps starts code on it or hands out its credentials. New rules mean
       a fresh branch through it again, never a mask in place.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
@@ -3824,9 +3838,12 @@ rotation"), `unopened` how many no key here opens.
   listed, a wrong password refused.)
   - Each branch says what it hands the preview's code (`resources[].data`): `none` (structure
     only, or queues and tasks, which never copy messages), `masked` (Postgres, NoSQL or search
-    with masks set) or `real` (the parent's data as it is). The sheet and the change page mark a
-    `real` branch "production data, unmasked", and the settings say on each such resource how
-    not to (live: bucket, Redis and stream `real`, the masked three `masked`, queue and tasks
+    with anything masked: its rules but `keep`, or what's masked by default, rules or not; and a
+    branch not masked yet, which nothing serves) or `real` (the parent's data as it is: a product
+    that can't mask, or nothing masked, every rule `keep` and nothing else that looks like
+    people's data). The sheet and the change page mark a `real` branch "production data,
+    unmasked", and the settings say on each such resource how not to (on the masked three once
+    its columns were looked at and nothing is masked) (live: bucket, Redis and stream `real`, the masked three `masked`, queue and tasks
     `none`).
 - **Queues branch without what moves messages in.** Shovels and federation upstreams (and the
   `federation-upstream*` keys of policies) aren't copied, so a branch can't pull production
@@ -7609,7 +7626,7 @@ type Settings = {
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
   database: { provider: "neon"; project: string; parent?: string; key: string } | null; // a preview's database from Neon instead of roll's Postgres: a branch of Neon project `project` from branch `parent` (a `br-…` id; none: its default branch), made with the API key `key` names in roll secrets (roll://ENV/KEY, read as whoever wrote it); a patch replaces it whole; refused beside a Postgres mask, `data_forks: "same"` or `egress: "roll"` (null: roll's own; "A database that isn't roll's")
-  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
+  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()" | "keep"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email" | "keep"} (`keep`: left as it is where it looks like people's data, which is masked by default with no rules too) (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
 
@@ -8712,7 +8729,12 @@ Ranked by what a person notices first. Done so far:
   as a new one, trust in the deploy fingerprint, `wait` that can't pass on an older push);
 - a third adversarial review and its fixes (no bypass for forks, rotation restarts nothing the
   runtime runs, printable schema lines, budget alerts that can't be lost or silenced, followed
-  logs that say when lines were missed and stop with a hidden tab).
+  logs that say when lines were missed and stop with a hidden tab);
+- masked by default with no rules (2026-12-20): a Postgres, NoSQL or search parent branched with
+  its rows has what looks like people's data masked whether or not the project wrote a rule
+  (before, only once it had one), for previews and roll apps' lasting environments
+  (`masked_branch`) alike; `keep` is the one way to real data, and previews made before are
+  branched again, masked.
 
 Ranked again after an eleventh product review (2026-11-26, night), against Tonic and Neosync's
 masking, pgroll and Reshape's expand/contract, PlanetScale's safe migrations, Vercel's bypass,
