@@ -2501,7 +2501,12 @@ stops to ask before a command:
   `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
   turn's home step: no route sets those ids; and `bot_sandboxes` records that its turn made it:
-  a sandbox someone else named `bot-<handle>` is never adopted, the bot's own gets a suffix); that sandbox is the bot's owner's, live, and is the
+  a sandbox someone else named `bot-<handle>` is never adopted, the bot's own gets a suffix. The
+  home step records it in the same write that stores the home. Homes made before that were
+  backfilled once by timing: a sandbox is a bot's when the earliest turn of the bot that ran on
+  its machine was asked before the sandbox was made and started after it (the home step runs in a
+  turn's dispatch); a sandbox with no such turn gets no row, and its bot runs in `auto_edit` there
+  until roll makes it a sandbox of its own); that sandbox is the bot's owner's, live, and is the
   machine; and no other bot of the owner has the machine as its home. The bot's own
   `agent:<handle>` token outside a turn, and every other agent token, stay clamped.
 - `bot.start` carries the mode (`runtime_mode`; unset is `auto_edit`). The daemon applies it to a

@@ -1662,6 +1662,7 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             if existing.is_none() && sandboxes.iter().filter(live).any(|s| s["name"] == name.as_str()) {
                 name = format!("bot-{}-{}", bot.handle, t.id.chars().rev().take(6).collect::<String>());
             }
+            let mut created = false;
             let made = match existing {
                 Some(s) => s,
                 None => {
@@ -1673,18 +1674,23 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                         let text = format!("@{}'s sandbox couldn't be made: {}", bot.handle, a.error());
                         return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
                     }
-                    if let Some(id) = a.body["sandbox"]["id"].as_str() {
-                        code.db
-                            .sql()
-                            .execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![id, bot.id, now()])
-                            .map_err(retry)?;
-                    }
+                    created = true;
                     a.body["sandbox"].clone()
                 }
             };
             let (Some(sbx), Some(mid)) = (made["id"].as_str(), made["machine"].as_str()) else { return Err(StepOutcome::Retry("the sandbox route answered without an id".into())) };
             let stored = json!({ "kind": "sandbox", "size": size, "machine": mid, "sandbox": sbx });
-            code.db.sql().execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home]).map_err(retry)?;
+            // The home, and that this turn made the sandbox (`bot_sandboxes`), in one write.
+            code.db
+                .sql()
+                .write(|c| -> code_sql::Result<()> {
+                    if created {
+                        c.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])?;
+                    }
+                    c.execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home])?;
+                    Ok(())
+                })
+                .map_err(retry)?;
             machine(mid)
         }
     }
