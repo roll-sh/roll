@@ -2334,6 +2334,8 @@ For sandboxes that are bot homes:
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 
+**Off for now (MCP gap review 18, item 1).** A turn's first thread kept `full_access` after the turn read outside text, so an injected command could run without asking. Until a running thread is lowered when its turn takes the `untrusted` mark, `agents::policy::BOT_FULL_ACCESS` is off and every bot thread, on its own sandbox too, runs in `auto_edit`. What follows describes the rule as it will be turned back on.
+
 **Its own sandbox.** A bot's own sandbox is disposable and its own (the user's request: "every
 permission by default so I don't have to grant and grant"), so a bot's trusted turn there never
 stops to ask before a command:

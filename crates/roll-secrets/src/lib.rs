@@ -89,6 +89,7 @@ pub mod reveal_requests;
 pub mod lasting;
 mod gated_links;
 mod required;
+mod stand;
 mod shares;
 pub mod value_requests;
 pub mod sinks;
@@ -546,6 +547,9 @@ pub struct Secrets {
     deliver: Option<Arc<dyn sinks::Deliver>>,
     grants: Option<Arc<dyn roll_auth::Grants>>,
     people: Option<Arc<dyn access::People>>,
+    /// The database, roll-access, the people directory and the workspace again: whether someone
+    /// still stands, which each person's reveal gate asks too.
+    stand: stand::Stand,
     unwrap: kms::Unwrapper,
     sts: Option<Arc<dyn aws::Sts>>,
     workloads: Option<Arc<dyn access::Workloads>>,
@@ -997,6 +1001,9 @@ impl Secrets {
         // CA certificates (PEM) it's from. The TLS proxies a CA trusts to pass one on.
         db.add_column("est_bindings", "client_cert", "TEXT")?;
         db.add_column("est_bindings", "client_issuer", "TEXT")?;
+        // A binding that takes requests only through a TLS proxy the CA trusts (est.rs): on from
+        // its first one through a proxy, or an admin's choice. Bindings made before are off.
+        db.add_column("est_bindings", "proxied_only", "INTEGER")?;
         db.ensure_schema(est_proxy::SCHEMA)?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         // The device attestations a CA's ACME server takes, and what a device's attestation proved
@@ -1181,7 +1188,15 @@ impl Secrets {
         //
         // `-3`: where `-2` ran before a deleted project in its recovery window counted, the projects
         // it passed over for that (deleted before it ran, and still in their window or recovered
-        // since): the same per-project logic, for them only.
+        // since): the same per-project logic, for them only, and in them only the environments that
+        // already asked when `-2` ran (`gated_links::turned_on_since`). A `-3` from before that
+        // check (roll.sh ran one on 2026-12-20) also recorded, in an environment recovered and then
+        // turned on, links that went after it was turned on. Its rows can't be told apart exactly:
+        // a reference's keeps its value's time and maker, an import's its maker, a base's the
+        // ephemeral environment's time, as the turning on's own do. Where it matters, the
+        // candidates are the rows of `gated_links` with no `lasting_approvals` row in the projects
+        // whose `gated_links_before.at` is after `-2`'s `code_migrations.at`, into environments
+        // with a "reveal approval on" `environment.policy` audit row between the two.
         const GATED_LINKS_BEFORE: &str = "secrets-gated-links-before-2";
         const GATED_LINKS_BEFORE_3: &str = "secrets-gated-links-before-3";
         let ran = |name: &str| db.read(|c| c.query_row("SELECT at FROM code_migrations WHERE name = ?", [name], |r| r.get::<_, i64>(0)).optional());
@@ -1285,7 +1300,8 @@ impl Secrets {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
         let gate_keys = opts.keyring.as_ref().ok().map(|k| Arc::new(k.clone()));
-        Ok(Secrets { db, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), lasting_uses: Default::default(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default(), behind_proxy: opts.trust_forwarded_for.into() })
+        let stand = stand::Stand { db: db.clone(), grants: opts.grants.clone(), people: opts.people.clone(), workspace: workspace.clone() };
+        Ok(Secrets { db, stand, keys: opts.keyring, gate_keys, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), lasting_uses: Default::default(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default(), behind_proxy: opts.trust_forwarded_for.into() })
     }
 
     pub fn links(&self) -> &Links {

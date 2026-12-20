@@ -49,7 +49,7 @@ pub mod suggest;
 pub mod visit;
 pub mod visual;
 
-pub use engine::Engine;
+pub use engine::{Engine, MaskedBranch};
 pub use settings::Settings;
 pub use store::{Environment, Store};
 

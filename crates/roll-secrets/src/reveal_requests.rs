@@ -381,7 +381,10 @@ struct Approved {
     id: String,
     path: String,
     keys: Option<Vec<String>>,
-    /// Marked used by this call, or by another one (it lost the race).
+    /// Who approved it: it's used only while they still could ([`crate::stand::Stand::approver_stands`]).
+    by: String,
+    /// Marked used by this call, or by another one (it lost the race), or its approver no longer
+    /// stands.
     spent: bool,
 }
 
@@ -391,6 +394,8 @@ struct Approved {
 pub struct RevealGate {
     db: Db,
     keys: Option<Arc<crate::Keyring>>,
+    /// Whether an approval's approver still stands, asked at each use.
+    stand: crate::stand::Stand,
     person: String,
     /// The credential that asks: the person (any session of theirs) or `token:<id>`. Only
     /// requests it opened count.
@@ -517,19 +522,21 @@ impl RevealGate {
         let mut approved = self.approved.lock().unwrap_or_else(|e| e.into_inner());
         if !approved.contains_key(&env_id) {
             let now = self.db.now_ms()?;
-            let rows: Vec<(String, String, Option<String>, String)> = self.db.read(|c| {
+            // (id, path, keys, state, decided_by)
+            type Look = (String, String, Option<String>, String, Option<String>);
+            let rows: Vec<Look> = self.db.read(|c| {
                 c.query(
-                    "SELECT id, path, keys, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND COALESCE(kind, 'look') = 'look' AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
+                    "SELECT id, path, keys, state, decided_by FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND COALESCE(kind, 'look') = 'look' AND state IN ('approved', 'used') AND decided_at > ? ORDER BY decided_at",
                     params![env_id, self.person, self.credential, now - USE_MS],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
             })?;
             let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
             let mut rows: Vec<Approved> = rows
                 .into_iter()
                 // A used one counts only for the call that used it.
-                .filter(|(id, .., state)| state == "approved" || used.contains(id))
-                .map(|(id, path, keys, state)| Approved { spent: state == "used", id, path, keys: keys.map(|k| from_json(&k)) })
+                .filter(|(id, _, _, state, _)| state == "approved" || used.contains(id))
+                .map(|(id, path, keys, state, by)| Approved { spent: state == "used", id, path, keys: keys.map(|k| from_json(&k)), by: by.unwrap_or_default() })
                 .collect();
             rows.sort_by_key(|r| breadth(&r.path, r.keys.as_deref()));
             approved.insert(env_id.clone(), rows);
@@ -545,8 +552,15 @@ impl RevealGate {
         if spend == Spend::Ask && rows.iter().any(|r| covering(r) && !r.spent) {
             return Ok(());
         }
+        let mut gone = None;
         if spend == Spend::Use {
             for r in rows.iter_mut().filter(|r| !r.spent && covering(r)) {
+                // Counts as its approver is now: one who can no longer decide it is never spent.
+                if !self.stand.approver_stands(project, env, &r.path, &r.by)? {
+                    r.spent = true;
+                    gone = Some((r.id.clone(), r.by.clone()));
+                    continue;
+                }
                 let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
                 let named = r.keys.clone().unwrap_or_default();
                 let now = self.db.now_ms()?;
@@ -566,8 +580,9 @@ impl RevealGate {
             }
         }
         let what = what(path, key);
+        let gone = gone.map(|(id, by)| format!("{by}, who approved {id}, can no longer approve reveals there, so it isn't used. ")).unwrap_or_default();
         Err(Error::RevealApprovalRequired(format!(
-            "revealing {what} in {env} needs another person's approval first ({env}'s protection asks for approved reveals): ask for it (`roll secrets -e {env} reveal-requests open KEY…`, the dashboard, or POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{path, keys, reason}}) and reveal once it's approved: an approval is good for one reveal, within an hour, from the session or token that asked"
+            "{gone}revealing {what} in {env} needs another person's approval first ({env}'s protection asks for approved reveals): ask for it (`roll secrets -e {env} reveal-requests open KEY…`, the dashboard, or POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests {{path, keys, reason}}) and reveal once it's approved: an approval is good for one reveal, within an hour, from the session or token that asked"
         )))
     }
 
@@ -605,21 +620,25 @@ impl RevealGate {
         }
         let digest = l.digest(project);
         let now = self.db.now_ms()?;
-        let rows: Vec<(String, String)> = self.db.read(|c| {
+        let rows: Vec<(String, String, String, Option<String>)> = self.db.read(|c| {
             c.query(
-                &format!("SELECT id, state FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state IN ('approved', 'used') AND decided_at > ? AND NOT {HELD} ORDER BY decided_at"),
+                &format!("SELECT id, state, path, decided_by FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state IN ('approved', 'used') AND decided_at > ? AND NOT {HELD} ORDER BY decided_at"),
                 params![env_id, self.person, self.credential, digest, now - USE_MS],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
         })?;
-        if let Some((id, _)) = rows.iter().find(|(id, _)| self.used.lock().unwrap_or_else(|e| e.into_inner()).contains(id)) {
+        if let Some((id, ..)) = rows.iter().find(|(id, ..)| self.used.lock().unwrap_or_else(|e| e.into_inner()).contains(id)) {
             return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
         }
         let what = l.what();
-        if spend == Spend::Ask && rows.iter().any(|(_, state)| state == "approved") {
+        if spend == Spend::Ask && rows.iter().any(|(_, state, ..)| state == "approved") {
             return Ok(Default::default());
         }
-        for (id, _) in rows.iter().filter(|(_, state)| state == "approved" && spend == Spend::Use) {
+        for (id, _, path, by) in rows.iter().filter(|(_, state, ..)| state == "approved" && spend == Spend::Use) {
+            // Counts as its approver is now: one who can no longer decide it is never spent.
+            if !self.stand.approver_stands(project, &l.environment, path, by.as_deref().unwrap_or_default())? {
+                continue;
+            }
             let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
             let won = self.db.write(|c| {
                 let n = c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
@@ -659,24 +678,34 @@ impl RevealGate {
             return Err(mcp_refusal(&format!("this registration ({})", l.what()), &l.environment));
         }
         let held_by = held.unwrap_or_default();
-        let id: Option<String> = c
-            .query_row(
-                &format!(
-                    "SELECT id FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state = 'approved'
-                     AND ((held_by = ? AND {HELD} AND decided_at > ?) OR (NOT {HELD} AND decided_at > ?)) ORDER BY CASE WHEN held_by = ? THEN 0 ELSE 1 END, decided_at LIMIT 1"
-                ),
-                params![env_id, self.person, self.credential, l.digest(project), held_by, now - HOLD_MS, now - USE_MS, held_by],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = id else {
-            return Err(match held {
-                Some(request) => author_refusal(&self.person, request, l),
-                None => lasting_refusal(project, l),
-            });
+        let refusal = || match held {
+            Some(request) => author_refusal(&self.person, request, l),
+            None => lasting_refusal(project, l),
         };
+        let found: Vec<(String, String, Option<String>, i64)> = c.query(
+            &format!(
+                "SELECT id, path, decided_by, CASE WHEN held_by = ? AND {HELD} THEN 1 ELSE 0 END FROM reveal_requests WHERE env_id = ? AND person = ? AND requested_by = ? AND kind = 'lasting' AND digest = ? AND state = 'approved'
+                 AND ((held_by = ? AND {HELD} AND decided_at > ?) OR (NOT {HELD} AND decided_at > ?)) ORDER BY CASE WHEN held_by = ? THEN 0 ELSE 1 END, decided_at"
+            ),
+            params![held_by, env_id, self.person, self.credential, l.digest(project), held_by, now - HOLD_MS, now - USE_MS, held_by],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        // The first whose approver still stands: one who can no longer decide it is never spent.
+        // The one the request holds was asked just before the apply's write
+        // (`Secrets::held_approvers_gone`, which marks the request stale), so it isn't asked twice.
+        let mut id = None;
+        for (candidate, path, by, held_here) in found {
+            if held_here == 1 || self.stand.approver_stands(project, &l.environment, &path, by.as_deref().unwrap_or_default())? {
+                id = Some(candidate);
+                break;
+            }
+        }
+        let Some(id) = id else { return Err(refusal()) };
         let mac = self.keys.as_deref().ok_or_else(|| Error::Unavailable("roll secrets is sealed".into()))?;
-        c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])?;
+        // Used here, exactly once: a write that marks none (another took it meanwhile) uses nothing.
+        if c.execute("UPDATE reveal_requests SET state = 'used', used_at = ? WHERE id = ? AND state = 'approved'", params![now, id])? != 1 {
+            return Err(refusal());
+        }
         let made = if caller.made_by() == self.person { String::new() } else { format!(" for {}", self.person) };
         audit::record(c, mac, project, caller, "reveal_request.use", Some(&l.environment), Some(&l.folder()), l.keys.as_deref().unwrap_or_default(), &format!("lasting access under {id}{made}: {}", l.what()), now)?;
         Ok(crate::lasting::Lasted::one(env_id, id))
@@ -918,7 +947,7 @@ impl Secrets {
     /// The gate a person's reveals pass ([`Caller::with_reveal_gate`]): `credential` is the person
     /// for any session of theirs, or `token:<id>` for a token of theirs.
     pub(crate) fn reveal_gate(&self, person: &str, credential: &str) -> Arc<RevealGate> {
-        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), person: person.to_string(), credential: credential.to_string(), gated: Default::default(), approved: Default::default(), used: Default::default() })
+        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), stand: self.stand.clone(), person: person.to_string(), credential: credential.to_string(), gated: Default::default(), approved: Default::default(), used: Default::default() })
     }
 
     /// `r` as `caller` sees it, with what they may do with it.
@@ -1181,13 +1210,15 @@ impl Secrets {
         let note = d.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
         let summary = format!("withdrew the approval of {id}: {} for {}{note}", r.what(), r.person);
         let r = self.db.write(|c| {
-            // Approved and not used: once spent (or denied, or already withdrawn), nothing to take back.
-            let n = c.execute("UPDATE reveal_requests SET state = 'withdrawn' WHERE id = ? AND env_id = ? AND state = 'approved'", params![id, env.id])?;
-            if n != 1 {
-                let now_is = load(c, &env, id)?;
+            // Approved, not used and not past its hour (a held one's, its hold): once spent,
+            // expired, denied or already withdrawn, there's nothing to take back.
+            let now_is = load(c, &env, id)?;
+            if now_is.state(now) != "approved" || c.execute("UPDATE reveal_requests SET state = 'withdrawn' WHERE id = ? AND env_id = ? AND state = 'approved'", params![id, env.id])? != 1 {
                 return Err(Error::Conflict("conflict", format!("{id} is {}: only an approval that isn't used yet is withdrawn", now_is.state(now))));
             }
             audit::record(c, self.keys()?, project, caller, "reveal_request.withdraw", Some(slug), Some(&r.path), r.keys.as_deref().unwrap_or_default(), &summary, now)?;
+            // Its person hears of it, as approvers hear of a request: one mail.
+            crate::requests::queue_mails(c, &env, &withdrawn_id(id, &who), 0, std::slice::from_ref(&r.person), now)?;
             load(c, &env, id)
         })?;
         Ok(self.reveal_view(&env, r, &deciders, caller, now))
@@ -1198,25 +1229,20 @@ impl Secrets {
     /// environment's changes there, as [`Secrets::decide_reveal_request`] asks): each `(approval,
     /// approver)`. An approval counts as its approver is now, as a change request's approvals do.
     pub(crate) fn held_approvers_gone(&self, project: &str, request: &str) -> Result<Vec<(String, String)>> {
+        // Only holds that still last: one past its end is expired, not its approver's to lose.
+        let now = self.db.now_ms()?;
         let rows: Vec<(String, String, String, Option<String>)> = self.db.read(|c| {
             c.query(
                 &format!("SELECT reveal_requests.id, e.slug, reveal_requests.path, reveal_requests.decided_by FROM reveal_requests JOIN environments e ON e.id = reveal_requests.env_id
-                  WHERE reveal_requests.project_id = ? AND reveal_requests.held_by = ? AND reveal_requests.state = 'approved' AND {HELD}"),
-                [project, request],
+                  WHERE reveal_requests.project_id = ? AND reveal_requests.held_by = ? AND reveal_requests.state = 'approved' AND reveal_requests.decided_at > ? AND {HELD}"),
+                params![project, request, now - HOLD_MS],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
         })?;
         let mut gone = vec![];
         for (id, slug, path, by) in rows {
             let by = by.unwrap_or_default();
-            let st = self.standing(project, &slug, None);
-            let stands = self.maker_stands(&by, &[(Action::Admin, Scope::at(project, &slug, &path))])?
-                && self.db.read(|c| {
-                    let env = envs::by_slug(c, project, &slug)?;
-                    crate::folder_policy::gates(c, &env, &[path.as_str()])
-                })
-                .is_ok_and(|gates| crate::folder_policy::may_review(&gates, &by, &st));
-            if !stands {
+            if !self.stand.approver_stands(project, &slug, &path, &by)? {
                 gone.push((id, by));
             }
         }
@@ -1272,6 +1298,36 @@ impl Secrets {
         }))
     }
 
+    /// The mail to `reader`, the person reveal request `id` is for, that its approval was withdrawn
+    /// ([`withdrawn_id`]), while they may read its folder: names and who withdrew it, never a value.
+    pub(crate) fn reveal_withdrawn_mail(&self, notice: &str, env_id: &str, project: &str, reader: &Caller) -> Result<Option<(String, String)>> {
+        let Some((id, who)) = notice.strip_prefix("rvw:").and_then(|n| n.split_once(':')) else { return Ok(None) };
+        let Some((env, r)) = self.db.read(|c| {
+            let Ok(env) = envs::by_id(c, env_id) else { return Ok::<_, Error>(None) };
+            Ok(load(c, &env, id).ok().map(|r| (env, r)))
+        })?
+        else {
+            return Ok(None);
+        };
+        if r.state != "withdrawn" || !reader.allows(Action::Read, &Scope::at(project, &env.slug, &r.path)) {
+            return Ok(None);
+        }
+        let project_name = self.workspace.get(roll_workspace::Scope::All, project).map(|p| p.name).unwrap_or_else(|_| project.to_string());
+        let who = self.mail_name(who);
+        let held = match &r.held_by {
+            Some(req) => format!(" It was held for your change request {req}, which can't be applied with it now: ask for a new approval and open the request again."),
+            None => String::new(),
+        };
+        let link = match &self.web_url {
+            Some(w) => format!(" See {}/dashboard/projects/{project}/secrets?env={}&tab=requests&reveal={id}.", w.trim_end_matches('/'), env.slug),
+            None => String::new(),
+        };
+        Ok(Some((
+            format!("Your approval in {} of {project_name} was withdrawn", env.slug),
+            format!("{who} withdrew the approval of your reveal request {id} in {project_name}, {}: {}. Nothing uses it now.{held}{link}\n", env.slug, r.what()),
+        )))
+    }
+
     /// The mail to approver `reader` that approved reveals in `env_id` ended (`off`: turned off;
     /// else unprotected) by `who`, sent at once ([`notice_id`]): while they may read the
     /// environment.
@@ -1299,6 +1355,12 @@ impl Secrets {
 /// `who` (a person or `operator`), queued with change requests' mails.
 pub(crate) fn notice_id(how: &str, who: &str) -> String {
     format!("rvo:{how}:{who}:{}", names::new_id("n", 8))
+}
+
+/// The mail queue's id for "the approval of reveal request `id` was withdrawn by `who`", to its
+/// person.
+pub(crate) fn withdrawn_id(id: &str, who: &str) -> String {
+    format!("rvw:{id}:{who}")
 }
 
 /// `(how, who)` of a [`notice_id`].

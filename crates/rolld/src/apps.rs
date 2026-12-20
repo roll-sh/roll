@@ -1149,11 +1149,12 @@ impl Resources for RollResources {
     /// kind hasn't) is left out of the environment (review 37, finding 2), never a failure.
     ///
     /// The record counts as masked only by what roll previews reports (review 37, finding 1):
-    /// `"masked": {"fields": <n>, "rules": "<digest>"}`, read against [`Self::mask_digest`]. Until
-    /// `masked_branch` reports what it masked, the record says nothing, so no branch counts as
-    /// masked and every environment with data of its own stays protected for members
-    /// (`Store::env_protected`). On a node without roll previews (no roll code) nothing masks a
-    /// copy either: a full one, an admin's.
+    /// `"masked": {"fields": <n>, "rules": "<digest>"}` (what `masked_branch` masked, counted, and
+    /// the digest of the rules it masked under), read against [`Self::mask_digest`] now. A kind
+    /// nothing masks (Redis, buckets, streams, queues) reports no fields, so it never counts, and
+    /// a rule changed since makes it count as unmasked (`Store::env_protected`). On a node without
+    /// roll previews (no roll code) nothing masks a copy: the record says nothing, a full copy, an
+    /// admin's.
     async fn branch(&self, project: &str, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Branch>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
         let (made, masked): (_, Option<serde_json::Value>) = match self.previews.get().cloned() {
@@ -1163,13 +1164,10 @@ impl Resources for RollResources {
                 let Some(mode) = settings.mode_of(b.kind(), r#ref) else {
                     return Ok(Some(Branch::LeftOut(format!("the project's previews leave {} {ref} out (a skip, or a data mode a {} hasn't), so the environment gets no copy of it", kind.as_str(), kind.as_str()))));
                 };
-                let made = engine.masked_branch(project, b.kind(), r#ref, name, mode).await?;
-                // MASK REPORT (the one place to change once roll previews' `masked_branch`
-                // returns `MaskedBranch { branched, masked, by_default, digest }`): record
-                // `Some(json!({ "fields": m.masked.len(), "rules": m.digest }))` here, and answer
-                // `Self::mask_digest` from `engine.mask_digest(project, kind, parent)`. Until then
-                // nothing says what was masked, so nothing is recorded as masked.
-                (made, None)
+                // What roll previews masked in it (names only, counted) and under which rules:
+                // what `Store::env_protected` reads against `Self::mask_digest` now.
+                let m = engine.masked_branch(project, b.kind(), r#ref, name, mode).await?;
+                (m.branched, Some(serde_json::json!({ "fields": m.masked.len(), "rules": m.digest })))
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
             None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, None),
@@ -1195,11 +1193,13 @@ impl Resources for RollResources {
         Ok(Some(Branch::Made(Minted { vars, kept: kept.to_string() })))
     }
 
-    /// The digest of the rules a branch of the resource is masked under now (see `branch`'s MASK
-    /// REPORT): None until roll previews' `Engine::mask_digest` exists, so no branch counts as
-    /// masked.
-    fn mask_digest(&self, _project: &str, _kind: LinkKind, _ref: &str) -> Option<String> {
-        None
+    /// The digest of the rules a branch of the resource is masked under now: roll previews' own
+    /// [`roll_previews::Engine::mask_digest`]. None (roll previews away, its settings unread, or
+    /// an empty digest: nothing masks such a branch) means no branch of it counts as masked.
+    fn mask_digest(&self, project: &str, kind: LinkKind, r#ref: &str) -> Option<String> {
+        let engine = self.previews.get()?;
+        let k = self.brancher(kind)?.kind();
+        engine.mask_digest(project, k, r#ref).ok().filter(|d| !d.is_empty())
     }
 
     async fn unbranch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
