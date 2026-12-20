@@ -3934,6 +3934,7 @@ impl Ddl<'_, '_> {
             crate::exec::sizing::in_heap_order(old, &mut rows, self.ctx);
         }
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
+        self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
         let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
         crate::exec::dml::truncate(&Arc::new(old.clone()), self.ctx)?;
         let mut cat2 = self.cat.clone();
@@ -3962,11 +3963,12 @@ impl Ddl<'_, '_> {
         let out = self.rewrite_rows(new, rows, &f, &bixs, &rowid_seq, &invalid_nn, &mut seen, &mut written)?;
         crate::exec::sizing::reattach(new, saved, &written, &self.ctx.sess.db);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
-        let tids = if fresh {
+        let (tids, kept) = if fresh {
             let rows: Vec<(Vec<u8>, Row)> = out.iter().map(|r| (r.0.clone(), r.1.clone())).collect();
-            crate::exec::sizing::loaded(new, &rows, false, self.ctx)
+            // (Kept for the end of the ALTER's measure where the keys are row ids: in heap order.)
+            (crate::exec::sizing::loaded(new, &rows, false, self.ctx), new.has_rowid().then_some(rows))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let ctx = self.ctx;
         with_bulk_sink(ctx, new.has_rowid(), |sink| {
@@ -3991,6 +3993,9 @@ impl Ddl<'_, '_> {
         })?;
         if fresh {
             self.laid_out.push((new.oid, Arc::new(new.clone())));
+        }
+        if let Some(rows) = kept {
+            self.laid_out_rows.push((new.oid, rows));
         }
         Ok(())
     }
@@ -4066,6 +4071,7 @@ impl Ddl<'_, '_> {
         use crate::storage::keys::{index_prefix, prefix_end};
         // (Its rows keep their places, not a rewrite's layout: the ALTER's end lays them out.)
         self.laid_out.retain(|(o, _)| *o != new.oid);
+        self.laid_out_rows.retain(|(o, _)| *o != new.oid);
         let start = index_prefix(new.oid, 0);
         let mut rows: Vec<(Vec<u8>, bytes::Bytes)> = self
             .ctx
@@ -4509,7 +4515,10 @@ impl Ddl<'_, '_> {
         // (The primary key's index too: `pkey_index`, apart from `indexes`. Measured in one
         // pass over the rows, `indexes_built`.)
         let ixs: Vec<Index> = t.indexes.iter().chain(t.pkey_index.iter()).filter_map(|o| self.cat.index(*o).map(|i| (**i).clone())).collect();
-        self.indexes_built(t, &ixs)
+        // (From the rows its rewrite wrote and laid out, where the end of the ALTER kept that
+        // layout: `laid_out_rows`.)
+        let rows = self.laid_out_rows.iter().position(|(o, _)| *o == t.oid).map(|i| self.laid_out_rows.swap_remove(i).1);
+        self.indexes_built(t, &ixs, rows)
     }
 
     /// pg_index.indcheckxmin after index `oid` of `t` was built (index_build) or rebuilt
@@ -4559,6 +4568,8 @@ impl Ddl<'_, '_> {
         if self.laid_out.iter().any(|(o, l)| *o == t.oid && same(l)) {
             return Ok(());
         }
+        // (Laid out again here: the rewrite's rows aren't the heap's to measure.)
+        self.laid_out_rows.retain(|(o, _)| *o != t.oid);
         self.rewrite_heap_rows(t)
     }
 

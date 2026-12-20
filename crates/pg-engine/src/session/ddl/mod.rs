@@ -43,6 +43,8 @@ mod tblspc;
 mod stored;
 mod tsearch;
 mod vacuum;
+#[doc(hidden)]
+pub use vacuum::MEASURED_FROM_ROWS;
 pub use vacuum::apply_rewrite_views;
 mod vacreport;
 mod parbuild;
@@ -320,6 +322,10 @@ pub(crate) struct Ddl<'c, 'a> {
     /// with its new heap TID), with what the layout read of the table (`Ddl::rewrite`): the
     /// end of the ALTER doesn't lay them out again while it reads the same.
     pub laid_out: Vec<(u32, Arc<Table>)>,
+    /// The rows of a table in `laid_out` keyed by row ids, as its rewrite wrote them (data
+    /// key and row, in key order, which is the heap's): what the end of the ALTER measures
+    /// it and its indexes from (`reindexed`), instead of reading and decoding them again.
+    pub laid_out_rows: Vec<(u32, Vec<(Vec<u8>, Row)>)>,
     /// What ALTER COLUMN TYPE re-creates (ATPostAlterTypeCleanup), per altered table in
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
@@ -372,6 +378,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             rewrites: Vec::new(),
             rewrite_why: Vec::new(),
             laid_out: Vec::new(),
+            laid_out_rows: Vec::new(),
             type_rebuilds: Vec::new(),
             stat_rebuilds: Vec::new(),
             params: Vec::new(),

@@ -199,6 +199,32 @@ fn copy_past_the_model() {
     });
 }
 
+/// A table past the model rewritten by ALTER TABLE (a volatile default, a column's type): the
+/// end of the ALTER measures the table and its indexes from the rows the rewrite wrote
+/// (`Ddl::laid_out_rows`), not read again, and debug builds check that measure against the
+/// one read from the rows as stored (`indexes_built`). pg_class has the rows the table holds.
+#[test]
+fn rewrite_past_the_model_measured_from_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE rw (id int NOT NULL, a int, b text);\nCREATE UNIQUE INDEX rw_id ON rw (id);\nCREATE INDEX rw_a ON rw (a)");
+        let data: String = (1..=3000).map(|i| format!("{i}\t{}\t{}\n", i % 37, "x".repeat(i % 50))).collect();
+        s.query_copy("COPY rw FROM STDIN", data.as_bytes()).unwrap();
+        run(&mut s, "DELETE FROM rw WHERE id % 10 = 3");
+        let given = pg_engine::session::ddl::MEASURED_FROM_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        run(&mut s, "ALTER TABLE rw ADD COLUMN d int DEFAULT (random() * 100)::int");
+        run(&mut s, "ALTER TABLE rw ALTER COLUMN a TYPE bigint");
+        assert!(pg_engine::session::ddl::MEASURED_FROM_ROWS.load(std::sync::atomic::Ordering::Relaxed) >= given + 2, "measured from the rewrites' rows");
+        assert_eq!(
+            rows(&mut s, "SELECT relname, reltuples FROM pg_class WHERE relname IN ('rw', 'rw_id', 'rw_a') ORDER BY 1"),
+            ["[Text(\"rw\"), Float4(2700.0)]", "[Text(\"rw_a\"), Float4(2700.0)]", "[Text(\"rw_id\"), Float4(2700.0)]"]
+        );
+        same_both_ways(&mut s, &["SELECT count(*) FROM rw WHERE a = 7", "SELECT count(*), sum(id) FROM rw WHERE id > 100"]);
+    });
+}
+
 /// A COPY whose rows past its first few wait for its end (or, its rows held, their index
 /// entries) and take the table past the model gives the btree estimates their entries knowing
 /// which keys the index holds already (`sizing::est_entries_of`). 20,000 rows over 2,000 keys repeating every 2,000 rows (each key's 10 heap
