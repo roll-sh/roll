@@ -7320,6 +7320,68 @@ unlisted host, and the refusal shows. `api.rs::closed_egress_runs_on_its_own_net
 checks the settings and what instances are made with; `egress.rs`'s unit tests the proxy
 (tunnels, origin-form requests, refusals, private addresses).
 
+## Region
+
+Each service and environment says where it runs (Railway's, Render's and Fly's regions). One roll
+deployment runs one region today: a node alone is one place, and the fleet runs one region. The
+field makes that visible, and gives a second region a home without a breaking change.
+
+- **Where it runs.** `GET /v1/apps/regions` lists `{ id, name, default, available }`. Today it's one
+  row, this deployment's: `ROLL_APPS_REGION`, else the edge's region (`ROLL_EDGE_REGION`, or the
+  edge's own when it's on), else `local`, named "This server".
+- **Choosing one.** `run.region`, on a service or as an environment's own (`PUT …/environments/{env}`
+  `{"run": {"region": …}}`, one of the fields an environment may set), and `roll.toml`
+  `[app.run] region` at a build, are checked against `available`. Another is a 400
+  `region_unavailable` ("only local runs services here"), so a `roll.toml` written for the fleet
+  fails loudly on a laptop instead of running somewhere it didn't ask for. Left out, it's the
+  default. It's a run setting, so the gate decides it as it decides `run` (production's is a
+  deploy). `ROLL_APPS_REGION_ANY=1`, for development only, takes any well-formed id as a label:
+  nothing moves.
+- **What each environment says.** Every environment answers `region` (the one in effect; its
+  summary in a list too), `region_from` (`environment`, `service` or `default`), `databases_in`
+  (where the databases it links are, for those whose product says: a Postgres project's `region`,
+  its `local` read as this deployment's), and `far_from_data` (one of them is elsewhere, which can't
+  happen with one region yet; the dashboard's line needs no change when it can).
+- **Where it shows.** The service's overview has one quiet line beside its URL ("This server ·
+  Postgres in This server"). Its environment's own size has a Region row, a select with one option,
+  disabled, with the hint "one region here". `roll apps list` has a region column, `roll apps env
+  <env>` prints the region and `--region <id>` sets it (`--region ""` goes back to the service's),
+  and `roll apps regions` lists them. No map, no flags.
+- **Later, on the fleet.** `available` lists each region whose ECS cluster and node pool exist,
+  and placement reads `run.region`: a change is a redeploy into the new region, a switch
+  (`Store::switch_active`) and a drain of the old one, never a volume moved (one with a volume is
+  refused until EFS replication exists). Several regions per environment is `## Next`'s
+  `run.regions`, with `run.region` kept as the one-region form.
+
+## Outbound IPs
+
+The addresses services' outbound connections leave from, to paste into a partner's or a
+database's allowlist (Railway's and Render's static outbound IPs, Fly's egress IPs).
+
+- **The operator names them.** `ROLL_APPS_EGRESS_IPS=203.0.113.7,2001:db8::7` lists a node's own
+  addresses. `GET /v1/apps/egress-ips` answers `{ ips: [{address, region, family}], stable: true,
+  source: "node", note: null }`. It's the deployment's, the same for every caller, so it's a `read`
+  row; it isn't public either (`private, no-cache`, rolld's default).
+- **Unset, it says so.** The answer is `ips: []`, `stable: false` and `note: "this node's outbound
+  address isn't configured (ROLL_APPS_EGRESS_IPS)"`. roll never guesses by asking an outside "what's
+  my IP" service: that's an outbound call nobody asked for, and behind NAT it's wrong for some
+  routes.
+- **On each environment.** Every environment answers `egress_ips` and `egress_stable`, and
+  `egress_source`: `node`, or `proxy` for a closed environment (`egress: roll`, "Egress"), whose
+  code's connections leave through its egress proxy, which dials from the node: the same addresses.
+- **A change is an event.** At start, when the setting differs from the last one this deployment
+  stored, `apps.egress_ips.changed` (`data.ips`, `data.was`) goes to every project with services,
+  once across nodes (the compare and the events are one write). A notification target asks for it;
+  it isn't sent by default.
+- **Where it shows.** A web service's Settings → Networking has "Outbound IPs" with the list, a copy
+  button and "stable", or "not configured on this server (`ROLL_APPS_EGRESS_IPS`)". The
+  environment's outbound traffic block shows the same line, and "through its egress proxy" for a
+  closed environment. `roll apps egress-ips` (`--json`) lists them, and `roll apps env <env>` prints
+  them.
+- **Later, on the fleet.** A NAT gateway with Elastic IPs per region (`source: "nat"`), the
+  addresses read from the stack into `ROLL_APPS_EGRESS_IPS` at deploy time, so the contract stays
+  (`## Next`'s "Egress on the fleet"). Then `run.static_egress`, paid, as on Render and Railway.
+
 ## The mcp environment
 
 roll's MCP gateway runs a stdio MCP server as the service `mcp-<upstream>` of its project, in an
@@ -9051,14 +9113,13 @@ site"), and it put items 1–3 first.
 11. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
     - `crates/roll-edge/src/saas.rs:116` hard-codes `ssl.method: "http"`, and ACME orders only for active domains, so moving a live production domain serves TLS errors until the certificate arrives.
     - Show TXT validation and ownership records before the domain is pointed. This shares plumbing with **Wildcard certificates**.
-12. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
-    - Build a NAT gateway with Elastic IPs on the fleet's subnets, listed in Settings, without stopping services from sleeping.
-    - A roll-hosted app linked to a search cluster with an IP allowlist (search #243) needs them on the list. Until then such a cluster stays open.
+12. **Roll's outbound IPs on a linked search cluster's allowlist** (Render's and Railway's static IPs, used where they matter). When a service links a roll search cluster with an IP allowlist (search #243), apps offers "add roll's outbound IPs" through search's own route as the caller: only `GET /v1/apps/egress-ips`' addresses, never an open range, and only while `stable` is true ("Outbound IPs"). *Why:* until then such a cluster stays open to a roll-hosted app.
 13. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
 14. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
 15. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
     - Give each closed environment's tasks a security group with no outbound rule but the egress proxy's, with the proxy as a task or on the node.
     - Until then Fargate refuses `egress: roll` (409). EC2 Docker hosts (**The fleet for real**) would make this the same code as on one node.
+    - Outbound IPs there: a NAT gateway with Elastic IPs per region on the fleet's private subnets (two per region, one per AZ), read from the stack's outputs into `ROLL_APPS_EGRESS_IPS` at deploy time, `source: "nat"`, and `apps.egress_ips.changed` a week ahead of a switch ("Outbound IPs"). Sleeping services are unaffected: NAT is per subnet. *Waiting on the user's first AWS run.*
 16. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
 17. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
     - Today only the owner's proxy keeps them.
@@ -9070,20 +9131,19 @@ site"), and it put items 1–3 first.
 20. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
     - A Git URL, GitHub App or upload service has no roll code owner to ask. The operator's provider under a per-project cap would do, and so would a crash loop after going live (`…/crashes/explain`).
     - Also open: a service may name any repo, so its failures are explained on that repo owner's bill.
-21. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
-22. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
-23. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
-24. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
+21. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
+22. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
+23. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
     - `POST /subscribe` on the page's host, double opt-in through roll-accounts' outbox, limits per address and client, an unsubscribe link in every mail, and updates from a promised outbox.
     - Reuse #1728's signed unsubscribe (#1772 made its page work signed in).
-25. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
-26. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
-27. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
-28. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
+24. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
+25. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
+26. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
+27. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
     - Its base digests are BuildKit's own since #2067.
-29. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
-30. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
+28. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
+29. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
     - Done: the network in a sandbox (258 → 175 ms).
     - Next: snapshot restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or Firecracker. Low value while Docker already starts in 155 ms and the fleet doesn't run it (**The fleet for real**).
-31. *(low)* **More templates** (Railway's catalogue): one each for ClickHouse and Meilisearch (or Typesense), on the same backup, rotation and converge path as MySQL's (`apps-build/src/templates.rs`), with the data tab, which covers it, and its reader account from the start: each new template is one more volume per preview.
-32. *(low, new)* **Editing rows in the Data tab** (Railway's Data tab): after the reader account. Writes are `admin`, on an account of their own, one statement at a time, each audited, with the environment's freeze honoured.
+30. *(low)* **More templates** (Railway's catalogue): one each for ClickHouse and Meilisearch (or Typesense), on the same backup, rotation and converge path as MySQL's (`apps-build/src/templates.rs`), with the data tab, which covers it, and its reader account from the start: each new template is one more volume per preview.
+31. *(low, new)* **Editing rows in the Data tab** (Railway's Data tab): after the reader account. Writes are `admin`, on an account of their own, one statement at a time, each audited, with the environment's freeze honoured.

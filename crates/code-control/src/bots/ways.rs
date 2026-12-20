@@ -77,7 +77,7 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
             params![tracking, q.kind, q.subject, q.repo.id, q.bot.id, QUEUED, t],
         )?;
         c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
-        let v = comment_value(&tracking, q.kind, q.subject, &q.repo.full_name(), bot_author(code, q.bot), QUEUED, true, json!([]), t, None);
+        let v = comment_value(&tracking, q.kind, q.subject, &q.repo.full_name(), bot_author(code, q.bot, Some(&q.repo.owner_id)), QUEUED, true, json!([]), t, None);
         let e = event("created", &v);
         promised.promise(c, &q.repo.id, "comment", &tracking, Some(&e))?;
         kept.push(Kept::Comment(q.repo.id.clone(), e));

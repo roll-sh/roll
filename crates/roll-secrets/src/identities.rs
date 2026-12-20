@@ -508,7 +508,7 @@ impl Secrets {
                 &format!("INSERT INTO identities ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?)"),
                 params![i.id, project, i.name, i.issuer, i.audience, i.subject, json(&i.claims), i.environments.as_ref().map(json), i.paths.as_ref().map(json), json(&i.actions), i.ttl_minutes, now, i.created_by, i.allowed_ips.as_ref().map(json), jwks, kind, i.gateway, i.sign_cas.as_ref().map(json)],
             )?;
-            lasted.record(c, project, "identity", &i.id, None, now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "identity", &i.id, None)?;
             let keys = i.pinned_keys.map(|n| format!(", {n} pinned key{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
             let what = match i.kind {
                 IdentityKind::Aws => format!("AWS {}", i.subject),
@@ -631,7 +631,7 @@ impl Secrets {
                 return Err(bad(format!("{name} is a machine identity: its machines log in with bootstrap tokens, it pins no keys")));
             }
             c.execute("UPDATE identities SET jwks = ?, created_by = ? WHERE id = ?", params![jwks, by, id])?;
-            lasted.record(c, project, "identity", id, None, now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "identity", id, None)?;
             let live: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?;
             let revoked = live.len();
             audit::record(c, self.keys()?, project, caller, "identity.keys", None, None, &[], &format!("identity {name} now pins {n} key{} ({revoked} live token{} revoked)", if n == 1 { "" } else { "s" }, if revoked == 1 { "" } else { "s" }), now)?;
@@ -693,7 +693,7 @@ impl Secrets {
                 false => {
                     c.execute("UPDATE identities SET disabled_at = NULL, disabled_why = NULL, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?", params![maker, id])?;
                     if let Some(lasted) = &lasted {
-                        lasted.record(c, project, "identity", id, None, now)?;
+                        lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "identity", id, None)?;
                     }
                     vec![]
                 }
@@ -726,6 +726,10 @@ impl Secrets {
             c.execute("DELETE FROM identities WHERE id = ?", [id])?;
             let live: Vec<String> = c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?;
             let chains: Vec<String> = c.query("SELECT chain FROM machine_chains WHERE identity = ?", [id], |r| r.get(0))?;
+            crate::lasting::forget(c, "identity", id, None)?;
+            for chain in &chains {
+                crate::lasting::forget(c, "bootstrap", chain, None)?;
+            }
             let n = live.len();
             audit::record(c, self.keys()?, project, caller, "identity.delete", None, None, &[], &format!("deleted identity {name} ({n} live token{} revoked)", if n == 1 { "" } else { "s" }), now)?;
             Ok::<_, Error>((live, gateway, chains))
@@ -1024,7 +1028,7 @@ impl Secrets {
             }
             crate::guardrails::read(c)?.machine_hours(hours)?;
             c.execute("INSERT INTO machine_chains (chain, identity, project_id, hours, created_at, created_by, live_until) VALUES (?, ?, ?, ?, ?, ?, ?)", params![made.chain, id, project, hours, now, by, made.expires_at])?;
-            lasted.record(c, project, "bootstrap", &made.chain, None, now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "bootstrap", &made.chain, None)?;
             audit::record(c, self.keys()?, project, caller, "identity.bootstrap", None, None, &[], &format!("made a bootstrap token for identity {} (chain {}, {minutes} min, credentials of {hours} h)", i.name, made.chain), now)?;
             Ok::<_, Error>(true)
         });

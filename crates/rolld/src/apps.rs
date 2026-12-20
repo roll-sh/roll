@@ -1406,6 +1406,13 @@ impl Resources for RollResources {
         })
     }
 
+    /// A Postgres project's `region`, from roll postgres' own records (nothing wakes).
+    async fn region(&self, kind: LinkKind, r#ref: &str) -> Option<String> {
+        let c = self.postgres.clone().filter(|_| kind == LinkKind::Postgres)?;
+        let r = r#ref.to_string();
+        blocking(move || Ok(c.store.project(&r)?.map(|p| p.region))).await.ok().flatten()
+    }
+
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match kind {
             // A tasks tenant: where its API is (as roll previews' tenant branch names it). Its
@@ -1735,6 +1742,15 @@ pub async fn start(
     if let Some(n) = std::env::var("ROLL_APPS_TEMPLATE_PREVIEWS_NODE").ok().and_then(|v| v.parse::<usize>().ok()) {
         cfg.template_previews_node = n;
     }
+    // Where services run: `ROLL_APPS_REGION`, else the edge's region, else `local` ("This
+    // server"). `ROLL_APPS_REGION_ANY=1` (development only) takes any region as a label.
+    let env_region = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    cfg.regions.here = env_region("ROLL_APPS_REGION").or_else(|| env_region("ROLL_EDGE_REGION")).or_else(|| args.edge.enabled.then(|| args.edge.region.clone())).unwrap_or_else(|| apps_control::region::LOCAL.into());
+    anyhow::ensure!(apps_control::region::well_formed(&cfg.regions.here), "ROLL_APPS_REGION: {:?} isn't a region's id (1-32 of a-z, 0-9 and -)", cfg.regions.here);
+    cfg.regions.any = std::env::var("ROLL_APPS_REGION_ANY").is_ok_and(|v| v == "1" || v == "true");
+    // The addresses services' outbound connections leave from, as the operator names them
+    // (never guessed by asking an outside service).
+    cfg.egress_ips = apps_control::egress_ips::parse(&std::env::var("ROLL_APPS_EGRESS_IPS").unwrap_or_default()).map_err(|e| anyhow::anyhow!("ROLL_APPS_EGRESS_IPS: {e}"))?;
     let edge = crate::edge::Public::of(args);
     cfg.domain = a.domain.clone().unwrap_or_else(|| if edge.is_some() { format!("up.{}", args.edge.site_domain) } else { "apps.localhost".into() });
     if edge.is_some() {

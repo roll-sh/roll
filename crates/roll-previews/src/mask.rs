@@ -678,6 +678,11 @@ pub struct Column {
     /// Postgres: the columns (`schema.table.column`) of the foreign keys that point at it, which a
     /// rule on it is carried to ([`ForeignKey`]; a cascade's are rewritten with it).
     pub carries: Vec<String>,
+    /// A name on its path (a schema's, a table's or the column's own) has a dot, so no mask can
+    /// name it (`schema.table.column` would split it elsewhere): `path` has each such dot as `_`,
+    /// for [`suggest`] to read what it holds and for saying which, never to be sent as a mask.
+    /// One that looks like people's data fails what's masked by default closed.
+    pub dotted: bool,
 }
 
 /// What a mask may write into a column without failing the masking (and the preview with it).
@@ -1077,7 +1082,7 @@ pub fn suggest(kind: crate::Kind, c: &Column) -> Option<Suggestion> {
 
 /// A NoSQL schema's columns (roll nosql's `/schema`) that can be masked: not the system
 /// keyspaces', and not a column of a table's key or of the key of a view of it
-/// ([`nosql_key_masks`]). At most `max`.
+/// ([`nosql_key_masks`]); one whose name has a dot is [`Column::dotted`]. At most `max`.
 pub fn nosql_columns(schema: &serde_json::Value, max: usize) -> Vec<Column> {
     let mut out = Vec::new();
     for k in schema["keyspaces"].as_array().into_iter().flatten() {
@@ -1093,10 +1098,13 @@ pub fn nosql_columns(schema: &serde_json::Value, max: usize) -> Vec<Column> {
                     return out;
                 }
                 let path = format!("{ks}.{table}.{name}");
-                if name.contains('.') || !nosql_key_masks(schema, &[(path.clone(), String::new())].into_iter().collect()).is_empty() {
+                if !nosql_key_masks(schema, &[(path.clone(), String::new())].into_iter().collect()).is_empty() {
                     continue;
                 }
-                out.push(Column { path, r#type: c["type"].as_str().map(str::to_string), ..Column::default() });
+                // A quoted CQL name may hold a dot, which no mask can name ([`Column::dotted`]).
+                let dotted = name.contains('.');
+                let path = if dotted { format!("{ks}.{table}.{}", name.replace('.', "_")) } else { path };
+                out.push(Column { path, r#type: c["type"].as_str().map(str::to_string), dotted, ..Column::default() });
             }
         }
     }

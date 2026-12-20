@@ -36,7 +36,7 @@ import { PreviewSeedCard } from "./preview-seed";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { type TableView, viewToSearch } from "@/lib/apps-browse";
-import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, DeployBadge, deployLabel, message, regionLine, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 /** The roll Postgres databases `service` links, each with `env`'s own branch of it when it has data of its own (the Data tab's pointer). */
@@ -728,6 +728,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
                 :{env!.port} <ExternalLink className="size-3.5" />
               </a>
             )}
+            {env?.region && <span className="font-mono text-[12px] text-subtle">{regionLine(env)}</span>}
           </p>
         </div>
         <label className="flex items-center gap-2 text-[12px] text-subtle">

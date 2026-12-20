@@ -5683,9 +5683,14 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   reenroll through a proxy, in that request's write, and its audit row (`ca.est.enroll` or
   `ca.est.reenroll`) says so. An admin can set it when making the binding (`proxied_only: true`,
   `--proxy-only`) or later (`PATCH … {proxied_only: true}`, `roll secrets cas est set NAME ID
-  --proxy-only`, the "proxy only" switch on its row). Turning it off is an admin's explicit act,
-  audited as `ca.est.edit` (`{proxied_only: false}`, `--allow-direct`; the dashboard asks first):
-  a request straight to roll then works with the password again. A request without a valid proxy
+  --proxy-only`, the "proxy only" switch on its row). Turning it off is an admin's explicit act
+  from their signed-in session (403 `needs_session` for a token; a recent sign-in where the
+  project asks for step-up), audited as `ca.est.edit` (`{proxied_only: false}`, `--allow-direct`;
+  the dashboard asks first): a request straight to roll then works with the password again, and
+  it **stays off**: a later request through a proxy doesn't turn it back on (the column is
+  three-way: undecided, an admin's off, on; bindings from before with an admin's off kept it, the
+  rest are undecided). A direct request racing the first proxied one is issued nothing: the write
+  that issues checks the binding isn't proxy-only, in the same statement that takes its use. A request without a valid proxy
   proof on a proxy-only binding is refused (403, "proxy-only"). A certificate issued before roll kept keys has none
   to compare, so a same-key binding doesn't renew it (403: enrol it again); certificates live 30
   days unless the CA's `max_days` says otherwise, so that passes with them.
@@ -10608,7 +10613,9 @@ reads any key there alone.
   free one at an apply. One whose approver can no longer decide it (left the project, no longer an
   admin of the folder on their standing role, or no longer an approver of its changes) is never
   used: the reveal or registration is refused as with none (a look's refusal names the approver).
-  A held one whose approver can't makes applying the request 409 `stale`, and the request is
+  Whose approver still stands is looked up just before the write that would spend it (roll
+  access and the workspace are never asked inside a database write); the write then spends only
+  one found to, through its compare-and-swap on the approval's state. A held one whose approver can't makes applying the request 409 `stale`, and the request is
   marked so; a hold past its end is `expired`, not stale. Applying it uses the held one (else one of the author's, free and within the
   hour), in the apply's write, whoever applies, and records the link as the author's; the audit
   rows (`reveal_request.use`, `link.record`) name the applier and say "for" the author. With none,
@@ -10688,40 +10695,63 @@ reads any key there alone.
   product's to list, so they're not here: each read is audited as `secrets.resolve`, naming its
   maker. Each row also says when it last read the environment (`last_used_at`) and whether it's
   `unused`, and, where lasting approvals end, when its own ends (`expires_at`, `expired`): see
-  "Lasting access that ends".
+  "Lasting access that ends". Anyone else who reads the environment gets **their own rows** (the
+  ones that read as them; `?mine=true`, which an admin may ask for too; the dashboard's "Reads as
+  you"), so whoever must renew a row sees it and its end, and renews it there.
 - **Lasting access that ends.** Like Infisical's temporary access, Vault's TTLs and AWS IAM Access
   Analyzer's unused-access findings, an environment that asks for approved reveals may set
   `lasting_days` (1–365; `PUT …/policy`, `roll secrets envs protect production --reveal-approval
   --lasting-days 90`; `null` or `--no-lasting-days`: until removed, the default). Every lasting
   approval recorded there then carries an end, `lasting_days` after it's recorded (`expires_at` on
-  its row). Setting it cuts nothing off at once: every row of the list without an end, made
-  before approved reveals or under an approval, gets the full term from then, and the policy's
-  audit row says how many. Changing it applies to what's recorded or renewed after; clearing it,
-  or ending approved reveals there, clears every end. Past its end a registration reads that
+  its row), whoever made it: a registration made, edited, resumed or enabled by someone who
+  waits on no one there (an admin's session, a person whose write needed no approval) gets a row
+  with no approval that carries the end too. Not what the operator or a token with no person made
+  (it doesn't read as a person and isn't listed; a link does, whoever made it), nor a bootstrap
+  token's approval (its identity's own row ends it). Making, editing, resuming or enabling one
+  whose end has passed records a fresh end and audits `lasting.renew`. Setting it cuts nothing
+  off at once: every row of the list without an end, made before approved reveals or under an
+  approval, of every kind and however many (read in the policy's own write, so nothing made
+  meanwhile is missed), gets an end within the last fifth of the term from then, spread by a hash
+  of the row so they don't all end, or get reminded, on one day; the policy's audit row says how
+  many and between which days. When it gives a row its end doesn't count as using or renewing it,
+  so `unused` still counts from when it was made. Changing it applies to what's recorded or
+  renewed after; clearing it, or ending approved reveals there, clears every end. Deleting a
+  registration (a sync, an identity, a gateway, a key's hosts, a share, a backup schedule) takes
+  its rows with it, in the delete's own write: nothing is listed or mailed for it after. Past its end a registration reads that
   environment no more, failing closed as one with no record does, through the check each kind
   already makes that it's held: a link's (a reference, an import, a base) resolves for nobody, a
   preview rule's previews read as untrusted, a share counts for nothing, a sync pushes nothing
   (an error, and after a day it's paused), an identity doesn't log in (one that reads every
   environment, or a gateway's, stops when any of its rows ends), a key's hosts swap nothing, a
-  gateway's link drops within 30 seconds and doesn't connect, and the backups don't run. To
+  gateway's link drops within 30 seconds and doesn't connect, and the backups don't run. When an
+  identity's row ends, the sweep that audits it revokes the identity's live tokens too (as
+  disabling it does), so nothing logged in before reads on. To
   renew it, its maker asks for a new lasting approval for exactly that registration (`kind:
   "lasting"` with the row's `lasting`, as a `lasting_approval_required` answer gives it), and once
   it's approved spends it with `POST …/environments/{env}/lasting-access/{registration}/{id}/renew`
   (`roll secrets envs renew-lasting production sync syn_…`; the dashboard's "Renew" on the row):
   the end moves `lasting_days` from now, under that approval, audited `lasting.renew`, and an
-  expired row reads again. Only the row's person renews it, needing reveal where it reads; someone
-  who waits on no one (the operator, an admin) renews it with no approval. It's a person's call:
+  expired row reads again. The row's person renews their own, needing reveal where it reads (one
+  who waits on no one spends no approval); they find their rows in the list's "mine" view (below).
+  Anyone else's row, or one with no person, is renewed only by the operator or a standing admin of
+  the environment from their signed-in session (a recent sign-in where it asks for step-up), with
+  no approval spent: the row keeps the approval it was made under. Never a token with no person,
+  nor another person's token (403; `needs_session` for an admin's token). It's a person's call:
   roll's MCP server is refused, as every spend of an approval is. A week before an end, the
-  environment's approvers and the row's person are mailed once for that end (the notifier that
-  mails reveal requests), and the sweep audits `lasting.expired` once when it finds a row past its
-  end, each row claimed in its own write.
+  environment's approvers and the row's person are mailed (the notifier that mails reveal
+  requests): one mail per person, environment and day, listing every row it's for that ends
+  within the week (all of them for those who decide its reveal requests, else theirs), each row
+  once per end (a row that comes due after that day's mail went waits for the next day's). The
+  sweep audits `lasting.expired` once when it finds a row past its end, each row claimed in its
+  own write.
 - **Last use.** Each row says when it last read the environment (`last_used_at`): a sync's last
   push, an identity's last login, a gateway's link's last report (every 30 seconds while it's up)
   and a backup schedule's last run, from their own records; a key's hosts' last swap, a share's
   and a link's last resolve through it and a preview rule's last read, kept in `lasting_uses`. Those
-  are noted in memory where the read happens and written at most once an hour per row per node,
-  never per read, and the database keeps a newer use only an hour past the one it has; a read
-  region's reads aren't counted. Names and times only, never a value. A row with no recorded use
+  are noted in memory where the read happens (a key's hosts at an actual swap, never when a CA
+  lists its hosts) and written by the sweep, at most once an hour per row per node and at most
+  1,000 rows a write, never by a read, and the database keeps a newer use only an hour past the
+  one it has; a read region's reads aren't counted. Names and times only, never a value. A row with no recorded use
   for the environment's `unused_after_days` (1–365, 30 by default; `--unused-after-days`) is
   `unused: true`, counted from the last of its last use, when it was made or renewed, and when
   roll began keeping uses (`secrets-lasting-uses-1`), so nothing is flagged for want of a record.
@@ -11404,8 +11434,8 @@ region:
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /environments/{env}/reveal-requests?state=` | | `RevealRequest[]`, newest first (200 at most): the caller's own, and those of folders they're an admin of on their standing role (`state`: `open`, `approved`, `denied`, `used`, `expired` or `withdrawn`) ("Approved reveals") |
-| `GET /environments/{env}/lasting-access` | | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind), each with `last_used_at`, `unused`, and `expires_at` and `expired` where lasting approvals end; its standing admins and the operator, 404 for anyone else ("Reviewing lasting access", "Last use") |
-| `POST /environments/{env}/lasting-access/{registration}/{id}/renew` | | `{registration, id, approval?, expires_at}`: the row's lasting approval ends `lasting_days` from now, spending the caller's approved lasting request for exactly the row's `lasting` (403 `lasting_approval_required` carrying it when there's none), or none for a caller who waits on no one; 404 for a row the list doesn't have, 400 where lasting approvals don't end, 403 for anyone but the row's person or without reveal there; audited `lasting.renew` ("Lasting access that ends") |
+| `GET /environments/{env}/lasting-access` | `?mine=true` | `LastingAccess[]`: what reads the environment later as a person, made-before-the-protection first, then newest first (at most 500 of each kind), each with `last_used_at`, `unused`, and `expires_at` and `expired` where lasting approvals end; its standing admins and the operator. Anyone else who reads the environment (or anyone with `mine=true`): only the rows that read as them; 404 for anyone else ("Reviewing lasting access", "Last use") |
+| `POST /environments/{env}/lasting-access/{registration}/{id}/renew` | | `{registration, id, approval?, expires_at}`: the row's lasting approval ends `lasting_days` from now. The row's person spends their approved lasting request for exactly the row's `lasting` (403 `lasting_approval_required` carrying it when there's none; none for one who waits on no one); the operator or a standing admin's signed-in session renews anyone's with none, the row keeping its approval (403 `needs_session` for a token, 403 for anyone else); 404 for a row the list doesn't have, 400 where lasting approvals don't end, 403 without reveal there; audited `lasting.renew` ("Lasting access that ends") |
 | `POST /environments/{env}/reveal-requests` | `{kind?, path?, keys?, lasting?, reason}` | 201 `RevealRequest` (a person's session or token: 400 for any other caller, and where the environment doesn't ask; 403 for what the caller may not reveal; 429 with 10 waiting; `kind` `look` (default: `path`, `keys` 1–100, absent for every key in the folder and under it) or `lasting` (`lasting` as a `lasting_approval_required` answer gave it, in this environment; no `path` or `keys`); `reason` 1–500 characters; its approvers mailed) |
 | `GET /environments/{env}/reveal-requests/{id}` | | `RevealRequest` (its person, or an admin of its folder; 404 to anyone else) |
 | `POST /environments/{env}/reveal-requests/{id}/approve` | `{note?}` | `RevealRequest` (an approver of the environment's changes who's an admin of its folder on their standing role, from their signed-in session or the operator: 403 `needs_session` for a token or a call through roll MCP, 403 for its own person; 409 unless it's `open`) |

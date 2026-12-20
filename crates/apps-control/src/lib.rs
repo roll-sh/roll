@@ -106,6 +106,8 @@ pub mod heartbeats;
 pub mod slo;
 pub mod prom;
 pub mod edge;
+pub mod egress_ips;
+pub mod region;
 pub mod password;
 pub mod freeze;
 pub mod function;
@@ -272,7 +274,7 @@ pub fn unknown_field(k: &str, accepted: &[&str]) -> String {
 /// Why a refusal was refused, for a client to act on without reading its words: the `code`
 /// beside `error` (docs/apps/http-api.md, "Error codes", which lists these and what to do about
 /// each). Only where the status doesn't already say what to do: a 404, a 400 and a 503 carry
-/// none. Each is a 409.
+/// none. Each is a 409 but `region_unavailable`, a 400.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     /// A deploy freeze is on: wait for it, or an admin's `X-Roll-Override: 1`.
@@ -312,10 +314,13 @@ pub enum Code {
     /// No image goes through roll's registry for this service (no roll packages on the node, a
     /// runtime that can't pull from it, a project that stands for no roll code owner).
     NoRegistry,
+    /// `run.region` names a region this deployment doesn't run services in (a 400: the request
+    /// is to fix).
+    RegionUnavailable,
 }
 
 impl Code {
-    pub const ALL: [Code; 17] = [
+    pub const ALL: [Code; 18] = [
         Code::Frozen,
         Code::Held,
         Code::NeedsApproval,
@@ -333,6 +338,7 @@ impl Code {
         Code::LimitReached,
         Code::IdempotencyKeyReused,
         Code::NoRegistry,
+        Code::RegionUnavailable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -354,6 +360,7 @@ impl Code {
             Code::LimitReached => "limit_reached",
             Code::IdempotencyKeyReused => "idempotency_key_reused",
             Code::NoRegistry => "no_registry",
+            Code::RegionUnavailable => "region_unavailable",
         }
     }
 }
@@ -534,6 +541,11 @@ pub struct AppsConfig {
     /// (a template's owner can move, and the fleet refuses volumes), so the deployment's count is
     /// held to it: on one node, the node's. 0: every new one is refused.
     pub template_previews_node: usize,
+    /// Where services run ([`region`]): `ROLL_APPS_REGION`, else the edge's, else `local`.
+    pub regions: region::Regions,
+    /// The addresses services' outbound connections leave from (`ROLL_APPS_EGRESS_IPS`;
+    /// [`egress_ips`]). Empty: not said.
+    pub egress_ips: Vec<std::net::IpAddr>,
 }
 
 impl AppsConfig {
@@ -575,6 +587,8 @@ impl AppsConfig {
             keep_recent: Duration::from_secs(24 * 3600),
             template_previews: 5,
             template_previews_node: 50,
+            regions: region::Regions::default(),
+            egress_ips: Vec::new(),
         }
     }
 }
@@ -1441,6 +1455,7 @@ impl Apps {
         if let Some(t) = template {
             t.check_run(&name, &run)?;
         }
+        self.cfg.regions.check(&run)?;
         self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
@@ -2190,7 +2205,8 @@ impl Apps {
             (Some(a), Some(svc)) => self.needs_deploy(&svc.for_env(e).unwrap_or_else(|_| svc.clone()), e, a).await?,
             _ => false,
         };
-        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral })
+        let region = self.cfg.regions.of(&e.run, &svc_row.map(|s| s.run.clone()).unwrap_or_default()).0;
+        Ok(EnvironmentSummary { name: e.name.clone(), state, url: public.then(|| self.url(&e.slug)), active, latest, attention, needs_deploy, ephemeral: e.ephemeral, region })
     }
 
     pub async fn patch_service(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, gate: ProductionCode<'_>) -> Result<Service> {
@@ -2241,6 +2257,9 @@ impl Apps {
         row.run = row.run.merged(o.get("run"))?;
         if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             t.check_run(&row.name, &row.run)?;
+        }
+        if o.get("run").is_some_and(|r| r.get("region").is_some()) {
+            self.cfg.regions.check(&row.run)?;
         }
         if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
             self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
@@ -3022,7 +3041,8 @@ impl Apps {
             }
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
-        let (own, branches, left_out, linked) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.links(&sid)?.into_iter().map(|(k, _, _)| k).collect::<Vec<_>>()))).await?;
+        let (own, branches, left_out, links) = self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?, s.env_left_out(&sid, &e)?, s.links(&sid)?))).await?;
+        let linked: Vec<LinkKind> = links.iter().map(|(k, _, _)| *k).collect();
         // A lasting environment's data: its own, or production's ([`Store::env_protected`]'s
         // reading of it; a preview's is roll previews' and production's is the databases).
         let lasting = r.name != PRODUCTION && !r.ephemeral;
@@ -3052,6 +3072,20 @@ impl Apps {
                 "left_out": left_out.iter().filter(|n| !n.failed).map(|n| serde_json::json!({ "kind": n.kind.as_str(), "ref": n.r#ref, "why": n.why })).collect::<Vec<_>>(),
                 "failed": left_out.iter().filter(|n| n.failed).map(|n| serde_json::json!({ "kind": n.kind.as_str(), "ref": n.r#ref, "error": n.why })).collect::<Vec<_>>() })),
             (false, _) => None,
+        };
+        // Where it runs, and where what it links is (as each product says; their `local` is here).
+        let region_from = self.cfg.regions.of(&r.run, &svc.run).1;
+        let region = summary.region.clone();
+        let mut databases_in = Vec::new();
+        for (kind, rr, _) in &links {
+            if let Some(at) = self.deps.resources.region(*kind, rr).await {
+                databases_in.push(crate::region::DataRegion { kind: *kind, r#ref: rr.clone(), region: self.cfg.regions.named(at) });
+            }
+        }
+        let far_from_data = databases_in.iter().any(|d| d.region != region);
+        let (egress_ips, egress_stable) = {
+            let e = self.egress_ips();
+            (e.ips.into_iter().map(|i| i.address).collect::<Vec<_>>(), e.stable)
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
         let rotated = self.db(move |s| s.runtime_config_rotated(&sid, &e)).await?;
@@ -3154,6 +3188,12 @@ impl Apps {
             frozen: r.freeze.as_ref().is_some_and(|f| f.on(code_sql::now_ms())),
             freeze: r.freeze.clone(),
             heartbeat_urls: Default::default(),
+            region_from,
+            databases_in,
+            far_from_data,
+            egress_ips,
+            egress_stable,
+            egress_source: if r.egress.closed() { "proxy" } else { "node" },
             egress_refused: if r.egress.closed() { self.deps.runtime.egress_refused(&closed_network_name(&svc.project, &r.name), &r.egress.hosts) } else { Vec::new() },
             intercepted: r.egress.closed().then(|| self.deps.runtime.intercepted(&closed_network_name(&svc.project, &r.name))).flatten(),
             data,
@@ -3814,6 +3854,10 @@ impl Apps {
                     }
                 }
                 svc.for_env(&row).map_err(|e| Error::BadRequest(e.to_string().replace("no longer fit", "don't fit")))?;
+            }
+            if p.get("region").is_some_and(|r| !r.is_null()) {
+                let run = Run::default().merged(Some(&json!({ "region": p["region"] })))?;
+                self.cfg.regions.check(&run)?;
             }
         }
         for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "csp_reports", "report", "badge"] {

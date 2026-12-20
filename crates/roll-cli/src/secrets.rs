@@ -1381,8 +1381,14 @@ pub enum Envs {
     },
     /// What reads an environment as people (syncs, identities, hosts, shares, gateways), with the
     /// lasting approval each was made under, or none: made before approved reveals were turned on,
-    /// its last use and when its approval ends (its standing admins').
-    LastingAccess { slug: String },
+    /// its last use and when its approval ends (its standing admins'; anyone else who reads the
+    /// environment sees what reads as them).
+    LastingAccess {
+        slug: String,
+        /// Only what reads as you: what you renew before it ends.
+        #[arg(long)]
+        mine: bool,
+    },
     /// Renew one row of `lasting-access` where its lasting approvals end (`--lasting-days`): ask
     /// for a new lasting approval for it first (`reveal-requests open --lasting` with the row's
     /// `lasting`), which this spends.
@@ -6262,8 +6268,8 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             json!({ "deleted": [folder] })
         }
         Envs::Unprotect { slug, folder: None } => c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(json!({ "protected": false }))).await?,
-        Envs::LastingAccess { slug } => {
-            let v = c.call(Method::GET, &format!("{}/lasting-access", c.env(&slug)), None).await?;
+        Envs::LastingAccess { slug, mine } => {
+            let v = c.call(Method::GET, &format!("{}/lasting-access{}", c.env(&slug), if mine { "?mine=true" } else { "" }), None).await?;
             if !json_out {
                 let rows = v.as_array().map(Vec::as_slice).unwrap_or_default();
                 if rows.is_empty() {

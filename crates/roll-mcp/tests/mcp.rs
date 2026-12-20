@@ -2025,8 +2025,13 @@ async fn reading_rows_then_sending_data_out_asks_a_person() {
     spent["approval"] = json!(id);
     let spent = hook("code_run_hook", spent).await;
     assert_eq!((spent["isError"].as_bool(), spent["structuredContent"]["code"].as_str()), (Some(true), Some("approval_mismatch")), "{spent}");
+    // It says which tool the approval was for (never its arguments), so the agent can make that call.
+    assert!(spent["structuredContent"]["error"].as_str().unwrap_or_default().contains(&format!("{id} was asked for code_enable_hook, not this tool")), "{spent}");
     let elsewhere = hook("code_enable_hook", json!({ "hook": "hook", "input": "on" })).await;
     assert_eq!(elsewhere["structuredContent"]["status"], "approval_pending", "other arguments ask: {elsewhere}");
+    let reworded = hook("code_enable_hook", json!({ "hook": "hook", "input": "on", "approval": id })).await;
+    let said = reworded["structuredContent"]["error"].as_str().unwrap_or_default();
+    assert!(said.contains("was asked for code_enable_hook with other arguments: make that same call again") && !said.contains("notify"), "{reworded}");
     // The approved call runs, once: its yes lets that very call through for the guard's hour,
     // nothing else.
     let mut approved = enable.clone();

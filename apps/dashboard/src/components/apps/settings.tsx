@@ -20,6 +20,7 @@ import { HeartbeatsPanel } from "./heartbeats";
 import { PrivateNetworkPanel } from "./private-network";
 import { SplitPanel } from "./split";
 import { Silences } from "./silences";
+import { OutboundIpsSetting } from "./outbound-ips";
 import { useDraft, useLeaveGuard } from "@/lib/drafts";
 
 
@@ -1240,6 +1241,9 @@ export function SettingsTab({
               </Field>
             </Grid>
             {env && <CachePurge service={service.id} env={env.name} runner={runner} />}
+            <div className="border-t border-line px-5 py-4">
+              <OutboundIpsSetting />
+            </div>
           </Section>
         )}
 

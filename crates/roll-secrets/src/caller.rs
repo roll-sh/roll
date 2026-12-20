@@ -69,7 +69,7 @@ pub(crate) fn gateway_identity_lasting(project: &str, name: &str, gateway: &str,
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn identity_lasting(project: &str, name: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], trust: &Trust, caller: &Caller) -> Result<crate::lasting::Lasted> {
     if !actions.contains(&Action::Reveal) {
-        return Ok(Default::default());
+        return Ok(crate::lasting::Lasted::nothing());
     }
     lasting_in(project, environments, "giving a workload identity reveal", identity_definition(name, "", paths, actions, trust.clone()), caller)
 }
@@ -83,7 +83,7 @@ pub(crate) fn lasting_in(project: &str, environments: &Option<Vec<String>>, what
             for e in envs {
                 lasted.extend(caller.need_lasting(&Scope::env(project, e), what, l.clone())?);
             }
-            Ok(lasted)
+            Ok(lasted.reading(environments))
         }
         None => caller.need_lasting(&Scope::project(project), what, l),
     }

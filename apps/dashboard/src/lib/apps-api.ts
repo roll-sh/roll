@@ -94,6 +94,27 @@ export interface SshInfo {
   known_hosts: string | null;
 }
 
+/** Where services may run (`GET /v1/apps/regions`; docs/apps/README.md, "Region"). */
+export interface Region {
+  id: string;
+  /** "This server" for a node that names none. */
+  name: string;
+  default: boolean;
+  available: boolean;
+}
+
+/**
+ * The addresses services' outbound connections leave from (`GET /v1/apps/egress-ips`;
+ * docs/apps/README.md, "Outbound IPs"), as the operator names them; none, with `note`, when unset.
+ */
+export interface EgressIps {
+  ips: { address: string; region: string; family: "ipv4" | "ipv6" }[];
+  /** They stay until an `apps.egress_ips.changed` says otherwise. */
+  stable: boolean;
+  source: "node" | "nat";
+  note: string | null;
+}
+
 /** The plain `ssh` command for an environment (its service's id and the environment: a username that never changes). */
 export function sshCommand(info: Pick<SshInfo, "host" | "port">, service: string, env: string, instance?: string): string | null {
   if (!info.host) return null;
@@ -333,6 +354,8 @@ export interface Run {
   queue_s?: number;
   /** A deploy whose image has a known vulnerability this severe or worse fails before it goes live (a rollback never does). */
   block_on?: Exclude<Severity, "unknown">;
+  /** Where it runs: one of `GET /v1/apps/regions`' available ids; absent, the deployment's default. */
+  region?: string;
   /** A worker follows `group`'s lag on `stream` (a roll stream of its project): one instance per `per_instance` behind. */
   /** A worker follows a stream group's lag, or a gauge of its own (`metric`: the largest series, or their `sum`). */
   /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), a Redis queue's length (`redis` a Redis on the project, with one of `list` a key, `sidekiq`/`bullmq`/`celery` a queue's name; `due` Sidekiq's due scheduled and retried jobs too), or its own gauge. */
@@ -401,6 +424,8 @@ export interface EnvironmentSummary {
   needs_deploy: boolean;
   /** A preview's (made for a branch or a pull request). */
   ephemeral: boolean;
+  /** Where it runs: its own `run.region`, else its service's, else the deployment's default (an older node leaves it out). */
+  region?: string;
 }
 
 /** A deleted service, kept stopped for a restore until `purge_at` (ms), then deleted for good. */
@@ -919,8 +944,8 @@ export interface EnvironmentPut {
   split?: { environment: string; percent: number } | null;
   /** Its heartbeats (at most 10), or null for none; one kept by name keeps its URL. */
   heartbeats?: Pick<Heartbeat, "name" | "every_s" | "grace_s">[] | null;
-  /** Its own size and scale over the service's; a null field goes back to the service's. */
-  run?: Partial<Record<EnvRunField, number | null>>;
+  /** Its own size, scale and region over the service's; a null field goes back to the service's. */
+  run?: Partial<Record<EnvRunField, number | null>> & { region?: string | null };
 }
 
 /** The run settings an environment may set for itself. */
@@ -1009,7 +1034,19 @@ export interface Environment extends EnvironmentSummary {
   /** A gradual rollout under way: the new deployment and the percent of requests it takes. */
   canary?: { deployment: string; share: number; /** Its step passed and it waits for a person (`rollout.manual`). */ waiting?: boolean } | null;
   /** Its own run settings over the service's; empty: the service's. */
-  run?: Partial<Record<EnvRunField, number>>;
+  run?: Partial<Record<EnvRunField, number>> & { region?: string };
+  /** Which its `region` is (an older node leaves these out). */
+  region_from?: "environment" | "service" | "default";
+  /** Where the databases it links are, for those whose product says (Postgres). */
+  databases_in?: { kind: LinkKind; ref: string; region: string }[];
+  /** One of them is in another region than it. */
+  far_from_data?: boolean;
+  /** The addresses its outbound connections leave from (`GET /v1/apps/egress-ips`); empty when the node doesn't say. */
+  egress_ips?: string[];
+  /** They stay until an `apps.egress_ips.changed` says otherwise. */
+  egress_stable?: boolean;
+  /** `proxy`: a closed environment, whose connections leave through its egress proxy (the same addresses). */
+  egress_source?: "node" | "proxy";
   /** It has a deploy hook. */
   hook?: boolean;
   /** A worker that follows its work: the backlog it last read and the instances that wants. */
@@ -2133,6 +2170,8 @@ export type NotifyEvent =
   | "alert.csp"
   /** A rotated link's old credential still not revoked after an hour of tries. */
   | "link.revoke_failed"
+  /** The addresses services connect out from changed (data: project, ips, was). */
+  | "apps.egress_ips.changed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
 
@@ -2386,6 +2425,7 @@ export const APPS_ERROR_CODES = [
   "limit_reached",
   "idempotency_key_reused",
   "no_registry",
+  "region_unavailable",
 ] as const;
 export type AppsErrorCode = (typeof APPS_ERROR_CODES)[number];
 
@@ -2428,6 +2468,10 @@ export const appsApi = {
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
   /** The SSH listener's address and host key. */
   sshInfo,
+  /** Where services may run here. */
+  regions: () => call<Region[]>("GET", "/v1/apps/regions"),
+  /** The addresses services connect out from. */
+  egressIps: () => call<EgressIps>("GET", "/v1/apps/egress-ips"),
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */
