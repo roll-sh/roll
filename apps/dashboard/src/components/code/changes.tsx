@@ -58,6 +58,7 @@ import { MentionTextarea } from "@/components/bots/mention-list";
 import { ReviewTextBox, type ReviewTextProps } from "./review-text";
 import { usePictures } from "./use-pictures";
 import { AssigneePart } from "./assignee-part";
+import { ChangeCommits } from "./change-commits";
 import { MilestoneField } from "./milestone-field";
 import { uploading } from "@/lib/comment-pictures";
 import { LinkedIssue } from "./linked-issue";
@@ -697,6 +698,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     </button>
                   </div>
                 )}
+                {diff && <ChangeCommits repo={r.full_name} diff={diff} />}
                 <section aria-label="Files">
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
