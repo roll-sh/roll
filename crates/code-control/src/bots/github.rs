@@ -368,7 +368,8 @@ pub(crate) fn import_data(data: &Value) -> Option<&Value> {
 pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow, _option: Option<&str>, _text: Option<&str>) -> Result<()> {
     let Some(data) = import_data(&r.payload["data"]) else { return Ok(()) };
     let person = data["person"].as_str().unwrap_or_default();
-    if !matches!(caller, Caller::Owner { id, bot: None, .. } if id == person) {
+    // The person as themselves: their own session, or a signed-in roll admin's own (`acting_person`).
+    if super::acting_person(caller).as_deref() != Some(person) {
         return Err(refuse("not_your_card", format!("Only @{} answers this: the bot asked them, and imports within their rights.", code.owner_name_of(person))));
     }
     Ok(())
@@ -400,7 +401,7 @@ pub(crate) fn session_repo(code: &Code, session: &str) -> Result<Option<RepoRow>
 /// answer in their signed-in session (their direct, attended chat turn); else a wake-up roll made
 /// (an installation bound: [`installed`]).
 #[allow(clippy::too_many_arguments)]
-fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, session: &str, key: &str, bot: &BotRow, person: &str, repo: Option<&RepoRow>, works_in: Option<&str>, message: &str, own: bool) -> code_sql::Result<Vec<Kept>> {
+pub(crate) fn carry_on(code: &Code, c: &Conn<'_>, promised: &mut Promises, session: &str, key: &str, bot: &BotRow, person: &str, repo: Option<&RepoRow>, works_in: Option<&str>, message: &str, own: bool) -> code_sql::Result<Vec<Kept>> {
     if c.query_row("SELECT 1 FROM bot_turns WHERE key = ?", [key], |_| Ok(())).optional()?.is_some() {
         return Ok(vec![]);
     }

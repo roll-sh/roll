@@ -56,6 +56,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::pool::routes())
         .merge(super::profile::routes())
         .merge(super::github::routes())
+        .merge(super::orgs::routes())
         .merge(super::requests::routes())
         .merge(super::schedules::routes())
         .merge(super::settings::routes())
@@ -1589,7 +1590,7 @@ async fn session(State(code): S, caller: Caller, Path((owner, handle, id)): Path
 
 /// Every bot's sessions on a change or an issue, whole (`Session[]`): what the conversation's
 /// tracking comments show, in one answer.
-fn subject_sessions(code: &Code, caller: &Caller, kind: &str, id: &str) -> Result<Vec<Value>> {
+fn subject_sessions(code: &Code, caller: &Caller, kind: &str, id: &str, space: &str) -> Result<Vec<Value>> {
     let rows = code.db.sql().query(
         &format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE subject_kind = ? AND subject_id = ? ORDER BY created_at DESC, id DESC LIMIT ?"),
         params![kind, id, PAGE],
@@ -1598,19 +1599,24 @@ fn subject_sessions(code: &Code, caller: &Caller, kind: &str, id: &str) -> Resul
     let mut out = Vec::new();
     for s in &rows {
         let Some(b) = super::bot_by_id(code.db.sql(), &s.bot_id)? else { continue };
+        // A person's own bot in another owner's repo is their assistant there (§4.7): its sessions,
+        // turns and requests are its person's alone.
+        if super::assistant::masked_in(&b, space) && !Code::bot_member(caller, &b.owner_id) {
+            continue;
+        }
         out.extend(session_json(code, caller, &b, s)?);
     }
     Ok(out)
 }
 
 async fn change_sessions(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Vec<Value>>> {
-    let (_, c) = code.readable_change(&caller, &id)?;
-    Ok(Json(subject_sessions(&code, &caller, "change", &c.id)?))
+    let (r, c) = code.readable_change(&caller, &id)?;
+    Ok(Json(subject_sessions(&code, &caller, "change", &c.id, &r.owner_id)?))
 }
 
 async fn work_sessions(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Vec<Value>>> {
-    let (_, w) = code.readable_work(&caller, &id)?;
-    Ok(Json(subject_sessions(&code, &caller, "work", &w.id)?))
+    let (r, w) = code.readable_work(&caller, &id)?;
+    Ok(Json(subject_sessions(&code, &caller, "work", &w.id, &r.owner_id)?))
 }
 
 // ── /v1/code/owners/{owner}/bots: public ──

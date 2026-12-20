@@ -3242,7 +3242,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 
 ## Next
 
-Ranked by what a person notices first. The top item is in progress.
+Ranked by what a person notices first.
+
+**State (2026-12-20): wound down on the user's word.** Nothing is in progress and no pull request
+is open; everything above landed (through #3090). What's left is this list. The ones with a
+known shape: an inbox row and mail for a collaborator's invitation (the inbox shows only rows of
+repos its reader reads, so an invitation's row needs its own rule first), an open event or CI-log
+stream ending when its reader is taken off a repo, saved replies in review comments' boxes, a
+merge commit as a merge method (the lander refuses a merge in the line it replays today), and
+resolving conflicts in the browser. Label colours wait on the user's word (AGENTS.md's colour
+exceptions).
 
 1. **What a GitHub or GitLab user misses first** (the thirty-sixth review, ranked):
    - A merge commit as a merge method (the lander replays commits; it makes no merge commit).

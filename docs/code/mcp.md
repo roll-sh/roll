@@ -201,6 +201,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `make_bot` | A new bot starts with Full access (bots.md §4.1). A Full-access bot's new bot has Full access too, in any owner its waiting person manages; a narrowed bot's starts with the maker's current repositories (over 200: it selects up to 200 or passes `[]`), and its admins turn Full access on in its settings. | `POST /agents/{owner}/bots` |
 | `get_bot_access`, `set_bot_access` | An admin can set `access` to `{"mode":"full"}` for current and future repositories, or replace the selection with a list. A bot sees only the repos and levels available on this turn and can only propose an explicit list for a person to approve. | `GET`, `PUT /agents/{owner}/bots/{handle}/access` |
 | `list_github_repos`, `import_github_repo` | a bot's turn, through its owner's one GitHub connection (docs/code/bots.md §4.6): the repositories it reaches; ask the person to import one into that owner (write there) and give the bot access, on one yes. No connection (`install_app`: its admins are asked once, the bot is woken) or a repository it doesn't reach (`not_in_connection`) is a status, never an error | `GET`, `POST /agents/{owner}/bots/{handle}/github/repos`, `…/github/import` |
+| `make_org` | a personal bot's turn in its person's own chat (docs/code/bots.md §4.7): offer to make an org for them; their one card makes it as them, with the handle they choose, and the bot is woken with what came of it. A bot never makes an org itself | `POST /agents/{owner}/bots/{handle}/orgs` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
 | `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
@@ -297,14 +298,20 @@ changes return an approval card. A pending card means the action still needs a d
 
 Each tool call is a row of the caller's owner's audit log (`bot_audit`, action `mcp.call`; read at
 `GET /v1/code/agents/{owner}/bots/audit` and on Settings → Bots → Audit), as `/v1/mcp`'s gate writes
-one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error` or
-`refused`), the HTTP status of a failure, and a refusal's `code` (`flow_guard`, `agents_ask`,
-`credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls are the bot's rows. Never the
-arguments or the answer. The operator's token, an open daemon's callers and callers with no token
-have no owner and aren't logged here. Rows are kept 90 days (roll-access's audit log's default).
+one per request: the tool, the token's name and id (`tok_…`), the outcome (`ok`, `error`,
+`refused`, or `unknown_tool` for a name the server doesn't have, cut to 64 characters, so an agent
+probing for names leaves a trace), the HTTP status of a failure, and a refusal's `code`
+(`flow_guard`, `agents_ask`, `credential`, `invalid_arguments`, …) and `why`. A bot's turn's calls
+are the bot's rows. Never the arguments or the answer. The operator's token, an open daemon's
+callers and callers with no token have no owner and aren't logged here. Rows are kept 90 days
+(roll-access's audit log's default).
 A call doesn't wait for its row: the node's writer writes what's queued in one transaction, as
-roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, writes
-what's left at shutdown, and the audit log read on a node shows that node's calls so far.
+roll-access's does (`code_sql::batch`), keeps rows the database refuses until it takes them, and
+writes what's left at shutdown. When its queue is full, the row is written on the blocking pool,
+and if the database refuses it too, it waits there for room: never on a runtime worker, so a
+database outage slows the audit log, not every product. The audit log read on a node first waits
+(at most 2 s) for that node's calls so far. On a fleet, a call made through another node a moment
+ago may not be in it yet.
 The one exception: a bot's turn's `save_to_profile` and `forget_from_profile` aren't the owner's
 rows. They write only the turn's own person's profile (docs/code/bots.md §7.9), which is theirs and
 never the org's record; `read_my_profile` is logged, by name, as reading the person's preferences.

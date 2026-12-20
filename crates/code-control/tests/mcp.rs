@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 132] = [
+const TOOLS: [&str; 133] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -29,7 +29,7 @@ const TOOLS: [&str; 132] = [
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "save_to_profile", "read_my_profile", "forget_from_profile", "make_bot", "change_bot",
     "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
-    "list_milestones", "create_milestone", "update_milestone", "list_comments", "my_work", "list_github_repos", "import_github_repo",
+    "list_milestones", "create_milestone", "update_milestone", "list_comments", "my_work", "list_github_repos", "import_github_repo", "make_org",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
@@ -1634,7 +1634,7 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     // token, not through MCP), it keeps nothing.
     let marks = &saved["automation"]["flow_marks"];
     assert_eq!((marks["untrusted"].as_str(), marks["private"].as_str()), (Some("list_comments, text by someone outside"), Some("read_file")), "{saved}");
-    assert!(marks["why"].as_str().unwrap().contains("until a person saves it in their signed-in session"), "{marks}");
+    assert!(marks["why"].as_str().unwrap().contains("Save it yourself to clear that."), "{marks}");
     let mut again = told.clone();
     again["revision"] = json!(1);
     let (s, mine) = a.req("PUT", &format!("/v1/code/agents/ada/automations/{aut}"), Some(again), root).await;
@@ -1642,13 +1642,18 @@ async fn the_flow_guard_refuses_a_marked_tokens_public_comment() {
     let (_, autos) = a.req("GET", "/v1/code/agents/ada/automations", None, root).await;
     assert!(!autos.to_string().contains("nightly"), "{autos}");
     // Each call is a row of ada's audit log, as /v1/mcp's gate writes one: the tool, the token,
-    // the outcome and a refusal's why; never the arguments.
+    // the outcome and a refusal's why; never the arguments. A name the server doesn't have too,
+    // cut short: an agent probing for tools leaves a trace.
+    let probe = agent.call(&format!("export_{}", "x".repeat(100)), json!({ "what": "hunter2" })).await;
+    assert_eq!(probe["structuredContent"]["code"].as_str(), Some("unknown_tool"), "{probe}");
     let (_, log) = a.req("GET", "/v1/code/agents/ada/bots/audit", None, root).await;
     let calls: Vec<&Value> = log.as_array().unwrap().iter().filter(|r| r["action"] == "mcp.call" && r["detail"]["token"] == "laptop").collect();
     let row = calls.iter().find(|r| r["detail"]["tool"] == "comment_work").expect("the refused comment");
     assert_eq!((row["actor"].as_str(), row["detail"]["outcome"].as_str(), row["detail"]["code"].as_str()), (Some("ada"), Some("refused"), Some("flow_guard")), "{row}");
     assert!(row["detail"]["why"].as_str().unwrap().contains("a write to public repo ada/app") && row["detail"]["token_id"].as_str().unwrap().starts_with("tok_"), "{row}");
     assert!(calls.iter().any(|r| r["detail"]["tool"] == "read_file" && r["detail"]["outcome"] == "ok"), "{calls:?}");
+    let probed = format!("export_{}", "x".repeat(57));
+    assert!(calls.iter().any(|r| r["detail"]["tool"] == probed.as_str() && r["detail"]["outcome"] == "unknown_tool"), "{calls:?}");
     assert!(!log.to_string().contains("hunter2"), "{log}");
     // Text that lands where anyone reads is a write there: a bot session on the public issue (its
     // turns' messages), and a public bot's name or role. A members-only bot's role isn't public.
@@ -2348,6 +2353,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("remove_routine", "nothing"),
         ("list_github_repos", "names GitHub gives the owner's connected repositories (owner/name, branches: no free text), or a status"),
         ("import_github_repo", "a status and the person's card, as roll words it"),
+        ("make_org", "the person's card, as roll words it"),
         ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
         ("file_owners", "CODEOWNERS at the default branch's head, which only a writer's landing changes"),
     ];

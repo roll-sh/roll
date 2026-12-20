@@ -433,7 +433,11 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
                 let definition = definition(name);
                 if definition.is_none() {
                     let text = format!("unknown tool {name:?}");
-                    rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true }))
+                    let result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "unknown_tool" }, "isError": true });
+                    // Logged too (an agent probing for names leaves a trace), the name cut short.
+                    let logged: String = name.chars().take(UNKNOWN_NAME_MAX).collect();
+                    audit_call(&m.code, conn, &logged, &result);
+                    rpc_result(id, result)
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
                 } else if conn.read_only && definition.is_some_and(|t| t["annotations"]["readOnlyHint"] != true) {
@@ -638,6 +642,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("list_github_repos", "GET", "/v1/code/agents/{owner}/bots/{handle}/github/repos"),
     ("import_github_repo", "POST", "/v1/code/agents/{owner}/bots/{handle}/github/import"),
+    ("make_org", "POST", "/v1/code/agents/{owner}/bots/{handle}/orgs"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -1248,6 +1253,18 @@ fn every_tool() -> Vec<Value> {
                 "visibility": json!({ "type": "string", "enum": ["private"], "description": "private keeps it private; leave it out for as on GitHub. Making it public is the person's call" }),
             }),
             &["owner", "bot", "repo"],
+            false,
+        ),
+        tool(
+            "make_org",
+            "Offer to make an organisation",
+            "A personal bot's turn in its person's own chat: offer to make an org for them (their company, a team). They get one card, \"Create org acme (Acme Inc.) with you as its admin\", and can change its handle on it; their yes makes it as them, and you're woken with what came of it. You never make an org yourself. Give its name; a handle is suggested from it when you don't give one (a free one if yours is taken).",
+            json!({
+                "owner": s("Owner of the bot (your person)"), "bot": s("Your handle"),
+                "display_name": s("The org's name, as the person said it (\"Acme Inc.\")"),
+                "name": s("A handle to suggest (lowercase letters, digits and dashes; default: from the name)"),
+            }),
+            &["owner", "bot", "display_name"],
             false,
         ),
         tool("get_bot_access", "Get a bot's repository access", "The repositories and levels granted to this bot. A calling bot sees the intersection with its own current rights and those of the person who asked.", json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }), &["owner", "bot"], true),
@@ -2076,7 +2093,7 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn:
 /// "Audit"), as roll's own /v1/mcp's gate writes one per request: the tool, the token, the outcome,
 /// and a refusal's code and why. Never the arguments or the answer. The operator and no token have
 /// no owner to log it for. The row goes to this node's writer ([`AuditRow`]), off the call's path.
-fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
+fn audit_call(code: &Arc<Code>, conn: &crate::mcp_policy::Conn, name: &str, result: &Value) {
     let Ok(caller) = conn.caller.as_ref() else { return };
     let (owner, bot, token) = match caller {
         Caller::Owner { id, token, .. } => (id.clone(), caller.bot().map(|b| b.bot.id.clone()), token.clone()),
@@ -2094,6 +2111,8 @@ fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &
     let refused = matches!(s["code"].as_str(), Some(crate::mcp_flow::REFUSED | crate::mcp_policy::AGENTS_ASK)) || s["refused"].is_string();
     let outcome = if result["isError"] != true {
         "ok"
+    } else if s["code"] == "unknown_tool" {
+        "unknown_tool"
     } else if refused {
         "refused"
     } else {
@@ -2114,15 +2133,20 @@ fn audit_call(code: &Code, conn: &crate::mcp_policy::Conn, name: &str, result: &
         detail["status"] = json!(status);
     }
     let row = AuditRow { owner, bot, actor, detail: detail.to_string(), at: crate::db::now() };
-    if let Some(row) = code.mcp_audit.queue(row)
-        && !write_audit(code.db.sql(), std::slice::from_ref(&row))
-    {
-        // The queue is full and the database refused the row too: wait for room (never dropped).
-        if code.mcp_audit.send(row).is_err() {
-            tracing::error!(tool = %name, "an MCP call's audit row wasn't written: the writer is gone");
+    let Some(row) = code.mcp_audit.queue(row) else { return };
+    // The queue is full: write the row on the blocking pool, and if the database refuses it too,
+    // wait there for room in the queue (never dropped). Never on the call's own worker: during an
+    // outage that would park every runtime worker, and every product with them.
+    let (code, tool) = (code.clone(), name.to_string());
+    tokio::task::spawn_blocking(move || {
+        if !write_audit(code.db.sql(), std::slice::from_ref(&row)) && code.mcp_audit.send(row).is_err() {
+            tracing::error!(%tool, "an MCP call's audit row wasn't written: the writer is gone");
         }
-    }
+    });
 }
+
+/// The longest tool name an unknown tool's `mcp.call` row keeps (characters).
+const UNKNOWN_NAME_MAX: usize = 64;
 
 /// Audit rows queued at most, and written per transaction at most.
 const AUDIT_QUEUE: usize = 4_096;
@@ -2627,6 +2651,11 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "list_routines" => c.get(&format!("{base}/schedules")).await,
                 _ => c.post(&format!("{base}/schedules"), body).await,
             })
+        }
+        "make_org" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/orgs", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
         }
         "list_github_repos" | "import_github_repo" => {
             let owner = c.owner(args)?;

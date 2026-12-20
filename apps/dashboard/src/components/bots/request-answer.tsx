@@ -82,7 +82,7 @@ export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id:
 }
 
 /** Cards answered only by their own buttons: never a number key or a bare option. */
-const ownButtons = (r: BotRequest) => !!(r.sandbox || r.platform || r.profile_secret || r.profile_connect || r.github || r.place || r.profile_confirm);
+const ownButtons = (r: BotRequest) => !!(r.sandbox || r.platform || r.profile_secret || r.profile_connect || r.github || r.place || r.profile_confirm || r.org);
 
 /** What a choice says, on its button and in the record of the answer: a call's is Yes or No. */
 export const choiceLabel = (r: BotRequest, o: BotRequest["options"][number]) => (r.platform ? (o.id === "approve" ? "Yes" : o.id === "decline" ? "No" : o.label) : o.label);
@@ -197,7 +197,7 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   if (!may) return <div className="flex flex-wrap items-center gap-2"><WaitsFor request={r} />{after}</div>;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
   // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
-  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret || !!r.profile_connect || !!r.profile_confirm || !!r.github;
+  const manage = !!manageOf(r) || !!r.sandbox || !!r.platform || !!r.place || !!r.profile_secret || !!r.profile_connect || !!r.profile_confirm || !!r.github || !!r.org;
   const approval = r.kind === "approval" && !manage;
   const label = (o: BotRequest["options"][number]) => choiceLabel(r, o);
   const button = (o: BotRequest["options"][number], i: number) => {
@@ -249,7 +249,7 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
   // A yes or a no to a bot's change to bots, a sandbox or a platform call takes no words.
-  if (manageOf(r) || r.sandbox || r.platform || r.place || r.profile_secret || r.profile_connect || r.profile_confirm || r.github)
+  if (manageOf(r) || r.sandbox || r.platform || r.place || r.profile_secret || r.profile_connect || r.profile_confirm || r.github || r.org)
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}

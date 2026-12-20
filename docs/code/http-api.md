@@ -589,6 +589,8 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (checks.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (checks.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */, kept_why? /* 'unchanged': nothing its run starts from changed; 'not_its_code': its service was rebuilt, but none of the files the push touches is one its run's flows ran on main (docs/previews.md, "Flows picked by what a change's code reaches") */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
+           bot?: {handle, owner} | {via} | {} /* a bot opened it (docs/code/bots.md §4.3): its handle and owner; a person's own bot
+                                                 outside their own space only `via`, its person ("@ana's bot", §4.7); {}: a bot deleted since */,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            base_branch?: string /* the branch its host's merge request is into, when that isn't the repo's default branch (a stack's
@@ -1541,6 +1543,13 @@ POST   /v1/code/agents/{owner}/bots/{handle}/github/import {repo: "owner/name", 
        (`place`, options `space:<owner>`). Nothing is imported before the person's yes, and everything is checked again at
        it. 403 `beyond_your_rights`, `outside_its_org`, `not_your_space`, `personal_bots_off`, `personal_work_off`; 409
        `name_taken`
+POST   /v1/code/agents/{owner}/bots/{handle}/orgs {display_name, name?}
+       → 202 {status: "awaiting_approval", request: BotRequest /* its `org`: {name, display_name} */}
+       a personal bot's own turn in its person's own chat (docs/code/bots.md §4.7): offer to make an org for them. The handle is
+       `name` or the name's, else the first free one like it. Nothing is made before the person answers the card `create`
+       (`{option: "create", name?}`: another handle, 400 `bad_name`, 409 `name_taken` with the card still open) in their signed-in
+       session; it's made as them (their own `POST /v1/orgs`), and `answer.org` is `{name, display_name}` or `{error, code}`.
+       403 `not_a_bot`, `not_yours`, `not_a_turn`, `not_your_chat`; 400 `bad_name`; 409 `name_taken`
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
@@ -1999,9 +2008,11 @@ stars, follows, reactions and release watches.
 
 ```
 Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "owner/name" */},
-           author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+           author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner}
+                   | {kind: "bot", bot: "", handle: "", owner: "", via} /* a person's own bot outside their own space (docs/code/bots.md §4.7) */,
            body /* "" once deleted */, tracking /* a bot's tracking comment: one a session */,
-           acks: {bot, handle, session, turn, at}[] /* the bots this comment started, with the session and turn it started */,
+           acks: {bot, handle, session, turn, at, via?}[] /* the bots this comment started, with the session and turn it started; a
+                   person's own bot outside their own space: `via`, its person, with no bot, handle, session or turn (§4.7) */,
            created_at, edited_at: number | null,
            outside /* reads, a post's answer and `comment` events: its author couldn't push to the repo when they wrote it (kept with it) or can't
                       now (a person or a bot without write, or gone); MCP's lockdown withholds its body */}

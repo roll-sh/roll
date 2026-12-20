@@ -34,6 +34,8 @@ POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a
 POST /v1/apps/services/{id}/environments/{env}/data/reset                      previews_reset resets a preview (this is its route: roll previews resets the preview's data through it; write, as any writer may delete the environment)
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
 GET /v1/apps/ssh                                                               the dashboard's and `roll apps ssh-keyscan` (the SSH listener's address and host key, for a person's own known_hosts)
+GET /v1/apps/regions                                                           the region is in each environment's answer (region, region_from) that apps' tools return; this lists the deployment's choices for the dashboard and `roll apps regions`
+GET /v1/apps/egress-ips                                                        the addresses are in each environment's answer (egress_ips, egress_stable) that apps' tools return; this is the deployment's list for the dashboard and `roll apps egress-ips`
 GET /v1/apps/health                                                            the operator's (health, migrations, process control; what this roll apps can do: views)
 * /v1/apps/services/{id}/environments/{env}/views/{name}                       operator plumbing for roll previews' flows (the operator's alone: a view runs a preview's code on copies of its data)
 GET /v1/apps/services/{id}/changes                                             the dashboard's (a server-sent change stream)
@@ -213,7 +215,7 @@ POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
 POST /v1/secrets/projects/{project}/environments/{env}/lasting-access/{registration}/{id}/renew a person's call (renewing lasting access spends the person's own approved lasting request, never a call through roll MCP)
-GET /v1/secrets/projects/{project}/environments/{env}/lasting-access            a person's call (approvers reviewing what reads an environment as people, beside the reveal requests they decide; they act through each registration's own route)
+GET /v1/secrets/projects/{project}/environments/{env}/lasting-access            a person's call (approvers reviewing what reads an environment as people, beside the reveal requests they decide, and people finding their own rows to renew; they act through each registration's own route)
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests           a person's call (asking another person to let them read an environment's values, and who decides; an approval is spent only by what opened it, never a call through roll MCP)
 POST /v1/secrets/projects/{project}/environments/{env}/reveal-requests          a person's call (asking another person to let them read an environment's values: a reveal there waits on a person, and roll MCP's reveals there are refused)
 GET /v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}      a person's call (a reveal request is its person's and its approvers')

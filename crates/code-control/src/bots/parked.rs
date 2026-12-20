@@ -139,14 +139,17 @@ fn declined(c: &Conn<'_>, code: &Code, turn: &str, p: &Value, by: &str) -> code_
 }
 
 /// The words a carry-on after a parked card's yes starts with: roll's, not the person's. A
-/// platform ask is the bot's to send again; a change to bots roll made as the person on their yes.
+/// platform ask is the bot's to send again: a flow guard's approval is bound to the call's
+/// arguments, so it makes the very same call (`tool`). A change to bots roll made as the person on
+/// their yes.
 pub(crate) fn resume_text(who: &str, what: &str, data: &Value) -> String {
+    let call = data["tool"].as_str().map_or("that call".to_string(), |t| format!("the {t} call"));
     match (data["for"].as_str(), data["approval"].as_str()) {
         (Some(MANAGE), _) => format!("@{who} approved what you were waiting for: {what}, and roll made that change as them. Finish what depended on it, then report."),
         (_, Some(a)) => format!(
-            "@{who} approved what you were waiting for: {what} (approval {a}). Make that call again now with approval {a}, then finish what depended on it and report."
+            "@{who} approved what you were waiting for: {what} (approval {a}). Make {call} again now with exactly the same arguments as before and approval {a}, then finish what depended on it and report."
         ),
-        _ => format!("@{who} approved what you were waiting for: {what}. Make that call again now, then finish what depended on it and report."),
+        _ => format!("@{who} approved what you were waiting for: {what}. Make {call} again now with exactly the same arguments as before, then finish what depended on it and report."),
     }
 }
 

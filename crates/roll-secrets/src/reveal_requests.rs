@@ -407,7 +407,14 @@ pub struct RevealGate {
     /// The requests this call used: each counts for the rest of the call (a reveal is checked at
     /// the route and again per value), and for nothing after it.
     used: Mutex<Vec<String>>,
+    /// By project, this person's approved lasting requests looked up before a write that may spend
+    /// one ([`RevealGate::prime_lasting`]), each with whether its approver still stands: the write
+    /// spends only one that does, never asking roll access or the workspace inside it.
+    standing: Mutex<HashMap<String, HashMap<String, bool>>>,
 }
+
+/// The most approved lasting requests of one person [`RevealGate::prime_lasting`] asks about.
+const PRIMED_MAX: i64 = 50;
 
 impl std::fmt::Debug for RevealGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -631,8 +638,15 @@ impl RevealGate {
             return Ok(crate::lasting::Lasted::one(env_id, id.clone()));
         }
         let what = l.what();
-        if spend == Spend::Ask && rows.iter().any(|(_, state, ..)| state == "approved") {
-            return Ok(Default::default());
+        if spend == Spend::Ask {
+            // Asked before the write that spends it: whose approvers stand is looked up here, and
+            // the write spends only one of those.
+            self.prime_lasting(project)?;
+            let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+            if rows.iter().any(|(id, state, ..)| state == "approved" && standing.get(project).is_some_and(|s| s.get(id) == Some(&true))) {
+                return Ok(Default::default());
+            }
+            return Err(lasting_refusal(project, l));
         }
         for (id, _, path, by) in rows.iter().filter(|(_, state, ..)| state == "approved" && spend == Spend::Use) {
             // Counts as its approver is now: one who can no longer decide it is never spent.
@@ -653,6 +667,41 @@ impl RevealGate {
             }
         }
         Err(lasting_refusal(project, l))
+    }
+
+    /// Before a write that may spend one of this person's lasting approvals in `project`
+    /// ([`RevealGate::lasting_held_in`]): which of their approved lasting requests' approvers can
+    /// still decide them, looked up now, outside the write (roll access, the workspace), newest
+    /// [`PRIMED_MAX`] (one approver looked up once). The write spends only one of those, through
+    /// its compare-and-swap on `state = 'approved'`. Each approval's approver is asked once per
+    /// call: the call's writes follow at once.
+    pub(crate) fn prime_lasting(&self, project: &str) -> Result<()> {
+        let now = self.db.now_ms()?;
+        let rows: Vec<(String, String, String, Option<String>)> = self.db.read(|c| {
+            c.query(
+                "SELECT r.id, e.slug, r.path, r.decided_by FROM reveal_requests r JOIN environments e ON e.id = r.env_id
+                 WHERE r.project_id = ? AND r.person = ? AND r.requested_by = ? AND r.kind = 'lasting' AND r.state = 'approved' AND r.decided_at > ? ORDER BY r.decided_at DESC LIMIT ?",
+                params![project, self.person, self.credential, now - HOLD_MS, PRIMED_MAX],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })?;
+        let known: std::collections::HashSet<String> = self.standing.lock().unwrap_or_else(|e| e.into_inner()).get(project).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let mut asked: HashMap<(String, String, String), bool> = HashMap::new();
+        let mut standing = HashMap::new();
+        for (id, slug, path, by) in rows.into_iter().filter(|(id, ..)| !known.contains(id)) {
+            let key = (slug, path, by.unwrap_or_default());
+            let stands = match asked.get(&key) {
+                Some(s) => *s,
+                None => {
+                    let s = self.stand.approver_stands(project, &key.0, &key.1, &key.2)?;
+                    asked.insert(key, s);
+                    s
+                }
+            };
+            standing.insert(id, stands);
+        }
+        self.standing.lock().unwrap_or_else(|e| e.into_inner()).entry(project.to_string()).or_default().extend(standing);
+        Ok(())
     }
 
     /// [`RevealGate::lasting`] inside the write that makes registration `l` (`l.environment` one
@@ -691,13 +740,22 @@ impl RevealGate {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         // The first whose approver still stands: one who can no longer decide it is never spent.
-        // The one the request holds was asked just before the apply's write
-        // (`Secrets::held_approvers_gone`, which marks the request stale), so it isn't asked twice.
+        // Who stands was looked up before this write ([`RevealGate::prime_lasting`]): roll access
+        // and the workspace are never asked inside it, so a write that runs again asks nothing
+        // twice. It counts as its approver was then, moments ago, as an apply's author's rights
+        // do. The one the request holds was asked just before the apply's write
+        // (`Secrets::held_approvers_gone`, which marks the request stale).
         let mut id = None;
-        for (candidate, path, by, held_here) in found {
-            if held_here == 1 || self.stand.approver_stands(project, &l.environment, &path, by.as_deref().unwrap_or_default())? {
-                id = Some(candidate);
-                break;
+        {
+            let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(standing) = standing.get(project) else {
+                return Err(Error::Internal("a lasting approval would be spent in a write whose approvers weren't looked up first".into()));
+            };
+            for (candidate, _, _, held_here) in found {
+                if held_here == 1 || standing.get(&candidate) == Some(&true) {
+                    id = Some(candidate);
+                    break;
+                }
             }
         }
         let Some(id) = id else { return Err(refusal()) };
@@ -947,7 +1005,7 @@ impl Secrets {
     /// The gate a person's reveals pass ([`Caller::with_reveal_gate`]): `credential` is the person
     /// for any session of theirs, or `token:<id>` for a token of theirs.
     pub(crate) fn reveal_gate(&self, person: &str, credential: &str) -> Arc<RevealGate> {
-        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), stand: self.stand.clone(), person: person.to_string(), credential: credential.to_string(), gated: Default::default(), approved: Default::default(), used: Default::default() })
+        Arc::new(RevealGate { db: self.db.clone(), keys: self.gate_keys.clone(), stand: self.stand.clone(), person: person.to_string(), credential: credential.to_string(), gated: Default::default(), approved: Default::default(), used: Default::default(), standing: Default::default() })
     }
 
     /// `r` as `caller` sees it, with what they may do with it.

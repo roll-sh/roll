@@ -435,6 +435,10 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
                 v["github"]["import"] = super::github::import_of(code, &repo.id);
             }
         }
+        // What an org's card came to (§4.7): `{name, display_name}` or `{error, code}`.
+        if !a["org"].is_null() {
+            v["org"] = a["org"].clone();
+        }
         // What a placement card's answer came to (§4.5): `{made}` or `{error}`.
         if p["data"]["for"] == "place" && !a["place"].is_null() {
             v["place"] = a["place"].clone();
@@ -451,7 +455,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "place": super::place::place_json(&p["data"]), "profile_secret": super::profile::secret_json(&p["data"]),
         "profile_confirm": super::profile::confirm_json(&p["data"]), "profile_connect": super::profile::connect_json(&p["data"]),
-        "sandbox": sandbox, "platform": platform, "github": super::github::request_github(code, &p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
+        "sandbox": sandbox, "platform": platform, "github": super::github::request_github(code, &p["data"]), "org": super::orgs::request_org(&p["data"]), "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": answer, "parked": p["data"]["parked"] == true,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
@@ -578,6 +582,8 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     }
     // A bot's GitHub import card is its person's alone to answer (§4.6).
     super::github::check_answer(&code, &caller, &r, option.as_deref(), text.as_deref())?;
+    // An org's card (§4.7) is its person's alone, with the handle they may have changed on it.
+    let org_name = super::orgs::check_answer(&code, &caller, &r, option.as_deref(), b.get("name").and_then(Value::as_str))?;
     if text.as_ref().is_some_and(|t| t.len() > 16 << 10) {
         return Err(Error::Coded(413, "too_large", "An answer is at most 16 KiB.".into()));
     }
@@ -728,7 +734,8 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // owner (§5.12, "Parked asks": after this match, a parked turn's yes carries it on).
             // A bot's write to the person's profile (§7.9): kept or dropped in this same write.
             ("approval", "profile_confirm") => super::profile::answer_confirm(c, cur.for_user.as_deref().unwrap_or(&me), &cur.payload["data"], option.as_deref())?,
-            ("approval", "manage" | "sandbox" | "profile_secret" | "profile_connect" | "platform") => {}
+            // An org's card (§4.7): made, or not, after this write.
+            ("approval", "manage" | "sandbox" | "profile_secret" | "profile_connect" | "platform" | "org") => {}
             // A placement card (§4.6) is applied after this write; one for a GitHub import (§4.6)
             // that the person declined is the bot's next turn now.
             ("approval", "place") if super::github::import_data(&cur.payload["data"]).is_none() => {}
@@ -816,6 +823,14 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         };
         let answer = json!({ "option": option, "text": text, "place": outcome });
         code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), r.id])?;
+    }
+    // An org from a chat (§4.7): made as the person on their yes; either answer is the bot's next turn.
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == super::orgs::ORG {
+        let outcome = super::orgs::answered(&code, &r, option.as_deref(), org_name.as_deref());
+        if !outcome.is_null() {
+            let answer = json!({ "option": option, "text": text, "org": outcome });
+            code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), id])?;
+        }
     }
     // A GitHub import (§4.6): its own card's yes, or a placement card's (into the space chosen).
     let import_into = match option.as_deref() {

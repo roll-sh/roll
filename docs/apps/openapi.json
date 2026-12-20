@@ -26,7 +26,8 @@
                         "already_offered",
                         "limit_reached",
                         "idempotency_key_reused",
-                        "no_registry"
+                        "no_registry",
+                        "region_unavailable"
                       ]
                     },
                     {
@@ -82,6 +83,25 @@
           "apps"
         ],
         "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/egress-ips": {
+      "get": {
+        "description": "Answers `EgressIps`, `{ ips: { address, region, family: \"ipv4\" | \"ipv6\" }[], stable, source: \"node\", note: string | null }`: the addresses services' outbound connections leave from, as the operator names them (`ROLL_APPS_EGRESS_IPS`; README \"Outbound IPs\"); unset, `ips: []`, `stable: false` and the note. Never guessed by asking an outside service.",
+        "operationId": "getEgressIps",
+        "responses": {
+          "200": {
+            "description": "`EgressIps`, `{ ips: { address, region, family: \"ipv4\" | \"ipv6\" }[], stable, source: \"node\", note: string | null }`: the addresses services' outbound connections leave from, as the operator names them (`ROLL_APPS_EGRESS_IPS`; README \"Outbound IPs\"); unset, `ips: []`, `stable: false` and the note. Never guessed by asking an outside service"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List egress ips",
+        "tags": [
+          "egress-ips"
+        ],
+        "x-roll-action": "read (any grant: the deployment's, the same for everyone; `private, no-cache`)"
       }
     },
     "/v1/apps/events": {
@@ -1865,6 +1885,25 @@
           "quote"
         ],
         "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/regions": {
+      "get": {
+        "description": "Answers `Region[]`, `{ id, name, default, available }`: where services may run (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\".",
+        "operationId": "getRegions",
+        "responses": {
+          "200": {
+            "description": "`Region[]`, `{ id, name, default, available }`: where services may run (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\""
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List regions",
+        "tags": [
+          "regions"
+        ],
+        "x-roll-action": "read (any grant: the deployment's, the same for everyone)"
       }
     },
     "/v1/apps/services": {
