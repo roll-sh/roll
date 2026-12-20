@@ -2050,7 +2050,15 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     confirm (searched and rated by the index's own name over a loopback); and a mixed local
     and remote `terms` aggregation on a field that is text locally is a 400 on both in
     process over a fake link, to confirm on real links. `_search/template`, `_count`,
-    `_terms_enum` and `_mvt` cross a link now (compatibility.md); `_graph/explore` doesn't;
+    `_terms_enum` and `_mvt` cross a link now (compatibility.md); `_graph/explore` doesn't.
+    An exclusion of a whole link that nothing before it named (`items,-far:*`) is a 403 with
+    no index named on 9.5.5 for a search and a tile too, the superuser's included, where
+    roll searches the local part (`_terms_enum` answers as 9.5.5 does);
+  - a `geo_point` written as an object (`{"lat": 1, "lon": 1}`) that field level security
+    grants by its own name (`loc`) is missing from `_source` and `fields` for that reader,
+    on the local index and over a link alike, where 9.5.5 shows it (the grant doesn't reach
+    `loc.lat`): less than Elasticsearch, never more, and a vector tile on that field shows
+    such a reader no hits;
   - search-server's `an_idle_node_runs_nothing` counts unloads against a 100 ms idle timer
     and fails under load (3 unloads where it expects 2, seen at load 87): a count that
     tolerates timing, or a paused clock;

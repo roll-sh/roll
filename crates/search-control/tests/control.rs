@@ -7376,6 +7376,10 @@ async fn cross_cluster_search_between_linked_clusters() {
             let (s, terms, shards, v) = enumerate(user, "/items,far:items/_terms_enum", tag()).await;
             assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, both.to_vec(), Some(both_shards)), "{user}, the local index and the link: {v}");
         }
+        // (No terms under a role query is the remote's answer, not a leg that broke: the same
+        // reader counts its two documents there through the same link.)
+        let (s, v) = as_user("dls", Method::POST, "/far:items/_count", Some(json!({}))).await;
+        assert_eq!((s, v["count"].as_i64()), (200, Some(2)), "a count through the link under a role query: {v}");
         // The merge is one list: `size` cuts it, `search_after` and `string` hold on both sides.
         for (body, want) in [
             (json!({ "field": "tag", "size": 3 }), vec!["far1", "far2", "far3"]),
@@ -7403,43 +7407,74 @@ async fn cross_cluster_search_between_linked_clusters() {
         // A vector tile is a search of its indices, across a link too: the remote's hits are
         // in it for a reader with `remote_indices` there, and nothing of the remote for one
         // without (its internal calls are that reader's own requests).
+        // (Each tile asks for `tag`, so which documents and fields a reader sees are in its bytes.)
         let tile = |user: &'static str, path: &'static str| {
-            let req = e.http.get(format!("{}{path}", e.es)).basic_auth(format!("{user}@{near}"), Some("pass-word-9"));
+            let req = e.http.post(format!("{}{path}", e.es)).basic_auth(format!("{user}@{near}"), Some("pass-word-9")).json(&json!({ "fields": ["tag"] }));
             async move {
                 let r = req.send().await.unwrap();
                 (r.status().as_u16(), String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned())
             }
         };
-        let (s, bytes) = tile("full", "/far:items/_mvt/loc/0/0/0").await;
-        assert!(s == 200 && bytes.contains("far:items"), "a tile over the link, a reader there: {s}, {} bytes", bytes.len());
-        let (s, bytes) = tile("full", "/items,far:items/_mvt/loc/0/0/0").await;
-        assert!(s == 200 && bytes.contains("far:items") && bytes.contains("items"), "a tile over both: {s}, {} bytes", bytes.len());
-        for user in ["norem", "farq"] {
-            let (s, bytes) = tile(user, "/far:items/_mvt/loc/0/0/0").await;
-            assert!(s == 200 && !bytes.contains("far:items") && !bytes.contains("far1"), "a tile over a link the reader has no privilege on, {user}: {s}, {} bytes", bytes.len());
+        // What a tile shows of: the remote's two tenants (`far1`, `far3`), the local index
+        // (`near1`), and the remote at all (its hits' `_index`).
+        let shows = |bytes: &str| (bytes.contains("far1"), bytes.contains("far3"), bytes.contains("near1"), bytes.contains("far:items") || bytes.contains("farq:items"));
+        for (user, path, want) in [
+            ("full", "/far:items/_mvt/loc/0/0/0", (true, true, false, true)),
+            ("full", "/items,far:items/_mvt/loc/0/0/0", (true, true, true, true)),
+            // The reader's role query holds on the remote's hits.
+            ("dls", "/far:items/_mvt/loc/0/0/0", (true, false, false, true)),
+            // No privilege on the remote: nothing of it, beside the local index's own hits.
+            ("norem", "/far:items/_mvt/loc/0/0/0", (false, false, false, false)),
+            ("norem", "/items,far:items/_mvt/loc/0/0/0", (false, false, true, false)),
+            // The link's key with a role query shows what the query shows; that reader has
+            // no privilege on the other link to the same cluster.
+            ("farq", "/farq:items/_mvt/loc/0/0/0", (true, false, false, true)),
+            ("farq", "/far:items/_mvt/loc/0/0/0", (false, false, false, false)),
+        ] {
+            let (s, bytes) = tile(user, path).await;
+            assert!(s == 200 && shows(&bytes) == want, "a tile, {user}, {path}: {s}, {:?} of {} bytes", shows(&bytes), bytes.len());
         }
 
-        // A leg the remote refuses follows `skip_unavailable` as one it can't reach does: a
-        // reader who may see the index's metadata there, and not enumerate it, has the remote
-        // left out (the default), or gets the remote's own refusal when it may not be skipped.
+        // A remote that refuses its leg, or can't be asked, is left out of `_terms_enum` and
+        // nothing says so, whatever its `skip_unavailable` says (Elasticsearch 9.5.5's answer;
+        // a search fails on it when it may not be skipped). A reader who may see an index's
+        // metadata there and not enumerate it; a leg one name of which the reader may not
+        // read (the remote refuses it whole: the terms of the name it may read aren't there
+        // either); a reader with no privilege there. `full` reads `far:items` through the
+        // same link each time, so the link itself answers.
         let metadata_only = json!({ "indices": [read(json!({}))], "remote_indices": [{ "clusters": ["far"], "names": ["items"], "privileges": ["view_index_metadata"] }] });
         assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/role/meta", Some(metadata_only)).await.0, 200);
         assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_security/user/meta", Some(json!({ "password": "pass-word-9", "roles": ["meta"] }))).await.0, 200);
-        let (s, terms, shards, v) = enumerate("meta", "/items,far:items/_terms_enum", tag()).await;
-        assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, near_terms.to_vec(), Some(1)), "terms beside a remote that refuses the leg: {v}");
-        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": false } }))).await.0, 200);
-        let (s, terms, _, v) = enumerate("meta", "/items,far:items/_terms_enum", tag()).await;
-        assert!(s == 403 && terms.is_empty() && v["error"]["type"] == "security_exception", "terms beside a remote that refuses the leg and may not be skipped: {s} {v}");
-        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": null } }))).await.0, 200);
+        assert_eq!(e.es(&far, &far_pw, Method::PUT, "/items-x", Some(mapping.clone())).await.0, 200);
+        assert_eq!(e.es(&far, &far_pw, Method::PUT, "/items-x/_doc/x1?refresh=true", Some(json!({ "tenant": "a", "tag": "x1" }))).await.0, 201);
+        for skip in [Value::Null, json!(false)] {
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": skip } }))).await.0, 200);
+            for (user, path, want, want_shards) in [
+                ("full", "/items,far:items/_terms_enum", &all_terms[..], 2),
+                ("meta", "/items,far:items/_terms_enum", &near_terms[..], 1),
+                ("full", "/items,far:items,far:items-x/_terms_enum", &near_terms[..], 1),
+                ("full", "/far:items,far:items-x/_terms_enum", &[][..], 0),
+                ("norem", "/items,far:items/_terms_enum", &near_terms[..], 1),
+                ("norem", "/far:items/_terms_enum", &[][..], 0),
+            ] {
+                let (s, terms, shards, v) = enumerate(user, path, tag()).await;
+                assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, want.to_vec(), Some(want_shards)), "{user}, {path}, skip_unavailable {skip}: {v}");
+                assert!(v["complete"] == true && v["_shards"]["failed"] == 0, "{user}, {path}, skip_unavailable {skip}: {v}");
+            }
+        }
+        // An exclusion on the link is the link's own: its index is left out there.
+        let (s, v) = e.es(&near, &near_pw, Method::POST, "/far:items*,-far:items/_terms_enum", Some(tag())).await;
+        assert_eq!((s, &v["terms"]), (200, &json!(["x1"])), "an exclusion on a link, the owner: {v}");
+        let (s, terms, _, v) = enumerate("full", "/far:items,-far:items-x/_terms_enum", tag()).await;
+        assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>()), (200, far_terms.to_vec()), "an exclusion on a link, a reader: {v}");
 
-        // A remote that can't be reached follows `skip_unavailable`: left out (the default),
-        // or the request's failure when it may not be.
+        // A remote that is gone is left out the same way, whether or not it may be skipped.
         assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/tc-far", None).await.0, 200);
-        let (s, terms, shards, v) = enumerate("full", "/items,far:items/_terms_enum", tag()).await;
-        assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, near_terms.to_vec(), Some(1)), "terms beside a link that is gone: {v}");
-        assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": false } }))).await.0, 200);
-        let (s, _, _, v) = enumerate("full", "/items,far:items/_terms_enum", tag()).await;
-        assert_eq!((s, v["error"]["type"].as_str()), (500, Some("connect_transport_exception")), "terms beside a link that may not be skipped: {v}");
+        for skip in [Value::Null, json!(false)] {
+            assert_eq!(e.es(&near, &near_pw, Method::PUT, "/_cluster/settings", Some(json!({ "persistent": { "cluster.remote.far.skip_unavailable": skip } }))).await.0, 200);
+            let (s, terms, shards, v) = enumerate("full", "/items,far:items/_terms_enum", tag()).await;
+            assert_eq!((s, terms.iter().map(String::as_str).collect::<Vec<_>>(), shards), (200, near_terms.to_vec(), Some(1)), "terms beside a link that is gone, skip_unavailable {skip}: {v}");
+        }
     }
 
     // An alias pattern matching a link and a loopback remote (whose seed is the node's own address,

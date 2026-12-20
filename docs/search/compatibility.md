@@ -3704,10 +3704,19 @@ the rest are skipped by the tests' own prerequisites.
   the reader's `remote_indices`, both) and merges the lists in term order, `size`,
   `search_after` and `string` holding across them; as on 9.5.5, a role query there keeps the
   remote's shard out of the request and of `_shards`, a field hidden there leaves the shard
-  counted with no term of it, and a reader with no `remote_indices` gets the remote skipped
-  (no terms over 0 shards, or the local terms alone), not a refusal. A vector tile is a
-  search of its indices, a link's too: nothing of the remote is in it for a reader with no
-  privilege there. Both were a 403. Beside a loopback each part is read by its own rule
+  counted with no term of it, and a reader with no `remote_indices` gets the remote left out
+  (no terms over 0 shards, or the local terms alone), not a refusal. So does every remote
+  `_terms_enum` can't ask or that refuses its leg (unreachable, or one name of the leg the
+  reader may not read there: the remote refuses the leg whole, so the terms of the names it
+  may read are missing too): the answer is a 200 with `complete: true` and `failed: 0`
+  that says nothing of the remote, whether or not `skip_unavailable` is `false` (measured
+  on 9.5.5, where only a search fails on such a remote). An exclusion on a link
+  (`far:items*,-far:items`) is the link's own; one of a whole link that nothing before it
+  named (`items,-far:*`), or that leaves the request nothing, is 9.5.5's 403 with no index
+  named, the superuser's too. A browser key's five seconds go with each leg. A vector tile
+  is a search of its indices, a link's too, so it follows `_search` (it fails on a remote
+  that may not be skipped): nothing of the remote is in it for a reader with no privilege
+  there. Both were a 403. Beside a loopback each part is read by its own rule
   (`loop:items,far:items`), where #3044 refused the pair; one pattern naming a link and a
   loopback at once (`*:items`) is still refused for these two, and `_graph/explore` crosses
   no link. Not across clusters yet: suggesters.

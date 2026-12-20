@@ -3575,7 +3575,14 @@ async fn a_hidden_key_is_never_read_through_its_fields_root() {
 
 /// A link to a cluster `far` that is never reached: naming it beside a loopback leaves the
 /// request as written.
-struct FarLink;
+/// The link `far` of [`a_loopback_remote_reads_exactly_as_the_local_request`]: it reaches no
+/// cluster until it is given an answer for `_terms_enum` (a status and a body), and keeps
+/// every request it was sent (its URI and its body).
+#[derive(Default)]
+struct FarLink {
+    terms_enum: std::sync::Mutex<Option<(u16, String)>>,
+    sent: std::sync::Mutex<Vec<(String, String)>>,
+}
 
 #[async_trait::async_trait]
 impl search_es::remote::links::Links for FarLink {
@@ -3588,8 +3595,12 @@ impl search_es::remote::links::Links for FarLink {
     async fn has_credentials(&self, _local: &str, _alias: &str) -> bool {
         true
     }
-    async fn send(&self, _local: &str, _alias: &str, _target: &str, _req: EsRequest) -> Result<search_es::rest::EsResponse, search_es::error::EsError> {
-        Err(search_es::error::EsError::illegal_argument("the test's link reaches no cluster"))
+    async fn send(&self, _local: &str, _alias: &str, _target: &str, req: EsRequest) -> Result<search_es::rest::EsResponse, search_es::error::EsError> {
+        self.sent.lock().unwrap().push((req.uri.clone(), String::from_utf8_lossy(&req.body).into_owned()));
+        match self.terms_enum.lock().unwrap().clone().filter(|_| req.uri.contains("/_terms_enum")) {
+            Some((status, body)) => Ok(search_es::rest::EsResponse { status, headers: Vec::new(), body: body.into(), head: false, stream: None }),
+            None => Err(search_es::error::EsError::illegal_argument("the test's link reaches no cluster")),
+        }
     }
 }
 
@@ -3694,7 +3705,8 @@ async fn reads_of(c: &Cluster, index: &str, who: &Sender) -> Vec<(String, u16, S
 async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     let mut cfg = search_es::ClusterConfig::new("loopread");
     cfg.unsealed_secrets = true;
-    cfg.links = Some(std::sync::Arc::new(FarLink));
+    let far = std::sync::Arc::new(FarLink::default());
+    cfg.links = Some(far.clone());
     let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
     let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"tag":{"type":"keyword"},"n":{"type":"integer"},"loc":{"type":"geo_point"},"body":{"type":"text"},"@timestamp":{"type":"date"}}}}"#;
     for (m, u, b) in [
@@ -3704,7 +3716,11 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
         ("PUT", "/other", mapping),
         ("PUT", "/other/_doc/1?refresh=true", r#"{"tenant":"a","tag":"o1","n":1}"#),
         ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"items","alias":"al-a","filter":{"term":{"tenant":"a"}}}}]}"#),
-        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"],"cluster.remote.far.seeds":["far"],"cluster.remote.dead.seeds":["10.255.255.1:9300"]}}"#),
+        ("PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.loop.seeds":["127.0.0.1:9300"],"cluster.remote.far.seeds":["far"],"cluster.remote.dead.seeds":["10.255.255.1:9300"],"cluster.remote.lonely.seeds":["10.255.255.2:9300"]}}"#),
+        ("PUT", "/_security/role/lo", r#"{"indices":[{"names":["lo*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/lo", r#"{"password":"lo-password-1","roles":["lo"]}"#),
+        ("PUT", "/_security/role/remfar", r#"{"indices":[{"names":["items"],"privileges":["read"]}],"remote_indices":[{"clusters":["far"],"names":["items","secret"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/remfar", r#"{"password":"remfar-password-1","roles":["remfar"]}"#),
         ("PUT", "/_security/role/two", r#"{"indices":[{"names":["items","items2"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/rem", r#"{"remote_indices":[{"clusters":["loop"],"names":["items"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/role/runner", r#"{"run_as":["dls"]}"#),
@@ -3825,11 +3841,24 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
     assert_eq!(s, 200, "{}", k.to_json());
     let link_key = format!("ApiKey {}", k.get("encoded").and_then(Value::as_str).unwrap_or_default());
     let access = r#"{"cluster":"home","who":"user [a]","owner":"native:a","roles":[{"r0":{"cluster":[],"indices":[{"names":["items"],"privileges":["read"]}]}}]}"#;
-    for (m, path, body) in [
-        ("POST", "_terms_enum", r#"{"field":"tag"}"#),
-        ("POST", "_graph/explore", r#"{"query":{"match_all":{}},"controls":{"use_significance":false,"sample_size":100},"vertices":[{"field":"tag","min_doc_count":1,"shard_min_doc_count":1}]}"#),
-        ("GET", "_mvt/loc/0/0/0", ""),
-    ] {
+    let (s, k) = call(&c, "POST", "/_security/cross_cluster/api_key", r#"{"name":"wide","access":{"search":[{"names":["*"]}]}}"#, None).await;
+    assert_eq!(s, 200, "{}", k.to_json());
+    let wide_key = format!("ApiKey {}", k.get("encoded").and_then(Value::as_str).unwrap_or_default());
+    let wide = access.replace(r#""names":["items"]"#, r#""names":["*"]"#);
+    // The three requests that read a loopback as local names, each with its own action. (The
+    // tile asks for `tag`, so what a reader sees of the index is in its bytes.)
+    let as_local = [
+        ("POST", "_terms_enum", r#"{"field":"tag"}"#, "indices:data/read/xpack/termsenum/list"),
+        (
+            "POST",
+            "_graph/explore",
+            r#"{"query":{"match_all":{}},"controls":{"use_significance":false,"sample_size":100},"vertices":[{"field":"tag","min_doc_count":1,"shard_min_doc_count":1}]}"#,
+            "indices:data/read/xpack/graph/explore",
+        ),
+        ("POST", "_mvt/loc/0/0/0", r#"{"fields":["tag"]}"#, "indices:data/read/search"),
+    ];
+    let tags = |text: &str| ["t1", "t2", "t3", "t4", "o1"].map(|t| text.contains(t));
+    for (m, path, body, action) in as_local {
         for (reader, who) in [
             ("a reader", Sender::Auth(Some(basic("full")))),
             ("a role query", Sender::Auth(Some(basic("dls")))),
@@ -3844,8 +3873,13 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
                 // crosses none, and one pattern naming a link and the loopback at once is no
                 // expression of either: refused, with nothing of the index.
                 if path != "_graph/explore" && index == "loop:items,far:items" {
-                    let terms_right = path != "_terms_enum" || text.contains("t1") == (reader != "a role query");
-                    assert!(s == 200 && terms_right, "a loopback and a link that is skipped, {reader}, {index}/{path}: {s} {text}");
+                    // (A role query: no term, and a tile of its own two documents.)
+                    let expected = match (path, reader) {
+                        ("_terms_enum", "a role query") => [false; 5],
+                        (_, "a role query") => [true, true, false, false, false],
+                        _ => [true, true, true, true, false],
+                    };
+                    assert!(s == 200 && tags(&text) == expected, "a loopback and a link that is skipped, {reader}, {index}/{path}: {s} {text}");
                 } else {
                     assert!((400..500).contains(&s) && !text.contains("t1") && !text.contains(r#""count""#), "a loopback and a link, {reader}, {index}/{path}: {s} {text}");
                 }
@@ -3859,6 +3893,29 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
             let text = String::from_utf8_lossy(&r.body).into_owned();
             assert!(r.status == 403 && !text.contains("t1") && !text.contains(r#""count""#), "a linked cluster's request naming a loopback, {index}/{path}: {} {text}", r.status);
         }
+        // A link whose key and descriptor both grant every name (`*` would match the literal
+        // `loop:other`) names no loopback either: refused as the request it is, by its own
+        // action, not by a read it makes inside.
+        let mut req = EsRequest::json(m, &format!("/loop:other/{path}"), body.to_string());
+        req.headers.push(("Authorization".into(), wide_key.clone()));
+        req.headers.push(("x-roll-remote-access".into(), wide.clone()));
+        let r = search_es::handle(&c, req).await;
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(r.status == 403 && text.contains(&format!("action [{action}]")) && text.contains("loop:other") && !text.contains("o1"), "a linked cluster's request naming a loopback, every name granted, {path}: {} {text}", r.status);
+
+        // An alias pattern over the loopback and a remote that can't be reached (`lo*`: `loop`
+        // and `lonely`, which is skipped) names the loopback, as a search plans it: the
+        // local request, read and authorized as the local names. A role on the local names
+        // `lo*` is no role on `lo*:other`: the gate refuses it, on the index's own name.
+        for reader in ["full", "dls"] {
+            let who = Sender::Auth(Some(basic(reader)));
+            let (ls, local) = send(&c, m, &format!("/items/{path}"), body, &who).await;
+            let (rs, looped) = send(&c, m, &format!("/lo*:items/{path}"), body, &who).await;
+            let same = if path.starts_with("_mvt") { tags(&local) == tags(&looped) } else { settled(&local) == settled(&looped) };
+            assert!(ls == 200 && rs == 200 && same && (reader == "dls" || tags(&looped)[0]), "a pattern over the loopback and a skipped remote, {reader}, {path}: local {ls} {local}\n  through it {rs} {looped}");
+        }
+        let (s, text) = send(&c, m, &format!("/lo*:other/{path}"), body, &Sender::Auth(Some(basic("lo")))).await;
+        assert!(s == 403 && text.contains(&format!("action [{action}]")) && text.contains("on indices [other]") && !text.contains("o1"), "a role on local names over a loopback pattern, {path}: {s} {text}");
     }
 
     for (m, uri) in [("GET", "/loop:items/_field_caps?fields=tag"), ("GET", "/_resolve/index/loop:items"), ("GET", "/_resolve/index/loop:it*")] {
@@ -3898,8 +3955,66 @@ async fn a_loopback_remote_reads_exactly_as_the_local_request() {
 
     // `_terms_enum` over a link alone, by a reader with no privilege on that remote: the
     // remote is skipped, as a search skips it (no terms over no shards, as on 9.5.5).
+    // Nothing is sent there for it.
+    let sent = far.sent.lock().unwrap().len();
     let (s, text) = send(&c, "POST", "/far:items/_terms_enum", r#"{"field":"tag"}"#, &Sender::Auth(Some(basic("full")))).await;
     assert!(s == 200 && text.contains(r#""terms":[]"#) && text.contains(r#""total":0"#), "_terms_enum over a link, a reader without remote privileges: {s} {text}");
+    assert_eq!(far.sent.lock().unwrap().len(), sent, "a reader without remote privileges reached the link: {:?}", far.sent.lock().unwrap().last());
+
+    // The link answers. Its terms merge with the loopback's part in term order, a term of
+    // both listed once, over the shards of both.
+    let remfar = Sender::Auth(Some(basic("remfar")));
+    let listed = |text: &str| parse(text.as_bytes()).ok().flatten().and_then(|v| v.get("terms").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())).unwrap_or_default();
+    let last_leg = || far.sent.lock().unwrap().iter().rev().find(|(uri, _)| uri.contains("_terms_enum")).cloned().unwrap_or_default();
+    let legs = || far.sent.lock().unwrap().iter().filter(|(uri, _)| uri.contains("_terms_enum")).count();
+    *far.terms_enum.lock().unwrap() = Some((200, r#"{"_shards":{"total":1,"successful":1,"failed":0},"terms":["f1","t2"],"complete":true}"#.into()));
+    let (s, text) = send(&c, "POST", "/loop:items,far:items/_terms_enum", r#"{"field":"tag"}"#, &remfar).await;
+    assert!(s == 200 && listed(&text) == ["f1", "t1", "t2", "t3", "t4"] && text.contains(r#""total":2"#), "a loopback's terms and a link's, merged: {s} {text}");
+    assert!(last_leg().0.starts_with("/items/_terms_enum"), "the link's leg: {:?}", last_leg());
+    // An exclusion on the link is the link's, for a reader and a superuser alike.
+    for who in [&remfar, &Sender::Auth(None)] {
+        let (s, text) = send(&c, "POST", "/far:items,-far:secret/_terms_enum", r#"{"field":"tag"}"#, who).await;
+        assert!(s == 200 && listed(&text) == ["f1", "t2"] && last_leg().0.starts_with("/items,-secret/_terms_enum"), "an exclusion on a link: {s} {text} {:?}", last_leg());
+    }
+    // An exclusion of the whole link that nothing before it named, or that leaves nothing,
+    // is refused before anything is sent (Elasticsearch's 403 with no index named, the
+    // superuser's too); after an expression of the link it takes the link out.
+    let before = legs();
+    for who in [&remfar, &Sender::Auth(None)] {
+        for index in ["items,-far:*", "far:items,-far:*"] {
+            let (s, text) = send(&c, "POST", &format!("/{index}/_terms_enum"), r#"{"field":"tag"}"#, who).await;
+            assert!(s == 403 && text.contains("security_exception") && !text.contains("on indices") && !text.contains("t1"), "an exclusion of a whole link, {index}: {s} {text}");
+        }
+        let (s, text) = send(&c, "POST", "/items,far:items,-far:*/_terms_enum", r#"{"field":"tag"}"#, who).await;
+        assert!(s == 200 && listed(&text) == ["t1", "t2", "t3", "t4"] && text.contains(r#""total":1"#), "a link named and then excluded: {s} {text}");
+    }
+    assert_eq!(legs(), before, "a request that excluded the link sent it a leg");
+    // A browser key's five seconds go with every leg; another reader's timeout goes as written.
+    let key = r#"{"name":"page-far","metadata":{"roll_browser":{"limits":{"allow_scripts":true}}},"role_descriptors":{"roll_browser":{"indices":[{"names":["items"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}],"remote_indices":[{"clusters":["far"],"names":["items"],"privileges":["read"]}]}}}"#;
+    let (s, k) = call(&c, "POST", "/_security/api_key", key, None).await;
+    assert_eq!(s, 200, "{}", k.to_json());
+    let part = |f: &str| k.get(f).and_then(Value::as_str).unwrap_or_default().to_string();
+    let page = Sender::Auth(Some(format!("ApiKey {}", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", part("id"), part("api_key"))))));
+    for (who, sent) in [(&remfar, r#""timeout":"59s""#), (&page, r#""timeout":"5000ms""#)] {
+        let (s, text) = send(&c, "POST", "/far:items/_terms_enum", r#"{"field":"tag","timeout":"59s"}"#, who).await;
+        assert!(s == 200 && listed(&text) == ["f1", "t2"] && last_leg().1.contains(sent), "a leg's timeout, expected {sent}: {s} {text} {:?}", last_leg());
+    }
+    // A link that refuses its leg (one name of it the reader may not read there), and one
+    // that can't be reached, are left out and nothing says so, whatever `skip_unavailable`
+    // says: Elasticsearch 9.5.5's answer. The local part is read as it would be alone.
+    let refused = r#"{"error":{"root_cause":[{"type":"security_exception","reason":"action [indices:data/read/xpack/termsenum/list] is unauthorized on indices [secret]"}],"type":"security_exception","reason":"action [indices:data/read/xpack/termsenum/list] is unauthorized on indices [secret]"},"status":403}"#;
+    for skip in ["null", "false"] {
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", &format!(r#"{{"persistent":{{"cluster.remote.far.skip_unavailable":{skip}}}}}"#), None).await.0, 200);
+        for answer in [Some((403, refused.to_string())), None] {
+            *far.terms_enum.lock().unwrap() = answer.clone();
+            let (s, text) = send(&c, "POST", "/loop:items,far:items,far:secret/_terms_enum", r#"{"field":"tag"}"#, &remfar).await;
+            let whole = s == 200 && listed(&text) == ["t1", "t2", "t3", "t4"] && text.contains(r#""total":1,"successful":1,"failed":0"#) && text.contains(r#""complete":true"#);
+            assert!(whole, "a link left out, skip_unavailable {skip}, its answer {answer:?}: {s} {text}");
+            let (s, text) = send(&c, "POST", "/far:items,far:secret/_terms_enum", r#"{"field":"tag"}"#, &remfar).await;
+            assert!(s == 200 && text.contains(r#""terms":[]"#) && text.contains(r#""total":0"#), "only a link left out, skip_unavailable {skip}, its answer {answer:?}: {s} {text}");
+        }
+    }
+    assert_eq!(call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"cluster.remote.far.skip_unavailable":null}}"#, None).await.0, 200);
 
     // A request the gate refuses is refused by the gate, whatever its expressions would plan
     // to: no list of the cluster's remotes, and the same answer for an alias that exists and
