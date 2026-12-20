@@ -272,6 +272,88 @@ Seq Scan on public.a352dr a
                 Index Cond: ((b.dd)::integer > (a.d0)::integer)
 -- EXPLAIN
 
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT a.x FROM a352dr a JOIN a352dr b ON a.dd + 0 = b.x WHERE a.x < 50 AND b.x < 50
+QUERY PLAN:text
+Merge Join
+  Output: a.x
+  Merge Cond: ((((a.dd)::integer + 0)) = b.x)
+  ->  Sort
+        Output: a.x, a.dd, (((a.dd)::integer + 0))
+        Sort Key: (((a.dd)::integer + 0))
+        ->  Seq Scan on public.a352dr a
+              Output: a.x, a.dd, ((a.dd)::integer + 0)
+              Filter: (a.x < 50)
+  ->  Sort
+        Output: b.x
+        Sort Key: b.x
+        ->  Seq Scan on public.a352dr b
+              Output: b.x
+              Filter: (b.x < 50)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT a.x FROM a352dr a JOIN a352dr b ON a.dd = b.x WHERE a.x < 50 AND b.x < 50
+QUERY PLAN:text
+Merge Join
+  Output: a.x
+  Merge Cond: ((a.dd)::integer = b.x)
+  ->  Sort
+        Output: a.x, a.dd
+        Sort Key: a.dd
+        ->  Seq Scan on public.a352dr a
+              Output: a.x, a.dd
+              Filter: (a.x < 50)
+  ->  Sort
+        Output: b.x
+        Sort Key: b.x
+        ->  Seq Scan on public.a352dr b
+              Output: b.x
+              Filter: (b.x < 50)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd + 1, count(*) FROM a352dr GROUP BY dd + 1 ORDER BY dd + 1
+QUERY PLAN:text
+GroupAggregate
+  Output: (((dd)::integer + 1)), count(*)
+  Group Key: (((a352dr.dd)::integer + 1))
+  ->  Sort
+        Output: (((dd)::integer + 1))
+        Sort Key: (((a352dr.dd)::integer + 1))
+        ->  Seq Scan on public.a352dr
+              Output: ((dd)::integer + 1)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT DISTINCT d0 * 2 FROM a352dr
+QUERY PLAN:text
+Unique
+  Output: (((d0)::integer * 2))
+  ->  Sort
+        Output: (((d0)::integer * 2))
+        Sort Key: (((a352dr.d0)::integer * 2))
+        ->  Seq Scan on public.a352dr
+              Output: ((d0)::integer * 2)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT dd, x FROM a352dr ORDER BY dd + 1, x
+QUERY PLAN:text
+Sort
+  Output: dd, x, (((dd)::integer + 1))
+  Sort Key: (((a352dr.dd)::integer + 1)), a352dr.x
+  ->  Seq Scan on public.a352dr
+        Output: dd, x, ((dd)::integer + 1)
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_hashagg
+-- RESET
+
 > DROP VIEW a352dr_v
 -- DROP VIEW
 
