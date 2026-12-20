@@ -188,6 +188,18 @@ impl Remote {
     }
 }
 
+/// The alias the linking cluster reaches this one by, on a linked cluster's request: what its
+/// remote-access header says (the authenticated channel only; `None` for any other request,
+/// for a linking cluster that names none, and for a name that could not be an alias). It
+/// decides how the request's own `_index` reads on this cluster's shards, nothing else.
+pub fn reached_as(ctx: &Ctx) -> Option<std::sync::Arc<str>> {
+    let access = ctx.request.header(REMOTE_ACCESS_HEADER).filter(|a| a.len() <= MAX_REMOTE_ACCESS)?;
+    let access = crate::json::parse(access.as_bytes()).ok().flatten()?;
+    let alias = access.get("alias").and_then(Value::as_str)?;
+    let plain = !alias.is_empty() && alias.len() <= 255 && alias.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    plain.then(|| std::sync::Arc::from(alias))
+}
+
 /// Whether remote `r` is a link of `cluster` (its address names a roll search cluster).
 pub fn is_link(cluster: &crate::cluster::Cluster, r: &Remote) -> bool {
     cluster.config.links.as_deref().is_some_and(|l| r.link(l).is_some())
@@ -324,7 +336,8 @@ pub fn request(ctx: &Ctx, alias: &str, method: &str, uri: &str, body: Option<Val
         }
     };
     let owner = crate::search::contexts::owner_of(ctx);
-    let mut access = obj! { "cluster" => ctx.cluster.name.clone(), "who" => who, "owner" => owner };
+    // (`alias`: what this cluster calls the remote, for the remote's reading of `_index`.)
+    let mut access = obj! { "cluster" => ctx.cluster.name.clone(), "who" => who, "owner" => owner, "alias" => alias };
     if let Some(m) = access.as_object_mut() {
         match ctx.cluster.dialect {
             // The user, as OpenSearch's coordinating cluster sends it: the remote maps it.

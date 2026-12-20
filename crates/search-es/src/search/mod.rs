@@ -105,6 +105,11 @@ pub struct SearchRequest {
     /// A linked cluster's part of a cross-cluster search: the aggregations stop at a partial
     /// reduce ([`SearchOutcome::partial_aggs`]) for the coordinating cluster's final one.
     pub partial_aggs: bool,
+    /// The alias a linked cluster reaches this one by, when the request is its part of a
+    /// cross-cluster search ([`crate::remote::links::reached_as`]): the request's own `_index`
+    /// reads `alias:index` on these shards, as on an Elasticsearch remote's. Its shards are
+    /// stamped with it ([`Target::remote`]); what it never changes is in [`Target`]'s docs.
+    pub reached_as: Option<Arc<str>>,
 }
 
 impl SearchRequest {
@@ -417,6 +422,7 @@ pub fn parse_request(ctx: &Ctx, body: Option<&Value>, raw: Option<&[u8]>) -> EsR
         now_ms: ctx.now_ms,
         slowlog: crate::slowlog::Origin::of(&ctx.request.body, raw, ctx.request.header("x-opaque-id")),
         partial_aggs: false,
+        reached_as: crate::remote::links::reached_as(ctx),
     })
 }
 
@@ -667,7 +673,7 @@ pub fn shard_targets(cluster: &Cluster, st: &ClusterState, req: &SearchRequest) 
         }
         let boost = boosts.iter().find(|(names, _)| names.iter().any(|n| *n == idx.name)).map(|(_, b)| *b).unwrap_or(1.0);
         for i in ids {
-            out.push(Target::local(idx.clone(), engine.clone(), engine.shard(i).clone(), filter.clone(), boost, None, req.security.clone()));
+            out.push(Target::local(idx.clone(), engine.clone(), engine.shard(i).clone(), filter.clone(), boost, None, req.security.clone()).reached_as(req.reached_as.clone()));
         }
     }
     Ok(out)
@@ -3956,6 +3962,7 @@ fn lookup_fields_of_hit(cluster: &Cluster, src: &SearchSource, table: &Arc<crate
             let req = SearchRequest {
                 slowlog: Default::default(),
                 partial_aggs: false,
+                reached_as: None,
                 indices: vec![target_index.clone()],
                 opts: IndicesOptions::STRICT_EXPAND_OPEN,
                 source: SearchSource::parse(&body, None)?,

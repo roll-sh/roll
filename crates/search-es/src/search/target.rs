@@ -32,13 +32,28 @@ pub struct Target {
     /// [`loopback_targets`] sets it, after the loopback's expressions are authorized: a shard read
     /// through a loopback is never one its reader wasn't checked for.
     cluster: Option<Arc<str>>,
+    /// The alias a linked cluster reaches this shard by ([`SearchRequest::reached_as`]): the
+    /// request's own `_index` (its queries, sorts, aggregation keys, scripts, and an alias's
+    /// filter, as on an Elasticsearch remote's shard) reads `alias:index` here. Matching
+    /// only. The index is shown by its own name (the linking cluster adds its alias to what
+    /// it prints), nothing is authorized by it, and a restriction that reads `_index` (a
+    /// role's query, the link's key's, a bounding alias's filter) is built without it
+    /// ([`query::QueryCtx::for_security`]): the alias is the linking cluster's word, and its
+    /// word never moves a bound.
+    seen_as: Option<Arc<str>>,
 }
 
 impl Target {
     /// A local shard (never a loopback's: [`loopback_targets`] makes those).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn local(idx: Arc<IndexMeta>, engine: Arc<IndexEngine>, shard: Arc<ShardEngine>, filter: query::DocFilter, boost: f32, searcher: Option<Searcher>, security: Option<crate::xpack::security::dls::ReadSecurity>) -> Target {
-        Target { idx, engine, shard, filter, boost, searcher, security, cluster: None }
+        Target { idx, engine, shard, filter, boost, searcher, security, cluster: None, seen_as: None }
+    }
+
+    /// This shard as a linked cluster's request reaches it ([`Target::seen_as`]).
+    pub(super) fn reached_as(mut self, alias: Option<Arc<str>>) -> Target {
+        self.seen_as = alias;
+        self
     }
 
     /// The alias of the loopback remote the shard is read through (`None`: a local shard).
@@ -46,9 +61,10 @@ impl Target {
         self.cluster.as_deref()
     }
 
-    /// The loopback remote the shard is read through (`None`: a local shard).
+    /// The remote the request's own `_index` reads this shard as: the loopback it is read
+    /// through, or the alias a linked cluster reaches it by (`None`: a local shard).
     pub fn remote(&self) -> Option<Arc<str>> {
-        self.cluster.clone()
+        self.cluster.clone().or_else(|| self.seen_as.clone())
     }
 
     /// The index as responses name it: `alias:index` for a loopback remote's shard.

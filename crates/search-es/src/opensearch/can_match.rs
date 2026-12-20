@@ -297,6 +297,7 @@ mod tests {
         SearchRequest {
             slowlog: Default::default(),
             partial_aggs: false,
+            reached_as: None,
             indices: Vec::new(),
             opts: crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN_FORBID_CLOSED,
             source,

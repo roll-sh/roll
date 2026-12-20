@@ -268,6 +268,7 @@ fn enumerate(
     let req = crate::search::SearchRequest {
         slowlog: Default::default(),
         partial_aggs: false,
+        reached_as: None,
         indices: crate::meta::resolve::split_expressions(targets),
         opts: crate::meta::resolve::IndicesOptions { ignore_unavailable: true, ..crate::meta::resolve::IndicesOptions::STRICT_EXPAND_OPEN_FORBID_CLOSED },
         source: crate::search_source::SearchSource::default(),
@@ -416,6 +417,11 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let after = body.get("search_after").map(Value::to_es_string);
     let index = ctx.path_param("index").unwrap_or("_all").to_string();
     let shards = |total: i64| obj! { "total" => total, "successful" => total, "failed" => 0 };
+    // The field's type, over every cluster the request names (`_field_caps` crosses the links).
+    // First: a request that fails here has sent no remote work whose answer would be dropped.
+    let caps_uri = format!("/{}/_field_caps?fields={}&include_unmapped=false", enc(&index), enc(&field));
+    let caps = internal::call(ctx.cluster, "GET", &caps_uri, None).await?;
+    let ty = caps.pointer(&["fields", field.as_str()]).and_then(Value::as_object).and_then(|m| m.keys().next().cloned());
     // Expressions that name linked remote clusters are enumerated there, each by its own
     // `_terms_enum` with this request's body: the remote authorizes
     // `indices:data/read/xpack/termsenum/list` under the link's ceiling (its key's access and
@@ -440,10 +446,6 @@ pub async fn terms_enum(ctx: &Ctx<'_>) -> EsResult<Reply> {
         Some(s) => s.local.join(","),
         None => index.clone(),
     };
-    // The field's type, over every cluster the request names (`_field_caps` crosses the links).
-    let caps_uri = format!("/{}/_field_caps?fields={}&include_unmapped=false", enc(&index), enc(&field));
-    let caps = internal::call(ctx.cluster, "GET", &caps_uri, None).await?;
-    let ty = caps.pointer(&["fields", field.as_str()]).and_then(Value::as_object).and_then(|m| m.keys().next().cloned());
     let started = std::time::Instant::now();
     let clock = Clock::new(started + std::time::Duration::from_millis(timeout_ms.max(0) as u64));
     let m = Matcher { prefix: &prefix, ci, after_text: after.as_deref(), after: None, size: size as usize, clock: &clock };
