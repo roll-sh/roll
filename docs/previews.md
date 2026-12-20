@@ -9239,7 +9239,9 @@ needs the operator's stack update, and until then nothing changes ("Roll-only eg
 fleet").
 
 1. **Branch, pull request and commit variables**: `ROLL_BRANCH`, `ROLL_PULL_REQUEST` and
-   `ROLL_GIT_SHA` at build and start (Vercel's system environment variables).
+   `ROLL_GIT_SHA` at build and start (Vercel's system environment variables). Started and parked
+   at the 2026-12-20 wind-down: `feat/roll-previews-git-variables` (untested, not gated; a shared
+   build keeps only `ROLL_GIT_SHA`).
 2. **Setup jobs that hand values back**: `seed` writes `KEY=VALUE` to `$ROLL_PREVIEW_ENV`, kept as
    the preview's own sealed variables and given to `teardown` (Signadot's resource plugins).
 3. **A per-preview generated secret**: `env = { X = { generate = true } }`, derived from the store
