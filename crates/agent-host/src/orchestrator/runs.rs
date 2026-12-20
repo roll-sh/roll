@@ -227,10 +227,11 @@ impl Host {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Fail::Invalid("the message is empty".into()));
         }
-        // A bot turn's words go only to its own threads: never into another turn's (one that may
-        // run in full_access, or a lowered one's: docs/code/bots.md, "Its own sandbox").
-        self.own_turn(thread, bot_turn)?;
         let mut rt = self.lock(thread).await?;
+        // A bot turn's words go only to its own threads: never into another turn's (one that may
+        // run in full_access, or a lowered one's: docs/code/bots.md, "Its own sandbox"). Under the
+        // lock that sends them.
+        Self::own_turn(&rt.private, bot_turn)?;
         // A message brings the thread back: off the settled shelf, out of its snooze (T3).
         let inbox = &mut rt.thread.inbox;
         if inbox.settle.is_some() || inbox.snooze.is_some() {
@@ -277,8 +278,9 @@ impl Host {
     }
 
     /// T3's `queued-run.edit`: new text, and new files when `attachments` is set.
-    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>) -> Res<Reply> {
+    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>, bot_turn: Option<&str>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let i = Self::queued_at(&rt, message)?;
         if let Some(files) = &attachments {
             attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
@@ -296,8 +298,9 @@ impl Host {
     }
 
     /// T3's `queued-run.reorder`: in front of `before`, or last.
-    pub(crate) async fn message_reorder(&self, thread: &ThreadId, message: &str, before: Option<&str>) -> Res<Reply> {
+    pub(crate) async fn message_reorder(&self, thread: &ThreadId, message: &str, before: Option<&str>, bot_turn: Option<&str>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let from = Self::queued_at(&rt, message)?;
         if let Some(before) = before {
             Self::queued_at(&rt, before)?;
@@ -318,8 +321,9 @@ impl Host {
     /// T3's "Send now": a queued message steers the active run (`promote-to-steer`), or starts
     /// the next run on a thread whose queue is held (`queued-run.start`; the rest drains after
     /// it). A compaction can't be steered, so the message keeps its place.
-    pub(crate) async fn message_promote(&self, thread: &ThreadId, message: &str) -> Res<Reply> {
+    pub(crate) async fn message_promote(&self, thread: &ThreadId, message: &str, bot_turn: Option<&str>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let i = Self::queued_at(&rt, message)?;
         if rt.active.as_ref().is_some_and(|a| a.compacting) {
             return Err(Fail::Conflict("the conversation is being compacted; the message goes once that's done".into()));
@@ -647,10 +651,14 @@ impl Host {
         if let Some(live) = rt.live.take() {
             rt.generation += 1;
             // A stop its provider owes still: asked once more, and kept if it doesn't say so.
-            if rt.private.unresolved_stop && live.session.stop().await.is_ok() {
-                rt.private.unresolved_stop = false;
+            if rt.private.unresolved_stop.is_some() {
+                // Asked once more; what it still owes is kept for the provider to answer for.
+                rt.private.unresolved_stop = match live.session.stop().await {
+                    Ok(()) => None,
+                    Err(_) => Some(live.session.owed()),
+                };
                 if let Err(e) = self.save_private(rt) {
-                    tracing::warn!("keeping that a session stopped: {e:?}");
+                    tracing::warn!("keeping whether a session stopped: {e:?}");
                 }
             }
             live.session.close().await;
@@ -1272,12 +1280,15 @@ impl Host {
     /// turn starts a session with the thread's modes.
     pub(crate) async fn lower_running(&self, rt: &mut Rt) -> Res<()> {
         let (runtime, interaction) = (rt.thread.runtime_mode, rt.thread.interaction_mode);
-        let unresolved = rt.private.unresolved_stop;
-        // A stop its provider never confirmed, and its session gone meanwhile: a session on the
-        // same conversation (under the lower mode) asks the provider again.
-        if unresolved && rt.live.is_none() {
-            self.ensure_session(rt).await?;
-            return self.stop_live(rt).await;
+        let unresolved = rt.private.unresolved_stop.is_some();
+        // A stop its provider never confirmed, and its session gone meanwhile: the provider itself
+        // is asked about what it owed (never a session made since: it knows nothing of the old turn).
+        if let (Some(owed), None) = (rt.private.unresolved_stop.clone(), rt.live.as_ref()) {
+            let provider = self.provider(&rt.thread.provider)?;
+            provider.confirm_stopped(&owed).await.map_err(|e| Fail::Provider(format!("the provider couldn't say its turn stopped: {e:#}")))?;
+            rt.private.unresolved_stop = None;
+            self.save_private(rt)?;
+            return Ok(());
         }
         let Some(live) = rt.live.as_mut() else { return Ok(()) };
         if !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
@@ -1374,17 +1385,14 @@ impl Host {
     async fn stop_live(&self, rt: &mut Rt) -> Res<()> {
         let Some(session) = rt.live.as_ref().map(|l| l.session.clone()) else { return Ok(()) };
         if let Err(e) = session.stop().await {
-            // Kept, durably, until the provider says it stopped.
-            if !rt.private.unresolved_stop {
-                rt.private.unresolved_stop = true;
-                self.save_private(rt)?;
-            }
+            // Kept, durably, until the provider says it stopped: what it still owes.
+            rt.private.unresolved_stop = Some(session.owed());
+            self.save_private(rt)?;
             return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
         }
         rt.live = None;
         rt.generation += 1;
-        if rt.private.unresolved_stop {
-            rt.private.unresolved_stop = false;
+        if rt.private.unresolved_stop.take().is_some() {
             self.save_private(rt)?;
         }
         Ok(())

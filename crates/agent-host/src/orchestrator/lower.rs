@@ -52,11 +52,11 @@ impl Host {
 
     /// A roll bot's turn's words go only to its own threads (`message.*`'s `bot_turn`, the relay's):
     /// never into another turn's thread, or one that's no turn's.
-    pub(crate) fn own_turn(&self, thread: &ThreadId, bot_turn: Option<&str>) -> Res<()> {
+    /// Read from the thread's own state under its lock, by the command that changes it.
+    pub(crate) fn own_turn(private: &Private, bot_turn: Option<&str>) -> Res<()> {
         let Some(turn) = bot_turn else { return Ok(()) };
-        let theirs = self.store.thread_state::<Private>(thread)?.and_then(|p| p.bot_turn);
-        if theirs.as_deref() != Some(turn) {
-            return Err(Fail::Invalid("a bot's turn sends messages and settings only to its own threads".into()));
+        if private.bot_turn.as_deref() != Some(turn) {
+            return Err(Fail::Invalid("a bot's turn works only in its own threads".into()));
         }
         Ok(())
     }
@@ -86,7 +86,7 @@ impl Host {
             self.hold_lowered(&mut rt)?;
             self.lower_running(&mut rt).await?;
             // A session whose stop its provider never confirmed: no Ok until it does.
-            if rt.private.unresolved_stop {
+            if rt.private.unresolved_stop.is_some() {
                 return Err(Fail::Provider("a session of the turn hasn't said it stopped yet".into()));
             }
             drop(rt);

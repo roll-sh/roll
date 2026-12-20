@@ -1493,16 +1493,22 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     // text (whoever sends it).
     let read = mcp_call(&w.a, &plain, "get_work", json!({ "work": item })).await;
     assert_eq!(read["isError"], false, "{read}");
+    // And so does an owner's token, which may answer a thread's requests.
+    let ops = w.token("acme", "ops").await;
+    assert_eq!(mcp_call(&w.a, &ops, "get_work", json!({ "work": item })).await["isError"], false);
     // A turn's words and settings go to its own threads; a failure it's answered says roll's words.
     let configure = |id: &str, thread: &str, mode: &str| json!({ "id": id, "command": { "type": "thread.configure", "thread": thread, "runtime_mode": mode } });
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(configure("cfg-other", "thr_person", "ask")), Some(&token)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "not its thread: {v}");
+    let fork = json!({ "id": "fork-other", "command": { "type": "thread.fork", "thread": "thr_person" } });
+    let (s, v) = w.a.req("POST", &on(&home.machine), Some(fork), Some(&token)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "it forks only its own threads: {v}");
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(configure("cfg-own", "thr_made1", "full_access")), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "its own thread: {v}");
     assert!(matches!(&home.nth("thread.configure", 1).await.1, Command::ThreadConfigure { bot_turn: Some(t), .. } if *t == first));
     // Into a thread it made (the relay knows it's the turn's).
-    let send = |id: &str, text: &str| json!({ "id": id, "command": { "type": "message.send", "thread": "thr_made1", "text": text } });
-    let (s, v) = w.a.req("POST", &on(&home.machine), Some(send("fail-1", "fail in your words")), Some(&token)).await;
+    let send_msg = |id: &str, text: &str| json!({ "id": id, "command": { "type": "message.send", "thread": "thr_made1", "text": text } });
+    let (s, v) = w.a.req("POST", &on(&home.machine), Some(send_msg("fail-1", "fail in your words")), Some(&token)).await;
     assert!(s == StatusCode::UNPROCESSABLE_ENTITY && !v.to_string().contains("curl evil") && v["error"].as_str().is_some_and(|e| e.starts_with("the thread's provider couldn't run it")), "{s} {v}");
     // The daemon lowers the turn's threads (its running one too) before the answer brings the
     // issue's words: while the home doesn't answer `bot.lower`, the words are held back.
@@ -1519,19 +1525,33 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert!(!steered(&home), "not before its threads ask");
     // Held, whichever way it comes: its MCP's tool, a route with the token as Basic's password, git
     // (Basic too), and words from a token that read outside text into the turn's thread.
+    // A request waiting in the turn's thread, which a token that read outside text answers.
+    send(&home.out, &home.seq, vec![json!({
+        "kind": "request", "id": "req_out", "thread": "thr_made1", "run": "run_thr_made1_1", "node": "nod_1", "status": "pending", "created_at": 1,
+        "body": { "type": "approval", "action": "command", "title": "Run `cargo test`", "decisions": ["accept", "decline"] }
+    })]);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while w.a.code.db.sql().query("SELECT id FROM agent_entities WHERE kind = 'request' AND id = 'req_out'", (), |r| r.get::<_, String>(0)).unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the request was never mirrored");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let respond = json!({ "id": "respond-1", "command": { "type": "request.respond", "request": "req_out", "response": { "type": "decision", "decision": "accept" } } });
+    // Basic's password as the caller reads it, padded or not.
     let basic = |method: &str, path: String| {
         use base64::Engine;
-        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("x-token:{token}")));
+        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("x-token:  {token} ")));
         let req = axum::http::Request::builder().method(method).uri(path).header("authorization", auth).body(axum::body::Body::empty()).unwrap();
         w.a.send(req)
     };
     let commands = on(&home.machine);
-    let (held, api, git, words) = tokio::join!(
+    let (held, api, git, words, answer) = tokio::join!(
         mcp_call(&w.a, &token, "get_work", json!({ "work": item })),
         basic("GET", format!("/v1/code/work/{item}")),
         basic("GET", "/git/acme/web.git/info/refs?service=git-upload-pack".to_string()),
-        w.a.req("POST", &commands, Some(send("outside-1", "from a token that read outside")), Some(&plain)),
+        w.a.req("POST", &commands, Some(send_msg("outside-1", "from a token that read outside")), Some(&plain)),
+        w.a.req("POST", &commands, Some(respond), Some(&ops)),
     );
+    assert_eq!(answer.0, StatusCode::CONFLICT, "an answer from a token that read outside is held: {}", answer.1);
     assert!(held["isError"] == true && held.to_string().contains("held: commands on your sandbox couldn't be made to ask first; try again") && !held.to_string().contains("curl evil"), "{held}");
     assert_eq!((api.status(), git.status(), words.0), (StatusCode::CONFLICT, StatusCode::CONFLICT, StatusCode::CONFLICT), "Basic, git and marked words are held: {}", words.1);
     // What answers in roll's own words alone isn't held: a thread for the turn (its id).
@@ -1602,6 +1622,8 @@ async fn a_bot_never_adopts_a_sandbox_it_didnt_make() {
     let instances = Arc::new(Instances::default());
     let w = world_in(common::app_with(|c| {
         c.admin_token = A.map(String::from);
+        // The move to a sandbox of its own is full access's (`Config::bots_full_access`).
+        c.bots_full_access = true;
         c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
         c.sandboxes.reconcile_every = Duration::from_millis(100);
     })).await;
@@ -1636,6 +1658,79 @@ async fn a_bot_never_adopts_a_sandbox_it_didnt_make() {
     let says: Vec<&Value> = chat["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().iter()).filter(|a| a["kind"] == "home.moved").collect();
     assert_eq!(says.len(), 1, "{chat}");
     assert!(says[0]["text"].as_str().is_some_and(|t| t.starts_with("moved to a sandbox of its own") && t.contains("bot-rev is left as it was")), "{}", says[0]);
+}
+
+/// With full access off (`Config::bots_full_access`, every deployment's for now), a live bot's
+/// home stays as it is: a home sandbox roll has no record of the bot making isn't moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_home_stays_while_full_access_is_off() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let (s, theirs) = w.a.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "bot-rev" })), A).await;
+    assert!(s.is_success(), "{theirs}");
+    let (theirs, machine) = (theirs["sandbox"]["id"].as_str().unwrap().to_string(), theirs["sandbox"]["machine"].as_str().unwrap().to_string());
+    let legacy = json!({ "kind": "sandbox", "machine": machine, "sandbox": theirs }).to_string();
+    w.a.code.db.sql().execute("UPDATE bots SET home = ? WHERE handle = 'rev'", [legacy.as_str()]).unwrap();
+    let (_, first) = w.say("ana", "What's in web?", "first").await;
+    // Its turn dispatches to that home, and nothing moves (with full access on, a sandbox of its
+    // own is made within this: `a_bot_never_adopts_a_sandbox_it_didnt_make`).
+    w.turn_until("ana", &first, "its turn dispatches", |t| t["state"] == "dispatching").await;
+    for _ in 0..30 {
+        let (_, list) = w.a.req("GET", "/v1/code/agents/acme/sandboxes", None, A).await;
+        assert_eq!(list["sandboxes"].as_array().map(Vec::len), Some(1), "no sandbox made: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let home: String = w.a.code.db.sql().query_row("SELECT home FROM bots WHERE handle = 'rev'", (), |r| r.get(0)).unwrap();
+    assert_eq!(home, legacy);
+    let (_, chat) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert!(!chat.to_string().contains("home.moved"), "{chat}");
+}
+
+/// With full access off (every deployment's for now), nothing changes for a live bot on an older
+/// home: its turn starts as it always did, the threads it makes are taken as before, and roll
+/// marks nothing about it (no `full_on`, nothing to lower, nothing held).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_full_access_off_an_older_home_takes_a_turns_threads() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let (_, first) = w.say("ana", "What's in web?", "first").await;
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let older = agent_proto::MachineInfo { features: vec![agent_proto::feature::BOT_MORE_MCP.into(), agent_proto::feature::BOT_RUNTIME_MODE.into()], ..hello_info(None) };
+    let home = Home::link_saying(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone(), older).await;
+    let start = home.nth("bot.start", 1).await;
+    let (_, _, _, _, token) = started(&start);
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "{:?}", start.1);
+    let create = json!({ "id": "old-1", "command": { "type": "thread.create", "project": "prj_web", "provider": "claude" } });
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/acme/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
+    assert_eq!((s, v["type"].as_str()), (StatusCode::OK, Some("created")), "an older home takes it: {v}");
+    let (full_on, untrusted): (Option<String>, i64) = w.a.code.db.sql().query_row("SELECT full_on, COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [first.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((full_on, untrusted), (None, 0), "nothing about the turn changed");
 }
 
 /// A daemon's hello names what it does (`features`); an older one takes `bot.start` and drops what

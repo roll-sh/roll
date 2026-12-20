@@ -1121,6 +1121,13 @@ async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
     let lower = || Command::BotLower { turn: "btn_2".into() };
     assert!(matches!(w.run(lower()).await, Reply::Error(_)), "no Ok while a session of the turn hasn't stopped");
     assert!(!live.calls().contains(&Call::Close), "the session stays, unresolved");
-    assert_eq!(w.run(lower()).await, Reply::Ok);
+    // Its session goes (the thread archived) without its stop confirmed: the provider itself is
+    // asked again, never a session made since, and no Ok comes before it answers.
+    codex.fail_stops(2);
+    assert_eq!(w.run(Command::ThreadArchive { thread: quiet.clone() }).await, Reply::Ok);
     assert!(live.calls().contains(&Call::Close));
+    let made = codex.sessions().len();
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "the provider hasn't said it stopped");
+    assert_eq!(w.run(lower()).await, Reply::Ok);
+    assert_eq!(codex.sessions().len(), made, "no session was made to ask");
 }

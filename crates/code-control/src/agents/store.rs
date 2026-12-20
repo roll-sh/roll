@@ -785,6 +785,13 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                      cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to",
                     params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
                 )?;
+                // An agent delegated to, or a fork, is its root's bot turn's too (`bots::lower::turn_of`).
+                if let Entity::Thread(t) = &entity
+                    && let Some(l) = &t.lineage
+                    && l.root != t.id
+                {
+                    crate::bots::lower::follows_root(c, t.id.as_str(), l.root.as_str())?;
+                }
                 if let Some(gone) = removed_repo
                     && !project_repos(c, machine_id)?.contains(&gone)
                 {

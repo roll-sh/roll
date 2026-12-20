@@ -225,8 +225,9 @@ pub(crate) struct Private {
     /// Its session was to stop for certain (`bot.lower`) and its provider hasn't said its turn
     /// (and every agent of it) stopped: kept until it does ([`Host::lower_running`] asks again),
     /// and `bot.lower` never answers Ok while a thread of the turn has it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) unresolved_stop: bool,
+    /// What it still owes ([`crate::provider::Session::owed`]), asked of the provider itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unresolved_stop: Option<Vec<String>>,
 }
 
 /// What an agent a bot started keeps from the bot: how its provider runs, never a token.
@@ -739,8 +740,7 @@ impl Host {
                 self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
-                self.own_turn(&thread, bot_turn.as_deref())?;
-                self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
+                self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn.as_deref()).await
             }
             Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn).await,
             Command::BotLower { turn } => self.bot_lower(&turn).await,
@@ -762,16 +762,13 @@ impl Host {
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
             Command::MessageEdit { thread, message, text, attachments, bot_turn } => {
-                self.own_turn(&thread, bot_turn.as_deref())?;
-                self.message_edit(&thread, &message, text, attachments).await
+                self.message_edit(&thread, &message, text, attachments, bot_turn.as_deref()).await
             }
             Command::MessageReorder { thread, message, before, bot_turn } => {
-                self.own_turn(&thread, bot_turn.as_deref())?;
-                self.message_reorder(&thread, &message, before.as_deref()).await
+                self.message_reorder(&thread, &message, before.as_deref(), bot_turn.as_deref()).await
             }
             Command::MessagePromote { thread, message, bot_turn } => {
-                self.own_turn(&thread, bot_turn.as_deref())?;
-                self.message_promote(&thread, &message).await
+                self.message_promote(&thread, &message, bot_turn.as_deref()).await
             }
             Command::RunInterrupt { thread, run } => {
                 // A person's Stop still tries to stop every child even if the parent is gone.

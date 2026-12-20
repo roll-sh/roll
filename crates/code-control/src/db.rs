@@ -982,7 +982,6 @@ impl Db {
         // Who made a bot's sandbox, for homes made before that was recorded ("Its own sandbox").
         // Turns running when roll began to lower turns: each is lowered like any other before it's
         // served what isn't roll's own words (crate::bots::lower), on the machine it runs on.
-        sql.migrate("bot_turns_running_full_on", crate::bots::lower::legacy_turns)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

@@ -1215,6 +1215,11 @@ async fn a_stop_that_cant_see_a_sent_prompt_end_fails() {
         answer("session.prompt", json!({ "data": { "id": "msg_first" } })),
         expect("session.interrupt", json!({ "sessionID": "ses_1" })),
         answer("session.interrupt", json!({ "interrupted": false })),
+        // Asked again later, of the server itself: running still, then nothing.
+        expect("session.interrupt", json!({ "sessionID": "ses_1" })),
+        answer("session.interrupt", json!({ "interrupted": true })),
+        expect("session.interrupt", json!({ "sessionID": "ses_1" })),
+        answer("session.interrupt", json!({ "interrupted": false })),
         exit_ok(),
     ]);
     let transcript = synthetic(dir.path(), "unstarted", &entries);
@@ -1224,5 +1229,11 @@ async fn a_stop_that_cant_see_a_sent_prompt_end_fails() {
     h.session.send(TurnInput { text: "first".into(), attachments: Vec::new() }).await.unwrap();
     assert!(h.session.stop().await.is_err(), "it can't be sure the prompt won't run");
     assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 1);
+    // What it owes is asked of the server itself (as after its session went): Ok only once the
+    // server says the session runs nothing.
+    let owed = h.session.owed();
+    assert_eq!(owed, ["ses_1"]);
+    h.provider.confirm_stopped(&owed).await.expect("the server said it runs nothing");
+    assert_eq!(sent(&ops(&h.log()), "session.interrupt").len(), 3);
     h.finish().await;
 }

@@ -83,6 +83,12 @@ pub struct Lease {
 }
 
 impl Pool {
+    /// The servers running now (a stop asked again: [`super::session::confirm_quiet`]).
+    pub fn live(&self) -> Vec<Arc<Server>> {
+        let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
+        slots.iter().filter_map(|s| s.state.lock().unwrap().server.clone().filter(|s| s.alive())).collect()
+    }
+
     pub async fn acquire(&self, spec: Spec) -> anyhow::Result<Lease> {
         let slot = self.slots.lock().unwrap().entry(spec.clone()).or_default().clone();
         let _starting = slot.starting.lock().await;

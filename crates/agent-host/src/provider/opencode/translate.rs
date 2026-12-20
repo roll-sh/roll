@@ -147,6 +147,15 @@ impl Translator {
         self.busy.is_empty() && self.turn.is_none()
     }
 
+    /// Every OpenCode session a stop of this one has to see stopped: its own, every agent its turn
+    /// started, and any with an execution running.
+    pub fn owed(&self) -> Vec<String> {
+        let mut out: Vec<String> = std::iter::once(self.root.clone()).chain(self.busy.iter().cloned()).chain(self.turn.iter().flat_map(|t| t.children.keys().cloned())).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// An execution is running in the turn's own session.
     pub fn busy(&self) -> bool {
         self.busy.contains(&self.root)

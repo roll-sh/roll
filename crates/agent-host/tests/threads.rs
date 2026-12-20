@@ -1663,8 +1663,10 @@ async fn a_bots_turn_messages_only_its_own_threads() {
             interaction_mode: None,
             bot_turn: turn(),
         };
-        for c in [edit, promote, reorder, configure] {
-            assert!(matches!(w.run(c).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, ref message }) if message.contains("only to its own threads")), "{other}");
+        // Nor fork it.
+        let fork = Command::ThreadFork { thread: other.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: turn() };
+        for c in [edit, promote, reorder, configure, fork] {
+            assert!(matches!(w.run(c).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, ref message }) if message.contains("only in its own threads")), "{other}");
         }
     }
 }

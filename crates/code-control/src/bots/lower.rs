@@ -31,18 +31,6 @@ pub(crate) const WAIT: Duration = roll_auth::lockdown::HELD_WAIT;
 /// The receipt's kind (`bot_actions.kind`).
 const KIND: &str = "turn.lowered";
 
-/// Once, at the upgrade: turns that had started and not ended (any of them may run threads in
-/// `full_access`) get `full_on`, the machine they run on, so they're lowered like any other before
-/// they're served anything ([`before_outside`]), never taken as having nothing to lower.
-pub(crate) fn legacy_turns(c: &Conn<'_>) -> code_sql::Result<()> {
-    c.execute(
-        "UPDATE bot_turns SET full_on = (SELECT s.machine_id FROM bot_sessions s WHERE s.id = bot_turns.session_id) \
-         WHERE full_on IS NULL AND lowered_at IS NULL AND started_at IS NOT NULL AND ended_at IS NULL",
-        (),
-    )?;
-    Ok(())
-}
-
 /// Inside a write: turn `turn` read outside text. It holds it for good: `trusted_turn` is `false`
 /// from now on (after the mark's hour too), and its chat's later turns that go on from it inherit
 /// it.
@@ -260,26 +248,42 @@ pub(crate) fn rolls_words(reply: Reply) -> Reply {
     }
 }
 
-/// The bot turn whose thread `thread` is, as the relay knows it: the turn's own (`bot_turns`), one
-/// a turn made or forked (`bot_turn_threads`), or one an agent of either delegated to (the mirror's
-/// lineage root). `None`: no bot turn's.
-pub(crate) fn turn_of_thread(code: &Code, owner: &str, thread: &str) -> crate::Result<Option<String>> {
+/// Where a message or a setting goes, for [`turn_of`]: a thread, or the thread of a request.
+pub(crate) enum Dest<'a> {
+    Thread(&'a str),
+    Request(&'a str),
+}
+
+/// The bot turn whose thread `dest` is, as the relay knows it, in one query: the turn's own
+/// (`bot_turns`, indexed by thread), or one a turn made or forked, or an agent of either delegated
+/// to (`bot_turn_threads`, kept as the mirror sees each). `None`: no bot turn's.
+pub(crate) fn turn_of(code: &Code, owner: &str, dest: Dest<'_>) -> crate::Result<Option<String>> {
+    const UNION: &str = "SELECT t FROM (SELECT id AS t, created_at AS at, 0 AS o FROM bot_turns WHERE thread_id = {T} \
+         UNION ALL SELECT turn_id AS t, 0 AS at, 1 AS o FROM bot_turn_threads WHERE thread_id = {T}) q ORDER BY o, at DESC LIMIT 1";
     let sql = code.db.sql();
-    let of = |t: &str| -> crate::Result<Option<String>> {
-        let own: Option<String> = sql.query_row("SELECT id FROM bot_turns WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1", [t], |r| r.get(0)).optional()?;
-        if own.is_some() {
-            return Ok(own);
-        }
-        Ok(sql.query_row("SELECT turn_id FROM bot_turn_threads WHERE thread_id = ?", [t], |r| r.get(0)).optional()?)
-    };
-    if let Some(t) = of(thread)? {
-        return Ok(Some(t));
+    Ok(match dest {
+        Dest::Thread(t) => sql.query_row(&UNION.replace("{T}", "?1"), [t], |r| r.get(0)).optional()?,
+        Dest::Request(id) => sql
+            .query_row(&UNION.replace("{T}", "(SELECT thread FROM agent_entities WHERE owner_id = ?1 AND kind = 'request' AND id = ?2)"), [owner, id], |r| r.get(0))
+            .optional()?,
+    })
+}
+
+/// Inside the mirror's write: thread `thread`, an agent delegated to or a fork (`root` its lineage's
+/// root), is the turn's its root is ([`turn_of`] reads it from here).
+pub(crate) fn follows_root(c: &Conn<'_>, thread: &str, root: &str) -> code_sql::Result<()> {
+    let turn: Option<String> = c
+        .query_row(
+            "SELECT t FROM (SELECT id AS t, created_at AS at, 0 AS o FROM bot_turns WHERE thread_id = ?1 \
+             UNION ALL SELECT turn_id AS t, 0 AS at, 1 AS o FROM bot_turn_threads WHERE thread_id = ?1) q ORDER BY o, at DESC LIMIT 1",
+            [root],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(turn) = turn {
+        c.execute("INSERT INTO bot_turn_threads (thread_id, turn_id) VALUES (?, ?) ON CONFLICT (thread_id) DO NOTHING", params![thread, turn])?;
     }
-    let root = crate::agents::store::thread_of(sql, owner, thread)?.and_then(|(_, t)| t.lineage.map(|l| l.root.0));
-    match root {
-        Some(r) if r != thread => of(&r),
-        _ => Ok(None),
-    }
+    Ok(())
 }
 
 /// A turn made or forked `thread` (`thread.create`, `thread.fork` with its tag): the relay knows it's
@@ -287,6 +291,14 @@ pub(crate) fn turn_of_thread(code: &Code, owner: &str, thread: &str) -> crate::R
 pub(crate) fn made_thread(code: &Code, turn: &str, thread: &str) -> crate::Result<()> {
     code.db.sql().execute("INSERT INTO bot_turn_threads (thread_id, turn_id) VALUES (?, ?) ON CONFLICT (thread_id) DO NOTHING", params![thread, turn])?;
     Ok(())
+}
+
+/// Whether outside text would wait for turn `turn` now: it may run threads in `full_access`
+/// (`full_on`) and wasn't lowered. Unknown: yes.
+pub(crate) fn waits_turn(code: &Code, turn: &str) -> bool {
+    let row: Result<Option<(Option<String>, bool)>, _> =
+        code.db.sql().query_row("SELECT full_on, lowered_at IS NOT NULL FROM bot_turns WHERE id = ?", [turn], |r| Ok((r.get(0)?, r.get(1)?))).optional();
+    !matches!(row, Ok(Some((None, _)) | Some((Some(_), true))))
 }
 
 /// Whether a bot turn's thread may be raised past `auto_edit` now: not once its turn read outside
@@ -368,32 +380,5 @@ impl Code {
     /// turn's threads ask first, docs/code/bots.md "Its own sandbox"); `false` withholds it.
     pub async fn platform_before_outside(self: &Arc<Self>, grant: &str) -> bool {
         before_outside(self, Holder::Grant(grant.to_string())).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// Turns running at the upgrade are lowered like any other before they're served anything:
-    /// each gets the machine it runs on; one that never started, one that ended and one already
-    /// lowered keep what they had.
-    #[test]
-    fn running_turns_at_the_upgrade_get_their_machine() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "legacy").unwrap();
-        db.write(|c| -> code_sql::Result<()> {
-            c.execute_batch(
-                "CREATE TABLE bot_sessions (id TEXT PRIMARY KEY, machine_id TEXT);
-                 CREATE TABLE bot_turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, started_at INTEGER, ended_at INTEGER, lowered_at INTEGER, full_on TEXT);
-                 INSERT INTO bot_sessions VALUES ('s1', 'mch_1');
-                 INSERT INTO bot_turns VALUES ('running', 's1', 10, NULL, NULL, NULL), ('waiting', 's1', NULL, NULL, NULL, NULL),
-                     ('ended', 's1', 10, 20, NULL, NULL), ('lowered', 's1', 10, NULL, 15, NULL);",
-            )?;
-            super::legacy_turns(c)
-        })
-        .unwrap();
-        let rows: Vec<(String, Option<String>)> = db.query("SELECT id, full_on FROM bot_turns ORDER BY id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        let on = |id: &str| rows.iter().find(|(t, _)| t == id).unwrap().1.clone();
-        assert_eq!(on("running").as_deref(), Some("mch_1"));
-        assert_eq!((on("waiting"), on("ended"), on("lowered")), (None, None, None));
     }
 }

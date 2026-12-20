@@ -196,6 +196,17 @@ impl Provider for OpenCode {
         }
     }
 
+    /// Every server running now is asked about every session owed: a session's turn runs on one
+    /// of them or on none (a server that's gone took its turns with it).
+    async fn confirm_stopped(&self, owed: &[String]) -> anyhow::Result<()> {
+        for server in self.pool.live() {
+            for id in owed {
+                session::confirm_quiet(&server.client, id).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn configure(&self, cfg: ProviderConfig) {
         self.cfg.set(cfg);
     }

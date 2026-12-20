@@ -288,11 +288,13 @@ impl Host {
         options: Option<ModelOptions>,
         runtime_mode: Option<RuntimeMode>,
         interaction_mode: Option<InteractionMode>,
+        bot_turn: Option<&str>,
     ) -> Res<Reply> {
         if let Some(o) = &options {
             check_options(o).map_err(Fail::Invalid)?;
         }
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         if let Some(title) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
             rt.thread.title = title;
             rt.private.auto_title = false;
@@ -384,6 +386,8 @@ impl Host {
     /// and the stricter of its source's runtime mode and `cap` (the caller's most).
     pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, cap: Option<RuntimeMode>, bot_turn: Option<String>) -> Res<Reply> {
         let mut src = self.lock(source).await?;
+        // A bot's turn forks only its own threads.
+        Self::own_turn(&src.private, bot_turn.as_deref())?;
         if !worktree {
             // The fork works in its parent's folder: a cleaned-up worktree comes back for it.
             self.ensure_worktree(&mut src).await?;

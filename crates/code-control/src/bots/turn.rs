@@ -1292,7 +1292,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // moves to the current image first; anywhere else it runs without, and says so.
     // `full_access` is decided below, once the turn's `untrusted` is written; an attended chat on
     // its own sandbox may get it, and that's enough to bring the sandbox up to date for.
-    let wants_full = t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
+    let wants_full = code.config.bots_full_access && t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
     let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full));
     let mut outdated = None;
     if !lacking.is_empty() {
@@ -1659,15 +1659,18 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             // person's, holding their secrets): "Its own sandbox".
             let mine: Vec<String> = code.db.sql().query("SELECT sandbox_id FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| r.get(0)).map_err(retry)?;
             let ours = h["sandbox"].as_str().is_some_and(|s| mine.iter().any(|m| m == s));
-            if ours
+            // A home sandbox roll has no record of the bot making (from before roll kept one) moves
+            // only for full access: with it off (`Config::bots_full_access`), nothing about a live
+            // bot's home changes.
+            let moves = !ours && h["sandbox"].is_string() && code.config.bots_full_access;
+            if !moves
                 && let Some(m) = h["machine"].as_str()
                 && let Some(m) = machine(m)?
             {
                 return Ok(Some(m));
             }
-            // A home sandbox roll has no record of the bot making (from before roll kept one): the
-            // bot moves to a new one of its own, and the old one is left as it is.
-            let old = h["sandbox"].as_str().filter(|_| !ours).map(str::to_string);
+            // It moves: to a new sandbox of its own, the old one left as it is.
+            let old = h["sandbox"].as_str().filter(|_| moves).map(str::to_string);
             if code.sandboxes.backend.is_none() {
                 let text = format!("@{}'s home is a sandbox, and this server has none: {} can give it a machine as its home.", bot.handle, code.fixer(&bot.owner_id, false));
                 return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));

@@ -281,6 +281,14 @@ pub trait Provider: Send + Sync {
     /// Start a session (or resume `cfg.resume`, or fork `cfg.fork`). Events come on the
     /// returned receiver until `Exited`.
     async fn start(&self, cfg: SessionConfig) -> anyhow::Result<(Box<dyn Session>, mpsc::Receiver<ProviderEvent>)>;
+
+    /// A stop that failed ([`Session::owed`]), asked again of the provider itself, never of a
+    /// session made since (its state knows nothing of the old turn): Ok only once the provider
+    /// says nothing of `owed` runs. A provider whose process is its turn owes nothing.
+    async fn confirm_stopped(&self, owed: &[String]) -> anyhow::Result<()> {
+        let _ = owed;
+        Ok(())
+    }
 }
 
 /// A live provider session. Methods take `&self` so the orchestrator can answer a request
@@ -334,5 +342,12 @@ pub trait Session: Send + Sync {
     async fn stop(&self) -> anyhow::Result<()> {
         self.close().await;
         Ok(())
+    }
+
+    /// What a [`Session::stop`] that failed still owes: the provider's own ids of what may run on
+    /// (OpenCode's sessions on its shared server), for [`Provider::confirm_stopped`] to ask about
+    /// later, without this session. Empty for a provider whose process is its turn.
+    fn owed(&self) -> Vec<String> {
+        Vec::new()
     }
 }

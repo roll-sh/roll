@@ -1219,15 +1219,18 @@ pub(crate) fn credential(h: &axum::http::HeaderMap) -> Option<String> {
     use base64::Engine;
     let v = h.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, value) = v.split_once(' ')?;
-    if scheme.eq_ignore_ascii_case("bearer") {
-        Some(value.trim().to_string())
+    let secret = if scheme.eq_ignore_ascii_case("bearer") {
+        value.to_string()
     } else if scheme.eq_ignore_ascii_case("basic") {
         let decoded = base64::engine::general_purpose::STANDARD.decode(value.trim()).ok()?;
         let s = String::from_utf8(decoded).ok()?;
-        s.split_once(':').map(|(_, p)| p.to_string())
+        s.split_once(':')?.1.to_string()
     } else {
-        None
-    }
+        return None;
+    };
+    // Trimmed as resolving the caller trims it (`Code::caller`): one secret, whoever reads it.
+    let secret = secret.trim();
+    (!secret.is_empty()).then(|| secret.to_string())
 }
 
 pub(crate) fn hash_token(token: &str) -> String {

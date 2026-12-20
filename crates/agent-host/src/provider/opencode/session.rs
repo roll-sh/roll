@@ -699,6 +699,14 @@ impl Session for OpenCodeSession {
     /// execution and the session's own are interrupted, each interrupt answered, and the session
     /// seen quiet (no execution, no turn open: a prompt sent but not started counts) before it
     /// closes. Anything short of that fails, and the session stays as it was.
+    fn owed(&self) -> Vec<String> {
+        let mut owed = self.inner.state.lock().unwrap().tr.owed();
+        if !owed.contains(&self.inner.session) {
+            owed.push(self.inner.session.clone());
+        }
+        owed
+    }
+
     async fn stop(&self) -> anyhow::Result<()> {
         self.inner.stop_everything().await?;
         self.close().await;
@@ -728,6 +736,30 @@ impl Drop for Inner {
     fn drop(&mut self) {
         self.server.unregister(&self.session);
         let _ = std::fs::remove_dir_all(&self.files);
+    }
+}
+
+/// The server's own word that OpenCode session `id` runs nothing: its interrupt answers
+/// `interrupted: false` (one that was running is asked again until it does, within
+/// [`STRAY_WAIT`]). A server that doesn't know the session (404) runs nothing of it. Anything else
+/// is no word: an error.
+pub(super) async fn confirm_quiet(client: &Client, id: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + STRAY_WAIT;
+    loop {
+        let answer = tokio::time::timeout(INTERRUPT_TIMEOUT, client.call::<serde_json::Value>(reqwest::Method::POST, &session_path(id, "/interrupt"), None)).await;
+        let interrupted = match answer {
+            Ok(Ok(Some(v))) => v.get("interrupted").or_else(|| v["data"].get("interrupted")).and_then(serde_json::Value::as_bool),
+            Ok(Err(e)) if e.status() == Some(404) => return Ok(()),
+            Ok(Ok(None)) => None,
+            Ok(Err(e)) => bail!("its agent {id} couldn't be asked: {e}"),
+            Err(_) => bail!("its agent {id} didn't answer"),
+        };
+        match interrupted {
+            Some(false) => return Ok(()),
+            Some(true) if tokio::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Some(true) => bail!(STILL_STOPPING),
+            None => bail!("OpenCode didn't say whether {id} runs"),
+        }
     }
 }
 

@@ -390,6 +390,14 @@ impl Provider for FakeProvider {
         self.id.clone()
     }
 
+    /// As a stop: the next of [`FakeProvider::fail_stops`] fails it.
+    async fn confirm_stopped(&self, _owed: &[String]) -> anyhow::Result<()> {
+        if self.failing_stops.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            anyhow::bail!("the fake provider can't say its turn stopped");
+        }
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.capabilities
     }

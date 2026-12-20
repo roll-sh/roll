@@ -2550,12 +2550,17 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   try again". A steer bringing words from a token that read outside text waits the same before
   it's forwarded (the chat says it's held; marks that can't be read count as outside text). Once
   Ok, roll asks no more (`bot_turns.lowered_at`) and the chat shows a receipt: "read outside text:
-  commands ask from now on". A turn's words and settings go only to its own threads (checked by
-  the relay and the daemon), and only to a daemon that names `bot.lower`. Words from anyone whose
-  token read outside text (or whose marks can't be read), sent into a thread of a bot's turn
-  (the turn's, one it made or forked: `bot_turn_threads`, or an agent of either), lower that
-  turn first, whoever sends them; and a thread of a turn that read outside text or was lowered is
-  never raised past `auto_edit`, whoever asks.
+  commands ask from now on". A turn's words, settings and forks go only to its own threads
+  (checked by the relay, and by the daemon under the thread's lock with the change), and, where it
+  may run in full access, only to a daemon that names `bot.lower` (an older one takes a turn's
+  threads as it always did otherwise). Words or an answer to a request from anyone whose token
+  read outside text (or whose marks can't be read), sent into a thread of a bot's turn (the
+  turn's, one it made or forked, or an agent of either: `bot_turn_threads`, kept as the mirror
+  sees each; one query), lower that turn first, whoever sends them; and a thread of a turn that
+  read outside text or was lowered is never raised past `auto_edit`, whoever asks, and a fork of
+  one is held to it. A bot's token never logs in to roll's registry (a login carries neither its
+  rights nor its turn's lowering). An allowlisted command's failure is in roll's words only while
+  its turn would wait.
 - **The daemon lowers it** (`agent-host` `orchestrator/lower.rs`). `bot.lower` keeps the turn
   lowered for good in `agent.db`, then lowers every thread of the turn and every agent of one to
   `auto_edit` at most, and answers Ok only once each holds: in place where the provider takes a
@@ -2566,9 +2571,11 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   same run goes on in a new session under `auto_edit` (Codex and OpenCode take their policy per
   turn, ACP agents may run a command in their own mode, Muse and Pi take modes at start). A stop
   that can't be confirmed leaves the session as it was, unresolved (`unresolved_stop`, kept in
-  `agent.db` until the provider says it stopped, asked again on the conversation if its session
-  went meanwhile): no Ok while any thread of the turn has one, and the next `bot.lower` tries
-  again. A session with no run on it (an agent of it may still run, OpenCode's on its shared
+  `agent.db` until the provider says it stopped): no Ok while any thread of the turn has one, and the next `bot.lower` tries
+  again. What a failed stop owes (OpenCode: its session and every agent's) is kept with it; once its
+  session is gone, the provider itself is asked about each (OpenCode's servers, by session: an
+  interrupt answered `interrupted: false`), never a session made since, whose state knows nothing
+  of the old turn. A session with no run on it (an agent of it may still run, OpenCode's on its shared
   server) stops the same way. What it
   compares is the live session's mode, never the stored one, so a replay checks again. From then
   on any thread of the turn, or a thread once lowered whichever turn goes on in it, starts,
