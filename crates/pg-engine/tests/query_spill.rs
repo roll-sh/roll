@@ -1003,7 +1003,8 @@ fn grouping_sets() {
 /// the rest follow. Numerics of few values at one scale each, and wide bpchars (no two rows
 /// of a group differ, so any work_mem gives the same rows): within hash_mem at a large
 /// work_mem, past it at a small one, by the rows' numbers (one byte each, two with 320
-/// groups) or by the groups' own bytes (3,000 strings of 600 bytes).
+/// groups) or by the groups' own bytes (3,000 strings of 600 bytes). And the phase is left
+/// for rows that are mostly distinct only once 65,536 of them were seen (`FIRST_LOOK`).
 #[test]
 fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
     use pg_engine::exec::nodes::UNIONS_PAST_HASH_MEM;
@@ -1036,6 +1037,15 @@ fn a_sorted_unions_hash_phase_stays_within_hash_mem() {
         assert!(UNIONS_PAST_HASH_MEM.load(Relaxed) > before, "{union} at {small}: its hash phase past hash_mem");
         assert_eq!(format!("{got:?}"), format!("{wide:?}"), "{union} at {small}");
     }
+    // (Mostly distinct is asked from the 65,536th row on: 3,000 values, each once before any
+    // comes twice, are not; 150,000 distinct numerics are. This thread's own count.)
+    q(&mut s, "SET work_mem = '64MB'").unwrap();
+    let left = pg_engine::exec::nodes::unions_left_as_distinct_here;
+    let before = left();
+    assert_eq!(q(&mut s, "SELECT w FROM sh_a UNION SELECT w FROM sh_b ORDER BY 1").unwrap().len(), 3500);
+    assert_eq!(left(), before, "3,000 values in 150,000 rows: hashed to the end");
+    assert_eq!(q(&mut s, "SELECT id::numeric FROM sh_a UNION SELECT (id + 100000)::numeric FROM sh_b ORDER BY 1").unwrap().len(), 250_000);
+    assert_eq!(left(), before + 1, "150,000 distinct numerics: sorted whole from the first look");
     drop(s);
     eng.shutdown();
 }

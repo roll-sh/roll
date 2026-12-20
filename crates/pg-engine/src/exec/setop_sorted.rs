@@ -313,7 +313,8 @@ enum Read {
 /// is kept as the number of its group (the group's first row stands for it: the same row in all
 /// that can be seen), and that way to the end the groups' first rows are all there is to sort.
 /// At the first row that differs from its group's, or when the rows turn out mostly distinct
-/// (looked at every 4,096 rows: sorting them all then costs no more than the table), the rows
+/// (looked at every 4,096 rows from the 65,536th, `FIRST_LOOK`: sorting them all then costs
+/// no more than the table), the rows
 /// so far go into the form's Sorts, made again from their groups', and the rest as they come:
 /// the form's own order decides which row of a group is kept. Under EXPLAIN ANALYZE
 /// (`sorts.counted`) every row goes into the Sorts from the start.
@@ -338,15 +339,19 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
             while let Some(r) = node.next(ctx)? {
                 if numbered {
                     seen += 1;
-                    let look = seen.is_multiple_of(4096);
-                    if look {
+                    let tick = seen.is_multiple_of(4096);
+                    if tick {
                         ctx.check()?;
                     }
+                    // (Mostly distinct, by more than a prefix: `FIRST_LOOK`.)
+                    let distinct = tick && seen >= FIRST_LOOK && groups.len() * 2 > seen;
                     let fits = held + numbers.bytes() < limit;
                     if !fits {
                         super::nodes::UNIONS_PAST_HASH_MEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if distinct {
+                        LEFT_AS_DISTINCT.with(|n| n.set(n.get() + 1));
                     }
-                    if !(look && groups.len() * 2 > seen) && fits {
+                    if !distinct && fits {
                         // (A row is its own key where equality needs no norm: nothing is copied
                         // for a row of a group already there.)
                         let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
@@ -381,6 +386,25 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], mut sorts: Sorts, ctx: &E
         })?;
     }
     Ok(if numbered { Read::Groups(firsts) } else { Read::Sorted(sorts.finish(ctx)?) })
+}
+
+/// The rows `read` has seen before it first asks whether they are mostly distinct. A few
+/// thousand values all come once before any comes twice: looked at after 4,096 rows, a UNION
+/// of 2,000,000 numerics of 3,000 values left its hash phase at once and sorted them all,
+/// 19.7 G instructions where one of 60 values took 6.4. Rows that really are distinct are
+/// hashed for nothing this far and no further.
+const FIRST_LOOK: usize = 1 << 16;
+
+thread_local! {
+    /// UNIONs on this thread whose hash phase was left because their rows were mostly distinct
+    /// (`left_as_distinct_here`; tests).
+    static LEFT_AS_DISTINCT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many sorted UNIONs this thread ran whose hash phase was left because their rows were
+/// mostly distinct (tests: the thread's own, not those of the tests running beside it).
+pub(super) fn left_as_distinct_here() -> u64 {
+    LEFT_AS_DISTINCT.with(std::cell::Cell::get)
 }
 
 /// What a group's first row counts toward hash_mem in `read`: a hashed SetOp's entry for it,

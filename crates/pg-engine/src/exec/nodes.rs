@@ -5266,6 +5266,12 @@ pub static STORED_PICKED: crate::counter::Counter = crate::counter::Counter::new
 /// (`setop_sorted::read`; tests).
 pub static UNIONS_PAST_HASH_MEM: crate::counter::Counter = crate::counter::Counter::new();
 
+/// `setop_sorted::left_as_distinct_here` (tests).
+#[doc(hidden)]
+pub fn unions_left_as_distinct_here() -> u64 {
+    super::setop_sorted::left_as_distinct_here()
+}
+
 /// Sorts that held their input's rows as they are stored (`SortNode::sort_stored`; tests).
 pub static STORED_SORTS: crate::counter::Counter = crate::counter::Counter::new();
 
