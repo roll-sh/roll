@@ -317,7 +317,8 @@ impl Drop for Opening<'_> {
 
 /// A test's hold on one point of the engine ("open <database>": where a database's open
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
-/// just taken; "relation lock <name>": a DDL command about to lock a relation,
+/// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
+/// that lock mode (`ShareUpdateExclusiveLock`, ...),
 /// `Ddl::note_lock`), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 

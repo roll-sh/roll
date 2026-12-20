@@ -455,8 +455,16 @@ impl Ddl<'_, '_> {
                         }
                         continue;
                     }
-                } else {
-                    self.note_lock(r.oid, mode)?;
+                } else if !self.note_lock_ok(r.oid, mode)? {
+                    // vacuum_open_relation: a relation dropped while its lock was waited for is
+                    // skipped, with a warning where the command named it.
+                    if named {
+                        self.ctx.notice(crate::session::warning(
+                            code::UNDEFINED_TABLE,
+                            format!("skipping {verb} of \"{}\" --- relation no longer exists", r.name),
+                        ));
+                    }
+                    continue;
                 }
                 // ANALYZE of a parent samples its children (acquire_inherited_sample_rows,
                 // their locks taken without SKIP_LOCKED).

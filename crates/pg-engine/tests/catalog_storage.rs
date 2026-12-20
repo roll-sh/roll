@@ -8,6 +8,10 @@ use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;
 use std::time::Duration;
 
+/// The tests holding a session at a point of the engine (`engine::hold_for_test`, one point
+/// for the whole process) run one at a time.
+static HOLDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn options(dir: &std::path::Path) -> EngineOptions {
     EngineOptions {
         data_dir: dir.to_path_buf(),
@@ -303,7 +307,8 @@ fn own_relations_beside_other_commits() {
     done.recv().unwrap().unwrap();
     for (n, (table, _)) in steps.into_iter().enumerate() {
         // (The first session's command held before its lock while this one commits DDL.)
-        pg_engine::engine::hold_for_test(Some(&format!("relation lock {table}")));
+        let _one = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        pg_engine::engine::hold_for_test(Some(&format!("relation lock {table} ShareUpdateExclusiveLock")));
         go.send(()).unwrap();
         let waited = std::time::Instant::now();
         while pg_engine::engine::held_for_test() == 0 && waited.elapsed() < Duration::from_secs(30) {
@@ -320,6 +325,54 @@ fn own_relations_beside_other_commits() {
         "[Text(\"wide\"), Text(\"{parallel_workers=2}\")]",
     ]);
     engine.shutdown();
+}
+
+/// VACUUM, ANALYZE and REINDEX SCHEMA over many relations while another session drops one of
+/// them: the dropped one is skipped, as 18.6's vacuum_open_relation and REINDEXOPT_MISSING_OK
+/// skip it (silently where the command named no relation, with a warning where it named it),
+/// and the command goes through. The first session is held before its lock of the table while
+/// the second drops it; that lock then found it gone and failed the command ("relation \"gone\"
+/// does not exist").
+#[test]
+fn maintenance_beside_a_drop() {
+    // (The lock each takes of the table: the second session's DROP takes another, so it
+    // isn't held.)
+    for (sql, mode, warned) in [
+        ("VACUUM", "ShareUpdateExclusiveLock", false),
+        ("ANALYZE", "ShareUpdateExclusiveLock", false),
+        ("REINDEX SCHEMA public", "ShareLock", false),
+        ("VACUUM gone, kept", "ShareUpdateExclusiveLock", true),
+        ("ANALYZE gone, kept", "ShareUpdateExclusiveLock", true),
+    ] {
+        let _one = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut b, "CREATE TABLE gone (id int);\nCREATE INDEX gone_id ON gone (id);\nCREATE TABLE kept (id int);\nCREATE INDEX kept_id ON kept (id)");
+        pg_engine::engine::hold_for_test(Some(&format!("relation lock gone {mode}")));
+        let first = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
+                let r = a.query(sql).map(|_| ()).map_err(|e| format!("{e:?}"));
+                let notices: Vec<String> = a.notices.drain(..).map(|n| n.message.clone()).collect();
+                (r, notices)
+            })
+        };
+        let waited = std::time::Instant::now();
+        while pg_engine::engine::held_for_test() == 0 && waited.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pg_engine::engine::held_for_test(), 1, "{sql}: held before its lock of gone");
+        run(&mut b, "DROP TABLE gone");
+        pg_engine::engine::hold_for_test(None);
+        let (r, notices) = first.join().unwrap();
+        r.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let warning = notices.iter().any(|n| n.contains("--- relation no longer exists"));
+        assert_eq!(warning, warned, "{sql}: {notices:?}");
+        drop(b);
+        engine.shutdown();
+    }
 }
 
 /// DDL commits racing with the WAL fsynced (`Store::commit_grouped`: each appends under the

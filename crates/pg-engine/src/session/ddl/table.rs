@@ -8417,6 +8417,17 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn note_lock(&self, oid: u32, mode: i32) -> Result<()> {
+        if !self.note_lock_ok(oid, mode)? {
+            let rel = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
+            return Err(crate::catalog::no_such_relation(None, &rel));
+        }
+        Ok(())
+    }
+
+    /// `note_lock`, false where it fails as "relation does not exist" (another transaction
+    /// dropped it while its lock was waited for): for a command that skips such a relation,
+    /// as vacuum_open_relation's caller and ReindexMultipleInternal (REINDEXOPT_MISSING_OK) do.
+    pub(super) fn note_lock_ok(&self, oid: u32, mode: i32) -> Result<bool> {
         const MODES: [&str; 9] = [
             "",
             "AccessShareLock",
@@ -8429,11 +8440,10 @@ impl Ddl<'_, '_> {
             "AccessExclusiveLock",
         ];
         let Some(&name) = MODES.get(mode as usize).filter(|n| !n.is_empty()) else {
-            return Ok(());
+            return Ok(true);
         };
-        let _ = name;
         let Some(lm) = crate::txn::locks::LockMode::from_number(mode) else {
-            return Ok(());
+            return Ok(true);
         };
         let rel = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
         let policy = if self.lock_nowait {
@@ -8442,7 +8452,7 @@ impl Ddl<'_, '_> {
             crate::txn::locks::WaitPolicy::Block
         };
         let before = self.ctx.sess.db.catalog().version;
-        crate::engine::hold_at(|| format!("relation lock {rel}"));
+        crate::engine::hold_at(|| format!("relation lock {rel} {name}"));
         self.ctx.txn.borrow_mut().lock_relation(oid, lm, policy, &|| rel.clone())?;
         // RangeVarGetRelidExtended: the name looked up again once the lock is held; a
         // relation another transaction dropped or renamed meanwhile isn't there by it. What
@@ -8459,10 +8469,10 @@ impl Ddl<'_, '_> {
             let (was, was_name) = crate::sql::binder::perms::rel_word(&from, oid);
             let (word, name) = crate::sql::binder::perms::rel_word(&now, oid);
             if was != "relation" && (word == "relation" || name != was_name) {
-                return Err(crate::catalog::no_such_relation(None, &rel));
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// LockViewRecurse: the relations a view's query reads are locked too, checked as the
@@ -9864,7 +9874,15 @@ impl Ddl<'_, '_> {
             } else {
                 (lockmode::SHARE, lockmode::ACCESS_EXCLUSIVE)
             };
-            self.note_lock(table, heap_mode)?;
+            // (ReindexMultipleInternal's REINDEXOPT_MISSING_OK: a relation dropped while its lock
+            // was waited for is skipped. One named alone was locked as it was looked up.)
+            if !self.note_lock_ok(table, heap_mode)? {
+                if multi {
+                    continue;
+                }
+                let name = crate::sql::binder::perms::rel_word(&self.cat, table).1;
+                return Err(crate::catalog::no_such_relation(None, &name));
+            }
             // (ReindexMultipleTables: a table dropped while we waited for it is skipped. An
             // earlier table's lock may have taken the drop into the command's catalog
             // already, `refresh_after_locks`: it's gone from there too, and its indexes must
