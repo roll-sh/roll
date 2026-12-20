@@ -188,6 +188,20 @@ pub fn start_for(store: &Store, domain: &str, http_ok: bool, preview: &str, serv
     start(store, domain, preview, &row.project_id, service, &settings, http_ok, query)
 }
 
+/// Whether a request to the start route ([`START_PATH`]) came from the preview's own page, or a
+/// URL its visitor typed: `Sec-Fetch-Site` `same-origin` or `none`, or, from a browser that sends
+/// none, a `Referer` on the request's own host. Anything else is another site's link or page
+/// sending a visitor through roll to a provider, and gets the 400 page. Previews' own proxy and
+/// roll apps' start route (`public.rs`'s `from_own_page`, the same rule) both ask it.
+pub fn from_own_page(headers: &axum::http::HeaderMap) -> bool {
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = said("sec-fetch-site") {
+        return site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none");
+    }
+    let referred = said("referer").and_then(|r| r.split_once("://")).and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+    matches!((referred, said("host")), (Some(r), Some(h)) if !h.is_empty() && r.eq_ignore_ascii_case(h))
+}
+
 /// The start route's authorize URL: the one in its query's single `to`, with roll's wrapper as
 /// its `state`, as [`wrap_location`] wraps a service's redirect. Only an https URL (http too when
 /// `http_ok`: roll's own previews are plain http) on a provider host the project names in

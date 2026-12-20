@@ -4798,6 +4798,49 @@ async fn an_environment_is_cloned_and_a_live_image_promoted_to_it() {
     assert_eq!((up(&w, &s2["id"]), up(&w, &p2["id"])), (1, 0), "staging keeps one up, production sleeps");
     let (_, env) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"run": {"min_instances": null, "max_instances": null}}))).await;
     assert_eq!(env["run"], json!({}), "null goes back to the service's");
+    // Where it runs: the deployment's default, its own when it names an available one, and a
+    // region this deployment doesn't run is refused, the service's and roll.toml's alike.
+    assert_eq!(call(&w.api, "GET", "/v1/apps/regions", None).await.1, json!([{"id": "local", "name": "This server", "default": true, "available": true}]));
+    assert_eq!((env["region"].as_str(), env["region_from"].as_str(), env["far_from_data"].as_bool()), (Some("local"), Some("default"), Some(false)), "{env}");
+    let (st, env) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"run": {"region": "local"}}))).await;
+    assert_eq!((st, env["region"].as_str(), env["region_from"].as_str()), (StatusCode::OK, Some("local"), Some("environment")), "{env}");
+    for (method, path, body) in [("PUT", format!("{base}/staging"), json!({"run": {"region": "us-east-1"}})), ("PATCH", format!("/v1/apps/services/{id}"), json!({"run": {"region": "us-east-1"}}))] {
+        let (st, e) = call(&w.api, method, &path, Some(body)).await;
+        assert_eq!((st, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("region_unavailable")), "{method} {path}: {e}");
+    }
+}
+
+/// The addresses services connect out from are the operator's (`ROLL_APPS_EGRESS_IPS`), never
+/// guessed: unset, none and a note; set, on the list and on each environment (a closed one's
+/// through its proxy); a changed setting at start is `apps.egress_ips.changed` to each project
+/// with services, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_ips_are_the_operators_and_a_change_is_announced() {
+    let mut w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
+    assert_eq!(call(&w.api, "GET", "/v1/apps/egress-ips", None).await.1, json!({"ips": [], "stable": false, "source": "node", "note": "this node's outbound address isn't configured (ROLL_APPS_EGRESS_IPS)"}));
+    let e = call(&w.api, "GET", &env, None).await.1;
+    assert_eq!((e["egress_ips"].clone(), e["egress_stable"].clone()), (json!([]), json!(false)), "{e}");
+    w.cfg.egress_ips = vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+    w.restart().await;
+    let (_, list) = call(&w.api, "GET", "/v1/apps/egress-ips", None).await;
+    assert_eq!(list, json!({"ips": [{"address": "203.0.113.7", "region": "local", "family": "ipv4"}, {"address": "2001:db8::7", "region": "local", "family": "ipv6"}], "stable": true, "source": "node", "note": null}));
+    let e = call(&w.api, "GET", &env, None).await.1;
+    assert_eq!((e["egress_ips"].clone(), e["egress_stable"].clone(), e["egress_source"].clone()), (json!(["203.0.113.7", "2001:db8::7"]), json!(true), json!("node")), "{e}");
+    let (st, e) = call(&w.api, "PUT", &env, Some(json!({"egress": {"mode": "roll"}}))).await;
+    assert_eq!((st, e["egress_ips"].clone(), e["egress_source"].clone()), (StatusCode::OK, json!(["203.0.113.7", "2001:db8::7"]), json!("proxy")), "{e}");
+    let changed = |w: &World| w.apps.store.events(0, 1000).unwrap().into_iter().filter(|e| e.kind == "apps.egress_ips.changed").map(|e| e.data).collect::<Vec<_>>();
+    for _ in 0..200 {
+        if !changed(&w).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(changed(&w), vec![json!({"project": w.project, "ips": ["203.0.113.7", "2001:db8::7"], "was": []})]);
+    w.restart().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(changed(&w).len(), 1, "the same setting again says nothing");
 }
 
 /// Each request through the proxy is an access line (no query string), filterable by status and
@@ -9203,8 +9246,9 @@ async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
     }
     let previews = Arc::new(Previews::default());
     w.apps.set_feedback_notes(previews.clone());
-    let ask = |env: &'static str, path: &'static str, with_link: bool| {
-        let mut r = Request::builder().uri(path).header("host", &hosts[env]);
+    // `site`: the browser's `Sec-Fetch-Site` (the page's own, `same-origin`, by default).
+    let ask_from = |env: &'static str, path: &'static str, with_link: bool, site: &'static str| {
+        let mut r = Request::builder().uri(path).header("host", &hosts[env]).header("sec-fetch-site", site);
         if with_link {
             r = r.header("cookie", format!("roll_access_{env}={token}"));
         }
@@ -9215,6 +9259,7 @@ async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
             (parts.status, parts.headers, String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap())
         }
     };
+    let ask = |env: &'static str, path: &'static str, with_link: bool| ask_from(env, path, with_link, "same-origin");
     let app = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=app-1";
     let (st, wrapped, body) = ask("pv-ok", "/oauth/login", true).await;
     assert_eq!((st, wrapped["location"].to_str().unwrap(), body.as_str()), (StatusCode::FOUND, "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=roll1.wrapped", "to the provider"));
@@ -9232,6 +9277,12 @@ async fn a_trusted_previews_sign_in_is_wrapped_for_the_projects_callback() {
     assert!(previews.0.lock().is_empty(), "nor is roll previews asked");
     let (st, h, _) = ask("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", true).await;
     assert_eq!((st, h["location"].to_str().unwrap(), h["cache-control"].to_str().unwrap()), (StatusCode::FOUND, "https://accounts.google.com/o?state=roll1.started", "no-store"));
+    assert_eq!(*previews.0.lock(), ["start pv-ok"]);
+    // Only from the preview's own page: another site sending its visitor through roll to a
+    // provider is the 400 page, and roll previews isn't asked.
+    let (st, h, body) = ask_from("pv-ok", "/_roll/oauth/start?to=https%3A%2F%2Faccounts.google.com%2Fo", true, "cross-site").await;
+    assert_eq!((st, h.get("location")), (StatusCode::BAD_REQUEST, None), "{body}");
+    assert!(body.contains("own page"), "{body}");
     assert_eq!(*previews.0.lock(), ["start pv-ok"]);
 }
 
