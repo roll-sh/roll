@@ -129,6 +129,15 @@ impl Caller {
     pub fn repo_permission(&self, owner_id: &str) -> Option<RepoPermission> {
         self.org(owner_id).and_then(|o| o.repos)
     }
+
+    /// What the caller may do to repo `repo_id` as its collaborator (docs/code/collaborators.md):
+    /// a signed-in person's accepted invitation, read on the request.
+    pub fn repo_grant(&self, repo_id: &str) -> Option<RepoPermission> {
+        match self {
+            Caller::Owner { repos, bot: None, .. } => repos.get(repo_id),
+            _ => None,
+        }
+    }
 }
 
 impl Code {

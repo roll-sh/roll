@@ -131,7 +131,7 @@ fn outside_now(code: &Code, r: &RepoRow, author: &str) -> bool {
             let Some(b) = super::bot_by_id(code.db.sql(), author)? else { return Ok(false) };
             return Ok(code.bot_caller_with(b, None, None)?.permission_on(r) >= Some(RepoPermission::Write));
         }
-        Ok(code.person_caller(author)?.is_some_and(|c| Code::writes(&c, r)))
+        Ok(code.person_caller(author)?.is_some_and(|c| Code::team_writes(&c, r)))
     };
     !writes().unwrap_or(false)
 }
@@ -232,7 +232,7 @@ struct Ack {
 /// within those rights (§4.1).
 fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &RepoRow) -> Result<Option<(String, bool)>> {
     let (principal, attended) = match author {
-        Author::Person(id) if Code::writes(caller, r) => (id.clone(), true),
+        Author::Person(id) if Code::team_writes(caller, r) => (id.clone(), true),
         Author::Person(_) => return Ok(None),
         Author::Bot(me, principal) => {
             let allowed = json_list(&bot.allow);
@@ -287,7 +287,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     };
     // A writer's `@rev stop` stops the bot's session here instead of starting a turn (§5.9).
     let stop = match (&author, stop_command(&text)) {
-        (Author::Person(_), Some((owner, handle))) if Code::writes(caller, &r) => {
+        (Author::Person(_), Some((owner, handle))) if Code::team_writes(caller, &r) => {
             let owner_id = match owner {
                 Some(name) => code.db.owner(&name)?.map(|o| o.id),
                 None => Some(r.owner_id.clone()),
@@ -306,7 +306,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     let author_id = author.id().to_string();
     // Someone who can't push writes as an outsider: kept with the row, so gaining access later
     // doesn't make what they wrote the team's.
-    let outside = !Code::writes(caller, &r);
+    let outside = !Code::team_writes(caller, &r);
     let author_v = match &author {
         Author::Bot(b, _) => bot_author(code, b),
         Author::Person(p) => author_json(code, p),
@@ -808,7 +808,7 @@ impl Code {
     pub fn person_writes_change(&self, person: &roll_auth::SignedIn, change: &str) -> Result<bool> {
         let caller = self.session_caller(person)?;
         match self.readable_change(&caller, change) {
-            Ok((r, _)) => Ok(Code::writes(&caller, &r)),
+            Ok((r, _)) => Ok(Code::team_writes(&caller, &r)),
             Err(Error::NotFound(_)) => Ok(false),
             Err(e) => Err(e),
         }
@@ -844,7 +844,7 @@ impl Code {
             who @ Author::Person(_) => who,
             Author::Bot(..) => return Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COMMENTS.into())),
         };
-        if !Code::writes(&caller, &r) {
+        if !Code::team_writes(&caller, &r) {
             return Err(Error::Forbidden(format!("asking a bot on a change takes write access to {}", r.full_name())));
         }
         let named = bot.trim().trim_start_matches('@');
