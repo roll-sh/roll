@@ -4,6 +4,45 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-20 16:30 CET: wound down on the operator's word.** This thread is stopped. Nothing of it runs, and nothing new is started without the operator's yes. Since #3084:
+- #3092 (SECURITY), the 95th review's fixes:
+  - `proxied_only` has three states, so an admin's off is kept, and turning it off needs a session.
+  - Renewing someone else's lasting row takes the operator or an admin's session, never a token with no person.
+  - Approvers are checked before the write (`prime_lasting`), with only a compare-and-swap inside it.
+  - People see and renew their own rows (`?mine=true`).
+  - Turning ends on spreads them over the term's last fifth, uncapped, inside the policy's write.
+  - Registrations that are listed always get an end.
+  - Deleting a registration removes its lasting rows; `secrets-lasting-orphans` cleared the old ones.
+  - Lapsed identities' grants are revoked.
+  - Uses flush only in the sweep.
+  - Reminders are one mail per person, environment and day.
+
+**Parked, not landed: SCEP (RFC 8894)**, branch `secrets-scep` at 13d91674f3, no PR.
+- **Built:** GetCACaps, GetCACert and PKIOperation (PKCSReq, RenewalReq).
+  - A per-CA RSA RA key, sealed, separate from the CA key.
+  - `roll_crypto::envelope` on aws-lc, with implicit rejection.
+  - A bounded BER/CMS reader of its own.
+  - `scep_bindings` with EST's rules, and an Intune-style validation webhook through rolld's guarded client.
+  - CLI, dashboard panel, MCP tool, catalogue and docs.
+- **Tested:** `tests/scep.rs`, an independent client written from the RFC. sscep 0.10 enrolled and renewed against it in Docker.
+- **Why parked:** it's large and touches cryptography, and the wind-down allows no cold review. It should get one before it lands.
+- **Still to do before landing:**
+  - The cold review.
+  - `pnpm test:mcp-sweep` and `pnpm test:code` (it adds a tool and catalogue rows).
+  - `coverage_map`: it can't compile on main (`ROUTERS: [&str; 35]` lists 36 since #3097 and #3090), which isn't this branch's.
+  - A rate limit on webhook calls per binding (anyone who knows a webhook binding's URL can make roll post to it).
+  - Answering a retransmitted transaction id with the same certificate.
+  - No PATCH for bindings yet.
+
+**A note on migration `-3`:** rows it recorded on roll.sh for projects that turned approvals on after `-2` can't be picked out automatically. The comment on `-3` in `lib.rs` says how to find candidates to read.
+
+Ranked next (each on the operator's yes):
+1. Multi-region phase 3 (the deny ledger, which also closes revocations in a read region) and a second region on roll.sh: **waiting on the operator's answers to multi-region.md §7.**
+2. SCEP: review, then land (above).
+3. A dashboard control for `lasting_days` and `unused_after_days`, and bulk renewal under one approval (S–M).
+4. Bound `roll://` references on the lasting-access list (M).
+5. CMP after SCEP (L). Serving reads through a home outage (L, after phase 3).
+
 **State, 2026-12-20 10:20 CET.** The ninety-fourth review is done (#3062, with EST and approvals traced end to end; no High), and every finding from it is fixed on main. Lasting access can now expire. Since #3065:
 - #3075: lasting access that expires and is renewed.
   - A protected environment that asks for approved reveals can set `lasting_days`. Every lasting approval there then ends, checked through one helper (`lasting::lapsed`) that every kind's check calls.

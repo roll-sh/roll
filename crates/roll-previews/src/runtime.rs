@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
 use code_preview::isolation::{BROWSE_OUT, Browse, Browser, BuildRef, Cache, ImageBuild, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
-use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
+use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop, strip_roll_headers};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -1228,8 +1228,11 @@ impl Runtime {
     /// ([`code_preview::Can::closed_egress`]) such code is refused, said once in the preview's
     /// activity (`what`: the service, or a command of its project's): it never runs open
     /// instead. The engine refuses the same rules before it gets here (`Engine::refuse_unkept`);
-    /// this is what holds whoever asks.
-    async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule) -> anyhow::Result<Option<code_preview::isolation::Network>> {
+    /// this is what holds whoever asks. A shut-in job's (`shut_in`: a run on a copy that acts,
+    /// [`crate::shut_in`]) on the fleet is a network of its own
+    /// ([`fleet_egress::shut_in_network`]), the name its task is tagged with, so the nodes' proxy
+    /// gives it no host and no key of its preview's.
+    async fn closed_network(&self, preview: &str, what: &str, egress: crate::settings::EgressRule, shut_in: bool) -> anyhow::Result<Option<code_preview::isolation::Network>> {
         let closed = egress == crate::settings::EgressRule::Roll;
         let down = self.fleet_egress_down.lock().clone().filter(|_| closed && self.iso.name() != "docker");
         if let Some(down) = down {
@@ -1246,6 +1249,9 @@ impl Runtime {
             }
             anyhow::bail!("{why}");
         }
+        if shut_in && self.iso.name() != "docker" {
+            return self.network(&fleet_egress::shut_in_network(preview), closed).await;
+        }
         self.network(preview, closed).await
     }
 
@@ -1254,6 +1260,9 @@ impl Runtime {
     async fn start_job(&self, preview: &str, service: &str, live: &Live) -> anyhow::Result<(Target, Job)> {
         let engine = self.engine()?;
         let (t, env) = engine.env(preview, service).await?;
+        // A run on a copy that acts (a replay's, a flows run's): held to roll's products with no
+        // host of its preview's ([`crate::engine`]'s env), on the fleet a network of its own.
+        let shut_in = service.split_once('@').is_some_and(|(_, tag)| crate::shut_in(tag));
         *live.sleep_after.lock() = t.sleep_after;
         live.worker.store(t.spec.worker, std::sync::atomic::Ordering::Relaxed);
         let name = container_name(&t.host);
@@ -1287,7 +1296,7 @@ impl Runtime {
             // The preview's own network, whatever its project's egress: with no route out when
             // the project limits what its previews' code reaches, or no start at all where this
             // runtime closes none.
-            network: self.closed_network(preview, service, t.egress).await?,
+            network: self.closed_network(preview, service, t.egress, shut_in).await?,
             hardened: false,
             disk_bytes: Some(self.cfg.service_disk_max_bytes).filter(|b| *b > 0),
             keep: false,
@@ -1296,24 +1305,33 @@ impl Runtime {
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
         let mut job = job;
+        self.egress_way_out(preview, shut_in, &t.egress_hosts, &mut job).await?;
+        Ok((t, job))
+    }
+
+    /// A service's job's way out of its closed network ([`Self::start_job`]): its preview's
+    /// egress proxy for the listed `hosts`, and the interception's CA to trust. A shut-in job
+    /// has none listed (the engine's env) and leaves its preview's proxy as it is: on Docker it
+    /// shares its preview's network, whose own services still reach their hosts through it.
+    async fn egress_way_out(&self, preview: &str, shut_in: bool, hosts: &[String], job: &mut code_preview::isolation::Job) -> anyhow::Result<()> {
         // No hosts listed (any more): no proxy left on the network with an old list.
         let closed = job.network.clone().filter(|n| n.closed);
         let closed = closed.as_ref();
         let docker = self.iso.name() == "docker";
-        if docker && closed.is_some() && t.egress_hosts.is_empty() {
+        if docker && closed.is_some() && hosts.is_empty() && !shut_in {
             self.drop_egress_proxy(preview).await;
         }
         // On the fleet the proxy is the nodes' own ([`fleet_egress`]) and the isolation tells
         // the job of it: only the interception's certificate is the preview's to trust.
-        if !docker && closed.is_some() && !t.egress_hosts.is_empty() {
-            self.fleet_trust_intercept_ca(preview, &mut job).await;
+        if !docker && closed.is_some() && !hosts.is_empty() {
+            self.fleet_trust_intercept_ca(preview, job).await;
         }
-        if let Some(n) = closed.cloned().filter(|_| docker && !t.egress_hosts.is_empty()) {
-            self.egress_proxy(preview, &n.name, &t.egress_hosts).await?;
-            self.trust_intercept_ca(preview, &mut job);
+        if let Some(n) = closed.cloned().filter(|_| docker && !hosts.is_empty()) {
+            self.egress_proxy(preview, &n.name, hosts).await?;
+            self.trust_intercept_ca(preview, job);
             job.env.extend(egress_proxy_env());
         }
-        Ok((t, job))
+        Ok(())
     }
 
     /// The build a start of `service` runs from: the preview's own, or, for a service whose repo
@@ -2952,10 +2970,7 @@ impl Runtime {
         *req.uri_mut() = uri;
         *req.version_mut() = axum::http::Version::HTTP_11;
         strip_hop_by_hop(req.headers_mut(), upgrade);
-        // The service never sees the project's secret, nor CI's token.
-        req.headers_mut().remove(BYPASS_HEADER);
-        req.headers_mut().remove(OIDC_HEADER);
-        req.headers_mut().remove(KEY_HEADER);
+        only_ours_for_the_app(req.headers_mut());
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
         }
@@ -2980,6 +2995,7 @@ impl Runtime {
         } else {
             strip_hop_by_hop(resp.headers_mut(), false);
         }
+        strip_roll_headers(resp.headers_mut());
         let resp = resp.map(Body::new);
         if feedback { add_feedback(resp) } else { resp }
     }
@@ -3023,9 +3039,7 @@ impl Runtime {
         *req.version_mut() = axum::http::Version::HTTP_2;
         strip_hop_by_hop(req.headers_mut(), false);
         req.headers_mut().remove(header::HOST);
-        req.headers_mut().remove(BYPASS_HEADER);
-        req.headers_mut().remove(OIDC_HEADER);
-        req.headers_mut().remove(KEY_HEADER);
+        only_ours_for_the_app(req.headers_mut());
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
         }
@@ -3040,6 +3054,7 @@ impl Runtime {
             Ok(r) => {
                 let mut r = r.map(Body::new);
                 strip_hop_by_hop(r.headers_mut(), false);
+                strip_roll_headers(r.headers_mut());
                 if feedback { add_feedback(r) } else { r }
             }
             Err(e) => (StatusCode::BAD_GATEWAY, format!("the laptop standing in for this service didn't answer: {e}")).into_response(),
@@ -3289,6 +3304,19 @@ fn add_feedback(resp: Response) -> Response {
 const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
+
+/// A request's `x-roll-*` headers as a preview's service gets them: none but the reviewer's flags
+/// ([`FLAGS_HEADER`], which [`serve`] set from the toolbar's cookie, dropping a visitor's own). Not
+/// a cluster hop's signature (another node's forward, `x-roll-code-*`: replayed to the API host
+/// within its minute it reaches every `/internal` route), the project's bypass secret, CI's token,
+/// the preview's own key, nor anything else a visitor sent by roll's names.
+fn only_ours_for_the_app(h: &mut axum::http::HeaderMap) {
+    let flags = h.remove(FLAGS_HEADER);
+    strip_roll_headers(h);
+    if let Some(flags) = flags {
+        h.insert(FLAGS_HEADER, flags);
+    }
+}
 
 /// `record`: where a recording can be kept sealed, the days this visitor's sessions are kept
 /// (0: none are; only a note takes a recording), or `None`: nothing is recorded. `canvas`: the
@@ -4890,7 +4918,7 @@ impl Runtime {
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
-        let network = self.closed_network(&job.preview, "its command", job.egress).await?;
+        let network = self.closed_network(&job.preview, "its command", job.egress, false).await?;
         // On the fleet the isolation tells it of the nodes' proxy ([`fleet_egress`]).
         if let Some(n) = network.as_ref().filter(|n| n.closed && !job.egress_hosts.is_empty() && self.iso.name() == "docker") {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
@@ -5533,11 +5561,15 @@ fn oauth_wrap(rt: &Runtime, preview: &str, service: &str, resp: &mut Response) {
 /// A sign-in a trusted preview's page starts in the browser (a single-page app's authorize URL):
 /// a 302 to the authorize URL in `?to=`, its `state` wrapped as [`oauth_wrap`] wraps a service's
 /// redirect ([`crate::oauth::start_for`]), or a plain 400 saying why, never a `Location`. The
-/// caller is through the preview's gate already.
+/// caller is through the preview's gate already, and comes from the preview's own page
+/// ([`crate::oauth::from_own_page`]).
 fn oauth_start(rt: &Runtime, preview: &str, service: &str, req: &Request) -> Response {
     let answer = (|| {
         if !matches!(req.method(), &axum::http::Method::GET | &axum::http::Method::HEAD) {
             return Err("Send the browser here with a GET.".to_string());
+        }
+        if !crate::oauth::from_own_page(req.headers()) {
+            return Err("Start the sign-in from the preview's own page.".to_string());
         }
         let to = crate::oauth::start_for(&rt.store, &rt.cfg.domain, rt.cfg.scheme == "http", preview, service, req.uri().query())?;
         HeaderValue::from_str(&to).map_err(|_| "to can't be sent on as a URL.".to_string())
@@ -6073,6 +6105,58 @@ mod tests {
         assert!(docker(&["inspect", "-f", "{{.Name}}", &egress_name(&preview)]).await.is_err() && docker(&["network", "inspect", "-f", "{{.Name}}", &net.name]).await.is_err(), "gone with the preview");
     }
 
+    /// A shut-in job on Docker (a replay's run on a copy: no host listed) shares its preview's
+    /// closed network and leaves the preview's egress proxy as it is, so the preview's own
+    /// services keep their listed hosts; one of the preview's own with none listed any more takes
+    /// it away. Needs Docker and the proxy's image; skipped without.
+    #[tokio::test]
+    async fn a_copys_start_on_docker_leaves_its_previews_egress_proxy() {
+        use code_preview::docker::docker;
+        if docker(&["image", "inspect", "-f", "ok", super::SCREENSHOT_IMAGE]).await.is_err() {
+            eprintln!("no Docker or {} here: skipped", super::SCREENSHOT_IMAGE);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let rt = Runtime::new(RuntimeConfig::default(), Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let preview = format!("pv_roll-test-cp{}", &crate::store::new_token()[..10]);
+        let net = code_preview::docker::preview_network(&preview, super::NETWORKS, true).await.unwrap();
+        let job = |name: &str| code_preview::isolation::Job {
+            kind: code_preview::isolation::Kind::Preview,
+            name: name.into(),
+            image: "node:22".into(),
+            run: String::new(),
+            env: Vec::new(),
+            memory_mb: 256,
+            cpus: 1.0,
+            port: Some(3000),
+            change: Some(preview.clone()),
+            deadline: Duration::from_secs(60),
+            cache: None,
+            network: Some(net.clone()),
+            hardened: false,
+            disk_bytes: None,
+            keep: false,
+            own_image: false,
+        };
+        let proxy_name = egress_name(&preview);
+        let running = ["inspect", "-f", "{{.State.Running}}", proxy_name.as_str()];
+        let made = rt.egress_proxy(&preview, &net.name, &["api.stripe.com".to_string()]).await;
+        let mut copy = job("copy");
+        let copys = rt.egress_way_out(&preview, true, &[], &mut copy).await;
+        let after_copy = docker(&running).await;
+        let mut own = job("own");
+        let owns = rt.egress_way_out(&preview, false, &[], &mut own).await;
+        let after_own = docker(&running).await;
+        rt.drop_network(&preview).await;
+        made.unwrap();
+        copys.unwrap();
+        owns.unwrap();
+        assert_eq!(after_copy.ok().as_deref().map(str::trim), Some("true"), "the copy's start leaves the preview's proxy");
+        assert!(!copy.env.iter().any(|(k, _)| k.eq_ignore_ascii_case("https_proxy")), "and isn't told of it: {:?}", copy.env);
+        assert!(after_own.is_err(), "a list emptied for the preview's own takes it away");
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -6326,17 +6410,19 @@ mod tests {
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         let token = rt.store.access(&row.id).unwrap().unwrap().token;
-        let ask = |host: &'static str, path: String, signed: bool| {
+        // `from`: the request's `Sec-Fetch-Site` and `Referer` lines (the page's own, by default).
+        let ask_from = |host: &'static str, path: String, signed: bool, from: &'static str| {
             let cookie = if signed { format!("Cookie: roll_access_{}={token}\r\n", row.id) } else { String::new() };
             async move {
                 let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-                s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{cookie}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{cookie}{from}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 let mut out = String::new();
                 s.read_to_string(&mut out).await.unwrap();
                 let location = out.lines().find_map(|l| l.strip_prefix("location: ")).map(str::to_string);
                 (out.split_whitespace().nth(1).unwrap_or("").to_string(), location, out)
             }
         };
+        let ask = |host: &'static str, path: String, signed: bool| ask_from(host, path, signed, "Sec-Fetch-Site: same-origin\r\n");
         // Through the provider and back: where roll's callback sends the browser.
         let back = |location: Option<String>| async move {
             let location = location.expect("a redirect to the provider");
@@ -6367,6 +6453,24 @@ mod tests {
         let ok = format!("https://discord.com/api/oauth2/authorize?client_id=c&redirect_uri={callback}&state=spa-1");
         let (_, location, _) = ask("web-pr1-shop.preview.test", start(&ok), false).await;
         assert!(!location.is_some_and(|l| l.starts_with("https://discord.com")));
+        // Only from the preview's own page (or a typed URL): another site's link or page sending
+        // its visitor through roll to a provider is the 400 page; a browser that says nothing of
+        // where it came from needs a Referer on the preview's own host.
+        for (from, started) in [
+            ("Sec-Fetch-Site: none\r\n", true),
+            ("Referer: http://web-pr1-shop.preview.test/app\r\n", true),
+            ("Sec-Fetch-Site: cross-site\r\n", false),
+            ("Sec-Fetch-Site: same-site\r\nReferer: http://web-pr1-shop.preview.test/app\r\n", false),
+            ("Referer: http://evil.example/\r\n", false),
+            ("", false),
+        ] {
+            let (status, location, out) = ask_from("web-pr1-shop.preview.test", start(&ok), true, from).await;
+            if started {
+                assert!(status == "302" && location.is_some_and(|l| l.starts_with("https://discord.com")), "{from}: {out}");
+            } else {
+                assert!(status == "400" && location.is_none() && out.contains("preview's own page"), "{from}: {out}");
+            }
+        }
         // Refused: another redirect_uri, two, a `to` that isn't a URL, a provider the project
         // didn't name, no `to`.
         for (path, why) in [
@@ -6397,7 +6501,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sign_in_through_the_node_that_doesnt_hold_a_private_preview_gets_in_wrapped_once() {
         use base64::Engine as _;
-        use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
         let (row, _) = store
@@ -6434,37 +6537,7 @@ mod tests {
             }
         });
 
-        // Two nodes on one previews database; the preview's lease on its preferred node (where
-        // rebalancing leaves it), whose runtime runs its service.
-        let listeners = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
-        let backend = MemoryStore::new();
-        let nodes: Vec<Arc<Cluster>> = ["a", "b"]
-            .iter()
-            .zip(&listeners)
-            .map(|(id, l)| Cluster::join(Box::new(Memory::new(backend.clone())), ClusterConfig::for_tests(*id, format!("http://{}", l.local_addr().unwrap()), "0123456789abcdef0123")).unwrap())
-            .collect();
-        let end = Instant::now() + Duration::from_secs(10);
-        while nodes.iter().any(|n| n.nodes().len() < 2) && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let key = crate::engine::preview_key(&row.id);
-        let preferred = nodes[0].preferred(&key).expect("a preferred node").id;
-        let (holder, other) = if preferred == "a" { (0, 1) } else { (1, 0) };
-        nodes[holder].acquire(&key).unwrap().expect("the holder takes the preview's lease");
-        let mut addrs = Vec::new();
-        for (i, (l, node)) in listeners.into_iter().zip(&nodes).enumerate() {
-            let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-            rt.set_cluster(node.clone());
-            if i == holder {
-                rt.pretend_running(&row.id, "web", up);
-            }
-            let app = axum::Router::new()
-                .fallback(|| async { "api" })
-                .layer(axum::middleware::from_fn_with_state(rt, route))
-                .layer(axum::middleware::from_fn_with_state(node.clone(), roll_cluster::accept_forwarded));
-            addrs.push(l.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        }
+        let (_, other) = two_nodes(&store, &row.id, up).await;
         let token = store.access(&row.id).unwrap().unwrap().token;
         let ask = |addr: SocketAddr, host: &'static str, path: String| {
             let cookie = format!("roll_access_{}={token}", row.id);
@@ -6480,7 +6553,7 @@ mod tests {
 
         // The app's redirect, asked of the node that doesn't hold the preview: one roll state,
         // holding the app's own.
-        let (status, location, out) = ask(addrs[other], "web-pr1-shop.preview.test", "/login".into()).await;
+        let (status, location, out) = ask(other, "web-pr1-shop.preview.test", "/login".into()).await;
         let location = location.unwrap_or_else(|| panic!("{out}"));
         let prefix = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=c&redirect_uri={callback}&response_type=code&state=roll1.");
         assert!(status == "302" && location.starts_with(&prefix), "{location}");
@@ -6491,8 +6564,126 @@ mod tests {
         assert_eq!(wrapped["s"], "app/state-1", "wrapped once: {wrapped}");
 
         // The provider's answer, to the node that doesn't hold the preview: on to its own host.
-        let (status, location, out) = ask(addrs[other], "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=4%2F0Ab&state={state}")).await;
+        let (status, location, out) = ask(other, "oauth--prj-1.preview.test", format!("/_roll/oauth/callback?code=4%2F0Ab&state={state}")).await;
         assert_eq!((status.as_str(), location.as_deref()), ("302", Some("http://web-pr1-shop.preview.test/api/auth/callback/google?code=4%2F0Ab&state=app%2Fstate-1")), "{out}");
+    }
+
+    /// Two nodes on one previews database: `preview`'s lease on its preferred node (where
+    /// rebalancing leaves it), whose runtime runs its `web` at `up`, each node's API behind
+    /// `route` and `accept_forwarded` as rolld serves it. The holder's address and the other's.
+    async fn two_nodes(store: &Arc<Store>, preview: &str, up: SocketAddr) -> (SocketAddr, SocketAddr) {
+        use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+        let listeners = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+        let backend = MemoryStore::new();
+        let nodes: Vec<Arc<Cluster>> = ["a", "b"]
+            .iter()
+            .zip(&listeners)
+            .map(|(id, l)| Cluster::join(Box::new(Memory::new(backend.clone())), ClusterConfig::for_tests(*id, format!("http://{}", l.local_addr().unwrap()), "0123456789abcdef0123")).unwrap())
+            .collect();
+        let end = Instant::now() + Duration::from_secs(10);
+        while nodes.iter().any(|n| n.nodes().len() < 2) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let key = crate::engine::preview_key(preview);
+        let preferred = nodes[0].preferred(&key).expect("a preferred node").id;
+        let (holder, other) = if preferred == "a" { (0, 1) } else { (1, 0) };
+        nodes[holder].acquire(&key).unwrap().expect("the holder takes the preview's lease");
+        let mut addrs = Vec::new();
+        for (i, (l, node)) in listeners.into_iter().zip(&nodes).enumerate() {
+            let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+            rt.set_cluster(node.clone());
+            if i == holder {
+                rt.pretend_running(preview, "web", up);
+            }
+            let app = axum::Router::new()
+                .fallback(|| async { "api" })
+                .layer(axum::middleware::from_fn_with_state(rt, route))
+                .layer(axum::middleware::from_fn_with_state(node.clone(), roll_cluster::accept_forwarded));
+            addrs.push(l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        (addrs[holder], addrs[other])
+    }
+
+    /// A visitor's request that reaches the node that doesn't hold the preview gets in, forwarded
+    /// to the holder, and the app gets none of roll's headers: not the hop's signature
+    /// (`x-roll-code-*`: the app could replay it to the API host within its minute, to any
+    /// `/internal` route), nor one a visitor sent by roll's names. Nor does the app's answer speak
+    /// for roll: its `x-roll-code-unavailable` doesn't have the forwarding node send a write again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_behind_another_node_gets_no_cluster_signature_and_cant_answer_as_a_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: false,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        // The app: what it was sent, and on /busy a 503 that looks like a node's "route again".
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let busy = head.split_whitespace().nth(1) == Some("/busy");
+                    seen.lock().push(head);
+                    let answer = if busy { "HTTP/1.1 503 Service Unavailable\r\nx-roll-code-unavailable: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy" } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin" };
+                    let _ = s.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let (_, other) = two_nodes(&store, &row.id, up).await;
+        let token = store.access(&row.id).unwrap().unwrap().token;
+        let post = |path: &'static str| {
+            let cookie = format!("roll_access_{}={token}", row.id);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(other).await.unwrap();
+                let req = format!("POST {path} HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nCookie: {cookie}\r\nx-roll-visitor: someone-else\r\nx-roll-preview-key: guessed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                out
+            }
+        };
+        let sent = |path: &str| heads.lock().iter().filter(|h| h.split_whitespace().nth(1) == Some(path)).cloned().collect::<Vec<_>>();
+
+        let out = post("/internal/code/repos/r/events").await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("in"), "the visitor gets in: {out}");
+        let got = sent("/internal/code/repos/r/events");
+        assert_eq!(got.len(), 1, "{got:?}");
+        let roll: Vec<&str> = got[0].lines().filter(|l| l.to_ascii_lowercase().starts_with("x-roll-")).collect();
+        assert!(roll.is_empty(), "none of roll's headers reach the app: {roll:?}");
+
+        let out = post("/busy").await;
+        assert!(out.starts_with("HTTP/1.1 503") && !out.to_ascii_lowercase().contains("x-roll-code-unavailable"), "the app's 503 is the app's: {out}");
+        assert_eq!(sent("/busy").len(), 1, "a write the app answered isn't sent again");
     }
 
     /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)

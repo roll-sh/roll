@@ -236,8 +236,14 @@ impl Engine {
                 columns.truncate(max);
                 unread.push(serde_json::json!({ "resource": key, "why": format!("only its first {max} columns were read") }));
             }
+            // A name with a dot can't be named by a mask: one that looks like people's data fails
+            // what's masked by default, so it's said here first.
+            let dotted = columns.iter().filter(|c| c.dotted && crate::mask::suggest(*kind, c).is_some()).count();
+            if dotted > 0 {
+                unread.push(serde_json::json!({ "resource": key, "why": format!("{dotted} column(s) that look like people's data have a dot in a name, which no mask can name: rename them") }));
+            }
             let masked = s.masking.get(&key);
-            for c in &columns {
+            for c in columns.iter().filter(|c| !c.dotted) {
                 // Already masked, or a path the settings wouldn't take as a mask.
                 let unnameable = c.path.len() > 200 || (*kind == Kind::Search && c.path.contains(['*', ',', '/', ' ', '\\']));
                 if unnameable || masked.is_some_and(|m| if *kind == Kind::Postgres { crate::mask::names_column(m, &c.path) } else { m.contains_key(&c.path) }) {
@@ -2650,20 +2656,38 @@ impl Engine {
     /// read on `at` (a branch just made from the parent, and its `kept`), so a parent that sleeps
     /// isn't woken; ones that can't be read (or not within [`SUGGEST_READ_FOR`]) fail it, as
     /// Neosync's and Tonic's do: what's masked by default isn't known, so nothing is handed over.
+    /// So do more columns than are read ([`crate::mask::SUGGEST_COLUMNS_MAX`]: the rest would go
+    /// unread, and over in the clear), and one that looks like people's data under a name with a
+    /// dot ([`crate::mask::Column::dotted`]: no mask can name it).
     pub(super) async fn effective_masks(&self, b: &Arc<dyn Brancher>, kind: Kind, parent: &str, at: (&str, Option<&str>), rules: &BTreeMap<String, String>) -> anyhow::Result<(BTreeMap<String, String>, Vec<(String, String)>)> {
         let mut cols: BTreeMap<String, String> = rules.iter().filter(|(_, r)| r.trim() != crate::mask::KEEP).map(|(c, r)| (c.clone(), r.clone())).collect();
         let mut by_default = Vec::new();
         if !matches!(kind, Kind::Postgres | Kind::Nosql | Kind::Search) {
             return Ok((cols, by_default));
         }
-        let columns = match tokio::time::timeout(SUGGEST_READ_FOR, b.branch_columns(parent, at.0, at.1, crate::mask::SUGGEST_COLUMNS_MAX)).await {
+        let max = crate::mask::SUGGEST_COLUMNS_MAX;
+        // One past the most read, to know whether any went unread.
+        let columns = match tokio::time::timeout(SUGGEST_READ_FOR, b.branch_columns(parent, at.0, at.1, max + 1)).await {
             Ok(Ok(columns)) => columns,
             Ok(Err(e)) => anyhow::bail!("{}:{parent}: its columns couldn't be read, so what's masked by default isn't known and nothing is handed over: {e:#}", kind.as_str()),
             Err(_) => anyhow::bail!("{}:{parent}: its columns weren't read within {} s, so what's masked by default isn't known and nothing is handed over", kind.as_str(), SUGGEST_READ_FOR.as_secs()),
         };
+        anyhow::ensure!(
+            columns.len() <= max,
+            "{}:{parent}: it has more than {max} columns, the most read, so what's masked by default isn't known and nothing is handed over",
+            kind.as_str()
+        );
+        let dotted: Vec<&str> = columns.iter().filter(|c| c.dotted && crate::mask::suggest(kind, c).is_some()).map(|c| c.path.as_str()).collect();
+        anyhow::ensure!(
+            dotted.is_empty(),
+            "{}:{parent}: {} column(s) that look like people's data have a dot in a name, which no mask can name, so nothing is handed over: {} (each dot in a name shown as _; rename them)",
+            kind.as_str(),
+            dotted.len(),
+            dotted.join(", ")
+        );
         // A Postgres column with a rule for a path inside its JSON has its rules.
         let named = |path: &str| if kind == Kind::Postgres { crate::mask::names_column(rules, path) } else { rules.contains_key(path) };
-        for c in columns.iter().filter(|c| !named(&c.path)) {
+        for c in columns.iter().filter(|c| !c.dotted && !named(&c.path)) {
             if let Some(sg) = crate::mask::suggest(kind, c) {
                 by_default.push((c.path.clone(), sg.why.to_string()));
                 cols.insert(c.path.clone(), sg.rule);

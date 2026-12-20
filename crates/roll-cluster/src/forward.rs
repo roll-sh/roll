@@ -691,7 +691,8 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
 /// Middleware for the API router (`axum::middleware::from_fn_with_state(cluster,
 /// accept_forwarded)`): a request carrying any `x-roll-code-*` header must be signed by a node
 /// of this cluster, else 401; a verified one gets a [`Forwarded`] extension (node, hop count,
-/// client address). Requests without those headers pass through untouched.
+/// client address) and loses those headers (read the extension, never the headers). Requests
+/// without them pass through untouched.
 ///
 /// A hop that came through roll's MCP server on the node that sent it ([`Forwarded::mcp`]) is
 /// marked so here before anything below decides (`roll_auth::mcp::from_hop`), a person's session
@@ -721,8 +722,13 @@ pub async fn require_signed(State(cluster): State<Arc<Cluster>>, mut req: Reques
     next.run(req).await
 }
 
-/// A verified hop: what it carries goes on the request.
+/// A verified hop: what it carries goes on the request, as [`Forwarded`], and its headers come
+/// off. A signature is good for a minute on any node: whatever this request reaches next (a
+/// preview's or an app's own code, behind a proxy) never holds one to replay.
 fn accept(req: &mut Request, f: Forwarded) {
+    for h in HEADERS {
+        req.headers_mut().remove(h);
+    }
     if let Some(via) = &f.mcp {
         roll_auth::mcp::from_hop(req.extensions_mut(), via);
     }

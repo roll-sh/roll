@@ -1065,7 +1065,7 @@ impl Access {
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
         use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
         if product == "mcp" {
-            return self.open_upstreams_rule();
+            return self.open_upstreams_rule(user);
         }
         let ids = self.resolvers.owned.get(product).map(|f| f(user)).unwrap_or_default();
         if ids.is_empty() {
@@ -1086,10 +1086,11 @@ impl Access {
     /// deployment-wide upstream that takes their own sign-in (docs/mcp.md, "A person's own
     /// sign-in"), to read and to call its tools at whatever action they were pinned with. Never
     /// `admin` (the registry is the operator's) and never a `shared` one (its credential is the
-    /// operator's). `None`: there's none, or the registry can't be read.
-    fn open_upstreams_rule(&self) -> Option<roll_auth::scope::Rule> {
+    /// operator's). And `user`'s own upstreams (docs/mcp.md, "A person's own connections"), the
+    /// same way: theirs alone. `None`: there's none, or the registry can't be read.
+    fn open_upstreams_rule(&self, user: &str) -> Option<roll_auth::scope::Rule> {
         use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
-        let ids: Vec<String> = self.upstreams().ok()?.into_iter().filter(|u| u.auth == upstreams::Auth::Oauth && u.deployment_wide()).map(|u| u.id).collect();
+        let ids: Vec<String> = self.upstreams().ok()?.into_iter().filter(|u| u.auth == upstreams::Auth::Oauth && (u.deployment_wide() || (!user.is_empty() && u.personal_to(user)))).map(|u| u.id).collect();
         if ids.is_empty() {
             return None;
         }

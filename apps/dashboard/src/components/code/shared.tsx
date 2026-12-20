@@ -34,6 +34,7 @@ import { shouldPlayLanding } from "@/lib/queue-live";
 import { useMarkState } from "../mark-state";
 
 import { HostIcon } from "./host-mark";
+import { BotChip, ViaBot } from "../bots/bot-chip";
 
 export { POLL_MS, Field, Segmented, useAction, type Run } from "../redis/shared";
 export { GitHubMark } from "./host-mark";
@@ -250,7 +251,16 @@ export function changeOrigin(c: Pick<Change, "origin" | "github_pr" | "github_ur
  * Who opened a change. One from a host's merge request is by an account on that host, never a roll
  * user, so it's named with its host ("ada on GitLab"); any other is by its author.
  */
-export function ChangeAuthor({ change: c, className }: { change: Pick<Change, "author" | "origin">; className?: string }) {
+export function ChangeAuthor({ change: c, className }: { change: Pick<Change, "author" | "origin" | "bot">; className?: string }) {
+  // A bot opened it: always said, with the chip; a person's own bot in an org as theirs (§4.7).
+  if (c.bot?.via) return <ViaBot via={c.bot.via} className={className} />;
+  if (c.bot?.handle)
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <span className={className}>@{c.bot.handle}</span>
+        <BotChip />
+      </span>
+    );
   const on = c.origin?.author ? c.origin : null;
   if (!on) return <span className={className}>{c.author}</span>;
   return (
