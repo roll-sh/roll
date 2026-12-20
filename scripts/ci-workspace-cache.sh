@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # The merge gate's server jobs (.github/workflows/ci.yml, `server`): roll's own crates' build
 # units, carried from a main run to pull requests. rust-cache keeps only the registry's crates,
-# and a fresh checkout makes every workspace file newer than any artifact, so without this each
-# pull request compiles all of rolld's ~100 crates again.
+# and a fresh checkout makes every file newer than any artifact, so without this each pull request
+# compiles all of rolld's ~100 crates again (about 13 minutes).
 #
 #   ci-workspace-cache.sh restore
-#     After actions/cache/restore put ws-cache/units.tar back: unpacks it into target/, then dates
-#     every tracked file (and directory) before the artifacts and every path that differs from the
+#     After actions/cache/restore put ws-cache/ back: moves its units into target/, then dates
+#     every tracked file (and directory) before the artifacts, and every path that differs from the
 #     commit they were built from (`base`) now, so cargo rebuilds exactly what changed since and
 #     what depends on it. Nothing restored, or the base not fetchable: every file stays new and
-#     cargo rebuilds the workspace, which is slow but never wrong.
+#     cargo rebuilds roll's crates, which is slow but never wrong.
 #
 #   ci-workspace-cache.sh keep '<cargo args>'...
-#     After a green build on main: asks cargo (again, now all fresh) which units each command used,
-#     deletes roll's other units (they were built from an older commit, and dating the
-#     tree to this one would make them look current), and packs the rest with this commit as
-#     their base into ws-cache/units.tar for actions/cache/save.
+#     After a green build on main: asks cargo (again, all fresh now) which units each command used,
+#     deletes roll's other units (built from an older commit, they'd look current once the tree is
+#     dated to this one), and moves the rest to ws-cache/ with this commit as their base, for
+#     actions/cache/save.
 set -euo pipefail
 
 build=target/debug/build
@@ -26,16 +26,27 @@ local_packages() { cargo metadata --format-version 1 --locked | jq -r '.packages
 
 case "${1:-}" in
 restore)
-  tar=ws-cache/units.tar
-  if [ ! -f "$tar" ]; then
-    echo "no workspace units restored: cargo builds the workspace"
+  if [ ! -f ws-cache/base ]; then
+    echo "no units restored: cargo builds roll's crates"
     exit 0
   fi
-  tar -xf "$tar"
+  base=$(cat ws-cache/base)
+  # Renames, not copies: target/debug/build/<package>/<hash>/ is one unit.
+  mkdir -p "$build"
+  for p in ws-cache/build/*/; do
+    [ -d "$p" ] || continue
+    p=${p%/}
+    mkdir -p "$build/${p##*/}"
+    for u in "$p"/*/; do
+      [ -d "$u" ] || continue
+      u=${u%/}
+      rm -rf "$build/${p##*/}/${u##*/}"
+      mv "$u" "$build/${p##*/}/"
+    done
+  done
   rm -rf ws-cache
-  base=$(cat target/ws-base 2>/dev/null || true)
-  if [ -z "$base" ] || ! git fetch -q --no-tags --depth=1 origin "$base"; then
-    echo "base $base not fetchable: cargo builds the workspace"
+  if ! git fetch -q --no-tags --depth=1 origin "$base"; then
+    echo "base $base not fetchable: cargo builds roll's crates"
     exit 0
   fi
   git diff --no-renames --name-only -z "$base" HEAD > "$RUNNER_TEMP/changed"
@@ -52,7 +63,7 @@ restore)
       if [ -d "$d" ]; then touch -c -t "$now" "$d"; fi
     done
   done < "$RUNNER_TEMP/changed"
-  echo "workspace units from $base; $(tr -cd '\0' < "$RUNNER_TEMP/changed" | wc -c) paths changed since"
+  echo "roll's units from $base; $(tr -cd '\0' < "$RUNNER_TEMP/changed" | wc -c) paths changed since"
   ;;
 keep)
   shift
@@ -73,18 +84,23 @@ keep)
       | sed -n "s#^$PWD/\\($build/[^/]*/[^/]*\\)/.*#\\1#p" >> "$used"
   done
   sort -u -o "$used" "$used"
-  units=()
+  rm -rf ws-cache
+  kept=0
   while read -r m; do
     for u in "$build/$m"/*/; do
       [ -d "$u" ] || continue
       u=${u%/}
-      if grep -qxF "$u" "$used"; then units+=("$u"); else rm -rf "$u"; fi
+      if grep -qxF "$u" "$used"; then
+        mkdir -p "ws-cache/build/$m"
+        mv "$u" "ws-cache/build/$m/"
+        kept=$((kept + 1))
+      else
+        rm -rf "$u"
+      fi
     done
   done < <(local_packages)
-  echo "$GITHUB_SHA" > target/ws-base
-  mkdir -p ws-cache
-  tar -cf ws-cache/units.tar target/ws-base "${units[@]}"
-  echo "kept ${#units[@]} workspace units ($(du -sh ws-cache/units.tar | cut -f1)) built from $GITHUB_SHA"
+  echo "$GITHUB_SHA" > ws-cache/base
+  echo "kept $kept units of roll's crates ($(du -sh ws-cache | cut -f1)) built from $GITHUB_SHA"
   ;;
 *)
   echo "usage: $0 restore | keep '<cargo args>'..." >&2
