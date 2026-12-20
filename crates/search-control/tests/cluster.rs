@@ -158,7 +158,7 @@ async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, m
     if let Some(grant) = req.headers().get("x-test-connector").and_then(|v| v.to_str().ok()).map(str::to_string) {
         match req.extensions().get::<roll_cluster::Forwarded>() {
             None => {
-                let call = roll_auth::mcp::McpCall { tool: "search_create_cluster".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
+                let call = roll_auth::mcp::McpCall { tool: "search_create_cluster".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None };
                 req.extensions_mut().insert(call);
                 req.extensions_mut().insert(roll_cluster::Decided(grant));
             }

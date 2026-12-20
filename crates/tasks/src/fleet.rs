@@ -665,7 +665,7 @@ mod tests {
         // What the forward to the leader carries goes with it, as `Cluster::forward` reads it: the
         // gate's decision, the client's address, and a call through roll's MCP server stays one
         // (an agent's too), to the leader and on to the cell.
-        let call = roll_auth::mcp::McpCall { tool: "tasks_publish".into(), args: std::sync::Arc::new(serde_json::json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false };
+        let call = roll_auth::mcp::McpCall { tool: "tasks_publish".into(), args: std::sync::Arc::new(serde_json::json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None };
         for agent in [false, true] {
             let mut req = Request::builder().method("POST").uri("/v1/tasks/publish/https://x.example/a").body(Body::empty()).unwrap();
             req.extensions_mut().insert(call.clone());

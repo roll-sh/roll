@@ -3560,7 +3560,7 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
     // after a fleet's forward (`McpHop`), isn't her in person: confirming there is refused, and the
     // routine keeps its marks.
     let mut took = axum::http::Extensions::new();
-    took.insert(roll_auth::mcp::McpCall { tool: "code_edit_routine".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    took.insert(roll_auth::mcp::McpCall { tool: "code_edit_routine".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let mut owner = axum::http::Extensions::new();
     owner.insert(roll_auth::mcp::McpHop);
     for ext in [took, owner] {
