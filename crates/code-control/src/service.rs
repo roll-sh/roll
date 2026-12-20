@@ -1136,6 +1136,7 @@ impl Code {
                 trusted,
                 draft,
                 opened_by: crate::inbox::person(self, caller)?.as_deref(),
+                announced_by: caller.bot().map(|b| b.bot.id.as_str()),
             },
         )?;
         if let Some(mut wi) = work
@@ -1255,13 +1256,26 @@ impl Code {
         }
         self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
         if let Some(to) = assignee.filter(|a| *a != c.assignee_id) {
+            // The assignment, its timeline event and the assignee's inbox row in one write: a crash
+            // never leaves one without the others.
             self.db.sql().write(|x| {
                 x.execute("UPDATE changes SET assignee = ?, updated_at = ? WHERE id = ?", code_sql::params![to, crate::db::now(), c.id])?;
-                // Given it by someone else: their inbox says so.
-                if let (Some(to), Some(by)) = (&to, by)
-                    && to != by
+                let name = |id: &Option<String>| -> code_sql::Result<Option<String>> {
+                    match id {
+                        Some(id) => Ok(x.query("SELECT name FROM owners WHERE id = ?", [id.as_str()], |r| r.get::<_, String>(0))?.into_iter().next()),
+                        None => Ok(None),
+                    }
+                };
+                let event = match &to {
+                    Some(_) => ("assigned", json!({ "to": name(&to)? })),
+                    None => ("unassigned", json!({ "from": name(&c.assignee_id)? })),
+                };
+                crate::db::change_events_in(x, &c.id, &[event], by)?;
+                // Given it by someone else: their inbox says so (by roll for a token that's no person's).
+                if let Some(to) = &to
+                    && Some(to.as_str()) != by
                 {
-                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by, None)?;
+                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by.unwrap_or("roll"), None)?;
                 }
                 Ok::<_, Error>(())
             })?;
@@ -1947,12 +1961,7 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
     for l in was.labels.iter().filter(|l| !now.labels.contains(l)) {
         out.push(("unlabeled", json!({ "label": l })));
     }
-    if was.assignee_id != now.assignee_id {
-        match &now.assignee {
-            Some(p) => out.push(("assigned", json!({ "to": p.name }))),
-            None => out.push(("unassigned", json!({ "from": was.assignee.as_ref().map(|p| p.name.clone()) }))),
-        }
-    }
+    // An assignment's event is written with it (`update_change_by`).
     out
 }
 
