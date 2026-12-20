@@ -3225,7 +3225,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the repo at once). The inbox has an Invitations strip above everything else: who invited you
   to which repo at which level, Accept (then a link to the repo) or Decline.
 
-## A pull request's commits one by one (#TAG)
+## A pull request's commits one by one (#3088)
 
 - Above its files, a pull request lists its commits (GitHub's Commits tab), oldest first: each
   one's subject, author, age and id, a link to the commit with its own diff (the changeset
