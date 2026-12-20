@@ -1628,6 +1628,35 @@ async fn without_the_stacks_closed_subnets_a_closed_network_is_refused() {
     assert_eq!(e.fargate.closed_at("127.0.0.1".parse().unwrap()).await, None, "and no address is a closed task's");
 }
 
+/// An open job (its code not held to roll's products) never pulls a private ECR image: its task
+/// pulls with roll's execution role, which reads the account's own repositories (the fleet's
+/// image, the mirror's copies pulled with the stack's registry logins). Refused before anything
+/// is made, with or without the stack's closed subnets; a public registry's image runs as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_job_never_pulls_a_private_ecr_image() {
+    use code_preview::Isolation;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "open\n").unwrap();
+    for e in [env_closed().await, env().await] {
+        for image in [
+            "1.dkr.ecr.us-east-1.amazonaws.com/roll-docker-hub/library/busybox:1.37",
+            "1.dkr.ecr.us-east-1.amazonaws.com/roll-cloud:fleet-1",
+            "123456789012.dkr.ecr-fips.us-east-1.amazonaws.com/app:1",
+            "123456789012.dkr-ecr.eu-west-1.on.aws/app:1",
+        ] {
+            let job = code_preview::Job { keep: false, image: image.into(), ..service_job("roll-preview-ecr", "serve", Some(8080)) };
+            let refused = e.fargate.prepare(&job, tree.path()).await.unwrap_err();
+            let c = refused.downcast_ref::<code_preview::isolation::Couldnt>().expect("a Couldnt");
+            assert_eq!((c.cause, c.about), (Cause::Spec, Some(About::Image)), "{image}: {}", c.why);
+            assert!(c.why.contains("private ECR"), "{image}: {}", c.why);
+        }
+        assert!(e.fake.calls("RegisterTaskDefinition").is_empty() && e.fake.calls("RunTask").is_empty() && e.store.keys("code/").await.is_empty(), "nothing was made for them");
+        let public = code_preview::Job { keep: false, image: "public.ecr.aws/docker/library/busybox:1.37".into(), ..service_job("roll-preview-public", "serve", Some(8080)) };
+        e.fargate.prepare(&public, tree.path()).await.unwrap();
+        e.fargate.remove(&public.name).await;
+    }
+}
+
 /// An address a closed task let go of is never another's list: when the node removes a closed
 /// task and starts another of another preview at the same address (every task of the fake has
 /// one), the proxy says the new one's network at once, never what it read of the old; once
