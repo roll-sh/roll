@@ -6195,6 +6195,14 @@ async fn a_pull_request_is_assigned_to_a_person() {
     let events = w.a.req("GET", &format!("{at}/events"), None, A).await.1;
     let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).filter(|k| k.contains("assigned")).collect();
     assert_eq!(kinds, ["assigned", "unassigned"], "{events}");
+    let named: Vec<&Value> = events.as_array().unwrap().iter().filter(|e| e["kind"] == "assigned" || e["kind"] == "unassigned").map(|e| &e["data"]).collect();
+    assert_eq!(named, [&json!({ "to": "bo" }), &json!({ "from": "bo" })], "{events}");
+    // A token that's no person's still tells the assignee (from roll).
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [inbox[0]["id"].clone()] }))).await;
+    let (s, c) = w.a.req("PATCH", &at, Some(json!({ "assignee": "bo" })), A).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let inbox = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!((inbox[0]["reason"].as_str(), inbox[0]["read"].as_bool()), (Some("assigned"), Some(false)), "{inbox}");
 }
 
 /// Watching a repo (GitHub's Watch): all activity writes a watcher's row for each pull request or
@@ -6221,6 +6229,19 @@ async fn watching_a_repo_reaches_the_inbox() {
     seen.sort();
     assert_eq!(seen, [("subscribed".to_string(), "watched".to_string()), ("subscribed".to_string(), "watched issue".to_string())], "{rows}");
     assert!(w.as_person("ana", "GET", "/v1/code/inbox", None).await.1.as_array().unwrap().is_empty());
+    // A bot's pull request too (its comments' author), as GitHub tells watchers of a bot's.
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": rows.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>() }))).await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{}/comments", c["id"].as_str().unwrap()), Some(json!({ "body": "@rev have a look" }))).await;
+    let session = &w.sessions(c["id"].as_str().unwrap()).await[0];
+    let (_, full) = w.a.req("GET", &format!("/v1/code/agents/acme/bots/rev/sessions/{}", session["id"].as_str().unwrap()), None, A).await;
+    let turn = full["turns"][0]["id"].as_str().unwrap().to_string();
+    let token = w.a.code.mint_turn_token(&turn, i64::MAX).unwrap();
+    let (s, bc) = w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "by the bot", "message": "m", "files": { "bot.txt": { "content": "b\n" } } })), Some(token.as_str())).await;
+    assert_eq!(s, StatusCode::CREATED, "{bc}");
+    w.a.code.fan_out_watchers().unwrap();
+    let rows = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert!(rows.as_array().unwrap().iter().any(|r| r["subject"]["title"] == "by the bot" && r["reason"] == "subscribed"), "{rows}");
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": rows.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>() }))).await;
     // Ignored: a comment no longer reaches bo, a mention still does.
     w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": rows.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>() }))).await;
     w.as_person("bo", "PUT", at, Some(json!({ "level": "ignore" }))).await;
