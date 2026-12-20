@@ -4335,6 +4335,43 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A sorted UNION's arms in an index's order, merged as they are read (2026-12-20, agent 361)
+
+cand/a361-54 (HANDOFF, the section of that name). Plain dist builds of origin af6b1d2560's sources and of the
+candidate (fc5a7f000e), made alike; 1,000,000-row arms (`a361g_t (id int, k int, t text, f float8)`, k = id % 40,
+indexes on id and on k, vacuumed), work_mem 64MB, max_parallel_workers_per_gather 0; lane c, no batch train
+active. M user instructions a statement (origin, the candidate, the candidate, origin):
+
+| statement | form before -> now (PostgreSQL 18.6's) | origin | the candidate | |
+|---|---|---|---|---|
+| UNION of ids ORDER BY 1 | hashed, then sorted -> a merge of two Index Only Scans | 3,722.6 3,722.5 | 3,012.5 3,013.8 | -19% |
+| UNION of ids (enable_hashagg off) | the same | 3,718.7 3,718.5 | 3,005.7 3,005.6 | -19% |
+| UNION of ids, three arms, ORDER BY 1 | the same, three scans | 4,916.1 4,915.9 | 4,772.6 4,772.6 | -2.9% |
+| UNION of k (40 values) ORDER BY 1 | the same, two scans | 2,438.7 2,438.7 | 2,125.6 2,117.1 | -13% |
+| UNION of k (enable_hashagg off) | the same | 2,438.2 2,438.2 | 2,113.1 2,113.0 | -13% |
+| UNION of id and id + 0 ORDER BY 1 (an arm without an index: left as it is) | hashed, then sorted | 4,026.1 4,025.8 | 4,020.1 4,019.9 | level |
+| INTERSECT of ids (enable_hashagg off; unchanged) | SetOp over two Index Only Scans | 2,645.6 2,638.5 | 2,634.9 2,634.9 | level |
+| UNION of text, no ORDER BY (unchanged) | hashed | 3,440.4 3,440.0 | 3,442.5 3,442.1 | level |
+| INTERSECT of text, no index (unchanged) | hashed | 4,075.2 4,075.3 | 4,075.2 4,074.7 | level |
+
+Peak anonymous memory over the idle server's, MB, the same builds and statements, one pass:
+
+| statement | origin | the candidate |
+|---|---|---|
+| UNION of ids ORDER BY 1 | 167.4 | 18.3 |
+| UNION of ids, three arms | 162.1 | 18.2 |
+| UNION of k (enable_hashagg off) | 57.2 | 10.0 |
+| UNION of id and id + 0 (left as it is) | 165.6 | 166.7 |
+| UNION of text, hashed (unchanged) | 171.5 | 171.4 |
+
+(Origin's column was read again in the lane four hours after the candidate's: a batch train began during its
+first pass, which read 164.6, 163.5, 57.2, 163.8, 171.0.)
+
+What the first form of the candidate measured (its base d0e318ac7c, the same cells and lane), and the final form
+avoids: every arm ordered on its own and a mixed list merged with the unordered arm's sorted rows, 4,026.1 ->
+4,785.8 (+19%); the merge fed every row instead of each arm's runs' first rows, the 40-value UNION 2,438.7 ->
+2,896.4 (+19%) and three arms 4,916.2 -> 5,109.1 (+3.9%).
+
 ## A sorted INTERSECT's / EXCEPT's arms in an index's order (2026-12-19, agent 361)
 
 cand/a361-45b (HANDOFF, the section of that name): the set operations whose arms are now read from an index in

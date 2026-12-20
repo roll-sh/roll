@@ -28124,6 +28124,32 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A sorted UNION's arms in an index's order, merged as they are read (agent 361)
+
+cand/a361-54, what "A sorted INTERSECT's / EXCEPT's arms in an index's order" below left. 18.6 gives a sorted
+UNION a Merge Append of its arms, each arm's cheapest path in the UNION's order. roll now plans that where
+every arm has an index in the order, and runs it as planned.
+Planner (`sql/paths.rs` `order_setop_arms` / `order_setop_arm`): a UNION's arms are ordered together or not at
+all. An arm that is a UNION, or a UNION ALL, is a list of the outer UNION's arms; the columns' types are the
+first arm's (a UNION whose left input was a UNION had none and ordered nothing); a UNION that is an arm of
+another set operation is not decided as if it stood alone (`plan_ordered_append`'s `nested`, from
+`binder/select.rs`).
+Executor (`exec/nodes.rs` `SetOpNode::sorted_union`, 360's file: the early return and a counter;
+`exec/setop_sorted.rs` `union_merged`, `Arm`, `Rows.arms`): arms that all come in order are merged as they are
+read and the first row of each run kept, nothing hashed, sorted or held. An arm hands the merge only the first
+row of each of its own runs (`Arm::next`), and `Order::cmp` compares two integers or dates itself. Not under
+EXPLAIN ANALYZE, nor where equal rows can differ. Debug builds check that the merge's rows never go back.
+BENCH "A sorted UNION's arms in an index's order, merged as they are read": two arms -19%, three -2.9%, a
+40-value column -13% instructions, 167 -> 18 MB; a mixed list, INTERSECT and the hashed forms level. Golden
+`a361_setop_index_arms` (18.6) with its UNION statements; `tests/query_spill.rs`
+`a_unions_ordered_arms_are_merged`; five mutants.
+**Left** (EXPLAIN only, the rows are 18.6's). A UNION with an arm that has no index in the order: 18.6 reads
+the arms it can from their indexes and sorts the rest under the Merge Append; roll keeps every arm a
+sequential scan, because merging a sorted arm in measured 19% slower than hashing all of them (BENCH).
+Also in the gap log: an arm ordered on a prefix (18.6: Incremental Sort over an Index Scan); an arm
+that is a join or a GROUP BY planned in the order; `a UNION ALL b UNION c ORDER BY 1` with hashing on shown
+as `Sort -> Append(a, b)` for one arm.
+
 ## A sorted INTERSECT's / EXCEPT's arms in an index's order (agent 361)
 
 cand/a361-45b, the change parked in "A user routine's `=` under IS DISTINCT FROM, NULLIF and IN; and a parked
@@ -28138,8 +28164,8 @@ through projections of its columns, of types whose equal values are the same val
 BENCH "A sorted INTERSECT's / EXCEPT's arms in an index's order": -27% / -33% / -25% instructions, 266 -> 18 /
 27 / 122 MB. Golden `a361_setop_index_arms` (18.6), the golden suite on verify and verify-checked, query_spill
 set_operations, three mutants.
-**Left.** A UNION's arms: for these types the executor hashes and sorts a UNION whatever its arms' order, so
-ordered arms cost +5.3% there; the next candidate merges such a UNION as it reads it (on 362's a362-54).
+**Left.** A UNION's arms: for these types the executor hashed and sorted a UNION whatever its arms' order, so
+ordered arms cost +5.3% there. Done in cand/a361-54, the section above: such a UNION is merged as it is read.
 
 ## A composite type's dropped attribute keeps its row and the others their numbers (agent 363)
 
