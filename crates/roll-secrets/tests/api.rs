@@ -7083,6 +7083,10 @@ async fn a_binding_enrolled_through_a_proxy_is_proxy_only_and_rekeys_only_with_a
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&rekeyed));
 
+    // Turning it off is an admin's own call: never a token's.
+    let token = api.token(json!({ "actions": ["read", "write", "admin"] }));
+    let (s, e) = api.req(Method::PATCH, &format!("/cas/{id}/est/bindings/{user}"), Some(json!({ "proxied_only": false })), Some(&token)).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
     // An admin turns it off, audited: a request straight to roll works again.
     let edited = api.ok(Method::PATCH, &format!("/cas/{id}/est/bindings/{user}"), Some(json!({ "proxied_only": false }))).await;
     assert_eq!((edited["proxied_only"].as_bool(), edited["renew_same_key"].as_bool()), (Some(false), Some(false)), "{edited}");
@@ -7090,6 +7094,15 @@ async fn a_binding_enrolled_through_a_proxy_is_proxy_only_and_rekeys_only_with_a
     assert!(audit.to_string().contains(&format!("{user} is no longer proxy-only")), "{audit}");
     let (s, _, body) = est_call(&api.router, Method::POST, &reenroll, me, Some(csr(&rekeyed))).await;
     assert_eq!(s, StatusCode::OK, "{body}");
+    // And it stays off: a later request through the proxy doesn't turn it on again.
+    let again = rcgen::KeyPair::generate().unwrap();
+    let rekey = csr(&again);
+    let v2 = proxied_v2(pid, secret, &id, "simplereenroll", "fake-nonce-2004", None, &rekey);
+    let (s, _, body) = est_call_with(&api.router, Method::POST, &reenroll, me, Some(rekey), &v2).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let listed = api.ok(Method::GET, &format!("/cas/{id}/est"), None).await;
+    let binding = listed["bindings"].as_array().unwrap().iter().find(|b| b["id"] == user.as_str()).unwrap().clone();
+    assert_eq!(binding["proxied_only"], false, "an admin's off holds: {binding}");
 }
 
 /// An address proxy's addresses are single hosts: a range would let anything else in it (a
@@ -11580,12 +11593,13 @@ async fn a_lasting_approval_ends_and_its_maker_renews_it() {
     };
     assert!(row().await["expires_at"].is_null(), "no end until lasting_days is set");
 
-    // Set: the row gets the full term from now, and still resolves.
+    // Set: the row gets an end a term from now, and still resolves.
     let before = code_sql::now_ms();
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "lasting_days": 30 }))).await;
     let r = row().await;
     let ends = r["expires_at"].as_i64().unwrap_or_else(|| panic!("{r}"));
-    assert!(ends >= before + 30 * 86_400_000 && r["expired"] == false && r["approval"] == first.as_str(), "{r}");
+    // Within the last fifth of the term: rows given an end at once don't all end on one day.
+    assert!(ends >= before + 24 * 86_400_000 && r["expired"] == false && r["approval"] == first.as_str(), "{r}");
     assert_eq!(resolves().await.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
 
     // Past its end: nobody reads production through it, and the sweep audits that once.
@@ -11600,13 +11614,24 @@ async fn a_lasting_approval_ends_and_its_maker_renews_it() {
     let expired = audit.as_array().unwrap().iter().filter(|a| a["action"] == "lasting.expired").count();
     assert_eq!(expired, 1, "{audit}");
 
-    // Renewing it spends a new lasting approval for exactly it, never a look; bob can't renew hers.
+    // Renewing it spends a new lasting approval for exactly it, never a look. A token with no
+    // person never renews someone else's row, nor bob's token (an admin's renewal is his session's).
     let r = row().await;
     let renew = format!("/environments/production/lasting-access/value-reference/{}/renew", r["id"].as_str().unwrap());
     let (s, v) = api.as_member("ada", Method::POST, &renew, None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
-    let (s, v) = api.as_member("bob", Method::POST, &renew, None).await;
+    let all = [roll_secrets::Action::Read, roll_secrets::Action::Reveal, roll_secrets::Action::Admin];
+    let nobody = api.gate.issue("fake-ci", roll_secrets::access::rule(&api.project, None, None, &all), None);
+    let (s, v) = api.req(Method::POST, &renew, None, Some(&nobody)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let bobs = api.gate.issue("bob's", roll_secrets::access::rule(&api.project, None, None, &all), Some("usr_bob"));
+    let (s, v) = api.req(Method::POST, &renew, None, Some(&bobs)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{v}");
+    assert_eq!(row().await["expired"], true, "neither renewed it");
+    // She finds it in her own rows ("mine"), and renews it there under a new approval.
+    let (s, mine) = api.as_member("ada", Method::GET, "/environments/production/lasting-access?mine=true", None).await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert!(mine.as_array().unwrap().iter().all(|m| m["person"] == "usr_ada") && mine.as_array().unwrap().iter().any(|m| m["id"] == r["id"] && m["expired"] == true), "{mine}");
     let again = approved(json!({ "kind": "lasting", "lasting": r["lasting"], "reason": "still uses it" })).await;
     let (s, v) = api.as_member("ada", Method::POST, &renew, None).await;
     assert_eq!((s, v["approval"].as_str()), (StatusCode::OK, Some(again.as_str())), "{v}");
@@ -11617,6 +11642,141 @@ async fn a_lasting_approval_ends_and_its_maker_renews_it() {
     let (_, audit) = api.call(Method::GET, "/audit?env=production", None).await;
     assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "lasting.renew"), "{audit}");
     assert!(!audit.to_string().contains("fake-db-url"), "{audit}");
+    // A standing admin renews hers from his session, spending nothing: it keeps her approval.
+    let (s, v) = api.as_member("bob", Method::POST, &renew, None).await;
+    assert_eq!((s, v["approval"].is_null()), (StatusCode::OK, true), "{v}");
+    assert_eq!(row().await["approval"].as_str(), Some(again.as_str()));
+}
+
+/// What ends stops (docs/secrets.md, "Lasting access that ends"): past its end a sync pushes
+/// nothing, and an identity logs in no more, the tokens it gave out revoked by the sweep that
+/// finds the end, not left to run out.
+#[tokio::test]
+async fn an_ended_sync_stops_pushing_and_an_ended_identitys_tokens_are_revoked() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "lasting_days": 30 }))).await;
+    let requests = "/environments/production/reveal-requests";
+    let api = &api;
+    let approved = |lasting: Value| async move {
+        let (s, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": lasting, "reason": "fake ci" }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let (s, v) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", r["id"].as_str().unwrap()), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    let made = |path: &'static str, body: Value| async move {
+        let (s, v) = api.as_member("ada", Method::POST, path, Some(body.clone())).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+        approved(v["lasting"].clone()).await;
+        let (s, v) = api.as_member("ada", Method::POST, path, Some(body)).await;
+        assert!(s.is_success(), "{v}");
+        v
+    };
+    made("/syncs", json!({ "environment": "production", "kind": "fake", "target": { "name": "ci" } })).await;
+    let issuer = Issuer::new();
+    *api.sent.1.lock().unwrap() = Some(issuer.jwks());
+    let i = made("/identities", json!({ "name": "deploy", "issuer": ISSUER, "audience": "roll", "subject": "repo:acme/web:ref:refs/heads/main", "environments": ["production"], "actions": ["read", "reveal"], "ttl_minutes": 10 })).await;
+    api.secrets.sweep().unwrap();
+    let pushed = api.sync.pushes.lock().unwrap().len();
+    assert!(pushed >= 1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let login = json!({ "identity": i["id"], "token": issuer.sign(json!({ "iss": ISSUER, "aud": "roll", "sub": "repo:acme/web:ref:refs/heads/main", "exp": now + 300, "iat": now })) });
+    let (s, l) = api.call(Method::POST, "/v1/secrets/login", Some(login.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    let token = l["token"].as_str().unwrap().to_string();
+    assert_eq!(api.req(Method::GET, "/environments/production/values", None, Some(&token)).await.0, StatusCode::OK);
+
+    // Both end.
+    api.db.write(|c| c.execute("UPDATE lasting_approvals SET ends_at = 1000 WHERE registration IN ('sync', 'identity')", ())).unwrap();
+    api.set("production", "DB_URL", "fake-db-url-2").await;
+    api.secrets.sweep().unwrap();
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "an ended sync pushes nothing");
+    assert!(!api.call(Method::POST, "/v1/secrets/login", Some(login)).await.0.is_success(), "an ended identity doesn't log in");
+    assert!(!api.req(Method::GET, "/environments/production/values", None, Some(&token)).await.0.is_success(), "its live token was revoked");
+    let audit = api.ok(Method::GET, "/audit?action=lasting.expired", None).await;
+    assert!(audit.to_string().contains("1 live token revoked"), "{audit}");
+}
+
+/// Deleting a registration takes its lasting rows with it (docs/secrets.md, "Lasting access that
+/// ends"): nothing is listed for it after, and no reminder of its end is mailed. Resumed by someone
+/// who waits on no one after its end, it gets a fresh one, audited as renewed.
+#[tokio::test]
+async fn a_deleted_syncs_lasting_rows_go_with_it_and_nothing_is_mailed() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "lasting_days": 30 }))).await;
+    let sync = json!({ "environment": "production", "kind": "fake", "target": { "name": "ci" } });
+    let (_, v) = api.as_member("ada", Method::POST, "/syncs", Some(sync.clone())).await;
+    let requests = "/environments/production/reveal-requests";
+    let (s, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "fake ci" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", r["id"].as_str().unwrap()), None).await;
+    let (s, made) = api.as_member("ada", Method::POST, "/syncs", Some(sync)).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let end = |id: String| api.db.read(move |c| c.query_row("SELECT ends_at FROM lasting_approvals WHERE registration = 'sync' AND registration_id = ?", [&id], |r| r.get::<_, Option<i64>>(0)).optional()).unwrap().flatten();
+    assert!(end(id.clone()).is_some(), "it ends");
+
+    // Past its end, paused, and resumed by the operator, who waits on no one: a fresh end.
+    api.ok(Method::PATCH, &format!("/syncs/{id}"), Some(json!({ "paused": true }))).await;
+    api.db.write(|c| c.execute("UPDATE lasting_approvals SET ends_at = 1000 WHERE registration = 'sync'", ())).unwrap();
+    api.ok(Method::PATCH, &format!("/syncs/{id}"), Some(json!({ "paused": false }))).await;
+    assert!(end(id.clone()).is_some_and(|e| e > code_sql::now_ms() + 29 * 86_400_000), "a fresh end");
+    let audit = api.ok(Method::GET, "/audit?action=lasting.renew", None).await;
+    assert!(audit.to_string().contains(&format!("sync {id}, made again, reads production again")), "{audit}");
+
+    // Its end within the week, and then it's deleted: its rows go, and nothing is mailed.
+    api.db.write(|c| c.execute("UPDATE lasting_approvals SET ends_at = ? WHERE registration = 'sync'", [code_sql::now_ms() + 86_400_000])).unwrap();
+    api.ok(Method::DELETE, &format!("/syncs/{id}"), None).await;
+    assert_eq!(end(id.clone()), None);
+    api.secrets.sweep().unwrap();
+    let queued = api.db.read(|c| c.query_row("SELECT COUNT(*) FROM request_mails WHERE request_id LIKE 'lse:%'", (), |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(queued, 0, "nothing is mailed for a deleted sync");
+}
+
+/// Turning ends on gives every row of every kind an end, however many (the list shows 500 of a
+/// kind), spread over the last fifth of the term so they don't all end on one day.
+#[tokio::test]
+async fn turning_ends_on_gives_every_row_an_end() {
+    let api = Api::new().await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    let ops: Vec<Value> = (0..520).map(|i| json!({ "op": "set", "key": format!("REF_{i}"), "value": "${production.DB_URL}" })).collect();
+    api.ok(Method::POST, "/environments/staging/changes", Some(json!({ "ops": ops }))).await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let before = code_sql::now_ms();
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "lasting_days": 30 }))).await;
+    let ends: Vec<i64> = api.db.read(|c| c.query("SELECT ends_at FROM lasting_approvals WHERE registration = 'value-reference' AND ends_at IS NOT NULL", (), |r| r.get(0))).unwrap();
+    assert_eq!(ends.len(), 520);
+    let term = 30 * 86_400_000;
+    assert!(ends.iter().all(|e| *e >= before + term - term / 5 && *e <= code_sql::now_ms() + term), "within the last fifth of the term");
+    assert!(ends.iter().collect::<std::collections::BTreeSet<_>>().len() > 100, "spread, not one day");
+}
+
+/// An approval counts as its approver is now (docs/secrets.md, "Approved reveals"): one whose
+/// approver left the project is never spent, in the write that would make the link either.
+#[tokio::test]
+async fn a_lasting_approval_whose_approver_left_is_refused_when_its_spent() {
+    let api = Api::new().await;
+    api.member("ada", "admin", None).await;
+    api.member("bob", "admin", None).await;
+    api.set("production", "DB_URL", "fake-db-url").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true }))).await;
+    let write = json!({ "value": "${production.DB_URL}" });
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/staging/secrets/DB", Some(write.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let requests = "/environments/production/reveal-requests";
+    let (s, r) = api.as_member("ada", Method::POST, requests, Some(json!({ "kind": "lasting", "lasting": v["lasting"], "reason": "staging uses production's database" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let (s, a) = api.as_member("bob", Method::POST, &format!("{requests}/{}/approve", r["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{}/members/usr_bob", api.project), None).await.0, StatusCode::NO_CONTENT);
+    let (s, v) = api.as_member("ada", Method::PUT, "/environments/staging/secrets/DB", Some(write)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("lasting_approval_required")), "{v}");
+    let (_, shown) = api.as_member("ada", Method::GET, &format!("{requests}/{}", r["id"].as_str().unwrap()), None).await;
+    assert_eq!(shown["state"], "approved", "never spent: {shown}");
 }
 
 /// A lasting-access row shows its last use (docs/secrets.md, "Lasting access that ends"): one with
@@ -11646,6 +11806,9 @@ async fn lasting_access_with_no_use_is_flagged_unused_until_it_reads() {
     let (s, p) = (api.secrets.clone(), api.project.clone());
     let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
     assert_eq!(got.values.get("DB").map(|v| v.expose().to_string()).as_deref(), Some("fake-db-url"));
+    // Noted in memory by the read; written by the sweep, never by a read.
+    assert_eq!(row().await["unused"], true);
+    api.secrets.sweep().unwrap();
     let r = row().await;
     assert_eq!((r["unused"].as_bool(), r["last_used_at"].as_i64().is_some()), (Some(false), true), "{r}");
 }

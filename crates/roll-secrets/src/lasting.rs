@@ -93,6 +93,8 @@ const USES_MAX: usize = 100_000;
 pub(crate) const USES_SINCE: &str = "secrets-lasting-uses-1";
 /// Rows the sweep claims a pass.
 const SWEEP_TAKE: i64 = 100;
+/// The most uses one write of [`Secrets::flush_lasting_uses`] holds.
+const FLUSH_ROWS: usize = 1_000;
 
 
 /// The most rows of each kind listed.
@@ -100,36 +102,132 @@ const LIST_MAX: i64 = 500;
 
 /// The lasting approvals one registration used, per environment (`env_id`, the reveal request's
 /// id): none where no environment asks, or for a caller who waits on no one. Every registration
-/// that asks for lasting access records it in its own write.
+/// that asks for lasting access records it in its own write, and with it an end in each
+/// environment it reads that sets `lasting_days` ([`Lasted::record`]), approved or not.
 #[must_use = "record it in the registration's own write (Lasted::record)"]
 #[derive(Debug, Default)]
-pub(crate) struct Lasted(Vec<(String, String)>);
+pub(crate) struct Lasted {
+    used: Vec<(String, String)>,
+    reads: Reads,
+}
+
+/// The environments a registration recorded with no environment of its own (an identity, a
+/// gateway, a backup) reads, for its ends where no approval was asked.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Every environment of its project (a gateway's, a backup's, an identity's rule over all).
+    #[default]
+    Every,
+    /// These (an identity's rule's environments, by slug).
+    Slugs(std::collections::BTreeSet<String>),
+    /// None as people (an identity's rule that doesn't reveal).
+    Nothing,
+}
 
 impl Lasted {
     pub(crate) fn one(env_id: String, request: String) -> Lasted {
-        Lasted(vec![(env_id, request)])
+        Lasted { used: vec![(env_id, request)], reads: Reads::Every }
+    }
+
+    /// Asked of nothing: what it records ends nowhere.
+    pub(crate) fn nothing() -> Lasted {
+        Lasted { used: vec![], reads: Reads::Nothing }
+    }
+
+    /// It reads these environments (slugs; `None`: every one), where no environment of its own is
+    /// named when it's recorded.
+    pub(crate) fn reading(mut self, envs: &Option<Vec<String>>) -> Lasted {
+        self.reads = match envs {
+            None => Reads::Every,
+            Some(e) => Reads::Slugs(e.iter().cloned().collect()),
+        };
+        self
     }
 
     pub(crate) fn extend(&mut self, other: Lasted) {
-        self.0.extend(other.0);
+        self.used.extend(other.used);
+        self.reads = match (std::mem::take(&mut self.reads), other.reads) {
+            (Reads::Every, _) | (_, Reads::Every) => Reads::Every,
+            (Reads::Nothing, r) | (r, Reads::Nothing) => r,
+            (Reads::Slugs(mut a), Reads::Slugs(b)) => {
+                a.extend(b);
+                Reads::Slugs(a)
+            }
+        };
+    }
+
+    /// The approval used in `env_id`, if one was.
+    pub(crate) fn approval(&self) -> Option<&str> {
+        self.used.first().map(|(_, r)| r.as_str())
     }
 
     /// The approvals this definition of registration `id` (of kind `registration`, one of
     /// [`crate::reveal_requests::REGISTRATIONS`]) was made under, in place of what an earlier one
     /// recorded: in the write that makes or changes it. `env_id`: the one environment it reads (a
-    /// sync, hosts, a share), else every environment (an identity, a gateway). Only the database.
-    /// Each carries its environment's end, if it sets `lasting_days`.
-    pub(crate) fn record(&self, c: &Conn<'_>, project: &str, registration: &str, id: &str, env_id: Option<&str>, now: i64) -> Result<()> {
-        match env_id {
+    /// sync, hosts, a share, a link, a preview's rule), else the environments it [`Reads`] (an
+    /// identity, a gateway, a backup). Only the database. Each carries its environment's end where
+    /// it sets `lasting_days`, and an environment it reads there that no approval was asked in (a
+    /// caller who waits on no one: an admin's session, a person's write before the environment
+    /// asked) gets a row with no approval (`request_id` `''`) that carries the end: what reads as
+    /// a person ends whoever made it. Not a bootstrap token's (it's not listed: its identity's own
+    /// rows end it), nor what the operator or a token with no person made (it doesn't read as a
+    /// person; a link does whoever made it), unless it was recorded before (a person's sync the
+    /// operator resumes). A row past its end that this gives a new one is
+    /// renewed, audited `lasting.renew`.
+    pub(crate) fn record(&self, c: &Conn<'_>, w: &Recording<'_>, registration: &str, id: &str, env_id: Option<&str>) -> Result<()> {
+        let (project, now) = (w.project, w.now);
+        let only = |sql: &str| match env_id {
+            Some(_) => format!("{sql} AND a.env_id = ?"),
+            None => format!("{sql} AND a.project_id = ?"),
+        };
+        let place = env_id.unwrap_or(project);
+        let ended: Vec<(String, String, i64)> = c.query(
+            &only("SELECT a.env_id, e.slug, a.ends_at FROM lasting_approvals a JOIN environments e ON e.id = a.env_id WHERE a.registration = ? AND a.registration_id = ? AND a.ends_at <= ?"),
+            params![registration, id, now, place],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let had = match env_id {
             Some(env) => c.execute("DELETE FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND env_id = ?", [registration, id, env])?,
             None => c.execute("DELETE FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND project_id = ?", [registration, id, project])?,
         };
-        for (env_id, request) in &self.0 {
+        let ends = registration != "bootstrap";
+        for (env_id, request) in &self.used {
             c.execute(
                 "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at, ends_at)
-                 VALUES (?, ?, ?, ?, ?, ?, (SELECT ? + lasting_days * ? FROM environments WHERE id = ? AND protected = 1 AND COALESCE(reveal_approval, 0) = 1))",
-                params![registration, id, env_id, project, request, now, now, DAY_MS, env_id],
+                 VALUES (?, ?, ?, ?, ?, ?, (SELECT ? + lasting_days * ? FROM environments WHERE id = ? AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 AND ? = 1))",
+                params![registration, id, env_id, project, request, now, now, DAY_MS, env_id, i64::from(ends)],
             )?;
+        }
+        // Read as a person: a link (whoever made it), one a person makes or changes, or one that
+        // was recorded here before (a person's sync the operator resumes keeps ending).
+        let as_person = had > 0 || crate::gated_links::LINKS.contains(&registration) || crate::access::is_person(w.caller.made_by());
+        if ends && as_person && self.reads != Reads::Nothing {
+            const ENDING: &str = "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at, ends_at)
+                SELECT ?, ?, id, project_id, '', ?, ? + lasting_days * ? FROM environments
+                WHERE project_id = ? AND forgotten_at IS NULL AND protected = 1 AND COALESCE(reveal_approval, 0) = 1 AND lasting_days IS NOT NULL";
+            const KEEP: &str = "ON CONFLICT (registration, registration_id, env_id) DO NOTHING";
+            match (env_id, &self.reads) {
+                (Some(env), _) => c.execute(&format!("{ENDING} AND id = ? {KEEP}"), params![registration, id, now, now, DAY_MS, project, env])?,
+                (None, Reads::Every) => c.execute(&format!("{ENDING} {KEEP}"), params![registration, id, now, now, DAY_MS, project])?,
+                (None, Reads::Slugs(slugs)) => {
+                    let mut n = 0;
+                    for slug in slugs {
+                        n += c.execute(&format!("{ENDING} AND slug = ? {KEEP}"), params![registration, id, now, now, DAY_MS, project, slug])?;
+                    }
+                    n
+                }
+                (None, Reads::Nothing) => 0,
+            };
+        }
+        for (env, slug, end) in ended {
+            let new: Option<(i64, String)> = c
+                .query_row("SELECT ends_at, request_id FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND env_id = ? AND ends_at > ?", params![registration, id, env, now], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((until, request)) = new {
+                let under = if request.is_empty() { "no approval: its maker waits on no one there".to_string() } else { format!("under {request}") };
+                let summary = format!("{registration} {id}, made again, reads {slug} again: its lasting approval there ended {} and now ends {} ({under})", crate::deleted::utc(end), crate::deleted::utc(until));
+                crate::audit::record(c, w.mac, project, w.caller, "lasting.renew", Some(&slug), None, &[], &summary, now)?;
+            }
         }
         Ok(())
     }
@@ -137,6 +235,28 @@ impl Lasted {
     /// Dropped: what it was used for isn't kept here (a reference a product binds, an identity a
     /// restore brings back disabled and with no maker, which enabling asks for again).
     pub(crate) fn not_kept(self) {}
+}
+
+/// Who records a registration's lasting approvals, and when ([`Lasted::record`]).
+pub(crate) struct Recording<'a> {
+    pub project: &'a str,
+    /// Who makes or changes it: what it made reads as a person when [`Caller::made_by`] is one.
+    pub caller: &'a Caller,
+    pub mac: &'a crate::Keyring,
+    pub now: i64,
+}
+
+/// Registration `id` of kind `registration` is deleted (`env_id`: from that environment only, a
+/// share's id naming only the project and folder): its lasting approvals and uses go, in the
+/// delete's own write, so nothing is mailed or listed for it after.
+pub(crate) fn forget(c: &Conn<'_>, registration: &str, id: &str, env_id: Option<&str>) -> Result<()> {
+    for t in ["lasting_approvals", "lasting_uses"] {
+        match env_id {
+            Some(env) => c.execute(&format!("DELETE FROM {t} WHERE registration = ? AND registration_id = ? AND env_id = ?"), [registration, id, env])?,
+            None => c.execute(&format!("DELETE FROM {t} WHERE registration = ? AND registration_id = ?"), [registration, id])?,
+        };
+    }
+    Ok(())
 }
 
 /// One registration that reads an environment as a person (`GET …/environments/{env}/lasting-access`).
@@ -249,19 +369,27 @@ struct Found {
 impl Secrets {
     /// What reads `slug` as people, made-before-the-protection first, then newest first: for its
     /// standing admins (those who decide its reveal requests; an elevation doesn't show it) and the
-    /// operator. 404 to anyone else.
-    pub fn lasting_access(&self, project: &str, slug: &str, caller: &Caller) -> Result<Vec<LastingAccess>> {
+    /// operator. Anyone else who may read the environment gets their own rows, the ones that read as
+    /// them (the "mine" view, `?mine=true`, which an admin may ask for too), so they see what they
+    /// must renew; 404 to anyone else.
+    pub fn lasting_access(&self, project: &str, slug: &str, mine: bool, caller: &Caller) -> Result<Vec<LastingAccess>> {
         if !caller.grants.sees(project) {
             return Err(Error::NotFound(format!("no project {project}")));
         }
         let dek = self.project(project)?;
-        if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
-            return Err(Error::NotFound(format!("no environment {slug}")));
-        }
-        // Uses noted on this node show at once.
-        self.flush_lasting_uses();
+        let admin = self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))?;
+        let me = caller.person_behind().or_else(|| Some(caller.did()).filter(|d| crate::access::is_person(d))).map(str::to_string);
+        let me = match (admin && !mine, me) {
+            (true, _) => None,
+            (false, Some(me)) if caller.allows(Action::Read, &Scope::env(project, slug)) => Some(me),
+            _ => return Err(Error::NotFound(format!("no environment {slug}"))),
+        };
         let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
-        self.lasting_rows(&env, &dek)
+        let rows = self.lasting_rows(&env, &dek)?;
+        Ok(match me {
+            None => rows,
+            Some(me) => rows.into_iter().filter(|r| r.person == me).collect(),
+        })
     }
 
     /// [`Secrets::lasting_access`]'s rows, asked of nobody.
@@ -278,7 +406,7 @@ impl Secrets {
             let uses: HashMap<(String, String), i64> =
                 c.query("SELECT registration, registration_id, at FROM lasting_uses WHERE env_id = ?", [&env.id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.into_iter().collect();
             let since: Option<i64> = c.query_row("SELECT at FROM code_migrations WHERE name = ?", [USES_SINCE], |r| r.get(0)).optional()?;
-            Ok::<_, Error>((self.found(c, env, dek)?, approvals, uses, since.unwrap_or(0)))
+            Ok::<_, Error>((self.found(c, env, dek, LIST_MAX)?, approvals, uses, since.unwrap_or(0)))
         })?;
         let gated = crate::gated_links::gated(env);
         let unused_ms = env.unused_after_days.unwrap_or(UNUSED_AFTER_DAYS) * DAY_MS;
@@ -328,20 +456,89 @@ impl Secrets {
         Ok(out)
     }
 
-    /// The rows of `env`'s list that aren't links (registration, id): what gets an end, besides
-    /// its links, where its lasting approvals start ending ([`give_ends`]).
-    pub(crate) fn lasting_keys(&self, env: &envs::EnvRow, dek: &crate::crypto::Dek) -> Result<Vec<(String, String)>> {
-        let link = |r: &str| [crate::gated_links::VALUE_REFERENCE, crate::gated_links::IMPORT, crate::gated_links::BASE, "promote"].contains(&r);
-        Ok(self.lasting_rows(env, dek)?.into_iter().filter(|r| !link(&r.lasting.registration)).map(|r| (r.lasting.registration, r.id)).collect())
+    /// Whether each maker of what reads `env` (every row of every kind) reads as a person: what
+    /// [`Secrets::give_ends`] gives an end to, besides links (anyone's). Looked up before the
+    /// policy's write, which asks again for a maker it doesn't find here.
+    pub(crate) fn lasting_makers(&self, env: &envs::EnvRow, dek: &crate::crypto::Dek) -> Result<HashMap<String, bool>> {
+        let found = self.db.read(|c| self.found(c, env, dek, i64::MAX))?;
+        let mut out = HashMap::new();
+        for f in found {
+            if !out.contains_key(&f.by) {
+                let person = self.reads_as_person(&f.by)?;
+                out.insert(f.by, person);
+            }
+        }
+        Ok(out)
     }
 
-    /// Every registration that reads `env` as its maker, whoever that is.
-    fn found(&self, c: &Conn<'_>, env: &envs::EnvRow, dek: &crate::crypto::Dek) -> Result<Vec<Found>> {
+    /// Whether what `by` made reads as a person: its maker is one, or a token of theirs.
+    pub(crate) fn reads_as_person(&self, by: &str) -> Result<bool> {
+        Ok(!by.is_empty() && matches!(self.maker(by)?, Origin::Person(_)))
+    }
+
+    /// `env` starts ending its lasting approvals (in the write that sets `lasting_days`): every
+    /// row of its list (every one of every kind, read in this write, so nothing made meanwhile is
+    /// missed) and every lasting approval recorded there without an end gets one, within the last
+    /// fifth of the term from `now` ([`spread_end`], by the row: they don't all end on one day).
+    /// Rows it records carry no approval, and no time they were made or renewed (`at` 0), so
+    /// whether they're `unused` still counts from when they were made. Nothing is cut off at once.
+    /// What reads as a person is asked of `makers` ([`Secrets::lasting_makers`], read before the
+    /// write): a maker it doesn't have is answered as `Err` (look it up, then write again). How
+    /// many got an end.
+    pub(crate) fn give_ends(&self, c: &Conn<'_>, env: &envs::EnvRow, dek: &crate::crypto::Dek, makers: &HashMap<String, bool>, now: i64, days: i64) -> Result<std::result::Result<i64, Vec<String>>> {
+        let term = days * DAY_MS;
+        let mut listed = Vec::new();
+        let mut unknown = Vec::new();
+        for f in self.found(c, env, dek, i64::MAX)? {
+            let registration = f.lasting.registration.as_str();
+            if registration == "promote" {
+                continue;
+            }
+            if !crate::gated_links::LINKS.contains(&registration) {
+                match makers.get(&f.by) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        unknown.push(f.by);
+                        continue;
+                    }
+                }
+            }
+            listed.push((f.lasting.registration, f.id));
+        }
+        if !unknown.is_empty() {
+            unknown.sort();
+            unknown.dedup();
+            return Ok(Err(unknown));
+        }
+        let mut n = 0;
+        for (registration, id) in &listed {
+            n += c.execute(
+                "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at, ends_at) VALUES (?, ?, ?, ?, '', 0, ?)
+                 ON CONFLICT (registration, registration_id, env_id) DO NOTHING",
+                params![registration, id, env.id, env.project_id, spread_end(registration, id, now, term)],
+            )? as i64;
+        }
+        // Recorded before without an end (made under an approval): each its own, likewise.
+        let open: Vec<(String, String)> =
+            c.query("SELECT registration, registration_id FROM lasting_approvals WHERE env_id = ? AND ends_at IS NULL AND registration <> 'bootstrap'", [&env.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (registration, id) in open {
+            n += c.execute(
+                "UPDATE lasting_approvals SET ends_at = ?, warned_end = NULL, lapsed_end = NULL WHERE registration = ? AND registration_id = ? AND env_id = ? AND ends_at IS NULL",
+                params![spread_end(&registration, &id, now, term), registration, id, env.id],
+            )? as i64;
+        }
+        Ok(Ok(n))
+    }
+
+    /// Every registration that reads `env` as its maker, whoever that is: at most `limit` of each
+    /// kind, newest first.
+    fn found(&self, c: &Conn<'_>, env: &envs::EnvRow, dek: &crate::crypto::Dek, limit: i64) -> Result<Vec<Found>> {
         let slug = env.slug.as_str();
         let mut out = vec![];
         let syncs: Vec<SyncRow> = c.query(
             "SELECT id, kind, path, keys, target, urls, created_at, created_by, paused_at, last_synced_at FROM syncs WHERE env_id = ? ORDER BY created_at DESC LIMIT ?",
-            params![env.id, LIST_MAX],
+            params![env.id, limit],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
         )?;
         for (id, kind, path, keys, target, urls, made_at, by, paused_at, pushed_at) in syncs {
@@ -359,7 +556,7 @@ impl Secrets {
             });
             out.push(Found { lasting, id, by, made_at, active: paused_at.is_none(), approval: None, problem, used_at: pushed_at });
         }
-        for (i, jwks) in crate::identities::of_project(c, &env.project_id, LIST_MAX)? {
+        for (i, jwks) in crate::identities::of_project(c, &env.project_id, limit)? {
             let here = i.environments.as_ref().is_none_or(|e| e.iter().any(|e| e == slug));
             let lasting = match &i.gateway {
                 // It logs its gateway in, which relays every environment.
@@ -371,7 +568,7 @@ impl Secrets {
         }
         let hosts: Vec<(String, String, String, String, String, i64)> = c.query(
             "SELECT h.secret_id, s.key, s.path, h.binding, h.set_by, h.set_at FROM key_hosts h JOIN secrets s ON s.id = h.secret_id WHERE s.env_id = ? ORDER BY h.set_at DESC LIMIT ?",
-            params![env.id, LIST_MAX],
+            params![env.id, limit],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         for (id, key, path, binding, by, made_at) in hosts {
@@ -379,14 +576,14 @@ impl Secrets {
             out.push(Found { lasting: Lasting::new("hosts", key.clone(), slug, [path], Some(vec![key]), to), id, by, made_at, active: true, approval: None, problem: None, used_at: None });
         }
         let exports: Vec<(String, String, i64, String)> =
-            c.query("SELECT path, to_project, created_at, created_by FROM exports WHERE env_id = ? ORDER BY created_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            c.query("SELECT path, to_project, created_at, created_by FROM exports WHERE env_id = ? ORDER BY created_at DESC LIMIT ?", params![env.id, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (path, to, made_at, by) in exports {
             out.push(Found { id: export_id(&to, &path), lasting: Lasting::new("export", path.clone(), slug, [path], None, to), by, made_at, active: true, approval: None, problem: None, used_at: None });
         }
         // A gateway reads while its link is up: its last report.
         let gateways: Vec<(String, String, i64, String, Option<i64>)> = c.query(
             "SELECT id, name, created_at, created_by, last_seen_at FROM gateways WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
-            params![env.project_id, LIST_MAX],
+            params![env.project_id, limit],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         for (id, name, made_at, by, seen) in gateways {
@@ -403,7 +600,7 @@ impl Secrets {
         }
         // roll previews' rules its trusted previews read it by, as saved (`PreviewRead`).
         let previews: Vec<(String, String, String, i64)> =
-            c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, LIST_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            c.query("SELECT rule, lasting, made_by, made_at FROM preview_reads WHERE env_id = ? ORDER BY made_at DESC LIMIT ?", params![env.id, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for (id, lasting, by, made_at) in previews {
             let Ok(lasting) = serde_json::from_str::<Lasting>(&lasting) else { continue };
             out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None, used_at: None });
@@ -411,13 +608,13 @@ impl Secrets {
         // Values and folders of the project's other environments that reference or import it
         // (gated_links.rs): stopped by changing the value (`lasting.name` its key, in
         // `lasting.to`'s folder) or removing the import.
-        for (id, lasting, by, made_at) in crate::gated_links::into(c, env, LIST_MAX)? {
+        for (id, lasting, by, made_at) in crate::gated_links::into(c, env, limit)? {
             out.push(Found { id, lasting, by, made_at, active: true, approval: None, problem: None, used_at: None });
         }
         // Promotes out of it, each under its own approval, used once: what happened, not what reads.
         let promotes: Vec<(String, String, String, i64)> = c.query(
             "SELECT id, lasting, requested_by, used_at FROM reveal_requests WHERE env_id = ? AND kind = 'lasting' AND state = 'used' AND used_at IS NOT NULL AND lasting LIKE '%\"registration\":\"promote\"%' ORDER BY used_at DESC LIMIT ?",
-            params![env.id, LIST_MAX],
+            params![env.id, limit],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         for (id, lasting, by, used_at) in promotes {
@@ -502,10 +699,10 @@ impl Secrets {
                 }
             }
             for (r, lasted) in &used {
-                lasted.record(c, project, "preview", &r.rule, None, now)?;
                 // Only where the environment asks: nowhere else is it waited on.
                 let env: Option<String> = c.query_row(GATED_ENV, [project, r.environment.as_str()], |x| x.get(0)).optional()?;
                 if let Some(env) = env {
+                    lasted.record(c, &Recording { project, caller, mac, now }, "preview", &r.rule, Some(&env))?;
                     let l = r.lasting();
                     c.execute(
                         "INSERT INTO preview_reads (project_id, rule, env_id, lasting, digest, made_by, made_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -638,7 +835,7 @@ impl Secrets {
             let kept: Kept = match reads.is_empty() {
                 true => Vec::new(),
                 false => {
-                    let now = code_sql::now_ms();
+                    let now = clock(c)?;
                     let all: Kept = c.query("SELECT rule, env_id, lasting, made_by FROM preview_reads WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                     let mut held = Vec::new();
                     for k in all {
@@ -694,6 +891,15 @@ pub(crate) fn lapsed(c: &Conn<'_>, registration: &str, id: &str, env_id: Option<
     })
 }
 
+/// The database's clock, inside a read or a write (`Db::now_ms`, from the transaction's own
+/// connection): one clock for every node, as ends are written by it.
+pub(crate) fn clock(c: &Conn<'_>) -> Result<i64> {
+    Ok(match c.backend() {
+        code_sql::Backend::Postgres => c.query_row("SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)", (), |r| r.get(0))?,
+        code_sql::Backend::Sqlite => code_sql::now_ms(),
+    })
+}
+
 /// Why something past its end reads `slug` no more. Names only.
 pub(crate) fn lapsed_why(registration: &str, id: &str, slug: &str, end: i64) -> String {
     format!(
@@ -702,23 +908,17 @@ pub(crate) fn lapsed_why(registration: &str, id: &str, slug: &str, end: i64) -> 
     )
 }
 
-/// `env` starts ending its lasting approvals at `ends_at` (in the write that sets
-/// `lasting_days`): every row recorded there without an end gets it, and every row of its list
-/// without a record (`listed`, read before the write, and its links, which the write may just have
-/// recorded) gets one with no approval. Nothing is cut off at once. How many got an end.
-pub(crate) fn give_ends(c: &Conn<'_>, env: &envs::EnvRow, listed: &[(String, String)], ends_at: i64) -> Result<i64> {
-    let now = ends_at.min(code_sql::now_ms());
-    let links: Vec<(String, String)> = crate::gated_links::into(c, env, LIST_MAX)?.into_iter().map(|(id, l, ..)| (l.registration, id)).collect();
-    let mut n = 0;
-    for (registration, id) in listed.iter().chain(&links) {
-        n += c.execute(
-            "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at, ends_at) VALUES (?, ?, ?, ?, '', ?, ?)
-             ON CONFLICT (registration, registration_id, env_id) DO NOTHING",
-            params![registration, id, env.id, env.project_id, now, ends_at],
-        )? as i64;
+/// Where row `id` (of kind `registration`) given an end at `now` ends, for a term of `term` ms:
+/// within its last fifth, by a hash of the row, so turning ends on doesn't end every row on one
+/// day (and its reminders don't all come at once). The same row always lands on the same day.
+pub(crate) fn spread_end(registration: &str, id: &str, now: i64, term: i64) -> i64 {
+    // FNV-1a: stable across builds and nodes; nothing here is a secret.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in registration.bytes().chain([0]).chain(id.bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    n += c.execute("UPDATE lasting_approvals SET ends_at = ?, warned_end = NULL, lapsed_end = NULL WHERE env_id = ? AND ends_at IS NULL", params![ends_at, env.id])? as i64;
-    Ok(n)
+    let window = (term / 5).max(1) as u64;
+    now + term - (h % window) as i64
 }
 
 /// `env`'s lasting approvals no longer end (`lasting_days` cleared, or approved reveals ended
@@ -730,7 +930,7 @@ pub(crate) fn clear_ends(c: &Conn<'_>, env_id: &str) -> Result<()> {
 }
 
 /// Uses of lasting access noted where they happen (inside a read, too) and written by
-/// [`Secrets::flush_lasting_uses`]: a row's at most once an hour from each node, and the database
+/// [`Secrets::flush_lasting_uses`] from the sweep: a row's at most once an hour from each node, and the database
 /// keeps a row's newer use only an hour past the one it has. Names and times only. A read region
 /// writes none: its reads don't count.
 #[derive(Default)]
@@ -774,8 +974,8 @@ impl Uses {
 
 impl Secrets {
     /// Writes the uses [`Uses`] holds that are due (none for an hour since this node last wrote
-    /// the row), in one write; forgets rows with nothing new for an hour. Best effort: a use that
-    /// isn't written is written with the next.
+    /// the row), [`FLUSH_ROWS`] a write; forgets rows with nothing new for an hour. Best effort: a
+    /// use that isn't written is written with the next. Only the sweep calls it, never a read.
     pub(crate) fn flush_lasting_uses(&self) {
         if !self.lasting_uses.due.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -793,28 +993,32 @@ impl Secrets {
         if due.is_empty() {
             return;
         }
-        let wrote = self.db.write(|c| {
-            for ((registration, id, env), project, at) in &due {
-                c.execute(
-                    "INSERT INTO lasting_uses (registration, registration_id, env_id, project_id, at) VALUES (?, ?, ?, ?, ?)
-                     ON CONFLICT (registration, registration_id, env_id) DO UPDATE SET at = excluded.at WHERE lasting_uses.at <= excluded.at - ?",
-                    params![registration, id, env, project, at, USE_EVERY_MS],
-                )?;
-            }
-            Ok::<_, Error>(())
-        });
-        match wrote {
-            Ok(()) => {
-                let mut m = self.lasting_uses.rows.lock().unwrap_or_else(|e| e.into_inner());
-                for (k, _, at) in due {
-                    if let Some(u) = m.get_mut(&k) {
-                        u.written = u.written.max(at);
+        // A bounded write each: a node that noted many rows never holds the writer long.
+        for chunk in due.chunks(FLUSH_ROWS) {
+            let wrote = self.db.write(|c| {
+                for ((registration, id, env), project, at) in chunk {
+                    c.execute(
+                        "INSERT INTO lasting_uses (registration, registration_id, env_id, project_id, at) VALUES (?, ?, ?, ?, ?)
+                         ON CONFLICT (registration, registration_id, env_id) DO UPDATE SET at = excluded.at WHERE lasting_uses.at <= excluded.at - ?",
+                        params![registration, id, env, project, at, USE_EVERY_MS],
+                    )?;
+                }
+                Ok::<_, Error>(())
+            });
+            match wrote {
+                Ok(()) => {
+                    let mut m = self.lasting_uses.rows.lock().unwrap_or_else(|e| e.into_inner());
+                    for (k, _, at) in chunk {
+                        if let Some(u) = m.get_mut(k) {
+                            u.written = u.written.max(*at);
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                self.lasting_uses.due.store(true, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!("noting when lasting access was last used failed: {e}");
+                Err(e) => {
+                    self.lasting_uses.due.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!("noting when lasting access was last used failed: {e}");
+                    return;
+                }
             }
         }
     }
@@ -837,11 +1041,13 @@ impl Secrets {
 
     /// `POST …/environments/{env}/lasting-access/{registration}/{id}/renew` (docs/secrets.md,
     /// "Lasting access that ends"): the lasting approval of row `id` (of kind `registration`) of
-    /// `slug`'s list ends `lasting_days` from now, under the caller's own approved lasting request
-    /// for exactly that registration (as the list shows it), which this spends in the same write,
-    /// or, for a caller who waits on no one (the operator, an admin), under none. Only its person
-    /// (or such a caller) renews a person's row; it needs reveal where it reads. A row past its end
-    /// reads again. Audited `lasting.renew`.
+    /// `slug`'s list ends `lasting_days` from now. Its own person renews it under their approved
+    /// lasting request for exactly that registration (as the list shows it), which this spends in
+    /// the same write (none for a person who waits on no one). Anyone else's row (or one with no
+    /// person) is renewed only by the operator or a standing admin of the environment from their
+    /// signed-in session (a recent sign-in where it asks), with no approval spent, the row keeping
+    /// the approval it was made under: never a token with no person, nor another person's token.
+    /// It needs reveal where it reads. A row past its end reads again. Audited `lasting.renew`.
     pub fn renew_lasting(&self, project: &str, slug: &str, registration: &str, id: &str, caller: &Caller) -> Result<Renewed> {
         if !caller.grants.sees(project) {
             return Err(Error::NotFound(format!("no project {project}")));
@@ -857,25 +1063,44 @@ impl Secrets {
         let Some(days) = env.lasting_days.filter(|_| crate::gated_links::gated(&env)) else {
             return Err(Error::BadRequest(format!("{slug}'s lasting approvals don't end (it sets no lasting_days): nothing to renew")));
         };
-        if caller.reveal_gate().is_some() && !row.person.is_empty() && self.maker_of(caller)? != row.person {
-            return Err(Error::Forbidden(format!("{} renews it: it reads {slug} as them", row.person)));
+        let what = "renewing lasting access";
+        let me = caller.person_behind().or_else(|| Some(caller.did()).filter(|d| crate::access::is_person(d)));
+        let own = !row.person.is_empty() && me == Some(row.person.as_str());
+        if own {
+            caller.need_fresh(project, Some(slug), what)?;
+            // Its approval is spent in the write: whose approvers stand is looked up first.
+            caller.prime_lasting(project)?;
+        } else if caller.principal != "operator" {
+            let whose = if row.person.is_empty() { "no person's".to_string() } else { format!("{}'s", row.person) };
+            if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
+                return Err(Error::Forbidden(format!("it reads {slug} as {whose}: its person renews it, or a standing admin of {slug} from their signed-in session")));
+            }
+            self.needs_session(caller, project, slug, &format!("renewing lasting access that reads {slug} as {whose}"))?;
+            caller.need_fresh(project, Some(slug), what)?;
         }
-        caller.need_fresh(project, Some(slug), "renewing lasting access")?;
         let now = self.db.now_ms()?;
         let ends_at = now + days * DAY_MS;
         let mac = self.keys()?;
         let approval = self.db.write(|c| {
-            let lasted = match caller.reveal_gate() {
+            let lasted = match caller.reveal_gate().filter(|_| own) {
                 Some(g) => g.lasting_in(c, caller, project, &row.lasting, now)?,
                 None => Lasted::default(),
             };
-            let approval = lasted.0.into_iter().next().map(|(_, request)| request);
+            let approval = lasted.approval().map(str::to_string);
+            // Renewed with no approval (an admin's, or by someone who waits on no one): it keeps the
+            // one it was made under.
             c.execute(
                 "INSERT INTO lasting_approvals (registration, registration_id, env_id, project_id, request_id, at, ends_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (registration, registration_id, env_id) DO UPDATE SET request_id = excluded.request_id, at = excluded.at, ends_at = excluded.ends_at, warned_end = NULL, lapsed_end = NULL",
+                 ON CONFLICT (registration, registration_id, env_id) DO UPDATE SET request_id = CASE WHEN excluded.request_id = '' THEN lasting_approvals.request_id ELSE excluded.request_id END,
+                 at = excluded.at, ends_at = excluded.ends_at, warned_end = NULL, lapsed_end = NULL",
                 params![registration, id, env.id, project, approval.clone().unwrap_or_default(), now, ends_at],
             )?;
-            let under = approval.as_deref().map_or_else(|| "no approval: the caller waits on no one".to_string(), |a| format!("under {a}"));
+            let under = match (&approval, own) {
+                (Some(a), _) => format!("under {a}"),
+                (None, true) => "no approval: its person waits on no one".to_string(),
+                (None, false) if row.person.is_empty() => "no approval: renewed by an admin".to_string(),
+                (None, false) => format!("no approval: renewed by an admin for {}", row.person),
+            };
             let summary = format!("renewed {} until {} ({under})", row.what, crate::deleted::utc(ends_at));
             crate::audit::record(c, mac, project, caller, "lasting.renew", Some(slug), Some(&row.lasting.folder()), row.lasting.keys.as_deref().unwrap_or_default(), &summary, now)?;
             Ok::<_, Error>(approval)
@@ -885,8 +1110,10 @@ impl Secrets {
 
     /// Lasting approvals' ends (docs/secrets.md, "Lasting access that ends"), a pass of the sweep:
     /// uses noted here written; each row a week from its end mails its environment's approvers and
-    /// its maker, once per end; each row past its end is audited `lasting.expired`, once per end.
-    /// Each row is claimed in its own write, with what it queues or audits.
+    /// its person, one mail per person, environment and day listing every such row
+    /// ([`end_notice_id`]), once per end; each row past its end is audited `lasting.expired`, once
+    /// per end, and an identity's live tokens are revoked then. Each row is claimed in its own
+    /// write, with what it queues or audits.
     pub(crate) fn sweep_lasting(&self) -> Result<()> {
         self.flush_lasting_uses();
         let now = self.db.now_ms()?;
@@ -908,22 +1135,47 @@ impl Secrets {
         })?;
         let roll = Caller::acting("roll:lasting".into(), std::sync::Arc::new(crate::access::Everything));
         for (registration, id, env_id, project, end) in lapsed {
-            self.db.write(|c| {
+            // An identity's live tokens (its rows end every login: lasting.rs `lapsed`), revoked
+            // once the write is in: they're roll access's, outside this database.
+            let (live, gateway) = self.db.write(|c| {
                 let claimed = c.execute(
                     "UPDATE lasting_approvals SET lapsed_end = ends_at WHERE registration = ? AND registration_id = ? AND env_id = ? AND ends_at = ? AND (lapsed_end IS NULL OR lapsed_end <> ends_at)",
                     params![registration, id, env_id, end],
                 )?;
-                if claimed == 1 {
-                    let env = envs::by_id(c, &env_id)?;
-                    let summary = format!("{registration} {id}'s lasting approval ended {}: it reads {} no more until its maker renews it", crate::deleted::utc(end), env.slug);
-                    crate::audit::record(c, self.keys()?, &project, &roll, "lasting.expired", Some(&env.slug), None, &[], &summary, now)?;
+                if claimed != 1 {
+                    return Ok::<_, Error>((Vec::new(), None));
                 }
-                Ok::<_, Error>(())
+                let env = envs::by_id(c, &env_id)?;
+                let (live, gateway): (Vec<String>, Option<String>) = match registration.as_str() {
+                    "identity" => (
+                        c.query("SELECT grant_id FROM identity_logins WHERE identity = ? AND expires_at > ?", params![id, now], |r| r.get(0))?,
+                        c.query_row("SELECT gateway FROM identities WHERE id = ?", [&id], |r| r.get(0)).optional()?.flatten(),
+                    ),
+                    _ => (Vec::new(), None),
+                };
+                let revoked = match live.len() {
+                    0 => String::new(),
+                    n => format!("; {n} live token{} revoked", if n == 1 { "" } else { "s" }),
+                };
+                let summary = format!("{registration} {id}'s lasting approval ended {}: it reads {} no more until its maker renews it{revoked}", crate::deleted::utc(end), env.slug);
+                crate::audit::record(c, self.keys()?, &project, &roll, "lasting.expired", Some(&env.slug), None, &[], &summary, now)?;
+                Ok((live, gateway))
             })?;
+            if let Some(w) = &self.workloads {
+                for g in &live {
+                    if let Err(e) = w.revoke(g) {
+                        tracing::warn!(identity = %id, grant = %g, "revoking the token of an identity whose lasting approval ended failed: {e}");
+                    }
+                }
+            }
+            if let Some(g) = gateway.as_deref().filter(|_| !live.is_empty()) {
+                self.recheck_gateway(g);
+            }
         }
         // Who is mailed: the environment's approvers, and the row's person (read per environment,
         // outside the writes: a maker is looked up in roll access).
         let mut people: HashMap<String, HashMap<(String, String), String>> = HashMap::new();
+        let day = now / DAY_MS;
         for (registration, id, env_id, project, end) in warn {
             if !people.contains_key(&env_id) {
                 let rows = match self.project(&project).and_then(|dek| self.lasting_rows(&self.db.read(|c| envs::by_id(c, &env_id))?, &dek)) {
@@ -940,7 +1192,14 @@ impl Secrets {
                 Ok(env) => self.standing(&project, &env.slug, None),
                 Err(_) => continue,
             };
+            let notice = end_notice_id(day, &env_id);
             self.db.write(|c| {
+                // Today's mail of this environment already went: the row waits for tomorrow's, so
+                // it's listed in one (a week's warning, give or take a day).
+                let sent: i64 = c.query_row("SELECT COUNT(*) FROM request_mails WHERE request_id = ? AND sent_at IS NOT NULL", [&notice], |r| r.get(0))?;
+                if sent > 0 {
+                    return Ok::<_, Error>(());
+                }
                 let claimed = c.execute(
                     "UPDATE lasting_approvals SET warned_end = ends_at WHERE registration = ? AND registration_id = ? AND env_id = ? AND ends_at = ? AND (warned_end IS NULL OR warned_end <> ends_at)",
                     params![registration, id, env_id, end],
@@ -952,52 +1211,73 @@ impl Secrets {
                     if crate::access::is_person(&person) {
                         to.push(person.clone());
                     }
-                    crate::requests::queue_mails(c, &env, &end_notice_id(end, &registration, &id), 0, &to, now)?;
+                    crate::requests::queue_mails(c, &env, &notice, 0, &to, now)?;
                 }
-                Ok::<_, Error>(())
+                Ok(())
             })?;
         }
         Ok(())
     }
 
-    /// The mail to `reader` that row `notice` ([`end_notice_id`]) of `env_id`'s lasting access
-    /// ends within the week, while they may read the environment: its kind and id, when, and how
-    /// it's renewed. Never a value.
-    pub(crate) fn lasting_end_mail(&self, notice: &str, env_id: &str, project: &str, reader: &Caller) -> Result<Option<(String, String)>> {
-        let Some((end, registration, id)) = parse_end_notice(notice) else { return Ok(None) };
+    /// The mail to `reader` that lasting access to `env_id` ends within the week ([`end_notice_id`]),
+    /// while they may read the environment: every row of its list claimed for a reminder whose end
+    /// is still within the week (all of them for one who decides its reveal requests, else the
+    /// ones that read as the reader), each by kind and id, when, and how it's renewed. Never a
+    /// value.
+    pub(crate) fn lasting_end_mail(&self, _notice: &str, env_id: &str, project: &str, reader: &Caller) -> Result<Option<(String, String)>> {
         let Some(env) = self.db.read(|c| Ok::<_, Error>(envs::by_id(c, env_id).ok()))? else { return Ok(None) };
-        // Renewed or removed since: nothing to say.
-        let still: Option<i64> =
-            self.db.read(|c| c.query_row("SELECT ends_at FROM lasting_approvals WHERE registration = ? AND registration_id = ? AND env_id = ?", params![registration, id, env_id], |r| r.get(0)).optional())?.flatten();
-        if still != Some(end) || !reader.allows(Action::Read, &Scope::env(project, &env.slug)) {
+        if !reader.allows(Action::Read, &Scope::env(project, &env.slug)) {
             return Ok(None);
         }
+        let now = self.db.now_ms()?;
+        // Claimed for a reminder, and neither renewed nor removed since.
+        let ending: HashMap<(String, String), i64> = self
+            .db
+            .read(|c| {
+                c.query(
+                    "SELECT registration, registration_id, ends_at FROM lasting_approvals WHERE env_id = ? AND warned_end = ends_at AND ends_at > ? AND ends_at <= ?",
+                    params![env_id, now, now + WARN_MS],
+                    |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)),
+                )
+            })?
+            .into_iter()
+            .collect();
+        if ending.is_empty() {
+            return Ok(None);
+        }
+        let all = self.standing_allows(reader, Action::Admin, &Scope::env(project, &env.slug))?;
+        let me = reader.person_behind().or_else(|| Some(reader.did()).filter(|d| crate::access::is_person(d))).unwrap_or_default().to_string();
+        let mut rows: Vec<(i64, String)> = self
+            .lasting_rows(&env, &self.project(project)?)?
+            .into_iter()
+            .filter(|r| all || (!me.is_empty() && r.person == me))
+            .filter_map(|r| ending.get(&(r.lasting.registration.clone(), r.id.clone())).map(|end| (*end, format!("- {} ({} {}), ends {}", r.what, r.lasting.registration, r.id, crate::deleted::utc(*end)))))
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows.sort();
         let project_name = self.workspace.get(roll_workspace::Scope::All, project).map(|p| p.name).unwrap_or_else(|_| project.to_string());
         let link = match &self.web_url {
-            Some(w) => format!(" See {}/dashboard/projects/{project}/secrets?env={}.", w.trim_end_matches('/'), env.slug),
+            Some(w) => format!("\nSee {}/dashboard/projects/{project}/secrets?env={}.", w.trim_end_matches('/'), env.slug),
             None => String::new(),
         };
+        let n = rows.len();
+        let list: Vec<String> = rows.into_iter().map(|(_, line)| line).collect();
         Ok(Some((
-            format!("Lasting access to {} of {project_name} ends {}", env.slug, crate::deleted::utc(end)),
+            format!("Lasting access to {} of {project_name} ends within the week ({n} registration{})", env.slug, if n == 1 { "" } else { "s" }),
             format!(
-                "{registration} {id} reads {} of {project_name} under a lasting approval that ends {}. After that it reads there no more, until its maker asks for a new lasting approval for it and renews it (roll secrets envs renew-lasting {} {registration} {id}).{link}\n",
+                "These read {} of {project_name} under lasting approvals that end within the week. After its end each reads there no more, until its maker asks for a new lasting approval for it and renews it (roll secrets envs renew-lasting {} <registration> <id>, or Renew in the dashboard):\n\n{}\n{link}\n",
                 env.slug,
-                crate::deleted::utc(end),
-                env.slug
+                env.slug,
+                list.join("\n")
             ),
         )))
     }
 }
 
-/// The mail queue's id for "row `id` (of kind `registration`) ends at `end`": one per row per end.
-fn end_notice_id(end: i64, registration: &str, id: &str) -> String {
-    format!("lse:{end}:{registration}:{id}")
-}
-
-/// `(end, registration, id)` of an [`end_notice_id`].
-fn parse_end_notice(notice: &str) -> Option<(i64, &str, &str)> {
-    let rest = notice.strip_prefix("lse:")?;
-    let (end, rest) = rest.split_once(':')?;
-    let (registration, id) = rest.split_once(':')?;
-    Some((end.parse().ok()?, registration, id))
+/// The mail queue's id for the reminders of `env_id`'s lasting access ending within the week, on
+/// day `day` (days since the epoch): one mail per person, environment and day, listing the rows.
+fn end_notice_id(day: i64, env_id: &str) -> String {
+    format!("lse:{day}:{env_id}")
 }
