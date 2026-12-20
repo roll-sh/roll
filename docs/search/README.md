@@ -2010,7 +2010,13 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 ## Next
 
-Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
+Ranked. **Parked on 2026-12-20** (the user's wind-down): nothing is in progress and nothing
+starts without the user's yes. Work left part-done: the `_index` over a link item below (the
+EQL sequence events) is written, never compiled, on branch `fix/search-linked-index-names`
+(head 6e18785671, based on #3077 before its last two commits): it needs main merged, a build,
+its tests run, mutants, the full gate, a PR naming the answer change, and an independent
+review. The last PRs landed were #3069 and #3077 (links), #3058 and #3061 (loopback names,
+`_terms_enum` wildcards), and the security fixes #3029 and #3036.
 
 Working order (2026-12-17: what touches security first, then 2026-12-07's order; the product review's gaps,
 ~/.local/share/roll-review/search/product-review-2026-11-30.md on the watchdog's machine, are folded in):
