@@ -2639,6 +2639,12 @@ the address it comes from, read from ECS.**
   `registry-1.docker.io`). The stack's own images (`fetch`, `guard`) are in its registry
   already. A repository creation template per prefix keeps the mirror small: a cached image
   goes 30 days after it was cached (the next pull caches it again), untagged layers after a day.
+  The mirror's logins are the stack's, and every closed preview pulls through them, so each is
+  of an account made for this that can see no private image (an image only it reads would reach
+  any preview that names it). An open task never pulls a private ECR image at all
+  (`code_preview::fargate::open_image`): it pulls with roll's execution role, which reads the
+  account's own repositories (the fleet's image, the mirror's copies), so an image there, or in
+  another account's registry that let roll's in, is roll's to run, never a job's to name.
 - **The proxy** (`roll-previews/src/runtime/fleet_egress.rs`) is `egress.js`'s rules in rolld:
   HTTPS tunnels and plain HTTP to a host the project lists in `egress_hosts`, on 443 or 80,
   connected to at a public address the node resolved (roll-net's `private_ip`); a key's bound
@@ -2651,7 +2657,13 @@ the address it comes from, read from ECS.**
   - **Whose list.** The proxy reads the connection's source address and asks the isolation
     whose closed task has it (`Isolation::closed_at`): on Fargate, a running task of the
     cluster with a network interface at that address and the tag `roll:egress=<preview>`, which
-    rolld writes at `RunTask` (the task's role can do nothing, so it can't tag itself). In a VPC a
+    rolld writes at `RunTask` (the task's role can do nothing, so it can't tag itself). A
+    shut-in job's task (a run on a copy that acts: a replay's, a flows run's, `shut_in`) is
+    tagged with a network of its own, `roll:egress=<preview>@shut-in`, and the proxy gives that
+    no host and no key of its preview's, so a kept `POST` to a listed payment provider, replayed
+    on a copy, goes nowhere (its refusals are its preview's activity's). On Docker such a job
+    shares its preview's network, is told of no proxy, and leaves the preview's proxy running
+    for its own services. In a VPC a
     task can't send from an address that isn't its own. A connection from any other address is
     closed before a byte is read. Nothing the connection sends picks the list. A task is told
     its own node's proxy, so the node looks first among the closed tasks it started: the one
@@ -2674,7 +2686,8 @@ the address it comes from, read from ECS.**
     replaced loses its way out. Nothing routes to it either: the preview's new owner serves it,
     starts it again at its next wake (each start stops the older tasks of its name, the gone
     node's included) with its own proxy, and the old task ends by its guard's deadline. A worker
-    of it may run without its way out until then. `## Next` item 7 lifts that.
+    of it may run without its way out until then. `## Next`'s "A closed task's way out that
+    outlives its node" lifts that.
   - **Why one proxy on the nodes rather than one per preview.** Docker's is per preview because
     a network is. On Fargate a proxy per preview would be a task of its own, started before the
     preview's (its address goes in the preview's env), so every wake waits for two task starts,
@@ -2735,6 +2748,9 @@ the address it comes from, read from ECS.**
 `roll-previews/src/runtime/fleet_egress.rs::tests::the_fleets_proxy_keeps_the_list_of_the_closed_job_a_connection_comes_from`,
 `::one_task_holds_only_so_many_of_the_proxys_connections`,
 `::a_request_names_its_host_and_nothing_of_the_proxys_reaches_it`,
+`::a_replays_copy_on_the_fleet_gets_no_host_and_no_key_of_its_previews`,
+`roll-previews/src/runtime.rs::tests::a_copys_start_on_docker_leaves_its_previews_egress_proxy`,
+`code-preview/tests/fargate.rs::an_open_job_never_pulls_a_private_ecr_image`,
 `roll-previews/src/settings.rs::tests::a_browser_task_takes_no_page_of_code_held_to_roll`,
 `roll-previews/tests/engine.rs::a_closed_preview_on_the_fleet_with_a_branch_it_cant_reach_doesnt_start`,
 `::a_required_visual_review_holds_a_forks_change_whose_pages_cant_be_taken`.
@@ -3657,7 +3673,13 @@ rotation"), `unopened` how many no key here opens.
       base) just made from the parent, so a production database that sleeps isn't woken for it.
       Columns that can't be read (or not within 10 s) fail it, as Neosync's and Tonic's do:
       what's masked by default isn't known, so the preview fails with why and tries again rather
-      than hand anything over, and a masked base isn't made. Masked bases are masked the same way
+      than hand anything over, and a masked base isn't made. So do more columns than are read
+      (2,000, `SUGGEST_COLUMNS_MAX`: one more is read to know; the rest would go over unread),
+      and a column that looks like people's data under a name with a dot in it (its schema's,
+      table's or its own), which no rule can name (`schema.table.column`): the activity says how
+      many and which (each such dot shown as `_`), and renaming it is the way on. A dotted
+      column that doesn't look like people's data is left as it is, as any other is
+      (`engine.rs::columns_past_the_most_read_or_under_a_dotted_name_fail_closed`). Masked bases are masked the same way
       when they're made, so the first branch of a parent with no rules reads its columns and
       may rewrite once a day, as one with rules does
       (`engine.rs::columns_that_look_like_peoples_data_are_masked_by_default`,
@@ -7471,7 +7493,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings` and `oauth_redirect_uri` (the project's stable OAuth callback, "OAuth callbacks"; also in the `PUT`'s answer, and ignored in its body); `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `checks.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial; a check rule's old name `github.<key>` is read as `checks.<key>`, "Checks") | `Settings`, always in today's shape (the check rules under `checks`), `replay_login.body` and `checks.login.steps` masked as the GET's, plus `warnings: string[]` when the patch named a check rule both ways (`checks`'s is kept). A `"***"` typed by a step of `checks.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `checks.login.steps` on a selector that typed no value before, for a pasted value with no `ROLL_SECRET_KEY`, and for a rule the runtime can't keep, naming it and why (`egress: "roll"` where no network can be closed, `visual_review: "required"` where no browser runs: "What a runtime can keep"; `egress_forks: "roll"` there is a `warnings` line instead: an approved fork's preview doesn't start); 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too); 403 with roll secrets' `code` (`lasting_approval_required` with its `lasting`, `step_up_required`, `reveal_approval_required`) for a rule trusted previews now read in an environment whose reveals wait on approval, without its lasting approval ("Secrets"); `lasting_needed: Lasting[]` (with a `warnings` line) for such rules saved before that still wait on one |
-| `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`, and so is one with columns that look like people's data under a name with a dot (no rule can name them; they fail what's masked by default, "Masked columns"). As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `GET /v1/previews/projects/{project}/seed-base` | | `SeedBaseCheck`: whether the saved rules' `seed.base` is on, and what would keep the project's previews from branching from a seeded base as the rules, the canvas and its repos' default branches stand now ("Seeded once, branched many", In the settings). `stops` empty says nothing is known to stop it, never that a preview will use it. Reads the project's repos' default branches (each seed input, 10 s a repo at most); makes, claims and wakes nothing. 404 for a project that isn't the caller's |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
@@ -9216,18 +9238,32 @@ DNS firewall for those endpoints only and its images pulled through ECR's pull-t
 needs the operator's stack update, and until then nothing changes ("Roll-only egress on the
 fleet").
 
-1. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
+1. **Branch, pull request and commit variables**: `ROLL_BRANCH`, `ROLL_PULL_REQUEST` and
+   `ROLL_GIT_SHA` at build and start (Vercel's system environment variables).
+2. **Setup jobs that hand values back**: `seed` writes `KEY=VALUE` to `$ROLL_PREVIEW_ENV`, kept as
+   the preview's own sealed variables and given to `teardown` (Signadot's resource plugins).
+3. **A per-preview generated secret**: `env = { X = { generate = true } }`, derived from the store
+   key and the preview id (Render's `generateValue`).
+4. **A private registry for a service's image**: one registry login per project in roll secrets,
+   used only for that pull.
+5. **Ask for access, a password, internal-only services**: an "Ask for access" button on the 401
+   page; `access: "password"`; `internal = true` on a service (admits only `ROLL_PREVIEW_KEY`).
+6. **A lasting approval's end date in the settings**: each rule's lasting approval's expiry and a
+   renew link, and a warning before it ends (#3075).
+7. **The egress proxy under slow DNS**: a per-task semaphore around resolve-and-dial, a short DNS
+   cache, and a per-address accept rate.
+8. **A wake on the fleet in seconds**: Fargate has no pause, so every visit after `sleep_after` is a
    cold task start. Measured first, then a change's services kept up through a working window after
    a push or a visit, capped per project and counted in the budget.
-2. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
+9. **Flows, `try` and the other browsers on the fleet**: the browser task takes Chromium's pages
    only ("Checks on the fleet"). Flows need their copy shut in and a way to it that isn't a
    visitor's (after "Roll-only egress on the fleet"); `try` needs a browser that's up before it's
    asked (a task kept for a working window, or an answer that's fetched later); Firefox, WebKit
    and Storybook's stories need their image where a task can pull it.
-3. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
+10. **A Dockerfile on the fleet**: a `dockerfile` service built on an isolated builder off the node,
    under the same `dockerfile_ok` rules, into a registry of the project's own, then run as its task
    (Render and Railway build a repo's Dockerfile for every pull request).
-4. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+11. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
@@ -9245,13 +9281,13 @@ fleet").
       polyfill only they ask for), so theirs replay;
     - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
       would start it from other data than main's.
-5. **roll's products from a closed task on the fleet** ("Roll-only egress on the fleet"): a
+12. **roll's products from a closed task on the fleet** ("Roll-only egress on the fleet"): a
    closed preview's branches answer at the edge's public names, which its task can't reach; a
    private way in the closed security group may use (an internal load balancer in the fleet's
    VPC, or a PrivateLink endpoint in the closed one) and names for it that the closed VPC's DNS
    firewall answers, so its Postgres, Redis, streams, NoSQL and queues branches work there as on
    Docker. Until then such a preview doesn't start there (`Settings::unkept_products`).
-6. **A closed task's way out that outlives its node** ("Roll-only egress on the fleet", "A node
+13. **A closed task's way out that outlives its node** ("Roll-only egress on the fleet", "A node
    that goes"): a task is told its launching node's proxy, so one whose node is replaced has no
    way out until its preview's next start. An internal NLB on 3128 in the fleet's VPC, with
    client IP preservation so the proxy still knows the task by its address, and every node
@@ -9262,7 +9298,7 @@ Blocked on other threads or unowned:
 
 1. **Postgres and roll apps on roll.sh**: the fleet's `ROLL_PRODUCTS` has neither, so a preview
    there has no copy-on-write Postgres and nothing routed through a `pv-` environment (Compose
-   import, template data); a database from Neon ("A database that isn't roll's") and item 3 above
+   import, template data); a database from Neon ("A database that isn't roll's") and item 10 above
    are the previews side's way around it meanwhile.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.

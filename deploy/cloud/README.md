@@ -18,7 +18,9 @@
   (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image
   with this change is live: optionally put a Docker Hub login (`username`, `accessToken`) in a
   Secrets Manager secret named `ecr-pullthroughcache/docker-hub` and a ghcr.io one in
-  `ecr-pullthroughcache/github`, then update the stack with `PreviewsClosedEgress=true` (and those
+  `ecr-pullthroughcache/github` (each an account made for this that can see no private image:
+  every closed preview pulls through them, so an image only that login reads reaches any preview
+  that names it), then update the stack with `PreviewsClosedEgress=true` (and those
   secrets' ARNs in `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret`). It adds the
   closed VPC (`10.81.0.0/16`), its peering with the fleet's VPC and a route to it in the fleet's
   route table, ECR's and CloudWatch Logs' interface endpoints (about 70 USD a month), S3's gateway
@@ -357,7 +359,8 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   (previews' screenshots from a browser task, off unless `true`: docs/previews.md, "Checks on the
   fleet"), `PreviewsClosedEgress` (a closed network for previews held to roll's products, off
   unless `true`, with `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret` for their
-  images: docs/previews.md, "Roll-only egress on the fleet") and `SandboxImage`
+  images, logins of accounts that can see no private image: docs/previews.md, "Roll-only egress
+  on the fleet") and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
   pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
   `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by
