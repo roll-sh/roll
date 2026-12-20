@@ -2257,6 +2257,9 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     sampling, seeds and jitter (ES|QL's `SAMPLE`, `random_score`, PPL's `rand()`, schedulers'
     delays). The test names each of roll search's files that keeps it, and why
     (`SEARCH_NOT_SECRETS`); every other file of `crates/search-es/src` is checked.
+  - SCEP's envelopes (`roll_crypto::envelope`: RSA PKCS#1 v1.5 key transport and AES-CBC) are on
+    aws-lc in every build, the module in a FIPS build; PKCS#1 v1.5 key transport isn't one of its
+    approved services (SP 800-131A rev. 2), AES-CBC is.
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.
@@ -5863,6 +5866,83 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   table.
 
 A device's run is in [the platforms guide](secrets/platforms.md#devices-on-a-private-network-est).
+
+### SCEP
+Each CA is a SCEP server too (RFC 8894), as step-ca's and EJBCA's are: an MDM (Intune, Jamf, Apple's
+own SCEP payload) enrols a fleet of phones, laptops and Wi-Fi clients with it. The device keeps its
+key and sends a CSR. Its URL is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/scep/{ca}` (`roll secrets cas scep
+ls NAME`; the dashboard's SCEP panel on the CA), at which clients add `?operation=…`. There's no
+`/scep/…` alias on rolld's host: every SCEP client takes a whole URL.
+- **What it answers.** `GetCACaps`: `POSTPKIOperation`, `SHA-256`, `SHA-512`, `AES`, `Renewal`,
+  `SCEPStandard`, nothing else. `GetCACert`: the CA's SCEP RA certificate, then the CA's and every
+  one above it (`application/x-x509-ca-ra-cert`, a certs-only SignedData). `PKIOperation` (POST, or
+  GET with `message=`): PKCSReq (an enrolment) and RenewalReq. Every answer is final, SUCCESS with
+  the certificate or FAILURE with a failInfo and a `failInfoText` naming no secret; never PENDING,
+  since nothing waits for a person. A message is 64 KiB at most, read as BER (Windows' indefinite
+  lengths too), signed with RSA and SHA-256, SHA-384 or SHA-512, its content AES-CBC (128, 192 or
+  256) under a key wrapped with RSA PKCS#1 v1.5. No SHA-1, no DES.
+- **The RA.** Devices encrypt to an RSA-2048 key of the CA's own for SCEP, never the CA's signing
+  key: its certificate is issued by the CA (key and data encipherment, digital signature; a year,
+  never past the CA's end), listed in the CA's certificates (`scep-ra`), and its key is sealed with
+  the project's data key. roll makes one at the CA's first SCEP request, and a new one when the CA's
+  certificate changes (a renewal, a rekey, an intermediate's new chain), 30 days before the RA's
+  end, or when an admin revokes it from the CA's list; an older one still opens what was encrypted
+  to it until it ends. The RA signs the answers.
+- **Bindings.** An admin of the CA's project makes one (`POST …/cas/{id}/scep/bindings {label?,
+  names?, days?, max_uses?, reusable?, count?, renew_same_key?, webhook?}`, audited as
+  `ca.scep.add`; `roll secrets cas scep add NAME [--name D…] [--days N] [--uses N | --reusable |
+  --count N] [--webhook URL] [--same-key] [--out FILE] [--label L]`), with EST's rules: a one-time
+  challenge by default, more as the admin's choice, a fleet's one-time challenges in one call, names
+  within the CA's, an end, 5,000 that can still enrol a CA, looked up on every request, and stopped
+  at once by revoking it (`DELETE …/scep/bindings/{id}`, `roll secrets cas scep rm NAME ID`), its
+  end, its cap or its maker no longer an admin of the project. The challenge is 64 hex digits, shown
+  once; roll keeps only its hash. A device puts it in its CSR's challengePassword, and roll finds
+  the binding by it, at the CA's URL. Guessing one is hopeless (256 bits), so nothing is counted
+  against a wrong one.
+- **A webhook decides each challenge** (`webhook: "https://…"`, Intune's dynamic challenges): the
+  binding has no challenge of its own, its devices use its own URL (`…/scep/{ca}/{binding}`, in
+  `url`), and it says its cap (`max_uses` or `reusable`). Each enrolment's challenge, CSR (base64
+  DER), names and a fresh `id` are posted as JSON (`"type": "scep.challenge"`) to the URL, which is
+  kept sealed, through rolld's guarded client (HTTPS, public addresses, no redirects, 15 seconds, 4
+  KiB of answer), signed as every roll webhook is: `X-Roll-Timestamp` and `X-Roll-Signature-256:
+  sha256=HMAC(secret, "<timestamp>.<body>")`, the secret shown once and kept sealed, and
+  `X-Roll-SCEP-Binding`. It enrols only on a 2xx whose JSON is `{"allow": true, "id": <that id>}`;
+  anything else, an error or no answer, is a FAILURE. The audit row says the webhook allowed it.
+- **Issuing** is EST's: the CSR's signature, then only its key and its subjectAltName's DNS names
+  and IP addresses (anything else named there is refused; the subject isn't read), within the CA's
+  policy and the binding's names; the CA's usages and lifetime; `source: "scep"`, `issued_by:
+  "scep:<binding>"`, one use taken in the write that records it (`ca.scep.enroll`), and the CA's
+  CRL and OCSP. It counts against the CA's cap of certificates from CSRs.
+- **Renewing** (RenewalReq) needs no challenge: the request is signed by the certificate it renews,
+  with its key, which proves the device holds it (what EST lacks without TLS client
+  authentication). That certificate must be this CA's, enrolled over SCEP, valid, unrevoked and not
+  renewed before; its binding live; the CSR's names exactly its names. A new key is taken unless
+  the binding is same-key (`renew_same_key: true`, `--same-key`). It takes no use, ends what it
+  renews (revoked, `superseded`, in the same write, `ca.scep.renew`), and a binding takes at most
+  100 an hour. An MDM usually renews by enrolling again with the profile's challenge, which takes a
+  use: give a fleet's binding a cap that covers its renewals (or `reusable`).
+- **No TLS proxy.** SCEP secures the message itself: the challenge and CSR are encrypted to the RA
+  and the answer to the device's key, so what ends TLS on the way (roll.sh's CDN) reads and changes
+  nothing it could use, and a renewal's proof is the old key's signature.
+
+Setting it up (a CA with a domain for the devices' names, `devices.corp.internal` here):
+- **Jamf Pro** (a static challenge): `roll secrets cas scep add devices --reusable --name
+  devices.corp.internal`. A configuration profile with a Certificate payload holding the CA's
+  certificate (`roll secrets cas ls`) and a SCEP payload: URL the SCEP URL, Subject `CN=$SERIALNUMBER`,
+  Subject Alternative Name Type DNS Name, Subject Alternative Name `$SERIALNUMBER.devices.corp.internal`,
+  Challenge Type Static, the challenge, Key Size 2048, Use as digital signature on.
+- **Apple's MDM SCEP payload** (`com.apple.security.scep`, any MDM): `URL`, `Challenge`, `Keysize`
+  2048, `Key Type` RSA, `Key Usage` 1, `SubjectAltName` `{dNSName: <name>.devices.corp.internal}`,
+  and the CA's certificate in a `com.apple.security.root` payload beside it. Per-device one-time
+  challenges: `--count N --out FILE`, one per device's profile.
+- **Intune** (its own dynamic challenges, which only Intune can check): `roll secrets cas scep add
+  devices --webhook https://scep-check.corp.example/intune --reusable --name
+  devices.corp.internal`. Your webhook checks `X-Roll-Signature-256` with the secret, asks Intune's
+  SCEP challenge validation API about the challenge and CSR it was sent, and answers `{"allow":
+  true, "id": …}` only when Intune says yes. In Intune: a Trusted certificate profile with the CA's
+  certificate, and a SCEP certificate profile: SCEP Server URL the binding's `url`, Subject
+  alternative name DNS `{{AAD_Device_ID}}.devices.corp.internal`, Key size 2048, Hash algorithm
+  SHA-2, Key usage Digital signature, Root certificate the trusted profile.
 
 ### Publicly trusted certificates
 
@@ -11575,6 +11655,10 @@ region:
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `POST /cas/{id}/est/proxies` | `{label?, proof?, header?, addresses?}` (`proof` `hmac`, the default, or `address` with 1–8 addresses or networks no wider than an IPv4 /24 or IPv6 /64, refused where rolld trusts X-Forwarded-For; `header` `pem`, the default, or `xfcc`) | 201 `EstProxy` with `secret` (`hmac`: this answer only), `proof_header` and `cert_header` (`admin`, audited as `ca.est.proxy.add`; 20 a CA) |
 | `DELETE /cas/{id}/est/proxies/{proxy}` | | 204: its next request is refused (`admin`, audited as `ca.est.proxy.remove`) |
+| `GET /cas/{id}/scep` | | `{url, bindings: ScepBinding[], total, ra}` (`read`; `url` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/scep/{ca}`; the newest 2,000 bindings, `total` counts all; `ra` `{serial, not_after, certificate}` once made); a binding is `{id, label, names, expires_at, max_uses, uses, renew_same_key, webhook, batch, created_at, created_by, revoked_at, revoked_by, used_at}` (`webhook`: its host) ("SCEP") |
+| `POST /cas/{id}/scep/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?, webhook?}` (`max_uses` defaults to 1; a `webhook` binding takes `max_uses` or `reusable` and no `count`; `renew_same_key` defaults to `false`) | 201 `ScepBinding` with `challenge` or `webhook_secret` (this answer only) and `url`; with `count`, a list sharing a `batch` (`admin`, audited once as `ca.scep.add`) |
+| `DELETE /cas/{id}/scep/bindings/{binding}` | | 204: its next request, a renewal's too, is refused (`admin`, audited as `ca.scep.revoke`) |
+| `GET\|POST /v1/secrets/scep/{ca}[/{binding}]?operation=…` | `GetCACaps`, `GetCACert` (GET, no credential); `PKIOperation`: a pkiMessage (POST, `application/x-pki-message`, 64 KiB at most; or GET's `message=`, base64) | `text/plain` caps; `application/x-x509-ca-ra-cert` (the RA's certificate, then the CA's chain); `application/x-pki-message`, a CertRep signed by the RA: SUCCESS with the certificate encrypted to the requester, or FAILURE with `failInfo` and `failInfoText`; 400 only for what no CertRep can answer, 404 for no CA |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
 | `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password; through a TLS proxy the CA trusts, its `Roll-EST-Proxy` and the device's certificate (`Roll-EST-Client-Cert` or `X-Forwarded-Client-Cert`) | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent; a certificate header no trusted proxy proves; a `client_cert` binding's device certificate missing or not from its `client_issuer`), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
 | `POST /v1/secrets/est/{ca}/simplereenroll` | the same; through a TLS proxy, the device's certificate in place of HTTP Basic | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding, without a proxy) the CSR carries that certificate's key; through a proxy, the certificate presented is that one (signed by this CA, any key in the CSR); 429 past 100 reenrolls an hour; takes no use |
