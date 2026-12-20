@@ -15,9 +15,10 @@ import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 import { AckRow } from "./ack-row";
 import { LiveBotAvatar } from "./live-avatar";
-import { BotChip } from "./bot-chip";
+import { BotChip, ViaBot } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
 import { usePictures } from "@/components/code/use-pictures";
+import { SavedReplies } from "@/components/code/saved-replies";
 import { uploading } from "@/lib/comment-pictures";
 import { ReactionBar, useReactions, type Reactions } from "./reactions";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
@@ -228,7 +229,9 @@ function CommentCard({
   return (
     <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`scroll-mt-20 rounded-xl border bg-panel transition-opacity duration-200 target:border-accent/60 ${target ? "border-accent/60" : c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
       <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
-        {bot ? (
+        {bot?.via ? (
+          <ViaBot via={bot.via} />
+        ) : bot ? (
           <>
             <LiveBotAvatar owner={bot.owner} handle={bot.handle} size={20} />
             <Link href={botHref(bot.owner, bot.handle)} className="font-medium text-fg outline-none hover:underline focus-visible:underline">
@@ -372,12 +375,15 @@ export function Composer({
           </button>
         ))}
         </div>
+        <span className="ml-auto">
+          <SavedReplies body={body} onPick={(text) => setBody((b) => (b.trim() ? `${b.replace(/\s+$/, "")}\n\n${text}` : text))} />
+        </span>
         <button
           type="button"
           onClick={() => pick.current?.click()}
           title="Attach a picture (or paste or drop one)"
           aria-label="Attach a picture"
-          className="ml-auto inline-flex size-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
+          className="inline-flex size-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
         >
           <ImagePlus className="size-3.5" strokeWidth={1.5} />
         </button>

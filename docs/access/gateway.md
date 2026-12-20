@@ -58,6 +58,14 @@ roll mcp upstream connect linear
 It prints the page to open in your browser. A token can't start this. Rules:
 [mcp.md, "A person's own sign-in"](../mcp.md#a-persons-own-sign-in).
 
+### Your own, with no registering
+
+A person connects their own Linear (or any server that takes their own sign-in) from their own
+bot's card in chat, or the dashboard: `POST /v1/mcp/me/connections {"service": "linear"}` in their
+session. With no upstream for it here, roll makes one for them alone, pinned as they sign in; only
+they and their own bots, acting as them, use it. Rules:
+[mcp.md, "A person's own connections"](../mcp.md#a-persons-own-connections).
+
 ## 4. Let a token use it
 
 The product is `mcp` and the resource is the upstream's id (`mcpu_…`). A tool call is the action

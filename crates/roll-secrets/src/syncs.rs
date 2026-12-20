@@ -1069,7 +1069,7 @@ impl Secrets {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]', ?)",
                 params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed), json(&pins)],
             )?;
-            lasted.record(c, project, "sync", &id, Some(&env.id), now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "sync", &id, Some(&env.id))?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
         })?;
         Ok(self.shown(project, masked(SecretSync {
@@ -1178,6 +1178,7 @@ impl Secrets {
                 }
             }
             c.execute("DELETE FROM syncs WHERE id = ?", [id])?;
+            crate::lasting::forget(c, "sync", id, None)?;
             audit::record(c, self.keys()?, project, caller, "sync.delete", Some(&r.info.environment), Some(&r.info.path), &[], &format!("deleted {} sync {id}{what}{kept}", r.info.kind), now)
         })
     }
@@ -1278,7 +1279,7 @@ impl Secrets {
                     )?;
                     if let Some(lasted) = &lasted {
                         let env_id: String = c.query_row("SELECT env_id FROM syncs WHERE id = ?", [id], |x| x.get(0))?;
-                        lasted.record(c, project, "sync", id, Some(&env_id), now)?;
+                        lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "sync", id, Some(&env_id))?;
                     }
                     "resumed"
                 }
@@ -1394,7 +1395,7 @@ impl Secrets {
                 params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), by, id],
             )?;
             let env_id: String = c.query_row("SELECT env_id FROM syncs WHERE id = ?", [id], |x| x.get(0))?;
-            lasted.record(c, project, "sync", id, Some(&env_id), now)?;
+            lasted.record(c, &crate::lasting::Recording { project, caller, mac: self.keys()?, now }, "sync", id, Some(&env_id))?;
             let maker = match r.info.created_by == by {
                 true => String::new(),
                 false => format!("; its maker is now {by} (was {})", if r.info.created_by.is_empty() { "nobody" } else { &r.info.created_by }),

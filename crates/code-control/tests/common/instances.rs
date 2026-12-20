@@ -4,9 +4,20 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A backend in memory that can start an instance with its env changed (as docker and fargate
-/// can): each instance's state and env.
+/// can): each instance's state and env, the current image's version, and (as roll's machines) the
+/// image an instance that isn't running was moved to, which it boots at its next start.
 #[derive(Default)]
-pub struct Instances(pub Mutex<BTreeMap<String, Instance>>, pub AtomicU8);
+pub struct Instances(pub Mutex<BTreeMap<String, Instance>>, pub AtomicU8, pub Mutex<BTreeMap<String, String>>);
+
+impl Instances {
+    /// It boots the image it was moved to, if any.
+    fn boot(&self, id: &str, i: &mut Instance) {
+        if let Some(image) = self.2.lock().remove(id) {
+            i.2 = image;
+        }
+        i.0 = BackendState::Running;
+    }
+}
 
 /// An instance's state and env.
 type Instance = (BackendState, BTreeMap<String, String>, String);
@@ -37,25 +48,33 @@ impl SandboxBackend for Instances {
         }.into())
     }
     async fn inspect(&self, id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+        let pending = self.2.lock().get(id).cloned();
         Ok(match self.0.lock().get(id) {
             None => (BackendState::Gone, None),
-            Some((state, _, name)) => (state.clone(), Some(BackendImage { name: name.clone(), pending: false })),
+            Some((state, _, name)) => (state.clone(), Some(BackendImage { pending: pending.is_some(), name: pending.unwrap_or_else(|| name.clone()) })),
         })
     }
     async fn update_image(&self, id: &str, _: &SandboxSpec, _: bool) -> Result<BackendImage, BackendError> {
         let name = self.image().unwrap();
-        self.0.lock().get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?.2 = name.clone();
+        let mut m = self.0.lock();
+        let i = m.get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?;
+        if i.0 != BackendState::Running {
+            self.2.lock().insert(id.into(), name.clone());
+            return Ok(BackendImage { name, pending: true });
+        }
+        i.2 = name.clone();
         Ok(BackendImage { name, pending: false })
     }
     async fn start(&self, id: &str) -> Result<(), BackendError> {
-        self.0.lock().get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?.0 = BackendState::Running;
+        let mut m = self.0.lock();
+        self.boot(id, m.get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?);
         Ok(())
     }
     async fn start_with(&self, id: &str, _: &SandboxSpec, change: &EnvChange) -> Result<bool, BackendError> {
         let mut m = self.0.lock();
         let i = m.get_mut(id).ok_or_else(|| BackendError::Permanent("gone".into()))?;
         change.apply(&mut i.1);
-        i.0 = BackendState::Running;
+        self.boot(id, i);
         Ok(true)
     }
     async fn stop(&self, id: &str) -> Result<(), BackendError> {

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 132] = [
+const TOOLS: [&str; 133] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -29,7 +29,7 @@ const TOOLS: [&str; 132] = [
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "save_to_profile", "read_my_profile", "forget_from_profile", "make_bot", "change_bot",
     "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
-    "list_milestones", "create_milestone", "update_milestone", "list_comments", "my_work", "list_github_repos", "import_github_repo",
+    "list_milestones", "create_milestone", "update_milestone", "list_comments", "my_work", "list_github_repos", "import_github_repo", "make_org",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
@@ -2357,6 +2357,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("remove_routine", "nothing"),
         ("list_github_repos", "names GitHub gives the owner's connected repositories (owner/name, branches: no free text), or a status"),
         ("import_github_repo", "a status and the person's card, as roll words it"),
+        ("make_org", "the person's card, as roll words it"),
         ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
         ("file_owners", "CODEOWNERS at the default branch's head, which only a writer's landing changes"),
     ];

@@ -257,6 +257,7 @@ impl Secrets {
             let mut unshared = vec![];
             for p in &projects {
                 if c.execute("DELETE FROM exports WHERE env_id = ? AND path = ? AND to_project = ?", [env.id.as_str(), path.as_str(), p])? > 0 {
+                    crate::lasting::forget(c, "export", &crate::lasting::export_id(p, &path), Some(&env.id))?;
                     unshared.push(p.to_string());
                 }
             }

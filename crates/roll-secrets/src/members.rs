@@ -269,6 +269,7 @@ impl Secrets {
                 self.db.write(|c| {
                     for (env, path, to) in &made {
                         c.execute("DELETE FROM exports WHERE env_id = ? AND path = ? AND to_project = ?", params![env, path, to])?;
+                        crate::lasting::forget(c, "export", &crate::lasting::export_id(to, path), Some(env))?;
                     }
                     audit::record(c, self.keys()?, project, &roll, "exports.set", None, None, &[], &format!("{} folder share{} {user} made stopped: they may no longer manage the project", made.len(), if made.len() == 1 { "" } else { "s" }), now)?;
                     Ok::<_, crate::Error>(())

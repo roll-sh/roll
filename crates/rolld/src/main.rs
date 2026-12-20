@@ -1337,6 +1337,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // enterprise sign-in"): roll accounts trades the ID-JAG, and a sign-in that ends drops the
         // tokens it gave (each use checks again too).
         g.set_enterprise(std::sync::Arc::new(access::GatewayEnterprise(offboarding.clone())));
+        // A bot's turn uses a person's own sign-in only as that person's own bot, asked of roll
+        // code on every call (docs/mcp.md, "A person's own connections").
+        if let Some(c) = &code {
+            g.set_bots(std::sync::Arc::new(platform::GatewayBots(std::sync::Arc::downgrade(&c.code))));
+        }
         let gw = g.clone();
         offboarding.on_sso_ended(Box::new(move |ended| {
             let (Ok(rt), g) = (tokio::runtime::Handle::try_current(), gw.clone()) else { return };

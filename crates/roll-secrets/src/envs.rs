@@ -790,6 +790,9 @@ impl Secrets {
         self.check_items(project, &new.slug, &items, caller)?;
         self.check_types(project, &items)?;
         let items = self.prepare(project, &new.slug, &items, caller)?;
+        // A base or a link the new environment makes spends the caller's lasting approval: whose
+        // approvers stand is looked up first, outside the write.
+        caller.prime_lasting(project)?;
         let env = self.db.write(|c| {
             free(c, project, &new.slug)?;
             let base_row = match &new.base {
@@ -1007,132 +1010,159 @@ impl Secrets {
                 return Err(Error::BadRequest(format!("{field} is 1–{} days", crate::lasting::DAYS_MAX)));
             }
         }
-        // What reads it as people now that isn't a link, for each to get an end where lasting
-        // approvals start ending (links get theirs in the write, which may record them).
-        let listed = match p.protected && (matches!(p.lasting_days, Some(Some(_))) || p.reveal_approval == Some(true)) {
-            true => self.lasting_keys(&self.db.read(|c| by_slug(c, project, slug))?, &dek)?,
-            false => Vec::new(),
+        // Whether each maker of what reads it reads as a person (roll access's answer, looked up
+        // outside the write), for each row to get an end where lasting approvals start ending: the
+        // write reads every row itself and asks again for a maker made meanwhile.
+        let mut makers = match p.protected && (matches!(p.lasting_days, Some(Some(_))) || p.reveal_approval == Some(true)) {
+            true => self.lasting_makers(&self.db.read(|c| by_slug(c, project, slug))?, &dek)?,
+            false => std::collections::HashMap::new(),
         };
-        let (out, narrowed) = self.db.write(|c| {
-            let env = by_slug(c, project, slug)?;
-            match &p.notify_url {
-                Some(Some(u)) => {
-                    let sealed = dek.seal(&crate::notices::notify_aad(project, &env.id), &crate::Value::new(u.trim()));
-                    let host = crate::names::url_host(u);
-                    c.execute("UPDATE environments SET notify_url = ?, notify_host = ?, notify_set_by_session = ?, notify_by = ? WHERE id = ?", params![sealed, host, session as i64, caller.made_by().to_string(), env.id])?;
+        let mut tries = 0;
+        let (out, narrowed) = loop {
+            let unknown = std::cell::RefCell::new(Vec::new());
+            let wrote = self.db.write(|c| {
+                let env = by_slug(c, project, slug)?;
+                match &p.notify_url {
+                    Some(Some(u)) => {
+                        let sealed = dek.seal(&crate::notices::notify_aad(project, &env.id), &crate::Value::new(u.trim()));
+                        let host = crate::names::url_host(u);
+                        c.execute("UPDATE environments SET notify_url = ?, notify_host = ?, notify_set_by_session = ?, notify_by = ? WHERE id = ?", params![sealed, host, session as i64, caller.made_by().to_string(), env.id])?;
+                    }
+                    Some(None) => {
+                        c.execute("UPDATE environments SET notify_url = NULL, notify_host = NULL, notify_set_by_session = NULL, notify_by = NULL WHERE id = ?", [&env.id])?;
+                    }
+                    None => {}
                 }
-                Some(None) => {
-                    c.execute("UPDATE environments SET notify_url = NULL, notify_host = NULL, notify_set_by_session = NULL, notify_by = NULL WHERE id = ?", [&env.id])?;
+                if env.kind == Kind::Ephemeral && p.protected {
+                    return Err(Error::BadRequest("an ephemeral environment can't be protected".into()));
                 }
-                None => {}
-            }
-            if env.kind == Kind::Ephemeral && p.protected {
-                return Err(Error::BadRequest("an ephemeral environment can't be protected".into()));
-            }
-            let floors = crate::guardrails::read(c)?;
-            if slug == crate::PRODUCTION && env.kind == Kind::Standard {
-                floors.production(p.protected, approvals)?;
-            }
-            // Absent keeps what it is.
-            let ttl = ttl.unwrap_or(env.approval_ttl_days);
-            let bypass = bypass.clone().unwrap_or_else(|| env.bypass.clone());
-            // Step-up is part of the protection: unprotecting ends it, and only a protected
-            // environment takes it. Turning it off where the policy asks for it is refused.
-            if p.step_up == Some(true) && !p.protected {
-                return Err(Error::BadRequest("step_up is a protected environment's: protect it too (\"protected\": true)".into()));
-            }
-            if p.protected && p.step_up == Some(false) {
-                floors.step_up(false)?;
-            }
-            let step_up = p.protected && p.step_up.unwrap_or(env.step_up);
-            // Approved reveals are part of the protection too.
-            if p.reveal_approval == Some(true) && !p.protected {
-                return Err(Error::BadRequest("reveal_approval is a protected environment's: protect it too (\"protected\": true)".into()));
-            }
-            let reveal_approval = p.protected && p.reveal_approval.unwrap_or(env.reveal_approval);
-            if matches!(p.lasting_days, Some(Some(_))) && !reveal_approval {
-                return Err(Error::BadRequest("lasting_days is an environment's that asks for approved reveals: turn reveal_approval on too".into()));
-            }
-            // Ending approved reveals ends this too.
-            let lasting_days = if reveal_approval { p.lasting_days.unwrap_or(env.lasting_days) } else { None };
-            let unused_after_days = p.unused_after_days.unwrap_or(env.unused_after_days);
-            // Ending approved reveals (turned off, or unprotected while on) asks a recent sign-in
-            // wherever it is, step-up or not, and its approvers are mailed at once.
-            let ended = env.protected && env.reveal_approval && !reveal_approval;
-            if ended {
-                caller.need_fresh_at(if p.protected { "turning approved reveals off" } else { "unprotecting an environment that asks for approved reveals" }, &format!("in {slug}"))?;
-                let gates = crate::folder_policy::gates(c, &env, &["/"])?;
-                let who = caller.did().to_string();
-                let notice = crate::reveal_requests::notice_id(if p.protected { "off" } else { "unprotected" }, &who);
-                crate::requests::queue_mails(c, &env, &notice, 0, &crate::requests::mailed(&gates, &who, &st), now)?;
-            }
-            c.execute(
-                "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ?, lasting_days = ?, unused_after_days = ? WHERE id = ?",
-                params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, lasting_days, unused_after_days, env.id],
-            )?;
-            let mut summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
-            if step_up != env.step_up {
-                summary.push_str(if step_up { ", step-up on" } else { ", step-up off" });
-            } else if step_up {
-                summary.push_str(", step-up");
-            }
-            if reveal_approval != env.reveal_approval {
-                summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
-                // Turning it on revokes nothing: what reads here as its maker keeps running.
-                if reveal_approval {
-                    // References and imports into it from the project's other environments keep
-                    // resolving: recorded as made before it (gated_links.rs).
-                    crate::gated_links::record_before(c, Some(&dek), &env, now)?;
-                    let n = lasting_registrations(c, &env)?;
-                    summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
-                    if let Some(by) = &person_schedule {
-                        let why = format!("{slug} asks for approved reveals now, and these backups seal its values to a key {by} chose: set them up again (PUT …/backup/schedule), which asks for a lasting approval in each environment that asks");
-                        if c.execute("UPDATE backup_schedules SET paused_at = ?, paused_why = ? WHERE project_id = ? AND created_by = ? AND paused_at IS NULL", params![now, why, project, by])? > 0 {
-                            summary.push_str("; the backup schedule is paused");
+                let floors = crate::guardrails::read(c)?;
+                if slug == crate::PRODUCTION && env.kind == Kind::Standard {
+                    floors.production(p.protected, approvals)?;
+                }
+                // Absent keeps what it is.
+                let ttl = ttl.unwrap_or(env.approval_ttl_days);
+                let bypass = bypass.clone().unwrap_or_else(|| env.bypass.clone());
+                // Step-up is part of the protection: unprotecting ends it, and only a protected
+                // environment takes it. Turning it off where the policy asks for it is refused.
+                if p.step_up == Some(true) && !p.protected {
+                    return Err(Error::BadRequest("step_up is a protected environment's: protect it too (\"protected\": true)".into()));
+                }
+                if p.protected && p.step_up == Some(false) {
+                    floors.step_up(false)?;
+                }
+                let step_up = p.protected && p.step_up.unwrap_or(env.step_up);
+                // Approved reveals are part of the protection too.
+                if p.reveal_approval == Some(true) && !p.protected {
+                    return Err(Error::BadRequest("reveal_approval is a protected environment's: protect it too (\"protected\": true)".into()));
+                }
+                let reveal_approval = p.protected && p.reveal_approval.unwrap_or(env.reveal_approval);
+                if matches!(p.lasting_days, Some(Some(_))) && !reveal_approval {
+                    return Err(Error::BadRequest("lasting_days is an environment's that asks for approved reveals: turn reveal_approval on too".into()));
+                }
+                // Ending approved reveals ends this too.
+                let lasting_days = if reveal_approval { p.lasting_days.unwrap_or(env.lasting_days) } else { None };
+                let unused_after_days = p.unused_after_days.unwrap_or(env.unused_after_days);
+                // Ending approved reveals (turned off, or unprotected while on) asks a recent sign-in
+                // wherever it is, step-up or not, and its approvers are mailed at once.
+                let ended = env.protected && env.reveal_approval && !reveal_approval;
+                if ended {
+                    caller.need_fresh_at(if p.protected { "turning approved reveals off" } else { "unprotecting an environment that asks for approved reveals" }, &format!("in {slug}"))?;
+                    let gates = crate::folder_policy::gates(c, &env, &["/"])?;
+                    let who = caller.did().to_string();
+                    let notice = crate::reveal_requests::notice_id(if p.protected { "off" } else { "unprotected" }, &who);
+                    crate::requests::queue_mails(c, &env, &notice, 0, &crate::requests::mailed(&gates, &who, &st), now)?;
+                }
+                c.execute(
+                    "UPDATE environments SET protected = ?, approvals = ?, approvers = ?, approval_ttl_days = ?, bypass = ?, step_up = ?, reveal_approval = ?, lasting_days = ?, unused_after_days = ? WHERE id = ?",
+                    params![p.protected as i64, approvals, json(&approvers), ttl, bypass.as_ref().map(json), step_up as i64, reveal_approval as i64, lasting_days, unused_after_days, env.id],
+                )?;
+                let mut summary = if p.protected { format!("protected, {approvals} approval{}", if approvals == 1 { "" } else { "s" }) } else { "unprotected".into() };
+                if step_up != env.step_up {
+                    summary.push_str(if step_up { ", step-up on" } else { ", step-up off" });
+                } else if step_up {
+                    summary.push_str(", step-up");
+                }
+                if reveal_approval != env.reveal_approval {
+                    summary.push_str(if reveal_approval { ", reveal approval on" } else { ", reveal approval off" });
+                    // Turning it on revokes nothing: what reads here as its maker keeps running.
+                    if reveal_approval {
+                        // References and imports into it from the project's other environments keep
+                        // resolving: recorded as made before it (gated_links.rs).
+                        crate::gated_links::record_before(c, Some(&dek), &env, now)?;
+                        let n = lasting_registrations(c, &env)?;
+                        summary.push_str(&format!(" ({n} registration{} made before it keep running", if n == 1 { "" } else { "s" }));
+                        if let Some(by) = &person_schedule {
+                            let why = format!("{slug} asks for approved reveals now, and these backups seal its values to a key {by} chose: set them up again (PUT …/backup/schedule), which asks for a lasting approval in each environment that asks");
+                            if c.execute("UPDATE backup_schedules SET paused_at = ?, paused_why = ? WHERE project_id = ? AND created_by = ? AND paused_at IS NULL", params![now, why, project, by])? > 0 {
+                                summary.push_str("; the backup schedule is paused");
+                            }
+                        }
+                        summary.push(')');
+                    }
+                } else if reveal_approval {
+                    summary.push_str(", reveal approval");
+                }
+                // Lasting approvals that end (lasting.rs): turned on, nothing recorded here is cut off
+                // at once; each row gets the full term from now.
+                let had = env.lasting_days.filter(|_| env.protected && env.reveal_approval);
+                if lasting_days != had {
+                    match lasting_days {
+                        Some(d) => {
+                            let n = match self.give_ends(c, &env, &dek, &makers, now, d)? {
+                                Ok(n) => n,
+                                Err(missing) => {
+                                    *unknown.borrow_mut() = missing;
+                                    return Err(Error::Conflict("retry", format!("something was made in {slug} while its lasting approvals were given ends: try again")));
+                                }
+                            };
+                            let s = |n: i64| if n == 1 { "" } else { "s" };
+                            let term = d * crate::lasting::DAY_MS;
+                            summary.push_str(&format!(
+                                ", lasting approvals end after {d} day{} ({n} registration{} here given an end between {} and {})",
+                                s(d),
+                                s(n),
+                                crate::deleted::utc(now + term - term / 5),
+                                crate::deleted::utc(now + term)
+                            ));
+                        }
+                        None => {
+                            crate::lasting::clear_ends(c, &env.id)?;
+                            summary.push_str(", lasting approvals no longer end");
                         }
                     }
-                    summary.push(')');
                 }
-            } else if reveal_approval {
-                summary.push_str(", reveal approval");
-            }
-            // Lasting approvals that end (lasting.rs): turned on, nothing recorded here is cut off
-            // at once; each row gets the full term from now.
-            let had = env.lasting_days.filter(|_| env.protected && env.reveal_approval);
-            if lasting_days != had {
-                match lasting_days {
-                    Some(d) => {
-                        let n = crate::lasting::give_ends(c, &env, &listed, now + d * crate::lasting::DAY_MS)?;
-                        let s = |n: i64| if n == 1 { "" } else { "s" };
-                        summary.push_str(&format!(", lasting approvals end after {d} day{} ({n} registration{} here given an end of {})", s(d), s(n), crate::deleted::utc(now + d * crate::lasting::DAY_MS)));
-                    }
-                    None => {
-                        crate::lasting::clear_ends(c, &env.id)?;
-                        summary.push_str(", lasting approvals no longer end");
-                    }
+                if unused_after_days != env.unused_after_days {
+                    summary.push_str(&format!(", lasting access unused after {} days", unused_after_days.unwrap_or(crate::lasting::UNUSED_AFTER_DAYS)));
                 }
+                // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
+                let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
+                    Some(crate::events::Event::new(crate::events::Kind::ProductionUnprotected, serde_json::json!({})))
+                } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass, env.step_up, env.reveal_approval) != (p.protected, approvals, &approvers, ttl, &bypass, step_up, reveal_approval) {
+                    Some(crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "environment", "protected": p.protected, "approvals": approvals })))
+                } else {
+                    None
+                };
+                match event {
+                    Some(event) => audit::record_event(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now, event)?,
+                    None => audit::record(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now)?,
+                }
+                // Protecting it takes it from every rule that reaches only unprotected environments
+                // (a developer's by default).
+                let narrowed = (p.protected && !env.protected).then(|| env.id.clone());
+                let env = by_id(c, &env.id)?;
+                Ok((one(c, env)?, narrowed))
+            });
+            let unknown = unknown.take();
+            if unknown.is_empty() || tries == 3 {
+                break wrote?;
             }
-            if unused_after_days != env.unused_after_days {
-                summary.push_str(&format!(", lasting access unused after {} days", unused_after_days.unwrap_or(crate::lasting::UNUSED_AFTER_DAYS)));
+            for by in unknown {
+                let person = self.reads_as_person(&by)?;
+                makers.insert(by, person);
             }
-            // Health's `production_unprotected`, as it starts; otherwise who may change what moved.
-            let event = if slug == crate::PRODUCTION && env.protected && !p.protected {
-                Some(crate::events::Event::new(crate::events::Kind::ProductionUnprotected, serde_json::json!({})))
-            } else if (env.protected, env.approvals, &env.approvers, env.approval_ttl_days, &env.bypass, env.step_up, env.reveal_approval) != (p.protected, approvals, &approvers, ttl, &bypass, step_up, reveal_approval) {
-                Some(crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "environment", "protected": p.protected, "approvals": approvals })))
-            } else {
-                None
-            };
-            match event {
-                Some(event) => audit::record_event(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now, event)?,
-                None => audit::record(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now)?,
-            }
-            // Protecting it takes it from every rule that reaches only unprotected environments
-            // (a developer's by default).
-            let narrowed = (p.protected && !env.protected).then(|| env.id.clone());
-            let env = by_id(c, &env.id)?;
-            Ok((one(c, env)?, narrowed))
-        })?;
+            tries += 1;
+        };
         // Their dynamic leases there end now, not when they expire (members.rs).
         if let Some(id) = narrowed {
             self.env_narrowed(project, &id, ", it was protected");
@@ -1458,6 +1488,9 @@ impl Secrets {
             }
             false => None,
         };
+        // A link or a base the write makes spends the caller's lasting approval: whose approvers
+        // stand is looked up first, outside the write.
+        caller.prime_lasting(project)?;
         let dead = self.dead_exports("x.to_project = ?", project)?;
         self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
