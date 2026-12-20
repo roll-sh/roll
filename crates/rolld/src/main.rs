@@ -204,6 +204,11 @@ struct Args {
     /// people in its data. A port that's taken leaves it off, and previews' mail fails.
     #[arg(long, env = "ROLL_PREVIEWS_SMTP", default_value = "0.0.0.0:2525")]
     previews_smtp: std::net::SocketAddr,
+    /// roll previews' egress proxy on the fleet (docs/previews.md, "Roll-only egress on the
+    /// fleet"): a closed preview's Fargate task reaches the outside only through it, and only the
+    /// hosts its project lists. Unset: off (on Docker each closed preview has a proxy of its own).
+    #[arg(long, env = "ROLL_PREVIEWS_EGRESS")]
+    previews_egress: Option<std::net::SocketAddr>,
     /// How often (seconds) previews are compared with main's preview (routes from their traces,
     /// errors from their output); unset, every minute for routes and five for errors. Tests set
     /// it low.
@@ -759,6 +764,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));
             previews_engine = Some(p.engine.clone());
+            // roll apps branches an environment's own data as the project's previews say.
+            if let Some(a) = &apps {
+                let _ = a.previews.set(p.engine.clone());
+            }
             check_keys.set(p.engine.store.clone());
             if let Some(internal) = p.internal {
                 router = router.merge(internal);
@@ -1670,6 +1679,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let a = access.clone();
     if !tokio::task::spawn_blocking(move || a.store.flush_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
         tracing::warn!("some audit rows weren't written before shutdown");
+    }
+    if let Some(c) = &code {
+        let c = c.code.clone();
+        if !tokio::task::spawn_blocking(move || c.flush_mcp_audit(std::time::Duration::from_secs(5))).await.unwrap_or(false) {
+            tracing::warn!("some roll code MCP calls' audit rows weren't written before shutdown");
+        }
     }
     info!("shut down");
     Ok(())

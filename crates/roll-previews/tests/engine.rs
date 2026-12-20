@@ -1881,8 +1881,10 @@ async fn the_seed_runs_once_on_fresh_data_before_services_deploy() {
 
 /// `seed.base` on a project whose only data is Postgres, the seed reading `seed/data.sql`, which
 /// is `main_sql` at the default branch's head; each seed writes a row naming its DATABASE_URL.
+/// Masked bases on: a Postgres branch with rows is masked (by default, with no rules too), so a
+/// seeded base is made on its masked base.
 fn seeded_base_env(main_sql: &str) -> Env {
-    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }));
+    let e = env_with_config(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }), |c| c.mask_base_for = std::time::Duration::from_secs(3600));
     e.code.texts.lock().insert("cs_web0:seed/data.sql".into(), main_sql.into());
     let pg = e.pg.clone();
     *e.apps.on_seed.lock() = Some(Box::new(move |db: &str| {
@@ -1940,8 +1942,9 @@ async fn a_change_that_edits_the_seeds_inputs_runs_its_own_seed() {
     let seeds = e.apps.seeds.lock().clone();
     assert_eq!(seeds.len(), 2, "{seeds:?}");
     assert_eq!(seeds[1], format!("fake://{branch}"), "its seed ran on its own branch");
+    // Masked by default, it comes from the parent's masked base: never from the seeded base.
     let from = e.pg.from.lock().clone();
-    assert!(!from.contains_key(&branch), "not branched from the seeded base: {from:?}");
+    assert!(from.get(&branch).is_some_and(|b| b.contains("~pvbase-")), "not branched from the seeded base: {from:?}");
 }
 
 #[tokio::test]
@@ -2000,10 +2003,15 @@ async fn the_seed_base_check_says_what_would_stop_it() {
     let stopped = json!({ "enabled": true, "resources": { "postgres:prj_db": "schema" }, "data_at": "-1h", "seed": seed(json!({ "base": true, "inputs": ["seed/data.sql"] })) });
     assert_eq!(said(stopped).await, (true, vec!["mode postgres:prj_db".to_string(), "kind redis:rdb_cache".into(), "data_at".into(), "no_head acme/api".into()], none.clone()));
 
-    // Masks with masked bases off (as this engine is): no masked base to seed on. And no inputs
-    // named where no roll.toml has a [preview]: keyed by the command alone.
+    // Masks on masked bases (as this engine has them): nothing more said. And no inputs named
+    // where no roll.toml has a [preview]: keyed by the command alone.
     let masked = json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "masking": { "postgres:prj_db": { "public.users.email": "email" } }, "seed": seed(json!({ "base": true })) });
-    assert_eq!(said(masked).await, (true, vec!["no_masked_base postgres:prj_db".to_string(), "no_head acme/api".into()], vec!["no_inputs acme/web".to_string()]));
+    assert_eq!(said(masked).await, (true, vec!["no_head acme/api".to_string()], vec!["no_inputs acme/web".to_string()]));
+    // With masked bases off, a Postgres branch with rows has none to seed on, rules or not: it's
+    // masked by default, never seeded on the parent as it is.
+    let off = env(on.clone());
+    let check = off.engine.seed_base_check(&off.project).await.unwrap();
+    assert!(check.stops.iter().any(|s| s.code == "no_masked_base" && s.resource.as_deref() == Some("postgres:prj_db")), "{:?}", check.stops);
 
     // No data branched at all, the switch off, and no seed.
     let mut no_data = on.clone();
@@ -2352,6 +2360,48 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
     let masked = e.search.masks.lock().last().map(|(_, c)| c.clone()).unwrap_or_default();
     assert_eq!(masked.get("logs.user.email").map(String::as_str), Some("email"), "the search field too: {masked:?}");
     assert!(!masked.contains_key("logs.status"));
+}
+
+/// A project that never wrote a masking rule still gets what's masked by default: a column that
+/// looks like people's data is masked, said, and the branch labelled `masked`; only `keep` hands it
+/// over as it is (labelled `real`).
+#[tokio::test]
+async fn a_project_with_no_masking_rules_is_masked_by_default() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    let preview = |settings: serde_json::Value| async move {
+        let e = env(settings);
+        e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+        e.code.open(change("chg_nr", 1));
+        e.engine.pass().await.unwrap();
+        let p = e.engine.store.row_by_change("chg_nr").unwrap().unwrap();
+        let masked = e.pg.masks.lock().last().map(|(_, c)| c.clone()).unwrap_or_default();
+        let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
+        let view = e.engine.store.preview(&p.id).unwrap();
+        let data = serde_json::to_value(&view.resources).unwrap().as_array().unwrap().iter().find(|r| r["kind"] == "postgres").map(|r| r["data"].clone()).unwrap();
+        (masked, said, view.masked_by_default, data)
+    };
+    // (a) No rules at all: the email is masked, the activity names it, the branch says masked.
+    let (masked, said, by_default, data) = preview(json!({ "enabled": true })).await;
+    assert_eq!(masked.keys().cloned().collect::<Vec<_>>(), ["public.users.email"], "masked with no rules, orders' total not");
+    assert!(said.iter().any(|m| m.contains("masked by default") && m.contains("public.users.email")), "{said:?}");
+    assert_eq!(by_default.iter().map(|m| m.column.as_str()).collect::<Vec<_>>(), ["public.users.email"]);
+    assert_eq!(data, "masked");
+    // (b) `keep` is the project's word that it isn't people's data: real, and said so.
+    let (masked, _, by_default, data) = preview(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "keep" } } })).await;
+    assert!(masked.is_empty() && by_default.is_empty(), "{masked:?} {by_default:?}");
+    assert_eq!(data, "real");
+}
+
+/// roll apps' lasting environments, through `masked_branch`, are masked by default with no rules
+/// either.
+#[tokio::test]
+async fn a_masked_branch_with_no_rules_is_masked_by_default() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    let e = env(json!({ "enabled": true }));
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    let masks = e.pg.masks.lock().clone();
+    assert_eq!(masks.iter().map(|(b, c)| (b.clone(), c.keys().cloned().collect::<Vec<_>>())).collect::<Vec<_>>(), [(made.r#ref, vec!["public.users.email".to_string()])]);
 }
 
 /// roll apps' lasting environments branch through `Engine::masked_branch`: the project's rules and
@@ -7531,6 +7581,42 @@ async fn closed_egress_is_refused_where_the_runtime_closes_no_network() {
     assert!(fork.state == State::Ready && fork.error.is_none() && e.apps.deployed.lock().contains_key(&(fork.id.clone(), "web".to_string())), "{:?} {:?}", fork.state, fork.error);
 }
 
+/// On the fleet a closed preview's one way out is the nodes' proxy, HTTPS to the hosts its
+/// project lists, so one with a branch of roll's products reached over another protocol
+/// (Postgres, Redis, …) doesn't start, saying which, rather than start with its data out of
+/// reach: an approved fork's under `egress_forks`' default while the repo's own open one runs,
+/// and the repo's own once the project is held to roll. Where a closed network reaches them
+/// (Docker) the same preview starts.
+#[tokio::test]
+async fn a_closed_preview_on_the_fleet_with_a_branch_it_cant_reach_doesnt_start() {
+    let e = env(json!({ "enabled": true }));
+    *e.apps.can.lock() = Some(roll_previews::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: false, browser_beside: false, closed_products: false });
+    e.code.open(change("chg_own", 7));
+    e.code.open(ChangeInfo { trusted: false, approved: true, ..change("chg_fork", 8) });
+    e.engine.pass().await.unwrap();
+    let row = |c: &str| e.engine.store.row_by_change(c).unwrap().unwrap();
+    let (own, fork) = (row("chg_own"), row("chg_fork"));
+    assert_eq!(own.state, State::Ready, "the repo's own, open: {:?}", own.error);
+    let why = fork.error.clone().unwrap_or_default();
+    assert!(fork.state == State::Failed && why.starts_with("not started: egress_forks: \"roll\"") && why.contains("(fargate) a closed preview reaches them only over HTTPS, so its postgres branch would be out of its reach"), "{:?} {why}", fork.state);
+    assert!(e.apps.deployed.lock().keys().all(|(p, _)| *p != fork.id), "nothing of it was deployed");
+
+    e.engine.store.put_settings(&e.project, &roll_previews::Settings { egress: roll_previews::settings::EgressRule::Roll, ..e.engine.store.settings(&e.project).unwrap() }).unwrap();
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    let own = row("chg_own");
+    assert!(own.state == State::Failed && own.error.as_deref().is_some_and(|w| w.starts_with("not started: egress: \"roll\"") && w.contains("its postgres, redis branches")), "{:?} {:?}", own.state, own.error);
+
+    *e.apps.can.lock() = Some(roll_previews::ports::Can::of("docker", code_preview::Can::ALL));
+    for _ in 0..2 {
+        e.engine.reconverge(&e.project).unwrap();
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!(row("chg_own").state, State::Ready, "where a closed network reaches them it starts: {:?}", row("chg_own").error);
+}
+
 /// A `required` visual review holds no change where no browser runs beside a preview, as on
 /// Fargate: no screenshot could be taken, so the change would wait for good. roll code isn't told
 /// the rule (the project's other rules still hold), the preview's activity says why once and no
@@ -7599,6 +7685,53 @@ async fn a_required_visual_review_holds_nothing_where_no_browser_runs() {
     engine.want(&shop.id);
     engine.pass().await.unwrap();
     assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "not read isn't a no");
+}
+
+/// Where roll's browser is a task of its own and a closed network has no other way out (the
+/// fleet with closed networks), a project's required visual review holds an approved fork's
+/// change too, though the fork's pages are never taken (its code is held to roll's products by
+/// `egress_forks`' default, and a browser task has the internet): the project's rule decides,
+/// never where its author's code runs. Its activity says it's held, and how that's let go of.
+/// Real roll code in process.
+#[tokio::test]
+async fn a_required_visual_review_holds_a_forks_change_whose_pages_cant_be_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let toml = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    let input = json!({ "title": "from a fork", "message": "two", "author": "eve", "files": { "index.html": { "content": "two" }, "roll.toml": { "content": toml } } });
+    let fork = code.create_change_as(&repo, &admin, &input, None, false).await.unwrap();
+    let fork = code.approve_run(&repo, &admin, &fork).unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let rules = json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let apps = Arc::new(FakeApps::default());
+    *apps.shot.lock() = Some(b"\x89PNG one".to_vec());
+    *apps.can.lock() = Some(roll_previews::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false, closed_products: false });
+    let engine = roll_previews::Engine::new(config, store.clone(), ws.clone(), source.clone(), Vec::new(), apps.clone(), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    for _ in 0..2 {
+        engine.pass().await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let p = store.row_by_change(&fork.id).unwrap().expect("the fork's preview");
+    assert!(!p.trusted && store.row(&p.id).unwrap().state == State::Ready, "it runs, closed: {:?}", store.row(&p.id).unwrap().error);
+    let said = || -> Vec<String> { store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.starts_with("no screenshots: its code is held to roll's products")).collect() };
+    let waited = std::time::Instant::now();
+    while said().is_empty() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(apps.shots.lock().is_empty(), "no screenshot is asked for");
+    let said = said();
+    assert!(said.len() == 1 && said[0].contains("visual_review: \"required\" still holds this change"), "said once: {said:?}");
+    assert!(held_by(&code, &repo, &fork.id).await.contains(&"visual".to_string()), "the fork's change waits for its review");
 }
 
 /// A fake Fargate whose browser is a task of its own ([`code_preview::Browser::Apart`]): a

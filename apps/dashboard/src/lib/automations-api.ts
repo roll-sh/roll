@@ -161,6 +161,17 @@ export interface Automation extends AutomationSpec {
   webhook: WebhookIngress | null;
   next_at: Millis | null;
   last_run: RunBrief | null;
+  /** The flow guard's marks it keeps for good, because a token that had read outside text or
+   * private data made or changed it (docs/mcp.md, "Hand-offs carry the marks"): each run starts
+   * with them. Saving it in the person's session clears them. Null when it keeps none. */
+  flow_marks?: FlowMarksKept | null;
+}
+
+/** What a routine or an automation keeps of its maker's flow marks: what set each one. */
+export interface FlowMarksKept {
+  untrusted: string | null;
+  private: string | null;
+  why: string;
 }
 
 export interface AutomationSaved {
@@ -554,6 +565,7 @@ export const automationD = obj<Automation>({
   webhook: opt(obj<WebhookIngress>({ url: str, secret_hint: str })),
   next_at: opt(int),
   last_run: opt(obj<RunBrief>({ id: str, status: runStateD, at: int })),
+  flow_marks: opt(obj<FlowMarksKept>({ untrusted: opt(str), private: opt(str), why: str })),
 });
 
 export const automationSavedD = obj<AutomationSaved>({

@@ -1663,7 +1663,7 @@ async fn ask_for_missing(ctx: &Arc<Ctx>, name: &str, args: &mut Value, params: &
         return Some(refused(why));
     }
     // The tool's definition, roll's own or a fronted set's (roll code's take repos and owners).
-    let def: &Value = match tools::all().iter().find(|t| t.name == name) {
+    let def: &Value = match tools::by_name(name) {
         Some(t) => t.definition_ref(),
         None => ctx.m.fronted(name)?.1,
     };
@@ -2095,7 +2095,7 @@ async fn finish_result(ctx: &Arc<Ctx>, name: &str, mut result: Value) -> Value {
         let text: String = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
         let structured = serde_json::to_string(&result["structuredContent"]).unwrap_or_default();
         // A credential a tool reveals never leaves roll for the scanner: what it answered isn't sent.
-        let reveals = tools::all().iter().find(|t| t.name == name).is_some_and(|t| t.actions().contains(&Action::Reveal));
+        let reveals = tools::by_name(name).is_some_and(|t| t.actions().contains(&Action::Reveal));
         let look = if reveals {
             json!({ "phase": "result", "tool": name, "isError": result["isError"] == true, "text": Value::Null, "structuredContent": Value::Null, "withheld": "a revealed credential" })
         } else {
@@ -2179,7 +2179,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     let mut narrowing = None;
     // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
     let from;
-    let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
+    let (mut result, route) = if let Some(t) = tools::by_name(name) {
         outside = t.outside;
         narrowing = t.narrowing();
         from = AnswerFrom::Roll(t);
@@ -2263,7 +2263,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     // A missing id: roll_find finds it by name (not for a lookup of its own, nor an upstream's tool,
     // whose 404 is about the upstream).
     if !quiet && !matches!(from, AnswerFrom::Upstream(_)) && result["isError"] == true && result["structuredContent"]["http_status"] == 404 && ctx.pick.keeps(find::NAME)
-        && let Some(line) = find_hint(tools::all().iter().find(|t| t.name == name), tool_product(name), &args)
+        && let Some(line) = find_hint(tools::by_name(name), tool_product(name), &args)
     {
         if let Some(text) = result["content"][0]["text"].as_str() {
             result["content"][0]["text"] = json!(format!("{text}\n{line}"));
@@ -2348,7 +2348,7 @@ fn public_read(result: &mut Value) -> bool {
 /// tool's flag, or a fronted set's open-world tool that isn't read-only. An upstream's tool is the
 /// gate's to weigh (what it was pinned as).
 fn egress(ctx: &Ctx, name: &str) -> bool {
-    match tools::all().iter().find(|t| t.name == name) {
+    match tools::by_name(name) {
         Some(t) => t.egress(),
         None => ctx.m.fronted(name).is_some_and(|(_, d)| d["annotations"]["openWorldHint"] == true && d["annotations"]["readOnlyHint"] != true),
     }
@@ -2433,7 +2433,7 @@ fn has_field(v: &Value, fields: &[&str]) -> bool {
 /// A tool's product, and whether it writes (a built-in tool's method, a fronted set's
 /// `readOnlyHint`).
 fn writes_to(ctx: &Ctx, name: &str) -> Option<(String, bool)> {
-    Some(match tools::all().iter().find(|t| t.name == name) {
+    Some(match tools::by_name(name) {
         Some(t) => (if t.published { "published".to_string() } else { t.product.to_string() }, t.method != "GET"),
         // What a call sends an upstream leaves roll, whether its tool reads or writes there.
         None if ctx.upstream.iter().any(|o| o.name == name) => ("mcp".to_string(), true),
@@ -2973,7 +2973,7 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
             // On the condition the answer marks the grant untrusted on (`mark_flow`): an outside
             // record, or one of the tool's `outside` fields (a search's queries, an apps event's
             // fields) holding something.
-            let fields = tools::all().iter().find(|t| t.name == tool).map_or(&[][..], |t| t.outside);
+            let fields = tools::by_name(tool).map_or(&[][..], |t| t.outside);
             let outside = lockdown::holds_outside(&v) || (!fields.is_empty() && has_field(&v, fields));
             let (text, structured) = text::answer(tool, v, narrowing);
             (fenced(text, outside), structured)

@@ -1918,8 +1918,9 @@ pub enum AppsCmd {
         no_branch: bool,
         #[arg(long)]
         variables_from: Option<String>,
-        /// Data of its own (`branch`): a branch of each Postgres and Redis database it links, in
-        /// place of the databases themselves; `none` goes back to them (the branches are deleted).
+        /// Data of its own (`branch`, a new environment's default): a branch of each database it
+        /// links, in place of the databases themselves; `none` shares production's (the branches
+        /// are deleted), which needs reveal on production and a fresh sign-in.
         #[arg(long, value_name = "MODE", value_parser = ["branch", "none"])]
         data: Option<String>,
         /// Deploy a push only once its commit's checks pass (`true`), or at once (`false`).
@@ -4289,6 +4290,18 @@ fn print_service(v: &Value) {
         // A static site's live deployment has no instance: `none` with one live is its files.
         let state = if s(&e["state"]) == "none" && !e["active"].is_null() { "serving files".to_string() } else { state_word(&s(&e["state"]), &kind) };
         println!("  {:<12} {:<13} {url}{latest}", s(&e["name"]), state);
+    }
+}
+
+/// An environment whose links reach production's own data, said (its code, a migration too,
+/// writes production's database), with how it gets its own when it can.
+fn shares_production_data(env: &str, e: &Value) {
+    if e["shares_production_data"] != true {
+        return;
+    }
+    match e["cannot_branch"].as_array().filter(|c| !c.is_empty()) {
+        Some(kinds) => eprintln!("{env} shares production's data: {} can't have its own yet", kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        None => eprintln!("{env} shares production's database: what it runs writes production's data (`roll apps env {env} --data branch` gives it its own)"),
     }
 }
 
@@ -7945,6 +7958,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 return Ok(());
             }
             let e = api.call(reqwest::Method::PUT, &env_path(&svc, &target.env), Some(Value::Object(body))).await?;
+            if !json_out {
+                shares_production_data(&target.env, &e);
+            }
             if let (Some(t), Some(url)) = (&token, e["url"].as_str()) {
                 println!("{url}/?roll_access={t}");
                 eprintln!("shown once: only visitors with this link get in (it sets a cookie)");

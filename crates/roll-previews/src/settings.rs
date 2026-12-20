@@ -1656,7 +1656,15 @@ impl Settings {
     /// runs the code ([`crate::ports::Apps::can`]), never from the project's rules or its code:
     /// nothing a change's author sets lets go of a rule where it can run.
     pub fn required_rules_here(&self, can: &crate::ports::Can) -> Vec<String> {
-        self.required_rules().into_iter().filter(|rule| rule != "visual" || can.browser).collect()
+        self.required_rules().into_iter().filter(|rule| rule != "visual" || self.browser_for(can, true)).collect()
+    }
+
+    /// Whether roll's browser takes the pages of this project's previews (`trusted`: of the
+    /// repo's own code; a fork's otherwise) on a backend that `can` so much. One that's a job of
+    /// its own (a Fargate task, which has the internet) never loads the pages of code held to
+    /// roll's products (docs/previews.md, "Roll-only egress on the fleet").
+    pub fn browser_for(&self, can: &crate::ports::Can, trusted: bool) -> bool {
+        can.browser && (can.browser_beside || self.egress_for(trusted) == EgressRule::Open)
     }
 
     /// The rules among these a backend that `can` do only so much couldn't keep, each with why:
@@ -1672,10 +1680,14 @@ impl Settings {
         {
             out.push(Unkept { rule: "egress", why: format!("\"roll\" can't be kept here: {why}, so the preview wouldn't start. Leave it \"open\", or run the project's previews where roll closes a network (Docker)") });
         }
-        if self.visual_review == VisualReviewRule::Required && !can.browser {
+        if self.visual_review == VisualReviewRule::Required && !self.browser_for(can, true) {
+            let why = match can.browser {
+                true => format!("this server's runtime ({}) runs its browser as a task of its own, with the internet, which never loads the pages of code held to roll's products (egress: \"roll\")", can.runtime),
+                false => format!("this server's runtime ({}) runs no browser beside a preview", can.runtime),
+            };
             out.push(Unkept {
                 rule: "visual_review",
-                why: format!("\"required\" can't be kept here: this server's runtime ({}) runs no browser beside a preview, so no screenshot is taken and a change it held could never be reviewed. \"check\" and \"off\" hold nothing; or run the project's previews where roll takes screenshots (Docker)", can.runtime),
+                why: format!("\"required\" can't be kept here: {why}, so no screenshot is taken and a change it held could never be reviewed. \"check\" and \"off\" hold nothing; or run the project's previews where roll takes screenshots (Docker)"),
             });
         }
         out
@@ -1702,6 +1714,33 @@ impl Settings {
         let why = self.cant_close(can)?;
         let rule = if self.egress == EgressRule::Roll { "egress" } else { "egress_forks" };
         Some(format!("not started: {rule}: \"roll\" can't be kept here ({why}), and its code never runs with the internet unasked"))
+    }
+
+    /// Why a preview of a head that's `trusted` or not, with branches of `kinds`, can't start on
+    /// a backend that `can` do only so much: its code is held to roll's products, and its closed
+    /// network there reaches them only over HTTPS (`Can::closed_products` false: a closed task on
+    /// the fleet, until internal names for the others are in: docs/previews.md, `## Next`), so a
+    /// branch of a kind reached over another protocol would be out of its reach. `None`: nothing
+    /// keeps it from starting.
+    pub fn unkept_products(&self, trusted: bool, can: &crate::ports::Can, kinds: &[crate::Kind]) -> Option<String> {
+        use crate::Kind;
+        if can.closed_products || !can.closed_egress || self.egress_for(trusted) != EgressRule::Roll {
+            return None;
+        }
+        let wire = |k: &Kind| matches!(k, Kind::Postgres | Kind::Neon | Kind::Redis | Kind::Nosql | Kind::Stream | Kind::Queue);
+        let mut out: Vec<&str> = kinds.iter().filter(|k| wire(k)).map(|k| k.as_str()).collect();
+        out.sort();
+        out.dedup();
+        if out.is_empty() {
+            return None;
+        }
+        let rule = if self.egress == EgressRule::Roll { "egress" } else { "egress_forks" };
+        Some(format!(
+            "not started: {rule}: \"roll\" holds its code to roll's products, and on this server's runtime ({}) a closed preview reaches them only over HTTPS, so its {} {} would be out of its reach. Leave {rule} \"open\", or run the project's previews where roll closes a network (Docker)",
+            can.runtime,
+            out.join(", "),
+            if out.len() == 1 { "branch" } else { "branches" }
+        ))
     }
 
     /// Why a preview's code can't be held to roll's products where `can` says so: its services'
@@ -1940,12 +1979,13 @@ impl Settings {
             }
             if search {
                 // `index.field` (a nested field's path: `users.address.city`; a data stream's
-                // backing index starts with a dot: `.ds-logs-….user.email`) → a search rule.
+                // backing index starts with a dot: `.ds-logs-….user.email`) → a search rule, or
+                // `keep` (one that looks like people's data, masked by default, left as it is).
                 for (field, rule) in cols {
                     let named = if field.starts_with(".ds-") { &field[1..] } else { field.as_str() };
                     let ok = field.len() <= 200 && named.split('.').count() >= 2 && !named.split('.').any(str::is_empty) && !field.contains(['*', ',', '/', ' ', '\\']);
-                    if !ok || !SEARCH_MASKS.contains(&rule.as_str()) {
-                        return bad(format!("masking: {key}: {field:?} → {rule:?} isn't \"index.field\" → one of {}", SEARCH_MASKS.join(", ")));
+                    if !ok || !(SEARCH_MASKS.contains(&rule.as_str()) || rule == crate::mask::KEEP) {
+                        return bad(format!("masking: {key}: {field:?} → {rule:?} isn't \"index.field\" → one of {}, or keep", SEARCH_MASKS.join(", ")));
                     }
                 }
                 continue;
@@ -2134,6 +2174,14 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether a branch of `kind`'s `parent` made in `mode` is masked (docs/previews.md, "Safe by
+    /// default"): a Postgres, NoSQL or search branch with rows (`branch`, `subset`) always is,
+    /// every column that looks like people's data masked unless a rule says otherwise (`keep`),
+    /// whether or not the project wrote any; a structure-only one where its rules mask something.
+    pub fn masks(&self, kind: Kind, parent: &str, mode: Mode) -> bool {
+        matches!(kind, Kind::Postgres | Kind::Nosql | Kind::Search) && (mode != Mode::Schema || self.masking.get(&format!("{}:{parent}", kind.as_str())).is_some_and(|c| !c.is_empty()))
+    }
+
     /// How a project resource is branched, or `None` to leave it out. With `data: "schema"`,
     /// a kind that can't be structure-only is left out unless a rule says to branch it: a
     /// project that asked for no rows never gets a full copy by default.
@@ -2182,6 +2230,25 @@ fn merge(into: &mut Value, patch: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the fleet with a closed network a project held to roll's products starts, but a
+    /// browser task (with the internet) never takes its pages: a required visual review is
+    /// refused at save and held of no change, as where no browser runs; an open project keeps it,
+    /// and Docker's browser beside the preview takes a closed one's pages.
+    #[test]
+    fn a_browser_task_takes_no_page_of_code_held_to_roll() {
+        let fleet = crate::ports::Can { runtime: "fargate".into(), closed_egress: true, closed_jobs: true, browser: true, browser_beside: false, closed_products: false };
+        let docker = crate::ports::Can { runtime: "docker".into(), browser_beside: true, closed_products: true, ..fleet.clone() };
+        let mut held = Settings { egress: EgressRule::Roll, visual_review: VisualReviewRule::Required, ..Default::default() };
+        held.checks.screenshot = true;
+        let refused: Vec<&str> = held.unkept(&fleet).iter().map(|u| u.rule).collect();
+        assert_eq!(refused, ["visual_review"], "egress itself keeps on the fleet");
+        assert!(!held.required_rules_here(&fleet).iter().any(|r| r == "visual"));
+        assert!(held.unkept(&docker).is_empty() && held.required_rules_here(&docker).iter().any(|r| r == "visual"));
+        let open = Settings { egress: EgressRule::Open, ..held.clone() };
+        assert!(open.unkept(&fleet).is_empty() && open.browser_for(&fleet, true));
+        assert!(!open.browser_for(&fleet, false), "a fork's under egress_forks' default isn't taken there either");
+    }
     use serde_json::json;
 
     #[test]
@@ -2279,7 +2346,7 @@ mod tests {
             assert!(Settings::default().patched(&json!({ "relations": bad })).is_err(), "{bad}");
         }
         assert!(Settings::default().patched(&json!({ "checks": { "hide": ["time", ".clock, #ad"] } })).is_ok());
-        assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());
+        assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact", "users.contact.email": "keep" } } })).is_ok());
         for bad in [json!({ "users": "redact" }), json!({ "users.email": "hash" }), json!({ "*.email": "redact" }), json!({ ".kibana.email": "redact" })] {
             assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": bad } })).is_err(), "{bad}");
         }

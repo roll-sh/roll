@@ -133,6 +133,7 @@ fn automation(n: u8, spec: AutomationSpec) -> Automation {
         webhook: None,
         next_at: None,
         last_run: None,
+        flow_marks: None,
     }
 }
 
@@ -176,6 +177,11 @@ pub fn automations() -> Vec<Automation> {
         Automation {
             next_at: Some(T + 3_600_000),
             last_run: Some(RunBrief { id: arn(), status: RunState::Succeeded, at: T }),
+            flow_marks: Some(FlowMarksKept {
+                untrusted: Some("list_comments, text by someone outside".into()),
+                private: Some("get_work".into()),
+                why: "made or changed by a token that had read outside text (list_comments, text by someone outside) and private data (get_work): each run starts with that, until a person saves it in their signed-in session".into(),
+            }),
             secrets: vec!["EXAMPLE_TOKEN".into(), "SIGNING".into()],
             ..automation(2, AutomationSpec { concurrency: Concurrency::Skip, ..spec("Nightly triage", Trigger::Schedule { cron: "0 3 * * 1-5".into(), timezone: "Europe/Budapest".into() }) })
         },
