@@ -46311,6 +46311,14 @@ cand/a351-68 (rows written once as linked runs: nothing on the background thread
 profile of 12-20); TRUNCATE and reload's went with 356's FreshUnique. Left in ADD COLUMN (~17 G vs
 18.6's 8.3): the sink's run writing (zstd, ~1/5) and the rewrite loop itself.
 
+**CLUSTER's rows stored once** (cand/a351-73). CLUSTER stored its rows with a bulk insert's
+TIDs, then measure_rewritten laid the heap out again (sizing::rewritten: every row read back,
+moved rows stored a second time, compacted). `sizing::rewritten_given` lays the rewritten heap
+out from the rows before they are stored; `write_rows_clustered` stores each once at its place
+(the sink). Debug builds lay it out again and assert no row moves. CLUSTER -43% (BENCH). Left
+(profile): each index built by a scan of its own (`build_index`, ~1/4 before this), then one
+more measuring scan (`measure_rewritten`).
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial

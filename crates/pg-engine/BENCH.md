@@ -34833,3 +34833,18 @@ cgroup's user instructions: the b61 arms before and after it agree to 0.03%.
 | VACUUM FULL m | 15.202 / 15.202 G | 15.198 / 15.202 G | 1.000 |
 
 Since cand/a351-68 (53.23 / 46.40 G): ALTER COLUMN TYPE 23.53 G (18.6: 11.6), ADD COLUMN volatile 16.95 G (18.6: 8.3).
+
+## CLUSTER's rows stored once, at their places in the rewritten heap (2026-12-20, agent 351)
+
+n121 = cand/a351-72's change on origin `af6b1d2560` (`628309b085`), n122 = this on it (`c1396ef6e4`). `bench/maint3.sh` (one data
+dir made by b61, copied afresh per arm and cell), B/N/N/B. Window: the full suite began head 3d3eeb08b at 08:50:14 UTC, beside
+the later arms; the counts are the server cgroup's user instructions, and the n121 arms before and after agree to 0.002%.
+
+| cell | n121 | n122 | n122 / n121 |
+|---|---:|---:|---:|
+| CLUSTER m USING m_a | 57.910 / 57.909 G | 32.802 / 32.797 G | 0.566 |
+| ALTER COLUMN c TYPE numeric | 23.531 / 23.531 G | 23.527 / 23.531 G | 1.000 |
+| ADD COLUMN d int DEFAULT (random() * 100)::int | 16.951 / 16.951 G | 16.951 / 16.951 G | 1.000 |
+| VACUUM FULL m | 15.202 / 15.198 G | 15.193 / 15.192 G | 0.999 |
+
+18.6: CLUSTER 8.9 G (`bench/maint.sh`).
