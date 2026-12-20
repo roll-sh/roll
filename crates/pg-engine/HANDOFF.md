@@ -46709,6 +46709,18 @@ more measuring scan (`measure_rewritten`).
   `catalog::system::generate_raw` ~122 KB x2. Likely fix: `convert` through `crate::stack::grow`
   (RED_ZONE is 1 MiB in debug, over one frame), or its arms split out.
 
+**CLUSTER reuses its rows for parallel btree builds** (cand/a364, 2026-12-20).
+Read xmin with each row and make only the chosen sort key. On estimated heaps copied in
+storage order with only current versions and plain parallel btrees, give workers the keyed
+rows and measure the heap once. Reuse the index measures at the swap. This bypasses the
+write map without changing transactions or replication as in wip/a351-75. Other builds
+still scan. The 18.6 golden checks xmins and zero inserts for a copy. big_tables forces
+two builds to spill and checks seq_tup_read. Checked builds compare against a fresh scan.
+BENCH has both orders. Plain dist went from 32.983 / 44.582 to 11.387 / 11.390 G user
+instructions, peak 595–597 to 372–377 MiB. Diagnostic only at 7.11 foreign cores.
+Still 2.49 G above 18.6's 8.9 G. Next look at duplicate layout and sorting. ALTER TYPE,
+ADD COLUMN volatile and CTAS remain open (baseline 23.715 / 17.137 / 4.774 G).
+
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
