@@ -2354,6 +2354,42 @@ async fn columns_that_look_like_peoples_data_are_masked_by_default() {
     assert!(!masked.contains_key("logs.status"));
 }
 
+/// A project that never wrote a masking rule still gets what's masked by default: a column that
+/// looks like people's data is masked, said, and the branch labelled `masked`; only `keep` hands it
+/// over as it is (labelled `real`). roll apps' `masked_branch` the same, with no rules.
+#[tokio::test]
+async fn a_project_with_no_masking_rules_is_masked_by_default() {
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    let preview = |settings: serde_json::Value| async move {
+        let e = env(settings);
+        e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+        e.code.open(change("chg_nr", 1));
+        e.engine.pass().await.unwrap();
+        let p = e.engine.store.row_by_change("chg_nr").unwrap().unwrap();
+        let masked = e.pg.masks.lock().last().map(|(_, c)| c.clone()).unwrap_or_default();
+        let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
+        let view = e.engine.store.preview(&p.id).unwrap();
+        let data = serde_json::to_value(&view.resources).unwrap().as_array().unwrap().iter().find(|r| r["kind"] == "postgres").map(|r| r["data"].clone()).unwrap();
+        (masked, said, view.masked_by_default, data)
+    };
+    // (a) No rules at all: the email is masked, the activity names it, the branch says masked.
+    let (masked, said, by_default, data) = preview(json!({ "enabled": true })).await;
+    assert_eq!(masked.keys().cloned().collect::<Vec<_>>(), ["public.users.email"], "masked with no rules, orders' total not");
+    assert!(said.iter().any(|m| m.contains("masked by default") && m.contains("public.users.email")), "{said:?}");
+    assert_eq!(by_default.iter().map(|m| m.column.as_str()).collect::<Vec<_>>(), ["public.users.email"]);
+    assert_eq!(data, "masked");
+    // (b) `keep` is the project's word that it isn't people's data: real, and said so.
+    let (masked, _, by_default, data) = preview(json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.email": "keep" } } })).await;
+    assert!(masked.is_empty() && by_default.is_empty(), "{masked:?} {by_default:?}");
+    assert_eq!(data, "real");
+    // (c) roll apps' lasting environments, through `masked_branch`, with no rules either.
+    let e = env(json!({ "enabled": true }));
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text"), col("public.orders.total", "numeric")]));
+    let made = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap();
+    let masks = e.pg.masks.lock().clone();
+    assert_eq!(masks.iter().map(|(b, c)| (b.clone(), c.keys().cloned().collect::<Vec<_>>())).collect::<Vec<_>>(), [(made.r#ref, vec!["public.users.email".to_string()])]);
+}
+
 /// roll apps' lasting environments branch through `Engine::masked_branch`: the project's rules and
 /// what looks like people's data with no rule, masked under the project's salt, before it returns.
 #[tokio::test]

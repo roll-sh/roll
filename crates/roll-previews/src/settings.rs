@@ -1940,12 +1940,13 @@ impl Settings {
             }
             if search {
                 // `index.field` (a nested field's path: `users.address.city`; a data stream's
-                // backing index starts with a dot: `.ds-logs-….user.email`) → a search rule.
+                // backing index starts with a dot: `.ds-logs-….user.email`) → a search rule, or
+                // `keep` (one that looks like people's data, masked by default, left as it is).
                 for (field, rule) in cols {
                     let named = if field.starts_with(".ds-") { &field[1..] } else { field.as_str() };
                     let ok = field.len() <= 200 && named.split('.').count() >= 2 && !named.split('.').any(str::is_empty) && !field.contains(['*', ',', '/', ' ', '\\']);
-                    if !ok || !SEARCH_MASKS.contains(&rule.as_str()) {
-                        return bad(format!("masking: {key}: {field:?} → {rule:?} isn't \"index.field\" → one of {}", SEARCH_MASKS.join(", ")));
+                    if !ok || !(SEARCH_MASKS.contains(&rule.as_str()) || rule == crate::mask::KEEP) {
+                        return bad(format!("masking: {key}: {field:?} → {rule:?} isn't \"index.field\" → one of {}, or keep", SEARCH_MASKS.join(", ")));
                     }
                 }
                 continue;
@@ -2134,6 +2135,14 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether a branch of `kind`'s `parent` made in `mode` is masked (docs/previews.md, "Safe by
+    /// default"): a Postgres, NoSQL or search branch with rows (`branch`, `subset`) always is,
+    /// every column that looks like people's data masked unless a rule says otherwise (`keep`),
+    /// whether or not the project wrote any; a structure-only one where its rules mask something.
+    pub fn masks(&self, kind: Kind, parent: &str, mode: Mode) -> bool {
+        matches!(kind, Kind::Postgres | Kind::Nosql | Kind::Search) && (mode != Mode::Schema || self.masking.get(&format!("{}:{parent}", kind.as_str())).is_some_and(|c| !c.is_empty()))
+    }
+
     /// How a project resource is branched, or `None` to leave it out. With `data: "schema"`,
     /// a kind that can't be structure-only is left out unless a rule says to branch it: a
     /// project that asked for no rows never gets a full copy by default.
@@ -2279,7 +2288,7 @@ mod tests {
             assert!(Settings::default().patched(&json!({ "relations": bad })).is_err(), "{bad}");
         }
         assert!(Settings::default().patched(&json!({ "checks": { "hide": ["time", ".clock, #ad"] } })).is_ok());
-        assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());
+        assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact", "users.contact.email": "keep" } } })).is_ok());
         for bad in [json!({ "users": "redact" }), json!({ "users.email": "hash" }), json!({ "*.email": "redact" }), json!({ ".kibana.email": "redact" })] {
             assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": bad } })).is_err(), "{bad}");
         }
