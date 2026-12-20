@@ -891,7 +891,10 @@ settings) or where they send (a bucket's notifications and replication), never f
   not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
   a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
   a Git URL, a model provider's call. A fronted set's tool (roll code's) by the same annotations.
-  `McpCall::egress` carries it to the gate.
+  `McpCall::egress` carries it to the gate, which holds the call's requests that aren't reads
+  (decided 2026-12-19, gap review 17): a fronted tool's lookup first (`GET …/automations` to find
+  an automation by name) isn't what sends, so the guard holds the request that sends, and the card
+  shows that.
 - An upstream MCP server's tool that isn't pinned `read`: whatever it's sent leaves roll.
 - An upstream's tool pinned `read`, unless every source of the grant's private mark within the hour
   is that upstream itself (and the mark hasn't overflowed): a read sends the upstream its
@@ -1049,11 +1052,24 @@ the outcome becomes `ask`. The approval says why ("flow guard: …" in its summa
 `flow`: "this token read outside text (`public__search`, an upstream MCP server's answer) and
 private data (`tracker__search`) in the last hour; this call sends data out (…)"), and so does the
 tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flow guard)`.
-- Approving runs the call once and lets the same destination (the tool and the resource it's
-  about) through for that grant for the guard's hour (`flow_passes`, written in the same write
-  that uses the approval). The call's row then names the approval, as a remembered rule's does.
-  `remember` is refused on such an approval: the rules allow the call already, so a rule would add
-  nothing.
+- A flow guard's approval is bound to the call it was asked for, not only its request: the
+  request hash adds the tool and a digest of the arguments the agent sent (`McpCall::binding`;
+  `approval` left out, since a retry carries it). Another tool whose request is the same (two
+  fronted tools that look the same name up, or send to the same route), or the same tool with other
+  arguments, can't spend it: it asks for its own, and sending the approval's id answers
+  `approval_mismatch`. Decided 2026-12-19 (gap review 17), after one tool's yes was spent by
+  another, which then passed for the hour.
+- Approving runs the call once and lets the same call (the tool, the same arguments and the
+  resource it's about) through for that grant for the guard's hour (`flow_passes`, written in the
+  same write that uses the approval). What passes is kept on the approval when it asks
+  (`approvals.flow_pass`), never worked out from the request that spends it. Any other call asks
+  again. The call's row then names the approval, as a remembered rule's does. `remember` is
+  refused on such an approval: the rules allow the call already, so a rule would add nothing.
+- A flow guard's card shows the request that sends. When that request has no body (a fronted
+  tool's `POST …/enable`), it shows the call's arguments as roll's MCP server kept them
+  (redacted).
+- roll code's own server (`/v1/code/mcp`) has no approvals: it refuses what this guard would ask
+  about, and nothing lets a later call through.
 - The person sees what goes out. An upstream's tool call's approval keeps `{tool, arguments}`: the
   arguments the agent sends, redacted as any request's body is (a secret-named field redacted,
   strings cut at 2 KiB), and the access page shows them as the agent's own words. The request hash
@@ -3327,8 +3343,8 @@ out (`Tool::egress`, a fronted set's open-world tool that isn't read-only, a wri
 roll code repo, an upstream's tool not pinned `read`) or that needs one of `flow_guard_acts` keeps
 it. A fronted tool's refusal by the gate reads as roll's own tools' do (`approval_pending`, its
 `retry`, where to widen the token). An approval runs exactly the request it was asked for (same method, path
-and body), once, and asking the same thing again waits on the same approval rather than making
-another. `access_wait_approval` waits for a decision without running anything. A denied call
+and body; for the flow guard's, the same tool and arguments too), once, and asking the same thing
+again waits on the same approval rather than making another. `access_wait_approval` waits for a decision without running anything. A denied call
 fails with the user's reason.
 
 A client that opens URLs for elicitation (it declares `capabilities.elicitation.url` in
