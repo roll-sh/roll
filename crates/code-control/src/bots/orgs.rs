@@ -191,7 +191,7 @@ pub(crate) fn answered(code: &Arc<Code>, r: &RequestRow, option: Option<&str>, n
                 }
                 // The person's line in the chat (as an import's answer is): their words, to the bot.
                 let message = format!(
-                    "I created the org {} ({}); I'm its owner, and you can work there for me. Connecting its GitHub and inviting people are on the card, so nothing else is needed: say so in a line and carry on with what I asked.",
+                    "I created the org {} ({}): I'm its owner, and you can work there for me. Carry on with what I asked.",
                     made.name, made.display_name
                 );
                 (json!({ "name": made.name, "display_name": made.display_name }), message)

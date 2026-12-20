@@ -1020,7 +1020,7 @@ admin", its handle editable on the card.
   under the same name, them its owner, `org.create` in roll's audit log. A disabled account makes
   nothing. The turn gets a receipt (`org.created`, not undoable: deleting an org is its owner's in
   its settings), and the bot's next turn is queued in the chat either way (`answer:<card>`), worded as
-  the person's line in the chat as an import's answer is ("I created the org acme (Acme Inc.); I'm
+  the person's line in the chat as an import's answer is ("I created the org acme (Acme Inc.): I'm
   its owner…", or "Not now…"). What came of it is `answer.org`
   (`{name, display_name}` or `{error, code}`).
 - **What's next is optional.** Under the made card the dashboard offers the org's next steps, each
@@ -1031,8 +1031,9 @@ admin", its handle editable on the card.
 **Unseen by the org's members** (`crates/code-control/src/bots/assistant.rs`). A personal bot is a
 record of its person's own owner, so the org's bot lists (`GET …/agents/{org}/bots`,
 `GET …/owners/{org}/bots`, the sidebar's roster, mentionable) never held it. What it does in an org's
-repo is masked by one rule, `assistant::masked_in` (a personal bot shown in a space that isn't its
-person's own):
+repo is masked by one rule, `assistant::masked_in`: a personal bot shown in a space that isn't its
+person's own, unless its person made it `public` (then it's shown as itself and teammates may ask
+it, §5.6). A personal bot is `members` (its person alone) unless they choose otherwise:
 
 | Where | Its person | The org's members (and admins) |
 | --- | --- | --- |
@@ -1057,6 +1058,8 @@ Decisions (2026-12-20):
   is read without a caller in several places (events, mails, webhooks); one rule by space can't leak
   where a per-caller one could be forgotten. The person sees their own bot's sessions in full where
   the caller is known (its sessions, its chat).
+- **Public is the person's way to show it.** A public personal bot is shown as itself everywhere,
+  as before: the person chose that. Masking keys on the same setting rather than a new one.
 - **Teammates' mentions need a public bot.** §5.6 let a teammate summon a person's bot by guessing
   `@ana/helper`; its ack ("asking @ana") then showed it to them. A private personal bot (the default,
   `members`) now answers only its person in another owner's repo; its person makes it public to be

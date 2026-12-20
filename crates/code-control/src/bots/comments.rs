@@ -246,7 +246,7 @@ fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &Rep
     let (principal, attended) = match author {
         // A person's own bot in another owner's repo is their assistant there (§4.7): a teammate's
         // mention summons it only once its person made it public, so a private one never shows.
-        Author::Person(id) if super::assistant::masked_in(bot, &r.owner_id) && *id != bot.owner_id && bot.visibility != "public" => return Ok(None),
+        Author::Person(id) if super::assistant::masked_in(bot, &r.owner_id) && *id != bot.owner_id => return Ok(None),
         Author::Person(id) if Code::team_writes(caller, r) => (id.clone(), true),
         Author::Person(_) => return Ok(None),
         Author::Bot(me, principal) => {

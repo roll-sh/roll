@@ -2264,7 +2264,8 @@ async fn a_teammate_on_a_personal_bot_asks_its_person() {
     let url = w.a.serve().await;
     w.set("bo", RepoPermission::Write);
     let ana = Home::connect(&w, &url, "ana").await;
-    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [{ "repo": "acme/web", "level": "write" }] });
+    // Public: a private personal bot answers only its person in acme's repos (§4.7).
+    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [{ "repo": "acme/web", "level": "write" }], "visibility": "public" });
     let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
     assert_eq!((s, v["personal"].as_bool(), v["teammates"].as_str()), (StatusCode::CREATED, Some(true), Some("ask_owner")), "{v}");
     let bot = "ana/helper";
