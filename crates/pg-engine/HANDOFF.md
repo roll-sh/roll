@@ -41131,6 +41131,25 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## CREATE TABLE AS writes its rows as its query returns them (`cand/a356-32`, agent 356)
+
+Plain dist **n86** (`cbe9c5386f`) against **b86** (origin `38a70e46d5`); BENCH "CREATE TABLE AS streamed, cand/a356-32".
+`sizing.rs`'s design reviewed by agent 351 before the code (the coordinator's condition); their four points are in (key order passed
+at `start`, the size model installed only at `finish`, the stored-length gate with a debug layout check, a failing-CTAS test).
+- **Where it was:** after cand/a356-31, 1M-row CTAS 6.72 G against 18.6's 3.16 G. The query's rows were collected into a
+  `Vec<Row>` (each stored row decoded), encoded again into the sink, then placed by `sizing::loaded` all at once: a decode and an
+  encode a row, and every row held at once (peak RSS 395 MB).
+- **What changed:** `Ddl::stream_new_rows` (`session/ddl/table.rs`) runs the query through `exec::run_each_stored` inside
+  `with_bulk_sink`, ids 1,024 at a time. A plain scan's row whose source is laid out as the new table byte for byte
+  (`same_stored_layout`), all values in line and under 128 bytes, length within `TOAST_THRESHOLD`, goes in as its stored bytes
+  under a new header (`dml::CTAS_STORED_ROWS`); anything else (a projection, a dropped source column, out-of-line or long values,
+  logged inserts, serializable tracking) comes back decoded. `sizing::Loading` makes `loaded`'s decisions a row at a time
+  (rows wait for TIDs only while the load may be modelled); `loaded` is it fed at once. Materialized views keep `write_new_rows`.
+- **Measured:** CTAS -21.3% (6.7187 -> 5.2878 G), peak RSS 395 -> 240 MB; COPY, INSERT … SELECT into an indexed table and the 22
+  (format 4, -0.014%) level. `big_tables::create_table_as_streams_its_rows`: ctids and sizes equal to a matview's one-shot load on
+  both sides of max_versions, each fallback, a failing CTAS; mutants (no length check, no TID header) fail it.
+- **Left:** CTAS 1.7x 18.6: the sink's runs zstd compressed (a note to 351 / 352 first), the heap model a row, `data_key`.
+
 ## CREATE TABLE AS through the sink, its row ids at once (`cand/a356-31`, agent 356)
 
 Plain dist **n83** (`b7cb7ccd66`) against **b80** (origin `c7e5e9178b`); BENCH "CREATE TABLE AS through the sink,

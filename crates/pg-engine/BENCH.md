@@ -12884,6 +12884,30 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## CREATE TABLE AS streamed, cand/a356-32 (2026-12-20, agent 356)
+
+HANDOFF "CREATE TABLE AS writes its rows as its query returns them". Plain dist **b86** (origin `38a70e46d5`) against **n86**
+(`cbe9c5386f`); `bench/bulkx.sh` steps copy_in (1M rows of bulk1m.tsv) then ctas (`CREATE TABLE bulkc AS SELECT * FROM bulk`),
+user instructions (G) of the server's cgroup until quiet, peak RSS (the server's high-water mark) and the cgroup's peak; B N N B on
+lane c through lane.sh. Each run checked inside its lane hold, before and after, that no batch train (not one yielding) and no
+full-suite head ran (chain87's b86 runs overlapped a full-suite head's build: not used). * The 4th run: its three tries each overlapped
+one (a train's prune after its push, then two heads' build stage: lane c's queue outlasted the suite's 600 s yield); their ctas
+read 6.718692 / 6.718682 / 6.718693 G (the clean 1st run 6.718681), RSS 395 / 396 / 394 MB, used as the 4th run on the
+coordinator's word.
+
+| step | 18.6 | b86 | n86 | n86 | b86 | change |
+|---|---|---|---|---|---|---|
+| copy_in | 6.48 | 6.274 | 6.273 | 6.274 | 6.273* | level |
+| ctas | 3.16 | 6.7187 | 5.2878 | 5.2878 | 6.7187* | **-21.3%** |
+| ctas peak RSS (MB) | | 395 | 240 | 241 | 395* | -39% |
+| cgroup peak (MB) | | 387 | 239 | 240 | 387* | -38% |
+
+The same builds, B N N B with an INSERT … SELECT into an indexed table before the CTAS (copy_in, is_setup: `bulki` with an index
+on a and a unique one on id, insert_idx: `INSERT INTO bulki SELECT * FROM bulk`): insert_idx 21.81 / 21.57 G (b86) against
+21.47 / 21.47 G (n86), level within its spread (neither build changes that path); COPY level. The 22 in format 4, both orders
+on lane a: 65.151 -> 65.142 G (-0.014%); q11 +0.53% (481.7 / 480.1 M against 483.2 / 483.6 M; untouched by the change: no
+CTAS in it), every other query within 0.2%.
+
 ## CREATE TABLE AS through the sink, cand/a356-31 (2026-12-19, agent 356)
 
 HANDOFF "CREATE TABLE AS through the sink, its row ids at once". Plain dist **b80** (origin `c7e5e9178b`) against **n82**
