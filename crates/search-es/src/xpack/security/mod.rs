@@ -884,6 +884,9 @@ const NARROWED: &[&str] = &[
     "cat.count",
     // `RankEvalRequest` is replaceable: its searches run on the indices it was narrowed to.
     "rank_eval",
+    // `TermsEnumRequest` too (9.5.5): a wildcard enumerates the indices its reader may, and a
+    // name it may not read refuses the request wherever it stands.
+    "terms_enum",
 ];
 
 /// The read APIs the OpenSearch plugin checks over every index their wildcards reach, refusing
@@ -1227,7 +1230,9 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         Scope::Index if ctx.api.name() == "rank_eval" && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch && !remote_expressions(ctx).is_empty() => {
             Err(denied(p, &action, Some(&remote_expressions(ctx))))
         }
-        Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
+        // (`_terms_enum` crosses no remote: expressions that still name one, a loopback's
+        // having been made local before this, take the check by name below, as before.)
+        Scope::Index if narrows(p, ctx.api.name()) && !(ctx.api.name() == "terms_enum" && names_a_remote(ctx)) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
         Scope::Index if COMPOSITE.contains(&ctx.api.name()) => {
@@ -1981,6 +1986,12 @@ fn narrow(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str) -> EsResult<O
     Ok(narrow_exprs(ctx, p, eff, action, crate::api::index_expressions(ctx), &opts, ignore_unavailable)?.map(|v| v.join(",")))
 }
 
+/// Whether any of the request's index expressions isn't a local one (a remote's, or an
+/// exclusion of a remote).
+fn names_a_remote(ctx: &Ctx) -> bool {
+    crate::api::index_expressions(ctx).iter().any(|e| !matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Local(_)))
+}
+
 /// The request's index expressions that name a remote cluster, as written.
 fn remote_expressions(ctx: &Ctx) -> Vec<String> {
     crate::api::index_expressions(ctx).into_iter().filter(|e| matches!(crate::remote::read_expression(ctx.cluster.dialect, e), crate::remote::Expr::Remote(..))).collect()
@@ -2037,12 +2048,6 @@ pub fn authorize_loopback(ctx: &Ctx, st: &crate::meta::ClusterState, alias: &str
         });
     }
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(exprs) };
-    // A linked cluster's request names no further remote, this cluster's loopback included,
-    // on either dialect and for every API that reads one: it reads by the names its link
-    // sends, under the link's ceiling, never by another alias.
-    if ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
-        return Err(denied(p, action, Some(&[format!("{alias}:")])));
-    }
     let eff = effective(&file_roles(ctx.cluster), st, p);
     if let Some(id) = p.os() {
         if id.link.is_some() {

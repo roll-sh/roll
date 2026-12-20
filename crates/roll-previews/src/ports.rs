@@ -1578,12 +1578,18 @@ pub struct Can {
     /// Storybook's stories. False where the browser is a task of its own
     /// ([`code_preview::Browser::Apart`]: docs/previews.md, "Checks on the fleet").
     pub browser_beside: bool,
+    /// A closed network still reaches the preview's branches of roll's products over their own
+    /// protocols (Postgres, Redis, Kafka, CQL, AMQP), as Docker's does. False for a closed task
+    /// on the fleet, whose one way out is the nodes' proxy: HTTPS to hosts its project lists
+    /// (docs/previews.md, "Roll-only egress on the fleet").
+    pub closed_products: bool,
 }
 
 impl Can {
     /// What roll's own runtime keeps, on isolation `runtime`.
     pub fn of(runtime: &str, can: code_preview::Can) -> Can {
-        Can { runtime: runtime.to_string(), closed_egress: can.closed_egress, closed_jobs: can.closed_egress, browser: can.browser.any(), browser_beside: can.browser == code_preview::Browser::Beside }
+        let closed_products = can.closed_egress && runtime != "fargate";
+        Can { runtime: runtime.to_string(), closed_egress: can.closed_egress, closed_jobs: can.closed_egress, browser: can.browser.any(), browser_beside: can.browser == code_preview::Browser::Beside, closed_products }
     }
 }
 

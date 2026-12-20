@@ -2056,10 +2056,8 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
     where Elasticsearch answers 200 with the remote skipped; and `_resolve/cluster` over a
     loopback wasn't compared with 9.5.5. Everything else that reads one answers as 9.5.5
     does (compatibility.md);
-  - `_terms_enum` narrows no wildcard: a reader of one index asking `it*` is a 403 naming
-    the others, on the local name and through a loopback alike, where 9.5.5 narrows the
-    wildcard to what the reader may enumerate, as it does for a search (200 over the one
-    index, on both names);
+  - SQL takes no date math in a local table name: `SELECT … FROM "<items>"` is a 404, where
+    9.5.5 resolves it (through a loopback, `"loop:<items>"` does resolve);
   - what a masked field costs (review 3021-r1, L4): `FieldTable::masked_names` walks the
     mapping once a shard when a search's scope is built and once a hit where a fetch has no
     scope, and every aggregation by a reader with masks rebuilds its restricted table a

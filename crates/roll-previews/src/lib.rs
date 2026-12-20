@@ -2217,14 +2217,17 @@ pub enum Data {
     /// None of its rows, objects or messages: structure only (`schema`), or a product whose
     /// branches never copy them (queues, tasks).
     None,
-    /// Its data, with the project's masks applied (Postgres, NoSQL, search).
+    /// Its data, masked (Postgres, NoSQL, search): by the project's rules, and every column that
+    /// looks like people's data and has no rule, rules or not.
     Masked,
-    /// Its data as it is.
+    /// Its data as it is: a product that can't mask, or nothing masked (every rule `keep`, and
+    /// nothing else that looks like people's data).
     Real,
 }
 
 impl Data {
-    /// A branch of a `kind` resource made in `mode`, with `masks` masked columns or fields.
+    /// A branch of a `kind` resource made in `mode`, with `masks` masked columns or fields (by
+    /// rules or by default).
     pub fn of(kind: Kind, mode: Mode, masks: usize) -> Data {
         match (kind, mode) {
             (Kind::Queue | Kind::Tasks, _) | (_, Mode::Schema) => Data::None,

@@ -3198,6 +3198,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   who reads the repo then, 200 a write with a cursor past each page (a crash goes on from the last
   page), a couple of seconds after, on one node.
 
+## The thirty-ninth review's rest: bots' pull requests, assignments in one write (#3066)
+
+- A bot's pull request reaches the repo's watchers (`NewChange.announced_by`: the bot, as its
+  comments name it), as GitHub tells watchers of a bot's; a person's still records `opened_by`
+  (their own outcome rows), a bot's doesn't.
+- An assignment, its timeline event and the assignee's inbox row are one write
+  (`db::change_events_in`); a token that's no person's tells the assignee too (from roll).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -3223,10 +3231,8 @@ Ranked by what a person notices first. The top item is in progress.
    `milestone:"v1"` by title; picture quotas count live rows (upload, delete, upload again).
    Against GitHub: a milestone when opening an issue or PR, milestones on list rows and a filter
    menu, sync with hosts, webhooks.
-4. **The thirty-ninth review's rest** (#3008-#3020): a
-   bot's or an agent's pull request reaches no watcher (`opened_by` is a person's); an assignment's
-   inbox row, timeline event and column are three writes, and an agent token's assignment writes
-   no row; an assignee who loses access stays named; a revert names nothing back on the original
+4. **The thirty-ninth review's rest** (#3008-#3020): an agent token's pull request (no bot, no
+   person) reaches no watcher; an assignee who loses access stays named; a revert names nothing back on the original
    ("reverted by #N"), and a second click opens a second revert; no list of what you watch, no
    custom levels (releases are their own watch), no watching on creating a repo.
 5. **The twenty-seventh review's rest** (#2774-#2781): a blame range's `before` is withheld on a

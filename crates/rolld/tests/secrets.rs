@@ -2015,9 +2015,10 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(v.get(name).is_none(), "{name} isn't inherited: {v}");
     }
 
-    // staging moved, then given data of its own: its links are its branches', through roll apps,
-    // never the folder's keys to the databases, and never missing.
-    r.call(reqwest::Method::PUT, &env("staging"), Some(json!({}))).await;
+    // staging (sharing production's, as the operator made it) moved, then given data of its own:
+    // its links are its branches', through roll apps, never the folder's keys to the databases,
+    // and never missing.
+    r.call(reqwest::Method::PUT, &env("staging"), Some(json!({ "data": "none" }))).await;
     let s = r.post(&format!("{}/variables/move", env("staging")), json!({})).await;
     assert!(s["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "REDIS_URL")), "{s}");
     // Its own bucket key, issued for staging: never production's.
