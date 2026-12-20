@@ -3198,7 +3198,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   who reads the repo then, 200 a write with a cursor past each page (a crash goes on from the last
   page), a couple of seconds after, on one node.
 
-## The thirty-ninth review's rest: bots' pull requests, assignments in one write (#TAG)
+## The thirty-ninth review's rest: bots' pull requests, assignments in one write (#3066)
 
 - A bot's pull request reaches the repo's watchers (`NewChange.announced_by`: the bot, as its
   comments name it), as GitHub tells watchers of a bot's; a person's still records `opened_by`
