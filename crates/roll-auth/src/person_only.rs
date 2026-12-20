@@ -27,6 +27,8 @@ pub const WATCHING: &str = refusal!("watching a repo is a person's own act");
 pub const FOLLOWING: &str = refusal!("following and starring are a person's own acts");
 /// Reacting to a change, an issue or a comment.
 pub const REACTIONS: &str = refusal!("reacting is a person's own act");
+/// Accepting or declining an invitation to collaborate on a repo.
+pub const COLLABORATION: &str = refusal!("accepting an invitation to a repo is a person's own act");
 /// Watching a repo's releases.
 pub const RELEASE_WATCH: &str = refusal!("watching a repo's releases is a person's own act");
 /// Reading or clearing one's recent queries in a roll apps Data tab (`…/template/history`).

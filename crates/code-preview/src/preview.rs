@@ -449,6 +449,7 @@ impl Previews {
         *req.uri_mut() = uri;
         *req.version_mut() = axum::http::Version::HTTP_11;
         strip_hop_by_hop(req.headers_mut(), upgrade);
+        strip_roll_headers(req.headers_mut());
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
         }
@@ -469,6 +470,7 @@ impl Previews {
         } else {
             strip_hop_by_hop(resp.headers_mut(), false);
         }
+        strip_roll_headers(resp.headers_mut());
         resp.map(Body::new)
     }
 
@@ -546,6 +548,19 @@ pub fn strip_hop_by_hop(h: &mut HeaderMap, keep_upgrade: bool) {
     if !keep_upgrade {
         h.remove(header::CONNECTION);
         h.remove(header::UPGRADE);
+    }
+}
+
+/// Takes every `x-roll-*` header off a request on its way to a preview's own code, or off that
+/// code's answer on its way back. roll's are roll's to read: a cluster hop's signature
+/// (`x-roll-code-*`, a minute's access to every `/internal` route), a project's bypass secret, CI's
+/// token; and a node takes `x-roll-code-unavailable` on an answer to mean "route again", so an app
+/// sending it would have a write sent twice. Put back afterwards only what roll means the app to
+/// have.
+pub fn strip_roll_headers(h: &mut HeaderMap) {
+    let ours: Vec<_> = h.keys().filter(|k| k.as_str().starts_with("x-roll-")).cloned().collect();
+    for k in ours {
+        h.remove(k);
     }
 }
 

@@ -2014,7 +2014,10 @@ every app, which only has to read one variable.
   plain code) builds the authorize URL in the browser, so no redirect passes roll's proxy. It sends
   the browser to `/_roll/oauth/start?to=<the authorize URL, percent-encoded>` on its own host
   instead. roll's proxy answers it before the app, behind the preview's gate like any of its pages,
-  for a trusted preview only. `to` must be one absolute `https://` URL (also `http://` where roll's
+  for a trusted preview only, and only from the preview's own page or a URL its visitor typed:
+  `Sec-Fetch-Site` `same-origin` or `none`, or, from a browser that sends none, a `Referer` on the
+  preview's own host (another site's link or page that sends its visitor through roll to a
+  provider gets the 400 page). `to` must be one absolute `https://` URL (also `http://` where roll's
   previews are plain http, in local development) on a well-known provider's host or one
   `oauth_callback_paths` names, with exactly one `redirect_uri`, the project's callback. The
   answer is a 302 to `to` with its `state` wrapped exactly as a service's redirect's is,
@@ -2032,7 +2035,8 @@ every app, which only has to read one variable.
   preview's environment gets `ROLL_OAUTH_REDIRECT_URI` with its other variables (one of those roll
   set, listed with them), apps' proxy wraps the `Location` of an app's 3xx on the environment's own
   host (not a deployment's URL, nor roll's own answers) and nothing else, and it answers
-  `/_roll/oauth/start` after the environment's gate (its sign-in, link, share or password). Any
+  `/_roll/oauth/start` after the environment's gate (its sign-in, link, share or password), from
+  the environment's own page only, by the same rule. Any
   other environment's redirects, and an untrusted preview's, pass as they came. The path is the
   same on both: apps' own paths are `/__roll/…` and its `/_roll/` ones (`otlp/`, `oidc/`,
   `config/`…) don't take `oauth/`.
@@ -3193,6 +3197,19 @@ rotation"), `unopened` how many no key here opens.
   (checked in the screenshot image: a page's document, its script and its fetch answer kept by
   path, the query left out; live: `scripts/preview-cost.sh`'s service serves its environment at
   `/env.txt`, and the record names `DATABASE_URL` there without the password).
+- **roll's headers stop at the proxy, both ways.** A preview's service gets no `x-roll-*`
+  header but the reviewer's flags (`x-roll-flags`, which the proxy sets): not the project's bypass
+  secret, CI's token or the preview's key, nor what a visitor sent by roll's names, nor a cluster
+  hop's signature. A visit that reached a node that doesn't hold the preview is forwarded to its
+  holder signed (`x-roll-code-*`), and that signature, good for a minute with the request's method
+  and path, would let the preview's code (a fork's too) or any visitor of a public preview replay
+  it to the API host's `/internal` routes. roll-cluster takes the hop's headers off once it has
+  verified them (`accept_forwarded`; what they carry stays on the request as `Forwarded`), and the
+  proxy takes every `x-roll-*` off the request too. Nor does the service's answer speak for roll:
+  its `x-roll-*` headers are dropped before roll reads it, so an app's
+  `x-roll-code-unavailable` doesn't have the forwarding node send a write again. The same holds
+  for a swapped service's laptop and roll apps' `pv-…` environments
+  (`an_app_behind_another_node_gets_no_cluster_signature_and_cant_answer_as_a_node`).
 - **Forks.** A change with `trusted: false` (a PR from a fork) gets a preview only for a head a
   writer approved (`approve-run`, roll code's rule). A new push un-approves it. Its services
   stop, and it waits as `awaiting_approval` with its data branches kept. This also fixes roll
@@ -8768,7 +8785,10 @@ Ranked by what a person notices first. Done so far:
   its rows has what looks like people's data masked whether or not the project wrote a rule
   (before, only once it had one), for previews and roll apps' lasting environments
   (`masked_branch`) alike; `keep` is the one way to real data, and previews made before are
-  branched again, masked.
+  branched again, masked;
+- roll's headers stop at the proxy (2026-12-20, the fifth gap review's first item): no cluster
+  hop's signature or other `x-roll-*` header reaches a preview's service, none of its answer's
+  reaches roll, and `/_roll/oauth/start` starts a sign-in only from the preview's own page ("Safety").
 
 Ranked again after an eleventh product review (2026-11-26, night), against Tonic and Neosync's
 masking, pgroll and Reshape's expand/contract, PlanetScale's safe migrations, Vercel's bypass,
