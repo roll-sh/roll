@@ -1524,12 +1524,14 @@ async fn a_leads_turn_gets_no_checkout() {
         thread: None,
         branch: String::new(),
         mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        more_mcp: Vec::new(),
         isolated: true,
         pool: None,
         gateway: None,
         lead,
         agents: 0,
         private_to: None,
+        runtime_mode: None,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
     let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };

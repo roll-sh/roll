@@ -192,6 +192,11 @@ pub struct Row {
     /// is public (docs/mcp.md, "Flow guard"). roll code's own MCP server finds the same places
     /// (`code_control::mcp_flow`), and roll-mcp marks a tool on an [`Lands::Out`] row open-world.
     pub lands: Option<Lands>,
+    /// roll apps' deploy of a service to one of its environments: one that carries nothing the
+    /// agent wrote, to an environment that isn't protected and follows its repo's default branch,
+    /// isn't data going out when everything private the agent read came from that service
+    /// (docs/mcp.md, "Flow guard", "A service's own deploy"; [`crate::flow::OWN_DEPLOY_FIELDS`]).
+    pub own_deploy: bool,
     /// A create whose product makes the resource unprotected (a Redis database: its own
     /// `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
     /// unprotected resources (a developer's default, docs/members.md) may make it
@@ -222,6 +227,10 @@ pub enum Lands {
     Out(&'static str),
     /// Outside roll when the body says so (where it sends, never its text): in words.
     OutWhen(&'static str, Makes),
+    /// Outside roll when the body says so, as [`Lands::OutWhen`]; otherwise a write to the bucket
+    /// the path's `{name}` names, as [`Lands::Bucket`] (a presigned GET is anyone's who holds the
+    /// link; a presigned PUT writes to the bucket).
+    BucketOr(&'static str, Makes),
     /// Out of roll when the body says so: where, in words (an automation with a step that sends
     /// data out of roll, `roll_auth::mcp::automation_sends_out`). Only the body's targets and kinds
     /// are read, never its text.
@@ -463,6 +472,21 @@ pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// The route that reads a lent resource of a product people aren't members of (`kind` as
+/// [`link_target`] names it): what `Access::acting_may` asks for a person about it, as their own
+/// request there would be decided. `None`: a kind with no such route here, or a `ref` that isn't
+/// one plain name of it (`owner/name` for a repo), so it can't stand for another path.
+pub fn lent_read_route(kind: &str, r#ref: &str) -> Option<String> {
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && s != "." && s != "..";
+    match kind {
+        "repo" => {
+            let (owner, name) = r#ref.split_once('/')?;
+            (plain(owner) && plain(name)).then(|| format!("/v1/code/repos/{owner}/{name}"))
+        }
+        _ => None,
+    }
+}
+
 /// Where a copying request names the environment it copies from.
 #[derive(Clone, Copy, Debug)]
 pub enum CopyFrom {
@@ -479,7 +503,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -518,7 +542,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -685,6 +709,11 @@ impl Row {
     /// See [`Row::lands`].
     const fn lands(mut self, l: Lands) -> Row {
         self.lands = Some(l);
+        self
+    }
+    /// See [`Row::own_deploy`].
+    const fn own_deploy(mut self) -> Row {
+        self.own_deploy = true;
         self
     }
 }
@@ -1399,6 +1428,22 @@ const NOTIFIED: &str = "a notification's recipients outside roll";
 /// A storage bucket's notifications or replication ([`Row::lands`]).
 const BUCKET_SENDS: &str = "a bucket's notification or replication targets outside roll";
 
+/// A presigned link that reads an object ([`Row::lands`]).
+const PRESIGNED_GET: &str = "a presigned link anyone holding it can open";
+
+/// A presign for anything but a PUT ([`Row::lands`]): a GET, which is the default (`method` is
+/// read, case aside; one the product refuses counts too).
+fn presigns_a_read(b: &Value) -> bool {
+    !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
+}
+
+/// A bucket rule preset (`s3_server::app::preset_policy`) that lets people outside the grant read
+/// its objects: `public-read` (anyone), `authenticated-read` (anyone signed in to the app, which
+/// anyone may be) ([`Row::publishes`]). Only `preset` is read.
+fn preset_lets_others_read(b: &Value) -> bool {
+    matches!(b["preset"].as_str(), Some("public-read" | "authenticated-read"))
+}
+
 /// A new bucket anyone may read ([`Row::publishes`]).
 fn bucket_made_public(b: &Value) -> bool {
     b["public"] == true
@@ -1438,6 +1483,22 @@ fn bucket_sends_out(b: &Value) -> bool {
     let notifies = b["notifications"]["configurations"].as_array().is_some_and(|c| c.iter().any(|t| !roll_own(t)));
     let replicates = b["replication"]["rules"].as_array().is_some_and(|r| !r.is_empty());
     notifies || replicates
+}
+
+/// An environment's own HTML on the open web ([`Row::lands`]).
+const PUBLIC_HTML: &str = "an environment's public pages (its snippets, error or maintenance pages)";
+
+/// An environment change that puts its own text on every visitor's page ([`Row::lands`]):
+/// `snippets`, `pages` or `maintenance` set to something with text (cleared, `true` or `false`
+/// puts nothing of the request's there). Only whether they hold anything is read, never the text.
+fn sets_public_html(b: &Value) -> bool {
+    let holds = |v: &Value| match v {
+        Value::Null | Value::Bool(_) => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => o.values().any(|v| !v.is_null()),
+        _ => true,
+    };
+    ["snippets", "pages", "maintenance"].iter().any(|f| holds(&b[*f]))
 }
 
 /// An email notification to the project's admins or members (`to`): it mails people, as a chat
@@ -2002,10 +2063,15 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/storage/buckets/{name}/object", "storage", D, one(&["name"], "bucket")),
     row("POST", "/v1/storage/buckets/{name}/delete", "storage", D, one(&["name"], "bucket")),
     row("PUT", "/v1/storage/buckets/{name}/upload", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
-    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")),
-    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")),
+    // A presigned GET lets whoever holds the link read the object, outside roll; a presigned PUT
+    // is a write to the bucket (public or not, as an upload's). An object's URL is always a GET
+    // (presigned on a private bucket), so it's held the same way, whenever a tool calls it.
+    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
+    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
-    row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")),
+    // A preset that lets others read (anyone, or any of the app's signed-in users) makes the
+    // bucket public to the flow guard.
+    row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")).publishes("bucket", preset_lets_others_read),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
     row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
     row("DELETE", "/v1/storage/keys/{id}", "storage", ADMIN, Tgt::Product),
@@ -2395,6 +2461,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/est/bindings", "secrets", ADMIN, one(&["project"], "project")).reveals(&["password"]),
     row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", "secrets", ADMIN, one(&["project"], "project")),
     row("PATCH", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", "secrets", ADMIN, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/est/proxies", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
+    row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/proxies/{proxy}", "secrets", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/secrets/projects/{project}/ssh-cas", "secrets", R, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/ssh-cas", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/ssh-cas/{id}/sign-host", "secrets", ADMIN, one(&["project"], "project")),
@@ -2473,6 +2541,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/lasting-access", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/approve", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("approving a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/deny", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("denying a reveal request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/reveal-requests/{id}/withdraw", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("withdrawing a reveal request's approval", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -2707,18 +2776,20 @@ static ROWS: &[Row] = &[
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
     // Setting or lifting a deploy freeze is admin (lifting one would get past it).
-    row("*", "/v1/apps/services/{id}/environments/{env}", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if_field(&["freeze", "approvals", "closed_by", "data"]).copies_from(CopyFrom::Body("variables_from")).reveals(&["heartbeat_urls"]),
+    // Its snippets, error and maintenance pages are anyone's to read: setting them sends data out
+    // to the flow guard (docs/mcp.md, "Flow guard"), as a status page's incident does.
+    row("*", "/v1/apps/services/{id}/environments/{env}", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if_field(&["freeze", "approvals", "closed_by", "data"]).copies_from(CopyFrom::Body("variables_from")).reveals(&["heartbeat_urls"]).lands(Lands::OutWhen(PUBLIC_HTML, sets_public_html)),
     row("GET", "/v1/apps/services/{id}/environments/{env}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}", "apps", D, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's deploy past a freeze (`X-Roll-Override: 1`) is admin; otherwise as any deploy.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder).own_deploy(),
     // A push login for the service's own package in roll's registry (`roll deploy --local-image`):
     // five minutes, pushing there only, then deployed as an image; whoever may deploy there may
     // send the image it runs, so it's the deploy's action. The token is a credential shown in the
     // clear: redacted without reveal (the CLI then uploads the archive).
     row("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["password"]),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder).own_deploy(),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
     // on their usage), in any environment: write, never production's deploy.
@@ -3515,6 +3586,14 @@ mod tests {
         assert_eq!((f.row.route, f.row.action("POST", &[], None)), ("/v1/tasks/queues/{name}/", Action::Write));
         let f = find("DELETE", "/v1/storage/{*__private__axum_nest_tail_param}", "/v1/storage/buckets/assets/object").unwrap();
         assert_eq!(f.params.unwrap(), vec![("name".to_string(), "assets".to_string())]);
+        // Storage routes with no tool yet are held by the flow guard from the start: an object's
+        // URL is always a link anyone holding it opens, and a preset that lets others read makes
+        // the bucket public (only `preset` read).
+        let url = by_path("POST", "/v1/storage/buckets/assets/url").unwrap().row;
+        assert!(matches!(url.lands, Some(Lands::BucketOr(_, sends)) if sends(&serde_json::json!({ "key": "a.txt" }))));
+        let (_, preset) = by_path("POST", "/v1/storage/buckets/assets/rules").unwrap().row.publishes.unwrap();
+        assert!(preset(&serde_json::json!({ "preset": "public-read" })) && preset(&serde_json::json!({ "preset": "authenticated-read" })));
+        assert!(!preset(&serde_json::json!({ "preset": "owner-only" })) && !preset(&serde_json::json!({ "preset": "user-folders" })));
         assert!(find("GET", "/v1/tasks/{*rest}", "/v1/tasks/nothing/here/at/all").is_none());
         // Static segments beat parameters; production decides deploy.
         let env = find("PUT", "/v1/secrets/projects/{project}/environments/order", "x").unwrap();

@@ -454,6 +454,8 @@ impl Code {
             default_branch,
             land_policy: LandPolicy::PostMerge,
             required_checks: Vec::new(),
+            land_methods: vec!["rebase".into(), "squash".into()],
+            default_land_method: "rebase".into(),
             github: github.as_ref().map(|g| serde_json::to_value(&g.link).unwrap_or_default()),
             remote: host.as_ref().map(|h| serde_json::to_value(&h.remote).unwrap_or_default()),
             import: (github.is_some() || host.is_some()).then(|| json!({ "state": "importing", "commits": 0, "total": null, "error": null })),
@@ -520,6 +522,25 @@ impl Code {
         }
         if let Some(p) = s("land_policy") {
             r.land_policy = LandPolicy::parse(p).ok_or_else(|| Error::Invalid("land_policy must be post_merge or queue".into()))?;
+        }
+        // How its pull requests may land (GitHub's "Allow squash merging"…), and which by default.
+        if let Some(m) = patch.get("land_methods") {
+            let list: Vec<String> = serde_json::from_value(m.clone()).map_err(|_| Error::Invalid("land_methods is a list: rebase, squash".into()))?;
+            let mut methods: Vec<String> = crate::squash::METHODS.iter().filter(|x| list.iter().any(|l| l == *x)).map(|x| x.to_string()).collect();
+            if methods.is_empty() || list.iter().any(|l| !crate::squash::METHODS.contains(&l.as_str())) {
+                return Err(Error::Invalid("land_methods is rebase, squash or both".into()));
+            }
+            methods.dedup();
+            r.land_methods = methods;
+        }
+        if let Some(d) = s("default_land_method") {
+            r.default_land_method = d.to_string();
+        } else if !r.land_methods.contains(&r.default_land_method) {
+            // The default went with its method: the one left.
+            r.default_land_method = r.land_methods[0].clone();
+        }
+        if !r.land_methods.contains(&r.default_land_method) {
+            return Err(Error::Invalid(format!("default_land_method is one of land_methods ({})", r.land_methods.join(", "))));
         }
         if let Some(c) = patch.get("required_checks") {
             let list: Vec<String> = serde_json::from_value(c.clone()).map_err(|_| Error::Invalid("required_checks must be a list of names".into()))?;
@@ -636,6 +657,8 @@ impl Code {
             updated_at: r.updated_at,
             land_policy: r.land_policy,
             required_checks: r.required_checks.clone(),
+            land_methods: r.land_methods.clone(),
+            default_land_method: r.default_land_method.clone(),
             clone_url: self.clone_url(r),
             web_url: self.web_url(r),
             github: r.github.clone(),
@@ -853,6 +876,8 @@ impl Code {
             Some(id) => crate::bots::ways::work_person(self.db.sql(), id, Some(&r.owner_id))?,
             None => None,
         };
+        // How it lands: its own choice while the repo allows it, else the repo's default.
+        c.land_method = Some(Self::land_method_of(&r, &c));
         Ok(c)
     }
 
@@ -881,6 +906,35 @@ impl Code {
     pub fn default_branch_of(&self, full_name: &str) -> Option<String> {
         let (owner, name) = full_name.split_once('/')?;
         self.find_repo(owner, name.trim_end_matches(".git")).ok().map(|r| r.default_branch)
+    }
+
+    /// The git commit at the head of `full_name`'s default branch, when roll itself put it there
+    /// (docs/mcp.md, "A service's own deploy"): in a repo no host feeds, every move of its default
+    /// branch is roll's lander's, after its blockers (a bot's change waits for a person); in one a
+    /// host feeds, a push there counts as landed history (docs/code/hosts.md), so only a change
+    /// roll landed counts. `branch` is what the deploy follows (none: the default). `Err`: why not.
+    /// (Not the land log alone: a host's push is in it too, and it keeps a week.)
+    pub fn roll_landed_head(&self, full_name: &str, branch: Option<&str>) -> std::result::Result<String, String> {
+        let (owner, name) = full_name.split_once('/').ok_or_else(|| format!("{full_name} isn't owner/name"))?;
+        let r = self.find_repo(owner, name.trim_end_matches(".git")).map_err(|_| format!("{full_name} isn't a roll code repo"))?;
+        if branch.is_some_and(|b| b != r.default_branch) {
+            return Err(format!("it follows {}, not {full_name}'s default branch", branch.unwrap_or_default()));
+        }
+        let head = self.store.get_ref(&r.id, &code_store::full_ref(&r.default_branch)).map_err(|e| e.to_string())?.ok_or_else(|| format!("nothing has landed on {full_name} yet"))?;
+        if let Some(host) = crate::hosts::remote_view(self, &r) {
+            use code_sql::OptionalExtension;
+            let landed: Option<String> = self
+                .db
+                .sql()
+                .query_row("SELECT id FROM changes WHERE repo_id = ? AND landed_as = ? AND state = 'landed' LIMIT 1", code_sql::params![r.id, crate::cs_id(&head)], |x| x.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if landed.is_none() {
+                return Err(format!("{full_name}'s {} came from {} (a push there), not from a change roll landed", r.default_branch, host.kind.display()));
+            }
+        }
+        let (commit, _) = self.store.derive_git(&r.id, &head).map_err(|e| e.to_string())?;
+        Ok(commit.to_string())
     }
 
     /// Where what's written to a repo (`owner/name`) goes beyond the people who may read it in
@@ -1082,6 +1136,7 @@ impl Code {
                 trusted,
                 draft,
                 opened_by: crate::inbox::person(self, caller)?.as_deref(),
+                announced_by: caller.bot().map(|b| b.bot.id.as_str()),
             },
         )?;
         if let Some(mut wi) = work
@@ -1201,13 +1256,26 @@ impl Code {
         }
         self.db.update_change_meta(&c.id, title.as_deref(), body.as_deref(), draft, labels.as_deref(), by)?;
         if let Some(to) = assignee.filter(|a| *a != c.assignee_id) {
+            // The assignment, its timeline event and the assignee's inbox row in one write: a crash
+            // never leaves one without the others.
             self.db.sql().write(|x| {
                 x.execute("UPDATE changes SET assignee = ?, updated_at = ? WHERE id = ?", code_sql::params![to, crate::db::now(), c.id])?;
-                // Given it by someone else: their inbox says so.
-                if let (Some(to), Some(by)) = (&to, by)
-                    && to != by
+                let name = |id: &Option<String>| -> code_sql::Result<Option<String>> {
+                    match id {
+                        Some(id) => Ok(x.query("SELECT name FROM owners WHERE id = ?", [id.as_str()], |r| r.get::<_, String>(0))?.into_iter().next()),
+                        None => Ok(None),
+                    }
+                };
+                let event = match &to {
+                    Some(_) => ("assigned", json!({ "to": name(&to)? })),
+                    None => ("unassigned", json!({ "from": name(&c.assignee_id)? })),
+                };
+                crate::db::change_events_in(x, &c.id, &[event], by)?;
+                // Given it by someone else: their inbox says so (by roll for a token that's no person's).
+                if let Some(to) = &to
+                    && Some(to.as_str()) != by
                 {
-                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by, None)?;
+                    crate::inbox::put(x, to, "assigned", "change", &c.id, &r.id, by.unwrap_or("roll"), None)?;
                 }
                 Ok::<_, Error>(())
             })?;
@@ -1457,7 +1525,9 @@ impl Code {
     }
 
     pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
-        self.mark_landed_as(c, &cs_id(&l.changeset), l.previous.as_ref(), by)
+        // Already on the branch (pushed there, or with a stack): nothing was added onto anything,
+        // and a revert undoes its own head over its base.
+        self.mark_landed_as(c, &cs_id(&l.changeset), if l.already { None } else { l.previous.as_ref() }, by)
     }
 
     /// The change landed as changeset `landed_as`, onto `onto` (the branch's head before it, when
@@ -1891,12 +1961,7 @@ fn meta_events(was: &Change, now: &Change) -> Vec<(&'static str, Value)> {
     for l in was.labels.iter().filter(|l| !now.labels.contains(l)) {
         out.push(("unlabeled", json!({ "label": l })));
     }
-    if was.assignee_id != now.assignee_id {
-        match &now.assignee {
-            Some(p) => out.push(("assigned", json!({ "to": p.name }))),
-            None => out.push(("unassigned", json!({ "from": was.assignee.as_ref().map(|p| p.name.clone()) }))),
-        }
-    }
+    // An assignment's event is written with it (`update_change_by`).
     out
 }
 

@@ -8,9 +8,14 @@
 #
 # Build from the repository root:
 #   docker build -f deploy/agent/Dockerfile -t roll-agent-sandbox .
-# On roll's machines, push it and pin it by digest in ROLL_MACHINES_IMAGE. It serves no HTTP. The
-# machine's disk is mounted on /home/roll (the image user's home), so nothing the image needs
-# lives there.
+# On roll's machines, .github/workflows/agent-image.yml builds it on every change to what it's made
+# of (deploy/agent/inputs.sh) and publishes its digest to the servers (docs/code/agents.md,
+# "The image"). It serves no HTTP. The machine's disk is mounted on /home/roll (the image user's
+# home), so nothing the image needs lives there.
+# Where `roll` comes from: `build` builds it here; `roll-prebuilt` takes the one the workflow built
+# outside Docker with the deploy's compiler cache (deploy/agent/.prebuilt/roll).
+ARG ROLL_STAGE=build
+
 FROM rust:1-trixie AS build
 # `dev` builds faster for tests; images you deploy use `release`.
 ARG PROFILE=release
@@ -55,6 +60,11 @@ RUN set -eu; \
     printf '# The pinned CLIProxyAPI this image carries to host a pool (deploy/agent/Dockerfile).\n# `roll agent up` reads it through ROLL_AGENT_POOL when config.toml has no [pool].\n# No url and no listen: only this sandbox reaches it (docs/code/bots.md §6.3).\n[pool]\nproxy = "/usr/local/lib/cliproxyapi/cli-proxy-api"\nsha256 = "%s"\nversion = "v%s"\n' \
       "$binary" "$CLIPROXYAPI_VERSION" > /out/etc/roll/pool.toml
 
+FROM scratch AS roll-prebuilt
+COPY deploy/agent/.prebuilt/roll /usr/local/bin/roll
+
+FROM ${ROLL_STAGE} AS roll-bin
+
 FROM node:24-trixie-slim
 # The provider CLIs, pinned: a new version is a new image (and a new ROLL_MACHINES_IMAGE digest).
 ARG CODEX_VERSION=0.164.0
@@ -73,7 +83,7 @@ RUN apt-get update \
 # machined fetches layers one at a time. Keep the pinned proxy and its metadata
 # together, and the frequently changing daemon last.
 COPY --from=cliproxyapi /out/ /
-COPY --from=build /usr/local/bin/roll /usr/local/bin/roll
+COPY --from=roll-bin /usr/local/bin/roll /usr/local/bin/roll
 USER roll
 WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root

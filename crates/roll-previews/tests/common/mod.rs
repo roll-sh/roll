@@ -272,6 +272,11 @@ pub struct FakeData {
     pub rows: Mutex<HashMap<String, Vec<String>>>,
     /// SQL run on its branches: (branch, sql).
     pub queries: Mutex<Vec<(String, String)>>,
+    /// The salt each mask was given, in order.
+    pub salts: Mutex<Vec<roll_previews::mask::Salt>>,
+    /// What was done to its branches, in order: `subset:`, `mask:`, `settle:` or `delete:` and
+    /// the branch.
+    pub steps: Mutex<Vec<String>>,
 }
 
 impl FakeData {
@@ -298,6 +303,8 @@ impl FakeData {
             locks: Mutex::new(Vec::new()),
             rows: Mutex::new(HashMap::new()),
             queries: Mutex::new(Vec::new()),
+            salts: Mutex::new(Vec::new()),
+            steps: Mutex::new(Vec::new()),
         })
     }
 }
@@ -318,6 +325,15 @@ impl Brancher for FakeData {
             self.made.fetch_add(1, Ordering::SeqCst);
         }
         Ok(Branched::plain(id))
+    }
+    async fn subset(&self, parent: &str, name: &str, _rules: &roll_previews::settings::SubsetRule, _relations: &[roll_previews::settings::Relation]) -> anyhow::Result<Branched> {
+        let made = self.branch(parent, name, Mode::Subset).await?;
+        self.steps.lock().push(format!("subset:{}", made.r#ref));
+        Ok(made)
+    }
+    async fn settle(&self, _parent: &str, branch: &str) -> anyhow::Result<()> {
+        self.steps.lock().push(format!("settle:{branch}"));
+        Ok(())
     }
     async fn branch_at(&self, parent: &str, name: &str, mode: Mode, at: i64) -> anyhow::Result<Option<Branched>> {
         if self.kind != Kind::Postgres {
@@ -390,12 +406,14 @@ impl Brancher for FakeData {
     async fn find_snapshot(&self, parent: &str, from: &str, name: &str) -> anyhow::Result<Option<String>> {
         self.find(if self.kind == Kind::Postgres { parent } else { from }, name).await
     }
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _relations: &[roll_previews::settings::Relation], _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _relations: &[roll_previews::settings::Relation], salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         if self.fail_masks.load(Ordering::SeqCst) > 0 {
             self.fail_masks.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the compute didn't start");
         }
         self.masks.lock().push((branch.to_string(), columns.clone()));
+        self.salts.lock().push(salt.clone());
+        self.steps.lock().push(format!("mask:{branch}"));
         Ok(())
     }
     async fn schema(&self, _parent: &str, _branch: &str) -> anyhow::Result<Option<(Vec<String>, Vec<String>)>> {
@@ -450,6 +468,7 @@ impl Brancher for FakeData {
         }
         self.branches.lock().remove(branch);
         self.rows.lock().remove(branch);
+        self.steps.lock().push(format!("delete:{branch}"));
         Ok(())
     }
     async fn connect(&self, _parent: &str, branch: &str, _kept: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {

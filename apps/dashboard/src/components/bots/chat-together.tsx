@@ -1,16 +1,22 @@
-import { Bot as BotIcon, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
+import { Bot as BotIcon, Box, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, Square, Target, UserRound, Workflow, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
+import { madeLine, type MadeLine } from "@/lib/bot-platform";
+import { ImportProgress } from "./import-progress";
 import { showAgents } from "@/lib/agents-surface";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotAction, type Exchange, type LiveAgent } from "@/lib/bots-api";
 import { botAppHref, openTeammate, turnHref } from "@/lib/bots-panel";
-import { teamBot, useTeam } from "@/lib/bots-team";
+import { useTeam } from "@/lib/bots-team";
 import { exchangeEnd, exchangeGoing, exchangeVerb, issueRefs, progressOf } from "@/lib/bot-together";
 import { useCardLink } from "@/lib/workspace-cards";
 import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { Busy } from "./session-parts";
+import { TeammateHead } from "./teammate-head";
+
+export { TeammateHead };
 
 /**
  * The lines of a conversation where bots work together (docs/code/bots.md §4.4, §5.10–§5.13): who
@@ -19,12 +25,6 @@ import { Busy } from "./session-parts";
  * (roll's own voice, small heads, hairlines); only what's still going moves.
  */
 
-/** Another bot of the owner, as small as a line needs it: its living head when the viewer works with it. */
-export function TeammateHead({ owner, handle, size = 18, going = false }: { owner: string; handle: string; size?: number; going?: boolean }) {
-  const team = useTeam();
-  const b = teamBot(team, owner, handle);
-  return <BotAvatar owner={owner} handle={handle} avatar={b?.avatar} size={size} state={going ? "thinking" : undefined} />;
-}
 
 /** A bot's name that opens the viewer's chat with it (at `turn`, when there is one). */
 function BotName({ owner, handle, turn, className = "" }: { owner: string; handle: string; turn?: string | null; className?: string }) {
@@ -134,6 +134,7 @@ const ACTION_ICON: Record<BotAction["kind"], typeof BotIcon> = {
   "routine.created": CalendarClock,
   "routine.updated": CalendarClock,
   "routine.removed": CalendarClock,
+  "resource.created": Box,
   "repo.created": FolderGit2,
   "repo.imported": GitBranchPlus,
   "profile.saved": UserRound,
@@ -163,10 +164,13 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
   const [undone, setUndone] = useState<number | null>(a.undone_at);
   const gone = undone ?? a.undone_at;
   const made = a.kind === "bot.created" && !gone ? team.bots.find((b) => b.id === a.target) : undefined;
-  // Something it made on a canvas: the receipt opens its card there (it arrives on the live feed).
-  const card = useCardLink(!made && !gone ? a.target : null);
+  // What it made on roll's platform: its Undo deletes it, as the person pressing it, so it asks first.
+  const thing = madeLine(a);
+  // Anything else it made on a canvas: the receipt opens its card there (it arrives on the live feed).
+  const card = useCardLink(!made && !gone && !thing ? a.target : null);
   const Icon = ACTION_ICON[a.kind] ?? BotIcon;
   const undo = async () => {
+    if (thing && !(await confirmAction(`Delete ${thing.thing} ${thing.id}? @${handle} made it in this chat.`, { action: "Delete", danger: true, keep: "Keep it" }))) return;
     setBusy(true);
     setError(null);
     try {
@@ -195,6 +199,8 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
         <span className={`min-w-0 truncate ${gone ? "text-subtle line-through decoration-line-3" : "text-muted"}`}>
           {made ? (
             <ReceiptText text={a.text} handle={made.handle} owner={made.owner} />
+          ) : thing ? (
+            <MadeText thing={thing} />
           ) : card ? (
             <Link href={card.href} className="underline-offset-2 hover:text-fg hover:underline">
               {a.text}
@@ -203,6 +209,16 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
             a.text
           )}
         </span>
+        {a.import && (
+          <span className="shrink-0 text-[11.5px]">
+            <ImportProgress imp={a.import} />
+          </span>
+        )}
+        {thing && a.link && !gone && (
+          <Link href={a.link} className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[12px] text-muted underline-offset-2 transition-colors outline-none hover:text-fg hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
+            Open
+          </Link>
+        )}
         {gone ? (
           <span className="shrink-0 text-[11.5px] text-subtle">Undone</span>
         ) : (
@@ -215,6 +231,20 @@ function Receipt({ owner, handle, a, onChanged }: { owner: string; handle: strin
       </div>
       {error && <p className="fade-in mt-0.5 pl-[26px] text-[12px] text-danger">{error}</p>}
     </li>
+  );
+}
+
+/** "Made Redis rds_1 in Shop": its id in mono, its project in the foreground. */
+function MadeText({ thing: t }: { thing: MadeLine }) {
+  return (
+    <>
+      Made {t.thing} <span className="font-mono text-[0.95em] text-fg/85">{t.id}</span>
+      {t.project && (
+        <>
+          {" "}in <span className="text-fg/85">{t.project}</span>
+        </>
+      )}
+    </>
   );
 }
 

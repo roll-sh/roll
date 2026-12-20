@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS repo_watches (
     PRIMARY KEY (repo_id, owner_id)
 );
 CREATE INDEX IF NOT EXISTS repo_watches_level ON repo_watches (repo_id, level);
+-- What a repo's watchers are still to hear (`fan_out_watchers`): recorded in the write that caused
+-- it, then each watcher (`level = 'all'`) who reads the repo then gets their row, a page at a
+-- time, past the cursor (`cursor_at`, `cursor_owner`: the last watcher reached, in `repo_watches`
+-- order), never those in `told` (a JSON list: who the write told already). `created_ms` unix ms.
+CREATE TABLE IF NOT EXISTS inbox_fanout (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    comment_id TEXT,
+    told TEXT NOT NULL,
+    cursor_at INTEGER,
+    cursor_owner TEXT,
+    created_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS inbox_follows (
     owner_id TEXT NOT NULL,
     subject_kind TEXT NOT NULL,
@@ -189,14 +205,9 @@ pub(crate) fn comment(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, autho
             n += 1;
         }
     }
-    // Those watching the repo for all its activity, who haven't heard yet.
-    let watching = watchers(c, repo)?;
-    for w in &watching {
-        if told.insert(w.as_str()) {
-            put(c, w, "subscribed", kind, subject, repo, author, Some(comment))?;
-        }
-    }
-    Ok(())
+    // Those watching the repo for all its activity, who haven't heard yet: every one of them,
+    // after this write (`fan_out_watchers`).
+    queue_watchers(c, kind, subject, repo, author, Some(comment), told.iter().copied())
 }
 
 /// How a change ended, for the person who opened it (`opened_by`): `landed`, `closed`, or
@@ -215,11 +226,12 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
     if matches!(reason, "landed" | "closed") {
         let mut told: HashSet<String> = to.iter().cloned().chain(by.map(str::to_string)).collect();
         let assignee: Vec<String> = c.query("SELECT assignee FROM changes WHERE id = ?", [change], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten().collect();
-        for f in assignee.into_iter().chain(followers(c, "change", change)?.into_iter().take(REPLY_MAX)).chain(watchers(c, repo)?) {
+        for f in assignee.into_iter().chain(followers(c, "change", change)?.into_iter().take(REPLY_MAX)) {
             if told.insert(f.clone()) {
                 put(c, &f, "subscribed", "change", change, repo, by.unwrap_or("roll"), None)?;
             }
         }
+        queue_watchers(c, "change", change, repo, by.unwrap_or("roll"), None, told.iter().map(String::as_str))?;
     }
     Ok(())
 }
@@ -230,22 +242,136 @@ pub(crate) fn auto_land(c: &Conn<'_>, to: &str, change: &str, repo: &str) -> cod
     put(c, to, "auto_land", "change", change, repo, "roll", None)
 }
 
-/// The people subscribed to a pull request or issue, earliest first.
-/// The people watching `repo` for all its activity, earliest first.
-fn watchers(c: &Conn<'_>, repo: &str) -> code_sql::Result<Vec<String>> {
-    c.query("SELECT owner_id FROM repo_watches WHERE repo_id = ? AND level = 'all' ORDER BY at, owner_id LIMIT ?", params![repo, REPLY_MAX as i64], |r| r.get(0))
+/// The repo's watchers (`all`) are to hear of `subject` (`subscribed`), but none in `told`: one
+/// row in the write that caused it, so a crash never loses it; [`Code::fan_out_watchers`] tells
+/// them after it, every one, a page at a time. Only when the repo has a watcher.
+fn queue_watchers<'t>(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>, told: impl Iterator<Item = &'t str>) -> code_sql::Result<()> {
+    if c.query("SELECT 1 FROM repo_watches WHERE repo_id = ? AND level = 'all' LIMIT 1", [repo], |r| r.get::<_, i64>(0))?.is_empty() {
+        return Ok(());
+    }
+    let told: Vec<&str> = told.collect();
+    c.execute(
+        "INSERT INTO inbox_fanout (id, repo_id, subject_kind, subject_id, actor, comment_id, told, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![new_id("ifo"), repo, kind, subject, actor, comment, serde_json::to_string(&told).unwrap_or_else(|_| "[]".into()), code_store::now_ms()],
+    )?;
+    Ok(())
 }
 
 /// A pull request or issue a person opened (in the write that says who): those watching the repo
 /// for all its activity hear of it (`subscribed`), never the person who opened it. Imports (no
 /// person) tell nobody: an import mustn't flood a watcher.
 pub(crate) fn opened(c: &Conn<'_>, kind: &str, subject: &str, repo: &str, by: &str) -> code_sql::Result<()> {
-    for w in watchers(c, repo)? {
-        if w != by {
-            put(c, &w, "subscribed", kind, subject, repo, by, None)?;
-        }
+    queue_watchers(c, kind, subject, repo, by, None, std::iter::once(by))
+}
+
+/// Watchers one fan-out write reaches.
+const FANOUT_PAGE: usize = 200;
+/// How often the fan-out looks for work.
+const FANOUT_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tell the repos' watchers what's queued for them (`inbox_fanout`), on one node at a time, every
+/// couple of seconds. Needs a Tokio runtime.
+pub(crate) fn start_fanout(code: &Arc<Code>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
     }
-    Ok(())
+    let weak = Arc::downgrade(code);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(FANOUT_EVERY).await;
+            let Some(code) = weak.upgrade() else { return };
+            if code.singleton("inbox-fanout")
+                && let Err(e) = code.fan_out_watchers_paged(FANOUT_PAGE)
+            {
+                tracing::warn!(error = %e, "telling repos' watchers");
+            }
+        }
+    });
+}
+
+struct Fanout {
+    id: String,
+    repo: String,
+    kind: String,
+    subject: String,
+    actor: String,
+    comment: Option<String>,
+    told: Vec<String>,
+    cursor: Option<(i64, String)>,
+}
+
+impl Code {
+    /// Every queued fan-out, done: each watcher of the repo who reads it now and wasn't told in
+    /// the write that queued it gets their `subscribed` row. Returns how many rows it wrote.
+    pub fn fan_out_watchers(&self) -> Result<usize> {
+        self.fan_out_watchers_paged(FANOUT_PAGE)
+    }
+
+    /// [`Code::fan_out_watchers`], `page` watchers a write (each page's rows and the cursor past
+    /// it in one write: a crash goes on from the last page done).
+    pub fn fan_out_watchers_paged(&self, page: usize) -> Result<usize> {
+        let page = page.max(1);
+        let queued: Vec<Fanout> = self.db.sql().query(
+            "SELECT id, repo_id, subject_kind, subject_id, actor, comment_id, told, cursor_at, cursor_owner FROM inbox_fanout ORDER BY created_ms, id LIMIT 50",
+            (),
+            |r| {
+                Ok(Fanout {
+                    id: r.get(0)?,
+                    repo: r.get(1)?,
+                    kind: r.get(2)?,
+                    subject: r.get(3)?,
+                    actor: r.get(4)?,
+                    comment: r.get(5)?,
+                    told: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                    cursor: match (r.get::<_, Option<i64>>(7)?, r.get::<_, Option<String>>(8)?) {
+                        (Some(at), Some(o)) => Some((at, o)),
+                        _ => None,
+                    },
+                })
+            },
+        )?;
+        let mut wrote = 0;
+        for mut f in queued {
+            let Some(r) = self.db.repo_by_id(&f.repo)? else {
+                self.db.sql().execute("DELETE FROM inbox_fanout WHERE id = ?", [f.id.as_str()])?;
+                continue;
+            };
+            loop {
+                let (at, owner) = f.cursor.clone().unwrap_or((i64::MIN, String::new()));
+                let watchers: Vec<(i64, String)> = self.db.sql().query(
+                    "SELECT at, owner_id FROM repo_watches WHERE repo_id = ? AND level = 'all' AND (at > ? OR (at = ? AND owner_id > ?)) ORDER BY at, owner_id LIMIT ?",
+                    params![f.repo, at, at, owner, page as i64],
+                    |x| Ok((x.get(0)?, x.get(1)?)),
+                )?;
+                let last = watchers.len() < page;
+                // Who reads the repo now (one who lost access takes nobody's place), read before the write.
+                let mut to = Vec::new();
+                for (_, w) in &watchers {
+                    if !f.told.contains(w) && self.person_caller(w)?.is_some_and(|p| Code::can_read(&p, &r)) {
+                        to.push(w.clone());
+                    }
+                }
+                let next = watchers.last().cloned();
+                wrote += to.len();
+                self.db.sql().write(|c| {
+                    for w in &to {
+                        put(c, w, "subscribed", &f.kind, &f.subject, &f.repo, &f.actor, f.comment.as_deref())?;
+                    }
+                    if last {
+                        c.execute("DELETE FROM inbox_fanout WHERE id = ?", [f.id.as_str()])?;
+                    } else if let Some((at, owner)) = &next {
+                        c.execute("UPDATE inbox_fanout SET cursor_at = ?, cursor_owner = ? WHERE id = ?", params![at, owner, f.id])?;
+                    }
+                    Ok::<_, Error>(())
+                })?;
+                if last {
+                    break;
+                }
+                f.cursor = next;
+            }
+        }
+        Ok(wrote)
+    }
 }
 
 fn followers(c: &Conn<'_>, kind: &str, subject: &str) -> code_sql::Result<Vec<String>> {

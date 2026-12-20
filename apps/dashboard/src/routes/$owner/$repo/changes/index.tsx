@@ -2,13 +2,15 @@ import { createFileRoute } from "@tanstack/react-router";
 import { ChangeAuthor, ChangeStateIcon, ChecksSummary, changeOrigin, OriginBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
+import { SortMenu } from "@/components/repo/sort-menu";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { sortChanges, type Change } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { reviewHeadline } from "@/lib/review";
 import { CHANGES_PAGE } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
-import { namesViewer } from "@/lib/change-query";
+import { namesViewer } from "@/lib/names-viewer";
+import { sortIn } from "@/lib/list-sort";
 import { useViewer } from "@/lib/viewer";
 
 const FILTERS = [
@@ -29,13 +31,20 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
   // A page is `before` the last one's number; `q` is GitHub's search box (title words and
   // qualifiers, lib/change-query.ts).
   loaderDeps: ({ search }) => {
-    const s = search as { state?: string; before?: string | number; q?: string };
+    const s = search as { state?: string; before?: string | number; page?: string | number; q?: string };
     const before = Number(s.before);
-    return { tab: (FILTERS.find((f) => f.key === s.state) ?? FILTERS[0]).key, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
+    const page = Math.min(Number(s.page) | 0, 1000);
+    return {
+      tab: (FILTERS.find((f) => f.key === s.state) ?? FILTERS[0]).key,
+      before: Number.isInteger(before) && before > 0 ? before : undefined,
+      // A sorted list's pages are numbered (`before` follows only the newest-first order).
+      page: page > 1 ? page : undefined,
+      q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined,
+    };
   },
-  loader: async ({ context: { repo }, deps: { tab, before, q } }) => {
+  loader: async ({ context: { repo }, deps: { tab, before, page, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.changes(repo, tab, { before, q });
+    return data.changes(repo, tab, { before, page, q });
   },
   // `@me` is the viewer, whom the server (reading anonymously) doesn't know: the browser loads it.
   ssr: ({ search }) => !(search.status === "success" && namesViewer((search.value as { q?: unknown }).q as string | undefined)),
@@ -46,18 +55,22 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
 
 function Changes() {
   const { full_name: repo, default_branch: main, stats } = Route.useRouteContext().repo;
-  const { tab, before, q } = Route.useLoaderDeps();
+  const { tab, before, page, q } = Route.useLoaderDeps();
   // The same tab and search, another page.
-  const at = (page: { before?: number }) => {
+  const at = (to: { before?: number; page?: number; q?: string }) => {
     const p = new URLSearchParams();
     if (tab !== "open") p.set("state", tab);
-    if (q) p.set("q", q);
-    if (page.before) p.set("before", String(page.before));
+    const search = to.q ?? q;
+    if (search) p.set("q", search);
+    if (to.before) p.set("before", String(to.before));
+    if (to.page) p.set("page", String(to.page));
     return `?${p}`;
   };
   const { changes, capped, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
-  const shown = sortChanges(changes.filter(filter.match));
+  // A `sort:` the person chose is the server's order; otherwise what's in flight comes first.
+  const sorted = sortIn(q) !== null;
+  const shown = sorted ? changes.filter(filter.match) : sortChanges(changes.filter(filter.match));
   const viewer = useViewer();
   // GitHub's shortcuts beside the box, for someone signed in.
   const mine = viewer.status === "signed_in" ? QUICK : [];
@@ -93,7 +106,7 @@ function Changes() {
           title="Words search titles. Narrow with author:name, label:name (quote one with spaces), review-requested:name, is:draft or -is:draft; @me is you."
           className="h-8 w-[min(320px,100%)] rounded-lg border border-line-2 bg-panel px-2.5 text-[13px] text-fg placeholder:text-subtle outline-none focus:border-accent/60"
         />
-        {(q || before) && (
+        {(q || before || page) && (
           <Link href={q ? (tab === "open" ? "?" : `?state=${tab}`) : at({})} className="text-[12px] text-muted hover:text-fg">
             {q ? "Clear search" : "Newest"}
           </Link>
@@ -108,6 +121,9 @@ function Changes() {
             {m.label}
           </Link>
         ))}
+        <span className="ml-auto">
+          <SortMenu q={q} href={(next) => at({ q: next || "" })} fallback="In flight first" />
+        </span>
       </form>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
@@ -156,9 +172,12 @@ function Changes() {
       )}
       {capped && shown.length > 0 && (
         <div className="flex items-center justify-between text-[12px] text-subtle">
-          <span>Newest first, {CHANGES_PAGE} a page.</span>
-          <Link href={at({ before: shown.reduce((m, c) => Math.min(m, c.number), Infinity) })} className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]">
-            Older
+          <span>{sorted ? `${CHANGES_PAGE} a page.` : `Newest first, ${CHANGES_PAGE} a page.`}</span>
+          <Link
+            href={sorted ? at({ page: (page ?? 1) + 1 }) : at({ before: shown.reduce((m, c) => Math.min(m, c.number), Infinity) })}
+            className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]"
+          >
+            {sorted ? "Next" : "Older"}
           </Link>
         </div>
       )}

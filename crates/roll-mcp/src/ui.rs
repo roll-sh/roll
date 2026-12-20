@@ -72,7 +72,7 @@ pub fn mark_pending(name: &str, args: &Value, result: &mut Value, has: impl Fn(&
 /// `args` with any wait the tool takes cut short: 20 s for `wait`, `10s` for `timeout`.
 fn short_wait(name: &str, args: &Value) -> Value {
     let mut a = if args.is_object() { args.clone() } else { json!({}) };
-    for p in crate::tools::all().iter().find(|t| t.name == name).map_or(&[][..], |t| t.params) {
+    for p in crate::tools::by_name(name).map_or(&[][..], |t| t.params) {
         match p.name {
             "wait" => a["wait"] = json!(20),
             "timeout" => a["timeout"] = json!("10s"),

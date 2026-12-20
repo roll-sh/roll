@@ -327,6 +327,12 @@ audit's `?grant=`), an approval (`/dashboard/access/approvals?id=`, read without
 or a virtual host's queues. Any origin works (roll cloud, a local dashboard): only the path and the
 query are read.
 
+**A connection's project.** A tool that makes something takes `workspace_project` (the
+`X-Roll-Project` its request carries: where the new resource goes, and what a project-scoped token
+is decided by). A connection that sends its own `X-Roll-Project` header has that as the default:
+a call that names no `workspace_project` carries the connection's. A roll code bot's turn connects
+so (docs/code/bots.md §5.14), with its turn's project, so what the bot makes lands on that canvas.
+
 ### Reaching outside roll
 
 A tool that has roll reach an address the caller chose says so with MCP's `openWorldHint: true`
@@ -860,11 +866,12 @@ into the list in the same transaction (on the whole family).
   What runs later as its maker keeps its maker's marks for good (decided 2026-12-17, gap review
   16): a routine (`make_routine`, `change_routine`) or an automation (`save_agent_automation`)
   made or changed by a token with a live mark keeps which marks, and what set them, with no time
-  (`mcp_flow_kept`, `mcp_flow::keep`). A routine answers them as `flow_marks` ("made or changed by
+  (`mcp_flow_kept`, `mcp_flow::keep`). A routine and an automation answer them as `flow_marks` ("made or changed by
   a token that had read outside text (…) and private data (…)"). Each run starts with them as of
   its own start, a fresh hour per run:
   - a routine's turn: its token starts with them, and its message is fenced as data, not its
-    maker's words, while it keeps `untrusted`. So an outsider's "every morning, post priv#1 on
+    maker's words, while it keeps `untrusted` (and a routine changed after outside text doesn't
+    run until its person confirms it in their session, docs/code/bots.md §5.12). So an outsider's "every morning, post priv#1 on
     site#1", copied into a routine by an agent, can't run tomorrow as the maker's trusted words
     with a clean token;
   - an automation's own API requests (`Code::automation_api`: its steps' calls, and the chat
@@ -918,7 +925,9 @@ settings) or where they send (a bucket's notifications and replication), never f
 - A storage bucket made public (decided 2026-12-17, gap review 16): `storage_create_bucket` with
   `public: true`, and `storage_update_bucket` that sets `public: true`, a website, a policy allowing
   anyone (`*`), or loosens or removes the bucket's own public access block. Only those fields are
-  read. Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
+  read. `POST /v1/storage/buckets/{name}/rules` with the `public-read` or `authenticated-read`
+  preset counts too (decided 2026-12-19, gap review 17; it has no tool yet, so a tool added later
+  is held from the start). Only `/v1/storage` and its tools are guarded: the S3 API is S3's own wire, and roll never
   parses it for the guard.
 - A request whose text lands somewhere anyone reads (`Row::lands`, `catalog::Lands`). Only the
   request's targets and their visibility decide, never its text. roll code's own MCP server holds
@@ -934,8 +943,18 @@ settings) or where they send (a bucket's notifications and replication), never f
   - A write to a bucket anyone may read now (`Lands::Bucket`, resolver `public-bucket`: its
     `public` flag, a public policy or a public ACL, a public access block not weighed):
     `storage_write_object`, `storage_restore_object` and `storage_branch_bucket`. Only the node
-    that holds storage's metadata can check, so on any other node such a write counts (fails
-    closed). A private bucket isn't held.
+    that holds storage's metadata has the store, so any other node asks it over a signed hop
+    (`StorageNode::anyone_reads`; decided 2026-12-19). A check that fails or takes longer than 2
+    seconds counts as public (fails closed). A private bucket isn't held on any node.
+  - `storage_presign` (`Lands::BucketOr`, decided 2026-12-19): a presigned GET, which is the
+    default, gives a link that anyone holding it can open, so it counts whatever the bucket. A
+    presigned PUT is a write to its bucket, so it counts only when that bucket is public. Only
+    `method` is read. `POST /v1/storage/buckets/{name}/url`, an object's URL (always a GET,
+    presigned on a private bucket), is held the same way; it has no tool yet (gap review 17).
+  - `apps_set_environment` when it sets `snippets`, `pages` or `maintenance` to something that
+    holds text (`Lands::OutWhen`, decided 2026-12-19). That HTML or message is on every visitor's
+    page, as a status page's incident is. Clearing them, or `maintenance: true` without a message,
+    isn't held. Only whether the fields hold anything is read, never the text.
   - `storage_update_bucket` with event notifications other than to roll's own queues and
     streams, or replication rules (`Lands::OutWhen`: a rule's roll bucket may be public, and a target
     outside roll is people outside the grant).
@@ -960,6 +979,63 @@ settings) or where they send (a bucket's notifications and replication), never f
   A fronted roll code tool on such a route carries `_meta["roll/lands"]`, so it keeps its
   `approval` argument too, and so does a roll tool whose row has `lands` or `publishes`
   (`Tool::lands_somewhere`).
+- **A service's own deploy isn't egress** (decided 2026-12-17, bots' unattended routines;
+  tightened 2026-12-18 by #2971's review). roll apps' deploy (`apps_deploy`) and redeploy
+  (`apps_redeploy`) are open-world: they build and run code that reaches outside roll. So are
+  promote and rollback, which run another environment's or an older image. But a deploy whose
+  code and settings no agent touched sends nothing the agent read. So a deploy or a redeploy
+  through roll's MCP server isn't counted as sending data out when all of these hold
+  (`Row::own_deploy`, `flow::OWN_DEPLOY_FIELDS`):
+  - the environment isn't `production`. The gate checks this itself, whatever roll apps says;
+  - its body has only `no_traffic`, `no_cache` and `closed`. No `revision`, `image` or
+    `message`, so it deploys the head of the branch the environment follows, and the agent's
+    words go nowhere;
+  - it's no admin's override (no `X-Roll-Override`, which makes it `admin`: past a freeze or a
+    hold is a person's call);
+  - rolld's `apps-own-deploy` resolver says:
+    - the service deploys a roll code repo, and the environment isn't a preview's, asks for no
+      approvals, follows no tags and has no deploy freeze on;
+    - something is live there, and the environment runs with exactly the settings, variables and
+      source its live deployment went live with (its own run overrides and start command, its
+      variables, its repo and root, the project's secrets' digest: `Apps::own_deploy_state`;
+      a deployment's hash holds its source from its `4:` form on, so one that went live before
+      needs a person's deploy first). A variable, start command or source the agent set since,
+      or anyone did, makes it an ordinary deploy. So does a `roll://` reference nobody is bound
+      to, or one that doesn't resolve, since its next start wouldn't run with what's live;
+    - it follows its repo's default branch, and roll itself put that head there
+      (`Code::roll_landed_head`). In a repo no host feeds, every move of the default branch is
+      roll's lander's, after its blockers, and a bot's change waits for a person. In one a host
+      feeds, a push there counts as landed history (docs/code/hosts.md), so only a change roll
+      landed counts. A head a host pushed is refused, and the debug log says why;
+  - every source of the grant's private mark in the hour is that service. A roll apps tool about
+    one service (any route under `/v1/apps/services/{service}`) marks with the source
+    `apps:<service>`, as the call named it, not `roll` (`flow::service_source`).
+
+  What the resolver checked is pinned: the gate sets `X-Roll-Own-Deploy: <head sha> <live
+  deployment>` (`roll_auth::OWN_DEPLOY_HEADER`), removing any pin a request brought. roll apps
+  checks it again. It refuses (409 `stale`) when the live deployment moved or the environment no
+  longer qualifies. It deploys exactly the commit checked, and the deployment must go live with
+  the settings checked (`expect_vars`), or it fails ("its settings or variables changed after
+  roll checked them"). So a change of the environment that lands between the gate and the
+  rollout can't ride along. The pin only ever narrows.
+
+  In a cluster the gate that checked it may not be the service's owner. The pin then travels in
+  the signed hop (`roll_cluster::Pin`, `x-roll-code-pin`, in the hop's MAC), and the owner's gate
+  takes it from a verified hop only, for a route the catalogue marks `own_deploy`. A header a
+  request brought is removed on every node, so a pin reaches roll apps only from a gate that
+  checked it.
+
+  It's the same reasoning as an upstream's read: what an agent read goes back to where it came
+  from, and here not even that goes. The `untrusted` mark doesn't change it, since the call
+  carries no text. Anything that can't be checked (an unknown service, a name in one call and an
+  id in the other, a resolver that fails) is an ordinary deploy, and the flow guard asks.
+  Deploying the bot's own branch (`revision`) is agent-written code going live, so the guard
+  still asks. For a routine that's a parked card (docs/code/bots.md §5.12). A routine's standing
+  approval answers a plain `write` ask about exactly this deploy: a rule's, or the guard's hold on
+  acting after outside text, never data going out. And only while the grant the routine was made
+  with (the one its turns are asked within, §5.14) allows the deploy on its own, and the policy
+  asks nothing of its own about it (`agents_ask`, an approval rule, `flow_guard: refuse`): what
+  those ask or refuse needs their people.
 - Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
   API's and isn't guarded.
 

@@ -2,6 +2,21 @@
 
 ## Deploy status
 
+- **Pending stack update: closed previews on the fleet** (2026-12-19, docs/previews.md, "Roll-only
+  egress on the fleet"). Until it's run, a preview whose code is held to roll's products
+  (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image
+  with this change is live: optionally put a Docker Hub login (`username`, `accessToken`) in a
+  Secrets Manager secret named `ecr-pullthroughcache/docker-hub` and a ghcr.io one in
+  `ecr-pullthroughcache/github`, then update the stack with `PreviewsClosedEgress=true` (and those
+  secrets' ARNs in `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret`). It adds the
+  closed VPC (`10.81.0.0/16`), its peering with the fleet's VPC and a route to it in the fleet's
+  route table, ECR's and CloudWatch Logs' interface endpoints (about 70 USD a month), S3's gateway
+  endpoint there, a Route 53 Resolver DNS Firewall on that VPC only, ECR pull-through cache rules
+  (`roll-ecr-public`, `roll-quay`, `roll-k8s`, and `roll-docker-hub`, `roll-github` with their
+  secrets), port 3128 on the nodes for the closed group only, `ecs:TagResource` on `RunTask` for
+  the nodes, the pull-through rights for the runner's execution role, and the nodes' settings
+  (`ROLL_CODE_FARGATE_CLOSED_*`, `ROLL_PREVIEWS_EGRESS` in `ROLL_SWAP_SHARE`). Nothing stateful
+  is replaced. With it `false` (the default) the template makes none of it.
 - **Docker Hub refused the build** (2026-12-16, e654ab426 and 66c93a6a6, three runs). With the
   fleet builder's image not in ECR 12 minutes after the push (the wait counts from the push, so a
   run that queued behind another build had none left), the build ran on GitHub's runner, and
@@ -329,12 +344,17 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
   thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot`, `PreviewsBrowser`
   (previews' screenshots from a browser task, off unless `true`: docs/previews.md, "Checks on the
-  fleet") and `SandboxImage`
+  fleet"), `PreviewsClosedEgress` (a closed network for previews held to roll's products, off
+  unless `true`, with `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret` for their
+  images: docs/previews.md, "Roll-only egress on the fleet") and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
   pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
   `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by
   digest, once `roll-cloud/machines-api-key` holds a tenant API key (`MachinesUrl` is the service,
-  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). The
+  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). `MachinesImage` is
+  only the fallback: `.github/workflows/agent-image.yml` builds the image on every merge that
+  changes it and publishes its digest to `releases/agent-image.json` in the data bucket, which the
+  nodes read each minute, so a new image needs no stack update. The
   defaults are the testing size in docs/cloud/README.md, "Cost".
 - roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
   `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`

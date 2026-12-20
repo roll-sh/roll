@@ -10,7 +10,7 @@ use crate::{Caller, Code, Error, Result, new_id};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use code_sql::{OptionalExtension, params};
 use roll_crypto::sha2::{Digest, Sha256};
@@ -50,6 +50,11 @@ pub const MAX_REPO_BYTES: i64 = 2 << 30;
 pub const MAX_OUTSIDE_DAY_BYTES: i64 = 20 << 20;
 /// How many pictures someone who can't write a repo uploads there in a day.
 pub const MAX_OUTSIDE_DAY_COUNT: i64 = 20;
+/// What someone who doesn't write a repo holds there in pictures, linked or not, everyone together:
+/// strangers never fill [`MAX_REPO_BYTES`].
+pub const MAX_OUTSIDE_REPO_BYTES: i64 = 256 << 20;
+/// How long a picture nothing links is kept (a comment drafted over days keeps its picture).
+pub const KEEP_UNLINKED_MS: i64 = 7 * DAY_MS;
 /// How often the sweep looks for pictures nothing links.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Most pictures one sweep looks at.
@@ -59,7 +64,7 @@ const DAY_MS: i64 = 86_400_000;
 
 pub fn routes() -> Router<Arc<Code>> {
     Router::new()
-        .route("/v1/code/repos/{owner}/{repo}/attachments", post(upload))
+        .route("/v1/code/repos/{owner}/{repo}/attachments", get(list).post(upload))
         .route("/v1/code/repos/{owner}/{repo}/attachments/{id}", get(download).delete(remove))
 }
 
@@ -131,6 +136,10 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
                 params![by, r.id, now - DAY_MS],
                 |x| Ok((x.get(0)?, x.get(1)?)),
             )?;
+            let outsiders: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE repo_id = ? AND outside = 1", params![r.id], |x| x.get(0))?;
+            if outsiders + size > MAX_OUTSIDE_REPO_BYTES {
+                return Err(Error::Coded(413, "repo_attachments_full", format!("pictures from people who don't write {} are at most {} MiB there together", r.full_name(), MAX_OUTSIDE_REPO_BYTES >> 20)));
+            }
             if count >= MAX_OUTSIDE_DAY_COUNT || today + size > MAX_OUTSIDE_DAY_BYTES {
                 return Err(Error::Coded(
                     413,
@@ -140,8 +149,8 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
             }
         }
         c.execute(
-            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms, linked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            params![id, r.id, by, name, content_type, size, sha256, now],
+            "INSERT INTO attachments (id, repo_id, by_id, name, content_type, size, sha256, created_ms, linked, outside) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            params![id, r.id, by, name, content_type, size, sha256, now, outside as i64],
         )?;
         Ok(())
     });
@@ -156,6 +165,62 @@ async fn upload(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         StatusCode::CREATED,
         Json(json!({ "id": id, "name": name, "content_type": content_type, "size": size, "url": url, "markdown": format!("![{alt}]({url})") })),
     ))
+}
+
+#[derive(Deserialize)]
+struct ListPage {
+    /// Only pictures uploaded before this one (its id): the next page.
+    before: Option<String>,
+}
+
+/// Most pictures a list answers.
+const LIST_MAX: i64 = 100;
+
+/// `GET /repos/{owner}/{repo}/attachments?before=` → `{items, linked_bytes, outside_bytes}`: the
+/// repo's pictures, newest first (100 a page), for its writers to find one to take down: who
+/// uploaded each, its size, and whether something links it (what counts against the repo).
+async fn list(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Query(q): Query<ListPage>) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    let after: Option<(i64, String)> = match &q.before {
+        Some(id) => Some(
+            code.db
+                .sql()
+                .query_row("SELECT created_ms, id FROM attachments WHERE id = ? AND repo_id = ?", params![id, r.id], |x| Ok((x.get(0)?, x.get(1)?)))
+                .optional()?
+                .ok_or_else(|| Error::Invalid(format!("before: no picture {id}")))?,
+        ),
+        None => None,
+    };
+    let (ms, id) = after.unwrap_or((i64::MAX, String::new()));
+    let base = code.config.api_url.trim_end_matches('/').to_string();
+    let full = r.full_name();
+    let items: Vec<Value> = code.db.sql().query(
+        "SELECT a.id, a.name, a.content_type, a.size, a.by_id, a.linked, a.outside, a.created_ms, o.name FROM attachments a LEFT JOIN owners o ON o.id = a.by_id \
+         WHERE a.repo_id = ? AND (a.created_ms < ? OR (a.created_ms = ? AND a.id < ?) OR ? = '') ORDER BY a.created_ms DESC, a.id DESC LIMIT ?",
+        params![r.id, ms, ms, id, id, LIST_MAX],
+        |x| {
+            let id: String = x.get(0)?;
+            let by: Option<String> = x.get(4)?;
+            Ok(json!({
+                "id": id,
+                "name": x.get::<_, String>(1)?,
+                "content_type": x.get::<_, String>(2)?,
+                "size": x.get::<_, i64>(3)?,
+                // A person's name, or a bot's own count (`bot:<id>`) as it was kept.
+                "by": x.get::<_, Option<String>>(8)?.or(by),
+                "linked": x.get::<_, i64>(5)? != 0,
+                "outside": x.get::<_, i64>(6)? != 0,
+                "created_at": x.get::<_, i64>(7)? / 1000,
+                "url": format!("{base}/v1/code/repos/{full}/attachments/{id}"),
+            }))
+        },
+    )?;
+    let (linked, outside): (i64, i64) = code.db.sql().query_row(
+        "SELECT COALESCE(SUM(CASE WHEN linked = 1 THEN size ELSE 0 END), 0), COALESCE(SUM(CASE WHEN outside = 1 THEN size ELSE 0 END), 0) FROM attachments WHERE repo_id = ?",
+        params![r.id],
+        |x| Ok((x.get(0)?, x.get(1)?)),
+    )?;
+    Ok(Json(json!({ "items": items, "linked_bytes": linked, "outside_bytes": outside })))
 }
 
 /// `GET /repos/{owner}/{repo}/attachments/{id}`: the picture, for whoever reads the repo. Served
@@ -257,7 +322,7 @@ pub(crate) fn start(code: &Arc<Code>) {
             tokio::time::sleep(SWEEP_EVERY).await;
             let Some(code) = weak.upgrade() else { return };
             if code.singleton("attachments-sweep")
-                && let Err(e) = code.sweep_attachments(code_store::now_ms() - DAY_MS).await
+                && let Err(e) = code.sweep_attachments(code_store::now_ms() - KEEP_UNLINKED_MS).await
             {
                 tracing::warn!(error = %e, "sweeping pictures nothing links");
             }
@@ -265,41 +330,74 @@ pub(crate) fn start(code: &Arc<Code>) {
     });
 }
 
-/// Where a repo's text links a picture: comments, review comments and reviews, descriptions and
-/// release notes (`%` around its address; an id is `att_` and letters and digits, nothing `LIKE`
-/// reads as a pattern).
-const LINKS: [&str; 6] = [
-    "SELECT 1 FROM comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
-    "SELECT 1 FROM review_comments WHERE repo_id = ? AND body LIKE ? LIMIT 1",
+/// Where a repo's text links a picture: comments, review comments and reviews, descriptions,
+/// release notes and milestones (`%` around its address; an id is `att_` and letters and digits:
+/// its `_` matches itself among the others).
+const LINKS: [&str; 7] = [
+    "SELECT 1 FROM milestones WHERE repo_id = ? AND description LIKE ? LIMIT 1",
+    "SELECT 1 FROM comments WHERE repo_id = ? AND body LIKE ? AND deleted_at IS NULL LIMIT 1",
+    "SELECT 1 FROM review_comments WHERE repo_id = ? AND body LIKE ? AND deleted = 0 LIMIT 1",
     "SELECT 1 FROM reviews WHERE repo_id = ? AND body LIKE ? LIMIT 1",
     "SELECT 1 FROM changes WHERE repo_id = ? AND body LIKE ? LIMIT 1",
     "SELECT 1 FROM work_items WHERE repo_id = ? AND body LIKE ? LIMIT 1",
     "SELECT 1 FROM releases WHERE repo_id = ? AND body LIKE ? LIMIT 1",
 ];
 
+/// How often a linked picture's link is looked for again (its comment deleted or edited away).
+pub const RECHECK_LINKED_MS: i64 = DAY_MS;
+
 impl Code {
-    /// The pictures uploaded before `before_ms` that nothing linked yet: each one something in its
-    /// repo now links counts from now on; the rest go (their bytes, then the row). Returns how
-    /// many went.
+    /// Whether anything in `repo` links picture `id` now.
+    fn linked(&self, repo: &str, id: &str) -> Result<bool> {
+        let pattern = format!("%/attachments/{id}%");
+        for sql in LINKS {
+            if !self.db.sql().query(sql, params![repo, pattern], |x| x.get::<_, i64>(0))?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The sweep: linked pictures whose link wasn't looked for since `recheck_before_ms` are looked
+    /// for again (one nothing links any more stops counting and waits like a new one, from now);
+    /// then the pictures nothing linked since before `before_ms` (uploaded, or unlinked, then):
+    /// each one something in its repo now links counts from now on; the rest go (their bytes, then
+    /// the row). Returns how many went.
     pub async fn sweep_attachments(&self, before_ms: i64) -> Result<usize> {
-        let due: Vec<(String, String)> =
-            self.db.sql().query("SELECT id, repo_id FROM attachments WHERE linked = 0 AND created_ms < ? ORDER BY created_ms LIMIT ?", params![before_ms, SWEEP_MAX], |x| Ok((x.get(0)?, x.get(1)?)))?;
+        self.sweep_attachments_at(code_store::now_ms(), code_store::now_ms() - RECHECK_LINKED_MS, before_ms).await
+    }
+
+    /// [`Code::sweep_attachments`] as of `now_ms`, rechecking links looked for before `recheck_before_ms`.
+    pub async fn sweep_attachments_at(&self, now_ms: i64, recheck_before_ms: i64, before_ms: i64) -> Result<usize> {
+        let linked: Vec<(String, String)> = self.db.sql().query(
+            "SELECT id, repo_id FROM attachments WHERE linked = 1 AND COALESCE(checked_ms, 0) < ? ORDER BY COALESCE(checked_ms, 0) LIMIT ?",
+            params![recheck_before_ms, SWEEP_MAX],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )?;
+        for (id, repo) in linked {
+            if self.linked(&repo, &id)? {
+                self.db.sql().execute("UPDATE attachments SET checked_ms = ? WHERE id = ?", params![now_ms, id])?;
+            } else {
+                self.db.sql().execute("UPDATE attachments SET linked = 0, unlinked_ms = ?, checked_ms = ? WHERE id = ? AND linked = 1", params![now_ms, now_ms, id])?;
+            }
+        }
+        let due: Vec<(String, String)> = self.db.sql().query(
+            "SELECT id, repo_id FROM attachments WHERE linked = 0 AND COALESCE(unlinked_ms, created_ms) < ? ORDER BY COALESCE(unlinked_ms, created_ms) LIMIT ?",
+            params![before_ms, SWEEP_MAX],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )?;
         let mut gone = 0;
         for (id, repo) in due {
-            let pattern = format!("%/attachments/{id}%");
-            let mut linked = false;
-            for sql in LINKS {
-                if !self.db.sql().query(sql, params![repo, pattern], |x| x.get::<_, i64>(0))?.is_empty() {
-                    linked = true;
-                    break;
-                }
-            }
-            if linked {
-                self.db.sql().execute("UPDATE attachments SET linked = 1 WHERE id = ?", params![id])?;
+            if self.linked(&repo, &id)? {
+                self.db.sql().execute("UPDATE attachments SET linked = 1, checked_ms = ? WHERE id = ?", params![now_ms, id])?;
                 continue;
             }
-            // The bytes first: a crash between leaves a row the next sweep takes again.
-            self.objects.delete(&format!("{}{id}", prefix(&repo))).await.map_err(Error::Internal)?;
+            // The bytes first: a crash between leaves a row the next sweep takes again; one that
+            // can't go now is tried again next time, and the rest still go.
+            if let Err(e) = self.objects.delete(&format!("{}{id}", prefix(&repo))).await {
+                tracing::warn!(picture = %id, error = %e, "sweeping a picture's bytes");
+                continue;
+            }
             self.db.sql().execute("DELETE FROM attachments WHERE id = ? AND linked = 0", params![id])?;
             gone += 1;
         }

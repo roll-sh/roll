@@ -740,19 +740,33 @@ fn respond(
     os: bool,
     remotes: Remotes,
 ) -> EsResult<Reply> {
-    let names = match remotes.no_local {
-        true => Vec::new(),
-        false => {
-            let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND_OPEN)?;
-            let exprs: Vec<String> = super::index_expressions(ctx).into_iter().filter(|e| !crate::remote::links::names_link(ctx, e)).collect();
-            crate::meta::resolve::resolve(&ctx.state(), &exprs, &opts, ctx.now_ms)?
-        }
-    };
     let st = ctx.state();
-    let indices: Vec<&IndexMeta> = names
+    // Each target index with the name the answer shows it by: its own, or `alias:index` for a
+    // loopback remote's. A loopback's expressions are this cluster's own indices, authorized
+    // here as the request's action on the state they resolve on
+    // ([`crate::xpack::security::authorize_loopback`]), as a search authorizes them.
+    let mut names: Vec<(String, String)> = Vec::new();
+    if !remotes.no_local {
+        let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND_OPEN)?;
+        let exprs: Vec<String> = super::index_expressions(ctx).into_iter().filter(|e| !crate::remote::links::names_link(ctx, e)).collect();
+        match crate::remote::plan(ctx.cluster, &st, &exprs)? {
+            None => names.extend(crate::meta::resolve::resolve(&st, &exprs, &opts, ctx.now_ms)?.into_iter().map(|n| (n.clone(), n))),
+            Some(plan) => {
+                if let Some(local) = &plan.local {
+                    names.extend(crate::meta::resolve::resolve(&st, local, &opts, ctx.now_ms)?.into_iter().map(|n| (n.clone(), n)));
+                }
+                let action = crate::xpack::security::privileges::action_of("field_caps").1;
+                for (alias, group) in plan.remote {
+                    let group = crate::xpack::security::authorize_loopback(ctx, &st, &alias, &action, group, &opts)?;
+                    names.extend(crate::meta::resolve::resolve(&st, &group, &opts, ctx.now_ms)?.into_iter().map(|n| (n.clone(), format!("{alias}:{n}"))));
+                }
+            }
+        }
+    }
+    let indices: Vec<(&IndexMeta, &String)> = names
         .iter()
-        .filter_map(|n| st.metadata.indices.get(n).map(|i| i.as_ref()))
-        .filter(|i| index_filter.as_ref().is_none_or(|f| can_match(f, i) && shards_can_match(ctx, &st, f, i)))
+        .filter_map(|(n, shown)| st.metadata.indices.get(n).map(|i| (i.as_ref(), shown)))
+        .filter(|(i, _)| index_filter.as_ref().is_none_or(|f| can_match(f, i) && shards_can_match(ctx, &st, f, i)))
         .collect();
     // The request's runtime fields parse and compile on every target index (the shards'
     // `SearchExecutionContext`): a bad script fails the request.
@@ -763,7 +777,7 @@ fn respond(
     let mut merged: BTreeMap<String, BTreeMap<String, Vec<(String, Cap)>>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
-    for idx in &indices {
+    for (idx, shown) in &indices {
         let mut all = index_fields(idx, &runtime_request);
         // Under field level security the fields the reader may not see have no capabilities.
         if let Some(f) = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name)) {
@@ -786,12 +800,12 @@ fn respond(
             if !merged.contains_key(&name) {
                 order.push(name.clone());
             }
-            merged.entry(name).or_default().entry(cap.ty.clone()).or_default().push((idx.name.clone(), cap));
+            merged.entry(name).or_default().entry(cap.ty.clone()).or_default().push(((*shown).clone(), cap));
         }
     }
     // A linked cluster asking for each index's capabilities (its remote).
     if ctx.request.header(PER_INDEX_HEADER).is_some() && ctx.request.header(crate::remote::links::REMOTE_ACCESS_HEADER).is_some() {
-        let mut per: Vec<(String, Vec<Value>)> = indices.iter().map(|i| (i.name.clone(), Vec::new())).collect();
+        let mut per: Vec<(String, Vec<Value>)> = indices.iter().map(|(_, shown)| ((*shown).clone(), Vec::new())).collect();
         for (field, by_type) in &merged {
             for entries in by_type.values() {
                 for (index, cap) in entries {
@@ -813,7 +827,7 @@ fn respond(
             merged.entry(name).or_default().entry(cap.ty.clone()).or_default().push((index.clone(), cap));
         }
     }
-    let mut index_names: Vec<String> = indices.iter().map(|i| i.name.clone()).chain(remote_names).collect();
+    let mut index_names: Vec<String> = indices.iter().map(|(_, shown)| (*shown).clone()).chain(remote_names).collect();
     index_names.sort();
     let mut fields = Map::new();
     for name in order {

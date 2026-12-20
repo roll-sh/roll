@@ -2666,6 +2666,18 @@ pub struct Environment {
     /// kind and ref, never their credentials); absent: its links reach the databases themselves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    /// `true`: its links reach production's data itself (an environment other than production
+    /// and previews, with no data of its own, of a service that links data): what it runs, a
+    /// migration too, writes production's database. A new environment gets data of its own
+    /// unless it's made with `data: "none"`; one made before that default keeps sharing until
+    /// it's given its own (`data: "branch"`). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares_production_data: Option<bool>,
+    /// With `shares_production_data`, when none of what it links can have data of its own yet
+    /// (no branch of it is made: a roll tasks tenant): those kinds, sorted. It keeps sharing,
+    /// since data of its own would change nothing. Absent when it can have its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cannot_branch: Vec<String>,
     /// `false`: its schedules don't run (a cron's, `run.schedules`; deploys and runs still do);
     /// absent: they do.
     #[serde(skip_serializing_if = "Option::is_none")]

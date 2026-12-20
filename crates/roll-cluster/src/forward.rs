@@ -1,7 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
 use crate::cluster::{Cluster, Guard, Node, Route};
-use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, MCP_HEADER, UNAVAILABLE_HEADER, VerifyError};
+use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
@@ -37,6 +37,8 @@ pub struct Forwarded {
     /// It came through roll's MCP server there (`roll_auth::mcp::hop_mark`): [`accept_forwarded`]
     /// and [`require_signed`] mark it so here too (`roll_auth::mcp::from_hop`).
     pub mcp: Option<String>,
+    /// What the first node's gate checked of a service's own deploy ([`Pin`]).
+    pub pin: Option<String>,
 }
 
 /// Set by the node that decided a request's access (roll-access's evaluator, for a grant): a
@@ -62,8 +64,16 @@ pub struct Acting(pub String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark(pub String);
 
+/// Set by roll-access's evaluator when it let a service's own deploy through on what it checked
+/// (`roll_auth::OWN_DEPLOY_HEADER`, docs/mcp.md "A service's own deploy"): a forward carries it
+/// signed, as [`Forwarded::pin`], and the owner's gate hands it to roll apps again. The owner
+/// takes it only from a verified hop: a client's header never reaches roll apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin(pub String);
+
 /// What a forward carries past this node: the client's address, the access decision, the grant
-/// roll acts for, roll's own caller's mark and whether it came through roll's MCP server.
+/// roll acts for, roll's own caller's mark, whether it came through roll's MCP server and the
+/// gate's pin of a service's own deploy.
 #[derive(Clone, Debug, Default)]
 struct Carry {
     client: Option<String>,
@@ -71,6 +81,7 @@ struct Carry {
     acting: Option<String>,
     mark: Option<String>,
     mcp: Option<String>,
+    pin: Option<String>,
 }
 
 impl Carry {
@@ -82,11 +93,12 @@ impl Carry {
         // Read from the request itself, whoever forwards it: a call through roll's MCP server
         // (a person's session's too) reaches the owner marked, on every product's forward.
         let mcp = roll_auth::mcp::hop_mark(ext).map(str::to_string).or_else(|| hop.and_then(|f| f.mcp.clone()));
-        Carry { client: client_from(ext), decided, acting, mark, mcp }
+        let pin = ext.get::<Pin>().map(|p| p.0.clone()).or_else(|| hop.and_then(|f| f.pin.clone()));
+        Carry { client: client_from(ext), decided, acting, mark, mcp, pin }
     }
 
     fn signed(&self) -> Carried<'_> {
-        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref(), mcp: self.mcp.as_deref() }
+        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref(), mcp: self.mcp.as_deref(), pin: self.pin.as_deref() }
     }
 
     /// Put back on a request, so that [`Carry::of`] it is this again.
@@ -672,6 +684,7 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
         acting: get(ACTING_HEADER).map(str::to_string),
         mark: get(MARK_HEADER).map(str::to_string),
         mcp: get(MCP_HEADER).map(str::to_string),
+        pin: get(PIN_HEADER).map(str::to_string),
     })
 }
 

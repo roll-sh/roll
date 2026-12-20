@@ -32,6 +32,9 @@ pub struct Products<'a> {
     pub storage: Option<Arc<s3_server::cluster::StorageNode>>,
 }
 
+/// How long the gate waits for storage's metadata owner to say whether a bucket is public.
+const PUBLIC_BUCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// roll packages, set once it's open.
 #[derive(Clone, Default)]
 pub struct PackagesSlot(pub Arc<std::sync::OnceLock<Arc<packages_control::Packages>>>);
@@ -107,13 +110,28 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
         }
+        // What a person may do with a repo themselves, as roll code decides their own request:
+        // read it (a repo roll apps builds from, `Access::acting_may` as them). roll code isn't a
+        // member product, so their session holds no rule for it. Nothing else is answered here.
+        let c = code.clone();
+        r.person_reach_fn("code", move |person, repo, action| {
+            let Some((owner, name)) = repo.split_once('/') else { return false };
+            action == roll_auth::scope::Action::Read && c.session_caller(person).is_ok_and(|caller| c.readable(&caller, owner, name).is_ok())
+        });
     }
     // The flow guard's (roll_access::flow): a write to a bucket anyone reads sends data out. Only
-    // the metadata's owner has the store; elsewhere it can't be checked, so it counts.
+    // the metadata's owner has the store, so another node asks it (one signed hop); an answer
+    // that doesn't come in time counts as public.
     if let Some(node) = p.storage {
-        r.by_fn("public-bucket", move |name: &str| match node.store() {
-            Some(store) => s3_server::anyone_reads(&store, name).filter(|p| *p).map(|_| format!("public bucket {name}")),
-            None => Some(format!("bucket {name}, which roll couldn't check on this node")),
+        r.check_fn("public-bucket", move |name: String| {
+            let node = node.clone();
+            Box::pin(async move {
+                match tokio::time::timeout(PUBLIC_BUCKET_WAIT, node.anyone_reads(&name)).await {
+                    Ok(Ok(public)) => public.filter(|p| *p).map(|_| format!("public bucket {name}")),
+                    Ok(Err(e)) => Some(format!("bucket {name}, which roll couldn't check ({e})")),
+                    Err(_) => Some(format!("bucket {name}, which roll couldn't check in time")),
+                }
+            })
         });
     }
     // A package by its full name (`{owner}` and the decoded `{name}`), lowercase; an unknown one
@@ -150,7 +168,35 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // about the service, in the projects on both sides (either side's admin).
         let a = apps.clone();
         r.in_projects_fn("apps-transfer", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.to_project.clone(), vec![t.to_project])));
-        r.in_projects_fn("apps-transfer-sides", move |tid: &str| apps.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        let a = apps.clone();
+        r.in_projects_fn("apps-transfer-sides", move |tid: &str| a.store.transfer(tid).ok().map(|t| (t.service, vec![t.from_project, t.to_project])));
+        // The flow guard's (roll_access::flow, "A service's own deploy"), and what a routine's
+        // standing approval answers: `<head sha> <live deployment>`, the pin roll apps checks
+        // again, for `<service>/<env>` when a deploy of the environment's own branch puts only
+        // what people put there live: roll apps says the environment qualifies (not a preview,
+        // production, approvals or tags; settings as what's live went live with), it follows its
+        // repo's default branch, and roll itself landed that head (a host's push isn't). Anything
+        // it can't read isn't. (A blocking thread: the gate resolves off the runtime.)
+        let code = p.code.cloned();
+        let rt = tokio::runtime::Handle::current();
+        r.by_fn("apps-own-deploy", move |key: &str| {
+            let (service, env) = key.split_once('/')?;
+            let code = code.as_ref()?;
+            let state = match rt.block_on(apps.own_deploy_state(service, env)) {
+                Ok(s) => s,
+                Err(why) => {
+                    tracing::debug!(service, env, why, "not a service's own deploy");
+                    return None;
+                }
+            };
+            match code.roll_landed_head(&state.repo, state.branch.as_deref()) {
+                Ok(sha) => Some(format!("{sha} {}", state.active)),
+                Err(why) => {
+                    tracing::debug!(service, env, why, "not a service's own deploy");
+                    None
+                }
+            }
+        });
     }
     r
 }

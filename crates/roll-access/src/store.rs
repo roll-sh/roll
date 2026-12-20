@@ -865,10 +865,8 @@ pub struct Store {
     pub(crate) db: Db,
     /// When each grant's use from each network was last written by this node ([`use_key`]).
     touched: std::sync::Mutex<std::collections::HashMap<String, i64>>,
-    /// The audit writer's queue ([`Store::queue_audit`]); its thread ends with the store.
-    audit_tx: std::sync::mpsc::SyncSender<AuditEvent>,
-    /// Rows queued and not yet written ([`Store::flush_audit`]).
-    audit_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The audit writer ([`Store::queue_audit`]); its thread ends with the store.
+    audit_writer: code_sql::batch::Batcher<AuditEvent>,
     /// What chains the audit log (crate::audit_chain), from `ROLL_SECRET_KEY`; without it rows
     /// aren't chained.
     pub(crate) audit_key: Option<crate::audit_chain::AuditKey>,
@@ -919,42 +917,6 @@ const PRUNE_BATCH: i64 = 5_000;
 /// ([`Store::audit`]): the request waits, and no row is dropped.
 const AUDIT_QUEUE: usize = 4_096;
 const AUDIT_BATCH: usize = 512;
-/// The writer's waits between tries at rows the database refused: from 100 ms, doubling, to 5 s
-/// (each try is a write, which code-sql itself retries for about 10 s on Postgres).
-const AUDIT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(100);
-const AUDIT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The audit writer: waits for a row, takes whatever else is queued, writes them together. No
-/// timer: a lone row is written at once, and rows batch by themselves under load. Rows the
-/// database refused (an outage, a failover) are kept and tried again with backoff, with what's
-/// queued meanwhile, for as long as it takes: never dropped.
-fn audit_writer(db: Db, key: Option<crate::audit_chain::AuditKey>, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<std::sync::atomic::AtomicUsize>) {
-    let mut batch: Vec<AuditEvent> = Vec::new();
-    let mut wait = AUDIT_RETRY_MIN;
-    loop {
-        if batch.is_empty() {
-            let Ok(first) = rx.recv() else { return };
-            batch.push(first);
-            wait = AUDIT_RETRY_MIN;
-        }
-        while batch.len() < AUDIT_BATCH {
-            match rx.try_recv() {
-                Ok(e) => batch.push(e),
-                Err(_) => break,
-            }
-        }
-        let failed = write_audit(&db, key.as_ref(), &batch);
-        pending.fetch_sub(batch.len() - failed.len(), std::sync::atomic::Ordering::SeqCst);
-        if failed.is_empty() {
-            batch.clear();
-            continue;
-        }
-        batch = batch.into_iter().enumerate().filter(|(i, _)| failed.contains(i)).map(|(_, e)| e).collect();
-        tracing::warn!(rows = batch.len(), wait_ms = wait.as_millis() as u64, "audit rows not written yet (the database refused them): kept, and tried again");
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(AUDIT_RETRY_MAX);
-    }
-}
 
 pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
@@ -1304,7 +1266,7 @@ pub fn parse_ip_allow(list: &[String]) -> Result<Vec<ipnet::IpNet>> {
         .collect()
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     match name.trim().chars().count() {
         // Agents read names (`roll://access/me`, approvals): one line of plain text.
         // Invisible characters too: a name reaches consent screens and agents' instructions.
@@ -1378,6 +1340,11 @@ impl Store {
         // (docs/permissions.md, "When a client changes").
         db.add_column("oauth_clients", "facts", "TEXT")?;
         db.add_column("grants", "client_facts", "TEXT")?;
+        // An unattended agent's grant (a bot's routine turn): its asks are parked (docs/permissions.md,
+        // "Parked asks"). Set only in process (`Store::set_parks`), never from a request.
+        db.add_column("grants", "parks", "INTEGER NOT NULL DEFAULT 0")?;
+        // A bot turn's routine's standing approvals (`flow::Standing`, JSON). In process only.
+        db.add_column("grants", "standing", "TEXT")?;
         // An access token a machine client asked to be read-only (`scope=read-only`): its grant's
         // rules narrowed to reading wherever the secret is looked up.
         db.add_column("grant_secrets", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1498,6 +1465,15 @@ impl Store {
         if !db.has_column("grants", "chain")? {
             db.add_column("grants", "chain", "TEXT")?;
         }
+        // A bot's turn's grant: the namespace of the turn's space (crate::turns, `space`).
+        if !db.has_column("grants", "space")? {
+            db.add_column("grants", "space", "TEXT")?;
+        }
+        // A bot's turn's grant: the grant that asked its turn, which it's never wider than
+        // (crate::turns, `asked_within`; read on every request).
+        if !db.has_column("grants", "asked_within")? {
+            db.add_column("grants", "asked_within", "TEXT")?;
+        }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_chain ON grants (chain) WHERE chain IS NOT NULL;")?;
         // Whether its person signed the client in themselves ([`Grant::consented`]). No default:
         // an OAuth grant without an answer is one [`Store::backfill_consented`] hasn't seen.
@@ -1535,15 +1511,14 @@ impl Store {
         // When each person was last cut off (`revoke_person`, kept a day): what products hold
         // open of theirs on any node ends if it was opened before (`Store::cut_offs_since`).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS person_cut_offs (user_id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;")?;
-        let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
-        let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         db.ensure_schema(crate::audit_chain::SCHEMA)?;
         crate::audit_chain::migrate(&db)?;
-        let pending = audit_pending.clone();
-        let key = audit_key.clone();
-        std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
+        // The audit writer (code_sql::batch): rows the database refuses are kept and tried again.
+        let (writer, key) = (db.clone(), audit_key.clone());
+        let audit_writer = code_sql::batch::Batcher::spawn("roll-access-audit", AUDIT_QUEUE, AUDIT_BATCH, move |rows| write_audit(&writer, key.as_ref(), rows))
+            .map_err(|e| Error::Internal(e.to_string()))?;
         db.ensure_schema(crate::spool::SCHEMA)?;
-        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key, spool: Default::default(), spool_home: Default::default() };
+        let store = Store { db, touched: Default::default(), audit_writer, audit_key, spool: Default::default(), spool_home: Default::default() };
         // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes
         // fill these in, and the rows replicate.
         if store.db.is_read_only() {
@@ -2245,6 +2220,34 @@ impl Store {
 
     // ── approvals ──
 
+    /// Whether a grant's asks are parked (docs/permissions.md, "Parked asks"): an unattended
+    /// agent's, which no one is watching when it asks.
+    pub fn parks(&self, grant: &str) -> Result<bool> {
+        Ok(self.db.read(|c| c.query_row("SELECT parks FROM grants WHERE id = ?", [grant], |r| r.get::<_, i64>(0)).optional())?.unwrap_or(0) != 0)
+    }
+
+    /// Mark a grant as an unattended agent's (in process only: roll code's bot turns, for a turn no
+    /// person waits on): its asks wait [`crate::flow::PARKED_WAIT_MS`] for their person, and an
+    /// approved one runs within [`crate::flow::PARKED_RUN_MS`].
+    pub fn set_parks(&self, grant: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE grants SET parks = 1 WHERE id = ?", [grant]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// A bot turn's grant's standing approvals (in process only: roll code, as it mints the grant
+    /// of a routine's turn; docs/code/bots.md §5.12).
+    pub fn set_standing(&self, grant: &str, standing: &[crate::flow::Standing]) -> Result<()> {
+        let v = serde_json::to_string(standing).unwrap_or_else(|_| "[]".into());
+        self.db.write(|c| c.execute("UPDATE grants SET standing = ? WHERE id = ?", params![v, grant]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// A grant's standing approvals ([`Store::set_standing`]); none for any other grant.
+    pub fn standing_of(&self, grant: &str) -> Result<Vec<crate::flow::Standing>> {
+        let v: Option<Option<String>> = self.db.read(|c| c.query_row("SELECT standing FROM grants WHERE id = ? AND revoked_at IS NULL", [grant], |r| r.get(0)).optional())?;
+        Ok(v.flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+    }
+
     pub fn ask(&self, a: Ask<'_>) -> Result<Approval> {
         let id = new_id("apr");
         self.db.write(|c| insert_approval(c, &id, &a, code_sql::now_ms()))?;
@@ -2456,10 +2459,13 @@ impl Store {
             }
             let proved = (!proved.is_empty()).then(|| serde_json::to_string(&proved).unwrap_or_default());
             if enough(&who) {
-                // An approved request may run within the next ten minutes, once.
+                // An approved request may run within the next ten minutes, once; a parked one (an
+                // unattended agent's) within the hour its carry-on needs to start.
+                let parks: i64 = c.query_row("SELECT parks FROM grants WHERE id = ?", [&grant_id], |r| r.get(0)).optional()?.unwrap_or(0);
+                let ttl = if parks != 0 { crate::flow::PARKED_RUN_MS } else { APPROVAL_TTL_MS };
                 c.execute(
                     "UPDATE approvals SET state = 'approved', decided_at = ?, decided_by = ?, approved_by = ?, fresh_factors = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ?",
-                    params![now, by, list, proved, now + APPROVAL_TTL_MS, id],
+                    params![now, by, list, proved, now + ttl, id],
                 )?;
                 if let Some((rule, for_ms, gated)) = grants {
                     let temp: Option<Option<String>> = c.query_row("SELECT temp_rules FROM grants WHERE id = ? AND revoked_at IS NULL", [&grant_id], |r| r.get(0)).optional()?;
@@ -2569,9 +2575,7 @@ impl Store {
         if write_audit(&self.db, self.audit_key.as_ref(), std::slice::from_ref(e)).is_empty() {
             return;
         }
-        self.audit_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.audit_tx.send(e.clone()).is_err() {
-            self.audit_pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if self.audit_writer.send(e.clone()).is_err() {
             tracing::error!(id = %e.id, "an audit row wasn't written: the store's writer is gone");
         }
     }
@@ -2590,27 +2594,13 @@ impl Store {
             self.spool_audit(&e);
             return None;
         }
-        self.audit_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        match self.audit_tx.try_send(e) {
-            Ok(()) => None,
-            Err(std::sync::mpsc::TrySendError::Full(e) | std::sync::mpsc::TrySendError::Disconnected(e)) => {
-                self.audit_pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                Some(e)
-            }
-        }
+        self.audit_writer.queue(e)
     }
 
     /// Wait (at most `max`) for the queued audit rows to be written: at shutdown, so a rolling
     /// restart keeps them. Whether they all were.
     pub fn flush_audit(&self, max: std::time::Duration) -> bool {
-        let until = std::time::Instant::now() + max;
-        while self.audit_pending.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            if std::time::Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        true
+        self.audit_writer.flush(max)
     }
 
     pub fn audit_log(&self, q: &AuditQuery) -> Result<Vec<AuditEvent>> {

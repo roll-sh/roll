@@ -1633,6 +1633,34 @@ was to audit every grant.
   guardrails is still made: rules say what a token may ask for, guardrails what nobody gets, and a
   guardrail removed later shouldn't need every token made again.
 
+### A bot's turn's grant
+
+A roll code bot's turn reaches roll's platform with a grant of its own (docs/code/bots.md §5.14,
+`crates/roll-access/src/turns.rs`): roll code mints it as the turn starts (`Access::mint_turn`),
+its person's own (`user`), so the gate holds it within their session now as it does any person's
+token, and within the grant that asked the turn (`asked_within`: a person's token or connection,
+`rlt_`/`rlo_`): that grant, read as it is on every request, decides each request too and the weaker
+wins, one that ended refuses (`Store::asked_within`), so a turn is never wider than what asked it
+(an admin's narrow token gets no operator's reach through its turn). A turn asked in person or by
+the operator has none; one asked with a roll code token (`rlc_`) gets no grant at all. It's a
+workload grant (out of the token list, the checkup and the caps, making no token,
+asking for no access, changed only narrowed by roll code: `Store::narrow_turn`), it meets the
+policy as any grant, and its secret has the MCP audience: it works through `/v1/mcp` only, never on
+the API directly. While its `untrusted` mark is live, the flow guard holds every change it asks for
+(`turns::FLOW_ACTS`: write, deploy, admin, delete) whatever the policy's `flow_guard_acts`, and making
+an org always asks its person (`turns::ASKS`). Its answers never hold a credential, whatever it may reveal: the gate replaces every credential
+field the catalogue names with `"<held by roll: use apps_link>"` (`redact::HELD`), so a bot reaches
+a credential only by lending it to a service (`reveal` on a link). It also records its turn's space (a workspace
+namespace, `grants.space`): a change it'd make outside it asks, its summary starting `other space
+(<namespace>): ` (`Access::turn_crossing`). Its secret goes when the turn ends
+(`Store::retire_turn`); the grant itself stays, unusable, while a person's approval of it still
+waits, and the same person's next turn in that conversation takes those approvals over
+(`Store::rebind_turn`, never another person's grant's). roll code hears of grants through `turns::GrantEvents`: an approval made
+(a card in the bot's chat), decided (the card follows), a create's new resource (a receipt), a flow
+guard mark (the turn's roll code token marked the same). A refusal of a person's token on a product
+that isn't open to members names the product (`"storage isn't open to members on this roll yet … An
+admin of this roll can do this for you"`, `product` in the body), so an agent can pass it on.
+
 ## Grants outside a request
 
 A product that acts later on a grant's behalf (secrets' syncs push with their creator's access)
@@ -1738,7 +1766,8 @@ type Approval = {
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
   data out (including a request whose text lands somewhere anyone reads: a catalogue row's `lands`,
   such as a bot session on a public repo's issue, a public bot's role, a status page's incident,
-  a notification's recipients, an object in a public bucket or a preview's change on a public
+  a notification's recipients, an object in a public bucket, a presigned GET link, an
+  environment's own snippets or error and maintenance pages, or a preview's change on a public
   repo; one whose body makes a repo, a bot or a bucket public, `publishes`; and a write to a repo
   that's public or whose writes leave roll), from a token that read outside text and private data in the last hour, or that needs
   one of the policy's `flow_guard_acts` (`delete` by default), from a token that read outside text
@@ -1817,6 +1846,25 @@ what a person said yes to.
   the wrong address, a revoked or idle token, and moving a resource between projects.
 - `tools/list` shows such a token every tool of the products that are on.
 - Only a token that asks may make one that does.
+
+### Parked asks
+
+An unattended agent's ask (a bot's routine turn, with no one watching: docs/code/bots.md §5.12)
+waits longer than a person's. Its person is asleep, not ignoring it. Its grant parks
+(`grants.parks`). Only roll sets it, in process, when it mints a turn's grant
+(`Store::set_parks`); no request or token body can.
+
+- **It waits a day** (`flow::PARKED_WAIT_MS`), not the default 10 minutes: a nightly routine's
+  ask is answered the next working day, and it never outlives the routine's next nightly run,
+  which asks again with what it reads then. A shorter wait the admin set still decides: an
+  approval rule covering the request with its own `wait_minutes` (`Policy::covering_wait_ms`), or
+  the policy's `approval_wait_minutes`. An admin who said an ask lapses in 5 minutes meant it.
+- **Once approved, it runs within an hour** (`flow::PARKED_RUN_MS`), not 10 minutes. The agent
+  isn't waiting on the call: roll queues a carry-on turn in the same write that answers the card,
+  and it usually starts within seconds. The hour covers a home briefly offline, or a turn of the
+  same plan ahead of it. Past that the yes is stale, and the call asks again.
+- Everything else is an approval like any other: the same request hash, the same one use, the
+  same audit. Denied is denied.
 
 ### Remembered approvals
 
@@ -2569,6 +2617,14 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   each repo as the gate's filter of the answer would: the token's rules and the policy's
   guardrails. A product that checks another product's resource for a token asks the gate
   (`Access::acting_may`), never the session's grant.
+- A request that hands a member product another product's resource (the roll code repo a roll
+  apps service builds from) is decided for a person by what they may do with it themselves:
+  `Access::acting_may` as them on that product's read route, which for a person's session is the
+  product's own answer about them (roll code's read check, registered with
+  `Resolvers::person_reach`). Their session's rules never decide it (they hold none for roll code).
+  A person's token needs both its own rules and that answer, so a token reading roll code on `*`
+  still lends only the repos its person reads. A repo they can't read is a 404, as roll code
+  answers it.
 - They see and manage only their own tokens, connections, approvals and audit rows, and **they
   decide their own token's approvals** (a token never decides one). The operator sees everyone's.
 - A token or connection made from an admin's session is that admin's too: it acts as the operator
