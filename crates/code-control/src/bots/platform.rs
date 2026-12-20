@@ -371,9 +371,8 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
         "## roll's platform\n\nBeside roll code, the `platform` MCP server is roll's platform, within {who}'s rights now: make and change projects and resources \
          (databases, Redis, storage, services and the rest). This roll runs: {products}. Anything else isn't on here: say so rather than look for it. {projects} {home}\n\n\
          Making and changing things runs at once. Deleting, administering, deploying to production or a protected environment, and showing or handing out a \
-         credential ask {who} first: the call answers `approval_pending`, and {who} gets a card in this chat. If they're waiting on you, wait with \
-         `access_wait_approval` and call the tool again with its `approval`; if no one is, say in your report what waits on their yes and stop there. A card \
-         is pending, not done: report it so, and never ask for a second yes. A refusal (`not allowed`, a product that isn't open to members) is final for this \
+         credential ask {who} first: the call answers `approval_pending` at once, and {who} gets a card in this chat. Park that step and go on with the \
+         rest, as \"Steps that wait on a yes\" says. A refusal (`not allowed`, a product that isn't open to members) is final for this \
          turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
          words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.{connections}",
         products = plan.products.join(", "),
@@ -735,7 +734,7 @@ impl Code {
             // A turn that ended on the card carries on once it's approved, as a yes here does
             // (§5.12); a no says so on its routine.
             if let (Some(card), Some(bot)) = (&card, &bot) {
-                kept.extend(super::unattended::answered(c, self, p, bot, card, state, &by)?);
+                kept.extend(super::parked::answered(c, self, p, bot, card, state, &by)?);
             }
             Ok(kept)
         });

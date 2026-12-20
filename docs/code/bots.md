@@ -1381,8 +1381,10 @@ staging" has to finish without anyone there. Five things make that work.
   (`routine.confirm`). Otherwise the words it read would run every night once the mark's hour
   was over. Run now on it is 409 `schedule_off`.
 - **Parked asks.** A call that asks during a turn no one waits on (a routine's, a goal's, a
-  teammate's message) doesn't die. The turn's grant parks (roll-access `Store::set_parks`, set when
-  it's minted for an unattended turn), so its approval waits `PARKED_WAIT_MS` = 24 h for the
+  teammate's message) doesn't die. Since 2026-12-20 a chat turn its person waits on parks the same
+  way (§5.14, "Parked steps", which says what's common to both); this is the routine's side. The
+  turn's grant parks (roll-access `Store::set_parks`, set on every turn's grant as it's minted),
+  so its approval waits `PARKED_WAIT_MS` = 24 h for the
   person, not the policy's 10 minutes (an approval rule's own shorter wait still wins). Once
   approved, it runs within `PARKED_RUN_MS` = 1 h, not 10 minutes (docs/permissions.md, "Parked
   asks").
@@ -1394,6 +1396,7 @@ staging" has to finish without anyone there. Five things make that work.
      ends right after asking still parks.
   2. In the write that ends the turn (its report, or its run ending without one), with such a
      card open, it ends `done` with reason `parked`, and its reply is "Waiting on @ana: <what>."
+     (every open card's, `; ` between them)
      The decision is made in that same write, so it can't race the card. The report goes to the
      chat's latest Slack or Discord thread (`chat_bot_threads`) when it has one, as a chat-asked
      turn's report does. The turn holds nothing while it waits: no run, no plan slot, no budget
@@ -1609,8 +1612,9 @@ bot. The prompt names them (`linear__…` on the `platform` server), never a tok
 and new ones (`"*"`), unless the setting names some: then only those, and no new project.
 A routine's turn gets its routine's standing approvals (§5.12, `unattended::standing_for_turn`,
 checked again as the grant is made, still within the person) on the grant itself
-(`Platform::set_standing`), never as rules, so the narrowing after outside text leaves them be. An
-unattended turn's grant parks (`Store::set_parks`, docs/permissions.md "Parked asks").
+(`Platform::set_standing`), never as rules, so the narrowing after outside text leaves them be.
+Every turn's grant parks (`Store::set_parks`, docs/permissions.md "Parked asks"; "Parked steps"
+below).
 
 **Its space** (§4.5, `bots::place`). A turn works in one space, its person's own or an org's, and
 its grant is held to it: it records the space's workspace namespace (a person's `usr_…`, an org's
@@ -1681,7 +1685,7 @@ two-person rules see who it was. So:
 
 - Approved while the call still waits, it runs at once, as the grant within the person.
 - Approved after, the bot sends it again with `approval` and it runs once.
-- When the turn ended first (an unattended one reports that it waits and stops), the session's next
+- When the turn ended first (it parked the step and went on, "Parked steps" below), the session's next
   turn of the same person takes over the approvals still waiting or just approved of that person's
   earlier grants in the session (`Store::rebind_turn`, which refuses another person's grant whatever
   it's asked), so the call sent again in that turn runs. The routines thread's parked asks queue
@@ -1690,10 +1694,41 @@ two-person rules see who it was. So:
 - Decided anywhere else (the approvals page, chat, `roll mcp approve`), the card follows at once
   (`GrantEvents::decided` → `Code::platform_decided`), answered as that person decided.
 
-No turn starts from the card itself. Cards and receipts are the session's records: they reach the
+No turn starts from the card itself while its turn runs. Cards and receipts are the session's records: they reach the
 dashboard live on the owner's agents stream (`bot_session` and `bot_request`, newest `seq` wins),
 never on the lossy broadcast channel. What a resource does after it's made (placed on its canvas,
 creating → ready) is the workspace's and its product's, on their own live paths.
+
+**Parked steps** (the user's request, 2026-12-20: bots finish jobs without them;
+`bots/parked.rs`). A step that needs the person's yes never stops the rest of the turn: a call on
+the platform that asks (a crossing between spaces too), and a change to bots that waits for them
+(§4.4). The person's yes is still what makes it happen; only the waiting moves.
+
+1. **The bot parks it and goes on.** The asking call answers `approval_pending` at once (a turn's
+   grant parks, and a parking grant's call isn't held: docs/permissions.md, "Parked asks"). The
+   prompt's "Steps that wait on a yes" says to go on with every step that doesn't depend on it,
+   and, when nothing else is left and the person is waiting in the chat, to check each card once
+   with `access_wait_approval`, so they can still answer inline while they watch. A yes then is sent
+   again with its `approval` in the same turn.
+2. **One report.** The turn ends with one message: what it did, what waits on the yes (each card by
+   what it asks, linked by its approval's `url`), and what it'll do once they answer. In the write
+   that ends it, every card of it still open (`data.for` `platform` or `manage`) is marked
+   `parked` and the turn ends `done`, reason `parked`, "Waiting on @ana: <what>; <what>." The cards
+   are the existing cards, still open in the chat and in Needs you; under the report, the chat
+   links each ("Waits on your yes: …"). An attended turn parks only in a chat: on a change or an
+   issue, the person's next mention goes on, as before.
+3. **A yes wakes it.** Each card's yes queues one carry-on (`resume:<card>`, origin `carry_on`) in
+   the chat with its `bot_inbox` row, in the write that answers the card (a manage card: in the
+   write after roll made the change as the person, only when that worked), or in the one that
+   follows a decision made elsewhere. It continues the parked turn's conversation, carries its
+   flow marks and its person and grant (`carries`), and is attended exactly when the parked turn
+   was. Its words are roll's: the platform call again with its approval, or "roll made that change
+   as them. Finish what depended on it, then report." Its prompt says why it runs ("a step parked on
+   a person's yes, and the yes came"). It reports once more. A no runs nothing; a card past its
+   deadline expires, and the carry-on never comes.
+4. **Nothing else moves.** What asks today still asks; standing approvals cover what they did
+   (§5.12); a turn holding outside text gets no new rights (the carry-on carries its marks); grants
+   are looked up on every request; the carry-on acts within the person's rights then.
 
 **Receipts.** A create route a turn's grant called that answers its new resource's id is a receipt
 on the turn (`GrantEvents::created` → `Code::platform_created`): `Turn.actions` row

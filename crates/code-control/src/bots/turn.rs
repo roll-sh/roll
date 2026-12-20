@@ -143,6 +143,8 @@ pub(crate) struct TurnRow {
     pub credential: Option<String>,
     /// The request that started this turn, if it was queued as an answer.
     answer_to: Option<String>,
+    /// A carry-on a person's yes to a parked card queued (`resume:<card>`, §5.14 "Parked steps").
+    pub resumes: bool,
 }
 
 /// A session's row, as the steps read it.
@@ -182,6 +184,7 @@ fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
         choice: r.get(17)?,
         credential: r.get(18)?,
         answer_to: r.get::<_, String>(19)?.strip_prefix("answer:").map(str::to_owned),
+        resumes: r.get::<_, String>(19)?.starts_with("resume:"),
     })
 }
 
@@ -720,10 +723,10 @@ impl Code {
     /// closed after [`FAILS_CLOSE`] failures in a row. Nothing when it has ended already.
     pub(crate) fn end_turn(&self, turn: &str, end: End) -> Result<()> {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
-        // An unattended turn's platform asks (§5.12, "Parked asks"): each has its card, and what
+        // The turn's platform asks (§5.14, "Parked steps"): each has its card, and what
         // roll-access says of each, read before the write that decides whether it parks.
-        let unattended = !t.attended && matches!(end.state, "done" | "failed");
-        let asks = if unattended { super::unattended::asks_at_end(self, &t.id) } else { Default::default() };
+        let parks = matches!(end.state, "done" | "failed");
+        let asks = if parks { super::parked::asks_at_end(self, &t.id) } else { Default::default() };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
         // The agents it started outlive it in its record (§5.13), as private as the turn.
@@ -737,12 +740,12 @@ impl Code {
             if ENDED.contains(&state.as_str()) {
                 return Ok(None);
             }
-            // An unattended turn that leaves an ask open parks on it, decided in this write: its
-            // yes carries the turn on, so it ends waiting, not failed. A yes it got while it ran
-            // and never used carries it on now.
-            let (parked, resumed) = if unattended { super::unattended::parks_on(c, self, &mut promised, &bot, &t.id, &asks)? } else { (None, vec![]) };
+            // A turn that leaves cards open parks on them, decided in this write: a yes carries
+            // the turn on, so it ends waiting, not failed. A yes it got while it ran and never
+            // used carries it on now.
+            let (parked, resumed) = if parks { super::parked::parks_on(c, self, &mut promised, &bot, &t.id, &asks)? } else { (None, vec![]) };
             let (state, reason, reason_text, tracking) = match &parked {
-                Some((_, text)) => ("done", Some(super::unattended::PARKED.to_string()), Some(text.clone()), text.clone()),
+                Some(text) => ("done", Some(super::parked::PARKED.to_string()), Some(text.clone()), text.clone()),
                 None => (end.state, end.reason.clone(), end.reason_text.clone(), end.tracking.clone()),
             };
             c.execute(
@@ -1384,6 +1387,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         // A carry-on's words are roll's own, and so is the turn that brings a bot its answers.
         message_untrusted: !t.attended && !maker_says && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
         origin: &t.origin,
+        resumed: t.resumes,
         relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };
     let (prompt, loaded, held) = super::prompt::build(code, &ask).await.map_err(retry)?;

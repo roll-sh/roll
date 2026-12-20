@@ -1851,11 +1851,15 @@ what a person said yes to.
 
 ### Parked asks
 
-An unattended agent's ask (a bot's routine turn, with no one watching: docs/code/bots.md §5.12)
-waits longer than a person's. Its person is asleep, not ignoring it. Its grant parks
-(`grants.parks`). Only roll sets it, in process, when it mints a turn's grant
+A bot's ask (any bot turn's: a routine's with no one watching, docs/code/bots.md §5.12, or a
+chat's whose person may have walked away, §5.14 "Parked steps") waits longer than a person's, and
+doesn't hold the call. The bot parks that step and goes on; its person may be asleep, not ignoring
+it. Its grant parks (`grants.parks`). Only roll sets it, in process, when it mints a turn's grant
 (`Store::set_parks`); no request or token body can.
 
+- **The call isn't held.** It answers `approval_pending` at once instead of waiting
+  `approval_wait` (55 s) for a decision. A bot that has nothing else left and a person watching
+  waits with `access_wait_approval` (`GET /v1/access/approvals/{id}?wait=`), which is unchanged.
 - **It waits a day** (`flow::PARKED_WAIT_MS`), not the default 10 minutes: a nightly routine's
   ask is answered the next working day, and it never outlives the routine's next nightly run,
   which asks again with what it reads then. A shorter wait the admin set still decides: an

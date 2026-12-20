@@ -775,10 +775,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             }
         }
         if cur.kind == "approval"
-            && purpose == super::unattended::PLATFORM
+            && purpose == super::parked::PLATFORM
             && let Some(state) = &platform_state
         {
-            kept.extend(super::unattended::answered(c, &code, &mut promised, &bot, &cur, state, &me)?);
+            kept.extend(super::parked::answered(c, &code, &mut promised, &bot, &cur, state, &me)?);
         }
         // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
@@ -786,11 +786,19 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
     })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
-    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::unattended::PLATFORM);
+    let platform_turn = r.turn.clone().filter(|_| r.payload["data"]["for"] == super::parked::PLATFORM);
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
         super::manage::approved(&code, &caller, &r.payload["data"]).await?;
+        // Made: a turn that ended parked on it carries on (§5.14, "Parked steps").
+        // The change is made either way: a carry-on that couldn't be queued is logged, not the
+        // person's error.
+        if let Some(card) = by_id(&code, &id)?
+            && let Err(e) = code.in_write(|c, p| super::parked::answered(c, &code, p, &bot, &card, "approved", &me))
+        {
+            tracing::warn!(error = %e, request = %id, "a parked turn's carry-on after a change to bots");
+        }
     }
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == "profile_confirm" {
         super::profile::push(&code, r.for_user.as_deref().unwrap_or(&me));

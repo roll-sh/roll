@@ -23,6 +23,7 @@ pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod manage;
 pub(crate) mod memory;
+pub(crate) mod parked;
 pub(crate) mod platform;
 pub(crate) mod place;
 pub(crate) mod pool;
