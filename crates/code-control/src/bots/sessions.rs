@@ -302,8 +302,12 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         list.push(steer);
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
-    // The running turn reads these words now: its token takes the sender's marks.
+    // The running turn reads these words now: its token takes the sender's marks, and outside
+    // text among them holds the turn for good (`bot_turns.untrusted`), whatever full access says.
     crate::mcp_flow::hand_marks(c, &turn)?;
+    if crate::mcp_flow::handed_untrusted().is_some() {
+        c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn.as_str()])?;
+    }
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",

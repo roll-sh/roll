@@ -2571,8 +2571,12 @@ stops to ask before a command. The switch (`Config::bots_full_access`) decides o
 barrier runs wherever the database says a turn may (`bots::lower::active`: the switch on, or a
 running turn with `full_on` and no `lowered_at`), whatever the switch, so a rolling deploy, a
 rollback or a restart that loses the setting leaves no running full-access turn unprotected. A
-node that starts with it off sends `bot.lower` to every such turn (`Code::start_bot_guards`, again
-every 30 seconds until none is left). With it off and no such turn, every path is as it was before
+node that starts with it off sends `bot.lower` to every such turn once (`Code::start_bot_guards`;
+one whose daemon doesn't answer stays guarded, its outside text waiting for its lowering). A node
+that starts with it off keeps when it first did (`code_migrations`: `bots_full_access_seen_off`);
+on again, every turn that started since holds outside text for good (what it read while off
+wasn't all kept), and a chat going on from one says once that a fresh one runs in full access
+(`bots::lower::switch_seen`). With it off and no such turn, every path is as it was before
 any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
 threads and forks, the home's move, the registry's refusal, roll's words for a turn's failures)
 runs (`bots::lower::active`, roll-access's `GrantEvents::lowering`). The daemon doesn't know the switch: what it does new (a lower mode reaching a
@@ -2652,10 +2656,12 @@ it's off. What follows is what holds when it's on:
   knows the thread. Only a token's shape that can be a turn's (`rlc_…`) is looked up; git's
   requests are admitted first. An error a tool answers marks a grant only when it can carry
   someone else's words (a product's, an upstream's), never one roll made itself.
-- **The lasting mark.** Every answer that brings outside text marks its turn for good
+- **The lasting mark.** Every answer known to bring outside text marks its turn for good
   (`bot_turns.untrusted`), with full access on or off and whether or not the turn may run in it:
-  roll's MCP server's grant mark writes it before the answer goes out, and roll code's flow guard
-  with the token's hour-long mark. So a later command can't raise a thread of it
+  roll's MCP server's grant mark writes it before the answer goes out, roll code's flow guard with
+  the token's hour-long mark, a message handed in by a sender that read outside text (a new turn's
+  start, a steer), and words or an answer from one into the turn's threads. The barrier's own
+  deny-by-route marks only a turn it lowers (a turn's own profile write is a route too). So a later command can't raise a thread of it
   (`bots::lower::may_raise`), whatever raced the barrier. The first time a node starts with full
   access on (`code_migrations`: `bots_full_access_on`), every turn that had started is marked, so a
   chat from before goes on asking before commands; its next turn says so once
@@ -2679,10 +2685,22 @@ it's off. What follows is what holds when it's on:
   of the old turn; no session takes its place before the provider that ran it says so, and what
   its turn used so far is counted before a new one starts. A session with no run on it (an agent of it may still run, OpenCode's on its shared
   server) stops the same way. What it
-  compares is the live session's mode, never the stored one, so a replay checks again. On a
-  two-user daemon it then ends every process of the agent's user that started before the
-  lowering began (`user::kill_started_before`: a `setsid` or `nohup` watcher, a subagent), so
-  nothing the turn started in full access outlives it; the sessions it just started are newer. From then
+  compares is the live session's mode, never the stored one, so a replay checks again.
+- **Trust is the sandbox's.** On a two-user daemon every turn of the bot runs as the one agent
+  user, so a file one turn wrote is a file another may run. One turn's `bot.lower` lowers every bot
+  turn there together, and roll records them all lowered and holding outside text, each chat
+  saying so once ("another turn on its sandbox read outside text: commands ask from now on").
+  Every live session of them starts again, and then every process of the agent's user that
+  started before the lowering began ends (`user::kill_started_before`: a `setsid` or `nohup`
+  watcher, a subagent), people's terminals left be; so nothing a turn started in full access
+  outlives it. A person's own thread running on the bot's sandbox then ends too. A repeat that
+  finds nothing raised (every turn lowered, no thread above `auto_edit`) ends nothing. A process
+  it can't end (anything but one that already ended) or `/proc` it can't read is an error: no Ok.
+  Accepted: an untrusted turn of the bot, asking before commands, can still write files there that
+  a trusted turn later runs without asking (each bot session's `TMPDIR` is a folder of its thread's
+  own under the agent's home, so nothing is handed over through a shared `/tmp` by default); a
+  trusted turn's full access ends at the first lowering on the sandbox.
+- From then
   on any thread of the turn, or a thread once lowered whichever turn goes on in it, starts,
   resumes and forks at `auto_edit` at most (every session start caps it), and raising one is
   refused; a fork takes the stricter of its source's mode and the caller's most (`thread.fork`'s
@@ -2692,9 +2710,12 @@ it's off. What follows is what holds when it's on:
 - **Only a daemon that lowers a running thread** gets `full_access` (hello's `bot.lower`, with
   `bot.runtime_mode`; "An older home"). On an older one the turn
   starts in `auto_edit`, and its own sandbox moves to the current image first.
-- **What the agent fetches itself isn't seen.** In `full_access` the providers' own web tools are
-  off (Claude Code's `WebFetch` and `WebSearch` disallowed, Codex's web search disabled): a bot that
-  needs the web goes through roll's tools, which lower first. Outside text the agent reads in a
+- **What the agent fetches itself isn't seen.** A bot's sessions, in any mode (a running one can be
+  raised in place), have none of the providers' own web tools (Claude Code's `WebFetch` and
+  `WebSearch` disallowed, Codex's web search disabled, an ACP agent's `fetch` declined): a bot that
+  needs the web goes through roll's tools, which lower first. So only those two providers run a
+  turn in `full_access` (`ProviderId::turns_web_off`, asked by the relay for `bot.start` and a new
+  thread, and by the daemon for every session it starts); any other stays at `auto_edit`. Outside text the agent reads in a
   shell (`curl`, `gh`) sets no mark, so nothing lowers the turn: that stays a limit of
   `full_access` on its own sandbox, and why only a turn whose words are its person's gets it.
 - roll decides it from its own records, never from what a daemon says
@@ -2713,7 +2734,8 @@ it's off. What follows is what holds when it's on:
   merely has its name or was made about then. A home sandbox from before roll
   kept that record is never guessed at, and its own sandbox whose daemon doesn't name `isolated`
   (one user) isn't full access's either, where a sandbox made now would be two users
-  (`SandboxBackend::two_users`; elsewhere it stays, at `auto_edit`): the bot's next turn makes it a new sandbox of its own,
+  (`SandboxBackend::two_users`; elsewhere it stays, at `auto_edit`), nor is another one-user
+  sandbox of its own it could go back to: the bot's next turn makes it a new sandbox of its own,
   moves its home there and leaves the old one as it was, and its chat says once that it moved and
   the old one can be deleted (`home.moved`); a bot on a plan (`inherit`, `owner_plan`,
   `asker_plan`) is told there too that its sign-in stayed on the old sandbox: sign in once in the

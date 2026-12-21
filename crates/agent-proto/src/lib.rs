@@ -107,6 +107,13 @@ impl ProviderId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Whether the daemon can turn this provider's own web tools off for a session (Claude Code's
+    /// WebFetch and WebSearch, Codex's web search): only these run a bot's turn in `full_access`
+    /// (docs/code/bots.md, "Its own sandbox"), so what it reads from the web goes through roll's
+    /// tools, which lower it first.
+    pub fn turns_web_off(&self) -> bool {
+        matches!(self.0.as_str(), "claude" | "codex")
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

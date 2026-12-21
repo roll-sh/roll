@@ -661,6 +661,12 @@ pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, un
             }
         }
         m.merge(&Marks { untrusted: untrusted.map(|w| (now, w.to_string())), private: private.map(|w| (now, w.to_string())) });
+        // Outside text it starts with holds it for good (`bot_turns.untrusted`), not only for its
+        // token's hour: nothing raises it later (`bots::lower::may_raise`), and a turn going on from
+        // it inherits it, full access on or off.
+        if m.untrusted.is_some() {
+            c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])?;
+        }
         m.clone().live(now).add_to(c, Table::Token, &hash)?;
         Ok::<_, crate::Error>(())
     })

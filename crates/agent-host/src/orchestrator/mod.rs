@@ -81,6 +81,9 @@ pub struct Host {
     /// One pull at a time (`projects.rs`).
     pulling: AsyncMutex<()>,
     terminals: std::sync::Mutex<HashMap<TerminalId, Arc<terminals::LiveTerminal>>>,
+    /// One turn's `bot.lower` lowers every bot turn here (`lower.rs`): agents run as a user of
+    /// their own, the same for every turn (a bot's own sandbox).
+    sandbox_wide: std::sync::atomic::AtomicBool,
     /// roll's orchestrator MCP server, given to every provider session.
     pub(crate) mcp: crate::mcp::Server,
     /// Delegated tasks in flight (`tasks.rs`).
@@ -407,6 +410,7 @@ impl Host {
             projects: AsyncMutex::new(()),
             pulling: AsyncMutex::new(()),
             terminals: std::sync::Mutex::new(HashMap::new()),
+            sandbox_wide: std::sync::atomic::AtomicBool::new(crate::user::agent().is_some()),
             mcp,
             tasks,
             settings: std::sync::Mutex::new(settings),

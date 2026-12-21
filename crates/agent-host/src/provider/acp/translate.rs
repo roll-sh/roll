@@ -155,6 +155,9 @@ pub struct Translator {
     cursor: cursor::State,
     /// History replayed by `session/load`: content is dropped, settings are kept.
     pub loading: bool,
+    /// A roll bot's session (`SessionConfig::no_web`): a `fetch` the agent asks to make is declined,
+    /// never asked of anyone.
+    pub no_web: bool,
 }
 
 impl Translator {
@@ -180,6 +183,7 @@ impl Translator {
             reads: antigravity::Reads::default(),
             cursor: cursor::State::default(),
             loading: false,
+            no_web: false,
         };
         if let Some(config) = setup.config {
             tr.set_config(config);
@@ -880,6 +884,15 @@ impl Translator {
         if locations.is_empty() {
             locations.extend(input_paths(tracked.raw_input.as_ref().unwrap_or(&call["rawInput"])));
         }
+        // A bot's session reads the web only through roll's tools.
+        if self.no_web && kind_name == "fetch" {
+            let result = match pick(&options, "reject_once").or_else(|| pick(&options, "reject_always")) {
+                Some(o) => json!({ "outcome": { "outcome": "selected", "optionId": o } }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            };
+            out.push(Action::Reply { id: rpc_id, result });
+            return;
+        }
         match policy::disposition(self.runtime, kind, &locations, &self.cwd) {
             Disposition::Allow => {
                 // Prefer allow-once: allow-always can outlive the session (T3).
@@ -1423,6 +1436,23 @@ mod tests {
         let (rpc, result) = tr.reply("10", &Response::Decision { decision: Decision::AcceptForSession, message: None }).unwrap();
         assert_eq!((rpc, result), (json!(10), json!({ "outcome": { "outcome": "selected", "optionId": "always" } })));
         assert!(tr.reply("10", &Response::Decision { decision: Decision::Accept, message: None }).is_err());
+    }
+
+    /// A roll bot's session (`no_web`) declines the agent's web fetch itself, in any mode; a
+    /// person's asks as ever.
+    #[test]
+    fn a_bots_session_declines_a_web_fetch() {
+        let request = json!({ "sessionId": "s", "toolCall": { "toolCallId": "t", "title": "Fetch https://x", "kind": "fetch" },
+            "options": [{ "optionId": "yes", "kind": "allow_once", "name": "Yes" }, { "optionId": "no", "kind": "reject_once", "name": "No" }] });
+        let mut tr = translator(RuntimeMode::FullAccess);
+        tr.no_web = true;
+        tr.start_turn(1);
+        let actions = tr.on_request(json!(9), "session/request_permission", &request);
+        assert!(actions.contains(&Action::Reply { id: json!(9), result: json!({ "outcome": { "outcome": "selected", "optionId": "no" } }) }), "{actions:?}");
+        let mut person = translator(RuntimeMode::AutoEdit);
+        person.start_turn(1);
+        let ev = events(person.on_request(json!(10), "session/request_permission", &request));
+        assert!(matches!(ev.last(), Some(ProviderEvent::Request { .. })), "{ev:?}");
     }
 
     #[test]

@@ -373,4 +373,7 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
     let everything = format!("{:?} {:?} {:?}", cfg.env, cfg.args, kid.config.env);
     assert!(!everything.contains("sk-machine-KEY") && !everything.contains("api.example.com"), "the machine's endpoint reached a bot's agent");
     assert!(kid.config.mcp.is_empty());
+    // A bot's sessions, its agent's too, have none of the provider's web tools, whatever their mode
+    // (this turn's is auto_edit; a running session can be raised in place).
+    assert!(session.config.no_web && kid.config.no_web, "a bot's session with the provider's web tools");
 }

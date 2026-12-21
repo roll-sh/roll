@@ -160,6 +160,12 @@ pub struct ActAsPerson(pub Arc<str>);
 #[derive(Clone, Copy, Debug)]
 pub struct AgentCall;
 
+/// Whether the request's grant is a bot's turn's (roll-access's `turns::is_turn`), as rolld's gate
+/// read it with the grant: a product asks this rather than reading the grant again. Absent (a
+/// grant that didn't come through the gate): unknown.
+#[derive(Clone, Copy, Debug)]
+pub struct TurnGrant(pub bool);
+
 impl ActAsPerson {
     /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,
     /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's

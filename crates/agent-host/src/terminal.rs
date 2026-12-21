@@ -181,6 +181,11 @@ impl Pty {
         }
     }
 
+    /// The process group the terminal's child leads (it called setsid).
+    pub fn group(&self) -> i32 {
+        self.pid
+    }
+
     pub fn clone_handle(&self) -> Pty {
         Pty { master: self.master.clone(), pid: self.pid }
     }

@@ -1643,6 +1643,111 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     assert!(public["home"]["kind"] == "sandbox" && public["home"].get("id").is_none());
 }
 
+/// Outside text handed in with a message (the sender's grant read it) holds the turn it starts for
+/// good, not only for its token's hour: an hour on, its thread isn't raised to full access, and the
+/// chat's next turn, which goes on from it, doesn't run in full access either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outside_text_handed_in_with_a_message_holds_the_turn_for_good() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.bots_full_access = true;
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let (chat, first) = w.say("ana", "What's in web?", "first").await;
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let home = Home::link(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
+    let mode_of = |c: &(String, Command)| match &c.1 {
+        Command::BotStart { runtime_mode, .. } => *runtime_mode,
+        c => panic!("not a bot.start: {c:?}"),
+    };
+    let start = home.nth("bot.start", 1).await;
+    assert_eq!(mode_of(&start), Some(RuntimeMode::FullAccess), "a trusted turn");
+    let (_, _, _, _, token) = started(&start);
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "A README." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
+
+    // Ana's MCP client read an outsider's issue, and sends her words through it.
+    let grant = roll_auth::Grant { id: "tok_ana".into(), name: "her client".into(), kind: roll_auth::GrantKind::Token, scope: Default::default(), user: Some("usr_ana".into()), ask_otherwise: false, consented: false };
+    let marks = roll_auth::mcp::FlowMarks { untrusted: Some((code_control::db::now_ms(), "an outsider's issue".into())), private: None };
+    let (s, t) = w.signed_in_with(Some(("ana", false)), None, "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Fix what it says", "key": "second" })), grant_ext(Some((grant, Some(marks))))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let second = t["id"].as_str().unwrap().to_string();
+    let start = home.nth("bot.start", 2).await;
+    assert_eq!(mode_of(&start), None, "it asks before commands");
+    let (_, _, _, _, token) = started(&start);
+    let untrusted: i64 = w.a.code.db.sql().query_row("SELECT COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [second.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(untrusted, 1, "held for good");
+    // Hours later every hour-long mark has lapsed; the turn still holds it.
+    for table in ["mcp_flow_marks", "mcp_flow_handed"] {
+        w.a.code.db.sql().execute(&format!("UPDATE {table} SET untrusted_at = untrusted_at - 7200000 WHERE untrusted_at IS NOT NULL"), ()).unwrap();
+    }
+    let raise = json!({ "id": "raise-1", "command": { "type": "thread.create", "project": "prj_web", "provider": "claude", "runtime_mode": "full_access" } });
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/acme/machines/{}/commands", home.machine), Some(raise), Some(&token)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "not raised after the mark's hour: {v}");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Fixed." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 2, "completed");
+    w.turn_until("ana", &second, "answered", |t| t["state"] == "done").await;
+    // Her next words, from her own session: the chat goes on from what it read.
+    let (_, _third) = w.say("ana", "Thanks, and now?", "third").await;
+    assert_eq!(mode_of(&home.nth("bot.start", 3).await), None, "the chat holds what it read");
+}
+
+/// Full access only on a provider whose own web tools its daemon turns off (Claude, Codex): a bot
+/// on another's trusted turn asks before commands on its own sandbox, and asks for no thread of such
+/// a provider in full access; one of Claude's it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_access_is_only_for_providers_whose_web_tools_turn_off() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.bots_full_access = true;
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    w.a.code.db.sql().execute("UPDATE bots SET provider = 'opencode' WHERE handle = 'rev'", ()).unwrap();
+    let (_chat, _first) = w.say("ana", "What's in web?", "first").await;
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let home = Home::link(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
+    let start = home.nth("bot.start", 1).await;
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "{:?}", start.1);
+    let (_, _, _, _, token) = started(&start);
+    let create = |id: &str, provider: &str| json!({ "id": id, "command": { "type": "thread.create", "project": "prj_web", "provider": provider, "runtime_mode": "full_access" } });
+    let on = format!("/v1/code/agents/acme/machines/{}/commands", home.machine);
+    let (s, v) = w.a.req("POST", &on, Some(create("web-1", "opencode")), Some(&token)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = w.a.req("POST", &on, Some(create("web-2", "claude")), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "a trusted turn's thread of Claude's: {v}");
+}
+
 /// A bot's own sandbox is one its turns made (`bot_sandboxes`), never one that merely has its name:
 /// a person's sandbox named `bot-rev` (theirs, with their secrets) isn't adopted, and the bot's own
 /// gets a name of its own (docs/code/bots.md, "Its own sandbox").

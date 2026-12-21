@@ -234,11 +234,13 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         _ => None,
     };
     let (upstream, items, held) = offered(&m, &Wants::All, Some(&grant), grant.user.as_deref(), None).await;
+    let turn = turn_grant(&m, Some(&grant), None).await;
     let ctx = Ctx {
         m,
         upstream,
         items,
         upstream_held: Default::default(),
+        turn,
         held,
         fronts: false,
         headers: HeaderMap::new(),
@@ -294,7 +296,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -601,7 +603,8 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // A bot's turn is no one at a screen, whatever its CLI declares: its person answers the card in
     // the bot's chat, so it gets `approval_pending` to wait on (docs/code/bots.md §5.14), never a
     // page to open (Claude Code took one, sent the call again and gave up after ten rounds).
-    let url_elicitation = url_elicitation && !turn_grant(&m, roll_auth::Grant::on(&ext)).await;
+    let turn = turn_grant(&m, roll_auth::Grant::on(&ext), Some(&ext)).await;
+    let url_elicitation = url_elicitation && !turn;
     // Who's calling, as it named itself in `initialize` (carried in the session id after), for
     // the audit log: a hint, never a proof.
     let named = messages.iter().find(|m| m["method"] == "initialize").and_then(|m| {
@@ -649,7 +652,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -867,8 +870,12 @@ impl Wants {
 }
 
 /// Whether `grant` is a bot's turn's (roll-access's `created_by`, read now).
-async fn turn_grant(m: &Mcp, grant: Option<&roll_auth::Grant>) -> bool {
+async fn turn_grant(m: &Mcp, grant: Option<&roll_auth::Grant>, ext: Option<&Extensions>) -> bool {
     let (Some(access), Some(g)) = (m.config.access.clone(), grant.filter(|g| g.kind == roll_auth::GrantKind::Token)) else { return false };
+    // As the gate read it with the grant; one that didn't come through the gate is read again.
+    if let Some(t) = ext.and_then(|e| e.get::<roll_auth::TurnGrant>()) {
+        return t.0;
+    }
     let id = g.id.to_string();
     tokio::task::spawn_blocking(move || access.store.get(&id).is_ok_and(|g| roll_access::turns::is_turn(&g.created_by))).await.unwrap_or(false)
 }
@@ -907,6 +914,9 @@ struct Ctx {
     /// upstream's tools (their descriptions are the upstream's words) aren't listed in this
     /// request, roll's own are (`Access::before_serving`).
     upstream_held: std::sync::atomic::AtomicBool,
+    /// The caller is a bot's turn's grant ([`turn_grant`]): only it waits for its turn's lowering,
+    /// gets answers cut, `details` and errors marked as a turn's; anyone else's is as it always was.
+    turn: bool,
     /// The gateway fronts at least one reviewed upstream: the instructions say what its tools are.
     fronts: bool,
     headers: HeaderMap,
@@ -975,6 +985,7 @@ impl Ctx {
             items: self.items.clone(),
             held: self.held.clone(),
             upstream_held: Default::default(),
+            turn: self.turn,
             fronts: self.fronts,
             headers: self.headers.clone(),
             principal: Principal::Grant(g),
@@ -1190,7 +1201,7 @@ impl Ctx {
         self.drop_approvals(&mut out);
         // With roll lowering bots' turns, a tool whose answer a turn gets cut until it's lowered
         // (`catalog::TURN_CUT`) takes `details`: the rest, once it asks (`call_as`).
-        if self.m.config.access.as_ref().is_some_and(|a| a.turn_lowering()) {
+        if self.turn && self.m.config.access.as_ref().is_some_and(|a| a.turn_lowering()) {
             for t in out.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| roll_access::catalog::turn_cut(n).is_some())) {
                 t["inputSchema"]["properties"]["details"] = json!({ "type": "boolean", "description": "A bot's turn: the whole answer (what's held until its commands ask first); asking makes them ask first" });
             }
@@ -1298,6 +1309,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             && params["arguments"]["details"] != true;
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
+            && ctx.turn
             && method == "tools/list"
             && access.turn_lowering()
             && ctx.upstream.iter().any(|o| ctx.reaches_upstream(o))
@@ -1309,6 +1321,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
+            && ctx.turn
             && !rolls_tool
             && access.turn_lowering()
             && !matches!(method, "initialize" | "ping" | "server/discover" | "tools/list")
@@ -2208,7 +2221,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str
     // `details` is roll's, never sent, and asking for them went through the barrier already.
     // With roll lowering bots' turns only: off, the call is as it always was (`details` unknown).
     let lowering = ctx.m.config.access.as_ref().is_some_and(|a| a.turn_lowering());
-    let kept = roll_access::catalog::turn_cut(name).filter(|_| lowering);
+    let kept = roll_access::catalog::turn_cut(name).filter(|_| lowering && ctx.turn);
     let details = kept.is_some() && args.as_object_mut().and_then(|a| a.remove("details")).is_some_and(|d| d == true);
     let cut = match (kept, &ctx.principal, &ctx.m.config.access) {
         (Some(k), Principal::Grant(g), Some(access)) if !details && g.kind != roll_auth::GrantKind::Session && access.turn_waits(&g.id).await => Some(k),
@@ -2514,7 +2527,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
         AnswerFrom::Upstream(_) => true,
         _ => s["http_status"].as_u64().is_some_and(|c| !matches!(c, 401 | 403 | 409 | 429)),
     };
-    if error && !said_outside && !(lowering && others) {
+    if error && !said_outside && !(lowering && ctx.turn && others) {
         return false;
     }
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown

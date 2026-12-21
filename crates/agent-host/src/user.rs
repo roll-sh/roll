@@ -130,34 +130,64 @@ fn clock_ticks() -> u64 {
 }
 
 /// The processes of real user `uid` that started before `before` (clock ticks since boot), this
-/// process never among them.
-pub fn started_before(uid: u32, before: u64) -> Vec<i32> {
+/// process and the process groups in `keep` never among them. `/proc` that can't be read is an
+/// error (nothing can be said ended); a process that ended meanwhile is skipped.
+pub fn started_before(uid: u32, before: u64, keep: &[i32]) -> std::io::Result<Vec<i32>> {
     let me = std::process::id() as i32;
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| *pid != me)
-        .filter(|pid| {
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-            let real = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|r| r.split_whitespace().next()?.parse::<u32>().ok());
-            real == Some(uid)
-        })
-        .filter(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            // The fields after the command's `)`: the start time is the 20th of them.
-            let started = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse::<u64>().ok());
-            started.is_some_and(|s| s < before)
-        })
-        .collect()
+    // Gone meanwhile: nothing left of it to end.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH);
+    let mut found = Vec::new();
+    for e in std::fs::read_dir("/proc")? {
+        let Some(pid) = e?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(s) => s,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let real = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|r| r.split_whitespace().next()?.parse::<u32>().ok());
+        if real != Some(uid) {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => s,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        // The fields after the command's `)`: the process group is the 3rd, the start time the 20th.
+        let fields: Vec<&str> = stat.rsplit_once(") ").map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
+        let (Some(group), Some(started)) = (fields.get(2).and_then(|g| g.parse::<i32>().ok()), fields.get(19).and_then(|s| s.parse::<u64>().ok())) else {
+            return Err(std::io::Error::other(format!("/proc/{pid}/stat can't be read")));
+        };
+        if started < before && !keep.contains(&group) {
+            found.push(pid);
+        }
+    }
+    Ok(found)
 }
 
-/// Ends every process of the agent user `uid` that started before `before` ([`started_before`]):
-/// how many were sent SIGKILL.
-pub fn kill_started_before(uid: u32, before: u64) -> usize {
-    started_before(uid, before)
-        .into_iter()
-        // SAFETY: a signal to a process of the agent user (CAP_KILL).
-        .filter(|pid| unsafe { libc::kill(*pid, libc::SIGKILL) } == 0)
-        .count()
+/// Ends every process of the agent user `uid` that started before `before` ([`started_before`],
+/// the process groups in `keep` left be): how many were sent SIGKILL. Any failure but a process
+/// that already ended is an error.
+pub fn kill_started_before(uid: u32, before: u64, keep: &[i32]) -> std::io::Result<usize> {
+    // SAFETY: a signal to a process of the agent user (CAP_KILL).
+    kill_each(started_before(uid, before, keep)?, |pid| if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) })
+}
+
+/// `kill` on each of `pids`: how many it reached. One that already ended (ESRCH) is skipped; any
+/// other failure stops it, an error.
+fn kill_each(pids: Vec<i32>, kill: impl Fn(i32) -> std::io::Result<()>) -> std::io::Result<usize> {
+    let mut n = 0;
+    for pid in pids {
+        match kill(pid) {
+            Ok(()) => n += 1,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("ending process {pid}: {e}"))),
+        }
+    }
+    Ok(n)
 }
 
 /// What this daemon's `hello` names ([`agent_proto::feature`]): every feature of this build,
@@ -973,24 +1003,40 @@ mod tests {
 
 #[cfg(test)]
 mod stray_tests {
-    /// A process of the user that started before a moment is found, and one after it isn't (only
-    /// the child this test starts is ended: the box's other processes are never touched).
+    use std::os::unix::process::CommandExt;
+
+    /// A process of the user that started before a moment is found, and one after it isn't, nor
+    /// one in a process group left be (a person's terminal); only the children this test starts are
+    /// ended (the box's other processes are never touched).
     #[test]
     fn what_started_before_the_lowering_is_found_and_ended() {
         let uid = unsafe { libc::getuid() };
         let mut before = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let terminal = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let cut = super::boot_ticks_now() + 1;
         std::thread::sleep(std::time::Duration::from_millis(1100 * 100 / super::clock_ticks().max(1)).max(std::time::Duration::from_millis(30)));
-        let mut after = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let after = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let found = super::started_before(uid, cut);
+        let found = super::started_before(uid, cut, &[terminal.id() as i32]).unwrap();
         assert!(found.contains(&(before.id() as i32)), "the earlier one");
         assert!(!found.contains(&(after.id() as i32)), "not the later one");
+        assert!(!found.contains(&(terminal.id() as i32)), "not a person's terminal");
         // Ended as the lowering ends it (this one alone here).
         assert_eq!(unsafe { libc::kill(before.id() as i32, libc::SIGKILL) }, 0);
         assert!(!before.wait().unwrap().success());
-        after.kill().unwrap();
-        let _ = after.wait();
+        for mut c in [after, terminal] {
+            c.kill().unwrap();
+            let _ = c.wait();
+        }
+    }
+
+    /// A process that ended meanwhile is no failure; any other failure to end one is, so the
+    /// lowering doesn't answer Ok.
+    #[test]
+    fn a_kill_that_fails_is_an_error() {
+        let err = |n| Err(std::io::Error::from_raw_os_error(n));
+        assert_eq!(super::kill_each(vec![1, 2, 3], |pid| if pid == 2 { err(libc::ESRCH) } else { Ok(()) }).unwrap(), 2);
+        assert!(super::kill_each(vec![1, 2], |pid| if pid == 2 { err(libc::EPERM) } else { Ok(()) }).is_err());
     }
 }

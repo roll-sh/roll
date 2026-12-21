@@ -1475,7 +1475,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // turn's `untrusted` is written above.
     // A home that can't take it (`no_full`) never gets it.
     // A thread a lowered turn ran stays lowered on its daemon, whatever this says.
-    let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    // Only on a provider whose own web tools its daemon turns off (`ProviderId::turns_web_off`).
+    let full_access = !no_full && agent_proto::ProviderId(bot.provider.clone()).turns_web_off() && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
     if full_access {
         // Before the thread can run so: outside text it reads waits for `bot.lower` (`bots::lower`).
         super::lower::may_run_full(code, &t.id, &m.id).map_err(retry)?;
@@ -1705,13 +1706,15 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             // older sandbox, never two users): full access there could reach the daemon's data. It
             // moves only where a sandbox made now is two users (`SandboxBackend::two_users`): one on
             // an image that can't would be one user again, every turn.
-            let one_user = on
-                && ours
-                && current.as_ref().is_some_and(|m| m.info.as_ref().is_some_and(|i| !i.has(agent_proto::feature::ISOLATED)))
+            let fresh_two_users = on
                 && match &code.sandboxes.backend {
                     Some(b) => b.two_users().await,
                     None => false,
                 };
+            // A machine whose daemon said it runs agents as itself (one that hasn't said yet may be
+            // starting).
+            let said_one_user = |m: &MachineRow| m.info.as_ref().is_some_and(|i| !i.has(agent_proto::feature::ISOLATED));
+            let one_user = fresh_two_users && ours && current.as_ref().is_some_and(said_one_user);
             if one_user {
                 mine.retain(|m| h["sandbox"] != m.as_str());
             }
@@ -1734,8 +1737,13 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             let list = ctx.api(Method::GET, &base, None).await;
             let live = |s: &&Value| s["status"] != "deleting";
             let sandboxes: Vec<Value> = list.body["sandboxes"].as_array().cloned().unwrap_or_default();
+            // Another of its own it can go back to: never a one-user one where a new one would be two.
+            let usable = |s: &&Value| -> bool {
+                !fresh_two_users
+                    || s["machine"].as_str().is_none_or(|mid| !crate::agents::store::machine(code.db.sql(), mid).ok().flatten().is_some_and(|m| said_one_user(&m)))
+            };
             let (existing, mut created) = if on {
-                match sandboxes.iter().filter(live).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))) {
+                match sandboxes.iter().filter(live).filter(usable).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))) {
                     Some(s) => (Some(s.clone()), false),
                     // One it was making when it was interrupted: the sandbox that carries the nonce
                     // it wrote before asking (roll's record alone, never shown).
