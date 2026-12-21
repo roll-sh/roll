@@ -10879,6 +10879,22 @@ impl RightSemiNode {
                 }
             }
             let built = super::pipe::Built::new(rows, by_key, table, false);
+            // With a single batch the probes need no partition hash. Every
+            // left row in a matching range goes out together, in chain order.
+            if !self.anti && !hj.batched() && self.cond.is_none()
+                && let [Expr::Col(col, _)] = self.rkeys.as_slice()
+                && matches!(rnorm.as_slice(), [super::pipe::Norm::Int])
+                && built.int_span(0).is_some()
+                && let Some(matches) = right.semi_matches(*col, &built, ctx)?
+            {
+                for span in matches {
+                    ctx.check()?;
+                    for i in 0..span.1 {
+                        out.push(built.rows[built.cand(span, i)].clone());
+                    }
+                }
+                return Ok(out);
+            }
             if let Some(instr) = ctx.instr.borrow().clone() {
                 let s = hj.stats();
                 instr.update(Arc::as_ptr(&self.left) as usize, |x| x.hashjoin = Some(super::HashStats::accum(x.hashjoin, s)));

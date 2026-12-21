@@ -8022,7 +8022,85 @@ impl ScanNode {
     }
 }
 
+/// Sequential scans that supplied a right semi join's first matches.
+pub static SEMI_MATCHES: crate::counter::Counter = crate::counter::Counter::new();
+
 impl Node for ScanNode {
+    /// The order of a right semi join is the order of the first matching
+    /// probe for each key. On a stamped heap, keep that TID per key instead
+    /// of putting every probe row in heap order before testing it.
+    fn semi_matches(&mut self, col: usize, built: &super::pipe::Built, ctx: &ExecCtx) -> Result<Option<Vec<(u32, u32)>>> {
+        use crate::types::DataType;
+        let p = &self.plan;
+        if !self.tid_order || !self.seq_plan() || self.secondary || self.am.is_some() || self.keys.is_some()
+            || self.only.is_some() || self.sample.is_some() || self.kills.is_some() || self.par_tried
+            || self.range_count() > 1 || self.cur_range != 0 || self.iter.is_some()
+            || self.emitted != 0 || p.limit.is_some() || p.mark.is_some() || p.with_key || p.sys
+            || ctx.instrumented() || ctx.snapshot().is_none() || predicate_locked(&p.table, ctx)
+            || !matches!(self.stat, StatTarget::Off | StatTarget::Seq(_))
+            || !p.table.columns.get(col).is_some_and(|c| !c.dropped && matches!(c.ty, DataType::Int2 | DataType::Int4 | DataType::Int8))
+            || super::sizing::tracked(p.table.oid) || p.table.columns.iter().any(|c| c.virtual_gen)
+            || !super::sizing::heap_modelled(&p.table, ctx) || super::sizing::heap_unstamped(&p.table, ctx)
+        {
+            return Ok(None);
+        }
+        // Only comparisons that cannot raise an error may be skipped on a miss.
+        let filter = match &p.filter {
+            None => None,
+            Some(f) => match super::kernel::compile_bound(f, ctx).as_ref().and_then(super::kernel::StoredCmps::of) {
+                Some(c) if c.exact() => Some(c),
+                _ => return Ok(None),
+            },
+        };
+        let mut first = vec![u64::MAX; built.rows.len()];
+        let mut matches = Vec::new();
+        let mut probe = |bytes: &[u8]| {
+            if bytes.first() != Some(&ROW_HEADER_TID) {
+                return None;
+            }
+            let data = row_data_fast(bytes)?;
+            let mut pos = 0;
+            if crate::storage::sst::get_varint(data, &mut pos).ok()? as usize <= col {
+                return None;
+            }
+            crate::storage::cols::skip_cols(data, &mut pos, col).ok()?;
+            let Some(x) = super::kernel::stored_int(data, pos)? else { return Some(()) };
+            let span = built.int_span(x)?;
+            if span.1 == 0 {
+                return Some(());
+            }
+            if let Some(c) = &filter && !c.passes(data)? {
+                return Some(());
+            }
+            let tid = super::heaporder::tid_rank(stored_tid(bytes)?);
+            let slot = &mut first[span.0 as usize];
+            if *slot == u64::MAX {
+                matches.push(span);
+            }
+            *slot = (*slot).min(tid);
+            Some(())
+        };
+        let mut read = 0;
+        self.heap_mode(ctx);
+        while self.refill_rows(ctx, true)? {
+            ctx.check()?;
+            read += self.rb.len() as i64;
+            for i in 0..self.rb.len() {
+                if probe(self.rb.value_in(i).0).is_none() {
+                    // A missing column, external value or unexpected encoding:
+                    // restart at the same snapshot. No counts or matches escaped.
+                    self.restart();
+                    return Ok(None);
+                }
+            }
+        }
+        self.count_read(read, ctx);
+        self.prune_to(self.nblocks, ctx);
+        matches.sort_unstable_by_key(|s| first[s.0 as usize]);
+        SEMI_MATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(matches))
+    }
+
     /// count(*) over a plain sequential scan: its rows counted as `next` would return them
     /// (pruned, counted in the statistics, filtered as `LazyScan` filters them), none made.
     fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
