@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Native indexes across CLUSTER and REFRESH (cand/a367-13, 2026-12-21)
+
+CLUSTER and non-concurrent REFRESH built native indexes in their old files
+before assigning new ones. Those writes survived rollback. On c712885d12 a
+kill before commit or after rollback left HNSW and IVFFlat returning 0 rows
+instead of 10 and 600. Committed swaps and VACUUM FULL passed on this base.
+Build native indexes once after the swap, still as the relation owner. Reject
+a non-advancing replacement file number before deleting or rebuilding.
+A legacy whole-table marker now gets a separate heap marker at the first
+possible key suffix. This avoids 40001 from individual deletes under REPEATABLE
+READ while preserving the original marker on restart.
+Checked eviction, restart and SIGKILL probes passed, including Bloom pages.
+REINDEX previously damaged indexes after upgrading.
+
 ## Native index records after REINDEX and TRUNCATE (cand/a367-12, 2026-12-21)
 
 Native builds write directly to the store. A later DDL commit hid those writes with
