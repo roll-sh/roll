@@ -4020,12 +4020,53 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// A rewrite of one column may keep the other columns' indexes when
+    /// their values and the rows' keys stay the same. Only plain, valid
+    /// btrees, and only arithmetic expressions which cannot consult the
+    /// indexes or run another statement while the heap is being replaced.
+    fn keep_entries(&self, old: &Table, new: &Table, col: usize, expr: &Expr) -> bool {
+        if old.oid != new.oid || !old.has_rowid() || !new.has_rowid()
+            || old.pkey_index.is_some() || new.pkey_index.is_some()
+            || old.indexes.is_empty() || old.indexes != new.indexes
+            || new.columns.iter().any(|c| c.dropped || c.generated.is_some() || c.missing.is_some())
+        {
+            return false;
+        }
+        let mut local = true;
+        expr.walk(&mut |e| {
+            let number = |t: &DataType| matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8
+                | DataType::Float4 | DataType::Float8 | DataType::Numeric(_));
+            local &= match e {
+                Expr::Const(_, t) | Expr::Col(_, t) => number(t),
+                Expr::Cast(_, from, to, _) => number(from) && number(to),
+                Expr::Call(f, _, t) => number(t) && matches!(f.name, "random" | "+" | "-" | "*" | "/" | "%" | "abs" | "round" | "floor" | "ceil"),
+                _ => false,
+            };
+        });
+        local && old.indexes.iter().all(|&oid| self.cat.index(oid).is_some_and(|ix| {
+            ix.valid && !ix.not_ready && ix.check_xmin == 0 && ix.method == "btree" && ix.predicate.is_none()
+                && ix.id != 0 && self.base.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
+                && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(i) if i != col && i < old.columns.len()))
+                && !ix.include.contains(&col)
+        }))
+    }
+
     /// Rewrite every row of `old` into the layout of `new` (re-keying and rebuilding all
     /// indexes). `f` maps an old row to a new one.
     pub(super) fn rewrite(
         &mut self,
         old: &Table,
         new: &Table,
+        f: impl Fn(Row) -> Result<Row>,
+    ) -> Result<()> {
+        self.rewrite_column(old, new, None, f)
+    }
+
+    fn rewrite_column(
+        &mut self,
+        old: &Table,
+        new: &Table,
+        change: Option<(usize, &Expr)>,
         f: impl Fn(Row) -> Result<Row>,
     ) -> Result<()> {
         // (Its range deletion hides every row the transaction's snapshot saw.)
@@ -4046,7 +4087,20 @@ impl Ddl<'_, '_> {
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
         let rekey = crate::exec::sizing::needs_rekey(old, &self.ctx.sess.db);
-        crate::exec::dml::truncate_rows(old, self.ctx)?;
+        let replacement = if fresh
+            && change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
+            && !rekey && crate::exec::sizing::can_reuse_rowids(old.oid, rows.len(), &self.ctx.sess.db)
+            && rows.is_sorted_by(|a, b| a.0 < b.0)
+        {
+            self.ctx.txn.borrow_mut().begin_heap_replacement(old.oid)?
+        } else {
+            None
+        };
+        if replacement.is_some() {
+            crate::exec::dml::reset_heap(old, self.ctx)?;
+        } else {
+            crate::exec::dml::truncate_rows(old, self.ctx)?;
+        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
@@ -4066,9 +4120,37 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
             .collect();
-        // (With new row ids every key written is new, a row's and its entries': through the
-        // sink, `with_bulk_sink`.)
-        let entries = self.rewrite_rows(new, &mut rows, &f, &bixs, &invalid_nn, written.as_mut())?;
+        let checked = |r| {
+            let mut nr = f(r)?;
+            nr.resize(new.columns.len(), Value::Null);
+            for (i, c) in new.columns.iter().enumerate() {
+                if c.not_null && !c.dropped && !invalid_nn.contains(&i) && nr[i].is_null() {
+                    return Err(Error::new(
+                        code::NOT_NULL_VIOLATION,
+                        format!(
+                            "column \"{}\" of relation \"{}\" contains null values",
+                            c.name, new.name
+                        ),
+                    )
+                    .table(self.cat.schema_name(new.schema), &new.name)
+                    .column(&c.name));
+                }
+            }
+            Ok(nr)
+        };
+        if let Some(run) = replacement {
+            for (_, row) in &mut rows {
+                *row = checked(std::mem::take(row))?;
+            }
+            crate::exec::sizing::rekey_rewrite(old, new, None, self.ctx);
+            let (tids, live) = crate::exec::sizing::loaded_rewrite(new, &rows, self.ctx);
+            crate::exec::toast::replace_heap(new, &rows, &tids, run, self.ctx)?;
+            self.laid_out.push((new.oid, nt));
+            self.laid_out_rows.push((new.oid, RewrittenRows { rows, live }));
+            return Ok(());
+        }
+        // With new row ids the heap and all its index entries are fresh.
+        let entries = self.rewrite_rows(new, &mut rows, &checked, &bixs, written.as_mut())?;
         crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
@@ -4130,12 +4212,11 @@ impl Ddl<'_, '_> {
     /// stores them once every row has passed. A modelled heap also needs the
     /// old-to-new keys to move its existing rows and TOAST records.
     fn rewrite_rows(
-        &mut self,
+        &self,
         new: &Table,
         rows: &mut [(Vec<u8>, Row)],
         f: &impl Fn(Row) -> Result<Row>,
         bixs: &[BoundIndex],
-        invalid_nn: &[usize],
         mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<RewriteEntries> {
         let rowid_seq = rowid_sequence(new);
@@ -4159,21 +4240,7 @@ impl Ddl<'_, '_> {
             (b, stores, columns, dup, seen)
         }).collect();
         for (okey, row) in rows {
-            let mut nr = f(std::mem::take(row))?;
-            nr.resize(new.columns.len(), Value::Null);
-            for (i, c) in new.columns.iter().enumerate() {
-                if c.not_null && !c.dropped && !invalid_nn.contains(&i) && nr[i].is_null() {
-                    return Err(Error::new(
-                        code::NOT_NULL_VIOLATION,
-                        format!(
-                            "column \"{}\" of relation \"{}\" contains null values",
-                            c.name, new.name
-                        ),
-                    )
-                    .table(self.cat.schema_name(new.schema), &new.name)
-                    .column(&c.name));
-                }
-            }
+            let nr = f(std::mem::take(row))?;
             let rowid = if new.has_rowid() {
                 Some(self.ctx.sess.db.nextval(&rowid_seq)?)
             } else {
@@ -4610,7 +4677,11 @@ impl Ddl<'_, '_> {
         // A materialized view's, one WITH NO DATA, and one whose inserts a change stream logs
         // (a record's description reads the table from the catalog, which holds it only after
         // the save below) as before.)
-        let stream = !into.skip_data && !matview && !crate::repl::log::logs_inserts(&t, self.ctx);
+        let stream = !into.skip_data && !matview && {
+            // The first write assigns the XID and starts logical capture.
+            self.ctx.txn.borrow_mut().cur_xid();
+            !crate::repl::log::logs_inserts(&t, self.ctx)
+        };
         let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
@@ -4782,45 +4853,118 @@ impl Ddl<'_, '_> {
         let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
         let stored_ok = !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
         let none = vec![false; types.len()];
+        enum Input<'a> {
+            Decoded(Row),
+            Stored(&'a [u8]),
+        }
         enum Pend {
             Row(Row),
-            Data(Vec<u8>),
+            /// End of this stored row in the waiting batch's bytes.
+            Data(usize),
         }
-        let mut pending: VecDeque<(Vec<u8>, Pend)> = VecDeque::new();
-        let mut ids: VecDeque<i64> = VecDeque::new();
+        let mut pending = Vec::<(i64, Pend)>::new();
+        let mut bytes = Vec::new();
+        let mut ids = VecDeque::new();
         let mut n = 0u64;
         let mut load = crate::exec::sizing::Loading::start(t, false, true);
+        let mut tids = Vec::new();
         let xid = ctx.txn.borrow_mut().cur_xid();
-        // (A row's place known: it goes in, the oldest waiting first.)
-        let put = |pending: &mut VecDeque<(Vec<u8>, Pend)>, tids: Vec<crate::catalog::heapsim::Tid>| -> Result<()> {
-            for tid in tids {
-                let (key, p) = pending.pop_front().expect("a row waiting for its place");
-                match p {
-                    Pend::Row(r) => {
-                        crate::exec::toast::put_new_row(t, key, &r, xid, Some(tid), &mut ctx.txn.borrow_mut())?;
+        let mut key = crate::storage::keys::index_prefix(t.oid, 0);
+        let set_key = |key: &mut Vec<u8>, id| {
+            key.truncate(8);
+            crate::storage::keys::encode_index_int(key, id, false);
+        };
+        let mut head = Vec::with_capacity(31);
+        head.push(crate::storage::row::ROW_HEADER_TID);
+        crate::storage::sst::put_varint(&mut head, xid);
+        let prefix = head.len();
+        use crate::catalog::heapsim::Tid;
+        use crate::txn::spill::FreshRun;
+        let limit = ctx.sess.db.store.txn_spill_bytes().max(1) as u64;
+        let mut write = |key: &[u8], input: Input<'_>, tid: Tid, run: &mut Option<FreshRun>| {
+            if let Some(full) = run.take_if(|r| r.heap_full(limit)) {
+                let mut txn = ctx.txn.borrow_mut();
+                txn.finish_heap_run(full)?;
+                *run = txn.load_heap_run()?;
+            }
+            match input {
+                Input::Decoded(r) => {
+                    let mut txn = ctx.txn.borrow_mut();
+                    match run {
+                        Some(out) => crate::exec::toast::append_row(t, key, &r, xid, tid, out, &mut txn),
+                        None => crate::exec::toast::put_new_row(t, key.to_vec(), &r, xid, Some(tid), &mut txn),
                     }
-                    Pend::Data(data) => {
-                        let mut row = Vec::with_capacity(data.len() + 31);
-                        row.push(crate::storage::row::ROW_HEADER_TID);
-                        crate::storage::sst::put_varint(&mut row, xid);
-                        crate::storage::sst::put_varint(&mut row, tid.0 as u64);
-                        crate::storage::sst::put_varint(&mut row, tid.1 as u64);
-                        row.extend_from_slice(&data);
-                        ctx.txn.borrow_mut().put_fresh(key, row)?;
+                }
+                Input::Stored(data) => {
+                    head.truncate(prefix);
+                    crate::storage::sst::put_varint(&mut head, tid.0 as u64);
+                    crate::storage::sst::put_varint(&mut head, tid.1 as u64);
+                    if let Some(out) = run {
+                        head.extend_from_slice(data);
+                        out.push_row(key, &head)
+                    } else {
+                        ctx.txn.borrow_mut().put_fresh_parts(key, &head, data)
                     }
                 }
             }
-            Ok(())
         };
-        let next_key = |ids: &mut VecDeque<i64>| -> Result<Vec<u8>> {
+        let mut next = || -> Result<i64> {
             if ids.is_empty() {
                 let mut v = Vec::with_capacity(1024);
                 ctx.sess.db.nextval_by_one_n(t.oid, 1024, || rowid_sequence(t), &mut v)?;
                 ids.extend(v);
             }
-            Ok(data_key(t, &[], ids.pop_front()))
+            Ok(ids.pop_front().expect("a batch of row ids"))
         };
-        with_bulk_sink(ctx, true, |_| {
+        with_bulk_sink(ctx, true, |sink| {
+            let mut run = None;
+            let mut stored = false;
+            // Loading gives out all waiting TIDs together. After that batch,
+            // each row can be written immediately, borrowing its stored bytes.
+            let mut put = |input: Option<(i64, Input<'_>)>, tids: &mut Vec<Tid>, key: &mut Vec<u8>| -> Result<()> {
+                if let Some((id, row)) = input {
+                    if let [tid] = tids.as_slice() {
+                        debug_assert!(pending.is_empty());
+                        write(key, row, *tid, &mut run)?;
+                        tids.clear();
+                        return Ok(());
+                    }
+                    let p = match row {
+                        Input::Decoded(r) => Pend::Row(r),
+                        Input::Stored(data) => {
+                            stored = true;
+                            bytes.extend_from_slice(data);
+                            Pend::Data(bytes.len())
+                        }
+                    };
+                    pending.push((id, p));
+                    if tids.is_empty() {
+                        return Ok(());
+                    }
+                    // A plain scan (ScanNode::each_stored) past the model
+                    // limit: write sorted runs directly as the rows arrive.
+                    if stored && sink {
+                        run = ctx.txn.borrow_mut().load_heap_run()?;
+                    }
+                }
+                debug_assert_eq!(pending.len(), tids.len());
+                let mut start = 0;
+                for ((id, p), tid) in std::mem::take(&mut pending).into_iter().zip(tids.drain(..)) {
+                    set_key(key, id);
+                    let row = match p {
+                        Pend::Row(r) => Input::Decoded(r),
+                        Pend::Data(end) => {
+                            let data = &bytes[start..end];
+                            start = end;
+                            Input::Stored(data)
+                        }
+                    };
+                    write(key, row, tid, &mut run)?;
+                }
+                debug_assert_eq!(start, bytes.len());
+                bytes = Vec::new();
+                Ok(())
+            };
             crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
                 match st {
                     Stored::Bytes(b) if stored_ok && !crate::storage::toast::has_external(b) => {
@@ -4841,27 +4985,31 @@ impl Ddl<'_, '_> {
                             let vals = crate::storage::row::decode_row(data)?;
                             debug_assert_eq!(crate::exec::sizing::layout(t, &vals, ctx, &Default::default()).0, len, "a stored row's length");
                         }
-                        let key = next_key(&mut ids)?;
-                        let tids = load.add_stored(&key, len, ctx);
-                        pending.push_back((key, Pend::Data(data.to_vec())));
+                        let id = next()?;
+                        set_key(&mut key, id);
+                        load.add_stored(&key, len, ctx, &mut tids);
+                        put(Some((id, Input::Stored(data))), &mut tids, &mut key)?;
                         crate::exec::dml::CTAS_STORED_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         n += 1;
-                        put(&mut pending, tids)?;
                         Ok(true)
                     }
                     Stored::Bytes(_) | Stored::Cols(..) => Ok(false),
                     Stored::Row(r) => {
-                        let key = next_key(&mut ids)?;
-                        let tids = load.add_row(&key, &r, ctx);
-                        pending.push_back((key, Pend::Row(r)));
+                        let id = next()?;
+                        set_key(&mut key, id);
+                        load.add_row(&key, &r, ctx, &mut tids);
+                        put(Some((id, Input::Decoded(r))), &mut tids, &mut key)?;
                         n += 1;
-                        put(&mut pending, tids)?;
                         Ok(true)
                     }
                 }
             })?;
-            let tids = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
-            put(&mut pending, tids)
+            let mut last = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
+            put(None, &mut last, &mut key)?;
+            if let Some(run) = run {
+                ctx.txn.borrow_mut().finish_heap_run(run)?;
+            }
+            Ok(())
         })?;
         crate::exec::pgstat::count_insert(ctx, t.oid, n as i64);
         crate::exec::pgstat::io_insert(ctx, t, n as i64, "bulkwrite");
@@ -6528,7 +6676,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         if has_rows {
-            self.rewrite(old, t, |mut r| {
+            self.rewrite_column(old, t, Some((idx, &d)), |mut r| {
                 r.resize(idx + 1, Value::Null);
                 r[idx] = eval(&d, &[], self.ctx)?;
                 Ok(r)
@@ -6987,7 +7135,7 @@ impl Ddl<'_, '_> {
         }
         // Foreign keys must stay type-compatible: re-check by rebuilding them.
         let missing_old = old.columns[idx].missing.clone();
-        self.rewrite(&old, &t, |mut r| {
+        self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
             if r[idx].is_null()
                 && let Some(m) = &missing_old
             {

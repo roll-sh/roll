@@ -13032,39 +13032,6 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
-## Aggregating projected lookup runs and filtering stored text (cand/a365-6, 2026-12-21)
-
-| SF1 format 4, lane C, plain dist | 63a40615ae G user instructions | n6c G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| q02 | 1.13481 | 1.13477 | -0.011 | +0.004 | -0.003 | -1.90 | 218.45 | 225.80 | +3.36 |
-| q08 | 0.90031 | 0.90072 | +0.001 | +0.089 | +0.045 | -0.26 | 163.20 | 164.05 | +0.52 |
-| q11 | 0.41353 | 0.37979 | -8.449 | -7.863 | -8.157 | -5.54 | 109.65 | 106.15 | -3.19 |
-| q13 | 3.52491 | 3.48824 | -0.429 | -1.646 | -1.040 | +1.76 | 652.55 | 647.25 | -0.81 |
-| q16 | 1.96494 | 1.96461 | -0.005 | -0.028 | -0.017 | +0.38 | 174.80 | 175.55 | +0.43 |
-| q17 | 1.31329 | 1.31329 | -0.005 | +0.005 | +0.000 | -0.54 | 123.05 | 123.25 | +0.16 |
-| q20 | 0.48197 | 0.46160 | -4.228 | -4.226 | -4.227 | -1.34 | 135.20 | 136.85 | +1.22 |
-| all | 63.26445 | 63.13651 | -0.166 | -0.238 | -0.202 | +0.21 | 5852.80 | 5855.20 | +0.04 |
-
-| Conditions | Reading |
-|---|---|
-| Build and data | n6c = source of `f367be529f`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
-| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
-| Lane C foreign cores | 0.17 / 0.12. Cycles and elapsed time vary with load. |
-| Peak anon + shmem (MiB), B/N and N/B | 1617.9 / 1619.7 / 1621.0 / 1617.0 |
-| VmHWM (MiB), B/N and N/B | 1658.8 / 1657.5 / 1659.3 / 1658.6 |
-| Other queries, combined instruction deltas | q01 -0.001%, q03 -0.001%, q04 -0.001%, q05 -0.006%, q06 +0.004%, q07 -0.004% |
-| Other queries, combined instruction deltas | q09 -0.352%, q10 +0.065%, q12 +0.035%, q14 -0.021%, q15 -0.108%, q18 -0.135% |
-| Other queries, combined instruction deltas | q19 -0.065%, q21 +0.009%, q22 -0.151% |
-| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 0.9769, q08 0.9736, q11 1.0040, q20 1.0546 |
-| Plans and results | q02, q08, q11 and q20 rows and COSTS OFF plans byte-identical to 18.6. Costed plans equal 63a40615ae, with existing differences from 18.6. |
-| Prior peak check, q10 alone after warmup | Exact n4/n5 plain dist binaries on lane C, 0.13 / 0.17 foreign cores, same SF1 data. All four hashes and counts match. |
-| q10 peak RssAnon, 5 ms samples (MiB), B/N and N/B | 1617.99 / 1617.45 / 1618.56 / 1617.78, mean change +0.12. The 200 ms sampler can miss about 5 MiB near this peak. |
-| q10 VmHWM (MiB), B/N and N/B | 1655.61 / 1655.00 / 1656.30 / 1655.61, mean change +0.04 |
-| Short recheck | Seven queries only, five runs per window, B/N and N/B on lane C at 0.14 / 0.10 foreign cores. Same hashes and counts. |
-| Median elapsed change in short runs | q02 +1.02%, q03 +0.64%, q05 +1.48%, q13 +2.79%, q19 −1.60%, q20 −1.84%, q21 +1.06% |
-| Watch q13 | Short runs −0.93% instructions, cycles +2.14%, elapsed −1.35 / +7.21%. Full pairs elapsed +2.62 / −4.05%. |
-| Watch q05 | Short runs +0.01% instructions, cycles +0.46%, elapsed +0.67 / +2.31%. Full pairs cycles −1.08%, elapsed +0.97 / +3.37%. |
-
 ## Planning sorted lookups once per block (cand/a365-5, 2026-12-21)
 
 | SF1 format 4, lane C, plain dist | ac5d0d12e4 G user instructions | n5 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
@@ -35264,6 +35231,19 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## CREATE TABLE AS streams the heap into sorted runs (cand/a364-7, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `CREATE TABLE m3 AS SELECT * FROM m` | 1 | 4.8060 / 4.0980 / 4.0980 / 4.8060 | 206.1 / 96.5 / 100.4 / 205.8 | 235.3 / 142.8 / 143.6 / 236.1 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `015f8a2b4d` (patch of `8beda70f61`, rebased as `60b27dcd9a` onto 6e which already has the identical `FreshRun::push_row`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.42, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+
 ## ALTER reuses heap sizing and writes sorted index runs (cand/a364-5, 2026-12-21)
 
 | Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
@@ -35290,6 +35270,20 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 |---|---|
 | Input | maint3 spill SSTs before COMMIT, lane B at 2.96 foreign cores |
 | Replay | Zstandard 1.5.7 offline at 1.06 foreign cores. Verified every decompression. Calculated size with the writer's raw fallback, index offsets, bloom and footer. Level 1 matched each file exactly. |
+
+## ALTER keeps unaffected btree entries only on heaps without lock records (cand/a364-6e, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 10.3094 / 7.1109 / 7.1109 / 10.3095 | 508.4 / 364.4 / 326.5 / 512.5 | 539.0 / 426.2 / 426.0 / 542.8 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 10.6544 / 7.4510 / 7.4508 / 10.6543 | 598.4 / 443.2 / 491.9 / 614.4 | 645.2 / 525.4 / 524.1 / 645.2 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `33e127bda5` (same delta as 6d `dad39e0124`, measured before rebasing onto cand/a364-8) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE (all with xmax = 0), two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.54, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 

@@ -3362,83 +3362,6 @@ mod projection_tests {
         });
     }
 
-    /// One projected run, one singleton and another run. Both aggregate
-    /// loops must visit every match, including NULLs and repeated keys.
-    #[test]
-    fn sums_consume_projected_runs() {
-        use super::super::agg::{AggNode, agg_registry};
-        use crate::sql::plan::AggCall;
-        struct Runs {
-            at: usize,
-            values: Row,
-        }
-        impl Node for Runs {
-            fn project_columns(&mut self, cols: &[u32], _: &ExecCtx) -> bool {
-                cols == [1, 2]
-            }
-            fn next(&mut self, _: &ExecCtx) -> Result<Option<Row>> {
-                let Some(row) = self.values[self.at..].first_chunk::<2>() else { return Ok(None) };
-                assert!(matches!(self.at, 0 | 6 | 8), "the previous run was not consumed");
-                self.at += 2;
-                Ok(Some(row.to_vec()))
-            }
-            fn projected_tail(&mut self) -> Option<ProjectedTail<'_>> {
-                let end = match self.at {
-                    2 => 6,
-                    10 => 12,
-                    _ => return None,
-                };
-                let rows = self.values[self.at..end].chunks_exact_mut(2);
-                self.at = end;
-                Some(ProjectedTail { rows, cols: &[1, 2], nleft: 1 })
-            }
-        }
-        with_ctx(|ctx| {
-            let num = |s: &str| Value::numeric(s.parse().unwrap());
-            let ty = DataType::Numeric(-1);
-            let mul = crate::sql::func::resolve_binop("*", &ty, &ty).unwrap();
-            let int = Expr::Col(0, DataType::Int4);
-            let cast = Expr::Cast(Box::new(int.clone()), DataType::Int4, ty.clone(), false);
-            let product = Expr::Call(mul.def, vec![Expr::Col(1, ty.clone()), cast], ty.clone());
-            let sum = AggCall {
-                def: agg_registry().by_name["sum"].iter().find(|d| d.sig.args == [DataType::Numeric(-1)]).unwrap().clone(),
-                args: vec![product], distinct: false, filter: None, order_by: vec![], direct: vec![],
-                ty: ty.clone(), arg_types: vec![ty.clone()], cmp: None, json_ctor: false, user: None,
-            };
-            for grouped in [false, true] {
-                let input = Runs { at: 0, values: vec![
-                    Value::Int4(2), num("1.20"), Value::Int4(2), Value::Null, Value::Int4(3), num("-2.00"),
-                    Value::Int4(3), num("3.00"), Value::Int4(2), num("0.30"), Value::Int4(3), num("0.50"),
-                ] };
-                let exprs = vec![Expr::Col(1, DataType::Int4), Expr::Col(2, ty.clone())];
-                let projected = ProjectNode {
-                    input: Box::new(input), exprs: exprs.clone(), moves: None, inplace: None, computed: None, tried: false,
-                    topk: None, piped: false, passed: false, plain: None, whole: false, run: None, kernels: None, stored: None,
-                };
-                let join = Plan::Join {
-                    kind: JoinKind::Inner, left: Arc::new(Plan::One), right: Arc::new(Plan::One),
-                    cond: None, hash: None, params: vec![int.clone()], nleft: 1, nright: 2, meta: Default::default(),
-                };
-                let groups: Vec<_> = grouped.then(|| int.clone()).into_iter().collect();
-                let plan = Plan::Agg {
-                    input: Arc::new(Plan::Project { input: Arc::new(join), exprs }),
-                    groups: groups.clone(), sets: None, aggs: vec![sum.clone()],
-                };
-                let mut agg = AggNode::new(Box::new(projected), groups, None, vec![sum.clone()]).narrowed(Arc::new(plan));
-                let mut rows = Vec::new();
-                while let Some(row) = agg.next(ctx).unwrap() {
-                    rows.push(row);
-                }
-                if grouped {
-                    rows.sort_by_key(|r| r[0].as_i64());
-                    assert_eq!(rows, [vec![Value::Int4(2), num("3.00")], vec![Value::Int4(3), num("4.50")]]);
-                } else {
-                    assert_eq!(rows, [vec![num("7.50")]]);
-                }
-            }
-        });
-    }
-
     #[test]
     fn piped_projection_keeps_row_levels_and_parts() {
         use super::super::pipe::Item;
@@ -3688,16 +3611,6 @@ impl Node for GateNode {
 
 
 impl Node for ProjectNode {
-    /// When the input already makes exactly these columns in order,
-    /// `next` passes the row unchanged. The rest of its run can pass too.
-    fn projected_tail(&mut self) -> Option<ProjectedTail<'_>> {
-        if self.passed && self.run.is_none() {
-            self.input.projected_tail()
-        } else {
-            None
-        }
-    }
-
     /// count(*) over a projection of plain columns (or of none, a360-17's narrowed count): its
     /// input's count, none of its rows made (`AggNode::run`). An expression that isn't a column
     /// is evaluated for each row (an unread `nextval`), so a projection with one counts nothing
@@ -7927,7 +7840,6 @@ impl ProjectedTail<'_> {
     }
 
     /// Keep the outer values and move the inner ones as `ahead_step` would.
-    #[inline]
     pub(super) fn advance(&mut self, row: &mut [Value], ctx: &ExecCtx) -> Result<bool> {
         let Some(inner) = self.rows.next() else { return Ok(false) };
         ctx.check()?;
