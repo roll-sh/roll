@@ -5708,6 +5708,12 @@ impl ScanNode {
     /// `rb` emptied and filled with the ranges' next rows (false: none left): a batch of the
     /// store's rows by reference, or the next row of a skip scan or a backward one.
     fn refill(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        self.refill_rows(ctx, false)
+    }
+
+    /// Stored rows for a plain scan need their keys only for external values.
+    /// fill_values keeps those keys, along with any needed by the merge.
+    fn refill_rows(&mut self, ctx: &ExecCtx, values: bool) -> Result<bool> {
         self.rb.clear();
         loop {
             if self.iter.is_none() && !self.open_range(ctx)? {
@@ -5715,7 +5721,11 @@ impl ScanNode {
             }
             match &mut self.iter {
                 Some(StoreIter::Fwd(it)) if self.skip.as_ref().is_none_or(|s| s.plain) => {
-                    it.fill_batch(&mut self.rb, self.rb_max as usize)?;
+                    if values {
+                        it.fill_values(&mut self.rb, self.rb_max as usize)?;
+                    } else {
+                        it.fill_batch(&mut self.rb, self.rb_max as usize)?;
+                    }
                     self.rb_max = (self.rb_max * 2).min(RB_MAX as u32);
                 }
                 _ => {
@@ -8147,25 +8157,29 @@ impl Node for ScanNode {
         self.par_tried = true;
         loop {
             ctx.check()?;
-            if !self.next_raw_ref(ctx)? {
+            // Once heap_mode chose to stream, next_raw_ref would take the
+            // next row of rb as is. No filter, system columns or tracked
+            // values require its key, even if the caller needs it decoded.
+            if self.streamed && self.held && self.one.is_none() {
+                self.rb.advance();
+                if self.rb.remaining() == 0 && !self.refill_rows(ctx, true)? {
+                    self.held = false;
+                    return Ok(Some(()));
+                }
+            } else if !self.next_raw_ref(ctx)? {
                 return Ok(Some(()));
             }
-            // (The row borrowed from the batch while `f` reads it, as `next` makes its rows.)
-            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
-            let (key, bytes) = match &one {
+            let (key, bytes) = match &self.one {
                 Some((k, v)) => (&k[..], &v[..]),
-                None => rb.peek().expect("a row handed out"),
+                None => self.rb.peek().expect("a row handed out"),
             };
             if let StatTarget::Seq(t) = self.stat {
                 super::pgstat::count_returned(ctx, t, 1);
             }
-            let r = match f(super::Stored::Bytes(bytes)) {
-                Ok(true) => Ok(true),
-                Ok(false) => self.full_row(key, bytes, ctx).and_then(|row| f(super::Stored::Row(row))),
-                Err(e) => Err(e),
-            };
-            self.rb = rb;
-            r?;
+            if !f(super::Stored::Bytes(bytes))? {
+                let row = self.full_row(key, bytes, ctx)?;
+                f(super::Stored::Row(row))?;
+            }
             self.emitted += 1;
         }
     }

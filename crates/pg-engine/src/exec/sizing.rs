@@ -5896,6 +5896,7 @@ pub struct Loading<'t> {
     t: &'t Table,
     frozen: bool,
     in_order: bool,
+    fillfactor: usize,
     /// The rows not placed yet: (key, tuple length, values going out of line).
     /// Keep a hidden row-id key inline (8 bytes of prefix and 9 of integer).
     buf: Vec<(smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
@@ -5915,6 +5916,7 @@ impl<'t> Loading<'t> {
             t,
             frozen,
             in_order,
+            fillfactor: heap_fillfactor(t),
             buf: Vec::new(),
             est: None,
             #[cfg(debug_assertions)]
@@ -5961,9 +5963,18 @@ impl<'t> Loading<'t> {
 
     fn place(&mut self, key: &[u8], len: usize) -> Tid {
         let (est, bulk, txn) = self.est.as_mut().expect("loading into an estimate");
-        let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
         est.writes += 1;
-        tid.expect("a fresh heap places every row")
+        // A fresh load has only one writer, no free space to reuse and
+        // no updates. Only a page change needs add_in's bulk state and key.
+        let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
+        let reserve = heapsim::BLCKSZ * (100 - self.fillfactor.min(100)) / 100;
+        if need + reserve <= est.room && (est.items as usize) < relsize::MAX_HEAP_TUPLES {
+            est.room -= need;
+            est.items += 1;
+            return (est.fill, est.items);
+        }
+        est.add_in(len, self.fillfactor, Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)))
+            .expect("a fresh heap places every row")
     }
 
     fn begin_estimate(&mut self, ctx: &ExecCtx) {
@@ -5972,7 +5983,7 @@ impl<'t> Loading<'t> {
         // whatever the table's key. Rows in key order are as stored.
         // (A bulk insert skipping the free space map, as the modelled heap's: its
         // extensions' pages past the last row stay new.)
-        let ff = heap_fillfactor(self.t);
+        let ff = self.fillfactor;
         let est = EstHeap {
             order: if self.in_order { EstOrder::InOrder } else { EstOrder::Placed },
             ..EstHeap::default()
@@ -6470,6 +6481,21 @@ pub struct Detached {
 /// Only a modelled heap uses the old-to-new key map in `reattach`.
 pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
     db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+}
+
+/// Locks outlive rollback. A modelled heap records a lock by key and
+/// TID without xmin, so the replacement may not
+/// be modelled. Check both the estimate and the committed records,
+/// including those from before the heap outgrew its model. A cold
+/// table may have no estimate yet. The transaction checks pending locks.
+pub(crate) fn can_reuse_rowids(oid: u32, rows: usize, db: &Database) -> bool {
+    if rows <= max_versions()
+        || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
+    {
+        return false;
+    }
+    let (a, b) = crate::txn::multixact::xmax_range(oid);
+    db.store.scan(&a, &b, db.store.visible_ts()).next().is_none()
 }
 
 /// Move the old models only after the new rows have passed validation.

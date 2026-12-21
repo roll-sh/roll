@@ -170,6 +170,25 @@ pub fn put_new_row(t: &Table, key: Vec<u8>, row: &[Value], xid: u64, tid: Option
     txn.put_fresh(key, bytes)
 }
 
+/// A whole heap replaced under its old keys. Its previous out-of-line
+/// values have been deleted, so every pointer is made afresh.
+pub(crate) fn replace_heap(
+    t: &Table,
+    rows: &[(Vec<u8>, super::Row)],
+    tids: &[crate::catalog::heapsim::Tid],
+    mut run: crate::txn::spill::FreshRun,
+    ctx: &super::ExecCtx,
+) -> Result<()> {
+    debug_assert_eq!(rows.len(), tids.len());
+    let xid = ctx.txn.borrow_mut().cur_xid();
+    for ((key, row), tid) in rows.iter().zip(tids) {
+        ctx.check()?;
+        let (bytes, _) = encode(t, key, row, xid, Some(*tid), &[], None, &mut ctx.txn.borrow_mut())?;
+        run.push_row(key, &bytes)?;
+    }
+    ctx.txn.borrow_mut().finish_heap_replacement(run)
+}
+
 /// The pointers of the version stored under `key` now (the one a writer holding its lock
 /// replaces), when `old` (its values; None: unknown) may have values out of line.
 fn current_pointers(key: &[u8], old: Option<&[Value]>, txn: &Txn) -> Result<Vec<(usize, ValueId)>> {

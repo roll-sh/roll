@@ -46883,6 +46883,21 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
+Keep row ids and stored bytes together while the sizing model delays TIDs.
+Reuse the output key, header and TID buffer. Once a plain scan supplies
+stored rows past the model limit, write sorted runs up to the spill limit.
+Decoded rows use the normal TOAST encoder. Savepoints and SSI keep the
+usual write path. Assign the XID before checking for logical capture.
+Tested mixed input across runs, rollback, update and restart. PostgreSQL
+18.6 confirmed all 1,400 values and TIDs match a decoded copy and all 100
+inserts reach test_decoding on the first write. Both mutants failed.
+Before rebase, plain and checked big_tables, all targets and golden passed.
+Plain dist, lane B at 0.42 foreign cores, 4.806 to 4.098 G user instructions
+(-14.7%), peak anonymous plus shared memory 205.95 to 98.45 MiB.
+CTAS is 0.94 G over the PostgreSQL 18.6 reference of 3.16 G. The profile
+puts about 54% in Zstandard. Next try keyless reads and reuse tuple lengths.
+
 **ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
 For a heap known to exceed the model limit, compute each tuple length once for
 compression, placement and the live page count. Measure plain btrees from column
@@ -46898,6 +46913,22 @@ original 857 and 909 MiB. TYPE is 1.29 G under the 18.6 reference. ADD is 2.35 G
 Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALTERs
 and CTAS. Next address the memory increase and ADD gap by investigating reuse
 of unchanged index entries, then streamed CTAS.
+
+**ALTER keeps btree entries on large heaps without lock records** (cand/a364-6e, 2026-12-21).
+Keep ordered row ids under AccessExclusiveLock for numeric rewrites of an
+unindexed column. Write new TIDs and xmin in one sorted run. Use TRUNCATE's
+marker key. Rebuild if an existing deletion is wider, snapshots disagree
+or logical capture is active after XID assignment.
+Use fresh keys for modelled heaps, small replacements, pending lock writes,
+locks in the estimate or any committed xmax record. Dropped 6c's changes
+to lock handling after three regressions on 23ba44d19f involving savepoint
+rollback, a later command error and a lock on a discarded heap after reopen.
+Defer the layout reset until conversion succeeds as in cand/a364-8.
+All 65 big_tables tests passed in both profiles, plus all targets and golden.
+6d plain dist, lane B at 0.54 foreign cores, G user instructions and peak MiB
+(anonymous + shared memory), TYPE 10.309 to 7.111, 510.4 to 345.4.
+ADD volatile 10.654 to 7.451, 606.4 to 467.6. No timing claim.
+TYPE is 4.49 G under the 18.6 reference. ADD is 0.85 G under. CTAS remains open.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
