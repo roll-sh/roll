@@ -759,6 +759,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "last_active_at", "INTEGER"),
     // Sandboxes from before they recorded who copied a secrets environment into them.
     ("agent_sandboxes", "secrets_by", "TEXT"),
+    // What a bot's turn named the sandbox it asked for (`bots::turn::home`), never shown: a retry
+    // after a crash finds the one it made by it.
+    ("agent_sandboxes", "nonce", "TEXT"),
     // Sandboxes from before they kept where copied secrets came from, and whether they went.
     ("agent_sandboxes", "secrets_from", "TEXT"),
     ("agent_sandboxes", "secrets_dropped", "TEXT"),
@@ -980,6 +983,11 @@ impl Db {
         sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
         // A bot works without a grant (bots.md §4.1): bots nobody narrowed take Full access.
         sql.migrate("bots_full_access_by_default", crate::bots::access::full_by_default)?;
+        // Which turns may still run threads in full_access (`bots::lower::active`), asked per request.
+        sql.migrate("bot_turns_full_on_index", |c| {
+            c.execute("CREATE INDEX IF NOT EXISTS bot_turns_full_on ON bot_turns (full_on)", ())?;
+            Ok(())
+        })?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

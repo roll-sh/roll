@@ -1004,7 +1004,7 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     // 0.36¢ an hour, then 1.8¢ (0.1¢ asleep).
     let (before, after) = (rates(3_600_000, 0), rates(18_000_000, 1_000_000));
     let size = Size::new("standard", 2, 4, 8);
-    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None };
+    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None, nonce: None };
     assert!(matches!(store::create(db.sql(), &new).unwrap(), store::Created::Ok(..)));
     db.sql().execute("UPDATE agent_machines SET last_seen = 1 WHERE id = 'mch_1'", ()).unwrap();
     let hour = 3_600_000;

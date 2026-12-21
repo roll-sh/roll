@@ -166,7 +166,16 @@ fn requested_size<'a>(code: &'a Code, value: Option<&Value>) -> Result<&'a Size>
 /// in the background (`status: creating` until the backend runs it). On roll's machines it bills
 /// its project's namespace (one of the owner's own), else the owner's: a 402 `spend_cap_reached`
 /// when that account's spend cap is reached.
-async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+/// The header a bot's turn's own call names its sandbox with ([`store::by_nonce`]).
+pub(crate) const NONCE_HEADER: &str = "x-roll-sandbox-nonce";
+
+async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, headers: axum::http::HeaderMap, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    // A bot's turn's own name for the sandbox it asks for (`bots::turn::home`): only from roll's
+    // own call (an automation's token, made in process for that call), never a caller's.
+    let nonce = crate::credential(&headers)
+        .filter(|t| t.starts_with(crate::agents::automations::TOKEN_PREFIX))
+        .and_then(|_| headers.get(NONCE_HEADER)?.to_str().ok().map(str::to_string))
+        .filter(|n| !n.is_empty() && n.len() <= 64);
     let o = chat::owner(&code, &caller, &owner)?;
     let name = machine_name(b.get("name"), "sandbox")?;
     let cfg = &code.config.sandboxes;
@@ -265,6 +274,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
         secrets_by: secrets_by.as_deref(),
         secrets_from: secrets_from.as_ref(),
         project: project.as_deref(),
+        nonce: nonce.as_deref(),
     };
     let (s, mut m) = match store::create(code.db.sql(), &new)? {
         Created::Ok(s, m) => (s, m),

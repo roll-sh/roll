@@ -77,7 +77,7 @@ pub(crate) async fn before_outside(code: &Arc<Code>, holder: Holder) -> bool {
         let (db, turn) = (code2.clone(), f.turn.clone());
         // The receipt and the chat's push, off the runtime: the push reads the session again.
         tokio::task::spawn_blocking(move || -> crate::Result<()> {
-            if let Some(s) = lowered(&db, &turn)? {
+            for s in lowered(&db, &turn)? {
                 db.push_bot_session(&s);
             }
             Ok(())
@@ -124,9 +124,11 @@ fn find(code: &Code, holder: &Holder) -> crate::Result<Found> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        // A turn that may run threads in full_access, about to be lowered: it holds outside text
-        // for good from here (never full_access again, after the mark's hour too).
-        if row.as_ref().is_some_and(|(full_on, lowered, _)| full_on.is_some() && !lowered) {
+        // Served past roll's own words: the turn holds outside text for good from here (never
+        // full_access again, after the mark's hour too), whether or not it runs in it now. The
+        // routes whose answers are roll's own words (a personal bot's profile of its person among
+        // them) never come here (`SERVES_ROLLS_OWN`).
+        if row.is_some() {
             mark(c, &turn)?;
         }
         Ok(row)
@@ -172,14 +174,40 @@ pub(crate) async fn lower_here(code: &Code, machine: &str, turn: &str) -> bool {
     }
 }
 
-/// The daemon lowered the turn: roll asks no more, and its chat says so once. Its session, for
-/// the chat to show it.
-fn lowered(code: &Code, turn: &str) -> crate::Result<Option<String>> {
-    Ok(code.db.sql().write(|c| -> code_sql::Result<Option<String>> {
-        if c.execute("UPDATE bot_turns SET lowered_at = ? WHERE id = ? AND lowered_at IS NULL", params![now_ms(), turn])? == 0 {
-            return Ok(None);
+/// What the chat of another turn on the same sandbox says ([`lowered`]).
+pub(crate) const SANDBOX_RECEIPT: &str = "another turn on its sandbox read outside text: commands ask from now on";
+
+/// The daemon lowered the turn: roll asks no more for it, and its chat says so once. Every other
+/// turn on its sandbox (they all run as its one agent user, and the daemon lowered the ones it
+/// knows) holds outside text for good from here, its chat saying so once; it's recorded lowered
+/// only once its own `bot.lower` is answered (the barrier sends one, as for any turn: the daemon
+/// may not have had a turn whose `bot.start` was still on its way). Their sessions, for the chats.
+fn lowered(code: &Code, turn: &str) -> crate::Result<Vec<String>> {
+    Ok(code.db.sql().write(|c| -> code_sql::Result<Vec<String>> {
+        let said_before = |c: &Conn<'_>, t: &str| c.query_row("SELECT 1 FROM bot_actions WHERE turn_id = ? AND kind = ?", params![t, KIND], |_| Ok(())).optional().map(|o| o.is_some());
+        let mut said = Vec::new();
+        if c.execute("UPDATE bot_turns SET lowered_at = ? WHERE id = ? AND lowered_at IS NULL", params![now_ms(), turn])? > 0
+            && !said_before(c, turn)?
+            && let Some(s) = note(c, turn, KIND, RECEIPT)?
+        {
+            said.push(s);
         }
-        note(c, turn, KIND, RECEIPT)
+        let others: Vec<String> = c.query(
+            "SELECT id FROM bot_turns WHERE full_on = (SELECT full_on FROM bot_turns WHERE id = ?1) AND id <> ?1 AND lowered_at IS NULL AND COALESCE(untrusted, 0) = 0",
+            [turn],
+            |r| r.get(0),
+        )?;
+        for t in others {
+            mark(c, &t)?;
+            if !said_before(c, &t)?
+                && let Some(s) = note(c, &t, KIND, SANDBOX_RECEIPT)?
+            {
+                said.push(s);
+            }
+        }
+        said.sort();
+        said.dedup();
+        Ok(said)
     })?)
 }
 
@@ -187,8 +215,22 @@ fn lowered(code: &Code, turn: &str) -> crate::Result<Option<String>> {
 pub(crate) const MOVED: &str = "home.moved";
 
 /// What the chat says once a bot moved from a home sandbox roll has no record of it making.
-pub(crate) fn moved_text(old: &str) -> String {
-    format!("moved to a sandbox of its own: roll can't tell who made {old}, so commands there would ask first. {old} is left as it was, and can be deleted")
+/// `one_user`: roll made it, but its agents run as the daemon's own user (an older sandbox), so
+/// full access there could reach the daemon's data.
+pub(crate) fn moved_text(old: &str, one_user: bool) -> String {
+    let why = if one_user { format!("{old} runs its commands as roll's own user") } else { format!("roll can't tell who made {old}") };
+    format!("moved to a sandbox of its own: {why}, so commands there would ask first. {old} is left as it was, and can be deleted")
+}
+
+/// What the move's word adds for a bot that runs on a plan's sign-in, which stays on the old
+/// sandbox: how to sign in on the new one, or what to give it instead.
+pub(crate) fn sign_in_again(provider: &str) -> String {
+    let login = match provider {
+        "codex" => "codex login",
+        "claude" => "claude login",
+        _ => "its provider's login",
+    };
+    format!(". Its sign-in stays on the old sandbox: to run on a plan here, sign in once in the new sandbox's terminal (`{login}`), or give it the model gateway or an endpoint in its settings")
 }
 
 /// Inside a write: a line of roll's in turn `turn`'s chat (`bot_actions`, of `kind`), audited.
@@ -213,13 +255,19 @@ pub(crate) fn note(c: &Conn<'_>, turn: &str, kind: &str, text: &str) -> code_sql
 }
 
 /// The routes a bot's turn's token reaches before its turn is lowered: those whose answer is only
-/// roll's own words. Its report (an empty 204), and the agents' command route for
-/// [`TURN_COMMANDS`] (answered with an id or Ok; its handler lowers first for any other command).
-/// Every other route waits for the lowering ([`before_serving`]), by route, never by what an answer
-/// holds.
+/// roll's own words. Its report (an empty 204), the agents' command route for [`TURN_COMMANDS`]
+/// (answered with an id or Ok; its handler lowers first for any other command), and a personal
+/// bot's own profile of its person (`bots/profile.rs`: saving to it, reading it, forgetting an
+/// entry; their answers are roll's words, the bot's own text and the person's own profile, and their
+/// own rules hold: only the person's own bot, in their own chat, writing only from a trusted turn,
+/// a secret only as a card). Every other route waits for the lowering ([`before_serving`]), by
+/// route, never by what an answer holds.
 pub(crate) const SERVES_ROLLS_OWN: &[(&str, &str)] = &[
     ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
     ("POST", "/v1/code/agents/{owner}/machines/{machine}/commands"),
+    ("GET", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}"),
 ];
 
 /// The commands a turn sends before it's lowered (their replies are an id or Ok).
@@ -312,6 +360,122 @@ pub(crate) fn may_raise(code: &Code, turn: &str) -> crate::Result<bool> {
     Ok(matches!(row, Some((false, false))))
 }
 
+/// Whether roll's barrier runs now: full access is on (new turns may run in it), or some turn
+/// may still run threads in it, not lowered yet (`full_on` and no `lowered_at`, whatever the
+/// switch says now: a restart, a rollback or a node with the switch off never leaves such a turn
+/// unguarded). Off with no such turn, every path is as it was before any of this. Unknown: yes.
+pub(crate) fn active(code: &Code) -> bool {
+    if code.full_access_enabled() {
+        return true;
+    }
+    !matches!(
+        code.db.sql().query_row("SELECT 1 FROM bot_turns WHERE full_on IS NOT NULL AND lowered_at IS NULL AND ended_at IS NULL LIMIT 1", (), |_| Ok(())).optional(),
+        Ok(None)
+    )
+}
+
+/// The turns that may still run threads in full_access and weren't lowered (running ones).
+fn unlowered(code: &Code) -> crate::Result<Vec<String>> {
+    Ok(code.db.sql().query("SELECT id FROM bot_turns WHERE full_on IS NOT NULL AND lowered_at IS NULL AND ended_at IS NULL", (), |r| r.get(0))?)
+}
+
+/// With full access off (a restart, a rollback): every turn that may still run threads in it is
+/// sent `bot.lower` once, at start (one Ok lowers every turn on its sandbox, [`lowered`]). One whose
+/// daemon doesn't answer stays guarded: the barrier runs while it's there ([`active`]), so outside
+/// text for it waits for its lowering, as with full access on.
+fn lower_all_while_off(code: &Arc<Code>) {
+    if code.full_access_enabled() {
+        return;
+    }
+    let weak = Arc::downgrade(code);
+    tokio::spawn(async move {
+        let Some(code) = weak.upgrade() else { return };
+        let turns = match unlowered(&code) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the turns to lower with full access off");
+                return;
+            }
+        };
+        for t in turns {
+            // Lowered meanwhile with another turn on its sandbox: nothing more to send.
+            if !waits_turn(&code, &t) {
+                continue;
+            }
+            if !before_outside(&code, Holder::Turn(t.clone())).await {
+                tracing::info!(turn = %t, "a turn that may run in full access isn't lowered (full access is off): outside text for it waits for its lowering");
+            }
+        }
+    });
+}
+
+/// The migration that runs the first time roll starts with full access on: its time is when it
+/// went on.
+pub(crate) const ENABLED: &str = "bots_full_access_on";
+
+/// [`ENABLED`]: every turn that started before holds outside text for good.
+pub(crate) fn turns_before_enabled(c: &Conn<'_>) -> code_sql::Result<()> {
+    c.execute("UPDATE bot_turns SET untrusted = 1 WHERE started_at IS NOT NULL AND COALESCE(untrusted, 0) = 0", ())?;
+    Ok(())
+}
+
+/// When a node first started with full access off since it was last on (`code_migrations`' row of
+/// this name; [`switch_seen`]).
+pub(crate) const SEEN_OFF: &str = "bots_full_access_seen_off";
+
+/// As a node opens the control database (after [`ENABLED`]): with full access off, the first time
+/// since it was on is kept; on again, every turn that started since then holds outside text for
+/// good (while off, what a turn read may not all have been kept), and a chat that goes on from one
+/// says that a fresh one runs in full access ([`fresh_note`], from now). A replica leaves it to its
+/// home.
+pub(crate) fn switch_seen(db: &code_sql::Db, on: bool) -> code_sql::Result<()> {
+    if db.is_read_only() {
+        return Ok(());
+    }
+    db.write(|c| {
+        if !on {
+            c.execute("INSERT INTO code_migrations (name, at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING", params![SEEN_OFF, now_ms()])?;
+            return Ok(());
+        }
+        let Some(off) = c.query_row("SELECT at FROM code_migrations WHERE name = ?", [SEEN_OFF], |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
+        c.execute("UPDATE bot_turns SET untrusted = 1 WHERE started_at IS NOT NULL AND started_at * 1000 >= ? AND COALESCE(untrusted, 0) = 0", [off])?;
+        c.execute("UPDATE code_migrations SET at = ? WHERE name = ?", params![now_ms(), ENABLED])?;
+        c.execute("DELETE FROM code_migrations WHERE name = ?", [SEEN_OFF])?;
+        Ok(())
+    })
+}
+
+/// The chat's word that full access starts with a fresh chat ([`fresh_note`]).
+pub(crate) const FRESH: &str = "fresh.needed";
+
+/// What it says.
+pub(crate) const FRESH_TEXT: &str = "this chat began before full access on its own sandbox was on, so its commands ask first; Start fresh to run without asking";
+
+/// A chat's turn that goes on from one before full access went on ([`ENABLED`]): its chat says
+/// once that a fresh one runs in it.
+pub(crate) fn fresh_note(code: &Code, turn: &str, session: &str) -> crate::Result<()> {
+    let sql = code.db.sql();
+    let Some(since) = sql.query_row("SELECT at FROM code_migrations WHERE name = ?", [ENABLED], |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
+    let said = sql.write(|c| -> code_sql::Result<Option<String>> {
+        let before = c
+            .query_row("SELECT 1 FROM bot_turns WHERE session_id = ? AND id <> ? AND started_at IS NOT NULL AND created_at * 1000 < ? LIMIT 1", params![session, turn, since], |_| Ok(()))
+            .optional()?
+            .is_some();
+        let noted = c
+            .query_row("SELECT 1 FROM bot_actions WHERE kind = ? AND turn_id IN (SELECT id FROM bot_turns WHERE session_id = ?) LIMIT 1", params![FRESH, session], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !before || noted {
+            return Ok(None);
+        }
+        note(c, turn, FRESH, FRESH_TEXT)
+    })?;
+    if let Some(s) = said {
+        code.push_bot_session(&s);
+    }
+    Ok(())
+}
+
 /// What a held request answers.
 pub(crate) fn held() -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -324,10 +488,6 @@ pub(crate) fn held() -> axum::response::Response {
 /// daemon first ([`before_outside`]); no word in time: held, before the route runs. Whatever form
 /// the token comes in ([`crate::credential`]: a header's Bearer or Basic, git's too).
 pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::State<Arc<Code>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    // Off, nothing is lowered: as it always was.
-    if !code.full_access_enabled() {
-        return next.run(req).await;
-    }
     let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
     if SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == req.method().as_str() && *r == route) {
         return next.run(req).await;
@@ -344,8 +504,14 @@ pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::St
     let turn: String = match code.db.sql().query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |r| r.get(0)).optional() {
         Ok(None) => return next.run(req).await,
         Ok(Some(t)) => t,
+        Err(_) if !active(&code) => return next.run(req).await,
         Err(_) => return held(),
     };
+    // Nothing to lower anywhere (full access off, no turn that may run in it): served as it always
+    // was (full access going on again trusts nothing that ran meanwhile: [`switch_seen`]).
+    if !active(&code) {
+        return next.run(req).await;
+    }
     if before_outside(&code, Holder::Turn(turn)).await { next.run(req).await } else { held() }
 }
 
@@ -374,16 +540,23 @@ fn waits(code: &Code, grant: &str) -> crate::Result<bool> {
 }
 
 impl Code {
-    /// Whether roll lowers bots' turns at all (full access on): roll's platform holds, cuts and
-    /// looks nothing up for a turn's grant otherwise.
+    /// At boot: with full access off, every turn that may still run in it is lowered
+    /// ([`lower_all_while_off`]); with it on, the turns before it hold outside text for good
+    /// ([`super::full_access_since`]).
+    pub fn start_bot_guards(self: &Arc<Self>) {
+        lower_all_while_off(self);
+    }
+
+    /// Whether roll's barrier runs now ([`active`]): roll's platform holds, cuts and looks nothing
+    /// up for a turn's grant otherwise.
     pub fn lowers_turns(&self) -> bool {
-        self.full_access_enabled()
+        active(self)
     }
 
     /// roll's platform MCP asks whether a turn's grant's answers are cut (its turn would wait for
     /// its lowering): [`waits`], off the runtime; unknown is yes.
     pub async fn platform_waits(self: &Arc<Self>, grant: &str) -> bool {
-        if !self.full_access_enabled() {
+        if !active(self) {
             return false;
         }
         let (code, grant) = (self.clone(), grant.to_string());
@@ -393,9 +566,52 @@ impl Code {
     /// roll's platform MCP is about to answer `grant` with outside text: whether it may (a bot's
     /// turn's threads ask first, docs/code/bots.md "Its own sandbox"); `false` withholds it.
     pub async fn platform_before_outside(self: &Arc<Self>, grant: &str) -> bool {
-        if !self.full_access_enabled() {
+        if !active(self) {
             return true;
         }
         before_outside(self, Holder::Grant(grant.to_string())).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Full access on for the first time: every turn that started before holds outside text for
+    /// good, so a chat that goes on from one inherits it; one that never started keeps what it had.
+    #[test]
+    fn the_turns_before_full_access_went_on_hold_outside_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "enabled").unwrap();
+        db.write(|c| -> code_sql::Result<()> {
+            c.execute_batch(
+                "CREATE TABLE bot_turns (id TEXT PRIMARY KEY, started_at INTEGER, untrusted INTEGER);
+                 INSERT INTO bot_turns VALUES ('ran', 10, 0), ('read', 10, 1), ('waiting', NULL, 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.migrate(super::ENABLED, super::turns_before_enabled).unwrap();
+        let rows: Vec<(String, i64)> = db.query("SELECT id, untrusted FROM bot_turns ORDER BY id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(rows, [("ran".to_string(), 1), ("read".to_string(), 1), ("waiting".to_string(), 0)]);
+    }
+
+    /// Off, then on again: the turns that started while it was off hold outside text for good (what
+    /// they read wasn't all kept); one from before stays as it was, and the next time off is kept
+    /// afresh.
+    #[test]
+    fn full_access_on_again_trusts_nothing_that_ran_while_it_was_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "seen").unwrap();
+        db.migrate("schema", |c| c.execute_batch("CREATE TABLE bot_turns (id TEXT PRIMARY KEY, started_at INTEGER, untrusted INTEGER);")).unwrap();
+        db.migrate(super::ENABLED, super::turns_before_enabled).unwrap();
+        let now = code_sql::now_ms() / 1000;
+        db.execute("INSERT INTO bot_turns VALUES ('before', ?, 0)", [now - 100]).unwrap();
+        super::switch_seen(&db, false).unwrap();
+        super::switch_seen(&db, false).unwrap();
+        db.execute("INSERT INTO bot_turns VALUES ('while_off', ?, 0)", [now + 1]).unwrap();
+        super::switch_seen(&db, true).unwrap();
+        let rows: Vec<(String, i64)> = db.query("SELECT id, untrusted FROM bot_turns ORDER BY id", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(rows, [("before".to_string(), 0), ("while_off".to_string(), 1)]);
+        let seen: i64 = db.query_row("SELECT COUNT(*) FROM code_migrations WHERE name = ?", [super::SEEN_OFF], |r| r.get(0)).unwrap();
+        assert_eq!(seen, 0, "kept afresh the next time it's off");
     }
 }

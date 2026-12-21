@@ -1078,6 +1078,35 @@ async fn bot_lower_lowers_every_thread_of_the_turn_before_it_answers() {
     assert!(matches!(w.run(raise).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
 }
 
+/// On a bot's own sandbox every turn runs as the one agent user, so trust is the sandbox's: one
+/// turn's `bot.lower` lowers every bot turn there with it (each running session restarted, so only
+/// what was started before it is ended), a person's thread left be; a repeat that finds nothing
+/// raised restarts nothing.
+#[tokio::test]
+async fn on_its_own_sandbox_one_turns_lowering_lowers_every_turn_there() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    w.host.lower_sandbox_wide(true);
+    let first = lead_of(&w, "codex", RuntimeMode::FullAccess, Some("btn_1")).await;
+    let second = lead_of(&w, "codex", RuntimeMode::FullAccess, Some("btn_2")).await;
+    let person = lead_of(&w, "codex", RuntimeMode::FullAccess, None).await;
+    let sessions = || codex.sessions();
+    let (s1, s2, sp) = (codex.session(0).await, codex.session(1).await, codex.session(2).await);
+    assert_eq!(w.run(Command::BotLower { turn: "btn_1".into() }).await, Reply::Ok);
+    assert!(s1.calls().contains(&Call::Close) && s2.calls().contains(&Call::Close), "both turns' sessions start again");
+    assert!(!sp.calls().contains(&Call::Close), "a person's thread is left be");
+    let s = w.state().await;
+    assert_eq!((s.thread(&first).unwrap().runtime_mode, s.thread(&second).unwrap().runtime_mode, s.thread(&person).unwrap().runtime_mode), (RuntimeMode::AutoEdit, RuntimeMode::AutoEdit, RuntimeMode::FullAccess));
+    w.wait("the restarted sessions", |_| (sessions().len() == 5).then_some(())).await;
+    // The other turn is lowered for good too: its next thread starts at auto_edit.
+    let later = lead_of(&w, "codex", RuntimeMode::FullAccess, Some("btn_2")).await;
+    assert_eq!(w.state().await.thread(&later).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+    let count = sessions().len();
+    assert_eq!(w.run(Command::BotLower { turn: "btn_2".into() }).await, Reply::Ok);
+    settle().await;
+    assert_eq!(sessions().len(), count, "nothing raised: nothing restarted");
+}
+
 /// A stop the provider couldn't confirm leaves the thread as it was, unresolved: `bot.lower` answers
 /// no Ok then, and the next one tries again until it holds (docs/code/bots.md, "Its own sandbox").
 #[tokio::test]

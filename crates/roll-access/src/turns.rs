@@ -116,8 +116,9 @@ pub trait GrantEvents: Send + Sync + 'static {
         Box::pin(async { true })
     }
 
-    /// Whether roll lowers bots' turns at all (roll code's full access is on): nothing below holds,
-    /// cuts or looks anything up for a turn's grant otherwise, and every path is as it always was.
+    /// Whether roll's barrier for bots' turns runs (roll code's full access is on, or some turn may
+    /// still run in it): nothing below holds, cuts or looks anything up for a turn's grant
+    /// otherwise, and every path is as it always was. Roll code gone (shutting down): yes.
     fn lowering(&self) -> bool {
         false
     }
@@ -156,8 +157,9 @@ impl Access {
     }
 
     /// Whether an answer bringing outside text may reach `grant`'s holder now
-    /// ([`GrantEvents::before_outside`]). Off ([`Access::turn_lowering`]), or nobody listening: yes, as it always was (rolld always installs
-    /// a listener, one that says yes where no bot's turn can exist).
+    /// ([`GrantEvents::before_outside`]). With roll's barrier off ([`Access::turn_lowering`]): yes,
+    /// as it always was. Nobody listening (a node without roll code, which rolld gives no listener):
+    /// no, nothing there can lower a turn.
     pub async fn before_outside(&self, grant: &str) -> bool {
         if !self.turn_lowering() {
             return true;
@@ -168,9 +170,10 @@ impl Access {
         }
     }
 
-    /// Whether roll lowers bots' turns at all ([`GrantEvents::lowering`]): nobody listening is no.
+    /// Whether roll's barrier for bots' turns runs ([`GrantEvents::lowering`]). Nobody listening (a
+    /// node without roll code) is yes, and every turn's grant there is held: nothing can lower it.
     pub fn turn_lowering(&self) -> bool {
-        self.grant_events.get().is_some_and(|e| e.lowering())
+        self.grant_events.get().is_none_or(|e| e.lowering())
     }
 
     /// Whether a grant's answers of `catalog::TURN_CUT`'s tools are cut now

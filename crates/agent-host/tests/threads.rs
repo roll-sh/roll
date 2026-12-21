@@ -254,9 +254,11 @@ async fn mode_changes_switch_live_or_restart_with_resume() {
 
 /// A lower runtime mode reaches a running turn before its next tool call, never only from the
 /// next run (roll lowers a bot's turn that read outside text, docs/code/bots.md "Its own
-/// sandbox"): a session that takes it in the running turn (Claude) has it at once; any other's
-/// process ends before the command answers (Codex takes its policy per turn, Pi only at its
-/// start), and the same run goes on in a new session that has it.
+/// sandbox"): a session that takes it in the running turn has it at once (none of the providers
+/// does yet: Claude's doesn't reach its Task subagents); any other's process ends before the
+/// command answers (Codex takes its policy per turn), and the same run goes on in a new session
+/// that has it. A bot's turn on a provider whose web tools the daemon can't turn off (Pi) never
+/// runs in full access at all.
 #[tokio::test]
 async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
     let live = manual("claude", Capabilities { mode_switch: true, ..Capabilities::default() });
@@ -292,7 +294,11 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         orchestrator: false,
         bot_turn: Some("btn_t".into()),
     };
-    for (provider, fake) in [("claude", &live), ("codex", &per_turn), ("pi", &restarts)] {
+    let Reply::Created { id } = w.run(turn_thread("pi")).await else { panic!() };
+    let capped = restarts.session(0).await;
+    assert_eq!(capped.config.runtime_mode, RuntimeMode::AutoEdit, "Pi's web tools can't be turned off");
+    assert_eq!(w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await.runtime_mode, RuntimeMode::AutoEdit);
+    for (provider, fake) in [("claude", &live), ("codex", &per_turn)] {
         let Reply::Created { id } = w.run(turn_thread(provider)).await else { panic!() };
         let thread = ThreadId(id);
         let first = fake.session(0).await;
@@ -321,13 +327,13 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
     }
     // Any other thread is as it always was: its new mode is for its next run, its session left be.
     let thread = w.thread("pi", Some("go"), false).await;
-    let first = restarts.session(1 + 1).await;
+    let first = restarts.session(1).await;
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     assert_eq!(w.run(lower(&thread)).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.runtime_mode == RuntimeMode::AutoEdit).await;
     assert_eq!(t.status, ThreadStatus::Running);
     assert!(!first.calls().contains(&Call::Close), "{:?}", first.calls());
-    assert_eq!(restarts.sessions().len(), 3);
+    assert_eq!(restarts.sessions().len(), 2);
 }
 
 #[tokio::test]

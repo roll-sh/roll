@@ -109,7 +109,7 @@ pub(crate) async fn apply(code: &Arc<Code>, caller: &Caller, o: &Owner, data: &V
     let sandbox = match action {
         Action::Create { name, size } => {
             let body = Body(json!({ "name": name, "size": size }));
-            let (_, Json(v)) = super::create(State(code.clone()), caller.clone(), Default::default(), Path(o.name.clone()), body).await?;
+            let (_, Json(v)) = super::create(State(code.clone()), caller.clone(), Default::default(), Default::default(), Path(o.name.clone()), body).await?;
             v["sandbox"].clone()
         }
         Action::Start { id } => lifecycle(code, &o.id, &id, Desired::Running).await?.0,

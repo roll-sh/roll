@@ -117,6 +117,90 @@ pub fn agent() -> Option<&'static Agent> {
     AGENT.get()
 }
 
+/// The processes of real user `uid` now, this process and the sessions in `keep` never among them
+/// (a person's terminal leads its own session; what's moved out of one with `setsid` isn't kept).
+/// `/proc` that can't be read is an error; a process that ended meanwhile is skipped.
+pub fn processes_of(uid: u32, keep: &[i32]) -> std::io::Result<Vec<i32>> {
+    let me = std::process::id() as i32;
+    // Gone meanwhile: nothing left of it to end.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH);
+    let mut found = Vec::new();
+    for e in std::fs::read_dir("/proc")? {
+        let Some(pid) = e?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(s) => s,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let real = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|r| r.split_whitespace().next()?.parse::<u32>().ok());
+        if real != Some(uid) {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => s,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        // The fields after the command's `)`: the session is the 4th.
+        let session = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split_whitespace().nth(3)?.parse::<i32>().ok());
+        let Some(session) = session else { return Err(std::io::Error::other(format!("/proc/{pid}/stat can't be read"))) };
+        if !keep.contains(&session) {
+            found.push(pid);
+        }
+    }
+    Ok(found)
+}
+
+/// Ends every process of the agent user `uid` but the sessions in `keep` ([`processes_of`]): each
+/// is stopped first, and the user's processes are read again until no new one appears (a watcher
+/// that forks again can't once it's stopped), then all are killed. How many. Any failure but a
+/// process that already ended is an error.
+pub fn freeze_and_kill(uid: u32, keep: &[i32]) -> std::io::Result<usize> {
+    let signal = |pid: i32, sig: libc::c_int| {
+        // SAFETY: a signal to a process of the agent user (CAP_KILL).
+        if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    freeze_then_kill(|| processes_of(uid, keep), signal)
+}
+
+/// How many times [`freeze_then_kill`] reads the processes again before it gives up (a process that
+/// keeps new ones coming faster than they're stopped).
+const FREEZE_ROUNDS: usize = 200;
+
+/// [`freeze_and_kill`] over `scan` and `signal`.
+fn freeze_then_kill(mut scan: impl FnMut() -> std::io::Result<Vec<i32>>, signal: impl Fn(i32, libc::c_int) -> std::io::Result<()>) -> std::io::Result<usize> {
+    let send = |pid: i32, sig| match signal(pid, sig) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("signalling process {pid}: {e}"))),
+    };
+    let mut stopped = std::collections::BTreeSet::new();
+    for _ in 0..FREEZE_ROUNDS {
+        let new: Vec<i32> = scan()?.into_iter().filter(|p| !stopped.contains(p)).collect();
+        if new.is_empty() {
+            let mut killed = 0;
+            for pid in stopped {
+                if send(pid, libc::SIGKILL)? {
+                    killed += 1;
+                }
+            }
+            return Ok(killed);
+        }
+        for pid in new {
+            send(pid, libc::SIGSTOP)?;
+            stopped.insert(pid);
+        }
+    }
+    // Still new ones: end what's stopped, and say it didn't all end.
+    for pid in stopped {
+        let _ = send(pid, libc::SIGKILL);
+    }
+    Err(std::io::Error::other("the agent user's processes kept starting new ones"))
+}
+
 /// What this daemon's `hello` names ([`agent_proto::feature`]): every feature of this build,
 /// and [`agent_proto::feature::ISOLATED`] when agents run as their own user.
 pub fn features() -> Vec<String> {
@@ -925,5 +1009,66 @@ mod tests {
             }
         }
         assert!(unconfined.is_empty(), "children not confined to the agent user (crate::user::confine): {unconfined:#?}");
+    }
+}
+
+#[cfg(test)]
+mod stray_tests {
+    use std::os::unix::process::CommandExt;
+
+    /// A watcher that keeps forking (its children in its process group) doesn't outlive the
+    /// freeze: every one is stopped before any is killed. Only this test's own group is touched.
+    #[test]
+    fn a_reforking_watcher_does_not_outlive_the_freeze() {
+        let watcher = std::process::Command::new("sh")
+            .args(["-c", "while :; do (sleep 30 &); sleep 0.01; done"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = watcher.id() as i32;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let in_group = || -> std::io::Result<Vec<i32>> {
+            let uid = unsafe { libc::getuid() };
+            Ok(super::processes_of(uid, &[])?
+                .into_iter()
+                .filter(|pid| {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    stat.rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<i32>().ok()) == Some(group)
+                })
+                .collect())
+        };
+        assert!(in_group().unwrap().len() > 1, "the watcher forked");
+        let signal = |pid: i32, sig| if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        assert!(super::freeze_then_kill(in_group, signal).unwrap() > 1);
+        let mut watcher = watcher;
+        let _ = watcher.wait();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let left: Vec<i32> = in_group().unwrap().into_iter().filter(|pid| !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z ")).collect();
+        assert!(left.is_empty(), "outlived the freeze: {left:?}");
+    }
+
+    /// A person's terminal leads its own session: left be.
+    #[test]
+    fn a_persons_terminal_session_is_left_be() {
+        let terminal = std::process::Command::new("setsid").args(["sleep", "30"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pid = terminal.id() as i32;
+        let uid = unsafe { libc::getuid() };
+        assert!(super::processes_of(uid, &[]).unwrap().contains(&pid));
+        assert!(!super::processes_of(uid, &[pid]).unwrap().contains(&pid), "its session is kept");
+        let mut terminal = terminal;
+        terminal.kill().unwrap();
+        let _ = terminal.wait();
+    }
+
+    /// A process that ended meanwhile is no failure; any other failure to stop or end one is, so
+    /// the lowering doesn't answer Ok.
+    #[test]
+    fn a_signal_that_fails_is_an_error() {
+        let err = |n| Err(std::io::Error::from_raw_os_error(n));
+        let mut scans = vec![vec![], vec![1, 2, 3]];
+        assert_eq!(super::freeze_then_kill(|| Ok(scans.pop().unwrap_or_default()), |pid, _| if pid == 2 { err(libc::ESRCH) } else { Ok(()) }).unwrap(), 2);
+        let mut scans = vec![vec![], vec![1, 2]];
+        assert!(super::freeze_then_kill(|| Ok(scans.pop().unwrap_or_default()), |pid, _| if pid == 2 { err(libc::EPERM) } else { Ok(()) }).is_err());
     }
 }

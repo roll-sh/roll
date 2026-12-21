@@ -23,6 +23,13 @@ fn key(turn: &str) -> String {
 const LOWERED: RuntimeMode = RuntimeMode::AutoEdit;
 
 impl Host {
+    /// Lowers every bot turn here together, as a daemon whose agents run as a user of their own
+    /// does (tests: what's ended stays a real agent user's alone).
+    #[doc(hidden)]
+    pub fn lower_sandbox_wide(&self, on: bool) {
+        self.sandbox_wide.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Whether the thread with `private` must run in `auto_edit` at most: it was lowered, or its
     /// turn is. Unknown (the setting can't be read) counts as lowered.
     pub(crate) fn is_lowered(&self, private: &Private) -> bool {
@@ -63,18 +70,46 @@ impl Host {
 
     /// `bot.lower`: the turn is lowered for good, and every thread of it (and every agent of one)
     /// runs in `auto_edit` at most before this answers Ok, a running one in its live session.
+    ///
+    /// Where agents run as a user of their own (a bot's own sandbox), trust is the sandbox's: every
+    /// turn of it runs as that one user, so one turn's lowering lowers every bot turn here with it.
+    /// When a thread of them ran above `auto_edit`, every process of the agent user is first stopped
+    /// and then ended (a watcher left behind with setsid or nohup, a subagent of a session, the
+    /// sessions themselves), people's terminals' sessions left be, and then each session starts
+    /// again under `auto_edit`, its run going on. A repeat that finds nothing above `auto_edit`
+    /// ends nothing. A process it can't end, or `/proc` it can't read, is an error: no Ok.
     pub(crate) async fn bot_lower(&self, turn: &str) -> Res<Reply> {
         if turn.is_empty() {
             return Err(Fail::Invalid("bot.lower needs a turn".into()));
         }
-        self.store.put_setting(&key(turn), &true)?;
-        let mut todo: Vec<ThreadId> = Vec::new();
+        let agent = crate::user::agent();
+        let wide = self.sandbox_wide.load(std::sync::atomic::Ordering::SeqCst);
+        let above = |m: RuntimeMode| super::tasks::runtime_rank(m) > super::tasks::runtime_rank(LOWERED);
+        let mut threads: Vec<(ThreadId, Option<String>, bool)> = Vec::new();
         for e in self.store.list(EntityKind::Thread)? {
             let agent_proto::Entity::Thread(t) = e else { continue };
-            if self.store.thread_state::<Private>(&t.id)?.is_some_and(|p| p.bot_turn.as_deref() == Some(turn)) {
-                todo.push(t.id);
+            if let Some(p) = self.store.thread_state::<Private>(&t.id)? {
+                threads.push((t.id, p.bot_turn, above(t.runtime_mode)));
             }
         }
+        let mut turns: std::collections::BTreeSet<String> = std::collections::BTreeSet::from([turn.to_string()]);
+        if wide {
+            turns.extend(threads.iter().filter_map(|(_, t, _)| t.clone()));
+        }
+        // Raised: a thread of these turns above auto_edit (what ran there ran without asking).
+        let raised = threads.iter().any(|(_, t, up)| *up && t.as_ref().is_some_and(|t| turns.contains(t)));
+        for t in &turns {
+            self.store.put_setting(&key(t), &true)?;
+        }
+        // Sandbox-wide: nothing of the agent user's goes on (stopped, then ended, before any session
+        // starts again), and every live session of these turns starts again below.
+        let restart = raised && wide;
+        if restart && let Some(agent) = agent {
+            let ended = crate::user::freeze_and_kill(agent.uid, &self.terminal_sessions())
+                .map_err(|e| Fail::Provider(format!("what the agent user ran couldn't all be ended: {e}")))?;
+            tracing::info!(turn, turns = turns.len(), ended, "ended what the agent user ran before the lowering");
+        }
+        let mut todo: Vec<ThreadId> = threads.into_iter().filter(|(_, t, _)| t.as_ref().is_some_and(|t| turns.contains(t))).map(|(id, _, _)| id).collect();
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = todo.pop() {
             if !seen.insert(id.clone()) {
@@ -84,7 +119,7 @@ impl Host {
             let Ok(mut rt) = self.lock(&id).await else { continue };
             rt.private.lowered = true;
             self.hold_lowered(&mut rt)?;
-            self.lower_running(&mut rt).await?;
+            self.lower_running_with(&mut rt, restart).await?;
             // A session whose stop its provider never confirmed: no Ok until it does.
             if rt.private.unresolved_stop.is_some() {
                 return Err(Fail::Provider("a session of the turn hasn't said it stopped yet".into()));

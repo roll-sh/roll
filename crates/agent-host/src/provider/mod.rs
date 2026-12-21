@@ -107,6 +107,10 @@ pub struct SessionConfig {
     /// so no key of the machine's goes to the pool. Claude and Codex honour it; the pool serves
     /// only them.
     pub provider: Option<ProviderConfig>,
+    /// The provider's own web tools are off (a roll bot's session in `full_access`: what it reads
+    /// from the web goes through roll's tools, which lower its turn first; docs/code/bots.md, "Its
+    /// own sandbox"). Claude: WebFetch and WebSearch disallowed; Codex: its web search off.
+    pub no_web: bool,
 }
 
 /// Where a forked session's conversation comes from.

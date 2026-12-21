@@ -731,7 +731,7 @@ async fn command(
     let own_turn = caller.bot().and_then(|b| b.turn.clone());
     // Everything that lowers a turn runs only with full access on (`Code::full_access_enabled`):
     // off, this route is as it always was.
-    let lowering = code.full_access_enabled();
+    let lowering = crate::bots::lower::active(&code);
     // By the caller's own turn, whatever form its token came in (a header's Bearer or Basic).
     let allowed = crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str());
     if lowering
@@ -744,7 +744,9 @@ async fn command(
     // Answered in roll's words only while its turn would wait for its lowering (never with full
     // access off: nothing changes for a turn that can't run in it).
     let screened = lowering && allowed && own_turn.as_deref().is_some_and(|t| crate::bots::lower::waits_turn(&code, t));
-    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::token_of(&code, &headers).as_deref(), &m)?;
+    // A new thread runs in full access only on a provider whose own web tools its daemon turns off.
+    let web_off = b["command"]["type"] != "thread.create" || b["command"]["provider"].as_str().is_some_and(|p| agent_proto::ProviderId(p.into()).turns_web_off());
+    let full_access = caller.agent().is_some() && web_off && super::policy::full_access(&code, &caller, crate::mcp::token_of(&code, &headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
@@ -905,10 +907,19 @@ async fn command(
         _ => None,
     };
     let has_dest = lowering && dest.is_some();
+    // Words or an answer from someone who read outside text (their token's mark, or marks that
+    // can't be read), whoever they are.
+    let outside_words = matches!(kind.as_str(), "message.send" | "message.edit" | "message.promote" | "request.respond") && crate::mcp_flow::handed_untrusted().is_some();
     let dest_turn = match dest {
-        Some(d) if lowering => crate::bots::lower::turn_of(&code, &o.id, d)?,
+        Some(d) if lowering || outside_words => crate::bots::lower::turn_of(&code, &o.id, d)?,
         _ => None,
     };
+    // Into a bot turn's thread: the turn holds it for good, whatever lowering does below.
+    if outside_words
+        && let Some(t) = &dest_turn
+    {
+        code.db.sql().write(|c| crate::bots::lower::mark(c, t))?;
+    }
     // A turn's words, settings and forks go to its own threads only.
     if let Some(turn) = &turn
         && has_dest
@@ -930,11 +941,10 @@ async fn command(
     {
         *runtime_mode = Some(agent_proto::RuntimeMode::AutoEdit);
     }
-    // Words from someone who read outside text (their token's mark, or marks that can't be read),
-    // whoever they are, into a bot turn's thread: that turn's threads ask first.
+    // Such words into a bot turn's thread: that turn's threads ask first.
     if let Some(dest_turn) = &dest_turn
-        && matches!(kind.as_str(), "message.send" | "message.edit" | "message.promote" | "request.respond")
-        && crate::mcp_flow::handed_untrusted().is_some()
+        && lowering
+        && outside_words
         && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Turn(dest_turn.clone())).await
     {
         return Ok(crate::bots::lower::held());

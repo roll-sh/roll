@@ -178,6 +178,11 @@ struct Args {
     /// Unset, with `ROLL_DASHBOARD_ORIGIN` set: that origin (its first), never a request's Host.
     #[arg(long, env = "ROLL_WEB_URL", default_value = DEFAULT_WEB_URL)]
     web_url: String,
+    /// Bots' trusted turns run in full_access on their own two-user sandbox, asking before no
+    /// command until they read outside text (docs/code/bots.md, "Its own sandbox"). Off: no new
+    /// turn gets it, and every turn that may still run in it is lowered.
+    #[arg(long, env = "ROLL_BOTS_FULL_ACCESS", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "true")]
+    bots_full_access: bool,
     /// Let roll code's webhooks and review apps reach loopback and private addresses (local
     /// development only). Unset: allowed only on an open daemon (no ROLL_CODE_TOKEN).
     #[arg(long, env = "ROLL_CODE_WEBHOOK_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
@@ -1841,6 +1846,7 @@ async fn start_code(
     let objects = pg_storage::Objects::new_durable(storage)?;
     let code_public = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     let mut code_config = code_control::Config {
+        bots_full_access: args.bots_full_access,
         admin_token: args.code_token.clone().filter(|t| !t.is_empty()),
         operator_token: auth.token(),
         git_url: args.code_git_url.clone().unwrap_or_else(|| default_git_url(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), &code_public)),
@@ -1900,6 +1906,8 @@ async fn start_code(
     }
     // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
     code.start_machine_expiry();
+    // Bots' turns that may run in full access are guarded whatever the switch says now.
+    code.start_bot_guards();
     // After a key rotation, what only the previous key opens is sealed again with the current one.
     code.start_reseal();
     // Linear: roll's OAuth app (ROLL_LINEAR_CLIENT_ID, ROLL_LINEAR_CLIENT_SECRET,

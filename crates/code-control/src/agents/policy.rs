@@ -12,6 +12,7 @@
 use crate::agents::store::MachineRow;
 use crate::{Caller, Code};
 use agent_proto::{Command, InteractionMode, RuntimeMode};
+use code_sql::OptionalExtension;
 
 /// Whether `caller`'s threads on `m` may run in `full_access`, from roll's records: it's a bot's
 /// turn whose words are its person's own (`bots::trusted_turn`: attended, in their chat, nothing
@@ -23,7 +24,20 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// (`bot_turns.untrusted`, so `trusted_turn` is `false` after the mark's hour too), and its threads
 /// already in `full_access` drop to `auto_edit` (`bots::lower`). This is only roll's upper bound:
 /// the daemon holds a lowered turn's threads, agents and forks at `auto_edit` whatever it's sent.
+///
+/// And the turn started in it there: its dispatch wrote `bot_turns.full_on` for `m` ([`may_start_full`]
+/// decided it then). A turn that didn't (an ACP bot's, one whose home moved, one dispatched by a node
+/// with full access off) never gains it later through a command.
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
+    let Caller::Owner { bot: Some(b), .. } = caller else { return Ok(false) };
+    let Some(turn) = &b.turn else { return Ok(false) };
+    let started_full = code.db.sql().query_row("SELECT 1 FROM bot_turns WHERE id = ? AND full_on = ?", [turn.as_str(), m.id.as_str()], |_| Ok(())).optional()?.is_some();
+    Ok(started_full && may_start_full(code, caller, bearer, m)?)
+}
+
+/// [`full_access`] as a turn's dispatch decides it, before its `bot.start` (which then writes
+/// `full_on`): everything but having started in it.
+pub(crate) fn may_start_full(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
     // Off on every deployment until providers run as a user of their own: the daemon's 0600
     // agent.db holds the turn's token and endpoint keys, and a command in full_access runs as the
     // same user (`Config::bots_full_access`).

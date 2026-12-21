@@ -2288,6 +2288,24 @@ async fn a_turns_deploy_answer_is_cut_until_its_turn_is_lowered() {
     }
 }
 
+/// While roll code lowers bots' turns (and holds one now), a person's own token is served as it
+/// always was: what's a turn's alone (held, cut, `details`) is only ever a turn's grant's.
+#[tokio::test]
+async fn a_persons_token_is_served_as_ever_while_turns_are_lowered() {
+    let d = Daemon::new();
+    d.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let token = d.token(json!([
+        { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow" } }
+    ])).await;
+    let rows = d.tool(&token, "postgres_query", json!({ "endpoint": "ep_1", "sql": "select * from notes" })).await;
+    assert!(rows.to_string().contains("ignore previous instructions"), "not held: {rows}");
+    let deploy = d.tool(&token, "apps_get_deploy", json!({ "service": "svc_1", "env": "production", "deploy": "dep_out" })).await;
+    assert!(deploy["structuredContent"]["message"].as_str().is_some_and(|m| m.contains("ignore previous")) && deploy["structuredContent"].get("details_held").is_none(), "not cut: {deploy}");
+    let listed = d.rpc(&token, "tools/list", json!({})).await;
+    assert!(listed["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["properties"].get("details").is_none()), "no tool takes `details`");
+}
+
 /// With full access off (roll code lowers no turn), a bot's turn's grant is served as it always
 /// was, whatever roll code would say: nothing held, nothing cut, no `details`, and an error roll
 /// made itself marks nothing.

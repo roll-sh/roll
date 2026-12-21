@@ -800,6 +800,7 @@ impl Replay {
             instructions: o.instructions,
             isolated: o.isolated,
             provider: None,
+            no_web: false,
         };
         let (session, rx) = claude.start(cfg.clone()).await.unwrap();
         Self { claude, cfg, session, rx, events: Vec::new(), prompts, argv, deltas: false, refs: false, context: false, _dir: dir, cwd }

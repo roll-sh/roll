@@ -1945,13 +1945,24 @@ async fn a_persons_own_connection_is_theirs_and_their_own_bots_alone() {
     // Her own bot's turn, as her: her Linear's tools, called with her token.
     let connections = [id.clone()];
     let pal = d.turn("usr_ana", "bot_pal", &connections).await;
-    // Before her bot's turn is lowered, its list is roll's own tools: an upstream's (its words, in
-    // their descriptions) come once it is.
+    // Before her bot's turn is lowered, listing lowers nothing: her Linear's tools are listed by
+    // name in roll's words (the upstream's descriptions and schemas are its words), and calling one
+    // is held until the turn is lowered, as any other call is.
     d.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-    let before = d.names(&pal).await;
-    assert!(before.iter().all(|n| !n.starts_with("linear__")), "{before:?}");
+    let listed = d.rpc(&pal, "/v1/mcp", "tools/list", json!({})).await;
+    let theirs: Vec<&Value> = listed["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("linear__"))).collect();
+    assert_eq!(theirs.len(), 3, "{listed}");
+    for t in &theirs {
+        assert_eq!(t["description"], "linear tool; details and calling it switch this turn to asking first", "{t}");
+        assert_eq!(t["inputSchema"], json!({ "type": "object", "additionalProperties": true }), "{t}");
+    }
+    let held = d.tool(&pal, "linear__list_issues").await;
+    assert!(held["isError"] == true && held["structuredContent"]["held"] == true, "{held}");
+    assert_eq!(idp.lock().unwrap().calls, Vec::<String>::new(), "nothing sent while it's held");
     d.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(d.names(&pal).await.contains(&"linear__list_issues".to_string()));
+    let lowered = d.rpc(&pal, "/v1/mcp", "tools/list", json!({})).await;
+    let list_issues = lowered["tools"].as_array().unwrap().iter().find(|t| t["name"] == "linear__list_issues").unwrap();
+    assert_ne!(list_issues["description"], theirs[0]["description"], "lowered: the upstream's own: {list_issues}");
     let found = d.tool(&pal, "linear__list_issues").await;
     assert!(found["isError"] == false && said(&found).contains("\nthe issues of ana\n"), "{found}");
     assert_eq!(idp.lock().unwrap().calls, ["ana"]);

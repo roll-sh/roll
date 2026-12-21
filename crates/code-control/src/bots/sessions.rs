@@ -302,8 +302,12 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         list.push(steer);
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
-    // The running turn reads these words now: its token takes the sender's marks.
+    // The running turn reads these words now: its token takes the sender's marks, and outside
+    // text among them holds the turn for good (`bot_turns.untrusted`), whatever full access says.
     crate::mcp_flow::hand_marks(c, &turn)?;
+    if crate::mcp_flow::handed_untrusted().is_some() {
+        c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn.as_str()])?;
+    }
     c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -331,6 +335,8 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
     let model = model_of(&b)?.or(bot.model.clone());
     let turn_key = format!("message:{}:{}:{key}", s.id, a.by);
     let new_turn = new_id("btn");
+    // Read before the write (its own query): whether roll's barrier runs.
+    let lowering = crate::bots::lower::active(&code);
     let (turn, kept, mut promised) = code.db.sql().write(|c| -> Result<(String, Vec<Kept>, Promises)> {
         if let Some(again) = c.query_row("SELECT id FROM bot_turns WHERE key = ?", [turn_key.as_str()], |r| r.get::<_, String>(0)).optional()? {
             return Ok((again, vec![], Promises::default()));
@@ -339,7 +345,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
         if !open {
             return Err(Error::Coded(409, "session_closed", "This session has ended: ask the bot again to open a new one.".into()));
         }
-        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key, false, code.full_access_enabled())? {
+        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key, false, lowering)? {
             return Ok((turn, vec![], Promises::default()));
         }
         let t = now();
@@ -411,6 +417,8 @@ pub(crate) fn chat_of(db: &code_sql::Db, bot_id: &str, person: &str) -> code_sql
 pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
     let repo = chat_repo(code, a.bot, a.principal)?;
     let made = new_id("bss");
+    // Read before the write (its own query): whether roll's barrier runs.
+    let lowering = crate::bots::lower::active(code);
     let (sent, kept, mut promised) = code.db.sql().write(|c| -> Result<(Sent, Vec<Kept>, Promises)> {
         if let Some((turn, session)) = c.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [a.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
             return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
@@ -429,7 +437,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             }
         };
         if let Some(by) = a.asked_by
-            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct, code.full_access_enabled())?
+            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct, lowering)?
         {
             if by == a.person {
                 c.execute(MARK_READ, params![t, session])?;

@@ -382,7 +382,7 @@ async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
             Ok(m) => marks.merge(&m),
             // Unknown is outside text (with roll lowering bots' turns): what it hands a bot's turn
             // waits for its lowering.
-            Err(e) if code.full_access_enabled() => {
+            Err(e) if crate::bots::lower::active(&code) => {
                 tracing::warn!(error = %e, "reading a token's flow guard marks");
                 marks.merge(&Marks { untrusted: Some((crate::db::now_ms(), "the token's marks couldn't be read".into())), private: None });
             }
@@ -661,6 +661,12 @@ pub(crate) fn start_turn(code: &Code, token: &str, turn: &str, session: &str, un
             }
         }
         m.merge(&Marks { untrusted: untrusted.map(|w| (now, w.to_string())), private: private.map(|w| (now, w.to_string())) });
+        // Outside text it starts with holds it for good (`bot_turns.untrusted`), not only for its
+        // token's hour: nothing raises it later (`bots::lower::may_raise`), and a turn going on from
+        // it inherits it, full access on or off.
+        if m.untrusted.is_some() {
+            c.execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])?;
+        }
         m.clone().live(now).add_to(c, Table::Token, &hash)?;
         Ok::<_, crate::Error>(())
     })
@@ -1015,6 +1021,11 @@ impl Guard {
         if result["isError"] == true {
             return Ok(false);
         }
+        // A bot's turn that read outside text holds it for good, every time it does (not only when
+        // its token's mark is due): nothing later gives it full_access (`bots::lower::may_raise`).
+        if self.brings_outside(result, lockdown) {
+            self.code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = (SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL)", [self.token.as_str()])?;
+        }
         let now = crate::db::now_ms();
         // A mark is written the first time, then at most once a minute.
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
@@ -1037,7 +1048,7 @@ impl Guard {
         // (with roll lowering bots' turns; off, as it always was: nothing to mark).
         let caller = match self.code.caller(Some(bearer)) {
             Ok(c) => c,
-            Err(e) if self.code.full_access_enabled() => return Err(e),
+            Err(e) if crate::bots::lower::active(&self.code) => return Err(e),
             Err(_) => return Ok(false),
         };
         if !matches!(caller, Caller::Owner { .. } | Caller::App { .. }) {

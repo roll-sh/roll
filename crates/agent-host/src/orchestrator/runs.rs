@@ -551,6 +551,15 @@ impl Host {
     pub(crate) async fn ensure_session(&self, rt: &mut Rt) -> Res<()> {
         // A lowered bot turn's thread never starts or resumes above auto_edit (`bot.lower`).
         self.hold_lowered(rt)?;
+        // Nor does a bot's thread on a provider whose own web tools can't be turned off: what it
+        // read from the web would reach a session that never asks.
+        if (rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some())
+            && rt.thread.runtime_mode == RuntimeMode::FullAccess
+            && !rt.thread.provider.turns_web_off()
+        {
+            rt.thread.runtime_mode = RuntimeMode::AutoEdit;
+            self.put_thread(rt)?;
+        }
         // No session takes the place of one whose stop its provider hasn't confirmed.
         if rt.live.is_none() {
             self.settle_owed(rt).await?;
@@ -607,6 +616,9 @@ impl Host {
             instructions: Some(super::instructions::for_thread(t)),
             isolated: false,
             provider: None,
+            // A roll bot's session, whatever its mode (a running one can be raised in place): the
+            // web only through roll's tools, which lower its turn first.
+            no_web: rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some(),
         };
         // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
@@ -648,6 +660,21 @@ impl Host {
             if let Some(gw) = &child.gateway {
                 cfg.provider = Some(self.bot_gateway_use(&t.provider, gw)?);
                 cfg.env = crate::gateway::attribution_env(&[], t.id.as_str(), t.project.as_str());
+            }
+        }
+        // A bot's session gets a temporary folder of its thread's own (docs/code/bots.md, "Its own
+        // sandbox"): nothing one turn leaves in a shared `/tmp` is where another's commands look.
+        // Made as the agent user, under its home; without one the session keeps the system's.
+        if cfg.no_web
+            && let Some(dir) = crate::user::agent().map(|a| a.home.join(".cache/roll/tmp").join(rt.thread.id.as_str()))
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match crate::user::as_agent(|| {
+                std::fs::create_dir_all(&dir)?;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            }) {
+                Ok(()) => cfg.env.push(("TMPDIR".into(), dir.to_string_lossy().into_owned())),
+                Err(e) => tracing::warn!(thread = %rt.thread.id, error = %e, "making a bot session's temporary folder"),
             }
         }
         // A fork's first session settles how it gets its parent's conversation.
@@ -1366,6 +1393,13 @@ impl Host {
     /// session's mode, never the stored one. A parked run and a compaction run no tools: their next
     /// turn starts a session with the thread's modes.
     pub(crate) async fn lower_running(&self, rt: &mut Rt) -> Res<()> {
+        self.lower_running_with(rt, false).await
+    }
+
+    /// [`Self::lower_running`]; with `restart`, a live session ends and its run goes on in a new
+    /// one whatever its mode (a sandbox-wide lowering, [`Host::bot_lower`]: then only what the
+    /// agent user started before it is ended, never a session it restarted).
+    pub(crate) async fn lower_running_with(&self, rt: &mut Rt, restart: bool) -> Res<()> {
         let (runtime, interaction) = (rt.thread.runtime_mode, rt.thread.interaction_mode);
         let unresolved = rt.private.unresolved_stop.is_some();
         // A stop its provider never confirmed, and its session gone meanwhile: the provider itself
@@ -1374,7 +1408,7 @@ impl Host {
             return self.settle_owed(rt).await;
         }
         let Some(live) = rt.live.as_mut() else { return Ok(()) };
-        if !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
+        if !restart && !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
             return Ok(());
         }
         let running = rt.active.as_ref().map(|a| !(a.parked || a.compacting));
@@ -1383,7 +1417,7 @@ impl Host {
         if running == Some(false) && !unresolved {
             return Ok(());
         }
-        if !unresolved && live.capabilities.mode_switch && live.session.modes_reach_running_turn() && live.session.set_modes(runtime, interaction).await.is_ok() {
+        if !restart && !unresolved && live.capabilities.mode_switch && live.session.modes_reach_running_turn() && live.session.set_modes(runtime, interaction).await.is_ok() {
             live.runtime = runtime;
             live.interaction = interaction;
             return Ok(());

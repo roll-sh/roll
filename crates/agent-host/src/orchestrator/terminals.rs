@@ -25,6 +25,12 @@ pub(crate) struct LiveTerminal {
 }
 
 impl Host {
+    /// The sessions of the terminals running now (each leads its own): people's (an agent opens
+    /// none), which a bot's lowering leaves be.
+    pub(crate) fn terminal_sessions(&self) -> Vec<i32> {
+        self.terminals.lock().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.pty.session()).filter(|g| *g > 0).collect()
+    }
+
     fn terminal_record(&self, id: &TerminalId) -> Res<Terminal> {
         match self.store.get(EntityKind::Terminal, id.as_str())? {
             Some(Entity::Terminal(t)) => Ok(t),

@@ -779,8 +779,9 @@ pub(crate) fn internal_routes(code: Arc<Code>, cluster: Arc<Cluster>) -> Router 
         .route("/internal/code/repos/{id}/kick", post(internal_kick))
         .route("/internal/code/repos/{id}/github", post(internal_github))
         .route("/internal/code/repos/{id}/search", post(internal_search));
-    // A bot's turn lowered from another node: only with full access on (startup config).
-    let r = if code.full_access_enabled() { r.route("/internal/code/repos/{id}/lower", post(internal_lower)) } else { r };
+    // A bot's turn lowered from another node (whatever this node's switch: a turn may still run in
+    // full access, `bots::lower::active`).
+    let r = r.route("/internal/code/repos/{id}/lower", post(internal_lower));
     r.layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(code)

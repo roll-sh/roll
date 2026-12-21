@@ -245,6 +245,7 @@ fn session_config(cwd: &Path, runtime: RuntimeMode) -> SessionConfig {
         instructions: None,
         isolated: false,
         provider: None,
+        no_web: false,
     }
 }
 

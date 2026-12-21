@@ -205,7 +205,7 @@ async fn run(
                         }
                         let _order = hub.order.lock().await;
                         let quota = code.agents.quota();
-                        match store::mirror(code.db.sql(), &machine.owner_id, &machine.id, &items, quota, code.full_access_enabled()) {
+                        match store::mirror(code.db.sql(), &machine.owner_id, &machine.id, &items, quota, crate::bots::lower::active(code)) {
                             Ok(Some(m)) => {
                                 if m.automated {
                                     code.wake_automations(&machine.owner_id);

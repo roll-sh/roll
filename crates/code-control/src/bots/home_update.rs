@@ -51,9 +51,11 @@ pub(crate) fn missing(m: &MachineRow, needs: &[&'static str]) -> Vec<&'static st
 /// running thread lowered when the turn reads outside text (`bots::lower`).
 pub(crate) const FULL_ACCESS: [&str; 2] = [feature::BOT_RUNTIME_MODE, feature::BOT_LOWER];
 
-/// Whether `m`'s daemon can take a turn's `full_access` ([`FULL_ACCESS`]).
+/// Whether `m`'s daemon can take a turn's `full_access` ([`FULL_ACCESS`]), and runs its agents as
+/// a user of their own (`isolated`: no image update makes an older sandbox so; the turn's home
+/// moves to a new one, `turn::home`).
 pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
-    missing(m, &FULL_ACCESS).is_empty()
+    missing(m, &FULL_ACCESS).is_empty() && m.info.as_ref().is_some_and(|i| i.has(feature::ISOLATED))
 }
 
 /// The features the turn would use: roll's platform, `full_access` on its own sandbox (with roll

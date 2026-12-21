@@ -1396,6 +1396,7 @@ mod tests {
             instructions: None,
             isolated: false,
             provider: None,
+            no_web: false,
         }
     }
 

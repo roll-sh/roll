@@ -220,6 +220,7 @@ pub(super) async fn open(
     let mut tr = Translator::new(session.clone(), super::client::root(&cfg.cwd), init.generation, Quirks::for_agent(&init), setup);
     tr.runtime = cfg.runtime_mode;
     tr.interaction = cfg.interaction_mode;
+    tr.no_web = cfg.no_web;
     // Settings that came with the setup (or its replay) count; replayed content doesn't.
     tr.loading = true;
     for (method, params) in &early {

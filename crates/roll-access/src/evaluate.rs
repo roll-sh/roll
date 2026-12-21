@@ -2025,6 +2025,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let reach = scope.indices_reaching_within(within_scope.as_deref(), r, action, approved_ask);
         parts.extensions.insert(roll_auth::IndexScope(reach));
     }
+    parts.extensions.insert(roll_auth::TurnGrant(crate::turns::is_turn(&ctx.grant.created_by)));
     parts.extensions.insert(roll_auth::Grant {
         id: ctx.grant.id.as_str().into(),
         name: ctx.grant.name.as_str().into(),
