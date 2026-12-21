@@ -13303,50 +13303,6 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
-## TPC-H grouped index scans (agent 365, 2026-12-21)
-
-| SF 0.05 build | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new median ms | Δ % | PostgreSQL 18.6 M instructions |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| plain dist | q04 | 174.89 → 173.51 | -0.79 | 109.46 → 105.37 | -3.74 | 27.90 → 26.65 | -4.48 | 406.56 |
-| plain dist | q09 | 848.32 → 847.93 | -0.05 | 641.36 → 645.58 | +0.66 | 153.55 → 161.20 | +4.98 | 517.43 |
-| plain dist | q18 | 1543.17 → 827.62 | -46.37 | 758.43 → 550.43 | -27.43 | 173.95 → 57.60 | -66.89 | 891.73 |
-| plain dist | q06 | 556.45 → 556.40 | -0.01 | 351.76 → 356.41 | +1.32 | 91.90 → 92.35 | +0.49 | 96.63 |
-| merged PGO | q04 | 155.39 → 154.11 | -0.83 | 93.07 → 94.71 | +1.77 | 22.65 → 22.95 | +1.32 | 406.56 |
-| merged PGO | q09 | 733.58 → 733.45 | -0.02 | 505.45 → 513.54 | +1.60 | 118.45 → 121.65 | +2.70 | 517.43 |
-| merged PGO | q18 | 1251.23 → 755.72 | -39.60 | 587.18 → 522.60 | -11.00 | 132.30 → 48.90 | -63.04 | 891.73 |
-| merged PGO | q06 | 474.88 → 474.86 | -0.00 | 299.08 → 309.19 | +3.38 | 74.10 → 82.95 | +11.94 | 96.63 |
-
-| SF1, all 22 queries | Base → new G user instructions | Δ % | Base → new G cycles | Δ % | Base → new total ms | Δ % | Peak anon + shmem MiB, B/N/N/B |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| plain dist | 63.36371 → 61.34698 | -3.18 | 54.18528 → 50.95979 | -5.95 | 5599.05 → 5561.10 | -0.68 | 1617.4 / 1618.3 / 1617.3 / 1617.7 |
-| merged PGO | 58.72028 → 57.11241 | -2.74 | 48.48628 → 46.67564 | -3.73 | 4983.25 → 4851.45 | -2.64 | 1611.6 / 1614.7 / 1616.2 / 1619.2 |
-
-| Conditions | Reading |
-|---|---|
-| Builds and data | Plain `2c17bbd15a` → `8a1454d54b`, merged PGO `8ae2192bec` → `aa4387717c`, format 4, 2 GiB cache, workers 2 per Gather / 8 maximum |
-| Lane C | Fresh server and snapshot per arm, warm then five runs per query at SF 0.05 and one at SF1, B/N/N/B, server cgroup perf and client wall time |
-| PostgreSQL 18.6 | Separate warm five-run SF 0.05 comparison, 0.16 foreign cores on q18 (116.2 ms), 0.07 on the controls |
-| plain dist foreign cores | SF 0.05 0.01 / 0.01, SF1 0.01 / 0.04 |
-| merged PGO foreign cores | SF 0.05 0.00 / 0.19, SF1 0.00 / 0.00 |
-
-| SF1 q18 | Base → new G user instructions | Δ % | Base → new G cycles | Δ % | Base → new ms | Δ % |
-|---|---:|---:|---:|---:|---:|---:|
-| plain dist | 13.93065 → 11.95667 | -14.17 | 10.69278 → 7.66466 | -28.32 | 758.00 → 692.80 | -8.60 |
-| merged PGO | 12.56566 → 10.95148 | -12.85 | 9.38621 → 8.05178 | -14.22 | 644.75 → 561.45 | -12.92 |
-
-| Targeted PGO rechecks | Query | Reps per arm and order | Δ instructions % | Δ cycles % | Δ wall % | Foreign cores |
-|---|---|---:|---:|---:|---:|---|
-| SF 0.05 | q04 | 48 | +0.00 | -4.57 | -3.82 | 0.11 / 0.07 |
-| SF 0.05 | q06 | 28 | +0.00 | -3.45 | -5.39 | 0.11 / 0.07 |
-| SF 0.05 | q09 | 28 | -0.01 | -1.46 | -3.53 | 0.11 / 0.07 |
-| SF1, cycle samples | q21 | 12 | +0.01 | +4.78 | +7.74 | 0.00 / 0.14 |
-| SF1, counters | q21 | 24 | -0.05 | -2.35 | -2.26 | 0.16 / 0.14 |
-| SF1 | q10 | 5 | -0.04 | -0.77 | -0.42 | 0.07 / 0.04 |
-| SF1 | q14 | 5 | -0.01 | -1.24 | +0.22 | 0.07 / 0.04 |
-| SF1 | q17 | 5 | +0.00 | -0.04 | -1.89 | 0.07 / 0.04 |
-| SF1 | q20 | 5 | +0.01 | -1.01 | -2.12 | 0.07 / 0.04 |
-| SF1 | q22 | 5 | -0.03 | -0.53 | -0.16 | 0.07 / 0.04 |
-
 ## TPC-H integer right semi joins (agent 365, 2026-12-21)
 
 | SF 0.05 | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new median ms | Δ % | PostgreSQL 18.6 M instructions |

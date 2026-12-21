@@ -1617,17 +1617,6 @@ impl Ddl<'_, '_> {
             self.ctx.sess.definer.borrow_mut().pop();
         }
         r?;
-        let mut nv = (*v).clone();
-        nv.populated = !s.skip_data;
-        if !s.concurrent {
-            let mut st = (*storage).clone();
-            self.cat.rewrite_heap(&mut st, false);
-            self.ctx.txn.borrow_mut().mark_new_storage(st.oid);
-            let xmin = self.recent_xmin();
-            self.set_frozen_xid(&st, xmin);
-            nv.storage = Some(Arc::new(st));
-        }
-        self.cat.put_view(nv);
         self.save()?;
         Ok("REFRESH MATERIALIZED VIEW".into())
     }
@@ -1733,16 +1722,34 @@ impl Ddl<'_, '_> {
         }
         // (The rows the command processed, which pg_stat_statements counts.)
         self.ctx.sess.pgss.borrow_mut().utility_rows = Some(rows.len() as u64);
+        let mut nv = (**v).clone();
+        nv.populated = !s.skip_data;
         if s.concurrent {
             self.refresh_concurrently(v, storage, bixs, rows)?;
-        } else {
-            crate::exec::dml::truncate(storage, self.ctx)?;
-            self.write_new_rows(storage, rows, false)?;
-            // The new heap is unmeasured; rebuilding its indexes measures them (and it).
-            self.reset_stats(storage);
-            for b in bixs {
+            self.cat.put_view(nv);
+            return Ok(());
+        }
+        crate::exec::dml::truncate(storage, self.ctx)?;
+        self.write_new_rows(storage, rows, false)?;
+        // The new heap is unmeasured; rebuilding its indexes measures them (and it).
+        self.reset_stats(storage);
+        for b in bixs {
+            if !crate::ext::index_am::is_native(&self.cat, &b.index.method) {
                 self.build_index(storage, &b.index)?;
             }
+        }
+        // Native builds clear their file outside the transaction. Only
+        // build them after the swap, still as the view owner.
+        let native = self.native_files(storage);
+        let mut st = (**storage).clone();
+        self.cat.rewrite_heap(&mut st, false);
+        self.ctx.txn.borrow_mut().mark_new_storage(st.oid);
+        let xmin = self.recent_xmin();
+        self.set_frozen_xid(&st, xmin);
+        nv.storage = Some(Arc::new(st));
+        self.cat.put_view(nv);
+        for (oid, old) in native {
+            self.rebuild_am_index(oid, old)?;
         }
         Ok(())
     }
