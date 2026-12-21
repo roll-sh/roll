@@ -46972,6 +46972,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Distinct live ctids after VACUUM on estimated heaps** (cand/a364-15, 2026-12-21).
+Both UPDATE paths consumed a count of free slots and returned the high water
+mark, giving ids 4, 6 and 8 the same (0,254) on 281208d542. Track offsets
+retired by UPDATE and DELETE. Pruning transfers HOT roots and frees dead
+heap-only members past the horizon. VACUUM releases ended chains' roots.
+Allocate the lowest known free pointer on the original or free space map page.
+Only reuse after a known commit. Losing XID history or evicting a page can
+forgo reuse. Clean close keeps offsets in page cache v3. Reading v2 ignores
+hole counts and keeps the high water mark. Crash recovery remains unchanged.
+Matched PostgreSQL 18.6 at (0,35), (0,70), (0,105), 200 distinct after more
+updates. After an aborted DELETE and 20 committed deletes, offsets 2, 3 and
+4 matched with a restart before or after VACUUM. No speed claim.
+
 **COPY FREEZE after nested TRUNCATE** (cand/a364-13b, 2026-12-21).
 Keep outer cleanup depths on rollback, but clear the newest storage marker for
 COPY FREEZE and in-place TRUNCATE. PostgreSQL 18.6 refused with 55000, accepted
