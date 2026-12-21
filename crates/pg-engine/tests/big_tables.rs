@@ -2698,6 +2698,9 @@ fn a_split_spgist_root_is_counted_once() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM sr"), ["[Int8(346)]"]);
 }
 
+// The streaming test checks exact deltas of the process-wide CTAS_STORED_ROWS.
+static CTAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// CREATE TABLE AS writes its rows as its query returns them (`stream_new_rows`, its heap
 /// places from `sizing::Loading`): the same ctids and size as the same rows loaded at once (a
 /// materialized view's, `sizing::loaded`), modelled and past the model, as stored bytes from a
@@ -2707,6 +2710,7 @@ fn a_split_spgist_root_is_counted_once() {
 /// same CTAS then goes in.
 #[test]
 fn create_table_as_streams_its_rows() {
+    let _guard = CTAS_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     // Cross several sorted runs before updating and reopening the copy.
     let eng = with_txn_spill_bytes(1 << 13, || open(dir.path()));
@@ -2785,6 +2789,97 @@ fn create_table_as_streams_its_rows() {
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
     assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
                rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
+}
+
+/// Run past the heap model and spill several runs. Verify every key and its
+/// payload through both access paths in the writing transaction, after
+/// commit and on reopening. Only id is indexed, so the index must fetch v.
+fn check_bulk_rewrite(sql: &str, tables: &[&str], n: i32, scale: i64) {
+    use pg_engine::types::Value;
+    let check = |s: &mut Session| {
+        run(s, "SET enable_bitmapscan = off;\nSET enable_indexonlyscan = off;\nSET max_parallel_workers_per_gather = 0");
+        for &table in tables {
+            let q = format!("SELECT id, v::bigint FROM {table} WHERE id >= 0 ORDER BY id");
+            for (settings, scan) in [
+                ("SET enable_seqscan = on;\nSET enable_indexscan = off", "Seq Scan"),
+                ("SET enable_seqscan = off;\nSET enable_indexscan = on", "Index Scan"),
+            ] {
+                run(s, settings);
+                let plan = rows(s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                assert!(plan.contains(scan), "{q}: {plan}");
+                let result = s.query(&q).unwrap();
+                let data = &result[0].rows;
+                assert_eq!(data.len(), n as usize, "{table} via {scan}");
+                for (id, row) in (1..=n).zip(data) {
+                    assert_eq!(row.as_slice(), [Value::Int4(id), Value::Int8(i64::from(id) * scale)], "{table} via {scan} at {id}");
+                }
+            }
+        }
+    };
+    with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, sql);
+        check(&mut s);
+        run(&mut s, "COMMIT");
+        check(&mut s);
+        drop(s);
+        eng.shutdown();
+        drop(eng);
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s);
+    });
+}
+
+#[test]
+fn bulk_insert_after_ctas() {
+    let _guard = CTAS_LOCK.lock().unwrap();
+    check_bulk_rewrite("CREATE TABLE src (id int, v int);
+        INSERT INTO src SELECT i, i FROM generate_series(1, 10000) i;
+        BEGIN;
+        CREATE TABLE t AS SELECT * FROM src;
+        CREATE INDEX t_id ON t (id);
+        INSERT INTO t SELECT i, i FROM generate_series(10001, 20000) i", &["t"], 20000, 1);
+}
+
+#[test]
+fn bulk_insert_before_alter() {
+    // Prior writes force the full rewrite. As the first write of a new
+    // transaction ALTER can replace just the heap and keep the index.
+    for boundary in ["", "COMMIT;\nBEGIN;\n"] {
+        check_bulk_rewrite(&format!("CREATE TABLE t (id int, v int);
+            CREATE INDEX t_id ON t (id);
+            BEGIN;
+            INSERT INTO t SELECT i, i FROM generate_series(1, 10000) i;
+            {boundary}ALTER TABLE t ALTER COLUMN v TYPE bigint USING v::bigint * 2"), &["t"], 10000, 2);
+    }
+}
+
+#[test]
+fn bulk_insert_after_alter_and_rollback() {
+    check_bulk_rewrite("CREATE TABLE t (id int, v int);
+        CREATE INDEX t_id ON t (id);
+        INSERT INTO t SELECT i, i FROM generate_series(1, 10000) i;
+        BEGIN;
+        ALTER TABLE t ALTER COLUMN v TYPE bigint USING v::bigint * 2;
+        SAVEPOINT sp;
+        INSERT INTO t SELECT i, -i FROM generate_series(10001, 20000) i;
+        ROLLBACK TO sp;
+        RELEASE sp;
+        INSERT INTO t SELECT i, i * 2 FROM generate_series(10001, 20000) i", &["t"], 20000, 2);
+}
+
+#[test]
+fn bulk_insert_before_ctas() {
+    let _guard = CTAS_LOCK.lock().unwrap();
+    check_bulk_rewrite("CREATE TABLE src (id int, v int);
+        CREATE INDEX src_id ON src (id);
+        BEGIN;
+        INSERT INTO src SELECT i, i FROM generate_series(1, 10000) i;
+        CREATE TABLE t AS SELECT * FROM src;
+        CREATE INDEX t_id ON t (id)", &["src", "t"], 10000, 1);
 }
 
 /// CTAS as a transaction's first write also emits each insert for logical decoding.
