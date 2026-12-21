@@ -181,7 +181,7 @@ struct Args {
     /// Bots' trusted turns run in full_access on their own two-user sandbox, asking before no
     /// command until they read outside text (docs/code/bots.md, "Its own sandbox"). Off: no new
     /// turn gets it, and every turn that may still run in it is lowered.
-    #[arg(long, env = "ROLL_BOTS_FULL_ACCESS", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    #[arg(long, env = "ROLL_BOTS_FULL_ACCESS", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "true")]
     bots_full_access: bool,
     /// Let roll code's webhooks and review apps reach loopback and private addresses (local
     /// development only). Unset: allowed only on an open daemon (no ROLL_CODE_TOKEN).
