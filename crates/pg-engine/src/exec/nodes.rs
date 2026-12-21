@@ -2958,7 +2958,8 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
 
 /// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × / % and
 /// numeric + − × computed as numbers, numeric division by its pure call or
-/// as a scaled integer for a constant power of ten),
+/// as a scaled integer for a constant power of ten, date offsets and text
+/// concatenated with integers),
 /// for a node that evaluates its expressions a row at a
 /// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
 /// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
@@ -2969,6 +2970,15 @@ pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option
     let arithmetic = |k: &K| matches!(k, K::Int { .. } | K::Num { .. } | K::Call { ret: crate::types::DataType::Numeric(_), .. });
     let ks: Box<[Option<K>]> = exprs
         .map(|e| match e {
+            Expr::Call(def, args, ret @ (crate::types::DataType::Date | crate::types::DataType::Text))
+                if def.strict && !def.spread && def.coll.is_none() && let [x, y] = args.as_slice() =>
+            {
+                let f = crate::sql::func::ops::projection_op(def.imp, &x.ty(), &y.ty(), ret)?;
+                Some(K::Call {
+                    f, args: Box::new([super::kernel::compile(x)?, super::kernel::compile(y)?]),
+                    strict: true, ret: ret.clone(),
+                })
+            }
             Expr::Call(..) => super::kernel::scaled_integer(e).or_else(|| super::kernel::compile(e).filter(arithmetic)),
             // An assignment cast around an arithmetic result, e.g. INSERT ... SELECT.
             Expr::Cast(a, ..) if matches!(a.as_ref(), Expr::Call(..)) => super::kernel::compile(e)
@@ -3154,6 +3164,42 @@ mod projection_tests {
     }
 
     fn col(i: usize) -> Expr { Expr::Col(i, DataType::Text) }
+
+    #[test]
+    fn integer_projections_match_expression_evaluation() {
+        use DataType as T;
+        with_ctx(|ctx| {
+            let call = |op, l, r| {
+                let f = crate::sql::func::resolve_binop(op, &l, &r).unwrap();
+                Expr::Call(f.def, vec![Expr::Col(0, l), Expr::Col(1, r)], f.ret)
+            };
+            let check = |e: Expr, row: Row| {
+                let ks = arith_kernels([&e].into_iter()).unwrap();
+                let k = ks[0].as_ref().unwrap();
+                match eval(&e, &row, ctx) {
+                    Ok(v) => assert_eq!(k.run(&row), Some(v)),
+                    Err(err) => {
+                        assert!(k.run(&row).is_none());
+                        let got = eval_with(Some(k), &e, &row, ctx).unwrap_err();
+                        assert_eq!((got.code, &got.message), (err.code, &err.message));
+                    }
+                }
+            };
+            for (ty, v) in [(T::Int2, Value::Int2(-7)), (T::Int4, Value::Int4(0)), (T::Int8, Value::Int8(i64::MIN)), (T::Int8, Value::Null)] {
+                check(call("||", T::Text, ty.clone()), vec![Value::text("é "), v.clone()]);
+                check(call("||", ty, T::Text), vec![v, Value::text(" 日")]);
+            }
+            for d in [Value::Null, Value::Date(0), Value::Date(i32::MIN), Value::Date(i32::MAX)] {
+                for n in [Value::Null, Value::Int4(12), Value::Int4(i32::MIN), Value::Int4(i32::MAX)] {
+                    check(call("+", T::Date, T::Int4), vec![d.clone(), n.clone()]);
+                    check(call("-", T::Date, T::Int4), vec![d.clone(), n.clone()]);
+                    check(call("+", T::Int4, T::Date), vec![n, d.clone()]);
+                }
+            }
+            // A date's text depends on DateStyle.
+            assert!(arith_kernels([&call("||", T::Text, T::Date)].into_iter()).is_none());
+        });
+    }
 
     #[test]
     fn cast_projection_reuses_slots_and_keeps_error_order() {

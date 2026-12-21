@@ -2037,7 +2037,7 @@ pub fn toast_index_rebuilt(t: &Table, ctx: &ExecCtx) {
 fn index_key(
     t: &Table,
     bix: &BoundIndex,
-    vals: Vec<Value>,
+    vals: &[Value],
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Key {
@@ -2052,7 +2052,7 @@ pub fn index_key_of(
     index: &crate::catalog::Index,
     key_ty: &dyn Fn(usize) -> Option<DataType>,
     colls: &[Option<crate::storage::keys::KeyColl>],
-    vals: Vec<Value>,
+    vals: &[Value],
     row: &[Value],
     fmt: &crate::types::text::FormatCtx,
 ) -> Key {
@@ -2118,7 +2118,7 @@ pub fn btree_from_build(t: &Table, bix: &BoundIndex, keys: Vec<(Key, Vec<u8>)>, 
 /// `row`'s key in btree index `bix` as the model holds it (`index_key`), for measuring an
 /// index the model doesn't hold (`btree_build_blocks`).
 pub fn btree_key(t: &Table, bix: &BoundIndex, vals: Vec<Value>, row: &[Value], ctx: &ExecCtx) -> Key {
-    index_key(t, bix, vals, row, ctx)
+    index_key(t, bix, &vals, row, ctx)
 }
 
 /// The pages a sorted build (CREATE INDEX, REINDEX) of btree index `bix` over these keys
@@ -2173,9 +2173,15 @@ fn entries_with(
         if bix.index.method != "btree" {
             continue;
         }
+        // An INSERT already formed these values for its constraint checks.
+        // A short prefix on error contains only the entries made before the clash.
+        let computed;
         let vals = match known {
-            Some(k) => k.get(i).cloned().flatten(),
-            None => index_values(bix, row, ctx)?,
+            Some(k) => k.get(i).and_then(Option::as_deref),
+            None => {
+                computed = index_values(bix, row, ctx)?;
+                computed.as_deref()
+            }
         };
         if let Some(vals) = vals {
             out.push((bix.index.oid, index_key(t, bix, vals, row, ctx)));
@@ -2377,7 +2383,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
             let r = decode_table_row(t, &v)?;
             for (bix, (_, _, ents)) in missing.iter().zip(&mut built) {
                 if let Some(vals) = index_values(bix, &r, ctx)? {
-                    ents.push((index_key(t, bix, vals, &r, ctx), i));
+                    ents.push((index_key(t, bix, &vals, &r, ctx), i));
                 }
             }
             // (Measured only for a missing heap: one modelled already has its rows' sizes.)
@@ -3717,7 +3723,7 @@ pub fn updated(
             // (Columns unchanged: values unchanged, without computing the old ones.)
             let unchanged = columns_unchanged(bix, old, new)
                 || index_values(bix, old, ctx)?.is_some_and(|ov| same_vals(&ov, &nv));
-            ents.push((bix.index.oid, index_key(t, bix, nv, new, ctx), unchanged));
+            ents.push((bix.index.oid, index_key(t, bix, &nv, new, ctx), unchanged));
         }
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;
         let mut rf = db.relfiles.of(t.oid).write();
