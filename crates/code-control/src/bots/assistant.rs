@@ -20,6 +20,12 @@ pub(crate) fn masked_in(bot: &BotRow, owner_id: &str) -> bool {
     bot.personal() && bot.owner_id != owner_id && bot.visibility != "public"
 }
 
+/// What names a bot's own branches in `owner_id`'s repos (`bot/<this>/…`): its handle, or where it's
+/// masked, its id, so a branch says nothing of it that its other records don't.
+pub(crate) fn branch_who(bot: &BotRow, owner_id: &str) -> String {
+    if masked_in(bot, owner_id) { bot.id.clone() } else { bot.handle.clone() }
+}
+
 /// "@ana's bot": a masked bot as anyone reads it.
 pub(crate) fn label(code: &Code, bot: &BotRow) -> String {
     format!("@{}'s bot", code.owner_name_of(&bot.owner_id))

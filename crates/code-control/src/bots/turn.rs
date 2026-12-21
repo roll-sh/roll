@@ -791,7 +791,28 @@ impl Code {
                     [t.id.as_str()],
                     |r| r.get::<_, bool>(0),
                 )?;
-            if end.reason.as_deref() == Some("needs_input") && !went_on {
+            // A card of this turn still waiting (make the org, approve the deploy, where it goes) is
+            // what it needs: its answer wakes the bot, and a second card would ask again.
+            let carded = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM bot_requests WHERE turn_id = ? AND state = 'open' AND kind <> 'question')",
+                [t.id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )?;
+            // In a chat, an earlier turn's question this turn came after is behind the conversation
+            // now (the person said something since, or answered a card): it no longer waits on them.
+            if s.subject_kind == "chat" {
+                let stale: Vec<String> = c.query(
+                    "SELECT q.id FROM bot_requests q JOIN bot_turns e ON e.id = q.turn_id JOIN bot_turns t ON t.id = ? \
+                     WHERE q.session_id = t.session_id AND q.kind = 'question' AND q.state = 'open' AND q.key LIKE 'question:%' AND e.seq < t.seq",
+                    [t.id.as_str()],
+                    |r| r.get(0),
+                )?;
+                kept.extend(super::events::requests(c, &mut promised, &stale, "withdrawn")?);
+                for id in &stale {
+                    c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+                }
+            }
+            if end.reason.as_deref() == Some("needs_input") && !went_on && !carded {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
                 let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);
                 let payload = json!({ "title": format!("@{} needs your answer", bot.handle), "body": end.answer.clone().unwrap_or_default(), "options": [], "data": {} });
@@ -1337,7 +1358,9 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let continuing = continuing_thread(code, &s, &bot, &m, project.as_ref()).map_err(retry)?;
     // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
     // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
-    let own = format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
+    // A person's bot in an org's repo is masked there: its branch carries its id, not its handle.
+    let who = checkout.as_ref().map_or_else(|| bot.handle.clone(), |r| super::assistant::branch_who(&bot, &r.owner_id));
+    let own = format!("bot/{who}/{}", s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
     // A planning turn and a chat with no repo had none (an empty one).
     let branch = match (checkout, s.branch.as_deref()) {
         (None, _) => String::new(),

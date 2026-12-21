@@ -598,6 +598,10 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         ui_declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| session_rest(v).is_some_and(|r| r.starts_with(ui::SESSION_FLAG))))
     };
     let url_elicitation = if modern { modern_url } else { declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(SESSION_URL))) };
+    // A bot's turn is no one at a screen, whatever its CLI declares: its person answers the card in
+    // the bot's chat, so it gets `approval_pending` to wait on (docs/code/bots.md §5.14), never a
+    // page to open (Claude Code took one, sent the call again and gave up after ten rounds).
+    let url_elicitation = url_elicitation && !turn_grant(&m, roll_auth::Grant::on(&ext)).await;
     // Who's calling, as it named itself in `initialize` (carried in the session id after), for
     // the audit log: a hint, never a proof.
     let named = messages.iter().find(|m| m["method"] == "initialize").and_then(|m| {
@@ -860,6 +864,13 @@ impl Wants {
             Wants::Named(_) => Wants::Nothing,
         }
     }
+}
+
+/// Whether `grant` is a bot's turn's (roll-access's `created_by`, read now).
+async fn turn_grant(m: &Mcp, grant: Option<&roll_auth::Grant>) -> bool {
+    let (Some(access), Some(g)) = (m.config.access.clone(), grant.filter(|g| g.kind == roll_auth::GrantKind::Token)) else { return false };
+    let id = g.id.to_string();
+    tokio::task::spawn_blocking(move || access.store.get(&id).is_ok_and(|g| roll_access::turns::is_turn(&g.created_by))).await.unwrap_or(false)
 }
 
 /// An upstream's tools offered now, its prompts and resources, and the pinned tools held.
@@ -2472,9 +2483,10 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
 /// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
-/// operator holds no grant: neither is marked. An error marks only outside text it carries (an
-/// upstream's error, a database's error about customer data), never private data. `true`: the
-/// `untrusted` mark couldn't be written in time ([`lockdown::HELD_WAIT`]), so the answer is held.
+/// operator holds no grant: neither is marked. A refusal marks nothing, except a data tool's that
+/// said what its data says (`refused`'s `outside`); with roll lowering bots' turns, any error that
+/// can carry someone else's words (an upstream's, a product's) marks its outside text too. `true`:
+/// the `untrusted` mark couldn't be written in time ([`lockdown::HELD_WAIT`]), so the answer is held.
 async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>, cut: bool) -> bool {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
     if g.kind == roll_auth::GrantKind::Session || result["structuredContent"]["status"] == "approval_pending" {
@@ -2483,14 +2495,17 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
     let error = result["isError"] == true;
     let s = &result["structuredContent"];
     let lowering = access.turn_lowering();
-    // An error marks nothing, as it always was; with roll lowering bots' turns, one that may carry
-    // someone else's words does (a product's error quoting a row, an upstream's): never one roll
-    // made itself (an argument refused before the call, the gate's refusal).
+    // A data tool's refusal that said what its data says (`refused`'s `outside`) marks as its
+    // answer would, whatever the switch.
+    let said_outside = error && s["outside"] == true && tools::answers_data(name);
+    // With roll lowering bots' turns, any error that may carry someone else's words does too (a
+    // product's error quoting a row, an upstream's): never one roll made itself (an argument
+    // refused before the call, the gate's refusal).
     let others = match from {
         AnswerFrom::Upstream(_) => true,
         _ => s["http_status"].as_u64().is_some_and(|c| !matches!(c, 401 | 403 | 409 | 429)),
     };
-    if error && !(lowering && others) {
+    if error && !said_outside && !(lowering && others) {
         return false;
     }
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
@@ -2503,7 +2518,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
                 AnswerFrom::Upstream(_) => true,
                 _ => lockdown::holds_outside(s) || (!outside.is_empty() && has_field(s, outside)),
             });
-    let private = !error
+    let private = (!error || said_outside)
         && match from {
             AnswerFrom::Roll(t) => t.private(),
             AnswerFrom::Upstream(o) => o.private,
@@ -3228,6 +3243,13 @@ fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
         StatusCode::NOT_FOUND => format!("not found: {msg}"),
         _ => msg,
     };
+    // A tool that answers what customers or code authors wrote (`tools::DATA`) can say it in a
+    // refusal too (an import's file it can't read): fenced and marked as its answer would be
+    // (`mark_flow`). The gate's own refusals (401, 403) are roll's words.
+    if tools::answers_data(tool) && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        data["outside"] = json!(true);
+        return tool_error(lockdown::fence(tool, &text), data);
+    }
     tool_error(text, data)
 }
 

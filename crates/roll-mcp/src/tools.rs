@@ -2280,7 +2280,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 /// [`CODE_DATA`]. A test keeps every read-only tool whose name reads like data here or explained.
 pub const DATA: &[&str] = &[
     "apps_analytics", "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_commits", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events",
-    "apps_explain_deploy", "apps_fetch", "apps_function_code",
+    "apps_explain_deploy", "apps_fetch", "apps_function_code", "apps_import", "apps_plan",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_template_queries", "apps_template_query", "apps_template_query_version", "apps_template_tables", "apps_visitors", "apps_wait_cron_run",
     "nosql_diff",
     "postgres_query",

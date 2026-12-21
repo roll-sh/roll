@@ -96,19 +96,21 @@ pub(crate) fn space_json(code: &Code, owner_id: &str) -> Value {
     json!({ "kind": kind, "owner": code.owner_name_of(owner_id) })
 }
 
-fn is_org(code: &Code, owner_id: &str) -> bool {
-    code.db.owner_by_id(owner_id).ok().flatten().is_some_and(|o| o.kind == OwnerKind::Org)
+/// Whether `owner_id` is an org. A failure to look is an error, never "not an org": the rules that
+/// read it would let a bot through where an org's would keep it out.
+fn is_org(code: &Code, owner_id: &str) -> Result<bool> {
+    Ok(code.db.owner_by_id(owner_id)?.is_some_and(|o| o.kind == OwnerKind::Org))
 }
 
 /// Whether the bot may make things in `target` at all, whoever says so: who pays across the line
 /// is the org's (§4.5). A refusal the bot reads, never a card the person can't make work.
 pub(crate) fn may_work_in(code: &Code, bot: &BotRow, target: &str) -> Result<()> {
     let org_name = |id: &str| code.owner_name_of(id);
-    if bot.personal() && target != bot.owner_id && is_org(code, target) && !super::credential::owner_settings(code.db.sql(), target)?.personal_bots {
+    if bot.personal() && target != bot.owner_id && is_org(code, target)? && !super::credential::owner_settings(code.db.sql(), target)?.personal_bots {
         let o = org_name(target);
         return Err(Error::Coded(403, "personal_bots_off", format!("{o} doesn't let members' own bots work in its space. Ask a @{o} bot instead.")));
     }
-    if !bot.personal() && !is_org(code, target) && !super::credential::owner_settings(code.db.sql(), &bot.owner_id)?.personal_work {
+    if !bot.personal() && !is_org(code, target)? && !super::credential::owner_settings(code.db.sql(), &bot.owner_id)?.personal_work {
         let o = org_name(&bot.owner_id);
         return Err(Error::Coded(
             403,
@@ -131,8 +133,8 @@ pub(crate) enum Decision {
 /// person's own space, an org's bot's own org, or for a personal bot an org its person is in now.
 /// Never another org: 403 `not_your_space`.
 fn allowed(code: &Code, bot: &BotRow, person: &str, target: &str) -> Result<()> {
-    let members_org = || is_org(code, target) && code.person_caller(person).ok().flatten().is_some_and(|c| matches!(&c, Caller::Owner { orgs, .. } if orgs.get(target).is_some()));
-    let ok = target == person || target == bot.owner_id || (bot.personal() && members_org());
+    let members_org = || -> Result<bool> { Ok(is_org(code, target)? && code.person_caller(person)?.is_some_and(|c| matches!(&c, Caller::Owner { orgs, .. } if orgs.get(target).is_some()))) };
+    let ok = target == person || target == bot.owner_id || (bot.personal() && members_org()?);
     if ok {
         return Ok(());
     }
@@ -141,6 +143,14 @@ fn allowed(code: &Code, bot: &BotRow, person: &str, target: &str) -> Result<()> 
         places.push(format!("{}'s", code.owner_name_of(&bot.owner_id)));
     }
     Err(Error::Coded(403, "not_your_space", format!("@{} makes things only in {}: never in another org's space.", bot.handle, places.join(" or "))))
+}
+
+/// Whether a turn of `bot` for `person` may make anything in `target` at all, whoever says yes:
+/// the places it may ever make things ([`allowed`]: never another org's) and the space's own rules
+/// ([`may_work_in`]). The gate asks it at every crossing (`Code::turn_may_work_in`).
+pub(crate) fn may_place(code: &Code, bot: &BotRow, person: &str, target: &str) -> Result<()> {
+    allowed(code, bot, person, target)?;
+    may_work_in(code, bot, target)
 }
 
 /// Whether a make in `target` (none: "wherever the turn is") is the turn's own, or the person's

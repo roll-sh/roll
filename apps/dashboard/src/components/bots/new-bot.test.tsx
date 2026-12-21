@@ -71,7 +71,8 @@ describe("making a bot", () => {
         effort: "medium",
         credential: "inherit",
         home: { kind: "sandbox", size: "small" },
-        visibility: "public",
+        // Ada's own bot is hers alone: in an org it shows as "@ada's bot" (§4.7).
+        visibility: "members",
         can_lead: false,
         access: { mode: "full" },
       }),

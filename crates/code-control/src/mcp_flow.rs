@@ -63,9 +63,15 @@ pub const HELD: &[(&str, &str, &str)] = &[
     ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "changes what a person's bots follow"),
 ];
 
-/// What a request of a [`HELD`] route does.
-fn held_route(method: &Method, path: &str) -> Option<&'static str> {
-    HELD.iter().find(|(m, route, _)| matched(m, route, method, path).is_some()).map(|(_, _, what)| *what)
+/// What a request of a [`HELD`] route does. A card to connect a service roll knows by name
+/// (`{kind: "connection", service}`, no `url`) changes nothing: the person signs in there from it,
+/// and words a turn read can't point it anywhere else (`bots::profile`).
+fn held_route(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
+    let named_connection = body.is_some_and(|b| b["kind"] == "connection" && b.get("url").is_none_or(Value::is_null));
+    HELD.iter()
+        .find(|(m, route, _)| matched(m, route, method, path).is_some())
+        .filter(|(_, route, _)| !(named_connection && route.ends_with("/profile")))
+        .map(|(_, _, what)| *what)
 }
 
 /// Where a request's text lands ([`LANDS`]).
@@ -958,7 +964,7 @@ impl Guard {
                 return Some((why(untrusted, private, &call), untrusted_until.min(private_until)));
             }
         }
-        if let Some(what) = held_route(method, path) {
+        if let Some(what) = held_route(method, path, body) {
             return Some((why_held(untrusted, &format!("{what} ({})", self.tool)), untrusted_until));
         }
         if !policy.holds(action) {

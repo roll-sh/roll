@@ -4,7 +4,8 @@ import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
 import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, askedBecauseText, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
 import { credentialJSON, passkeyProblem, requestOptions } from "@/lib/webauthn";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
-import { call } from "@/lib/roll-api";
+import { ApiError, call } from "@/lib/roll-api";
+import { Link } from "@/components/link";
 import { useShownOwner } from "../agents/use-connection";
 import { btn, Connecting, danger, EmptyPanel, ErrorNote, input, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
@@ -78,6 +79,8 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
   const [denying, setDenying] = useState(false);
   const [remember, setRemember] = useState<Remember>("once");
   const [error, setError] = useState<string | null>(null);
+  // Approving takes a second factor the person hasn't set up: where they add one.
+  const [noFactor, setNoFactor] = useState(false);
   // Approved here, and roll's policy asks someone else too: this person's part is done.
   const [approvedNow, setApprovedHere] = useState(false);
   const approvedHere = approvedNow || Boolean(viewer && a.approved_by?.includes(viewer));
@@ -111,6 +114,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      setNoFactor(e instanceof ApiError && e.code === "no_second_factor");
     } finally {
       setBusy(null);
     }
@@ -261,6 +265,14 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
         />
       )}
       <ErrorNote error={error} />
+      {noFactor && (
+        <p className="mt-1.5 text-[12px]">
+          <Link href="/dashboard/account#passkeys" className="text-accent underline-offset-2 hover:underline">
+            Add a passkey or an authenticator app
+          </Link>
+          , then come back to approve it.
+        </p>
+      )}
     </article>
   );
 }

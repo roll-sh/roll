@@ -22,8 +22,9 @@ pub fn check(packages: &[String]) -> Result<(), String> {
     if packages.len() > MAX {
         return Err(format!("packages: at most {MAX}"));
     }
-    match packages.iter().find(|p| !name_ok(p)) {
-        Some(p) => Err(format!("packages: {p:?} isn't a package name (lowercase letters, digits and + - . : = ~ _)")),
+    // Where, never what the file wrote (crate::project's rule).
+    match packages.iter().position(|p| !name_ok(p)) {
+        Some(i) => Err(format!("packages: entry {} isn't a package name (lowercase letters, digits and + - . : = ~ _)", i + 1)),
         None => Ok(()),
     }
 }

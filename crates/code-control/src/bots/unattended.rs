@@ -34,8 +34,11 @@ fn said(v: &Value, status: StatusCode) -> String {
 }
 
 impl Code {
+    /// `person` is a routine's maker, a roll code owner (`made_by`); rolld's gate acts for their roll
+    /// account (`usr_…`), which their owner isn't (every check was "this person can't sign in").
     async fn as_person_json(self: &Arc<Self>, person: &str, method: Method, path: &str, body: Option<Value>) -> std::result::Result<Value, String> {
-        let (status, v) = self.as_person(person, method, path, body).await;
+        let account = self.platform.get().and_then(|p| p.account_of(person)).unwrap_or_else(|| person.to_string());
+        let (status, v) = self.as_person(&account, method, path, body).await;
         if status.is_success() { Ok(v) } else { Err(said(&v, status)) }
     }
 

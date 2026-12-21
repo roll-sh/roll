@@ -489,7 +489,7 @@ function Passkeys() {
     }
   };
   return (
-    <Section title="Passkeys" lead="Sign in with your fingerprint, face or device PIN instead of a code. A passkey can't be phished: it only works on roll.">
+    <Section id="passkeys" title="Passkeys" lead="Sign in with your fingerprint, face or device PIN instead of a code. A passkey can't be phished: it only works on roll.">
       <div className={card}>
         {!list ? (
           <div className="grid h-14 place-items-center">

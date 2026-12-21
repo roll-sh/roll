@@ -821,6 +821,14 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
         };
         let answer = json!({ "option": option, "text": text, "place": outcome });
         code.db.sql().execute("UPDATE bot_requests SET answer = ? WHERE id = ? AND state = 'answered'", params![answer.to_string(), r.id])?;
+        // Its turn ended waiting on it (§5.14, "Parked steps"): what was made carries the turn on.
+        let bot_id: Option<String> = code.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [r.session.as_str()], |x| x.get(0)).optional()?;
+        if let (Some(turn), Some(Ok(Some(bot)))) = (r.turn.clone(), bot_id.map(|b| super::bot_by_id(code.db.sql(), &b))) {
+            let carried = code.in_write(|c, p| super::parked::carry_on(c, &code, p, &bot, &turn));
+            if let Err(e) = carried {
+                tracing::warn!(request = %r.id, error = %e, "a placement card's yes: carrying its turn on");
+            }
+        }
     }
     // An org from a chat (§4.7): made as the person on their yes; either answer is the bot's next turn.
     if !expired && r.kind == "approval" && r.payload["data"]["for"] == super::orgs::ORG {

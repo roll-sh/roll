@@ -301,6 +301,9 @@ pub async fn fetch_lfs(r: &Remote<'_>, dir: &Path) -> anyhow::Result<usize> {
             let href = o.pointer("/actions/download/href").and_then(|h| h.as_str()).ok_or_else(|| anyhow::anyhow!("LFS object {oid} has no download"))?;
             let u = url::Url::parse(href)?;
             anyhow::ensure!(u.scheme() == "https" || (r.allow_private && u.scheme() == "http"), "LFS object {oid}: its download isn't https");
+            // A host the LFS server names is a tenant's choice too: an address written out never
+            // reaches the guarded client's resolver (`net::client`, roll_net::PublicOnly).
+            anyhow::ensure!(r.allow_private || !roll_net::literal_private_host(&u), "LFS object {oid}: its download is a private address");
             let mut get = http.get(href);
             for (k, v) in o.pointer("/actions/download/header").and_then(|h| h.as_object()).into_iter().flatten() {
                 if let Some(v) = v.as_str() {
