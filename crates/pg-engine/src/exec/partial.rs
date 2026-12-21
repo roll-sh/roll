@@ -263,6 +263,16 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// A plain GROUP BY for which wider chunks can save repeated group
+    /// construction. An unordered worker already keeps its groups across
+    /// chunks. Leave computed arguments and checked integer sums as they were.
+    pub(super) fn ordered_group_column(&self) -> Option<usize> {
+        let [K::Col(c)] = self.keys.as_slice() else { return None };
+        (!self.unordered && self.words.is_none()
+            && self.aggs.iter().all(|(arg, _, a)| matches!(arg, None | Some(K::Col(_))) && !matches!(a, Partial::SumInt(_))))
+            .then_some(*c)
+    }
+
     /// `key_types`: the keys' types, which decide whether the parts' groups are words.
     pub fn new(
         keys: Vec<K>,
@@ -2089,8 +2099,13 @@ impl<'a> Partials<'a> {
                                 let (super::vector::AggArg::Best(c, ty), r) = (&plan.args[i], run.best[s * na + i]) else {
                                     unreachable!("a min / max's argument")
                                 };
+                                // The best text of this batch may still lose to an earlier
+                                // batch's. Compare its borrowed bytes before allocating it.
                                 if r != u32::MAX
-                                    && let Some(Ok(v)) = b.cols[*c].as_ref().map(|col| col.value(b, r as usize, ty))
+                                    && let Some(col) = &b.cols[*c]
+                                    && !(matches!(col.data, crate::storage::cols::ColData::Bytes(_))
+                                        && bs.changed_by(col.bytes(b, r as usize)) == Some(false))
+                                    && let Ok(v) = col.value(b, r as usize, ty)
                                 {
                                     bs.add(&v);
                                 }
