@@ -425,6 +425,36 @@ mod tests {
         assert!(n > 800);
     }
 
+    /// Picking an integer between other fields directly must give the
+    /// same values, NULL order and disk usage as sorting decoded datums.
+    #[test]
+    fn stored_integer_presort_matches_values() {
+        with_ctx(|ctx| {
+            ctx.sess.settings.borrow_mut().set("work_mem", Some("64kB"), false, false).unwrap();
+            for ty in [T::Int2, T::Int4, T::Int8] {
+                for desc in [false, true] {
+                    let keys = [SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: desc, using: None }];
+                    let make = || super::super::extsort::ExtSort::new(&keys, vec![ty.clone()], None, None, false, ctx);
+                    let (mut a, mut b) = (make(), make());
+                    assert!(b.begin_stored_datums());
+                    for i in 0..20_000 {
+                        let v = value(&ty, i);
+                        let data = crate::storage::row::encode_row(&[Value::text("prefix"), v.clone(), Value::Int8(-1)]);
+                        b.put_integer_column(&data, 1, ctx).unwrap();
+                        a.put(vec![v], None, ctx).unwrap();
+                    }
+                    let (mut a, am, akb) = a.finish(ctx).unwrap();
+                    let (mut b, bm, bkb) = b.finish(ctx).unwrap();
+                    assert!(am.on_disk());
+                    assert_eq!((am.name(), akb), (bm.name(), bkb));
+                    for _ in 0..=20_000 {
+                        assert_eq!(a.next(ctx).unwrap(), b.next(ctx).unwrap());
+                    }
+                }
+            }
+        });
+    }
+
     /// A sort of one column's datums fed its rows as they are stored
     /// (`ExtSort::put_stored_datum`) gives what the sort fed the same values gives: the same
     /// order, method and kB, in memory and through runs, of a type passed by value, of
