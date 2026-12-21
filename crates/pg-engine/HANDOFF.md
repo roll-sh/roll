@@ -46897,6 +46897,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Expose TOAST chunk ids beyond the heap model** (cand/a364-12, 2026-12-21).
+On demand, apply PostgreSQL's row layout and identify each external value
+by its stored pointer, or by heap, row, column and value when inline here.
+Direct pg_toast reads use the same ids. Track direct column arguments on
+the first query after reopen. PostgreSQL 18.6 gave 7 text and 4 bytea chunks,
+preserved the id on an unrelated update, and replaced it at ALTER TYPE.
+The base returned NULL. The first draft lost both ids on reopen.
+The ids are synthetic. Resolving a 32-bit collision takes a per-table map
+of requested identities and can depend on read order after reopening.
+Existing value tracking covers recent text, JSON and bytea below 1 MiB.
+Direct pg_toast reads materialize the result and still simulate compressed
+payloads. No storage format change or performance claim.
+
 **Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
 Keep row ids and stored bytes together while the sizing model delays TIDs.
 Reuse the output key, header and TID buffer. Once a plain scan supplies
