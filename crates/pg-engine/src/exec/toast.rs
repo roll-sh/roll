@@ -143,6 +143,20 @@ fn encode(
     Ok((out, kept))
 }
 
+/// One row of a sorted heap run, with its stored TID.
+pub(crate) fn append_row(
+    t: &Table,
+    key: &[u8],
+    row: &[Value],
+    xid: u64,
+    tid: crate::catalog::heapsim::Tid,
+    run: &mut crate::txn::spill::FreshRun,
+    txn: &mut Txn,
+) -> Result<()> {
+    let (bytes, _) = encode(t, key, row, xid, Some(tid), &[], None, txn)?;
+    run.push_row(key, &bytes)
+}
+
 /// Store a new row under `key` (nothing stored there now).
 pub fn put_row(t: &Table, key: Vec<u8>, row: &[Value], xid: u64, tid: Option<(u32, u16)>, txn: &mut Txn) -> Result<()> {
     let (bytes, _) = encode(t, &key, row, xid, tid, &[], None, txn)?;
