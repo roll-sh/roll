@@ -225,6 +225,49 @@ fn hash_join_batches_clean_up_after_completion_limit_and_error() {
     eng.shutdown();
 }
 
+/// PostgreSQL 18.6 Hash Right Semi Join. The first passing probe in heap
+/// order emits the entire chain once. Updating the first stored row moves
+/// it past the other probes in heap order but leaves its storage key unchanged.
+#[test]
+fn right_semi_first_passing_probe() {
+    use pg_engine::exec::scan::SEMI_MATCHES;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "set max_parallel_workers_per_gather=0",
+        "set enable_mergejoin=off",
+        "set enable_nestloop=off",
+        "create table owners(k bigint, label int)",
+        "insert into owners values (3,30),(1,10),(2,20),(1,11),(4,40),(null,50)",
+        "create table probes(id int primary key, k int, a int, b int)",
+        "insert into probes values (90,3,7,1),(80,2,1,2),(70,null,1,2),(60,1,3,4),
+            (50,3,0,9),(40,2,4,5),(30,1,7,8),(20,4,2,2)",
+        "insert into probes select g, g, g, g+1 from generate_series(100,1099) g",
+        "update probes set k=2, a=0 where id=90",
+        "analyze owners",
+        "analyze probes",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    let before = SEMI_MATCHES.load(Relaxed);
+    let sql = "select label from owners where exists (select from probes where probes.k=owners.k and a<b)";
+    let expected = [20, 11, 10, 30].map(|i| vec![Value::Int4(i)]);
+    assert_eq!(q(&mut s, sql).unwrap(), expected);
+    assert!(SEMI_MATCHES.load(Relaxed) > before);
+
+    // Old rows lack the new column. Restarting must neither lose nor repeat a match.
+    q(&mut s, "alter table probes add column flag int default 1").unwrap();
+    assert_eq!(q(&mut s, &sql.replace("a<b", "a<b and flag=1")).unwrap(), expected);
+    // A NULL comparison after the earlier matches.
+    q(&mut s, "update probes set a=null where id=20").unwrap();
+    assert_eq!(q(&mut s, sql).unwrap(), expected);
+    drop(s);
+    eng.shutdown();
+}
+
 /// A hash join past work_mem whose batches have few outer rows: a reloaded batch keeps the
 /// inner rows no outer row can match as stored, never decoded (`hashjoin::KEPT_STORED`).
 /// Inner, semi, anti, left and right joins give the rows (and, in each, the row order) they
