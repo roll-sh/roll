@@ -239,6 +239,8 @@ pub struct RelFiles {
     /// What the store holds of their estimates (`estkeep`), and tables whose records go.
     est_saved: HashMap<u32, estkeep::Saved>,
     est_gone: Vec<u32>,
+    /// Estimates of replacement heaps, private until the rewriting transaction commits.
+    est_replacing: FastSet<u32>,
     /// Bulk loads (COPY) in progress, by (table, transaction).
     bulk: FastMap<(u32, u64), Bulk>,
     /// Hash indexes: the heap's estimated tuples when each was built (its initial

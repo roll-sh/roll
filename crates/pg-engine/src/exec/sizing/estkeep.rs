@@ -297,7 +297,9 @@ pub(super) fn note_shard(db: &Database, i: usize) {
 pub(super) fn gone(db: &Database, rf: &mut RelFiles, oid: u32) {
     // (`rf` is `oid`'s shard, the one whose bit `note` sets.)
     debug_assert!(std::ptr::eq(db.relfiles.of(oid).data_ptr(), &*rf), "a gone estimate noted in another shard");
-    rf.est_gone.push(oid);
+    if !rf.est_replacing.contains(&oid) || !rf.est_gone.contains(&oid) {
+        rf.est_gone.push(oid);
+    }
     note(db, oid);
 }
 
@@ -578,6 +580,72 @@ fn btree_oids(t: &Table) -> Vec<u32> {
     v
 }
 
+/// An ALTER rewriting a heap holds AccessExclusive until it ends. Keep the old
+/// layout for rollback, including row positions that aren't in the rows themselves.
+/// Only the rewriting transaction can publish the replacement's estimate.
+pub(crate) struct Replaced {
+    oid: u32,
+    first: bool,
+    heap: EstHeap,
+    indexes: Vec<(u32, btest::BtEst)>,
+    saved: Option<Saved>,
+}
+
+pub(crate) fn before_rewrite(t: &Table, ctx: &ExecCtx) {
+    let db = &ctx.sess.db;
+    let oid = t.oid;
+    let mut rf = db.relfiles.of(oid).write();
+    let (heap, indexes, saved) = if let Some(heap) = rf.estimated.remove(&oid) {
+        let indexes = btree_oids(t).into_iter().filter_map(|i| rf.est_btrees.remove(&i).map(|b| (i, b))).collect();
+        (heap, indexes, rf.est_saved.get(&oid).cloned())
+    } else if !rf.dropped.contains(&oid) && !rf.heaps.contains_key(&oid) {
+        // First use after open. There may be no in-memory layout yet.
+        drop(rf);
+        let Some((mut heap, indexes, saved)) = restore(t, ctx) else { return };
+        estlocks::loaded(db, oid, &mut heap);
+        rf = db.relfiles.of(oid).write();
+        (heap, indexes, Some(saved))
+    } else {
+        return;
+    };
+    let first = rf.est_replacing.insert(oid);
+    gone(db, &mut rf, oid);
+    db.relfiles.pages.lock().forget(oid);
+    ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, heap, indexes, saved });
+}
+
+/// End the replacements back to a savepoint or the transaction's start, before
+/// releasing the table locks. A nested rollback leaves the outer rewrite private.
+pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commit: bool) {
+    for old in undo.drain(keep..).rev() {
+        let oid = old.oid;
+        let mut rf = db.relfiles.of(oid).write();
+        if old.first {
+            rf.est_replacing.remove(&oid);
+        }
+        if !commit {
+            rf.est_gone.retain(|&o| o != oid);
+            db.relfiles.pages.lock().forget(oid);
+            rf.heaps.remove(&oid);
+            db.relfiles.note_untracked(oid);
+            rf.untracked.insert(oid);
+            rf.estimated.insert(oid, old.heap);
+            rf.est_btrees.extend(old.indexes);
+            rf.est_saved.insert(oid, old.saved.unwrap_or_default());
+            note(db, oid);
+        }
+    }
+}
+
+/// At COMMIT, or into PREPARE's write set so recovery can commit the very
+/// same estimate. No other transaction can change it under AccessExclusive.
+pub(crate) fn take_rewrites(db: &Database, cat: &Catalog, undo: &[Replaced], writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>) {
+    for old in undo.iter().filter(|r| r.first) {
+        let mut rf = db.relfiles.of(old.oid).write();
+        take_shard(db, cat, &mut rf, writes, false, Some(old.oid));
+    }
+}
+
 /// Make the estimates that changed since the last commit durable with this one: their
 /// records go into `writes` (the commit's, under the store's commit lock: one commit at a
 /// time takes them, in commit order). `cat`: the catalog the commit publishes, if it changes
@@ -607,27 +675,32 @@ pub fn take(db: &Database, cat: Option<&Catalog>, writes: &mut Vec<(Vec<u8>, Opt
         }
         let mut rf = shard.write();
         // (A table whose relfilenode isn't committed yet: its estimate waits for that commit.)
-        if take_shard(db, cat, &mut rf, writes, false) {
+        if take_shard(db, cat, &mut rf, writes, false, None) {
             note_shard(db, i);
         }
     }
 }
 
 /// `take` for one shard; `all`: every estimate, in full (the database is closing). True
-/// when one is left for a later commit.
-fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>, all: bool) -> bool {
-    let RelFiles { estimated, est_btrees, est_saved, est_gone, .. } = rf;
-    for oid in est_gone.drain(..) {
-        if estimated.contains_key(&oid) {
-            continue;
+/// when one is left for a later commit. A private layout (or its deletion)
+/// waits for take_rewrites, even at shutdown with a transaction prepared.
+fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>, all: bool, only: Option<u32>) -> bool {
+    let RelFiles { estimated, est_btrees, est_saved, est_gone, est_replacing, .. } = rf;
+    let take = |oid| only.map_or_else(|| !est_replacing.contains(&oid), |o| oid == o);
+    est_gone.retain(|&oid| {
+        if !take(oid) {
+            return true;
         }
-        let saved = est_saved.remove(&oid).unwrap_or_default();
-        drop_records(db, oid, saved.seq, true, writes);
-    }
+        if !estimated.contains_key(&oid) {
+            let saved = est_saved.remove(&oid).unwrap_or_default();
+            drop_records(db, oid, saved.seq, true, writes);
+        }
+        false
+    });
     let mut left = false;
     for (&oid, e) in estimated.iter_mut() {
         let saved = est_saved.entry(oid).or_insert_with(|| Saved { full_next: true, ..Default::default() });
-        if !(e.dirty || saved.full_next || all) {
+        if !(e.dirty || saved.full_next || all) || !take(oid) {
             continue;
         }
         // (Not committed yet, by another transaction: its commit takes it.)
@@ -770,7 +843,7 @@ pub fn persist(db: &Database) {
         let mut rf = shard.write();
         let all = rf.estimated.values().any(|e| e.dirty) || rf.est_saved.values().any(|s| s.seq != Some(0)) || !rf.est_gone.is_empty();
         if all {
-            take_shard(db, &cat, &mut rf, &mut writes, true);
+            take_shard(db, &cat, &mut rf, &mut writes, true, None);
         }
     }
     if writes.is_empty() {

@@ -225,6 +225,58 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// A prepared rewrite owns a different heap until COMMIT PREPARED.
+/// A restart and rollback must leave the old heap's tuple positions intact.
+#[test]
+fn prepared_rewrite_keeps_heap_positions() {
+    with_max_versions(10, || {
+        for (reopen, commit) in [(true, false), (false, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Engine::open(EngineOptions { max_prepared_transactions: 2, ..options(dir.path()) }).unwrap();
+            let mut eng = open();
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
+                INSERT INTO t SELECT i, i FROM generate_series(1, 200) i;
+                CREATE UNIQUE INDEX t_i ON t(id)");
+            let select = "SELECT ctid, xmin, v FROM t WHERE id IN (165, 201, 220) ORDER BY id";
+            let before = rows(&mut s, select);
+            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id = 165"), ["[Tid(0, 165)]"]);
+            run(&mut s, "BEGIN");
+            if !reopen {
+                run(&mut s, "SAVEPOINT p;
+                    ALTER TABLE t ALTER COLUMN v TYPE bigint;
+                    ROLLBACK TO p");
+                assert_eq!(rows(&mut s, select), before);
+            }
+            run(&mut s, "ALTER TABLE t ALTER COLUMN v TYPE bigint");
+            if commit {
+                // Rows appended to the new heap may also rely on its estimate.
+                run(&mut s, "INSERT INTO t SELECT i, i FROM generate_series(201, 220) i");
+            }
+            let after = rows(&mut s, select);
+            // Another session can flush dirty estimates even before PREPARE.
+            let mut other = eng.connect(2, "postgres", "postgres", "t").unwrap();
+            run(&mut other, "CREATE TABLE other_table(i int)");
+            drop(other);
+            run(&mut s, "PREPARE TRANSACTION 'rewrite'");
+            if reopen {
+                drop(s);
+                eng.shutdown();
+                drop(eng);
+                eng = open();
+                s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            }
+            if commit {
+                run(&mut s, "COMMIT PREPARED 'rewrite'");
+                assert_eq!(rows(&mut s, select), after, "commit, reopen {reopen}");
+            } else {
+                run(&mut s, "ROLLBACK PREPARED 'rewrite'");
+                assert_eq!(rows(&mut s, select), before, "rollback, reopen {reopen}");
+            }
+        }
+    });
+}
+
 /// An error late in USING must leave the old heap in place. Beyond the
 /// model some rows have their ctid only in the estimate.
 #[test]
