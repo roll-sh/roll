@@ -46899,22 +46899,6 @@ Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALT
 and CTAS. Next address the memory increase and ADD gap by investigating reuse
 of unchanged index entries, then streamed CTAS.
 
-**ALTER keeps btree entries on large heaps without lock records** (cand/a364-6e, 2026-12-21).
-Keep ordered row ids under AccessExclusiveLock for numeric rewrites of an
-unindexed column. Write new TIDs and xmin in one sorted run. Use TRUNCATE's
-marker key. Rebuild if an existing deletion is wider, snapshots disagree
-or logical capture is active after XID assignment.
-Use fresh keys for modelled heaps, small replacements, pending lock writes,
-locks in the estimate or any committed xmax record. Dropped 6c's changes
-to lock handling after three regressions on 23ba44d19f involving savepoint
-rollback, a later command error and a lock on a discarded heap after reopen.
-Defer the layout reset until conversion succeeds as in cand/a364-8.
-All 65 big_tables tests passed in both profiles, plus all targets and golden.
-6d plain dist, lane B at 0.54 foreign cores, G user instructions and peak MiB
-(anonymous + shared memory), TYPE 10.309 to 7.111, 510.4 to 345.4.
-ADD volatile 10.654 to 7.451, 606.4 to 467.6. No timing claim.
-TYPE is 4.49 G under the 18.6 reference. ADD is 0.85 G under. CTAS remains open.
-
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial
