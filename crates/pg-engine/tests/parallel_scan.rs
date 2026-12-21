@@ -1613,6 +1613,13 @@ fn numeric_topk_matches_serial_inner() {
         }
     }
 
+    // Each chunk has at most 10 rows. With a bound of 10 the
+    // worker must see earlier chunks to prune any of these rows.
+    let skipped = pg_engine::exec::parscan::topk_skipped();
+    let got = pg_engine::exec::parscan::with_chunks_per_worker(1200, || out(&mut s, queries[0].0));
+    assert_eq!(got, serial[0]);
+    assert!(pg_engine::exec::parscan::topk_skipped() > skipped);
+
     // A filter kernel leaves an error to the executor even after enough early rows
     // have filled the heap. The first key cannot hide the late failing row.
     let q = "SELECT id, x FROM nt WHERE id < 50 OR 1 / (id - 12000) > 0 ORDER BY x DESC, id LIMIT 7";
