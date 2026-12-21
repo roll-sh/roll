@@ -3596,6 +3596,55 @@ fn delta(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 }
 
 #[test]
+fn modelled_index_group_stream() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // Keys interleaved in the heap. Groups span multiple batches.
+        s.query(
+            "CREATE TABLE t (k int, id int, v numeric, PRIMARY KEY(k, id)); \
+             INSERT INTO t SELECT i % 23, i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END FROM generate_series(1, 12000) i; \
+             CREATE TABLE u (i int); INSERT INTO u SELECT i FROM generate_series(0, 999) i",
+        )
+        .unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "ANALYZE u; SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashagg = off; \
+             SET enable_mergejoin = off; SET enable_nestloop = off; SET min_parallel_index_scan_size = 0; \
+             SET max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let q = "SELECT i FROM u WHERE i IN (SELECT k FROM t GROUP BY k HAVING sum(v) > 356) ORDER BY i";
+        let limited = "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k LIMIT 1";
+        let read = |s: &mut Session, sql: &str| {
+            let a = ios_stats(s);
+            (out(s, sql), delta(a, ios_stats(s)))
+        };
+        let serial = read(&mut s, q);
+        let first = read(&mut s, limited);
+        // PostgreSQL 18.6 reads the first entry of the second group before LIMIT stops it.
+        assert_eq!(serial.0, [0, 1, 2, 4, 9, 13, 16, 17, 18].map(|i| format!("[Int4({i})]")));
+        assert_eq!(serial.1, [1, 12000, 12000, 12000]);
+        assert_eq!(first.1, [1, 522, 522, 522]);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+        let before = workers();
+        assert_eq!(read(&mut s, q), serial);
+        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
+        // Fewer cuts put several groups in each chunk, with runs crossing batches.
+        pg_engine::exec::parscan::with_chunks_per_worker(2, || assert_eq!(read(&mut s, q), serial));
+        assert_eq!(workers(), before + 2);
+        assert_eq!(read(&mut s, limited), first);
+        assert_eq!(workers(), before + 2, "stopped early");
+        s.query("UPDATE t SET v = v + 1 WHERE k = 0 AND id = 23").unwrap();
+        assert_eq!(out(&mut s, q), serial.0);
+        assert_eq!(workers(), before + 2, "prunable page");
+    });
+}
+
+#[test]
 fn modelled_index_only_counts() {
     on_session_thread(modelled_index_only_counts_inner);
 }
