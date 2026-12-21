@@ -13903,6 +13903,21 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Sizing generated rows before encoding (cand/a367-9, 2026-12-21)
+
+StoredInsert sizes a generated tuple while checking its projected values.
+This avoids parsing the encoded row again, twice for rows with numerics.
+Checked builds verify the result against the stored bytes. The differential
+test covers 4,096 NULL masks and text, numeric and tuple size boundaries.
+Plain dist instructions fell 1.9% for pgbench init and 2.2% for analytic.
+The init wall increase disappeared in isolation. OLTP instructions held
+steady but cycles rose 3.1%, then 2.2% in isolation. Its primary key rules
+out StoredInsert. All 19 inspected helpers had identical normalized assembly.
+Undelivered micro-op slots rose 5.8%, suggesting a layout cost. The earlier
+merged PGO check in BENCH covers a367-6 through a367-8 only.
+Gaps to 18.6 are 0.20 G for init, 0.57 G for OLTP and 0.35 G for analytic.
+Next investigate OLTP projection and indexed insertion costs.
+
 ## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
 
 A projection that reads each input column in its own position can cast those
