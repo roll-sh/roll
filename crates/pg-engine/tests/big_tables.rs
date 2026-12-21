@@ -2371,6 +2371,35 @@ fn create_table_as_streams_its_rows() {
     });
 }
 
+/// A whole-table reload followed by statistics and a primary key build.
+/// Maintenance leaves cold blocks for the first query to cache.
+#[test]
+fn reload_maintenance_keeps_the_heap_out_of_cache() {
+    use pg_engine::storage::{keys, take_reads};
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE r (id int NOT NULL, pad text) WITH (autovacuum_enabled = off);
+        BEGIN;
+        TRUNCATE r;
+        INSERT INTO r SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i;
+        COMMIT;
+        VACUUM ANALYZE r;
+        ALTER TABLE r ADD PRIMARY KEY (id)");
+    let oid = table_oid(&mut s, "r");
+    let store = &s.state.db.store;
+    let start = keys::index_prefix(oid, 0);
+    let read = || {
+        take_reads();
+        let scan = store.scan(&start, &keys::prefix_end(&start), store.visible_ts());
+        for row in scan { row.unwrap(); }
+        take_reads().iter().any(|&(t, ix, _, _)| t == oid && ix == 0)
+    };
+    assert!(read(), "cold after maintenance");
+    assert!(!read(), "cached after the first scan");
+    assert_eq!(rows(&mut s, "SELECT length(pad) FROM r WHERE id = 10000"), ["[Int4(100)]"]);
+}
+
 /// A generated load and small inserts in both neighbouring tables in one transaction.
 /// The rows and primary index are each linked whole, with no overlapping buffer file
 /// to make compaction rewrite them. A cursor sees the pre-load snapshot.
