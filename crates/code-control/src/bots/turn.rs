@@ -1437,6 +1437,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             params![held.is_some() as i64, inherits as i64, s.id, t.id],
         )
         .map_err(retry)?;
+    // A chat from before full access went on: it says once that a fresh one runs in it.
+    if code.full_access_enabled() && inherits && s.subject_kind == "chat" {
+        super::lower::fresh_note(code, &t.id, &s.id).map_err(retry)?;
+    }
     // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace. It
     // starts with the flow guard's marks of what the turn holds (docs/mcp.md, "Flow guard"):
     // `untrusted` when the turn is, `private` for teammates' replies (transcripts, as
@@ -1688,19 +1692,34 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             } else {
                 Vec::new()
             };
-            // A sandbox this bot's turn was about to make (written before it asked: `pending:<name>`)
+            // A sandbox this bot's turn was about to make (written before it asked: `pending:<nonce>`)
             // that an interrupted attempt made after all.
             let pending: Vec<(String, i64)> = rows.iter().filter_map(|(id, at)| id.strip_prefix(PENDING).map(|n| (n.to_string(), *at))).collect();
-            let mine: Vec<String> = rows.into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(PENDING)).collect();
+            let mut mine: Vec<String> = rows.into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(PENDING)).collect();
             let ours = h["sandbox"].as_str().is_some_and(|s| mine.iter().any(|m| m == s));
-            // A home sandbox roll has no record of the bot making (from before roll kept one) moves
-            // only for full access: with it off (`Config::bots_full_access`), nothing about a live
-            // bot's home changes.
-            let moves = on && !ours && h["sandbox"].is_string();
-            if !moves
-                && let Some(m) = h["machine"].as_str()
-                && let Some(m) = machine(m)?
-            {
+            let current = match h["machine"].as_str() {
+                Some(m) => machine(m)?,
+                None => None,
+            };
+            // Its own, but one whose agents run as the daemon's own user (its daemon said so: an
+            // older sandbox, never two users): full access there could reach the daemon's data. It
+            // moves only where a sandbox made now is two users (`SandboxBackend::two_users`): one on
+            // an image that can't would be one user again, every turn.
+            let one_user = on
+                && ours
+                && current.as_ref().is_some_and(|m| m.info.as_ref().is_some_and(|i| !i.has(agent_proto::feature::ISOLATED)))
+                && match &code.sandboxes.backend {
+                    Some(b) => b.two_users().await,
+                    None => false,
+                };
+            if one_user {
+                mine.retain(|m| h["sandbox"] != m.as_str());
+            }
+            // A home sandbox roll has no record of the bot making (from before roll kept one), or a
+            // one-user one, moves only for full access: with it off (`Config::bots_full_access`),
+            // nothing about a live bot's home changes.
+            let moves = on && h["sandbox"].is_string() && (!ours || one_user);
+            if !moves && let Some(m) = current {
                 return Ok(Some(m));
             }
             // It moves: to a new sandbox of its own, the old one left as it is.
@@ -1718,8 +1737,20 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             let (existing, mut created) = if on {
                 match sandboxes.iter().filter(live).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))) {
                     Some(s) => (Some(s.clone()), false),
-                    // One it was making when it was interrupted: its name, made since it said so.
-                    None => (sandboxes.iter().filter(live).find(|s| pending.iter().any(|(n, at)| s["name"] == n.as_str() && s["created_at"].as_i64().is_some_and(|c| c >= at * 1000))).cloned(), true),
+                    // One it was making when it was interrupted: the sandbox that carries the nonce
+                    // it wrote before asking (roll's record alone, never shown).
+                    None => {
+                        let mut made = None;
+                        for (nonce, _) in &pending {
+                            if let Some((id, _)) = crate::agents::sandbox::store::by_nonce(code.db.sql(), &bot.owner_id, nonce).map_err(retry)? {
+                                made = sandboxes.iter().filter(live).find(|s| s["id"] == id.as_str()).cloned();
+                                if made.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        (made, true)
+                    }
                 }
             } else {
                 // Off: the sandbox named for it, as it always was.
@@ -1729,18 +1760,20 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             if on && existing.is_none() && sandboxes.iter().filter(live).any(|s| s["name"] == name.as_str()) {
                 name = format!("bot-{}-{}", bot.handle, t.id.chars().rev().take(6).collect::<String>());
             }
-            if existing.is_none() && on {
-                // Written before it's asked for, so a retry after a crash finds it ours.
+            // Written before it's asked for, so a retry after a crash finds the one it made.
+            let nonce = (existing.is_none() && on).then(|| crate::agents::api::random_hex(16));
+            if let Some(n) = &nonce {
                 code.db
                     .sql()
-                    .execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![format!("{PENDING}{name}"), bot.id, now()])
+                    .execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![format!("{PENDING}{n}"), bot.id, now()])
                     .map_err(retry)?;
             }
             created |= created_now;
             let made = match existing {
                 Some(s) => s,
                 None => {
-                    let a = ctx.api(Method::POST, &base, Some(json!({ "name": name, "size": size }))).await;
+                    let headers: Vec<(&'static str, String)> = nonce.iter().map(|n| (crate::agents::sandbox::api::NONCE_HEADER, n.clone())).collect();
+                    let a = ctx.api_with(Method::POST, &base, Some(json!({ "name": name, "size": size })), &headers).await;
                     if !a.ok() {
                         if a.transient() {
                             return Err(StepOutcome::Retry(a.error()));
@@ -1770,7 +1803,11 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                     }
                     match (&old, created) {
                         (Some(o), true) => {
-                            let text = super::lower::moved_text(old_name.as_deref().unwrap_or(o));
+                            let mut text = super::lower::moved_text(old_name.as_deref().unwrap_or(o), one_user);
+                            // A plan's sign-in is the old machine's: it doesn't move with it.
+                            if matches!(bot.credential.as_str(), "inherit" | "owner_plan" | "asker_plan") {
+                                text.push_str(&super::lower::sign_in_again(&bot.provider));
+                            }
                             super::lower::note(c, &t.id, super::lower::MOVED, &text)
                         }
                         _ => Ok(None),
@@ -1792,7 +1829,7 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
     }
 }
 
-/// What `bot_sandboxes` holds for a sandbox a turn is about to make, before it asks (its name after):
+/// What `bot_sandboxes` holds for a sandbox a turn is about to make, before it asks (its nonce after):
 /// a retry after a crash adopts the one it made ([`home`]).
 const PENDING: &str = "pending:";
 
@@ -1943,7 +1980,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         for (i, steer) in steers.iter().enumerate().skip(sent) {
             // Outside text waits for the turn's threads to ask first; held, it says so once and goes
             // on later (docs/code/bots.md, "Its own sandbox").
-            if code.full_access_enabled() && steer["outside"] == true && !super::lower::before_outside(code, super::lower::Holder::Turn(t.id.clone())).await {
+            if crate::bots::lower::active(code) && steer["outside"] == true && !super::lower::before_outside(code, super::lower::Holder::Turn(t.id.clone())).await {
                 if st["held_steer"].as_u64() != Some(i as u64) {
                     st["held_steer"] = json!(i);
                     if let Err(e) = super::lower::steer_held(code, &t.id) {

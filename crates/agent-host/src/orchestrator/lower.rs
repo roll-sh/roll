@@ -68,6 +68,10 @@ impl Host {
             return Err(Fail::Invalid("bot.lower needs a turn".into()));
         }
         self.store.put_setting(&key(turn), &true)?;
+        // Where agents run as a user of their own: whatever of theirs started before this (a
+        // watcher left behind with setsid or nohup, a subagent of a session) ends after it, so
+        // nothing runs on in full_access; the sessions it restarts start after.
+        let since = crate::user::agent().map(|_| crate::user::boot_ticks_now());
         let mut todo: Vec<ThreadId> = Vec::new();
         for e in self.store.list(EntityKind::Thread)? {
             let agent_proto::Entity::Thread(t) = e else { continue };
@@ -91,6 +95,12 @@ impl Host {
             }
             drop(rt);
             todo.extend(self.children_of(&id)?.into_iter().map(|c| c.id));
+        }
+        if let (Some(before), Some(agent)) = (since, crate::user::agent()) {
+            let killed = crate::user::kill_started_before(agent.uid, before);
+            if killed > 0 {
+                tracing::info!(turn, killed, "ended what the agent user ran before the lowering");
+            }
         }
         Ok(Reply::Ok)
     }

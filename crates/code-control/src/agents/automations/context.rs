@@ -286,8 +286,14 @@ impl StepContext {
     /// request (in a cluster, to the node that serves it). The token made for the call works for
     /// this call only and is looked up like every token.
     pub async fn api(&self, method: Method, path: &str, body: Option<Value>) -> ApiAnswer {
+        self.api_with(method, path, body, &[]).await
+    }
+
+    /// [`StepContext::api`] with headers of roll's own (a bot's turn's sandbox nonce): only this
+    /// call's token carries them, so a route reads them as roll's word.
+    pub async fn api_with(&self, method: Method, path: &str, body: Option<Value>, headers: &[(&'static str, String)]) -> ApiAnswer {
         let router = self.router.get_or_init(|| crate::api::router(self.code.clone())).clone();
-        self.code.automation_call(&router, &self.owner, &self.automation, self.run_as.as_deref(), method, path, body).await
+        self.code.automation_call(&router, &self.owner, &self.automation, self.run_as.as_deref(), method, path, body, headers).await
     }
 }
 
@@ -301,11 +307,11 @@ impl Code {
     /// [`StepContext::api`].
     pub async fn automation_api(self: &Arc<Self>, owner: &OwnerRef, automation: &AutomationId, run_as: Option<&str>, method: Method, path: &str, body: Option<Value>) -> ApiAnswer {
         let router = crate::api::router(self.clone());
-        self.automation_call(&router, owner, automation, run_as, method, path, body).await
+        self.automation_call(&router, owner, automation, run_as, method, path, body, &[]).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn automation_call(&self, router: &axum::Router, owner: &OwnerRef, automation: &AutomationId, run_as: Option<&str>, method: Method, path: &str, body: Option<Value>) -> ApiAnswer {
+    async fn automation_call(&self, router: &axum::Router, owner: &OwnerRef, automation: &AutomationId, run_as: Option<&str>, method: Method, path: &str, body: Option<Value>, headers: &[(&'static str, String)]) -> ApiAnswer {
         let name = match run_as {
             Some(a) => format!("agent:{a}"),
             None => format!("automation:{automation}"),
@@ -324,6 +330,9 @@ impl Code {
             Err(e) => return ApiAnswer { status: StatusCode::SERVICE_UNAVAILABLE, body: json!({ "error": format!("reading the automation's flow guard marks: {e}") }) },
         };
         let mut b = Request::builder().method(method).uri(path).header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (k, v) in headers {
+            b = b.header(*k, v);
+        }
         if let Some(m) = marks {
             b = b.extension(m);
         }

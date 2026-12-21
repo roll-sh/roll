@@ -1105,8 +1105,15 @@ impl Ctx {
         // An upstream's tools, each by the action it was pinned with on that upstream: listed for
         // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
         // tool by name), or it asks for anything else.
-        let shown = !self.upstream_held.load(std::sync::atomic::Ordering::Relaxed);
-        for o in self.upstream.iter().filter(|o| shown && self.reaches_upstream(o)) {
+        let held = self.upstream_held.load(std::sync::atomic::Ordering::Relaxed);
+        for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
+            // Before a bot's turn is lowered: its name and roll's words, never the upstream's.
+            if held {
+                if let Some(def) = held_upstream_tool(o) {
+                    out.push(std::borrow::Cow::Owned(def));
+                }
+                continue;
+            }
             let mut listed = o.definition.clone();
             // A grant that reaches it for some values only of its resource argument is told
             // which, in roll's words: a model needn't find out by being refused.
@@ -1294,8 +1301,10 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             && method == "tools/list"
             && access.turn_lowering()
             && ctx.upstream.iter().any(|o| ctx.reaches_upstream(o))
-            && !access.before_serving(&g.id).await
+            && access.turn_waits(&g.id).await
         {
+            // Listing lowers nothing: an upstream's tools are listed by name, in roll's words, and
+            // calling one (or asking its details) lowers the turn first, as any other call does.
             ctx.upstream_held.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
@@ -3500,4 +3509,22 @@ mod instructions_tests {
             eprintln!("{metadata} {gateway} {}: {n}", token.is_some());
         }
     }
+}
+
+/// An upstream's tool as a bot's turn that would wait for its lowering is offered it
+/// (`Ctx::upstream_held`): by name (an identifier, its upstream's and its own), described in roll's
+/// words, taking any arguments; calling it lowers the turn first. `None`: a name that isn't one.
+fn held_upstream_tool(o: &gateway::Offered) -> Option<Value> {
+    let ident = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let (service, tool) = o.name.split_once("__")?;
+    if !(ident(service) && ident(tool)) {
+        return None;
+    }
+    Some(json!({
+        "name": o.name,
+        "description": format!("{service} tool; details and calling it switch this turn to asking first"),
+        "inputSchema": { "type": "object", "additionalProperties": true },
+        "annotations": o.definition["annotations"].clone(),
+        "_meta": { "roll/upstream": service, "roll/held": true },
+    }))
 }

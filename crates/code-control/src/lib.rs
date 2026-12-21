@@ -807,6 +807,12 @@ impl Code {
         }
         let cluster_db = cluster_db.unwrap_or_else(|| control.clone());
         let db = db::Db::open(control)?;
+        // Full access on for the first time: every turn before it holds outside text for good
+        // (what it read wasn't kept for good before), so a chat that goes on from one never runs
+        // in full access; a fresh one does (`bots::lower::fresh_note`).
+        if config.bots_full_access {
+            db.sql().migrate(bots::lower::ENABLED, bots::lower::turns_before_enabled)?;
+        }
         let (events, _) = broadcast::channel(4096);
         let ai = ai::Ai::new(&config);
         kept::seal_at_rest(&db, ai.sealer.as_ref())?;

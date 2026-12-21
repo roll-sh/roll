@@ -336,6 +336,13 @@ pub struct NewSandbox<'a> {
     pub secrets_by: Option<&'a str>,
     pub secrets_from: Option<&'a SecretsFrom>,
     pub project: Option<&'a str>,
+    /// A bot's turn's own name for it ([`by_nonce`]), never shown.
+    pub nonce: Option<&'a str>,
+}
+
+/// The live sandbox of `owner_id` made with `nonce` (a bot's turn that asked for it before a crash).
+pub fn by_nonce(db: &code_sql::Db, owner_id: &str, nonce: &str) -> code_sql::Result<Option<(String, String)>> {
+    db.read(|c| c.query_row("SELECT id, machine_id FROM agent_sandboxes WHERE owner_id = ? AND nonce = ? AND deleted_at IS NULL", [owner_id, nonce], |r| Ok((r.get(0)?, r.get(1)?))).optional())
 }
 
 /// Its backend took out the names that make programs load code ([`SandboxRow::env_scrub`]): and
@@ -388,6 +395,9 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.project
             ],
         )?;
+        if let Some(nonce) = n.nonce {
+            c.execute("UPDATE agent_sandboxes SET nonce = ? WHERE id = ?", [nonce, n.id])?;
+        }
         let s = get(c, n.id)?.expect("just inserted");
         let m = sync_machine(c, &s)?.expect("just inserted");
         Ok(Created::Ok(Box::new(s), Box::new(m)))

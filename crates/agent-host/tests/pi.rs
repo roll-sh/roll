@@ -304,6 +304,7 @@ impl Harness {
             instructions: None,
             isolated: false,
             provider: None,
+            no_web: false,
         }
     }
 

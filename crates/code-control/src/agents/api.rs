@@ -731,7 +731,7 @@ async fn command(
     let own_turn = caller.bot().and_then(|b| b.turn.clone());
     // Everything that lowers a turn runs only with full access on (`Code::full_access_enabled`):
     // off, this route is as it always was.
-    let lowering = code.full_access_enabled();
+    let lowering = crate::bots::lower::active(&code);
     // By the caller's own turn, whatever form its token came in (a header's Bearer or Basic).
     let allowed = crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str());
     if lowering

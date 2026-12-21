@@ -1692,6 +1692,56 @@ async fn a_bot_never_adopts_a_sandbox_it_didnt_make() {
     assert!(says[0]["text"].as_str().is_some_and(|t| t.starts_with("moved to a sandbox of its own") && t.contains("bot-rev is left as it was")), "{}", says[0]);
 }
 
+/// A turn interrupted between asking for its sandbox and keeping it: the retry adopts the sandbox
+/// that carries the nonce it wrote before asking (`pending:<nonce>`, roll's record alone), never
+/// one that merely has its name or was made about then (a person's `bot-rev`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_attempts_sandbox_is_found_by_its_nonce() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.bots_full_access = true;
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let make = |name: &'static str| {
+        let a = &w.a;
+        async move {
+            let (s, v) = a.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": name })), A).await;
+            assert!(s.is_success(), "{v}");
+            v["sandbox"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    // What the interrupted attempt made, and a person's sandbox with the bot's name made just after.
+    let made = make("bot-rev-xyz").await;
+    let _theirs = make("bot-rev").await;
+    w.a.code.db.sql().execute("UPDATE agent_sandboxes SET nonce = 'n0nce' WHERE id = ?", [made.as_str()]).unwrap();
+    let bot: String = w.a.code.db.sql().query_row("SELECT id FROM bots WHERE handle = 'rev'", (), |r| r.get(0)).unwrap();
+    w.a.code.db.sql().execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES ('pending:n0nce', ?, 1)", [bot.as_str()]).unwrap();
+    let (_, first) = w.say("ana", "What's in web?", "first").await;
+    w.turn_until("ana", &first, "its turn dispatches", |t| t["state"] == "dispatching").await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let home = loop {
+        let home: String = w.a.code.db.sql().query_row("SELECT home FROM bots WHERE handle = 'rev'", (), |r| r.get(0)).unwrap();
+        let home: Value = serde_json::from_str(&home).unwrap();
+        if home["sandbox"].is_string() {
+            break home;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no home kept: {home}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(home["sandbox"].as_str(), Some(made.as_str()), "{home}");
+    let (_, list) = w.a.req("GET", "/v1/code/agents/acme/sandboxes", None, A).await;
+    assert_eq!(list["sandboxes"].as_array().map(Vec::len), Some(2), "nothing new made: {list}");
+    let kept: Vec<String> = w.a.code.db.sql().query("SELECT sandbox_id FROM bot_sandboxes WHERE bot_id = ?", [bot.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(kept, [made], "recorded as its own, the pending row gone");
+}
+
 /// With full access off (`Config::bots_full_access`, every deployment's for now), a live bot's
 /// home stays as it is: a home sandbox roll has no record of the bot making isn't moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

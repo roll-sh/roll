@@ -463,6 +463,7 @@ fn session_config(cwd: &Path) -> SessionConfig {
         instructions: Some("Be brief.".into()),
         isolated: false,
         provider: None,
+        no_web: false,
     }
 }
 

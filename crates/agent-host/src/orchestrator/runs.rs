@@ -607,6 +607,8 @@ impl Host {
             instructions: Some(super::instructions::for_thread(t)),
             isolated: false,
             provider: None,
+            // A roll bot's session in full_access: the web only through roll's tools.
+            no_web: t.runtime_mode == RuntimeMode::FullAccess && (rt.private.bot.is_some() || rt.private.bot_child.is_some() || rt.private.bot_turn.is_some()),
         };
         // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of

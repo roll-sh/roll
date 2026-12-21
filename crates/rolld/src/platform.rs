@@ -252,7 +252,8 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
     }
 
     fn lowering(&self) -> bool {
-        self.0.upgrade().is_some_and(|code| code.lowers_turns())
+        // roll code gone (shutting down): a turn's grant is held, nothing can lower it.
+        self.0.upgrade().is_none_or(|code| code.lowers_turns())
     }
 
     fn waits(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
@@ -265,9 +266,10 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         })
     }
 
+    /// On roll-access's blocking thread, before the answer that set the mark goes out: the turn
+    /// holds outside text for good by then.
     fn marked(&self, grant: &str, untrusted: bool, what: &str) {
         let Some(code) = self.0.upgrade() else { return };
-        let (grant, what) = (grant.to_string(), what.to_string());
-        tokio::task::spawn_blocking(move || code.platform_marked(&grant, untrusted, &what));
+        code.platform_marked(grant, untrusted, what);
     }
 }

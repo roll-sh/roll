@@ -80,6 +80,11 @@ fn thread_params(cfg: &SessionConfig) -> Value {
             json!({ "url": server.url, "http_headers": headers, "tool_timeout_sec": MCP_TOOL_TIMEOUT_SEC }),
         );
     }
+    if cfg.no_web {
+        // A roll bot's session in full_access: the web only through roll's tools.
+        config.insert("tools.web_search".into(), json!(false));
+        config.insert("web_search".into(), json!("disabled"));
+    }
     if cfg.isolated {
         // A bot's checkout is someone else's text (docs/code/bots.md §7.1): the project isn't
         // trusted, so its `.codex/` config doesn't load, and its `AGENTS.md` isn't read (roll

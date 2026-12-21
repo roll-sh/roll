@@ -7051,6 +7051,8 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
 #[tokio::test]
 async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
     let d = Daemon::new(200);
+    // roll code on this node, no turn of it in full access (with none, a turn's grant is held).
+    d.access.set_grant_events(Arc::new(NotLowering));
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
     let until = code_sql::now_ms() + 60_000;
@@ -7124,6 +7126,8 @@ async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
 #[tokio::test]
 async fn a_crossings_yes_is_for_where_it_lands() {
     let d = Daemon::new(200);
+    // roll code on this node, no turn of it in full access (with none, a turn's grant is held).
+    d.access.set_grant_events(Arc::new(NotLowering));
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
     let until = code_sql::now_ms() + 60_000;
@@ -7158,6 +7162,7 @@ async fn a_crossings_yes_is_for_where_it_lands() {
     assert_eq!((s, ran["id"].as_str()), (StatusCode::CREATED, Some("rds_new")), "where she said yes: {ran}");
 
     let d = Daemon::with_resolvers(200, |_| {}, |r| r.turn_space = None);
+    d.access.set_grant_events(Arc::new(NotLowering));
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
     let new = roll_access::store::NewGrant { name: "bot @rev · btn_n".into(), rules, ..Default::default() };
@@ -7175,6 +7180,8 @@ async fn a_crossings_yes_is_for_where_it_lands() {
 #[tokio::test]
 async fn an_approved_service_from_the_bots_repo_runs() {
     let d = Daemon::new(200);
+    // roll code on this node, no turn of it in full access (with none, a turn's grant is held).
+    d.access.set_grant_events(Arc::new(NotLowering));
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
     let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).unwrap();
@@ -7199,6 +7206,8 @@ async fn an_approved_service_from_the_bots_repo_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routines_turn_deploys_staging_on_its_standing_approval_only() {
     let d = Daemon::new(0);
+    // roll code on this node, no turn of it in full access (with none, a turn's grant is held).
+    d.access.set_grant_events(Arc::new(NotLowering));
     d.people.add("usr_ana", "ana");
     d.people.set_admin("usr_ana", true);
     let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "read": "allow", "write": "allow", "admin": "ask" } }])).unwrap();
@@ -7270,20 +7279,35 @@ async fn an_own_deploys_pin_reaches_the_owner_only_through_a_signed_hop() {
     assert_eq!((s, v["pin"].clone()), (StatusCode::ACCEPTED, Value::Null), "a client's pin never reaches roll apps: {v}");
 }
 
-/// An answer bringing outside text waits for roll code's word on bots' turns only while roll code
-/// lowers them (full access on, `GrantEvents::lowering`): with nobody listening, or a listener that
-/// doesn't lower turns, it goes out as it always did.
+/// An answer bringing outside text waits for roll code's word on bots' turns: with nobody
+/// listening (a node without roll code) it's held, nothing there can lower a turn; with roll code
+/// listening and its barrier off (full access off, no turn that may run in it) it goes out as it
+/// always did, with no lookup.
 #[tokio::test]
-async fn outside_text_waits_only_while_roll_code_lowers_turns() {
+async fn outside_text_is_held_where_no_roll_code_can_lower_a_turn() {
     let d = Daemon::new(200);
-    assert!(d.access.before_outside("rlt_any").await, "nobody listening: as it always was");
+    assert!(d.access.turn_lowering() && !d.access.before_outside("rlt_any").await, "nobody listening: held");
     d.access.set_grant_events(Arc::new(Lowering(true.into())));
     assert!(!d.access.before_outside("rlt_any").await, "lowering turns, and roll code can't yet: held");
-    // roll code listening with full access off (it lowers no turn): as it always was, nothing asked.
+    // roll code listening, its barrier off: as it always was, nothing asked.
     let off = Daemon::new(200);
     off.access.set_grant_events(Arc::new(NotLowering));
     assert!(off.access.before_outside("rlt_any").await && !off.access.turn_lowering());
     assert!(off.access.before_serving("rlt_any").await && !off.access.turn_waits("rlt_any").await, "no lookup, nothing held or cut");
+}
+
+/// A node without roll code (no listener, rolld installs none there): a bot's turn's grant reaches
+/// no product route, 409 `held`, whatever its rules allow; any other grant goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_roll_code_holds_a_turns_grant() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+    let (_, token) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    let (s, held) = tool_call(&d, &token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" })), &[]).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::CONFLICT, Some("held")), "{held}");
 }
 
 /// roll code with full access off: it hears of grants and lowers no turn (it would hold everything).

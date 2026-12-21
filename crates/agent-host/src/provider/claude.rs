@@ -311,6 +311,8 @@ struct Launch {
     /// `autoCompactWindow` in the settings (T3's "Auto-compact after").
     auto_compact_window: Option<u64>,
     mcp: Option<McpFile>,
+    /// WebFetch and WebSearch disallowed ([`SessionConfig::no_web`]).
+    no_web: bool,
     /// roll's own MCP tools never ask (T3 pre-approves its MCP tools the same way).
     allowed_tools: Vec<String>,
     instructions: Option<String>,
@@ -390,6 +392,7 @@ impl Launch {
             auto_compact_window: claude.cfg.get().auto_compact_window,
             mcp,
             allowed_tools: cfg.mcp.iter().map(|s| format!("mcp__{}__*", s.name)).collect(),
+            no_web: cfg.no_web,
             instructions: cfg.instructions.clone().filter(|i| !i.trim().is_empty()),
             isolated: cfg.isolated,
         })
@@ -443,6 +446,9 @@ impl Launch {
         let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
         if !self.allowed_tools.is_empty() {
             push(&["--allowedTools", &self.allowed_tools.join(",")]);
+        }
+        if self.no_web {
+            push(&["--disallowedTools", "WebFetch,WebSearch"]);
         }
         if let Some(text) = &self.instructions {
             push(&["--append-system-prompt", text]);
@@ -770,11 +776,6 @@ impl Session for ClaudeSession {
         st.interaction = interaction;
         st.tr.set_after_plan(permission_mode(runtime, InteractionMode::Default));
         Ok(())
-    }
-
-    /// Claude Code checks its permission mode at each tool call.
-    fn modes_reach_running_turn(&self) -> bool {
-        true
     }
 
     /// Claude rolls back by resuming at a turn ([`RollbackStyle::ResumeAt`]), not in a session.

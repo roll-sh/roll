@@ -2713,16 +2713,18 @@ impl Access {
         };
         let r = tokio::task::spawn_blocking(move || {
             let mark = source.as_deref().map_or(flow::Mark::Untrusted, flow::Mark::Private);
-            a.store.mark(&g, mark, &w)
+            a.store.mark(&g, mark, &w)?;
+            // A bot's turn's roll code token, and the turn itself for good, marked the same before
+            // the answer that set it goes out (docs/code/bots.md §5.14).
+            a.told_marked(&g, m == "untrusted", &w);
+            Ok::<(), crate::Error>(())
         })
         .await;
         match r {
-            // A bot's turn's roll code token is marked the same (docs/code/bots.md §5.14).
             Ok(Ok(())) => {
                 if durable {
                     self.store.touched_now(&key);
                 }
-                self.told_marked(grant_id, m == "untrusted", what);
                 true
             }
             Ok(Err(e)) => {

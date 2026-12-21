@@ -187,7 +187,7 @@ pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
 /// (`Code::full_access_enabled`), in whichever form it came ([`crate::credential`]), so no form of
 /// it is a way around a turn's barrier.
 pub(crate) fn token_of(code: &Code, h: &HeaderMap) -> Option<String> {
-    if code.full_access_enabled() { crate::credential(h) } else { bearer(h) }
+    if crate::bots::lower::active(code) { crate::credential(h) } else { bearer(h) }
 }
 
 fn token_key(h: &HeaderMap) -> String {
@@ -2240,7 +2240,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, name, args).await;
     let lockdown = conn.lockdown;
     if let (Some(g), Some(b)) = (&guard, &bearer)
-        && !m.code.full_access_enabled()
+        && !crate::bots::lower::active(&m.code)
     {
         // As it always was: the marks written here, nothing held.
         match g.mark(b, args, &reads, &result, lockdown) {

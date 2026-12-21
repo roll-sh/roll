@@ -117,6 +117,49 @@ pub fn agent() -> Option<&'static Agent> {
     AGENT.get()
 }
 
+/// Now, in clock ticks since boot (what a process's start time in `/proc/<pid>/stat` counts).
+pub fn boot_ticks_now() -> u64 {
+    let secs: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
+    (secs * clock_ticks() as f64) as u64
+}
+
+fn clock_ticks() -> u64 {
+    // SAFETY: sysconf reads a constant of the system.
+    let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if t > 0 { t as u64 } else { 100 }
+}
+
+/// The processes of real user `uid` that started before `before` (clock ticks since boot), this
+/// process never among them.
+pub fn started_before(uid: u32, before: u64) -> Vec<i32> {
+    let me = std::process::id() as i32;
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| *pid != me)
+        .filter(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let real = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|r| r.split_whitespace().next()?.parse::<u32>().ok());
+            real == Some(uid)
+        })
+        .filter(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // The fields after the command's `)`: the start time is the 20th of them.
+            let started = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse::<u64>().ok());
+            started.is_some_and(|s| s < before)
+        })
+        .collect()
+}
+
+/// Ends every process of the agent user `uid` that started before `before` ([`started_before`]):
+/// how many were sent SIGKILL.
+pub fn kill_started_before(uid: u32, before: u64) -> usize {
+    started_before(uid, before)
+        .into_iter()
+        // SAFETY: a signal to a process of the agent user (CAP_KILL).
+        .filter(|pid| unsafe { libc::kill(*pid, libc::SIGKILL) } == 0)
+        .count()
+}
+
 /// What this daemon's `hello` names ([`agent_proto::feature`]): every feature of this build,
 /// and [`agent_proto::feature::ISOLATED`] when agents run as their own user.
 pub fn features() -> Vec<String> {
@@ -886,5 +929,29 @@ mod tests {
             }
         }
         assert!(unconfined.is_empty(), "children not confined to the agent user (crate::user::confine): {unconfined:#?}");
+    }
+}
+
+#[cfg(test)]
+mod stray_tests {
+    /// A process of the user that started before a moment is found, and one after it isn't (only
+    /// the child this test starts is ended: the box's other processes are never touched).
+    #[test]
+    fn what_started_before_the_lowering_is_found_and_ended() {
+        let uid = unsafe { libc::getuid() };
+        let mut before = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let cut = super::boot_ticks_now() + 1;
+        std::thread::sleep(std::time::Duration::from_millis(1100 * 100 / super::clock_ticks().max(1)).max(std::time::Duration::from_millis(30)));
+        let mut after = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let found = super::started_before(uid, cut);
+        assert!(found.contains(&(before.id() as i32)), "the earlier one");
+        assert!(!found.contains(&(after.id() as i32)), "not the later one");
+        // Ended as the lowering ends it (this one alone here).
+        assert_eq!(unsafe { libc::kill(before.id() as i32, libc::SIGKILL) }, 0);
+        assert!(!before.wait().unwrap().success());
+        after.kill().unwrap();
+        let _ = after.wait();
     }
 }

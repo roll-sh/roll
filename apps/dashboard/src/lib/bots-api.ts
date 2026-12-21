@@ -257,7 +257,9 @@ export type BotActionKind =
   /** A message bringing outside text into the running turn waits until its threads ask before a command ("Its own sandbox"): `target` is the turn; not undoable. */
   | "steer.held"
   /** The bot moved from a home sandbox roll has no record of it making to a new one of its own; the old one is left as it was ("Its own sandbox"): `target` is the turn; not undoable. */
-  | "home.moved";
+  | "home.moved"
+  /** A chat from before full access on its own sandbox went on: its commands ask first; a fresh chat runs without asking ("Its own sandbox"): `target` is the turn; not undoable. */
+  | "fresh.needed";
 export interface BotAction {
   id: string;
   kind: BotActionKind;
