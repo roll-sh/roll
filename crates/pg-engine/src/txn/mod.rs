@@ -2857,6 +2857,28 @@ impl TxnState {
         self.sink.is_some()
     }
 
+    /// The new heap of a plain CREATE TABLE AS. Its rows arrive in
+    /// ascending row-id order, unseen by the query that supplies them.
+    /// Require its own open sink, with no collection or sizing in it.
+    pub(crate) fn load_heap_run(&mut self) -> Result<Option<spill::FreshRun>> {
+        if self.sink.is_none() || self.held.is_some() || self.loading.is_some() {
+            return Ok(None);
+        }
+        let ts = self.position() as u64 + 1;
+        self.journal.push((Vec::new(), None));
+        self.derived.clear();
+        let dir = self.db.store.spill_dir().join(self.id.to_string());
+        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
+        runs.fresh_run(self.write_cid, ts, false).map(Some)
+    }
+
+    /// The new heap, once for each row in key order. Subsequent
+    /// writes invalidate its link to the commit as for any other run.
+    pub(crate) fn finish_heap_run(&mut self, run: spill::FreshRun) -> Result<()> {
+        self.wrote = true;
+        self.runs.as_mut().expect("began a heap run").add_fresh_run(run)
+    }
+
     /// The load is done (or something is about to read its writes): what the sink holds goes
     /// in, as a run when that may and it is big enough, else into the buffer.
     pub fn close_sink(&mut self) -> Result<()> {
