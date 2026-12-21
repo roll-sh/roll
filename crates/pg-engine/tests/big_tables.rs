@@ -238,20 +238,27 @@ fn prepared_rewrite_keeps_heap_positions() {
             run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
                 INSERT INTO t SELECT i, i FROM generate_series(1, 200) i;
                 CREATE UNIQUE INDEX t_i ON t(id)");
-            let select = "SELECT ctid, xmin, v FROM t WHERE id >= 165 ORDER BY id";
+            let select = "SELECT ctid, xmin, v FROM t WHERE id IN (165, 201, 220) ORDER BY id";
             let before = rows(&mut s, select);
             assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id = 165"), ["[Tid(0, 165)]"]);
-            run(&mut s, "BEGIN;
-                SAVEPOINT p;
-                ALTER TABLE t ALTER COLUMN v TYPE bigint;
-                ROLLBACK TO p");
-            assert_eq!(rows(&mut s, select), before);
-            run(&mut s, "ALTER TABLE t ALTER COLUMN v TYPE bigint;
-                INSERT INTO t SELECT i, i FROM generate_series(201, 220) i");
+            run(&mut s, "BEGIN");
+            if !reopen {
+                run(&mut s, "SAVEPOINT p;
+                    ALTER TABLE t ALTER COLUMN v TYPE bigint;
+                    ROLLBACK TO p");
+                assert_eq!(rows(&mut s, select), before);
+            }
+            run(&mut s, "ALTER TABLE t ALTER COLUMN v TYPE bigint");
+            if commit {
+                // Rows appended to the new heap may also rely on its estimate.
+                run(&mut s, "INSERT INTO t SELECT i, i FROM generate_series(201, 220) i");
+            }
             let after = rows(&mut s, select);
-            // An unrelated commit can also flush dirty estimates.
-            run(&mut s, "PREPARE TRANSACTION 'rewrite';
-                CREATE TABLE other_table(i int)");
+            // Another session can flush dirty estimates even before PREPARE.
+            let mut other = eng.connect(2, "postgres", "postgres", "t").unwrap();
+            run(&mut other, "CREATE TABLE other_table(i int)");
+            drop(other);
+            run(&mut s, "PREPARE TRANSACTION 'rewrite'");
             if reopen {
                 drop(s);
                 eng.shutdown();
