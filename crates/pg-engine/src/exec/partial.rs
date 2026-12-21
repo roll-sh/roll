@@ -260,9 +260,6 @@ pub struct Spec {
     /// come in (exact aggregates, groups put out sorted on all their keys): a worker keeps
     /// one part over all its chunks (`parscan`).
     pub unordered: bool,
-    /// A GroupAggregate in index order whose caller reads every group. A scan can
-    /// read ahead without counting entries past the last group the caller asks for.
-    pub whole_stream: bool,
 }
 
 impl Spec {
@@ -286,7 +283,7 @@ impl Spec {
         key_types: &[crate::types::DataType],
     ) -> Spec {
         let words = Layout::of(&trim, &aggs, key_types).map(Arc::new);
-        Spec { keys, trim, aggs, seq, words, unordered, whole_stream: false }
+        Spec { keys, trim, aggs, seq, words, unordered }
     }
 }
 
@@ -746,11 +743,63 @@ pub enum Seg {
     Rows(Vec<(Row, u8, bool)>),
 }
 
+/// One inner text column used as the group key of a hash join. The
+/// workers share these numbers, but each part assigns its own groups in
+/// probe order. A dictionary number alone never creates a group.
+pub(super) struct InnerGroups {
+    ids: Vec<u16>,
+    keys: Vec<Value>,
+}
+
+impl InnerGroups {
+    fn new(spec: &Spec, outer: usize, built: &super::pipe::Built) -> Option<Self> {
+        let [K::Col(c)] = spec.keys.as_slice() else { return None };
+        let col = c.checked_sub(outer)?;
+        // Only arguments available in the outer row and states that
+        // accept every value. Leave trimmed keys to the normal grouping.
+        if spec.trim != [false] || spec.words.is_some() || !spec.aggs.iter().all(|(a, _, st)| match (a, st) {
+            (None, Partial::Count(_)) => true,
+            (Some(K::Col(i)), Partial::Count(_) | Partial::Floats(_)) => *i < outer,
+            _ => false,
+        }) {
+            return None;
+        }
+        // Bound the shared table at 512 KiB of ids and 1,024 short
+        // values. Abandon high cardinality keys early.
+        let n = built.rows.len();
+        if n > 1 << 18 {
+            return None;
+        }
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        let mut map = super::fasthash::HashMap::default();
+        for i in 0..n {
+            let v = built.inner(i).get(col)?;
+            let text = match v {
+                Value::Null => None,
+                Value::Text(s) if s.len() <= 64 => Some(&**s),
+                _ => return None,
+            };
+            let id = *map.entry(text).or_insert_with(|| {
+                keys.push(v.clone());
+                (keys.len() - 1) as u16
+            });
+            if keys.len() > (n / 4).min(1024) {
+                return None;
+            }
+            ids.push(id);
+        }
+        Some(Self { ids, keys })
+    }
+}
+
 /// Aggregates a run of rows (a worker's chunk) into parts, handing rows it can't do over
 /// as rows.
 pub struct Partials<'a> {
     spec: &'a Spec,
     index: hashbrown::HashMap<Box<[Value]>, u32, super::fasthash::FastState>,
+    /// This part's group for each InnerGroups id, or u32::MAX until its first match.
+    inner_groups: Vec<u32>,
     /// The part's groups (`Groups::Values`), each aggregated row's group in order (when
     /// `Spec::seq`), the rows read and those aggregated.
     groups: Vec<(Vec<Value>, Vec<Partial>)>,
@@ -862,8 +911,6 @@ enum NewGroup {
     Values(Vec<Value>, Vec<Value>, Box<[u8]>, Option<u64>),
     /// Its NULLs and key words (`Layout`).
     Words(Vec<u64>),
-    /// A single key in an ordered stream. Its NULL flag and value fit inline.
-    Ordered([u64; 2]),
 }
 
 /// `Partials::batch_run`'s buffers, kept from batch to batch.
@@ -976,6 +1023,7 @@ impl<'a> Partials<'a> {
         Partials {
             spec,
             index: Default::default(),
+            inner_groups: Vec::new(),
             groups: Vec::new(),
             seq: Vec::new(),
             nread: 0,
@@ -1143,6 +1191,49 @@ impl<'a> Partials<'a> {
     /// Rows read (the scan's: what its statistics count), aggregated or not.
     pub fn read(&mut self, n: u64) {
         self.nread += n;
+    }
+
+    /// As `row` for the joined rows described by `InnerGroups::new`.
+    /// A row the batch couldn't decode may already have made the group
+    /// through `row`, so resolve each id through the same index once.
+    pub(super) fn joined(
+        &mut self,
+        cache: &std::sync::OnceLock<Option<InnerGroups>>,
+        built: &super::pipe::Built,
+        inner: usize,
+        outer: &[Value],
+    ) -> bool {
+        // Wait for a match in a batch before walking the inner table.
+        let Some(dict) = cache.get_or_init(|| InnerGroups::new(self.spec, outer.len(), built)) else { return false };
+        if self.inner_groups.is_empty() {
+            self.inner_groups.resize(dict.keys.len(), u32::MAX);
+        }
+        let id = dict.ids[inner] as usize;
+        let mut g = self.inner_groups[id];
+        if g == u32::MAX {
+            let key = &dict.keys[id];
+            g = *self.index.entry(Box::new([key.clone()])).or_insert_with(|| {
+                let states = self.spec.aggs.iter().map(|(_, _, st)| st.clone()).collect();
+                self.groups.push((vec![key.clone()], states));
+                (self.groups.len() - 1) as u32
+            });
+            self.inner_groups[id] = g;
+        }
+        for (st, (arg, skip, _)) in self.groups[g as usize].1.iter_mut().zip(&self.spec.aggs) {
+            if let Some(K::Col(c)) = arg {
+                let v = &outer[*c];
+                if !*skip || !v.is_null() {
+                    st.add(v);
+                }
+            } else {
+                st.add(&Value::Null);
+            }
+        }
+        if self.spec.seq {
+            self.seq.push(g);
+        }
+        self.rows += 1;
+        true
     }
 
     /// A row that passed the filter: aggregated (true), or left for the serial path
@@ -1730,33 +1821,6 @@ impl<'a> Partials<'a> {
         ok
     }
 
-    /// The groups arrive in order, so only the last group of the preceding batch
-    /// can continue here. Compare the column in place and number each new run once.
-    fn ordered_groups(&self, l: &Layout, col: &crate::storage::cols::Col, live: &[u32], base: u32, run: &mut RunScratch) -> bool {
-        use crate::storage::cols::ColData as D;
-        let mut last = self.words.len().checked_sub(l.stride).map(|p| [self.words[p], self.words[p + 1]]);
-        for &r in live {
-            let r = r as usize;
-            let key = if col.nulls[r] {
-                [1, 0]
-            } else {
-                let w = match (l.keys[0], &col.data) {
-                    (WordKey::Int2 | WordKey::Int4, D::I32(v)) | (WordKey::Date, D::Date(v)) => v[r] as i64 as u64,
-                    (WordKey::Int8, D::I64(v)) => v[r] as u64,
-                    (WordKey::Bool, D::Bool(v)) => v[r] as u64,
-                    _ => return false,
-                };
-                [0, w]
-            };
-            if last != Some(key) {
-                run.newg.push(NewGroup::Ordered(key));
-                last = Some(key);
-            }
-            run.gids.push(base + run.newg.len() as u32 - 1);
-        }
-        true
-    }
-
     /// `batch_run`'s groups into `run.gids` (false: a key it doesn't take; nothing
     /// changed but what the lookups remember of existing groups).
     fn run_groups(&mut self, plan: &super::vector::AggPlan, b: &crate::storage::cols::ColBatch, live: &[u32], base: u32, run: &mut RunScratch) -> bool {
@@ -1769,15 +1833,6 @@ impl<'a> Partials<'a> {
         }
         if let Some(l) = self.spec.words.clone() {
             use std::hash::BuildHasher;
-            if self.spec.whole_stream
-                && matches!(l.keys.as_slice(), [WordKey::Int2 | WordKey::Int4 | WordKey::Int8 | WordKey::Bool | WordKey::Date])
-                && let [c] = plan.keys[..]
-                && let Some(col) = &b.cols[c]
-                && col.odd.is_empty()
-                && WordKey::of(&plan.key_types[0]) == Some(l.keys[0])
-            {
-                return self.ordered_groups(&l, col, live, base, run);
-            }
             let nk = 1 + l.keys.len();
             // (The row before's key and group: a sorted input's rows come a group at a time.)
             let mut prev: (Vec<u64>, u32) = (Vec::new(), u32::MAX);
@@ -2102,14 +2157,6 @@ impl<'a> Partials<'a> {
                         self.pidx.insert(k, g);
                     }
                 }
-                NewGroup::Ordered(key) => {
-                    let stride = self.spec.words.as_ref().expect("a words spec").stride;
-                    let at = self.words.len();
-                    self.words.extend_from_slice(&key);
-                    self.words.resize(at + stride, 0);
-                    // A row outside the batch kernel can continue the last group.
-                    self.wlast = Some(at / stride);
-                }
                 NewGroup::Words(key) => {
                     let l = self.spec.words.clone().expect("a words spec");
                     let g = self.words.len() / l.stride;
@@ -2252,6 +2299,7 @@ impl<'a> Partials<'a> {
             return None;
         }
         self.index.clear();
+        self.inner_groups.clear();
         self.bidx.clear();
         self.pidx.clear();
         self.wtable.clear();

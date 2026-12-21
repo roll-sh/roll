@@ -507,6 +507,19 @@ fn parallel_joins_match_serial_inner() {
     for ((q, a), b) in JOIN_QUERIES.iter().zip(&rows).zip(&parallel) {
         assert_eq!(a, b, "{q}: column batches");
     }
+    // Repeated inner keys, including NULL and the empty string. Some
+    // probes miss, others join twice. Group order and float input order
+    // must survive the change from row probes to batches in a chunk.
+    s.query(
+        "CREATE TABLE labels (k int, label text); \
+         INSERT INTO labels SELECT i % 60, CASE i % 13 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'group ' || (i % 13) END \
+           FROM generate_series(0,119) i; ANALYZE labels",
+    ).unwrap();
+    let q = "SELECT d.label, count(*), count(b.x), sum(b.f), avg(b.f) \
+             FROM big b JOIN labels d ON b.g=d.k GROUP BY d.label ORDER BY 1";
+    let got = out(&mut s, q);
+    assert_eq!(got.len(), 13, "repeated inner keys");
+    assert_eq!(got, pg_engine::exec::parscan::without_vectors(|| out(&mut s, q)), "repeated inner keys");
 }
 
 /// A hash join probing an indexed integer column of a big table with few keys: the scan
@@ -759,6 +772,13 @@ fn dense_fetches_match_a_scan_inner() {
     last_level_only(&s);
     // (bid changed: not in place, every index given a new entry of the row's key.)
     s.query("UPDATE acc SET abalance = -aid, bid = bid + 30 WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    // A dense range of row IDs, but the index omits some live rows.
+    // The value fetched after each gap must still belong to that entry.
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    let sparse = "SELECT aid FROM acc WHERE nn BETWEEN 300040 AND 300080 ORDER BY nn";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {sparse}")).join(" ").contains("Index Scan using acc_nn "));
+    let wanted: Vec<_> = (40..=80).filter(|&i| i != 50).map(|i| format!("[Int4({i})]")).collect();
+    assert_eq!(out(&mut s, sparse), wanted);
     let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
     // (Each index, the offset of its column's values from aid's.)
     let ixs = [("aid", 0, "acc_pkey"), ("u", 100000, "acc_u"), ("dd", 200000, "acc_dd"), ("nn", 300000, "acc_nn")];
@@ -823,6 +843,18 @@ fn dense_fetches_match_a_scan_inner() {
     // Install these out of order. The sum must follow the index order.
     s.query("UPDATE acc SET f = 1 WHERE aid = 5004; UPDATE acc SET f = 1e30 WHERE aid = 5002; UPDATE acc SET f = -1e30 WHERE aid = 5003").unwrap();
     assert_eq!(out(&mut s, "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5004"), ["[Float8(1.0)]"]);
+    // A run of equal keys crosses a batch boundary. Its TIDs run
+    // in a different order after the indexed update. The sum sees it.
+    s.query(
+        "CREATE TABLE ties(id int PRIMARY KEY, k int, x float8); \
+         INSERT INTO ties SELECT i, CASE WHEN i = 127 THEN -1 WHEN i BETWEEN 128 AND 129 THEN 127 ELSE i END, \
+             CASE i WHEN 127 THEN 1 WHEN 128 THEN 1e30 WHEN 129 THEN -1e30 ELSE 0 END \
+             FROM generate_series(1,300) i; \
+         CREATE INDEX ties_k ON ties(k); UPDATE ties SET k=127 WHERE id=127; ANALYZE ties",
+    ).unwrap();
+    let tied = "SELECT sum(x) FROM ties WHERE k BETWEEN 1 AND 300";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {tied}")).join(" ").contains("Index Scan using ties_k "));
+    assert_eq!(out(&mut s, tied), ["[Float8(1.0)]"], "ties across batches");
     // A prepared statement executed again after the table's values may be compressed
     // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
     // block, are put back, not sent as stored.
@@ -1870,6 +1902,46 @@ fn parallel_fetches_match_serial_inner() {
         out(&mut s, q);
         assert_eq!(pg_engine::exec::parscan::started_here() > started, workers, "{q}");
     }
+}
+
+/// PostgreSQL 18.6 counts every matching index entry as a heap fetch before
+/// the filter, but only the first fetch under LIMIT. Exercise duplicate and
+/// NULL keys, a timestamp bound on dates, and the fallback after an update.
+#[test]
+fn modelled_bitmap_aggregate() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::inline_started;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (id int, v numeric, d date); \
+             INSERT INTO t SELECT i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END, \
+             CASE WHEN i % 19 <> 0 THEN date '2024-01-01' + i % 100 END FROM generate_series(1,12000) i; \
+             CREATE INDEX t_pkey ON t (d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("SET enable_indexscan = off; SET enable_seqscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
+        let range = "FROM t WHERE d >= date '2024-01-10' AND d < timestamp '2024-02-01 01:00'";
+        let q = format!("SELECT count(*),sum(v) {range} AND v > 0.50");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan"), "{plan}");
+        let before = ios_stats(&mut s);
+        let started = inline_started();
+        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1358::bigint, 1528.75"));
+        assert!(inline_started() > started);
+        let delta = |s: &mut Session| -> [i64; 4] {
+            let after = ios_stats(s);
+            std::array::from_fn(|i| after[i] - before[i])
+        };
+        assert_eq!(delta(&mut s), [1, 2615, 0, 2615]);
+        assert_eq!(out(&mut s, &format!("SELECT id {range} LIMIT 1")), ["[Int4(9)]"]);
+        assert_eq!(delta(&mut s), [2, 5230, 0, 2616]);
+        s.query("UPDATE t SET v=1.5 WHERE id=9").unwrap();
+        let started = inline_started();
+        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1359::bigint, 1530.25"));
+        assert_eq!(inline_started(), started);
+    });
 }
 
 /// A bitmap whose quals read only index columns of fixed-width types checks them on the
@@ -3561,52 +3633,6 @@ fn ios_stats(s: &mut Session) -> [i64; 4] {
 
 fn delta(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
     [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
-}
-
-#[test]
-fn modelled_index_group_stream() {
-    on_session_thread(|| {
-        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = open_tenth(dir.path());
-        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-        // Keys interleaved in the heap. Each group spans multiple index chunks.
-        s.query(
-            "CREATE TABLE t (k int, id int, v numeric, PRIMARY KEY(k, id)); \
-             INSERT INTO t SELECT i % 23, i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END FROM generate_series(1, 12000) i; \
-             CREATE TABLE u (i int); INSERT INTO u SELECT i FROM generate_series(0, 999) i",
-        )
-        .unwrap();
-        s.query("VACUUM (ANALYZE) t").unwrap();
-        s.query(
-            "ANALYZE u; SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashagg = off; \
-             SET enable_mergejoin = off; SET enable_nestloop = off; SET min_parallel_index_scan_size = 0; \
-             SET max_parallel_workers_per_gather = 0",
-        )
-        .unwrap();
-        let q = "SELECT i FROM u WHERE i IN (SELECT k FROM t GROUP BY k HAVING sum(v) > 356) ORDER BY i";
-        let limited = "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k LIMIT 1";
-        let read = |s: &mut Session, sql: &str| {
-            let a = ios_stats(s);
-            (out(s, sql), delta(a, ios_stats(s)))
-        };
-        let serial = read(&mut s, q);
-        let first = read(&mut s, limited);
-        // PostgreSQL 18.6 reads the first entry of the second group before LIMIT stops it.
-        assert_eq!(serial.0, [0, 1, 2, 4, 9, 13, 16, 17, 18].map(|i| format!("[Int4({i})]")));
-        assert_eq!(serial.1, [1, 12000, 12000, 12000]);
-        assert_eq!(first.1, [1, 522, 522, 522]);
-        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
-        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
-        let before = workers();
-        assert_eq!(read(&mut s, q), serial);
-        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
-        assert_eq!(read(&mut s, limited), first);
-        assert_eq!(workers(), before + 1, "stopped early");
-        s.query("UPDATE t SET v = v + 1 WHERE k = 0 AND id = 23").unwrap();
-        assert_eq!(out(&mut s, q), serial.0);
-        assert_eq!(workers(), before + 1, "prunable page");
-    });
 }
 
 #[test]

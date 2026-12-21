@@ -33,6 +33,32 @@ fn split_header_tid(bytes: &[u8]) -> Result<(u64, Option<(u32, u16)>, &[u8])> {
     Ok((xid, tid, &bytes[pos..]))
 }
 
+/// The tuple location and data for an index fetch. Most heap headers
+/// have one or two bytes per field. Leave longer fields and any errors
+/// to the full decoder. The fetch still visits the same heap page.
+#[inline]
+fn picked_header(bytes: &[u8]) -> Result<(Option<crate::catalog::heapsim::Tid>, &[u8])> {
+    let mut pos = 1;
+    let mut short = || -> Option<u16> {
+        let lo = *bytes.get(pos)?;
+        pos += 1;
+        if lo < 128 {
+            return Some(lo as u16);
+        }
+        let hi = *bytes.get(pos)?;
+        pos += 1;
+        (hi < 128).then_some((lo & 127) as u16 | ((hi as u16) << 7))
+    };
+    if bytes.first() == Some(&ROW_HEADER_TID)
+        && short().is_some()
+        && let Some(block) = short()
+        && let Some(off) = short()
+    {
+        return Ok((Some((block as u32, off)), &bytes[pos..]));
+    }
+    split_header_tid(bytes).map(|(_, tid, data)| (tid, data))
+}
+
 /// A stored row's encoded values (after its header).
 pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
     split_header(bytes).map(|(_, d)| d)
@@ -814,7 +840,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             // (An error deciding (a bound's, a read's, a cancel) is the scan's at its first read,
             // `FailOnRead`, as the bitmap's index scans would raise it as it begins: not run again.)
             // (Not when a key runs something: its index scans evaluate it as they begin.)
-            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, ctx) } {
+            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, false, ctx) } {
                 Ok(Some(node)) => return Ok(node),
                 Ok(None) => {}
                 Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
@@ -2362,7 +2388,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             let dense = secondary && tuples > 0.0 && super::sizing::is_estimated(t.oid, &ctx.sess.db);
             // (Quals reading only index columns whose entries give their values back are
             // checked on the entries: the rows aren't read here and again by the heap scan.)
-            let ecols = entry_columns(t, index, bounds, quals, ctx);
+            let ecols = super::sizing::is_estimated(t.oid, &ctx.sess.db).then(|| entry_columns(t, index, bounds, quals, ctx)).flatten();
             let mut sorted_keys: Vec<Vec<u8>> = Vec::new();
             // An index not read by its entries (GIN, GiST, SP-GiST, BRIN): the rows its
             // search structure places near the conditions, else every row.
@@ -2771,7 +2797,8 @@ thread_local! {
 /// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
 pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A bitmap heap scan selecting many rows of a table too big to model, run as a
+/// A bitmap heap scan selecting many rows of a table too big to model, or a single
+/// exact bitmap under an aggregate on a modelled heap (`aggregate_bitmap`), run as a
 /// sequential scan of the table checking the bitmap's conditions and the filter: the same
 /// rows in the same (heap) order, read in the table's order (and in parallel) rather than
 /// looked up one by one. Not under EXPLAIN ANALYZE (its counters are the bitmap's) or
@@ -2781,8 +2808,9 @@ fn dense_bitmap_scan(
     s: &ScanPlan,
     q: &BitmapQual,
     need: Option<&[bool]>,
+    exact: bool,
     ctx: &ExecCtx,
-) -> Result<Option<BoxNode>> {
+) -> Result<Option<Box<ScanNode>>> {
     if ctx.instrumented()
         || s.mark.is_some()
         || s.sample.is_some()
@@ -2790,7 +2818,7 @@ fn dense_bitmap_scan(
         || s.index.is_some()
         || s.table.pk_clustered()
         || predicate_locked(&s.table, ctx)
-        || !super::sizing::is_estimated(s.table.oid, &ctx.sess.db)
+        || (!exact && !super::sizing::is_estimated(s.table.oid, &ctx.sess.db))
     {
         return Ok(None);
     }
@@ -2804,6 +2832,7 @@ fn dense_bitmap_scan(
         t: &Arc<Table>,
         q: &BitmapQual,
         ctx: &ExecCtx,
+        exact: bool,
         counted: &mut Vec<(u32, i64, bool)>,
         keys: &mut Option<Option<super::parscan::KeySet>>,
     ) -> Result<Option<(f64, crate::sql::expr::Expr)>> {
@@ -2824,6 +2853,9 @@ fn dense_bitmap_scan(
                 // checked by a kernel over one row the entries' values are put in; what it
                 // leaves to `eval` is evaluated.)
                 let ecols = entry_columns(t, index, bounds, quals, ctx);
+                if exact && ecols.is_none() {
+                    return Ok(None);
+                }
                 let kernel = ecols.as_ref().and_then(|_| super::kernel::compile(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect())));
                 let mut row = vec![Value::Null; t.columns.len()];
                 // (The entries' keys a batch at a time. An entry's values are fixed-width
@@ -2873,10 +2905,11 @@ fn dense_bitmap_scan(
                                     None => false,
                                 }
                             });
-                            let pass = !decoded
-                                || kernel.as_ref().and_then(|f| f.passes(&row[..])).unwrap_or_else(|| {
-                                    quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true))
-                                });
+                            let pass = match kernel.as_ref().filter(|_| decoded).and_then(|f| f.passes(&row[..])) {
+                                Some(pass) => pass,
+                                None if exact => return Ok(None),
+                                None => !decoded || quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true)),
+                            };
                             last = decoded.then(|| (k[8..pos].to_vec(), pass));
                             n += i64::from(pass);
                             if pass {
@@ -2895,7 +2928,7 @@ fn dense_bitmap_scan(
                 // (The keys of one index's entries only.)
                 *keys = None;
                 for x in list {
-                    let Some((n, e)) = entries(t, x, ctx, counted, keys)? else { return Ok(None) };
+                    let Some((n, e)) = entries(t, x, ctx, exact, counted, keys)? else { return Ok(None) };
                     ns.push(n);
                     es.push(e);
                 }
@@ -2925,7 +2958,7 @@ fn dense_bitmap_scan(
     }
     let mut counted = Vec::new();
     let mut keys = Some(None);
-    let Some((n, cond)) = entries(&s.table, q, ctx, &mut counted, &mut keys)? else {
+    let Some((n, cond)) = entries(&s.table, q, ctx, exact, &mut counted, &mut keys)? else {
         return Ok(None);
     };
     if n * 32.0 < tuples {
@@ -2934,19 +2967,27 @@ fn dense_bitmap_scan(
     // (Rows the bitmap doesn't select are passed over by their keys before they're decoded,
     // by the workers' chunks: `KeyedFill`.)
     let keyset = keys.flatten().map(|k| Arc::new(k.ready()));
+    if exact && keyset.as_ref().is_none_or(|k| k.len() != n as usize) {
+        return Ok(None);
+    }
     DENSE_BITMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (Counted as it begins, at its first read: `ScanNode::begin`.)
     let stat = if super::pgstat::scan_counts(ctx) {
-        StatTarget::Dense(Box::new(DenseCounts { indexes: counted, table: s.table.oid, fetched: n.min(tuples) as i64 }))
+        let fetched = if exact { n } else { n.min(tuples) };
+        StatTarget::Dense(Box::new(DenseCounts { indexes: counted, table: s.table.oid, fetched: fetched as i64 }))
     } else {
         StatTarget::Off
     };
     let mut plan = s.clone();
     plan.access = Access::Seq;
-    plan.filter = Some(match s.filter.clone() {
-        Some(f) => crate::sql::expr::Expr::And(vec![cond, f]),
-        None => cond,
-    });
+    plan.filter = if exact {
+        s.filter.as_ref().and_then(|f| bitmap_filter(f, q, &[]))
+    } else {
+        Some(match s.filter.clone() {
+            Some(f) => Expr::And(vec![cond, f]),
+            None => cond,
+        })
+    };
     let need = scan_need(&plan, need, ctx);
     let p = index_prefix(s.table.oid, 0);
     Ok(Some(Box::new(ScanNode {
@@ -3203,6 +3244,22 @@ fn bitmap_checked<'a>(q: &'a BitmapQual, unchecked: &[usize], out: &mut Vec<&'a 
     }
 }
 
+/// What the heap must check after the bitmap's exact index checks.
+fn bitmap_filter(f: &Expr, q: &BitmapQual, unchecked: &[usize]) -> Option<Expr> {
+    let mut checked = Vec::new();
+    bitmap_checked(q, unchecked, &mut checked);
+    let conj: Vec<&Expr> = match f {
+        Expr::And(a) => a.iter().collect(),
+        e => vec![e],
+    };
+    let rest: Vec<Expr> = conj.into_iter().filter(|c| !checked.iter().any(|x| x.same_as(c))).cloned().collect();
+    match rest.len() {
+        0 => None,
+        1 => rest.into_iter().next(),
+        _ => Some(Expr::And(rest)),
+    }
+}
+
 /// A bitmap heap scan's rows: the bitmap's keys in heap order (TID order when the heap
 /// is modelled), the pages they are on counted; with their rows when the bitmap
 /// index scans read each of them (`KeptRows`; only under a snapshot, which the rows read
@@ -3379,6 +3436,19 @@ struct DenseCounts {
     indexes: Vec<(u32, i64, bool)>,
     table: u32,
     fetched: i64,
+}
+
+impl DenseCounts {
+    fn count(&self, ctx: &ExecCtx) {
+        for &(ix, rows, scan) in &self.indexes {
+            if scan {
+                super::pgstat::count_index_scan(ctx, ix);
+            }
+            super::pgstat::count_returned(ctx, ix, rows);
+            super::pgstat::count_blocks(ctx, ix, 1);
+        }
+        super::pgstat::count_fetched(ctx, self.table, self.fetched);
+    }
 }
 
 /// Entries a skip scan reads past what it wants before it seeks instead: a few distinct
@@ -3815,7 +3885,6 @@ fn entry_columns(
         || ix.method != "btree"
         || !ix.include.is_empty()
         || b.colls.iter().any(Option::is_some)
-        || !super::sizing::is_estimated(t.oid, &ctx.sess.db)
         || super::sizing::tracked(t.oid)
         || predicate_locked(t, ctx)
     {
@@ -4402,18 +4471,7 @@ impl ScanNode {
             && s.mark.is_none()
             && let super::planref::PlanRef::Own(plan) = &mut self.plan
         {
-            let mut checked = Vec::new();
-            bitmap_checked(q, &notes.unchecked, &mut checked);
-            let conj: Vec<&Expr> = match f {
-                Expr::And(a) => a.iter().collect(),
-                e => vec![e],
-            };
-            let rest: Vec<Expr> = conj.into_iter().filter(|c| !checked.iter().any(|x| x.same_as(c))).cloned().collect();
-            plan.filter = match rest.len() {
-                0 => None,
-                1 => rest.into_iter().next(),
-                _ => Some(Expr::And(rest)),
-            };
+            plan.filter = bitmap_filter(f, q, &notes.unchecked);
             // (The columns decoded: those it decoded for the whole filter less those only the
             // checked conditions read; a narrowing since open, `project_columns`, kept.)
             if let (Some(had), Some(now)) = (&self.need, scan_need(plan, run.above.as_deref(), ctx)) {
@@ -4503,14 +4561,7 @@ impl ScanNode {
             if let StatTarget::Dense(_) = self.stat
                 && let StatTarget::Dense(c) = std::mem::replace(&mut self.stat, StatTarget::Off)
             {
-                for &(ix, rows, scan) in &c.indexes {
-                    if scan {
-                        super::pgstat::count_index_scan(ctx, ix);
-                    }
-                    super::pgstat::count_returned(ctx, ix, rows);
-                    super::pgstat::count_blocks(ctx, ix, 1);
-                }
-                super::pgstat::count_fetched(ctx, c.table, c.fetched);
+                c.count(ctx);
             }
             if begin.ios
                 && let Some((ix, _)) = &self.plan.index
@@ -5135,14 +5186,14 @@ impl ScanNode {
         let (n, mut i) = (self.erow.len(), self.epos);
         // (Entries known to be of distinct keys at the snapshot: none compared.)
         let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
-        let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
+        let prefix = entry_prefix(&self.erb, j);
         let mut more = Vec::new();
         if !distinct {
             loop {
                 while i < n && self.erow[i] == NO_ROW {
                     i += 1;
                 }
-                if i == n || !same(self, i, j) {
+                if i == n || (!self.one_run && entry_prefix(&self.erb, i) != prefix) {
                     break;
                 }
                 more.push(i);
@@ -5153,11 +5204,11 @@ impl ScanNode {
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed_own(entry_prefix(&self.erb, j), || ctx.txn.borrow().xid_if_assigned());
+                k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
-        let prefix = entry_prefix(&self.erb, j).to_vec();
+        let prefix = prefix.to_vec();
         let owned = |s: &Self, i: usize| (s.erb.get(i).1.to_vec(), s.rb.value_bytes(s.erow[i] as usize));
         let mut run: Vec<(Vec<u8>, bytes::Bytes)> = std::iter::once(j).chain(more).map(|i| owned(self, i)).collect();
         self.epos = i;
@@ -5226,28 +5277,32 @@ impl ScanNode {
         }
         let (ents, rb, erow) = (&self.erb, &mut self.rb, &mut self.erow);
         let n = ents.len();
-        let key = |i: usize| ents.get(i).1;
-        // (`dense_keys`' test in one pass, each key's value read once as a number: every key
-        // one integer after the first's 8-byte prefix, ascending, mostly the rows between.)
+        let key = |i: usize| ents.value_in(i).0;
+        // Check every entry, including the ones between the endpoints.
+        // Only a strictly increasing sequence spanning n integers is gapless.
         use crate::storage::keys::int_key_tail;
         if n < 4 {
             return Ok(false);
         }
-        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).ok();
+        let Some(start) = int_key_tail(key(0)) else { return Ok(false) };
+        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).expect("checked: an integer key");
         let p0 = head(key(0));
-        let tail = |i: usize| int_key_tail(key(i)).expect("checked: an integer key");
-        let mut last = None;
-        for i in 0..n {
+        let mut last = start;
+        for i in 1..n {
             let k = key(i);
             let Some(v) = int_key_tail(k) else { return Ok(false) };
-            if head(k) != p0 || last.is_some_and(|l| l >= v) {
+            if head(k) != p0 || last >= v {
                 return Ok(false);
             }
-            last = Some(v);
+            last = v;
         }
-        if last.unwrap_or(0) - tail(0) >= 2 * n as u64 {
+        if last - start >= 2 * n as u64 {
             return Ok(false);
         }
+        let contiguous = last - start == (n - 1) as u64;
+        let tail = |i: usize| {
+            if contiguous { start + i as u64 } else { int_key_tail(key(i)).expect("checked: an integer key") }
+        };
         let (first, end) = (key(0), prefix_end(key(n - 1)));
         rb.reserve(n, n * 16, 0);
         let txn = ctx.txn.borrow();
@@ -5261,7 +5316,7 @@ impl ScanNode {
         }
         let mut external = false;
         // (The rows matched to the keys by their values: the next key's, `want`.)
-        let mut want = tail(0);
+        let mut want = start;
         'fill: while erow.len() < n {
             let had = rb.len();
             it.fill_batch(rb, n - erow.len())?;
@@ -7362,6 +7417,10 @@ impl ScanNode {
             // (Rows nothing reads in order come as stored: no page is pruned as the scan
             // reaches it.)
             reordered = !computed.any_order && !super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
+            // Displaced and listed rows bypass KeyedFill. An exact bitmap relies on it.
+            if reordered && self.keyset.is_some() {
+                return Ok(None);
+            }
             self.in_order = Some(!reordered);
         } else {
             // A table too big to model whose rows went in out of key order, every one placed
@@ -7687,43 +7746,26 @@ impl ScanNode {
         // entries made rows in batches (361's GROUP BY over an index, 734 M user instructions
         // a run on the row-at-a-time path).
         let serial = workers == 0;
+        // A modelled heap (its rows' heap order and pages the model's): only an aggregation's
+        // index-only scan, its entries' order not seen, each entry taken through the model as
+        // PostgreSQL's index-only scan takes it (`sizing::IosVis`: on a page the visibility map
+        // marks all-visible read from the index alone; else a heap fetch, the page reached and
+        // pruned as the row-at-a-time scan's fetch prunes it). Its rows came a row at a time,
+        // each fetched and decoded: `SELECT count(*) FROM part`, 2,906 instructions a row.
         let mut ios_cols = self.ios_cols.clone();
         let mut vis = None;
         if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
-            let Some(spec) = &spec else { return Ok(None) };
-            if !stages.is_empty() {
+            let counts = Arc::new(super::sizing::IosCounts::default());
+            let snap = super::sizing::IosVis::snapshot(ctx);
+            if spec.is_none()
+                || !stages.is_empty()
+                || super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx).is_none()
+            {
                 return Ok(None);
             }
-            if self.distinct {
-                // A regular index scan feeding a whole GroupAggregate. Unique entries
-                // have no ties to put in heap order. Each fetch through the snapshot
-                // counts once and reaching its page would prune nothing. Keep checked
-                // arithmetic and expressions on the row path.
-                use super::{kernel::K, partial::Partial};
-                if !spec.whole_stream
-                    || spec.words.is_none()
-                    || !spec.keys.iter().all(|k| matches!(k, K::Col(_)))
-                    || !spec.aggs.iter().all(|(arg, _, a)| matches!(arg, None | Some(K::Col(_))) && !matches!(a, Partial::SumInt(_)))
-                    || self.one_run
-                    || self.bound.is_some()
-                    || p.filter.is_some()
-                    || p.table.columns.iter().any(|c| c.virtual_gen)
-                    || !super::sizing::heap_unprunable(&p.table, ctx)
-                {
-                    return Ok(None);
-                }
-            } else {
-                // Index-only scan. Take each entry through the visibility map and
-                // prune the pages reached by heap fetches, as on the row path.
-                let counts = Arc::new(super::sizing::IosCounts::default());
-                let snap = super::sizing::IosVis::snapshot(ctx);
-                if super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx).is_none() {
-                    return Ok(None);
-                }
-                let Some(cols) = index_only_columns_of(p, true, ctx) else { return Ok(None) };
-                ios_cols = Some(cols);
-                vis = Some((counts, snap));
-            }
+            let Some(cols) = index_only_columns_of(p, true, ctx) else { return Ok(None) };
+            ios_cols = Some(cols);
+            vis = Some((counts, snap));
         }
         if serial && vis.is_none() {
             return Ok(None);
@@ -7848,6 +7890,39 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
+    /// An exact aggregate without groups consumes the entire bitmap. On a modelled
+    /// heap already in key order with nothing to prune, let the same keyed chunks as
+    /// on a large heap read it. Keep the pending bitmap and its counts intact until
+    /// the chunks have started, including when no worker is available.
+    fn aggregate_bitmap(&mut self, spec: &Arc<super::partial::Spec>, ctx: &ExecCtx) -> Result<Option<super::parscan::ParScan>> {
+        let Some(Keys::Pending(run)) = &self.keys else { return Ok(None) };
+        let Run::Bitmap(b) = &**run else { return Ok(None) };
+        let s = &*b.src;
+        let Access::Bitmap(q, _) = &s.access else { return Ok(None) };
+        let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
+        if !spec.keys.is_empty() || !spec.unordered || self.bound.is_some() || self.proj.is_some()
+            || s.sys || s.with_key || ctx.instrumented() || index.predicate.is_some()
+            || bounds.any.is_some() || bitmap_runs(q) || !ctx.outer.borrow().is_empty()
+            || s.table.columns.iter().any(|c| c.virtual_gen)
+            || !super::sizing::heap_scan_splits(&s.table, false, ctx)
+            || ctx.snapshot().is_none_or(|snap| ctx.txn.borrow().store_reader(&snap).is_none())
+        {
+            return Ok(None);
+        }
+        let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, ctx)? else { return Ok(None) };
+        let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
+        let Some(par) = dense.start_parallel(Some(spec.clone()), Vec::new(), Default::default(), ctx)? else {
+            return Ok(None);
+        };
+        if let StatTarget::Dense(c) = counts {
+            c.count(ctx);
+        }
+        self.stat = StatTarget::Off;
+        self.keys = Some(Keys::List(Vec::new().into_iter()));
+        self.plan = dense.plan;
+        Ok(Some(par))
+    }
+
     /// A bitmap heap scan of a big table (its row keys collected, `bitmap_rows`) whose rows
     /// worker threads fetch, decode and filter: the keys cut into runs taken in order, so the
     /// rows come as the serial scan's (a table not modelled: no page a fetch could prune).
@@ -7864,6 +7939,9 @@ impl ScanNode {
             0 => MIN_KEYS,
             n => n,
         };
+        if stages.is_empty() && let Some(s) = &spec && let Some(par) = self.aggregate_bitmap(s, ctx)? {
+            return Ok(Some(par));
+        }
         let begun = self.begin(ctx)?;
         let p = &self.plan;
         if self.keys.as_ref().is_none_or(|k| k.len() < min_keys)
@@ -7957,15 +8035,17 @@ impl ScanNode {
         }
     }
 
-    /// Mark every index range passed at exhaustion and count entries beyond the
-    /// snapshot's rows. Index-only scans also report heap fetches and reclaimed tuples.
-    fn finish_parallel_index(&mut self, ctx: &ExecCtx) {
+    /// A modelled heap's index-only scan read in parallel, at its end: its chunks' heap
+    /// fetches (pgstat_count_heap_fetch through the index), the dead tuples their prunes
+    /// reclaimed, and its ranges' dead entries marked (kill_prior_tuple: every entry was
+    /// passed, as the row-at-a-time scan marks them as it goes).
+    fn count_ios_vis(&mut self, ctx: &ExecCtx) {
         use std::sync::atomic::Ordering::Relaxed;
+        let Some(c) = self.ios_vis.take() else { return };
         if let Some(k) = &mut self.kills {
             k.done();
-            self.count_kill_reads(ctx);
         }
-        let Some(c) = self.ios_vis.take() else { return };
+        self.count_kill_reads(ctx);
         let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));
         if let StatTarget::Index(ix) = self.stat
             && fetched > 0
@@ -8007,7 +8087,7 @@ impl ScanNode {
             let Some(piece) = par.next_piece()? else {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.finish_parallel_index(ctx);
+                self.count_ios_vis(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 return Ok(None);
@@ -8509,15 +8589,28 @@ impl Node for ScanNode {
         {
             return Ok(None);
         }
-        let mut buf = Vec::with_capacity(1);
         let result = self.each_picked(&mut |r| {
             match r {
                 Stored::Cols(data, cols) => {
-                    buf.clear();
-                    crate::storage::row::decode_cols(data, cols, &mut buf)?;
-                    // A missing value from ADD COLUMN needs projected_row's default.
-                    let Some(v) = buf.first() else { return Ok(false) };
-                    f(v)?;
+                    // Column blocks can offer a packed row with a different
+                    // column number. Use the one offered by the scan.
+                    let [col] = cols else { return Ok(false) };
+                    let mut pos = 0;
+                    if crate::storage::sst::get_varint(data, &mut pos)? <= *col as u64 {
+                        // projected_row supplies ADD COLUMN's missing value.
+                        return Ok(false);
+                    }
+                    crate::storage::cols::skip_cols(data, &mut pos, *col as usize)?;
+                    use crate::storage::row::tag;
+                    match data.get(pos..) {
+                        Some([tag::FLOAT8, rest @ ..]) if rest.len() >= 8 => {
+                            f(&Value::Float8(f64::from_le_bytes(rest[..8].try_into().unwrap())))?;
+                        }
+                        Some([tag::FLOAT4, rest @ ..]) if rest.len() >= 4 => {
+                            f(&Value::Float4(f32::from_le_bytes(rest[..4].try_into().unwrap())))?;
+                        }
+                        _ => f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?,
+                    }
                 }
                 Stored::Row(row) => {
                     let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
@@ -8576,15 +8669,32 @@ impl Node for ScanNode {
                 self.count_kill_reads(ctx);
                 return Ok(Some(()));
             }
-            // (The row borrowed from the batch while it is offered, as `next` makes its rows.)
-            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
-            let (key, bytes) = match &one {
-                Some((k, v)) => (&k[..], &v[..]),
-                None => rb.peek().expect("a row handed out"),
-            };
-            let r = self.pick(key, bytes, &cols, f, ctx);
-            self.rb = rb;
-            r?;
+            let one = self.one.take();
+            self.pick_or_batch(one.as_ref().map(|(k, v)| (&k[..], &v[..])), &cols, f, ctx)?;
+            // A dense batch often has many entries with no equal key.
+            // Stop before any tie, missing row or possible continuation
+            // in the following batch. next_secondary_ref handles those.
+            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() {
+                let distinct = self.distinct && ctx.snapshot().is_some();
+                while self.epos + 1 < self.erow.len() {
+                    let i = self.epos;
+                    let row = self.erow[i];
+                    if row == NO_ROW || self.erow[i + 1] == NO_ROW {
+                        break;
+                    }
+                    let prefix = entry_prefix(&self.erb, i);
+                    if !distinct && prefix == entry_prefix(&self.erb, i + 1) {
+                        break;
+                    }
+                    ctx.check()?;
+                    self.epos += 1;
+                    self.rb.set_pos(row as usize);
+                    if let Some(k) = &mut self.kills {
+                        k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
+                    }
+                    self.pick_or_batch(None, &cols, f, ctx)?;
+                }
+            }
         }
     }
 
@@ -8727,7 +8837,7 @@ impl Node for ScanNode {
             None => {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.finish_parallel_index(ctx);
+                self.count_ios_vis(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 Ok(None)
@@ -8751,7 +8861,7 @@ impl Node for ScanNode {
             None => {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.finish_parallel_index(ctx);
+                self.count_ios_vis(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 Ok(None)
@@ -9289,7 +9399,7 @@ impl ScanNode {
     /// The index tuples the scan's marks walked past its rows (`Kills::take_read`: entries
     /// of versions the snapshot doesn't see, which PostgreSQL's index scan returns and counts
     /// in idx_tup_read before its heap fetch or kill_prior_tuple passes them), counted. Where
-    /// the scan ends (`each_picked`'s paths, `next`'s end, `finish_parallel_index`) and before a
+    /// the scan ends (`each_picked`'s paths, `next`'s end, `count_ios_vis`) and before a
     /// rescan, not a row at a time (that cost range reads ~5 instructions a row). A scan
     /// stopped before its end and parked (under a LIMIT) leaves its out: `park` has no context.
     /// (Out of line: inlined at `each_picked`'s exits, it changed the registers of the row loop
@@ -9346,12 +9456,21 @@ impl ScanNode {
     /// an index scan's or a scan by keys'.
     fn note_fetch(&mut self, key: &[u8], tid: Option<crate::catalog::heapsim::Tid>, ctx: &ExecCtx) {
         if (self.plan.index.is_some() || self.keys.is_some()) && self.only.is_none() {
-            // None also clears the cached block when all-visible pages need no fetch.
-            let t = self.plan.table.oid;
-            if let Some(f) = self.fetcher.get_or_insert_with(|| super::sizing::Fetcher::new(t, ctx)) {
-                f.fetched_at(key, tid);
-                super::pgstat::count_reclaimed(ctx, t, f.take_reclaimed());
-            }
+            Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
+        }
+    }
+
+    /// Borrow just the fetch state so the key and row can stay in the batch.
+    fn note_heap_fetch(
+        fetcher: &mut Option<Option<super::sizing::Fetcher>>,
+        t: u32,
+        key: &[u8],
+        tid: Option<crate::catalog::heapsim::Tid>,
+        ctx: &ExecCtx,
+    ) {
+        if let Some(f) = fetcher.get_or_insert_with(|| super::sizing::Fetcher::new(t, ctx)) {
+            f.fetched_at(key, tid);
+            super::pgstat::count_reclaimed(ctx, t, f.take_reclaimed());
         }
     }
 
@@ -9590,15 +9709,40 @@ impl ScanNode {
     /// with the columns `proj` (`Stored::Cols`), else decoded as `emit` makes it.
     #[inline(always)]
     fn pick(&mut self, key: &[u8], bytes: &[u8], cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
+        self.pick_or_batch(Some((key, bytes)), cols, f, ctx)
+    }
+
+    /// With no separate row, use the dense reader's current row in place.
+    /// Only emit needs the entire scan mutably and thus the batch moved out.
+    #[inline(always)]
+    fn pick_or_batch(
+        &mut self,
+        row: Option<(&[u8], &[u8])>,
+        cols: &[u32],
+        f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>,
+        ctx: &ExecCtx,
+    ) -> Result<()> {
+        let (key, bytes) = row.unwrap_or_else(|| self.rb.get(self.rb.pos()));
         if (self.toast.is_some() && crate::storage::toast::has_external(bytes)) || super::sizing::tracked(self.plan.table.oid) {
-            if let Some(row) = self.emit(key, bytes, ctx)? {
-                f(super::Stored::Row(row))?;
+            let made = match row {
+                Some((k, v)) => self.emit(k, v, ctx)?,
+                None => {
+                    let rb = std::mem::take(&mut self.rb);
+                    let (k, v) = rb.peek().expect("a row handed out");
+                    let result = self.emit(k, v, ctx);
+                    self.rb = rb;
+                    result?
+                }
+            };
+            if let Some(r) = made {
+                f(super::Stored::Row(r))?;
             }
             return Ok(());
         }
         self.count_row(ctx);
-        let (_, tid, data) = split_header_tid(bytes)?;
-        self.note_fetch(key, tid, ctx);
+        let (tid, data) = picked_header(bytes)?;
+        // picks requires an index and excludes a scan of one given row.
+        Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds, not one
         // that runs something (`key_runs`: a domain's CHECK calling a function would run again
         // a row; a debug check must have no effect of its own).)

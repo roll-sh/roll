@@ -627,27 +627,33 @@ fn date_out_of_range(routine: &'static str, line: u32) -> crate::error::Error {
 }
 /// date_pli.
 fn date_pl_int(a: &[Value], _: &FnCtx) -> Result<Value> {
-    let d = date_of(&a[0]);
+    p_date_pl_int(&a[0], &a[1], &T::Date)
+}
+fn p_date_pl_int(x: &Value, y: &Value, _: &T) -> Result<Value> {
+    let d = date_of(x);
     if !datetime::date_is_finite(d) {
-        return Ok(a[0].clone());
+        return Ok(x.clone());
     }
-    let r = d as i64 + i(&a[1]) as i64;
+    let r = d as i64 + i(y) as i64;
     if r < i32::MIN as i64 || r > i32::MAX as i64 || !datetime::is_valid_date(r as i32) {
         return Err(date_out_of_range("date_pli", 583));
     }
     let r = r as i32;
     Ok(Value::Date(r))
 }
-fn int_pl_date(a: &[Value], c: &FnCtx) -> Result<Value> {
-    date_pl_int(&[a[1].clone(), a[0].clone()], c)
+fn int_pl_date(a: &[Value], _: &FnCtx) -> Result<Value> {
+    p_date_pl_int(&a[1], &a[0], &T::Date)
 }
 /// date_mii.
 fn date_mi_int(a: &[Value], _: &FnCtx) -> Result<Value> {
-    let d = date_of(&a[0]);
+    p_date_mi_int(&a[0], &a[1], &T::Date)
+}
+fn p_date_mi_int(x: &Value, y: &Value, _: &T) -> Result<Value> {
+    let d = date_of(x);
     if !datetime::date_is_finite(d) {
-        return Ok(a[0].clone());
+        return Ok(x.clone());
     }
-    let r = d as i64 - i(&a[1]) as i64;
+    let r = d as i64 - i(y) as i64;
     if r < i32::MIN as i64 || r > i32::MAX as i64 || !datetime::is_valid_date(r as i32) {
         return Err(date_out_of_range("date_mii", 607));
     }
@@ -1383,6 +1389,30 @@ dt_cmp! {
 /// result type: callable off the executor's thread (`exec::kernel`). Only for calls without
 /// a collation of their own (the comparisons then compare as `cmp_in` does without one).
 pub type PureFn = fn(&Value, &Value, &T) -> Result<Value>;
+
+/// Projection operators whose concrete argument types make them independent
+/// of the session. In particular, general `||` can invoke type output functions.
+pub(crate) fn projection_op(imp: super::FnImpl, left: &T, right: &T, ret: &T) -> Option<PureFn> {
+    let is = |f: super::FnImpl| std::ptr::fn_addr_eq(imp, f);
+    match (left, right, ret) {
+        (T::Date, T::Int4, T::Date) if is(date_pl_int) => Some(p_date_pl_int),
+        (T::Date, T::Int4, T::Date) if is(date_mi_int) => Some(p_date_mi_int),
+        (T::Int4, T::Date, T::Date) if is(int_pl_date) => Some(|x, y, ty| p_date_pl_int(y, x, ty)),
+        (T::Text, T::Int2 | T::Int4 | T::Int8, T::Text)
+        | (T::Int2 | T::Int4 | T::Int8, T::Text, T::Text) if is(concat_any) => Some(p_concat_int),
+        _ => None,
+    }
+}
+
+fn p_concat_int(x: &Value, y: &Value, _: &T) -> Result<Value> {
+    let mut digits = itoa::Buffer::new();
+    let parts = match (x, y) {
+        (Value::Text(s), v) if let Some(n) = v.as_i64() => [s.as_ref(), digits.format(n)],
+        (v, Value::Text(s)) if let Some(n) = v.as_i64() => [digits.format(n), s.as_ref()],
+        _ => return Err(crate::error::internal("expected text and integer")),
+    };
+    Ok(text(parts.concat()))
+}
 
 fn p_eq(x: &Value, y: &Value, _: &T) -> Result<Value> {
     Ok(Value::Bool(cmp(x, y) == Ordering::Equal))

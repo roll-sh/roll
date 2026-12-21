@@ -744,13 +744,13 @@ pub fn index_values(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Opt
     // (An index of columns, the usual one: their values as `eval` gives them, without its
     // stack check and dispatch a column.)
     let vals = if ix.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..))) {
-        ix.keys
-            .iter()
-            .map(|k| {
-                let crate::sql::expr::Expr::Col(i, _) = k else { unreachable!() };
-                row.get(*i).cloned().ok_or_else(|| crate::error::internal(format!("column #{i} out of range")))
-            })
-            .collect::<Result<Vec<Value>>>()?
+        let mut vals = Vec::with_capacity(ix.keys.len());
+        for k in &ix.keys {
+            let crate::sql::expr::Expr::Col(i, _) = k else { unreachable!() };
+            let v = row.get(*i).ok_or_else(|| crate::error::internal(format!("column #{i} out of range")))?;
+            vals.push(v.clone());
+        }
+        vals
     } else {
         eval_all(&ix.keys, row, ctx)?
     };
@@ -3459,7 +3459,10 @@ fn new_row_checked(
     let all = src.len() == t.columns.len()
         && target.len() == src.len()
         && target.iter().enumerate().all(|(i, c)| i == *c);
-    if all || given == Given::Later || rules.domain_checks.iter().all(Option::is_none) {
+    if all {
+        return Ok((src, false));
+    }
+    if given == Given::Later || rules.domain_checks.iter().all(Option::is_none) {
         return Ok((new_row(rules, target, src, ctx)?, false));
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];
@@ -4223,9 +4226,6 @@ pub struct InsertNode {
     /// A multi-insert COPY on the general path: its rows not counted yet, per table
     /// (`pgstat::count_stored`, `flush_plain_counts`).
     held_counts: std::cell::RefCell<Vec<(u32, i64)>>,
-    /// A plain INSERT … SELECT copying a table's stored rows (`StoredInsert`), once decided;
-    /// Some(None): not this one.
-    stored: Option<Option<StoredInsert>>,
     /// A plain COPY's `StoredInsert` for its stored rows (`CopyRow::Stored`), once decided;
     /// Some(None): not this one.
     copy_stored: Option<Option<StoredInsert>>,
@@ -4417,25 +4417,65 @@ impl StoredInsert {
         Ok(true)
     }
 
-    /// A projected row already has the target types. Bound the scratch space before
-    /// encoding it, and leave copied compression methods to `plain_row`. As for rows
-    /// read from a table, `stored_len` checks NOT NULL, inline storage and heap size.
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
-        if row.len() != self.types.len() || !row.iter().all(|v| match v {
-            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_)
-            | Value::Float4(_) | Value::Float8(_) | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
-            Value::Text(s) => s.len() < 128 && super::sizing::read_compression(v).is_none(),
-            Value::Numeric(n) => !matches!(n.as_ref(), crate::types::Numeric::Finite { int, .. } if int.to_i128().is_none()),
-            _ => false,
-        }) {
-            return Ok(false);
+    /// `stored_len` for generated rows. Size each datum while checking that it
+    /// can be staged, before encoding would hide its length and numeric parts.
+    fn projected_len(&self, row: &[Value]) -> Option<usize> {
+        use crate::catalog::relsize::{datum_len_at, scaled_numeric_digits, tuple_header};
+        use crate::types::Numeric;
+        if row.len() != self.types.len() {
+            return None;
         }
+        let header = tuple_header(row.len(), false);
+        let mut off = header;
+        let mut has_null = false;
+        for (i, (v, ty)) in row.iter().zip(&self.types).enumerate() {
+            let width = match (v, ty) {
+                (Value::Null, _) if !self.not_null[i] => {
+                    has_null = true;
+                    continue;
+                }
+                (Value::Bool(_), DataType::Bool) => 1,
+                (Value::Int2(_), DataType::Int2) => 2,
+                (Value::Int4(_), DataType::Int4) | (Value::Float4(_), DataType::Float4)
+                | (Value::Date(_), DataType::Date) => 4,
+                (Value::Int8(_), DataType::Int8) | (Value::Float8(_), DataType::Float8)
+                | (Value::Timestamp(_), DataType::Timestamp(_))
+                | (Value::Timestamptz(_), DataType::Timestamptz(_)) => 8,
+                // The tag and one-byte length must also fit below 128 bytes.
+                (Value::Text(s), DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
+                    if s.len() < 126 && s.is_ascii() && super::sizing::read_compression(v).is_none() =>
+                {
+                    let len = match ty {
+                        DataType::Bpchar(m) if *m > 4 => s.len().max((*m - 4) as usize),
+                        _ => s.len(),
+                    };
+                    off += datum_len_at(off, ty, Some(len));
+                    continue;
+                }
+                (Value::Numeric(n), DataType::Numeric(_)) => {
+                    let digits = match n.as_ref() {
+                        Numeric::Finite { int, scale } => scaled_numeric_digits(int.to_i128()?.unsigned_abs(), *scale)?,
+                        Numeric::NaN | Numeric::PosInf | Numeric::NegInf => 0,
+                    };
+                    off += datum_len_at(off, ty, Some(2 + 2 * digits));
+                    continue;
+                }
+                _ => return None,
+            };
+            off = ((off + width - 1) & !(width - 1)) + width;
+        }
+        // The bitmap shifts all data by a multiple of MAXALIGN.
+        if has_null {
+            off += tuple_header(row.len(), true) - header;
+        }
+        (off <= super::sizing::TOAST_THRESHOLD).then_some(off)
+    }
+
+    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+        let Some(len) = self.projected_len(row) else { return Ok(false) };
         let start = staged.data.len();
         crate::storage::row::encode_row_into(&mut staged.data, row);
-        let Some(len) = self.stored_len(&staged.data[start..])? else {
-            staged.data.truncate(start);
-            return Ok(false);
-        };
+        debug_assert_eq!(self.stored_len(&staged.data[start..])?, Some(len));
         staged.rows.push((staged.data.len() as u32, len as u32));
         Ok(true)
     }
@@ -4558,6 +4598,51 @@ impl StoredInsert {
             }
         }
         Ok(())
+    }
+}
+
+/// A projected value and its encoded representation must produce the same
+/// heap placement or both require ordinary insertion.
+#[test]
+fn projected_lengths_match_stored_rows() {
+    use crate::types::{DataType as T, Numeric, Value as V};
+    let insert = |types: Vec<T>| StoredInsert {
+        estimated: std::cell::Cell::new(false),
+        none: vec![false; types.len()],
+        not_null: vec![false; types.len()],
+        types,
+    };
+    let check = |si: &StoredInsert, row: &[V]| {
+        let bytes = crate::storage::row::encode_row(row);
+        let len = si.stored_len(&bytes).unwrap();
+        assert_eq!(si.projected_len(row), len, "{row:?}");
+        len
+    };
+    // Every subset of NULLs, including a bitmap that grows the header.
+    let si = insert(vec![T::Bool, T::Int8, T::Int2, T::Date, T::Text, T::Float8, T::Int4, T::NUMERIC,
+                         T::Float4, T::Bpchar(14), T::Timestamp(-1), T::Timestamptz(-1)]);
+    let full = [V::Bool(true), V::Int8(8), V::Int2(2), V::Date(0), V::text("ab"), V::Float8(1.0), V::Int4(4),
+                V::numeric(Numeric::parse_pg("-10000.00010000").unwrap()), V::Float4(2.0), V::text("x"),
+                V::Timestamp(1), V::Timestamptz(2)];
+    for mask in 0..1 << full.len() {
+        let row: Row = full.iter().enumerate().map(|(i, v)| if mask & (1 << i) == 0 { v.clone() } else { V::Null }).collect();
+        assert!(check(&si, &row).is_some());
+    }
+    let mut si = insert(vec![T::Varchar(-1)]);
+    for n in [125, 126, 127, 128] {
+        assert_eq!(check(&si, &[V::text("x".repeat(n))]).is_some(), n < 126);
+    }
+    si.not_null[0] = true;
+    for v in [V::Null, V::text("é"), V::Int4(4)] {
+        assert_eq!(check(&si, &[v]), None);
+    }
+    let si = insert(vec![T::NUMERIC]);
+    for n in ["NaN", "Infinity", "-Infinity", "0", "1e-36", "1e-37", "1e40"] {
+        check(&si, &[V::numeric(Numeric::parse_pg(n).unwrap())]);
+    }
+    let si = insert(vec![T::Text; 16]);
+    for n in [124, 125] {
+        assert_eq!(check(&si, &vec![V::text("x".repeat(n)); 16]).is_some(), n == 124);
     }
 }
 
@@ -4725,7 +4810,6 @@ impl InsertNode {
             plain,
             plain_counts: Default::default(),
             held_counts: Default::default(),
-            stored: None,
             copy_stored: None,
             source_done: false,
             fresh,
@@ -5056,9 +5140,10 @@ impl InsertNode {
     /// A plain INSERT … SELECT's rows from its source as stored (`StoredInsert`), each one
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
-    fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
-        let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
+    // Keep staging and projected tuple sizing out of the indexed INSERT loop in `next`.
+    #[inline(never)]
+    fn insert_each_stored(&mut self, si: &StoredInsert, ctx: &ExecCtx) -> Result<()> {
+        let InsertNode { plan, source, plain_counts, sink, sink_after, source_done, .. } = self;
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
         let generated = self.shape == Some(true) && can_stage_generated(&plan.source);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
@@ -5452,10 +5537,9 @@ impl Node for InsertNode {
         }
         if self.queue_mark.is_none() {
             self.queue_mark = Some(ctx.after_queue.borrow().len());
-        }
-        if self.plain && self.stored.is_none() {
-            self.stored = Some(StoredInsert::of(&self.plan, ctx));
-            self.insert_each_stored(ctx).inspect_err(|_| self.counts_on_error(ctx))?;
+            if self.plain && let Some(si) = StoredInsert::of(&self.plan, ctx) {
+                self.insert_each_stored(&si, ctx).inspect_err(|_| self.counts_on_error(ctx))?;
+            }
         }
         loop {
             // (Pending counts go in before anything leaves: the next batch, the end; an
@@ -7559,12 +7643,51 @@ pub fn truncate(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
 /// Delete the stored rows and entries. ALTER defers resetting the heap
 /// layout until all row conversions and index keys have succeeded.
 pub(crate) fn truncate_rows(t: &Table, ctx: &ExecCtx) -> Result<()> {
-    // (Rows, index entries and out-of-line values.)
-    let start = crate::storage::keys::index_prefix(t.oid, 0);
-    let end = super::toast::table_end(t.oid);
-    // (One range deletion, however many rows, entries and values: `storage::rdel`.)
-    ctx.txn.borrow_mut().delete_range(start, end)?;
+    delete_table_entries(t, ctx)?;
     reset_heap(t, ctx)
+}
+
+/// DROP can cover every index file, including abandoned native builds.
+pub(crate) fn drop_storage(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
+    let start = crate::storage::keys::index_prefix(t.oid, 0);
+    ctx.txn.borrow_mut().delete_range(start, super::toast::table_end(t.oid))?;
+    reset_heap(t, ctx)?;
+    super::sizing::truncated(t, &ctx.sess.db);
+    super::sizing::indexes_emptied(t, ctx);
+    Ok(())
+}
+
+/// A table that survives a TRUNCATE or rewrite can get new native indexes
+/// before commit. Their store writes precede the commit's range deletions.
+/// Cover only the heap, TOAST and existing built-in indexes. Native methods
+/// retire their old files when given new ones (`Ddl::rebuild_am_index`).
+pub(crate) fn delete_table_entries(t: &Table, ctx: &ExecCtx) -> Result<()> {
+    use crate::storage::keys::{index_prefix, prefix_end};
+    let cat = ctx.catalog();
+    let mut txn = ctx.txn.borrow_mut();
+    let start = index_prefix(t.oid, 0);
+    let end = index_prefix(t.oid, 1);
+    // Older engines emitted a whole-table marker at the heap's start.
+    // Recovery keeps only the newest marker per start. Until the wider
+    // one is retired, don't narrow it and expose previously deleted keys.
+    let marker = crate::storage::rdel::marker_key(&start);
+    if txn.get_latest_raw(&marker)?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {
+        for entry in txn.scan_latest(&start, &end).raw() {
+            txn.delete(entry?.0)?;
+        }
+    } else {
+        txn.delete_range(start, end)?;
+    }
+    txn.delete_range(crate::storage::toast::prefix(t.oid), super::toast::table_end(t.oid))?;
+    for oid in t.indexes.iter().chain(&t.pkey_index) {
+        if let Some(ix) = cat.index(*oid)
+            && ix.id != 0 && !crate::ext::index_am::is_native(&cat, &ix.method)
+        {
+            let start = index_prefix(t.oid, ix.id);
+            txn.delete_range(start.clone(), prefix_end(&start))?;
+        }
+    }
+    Ok(())
 }
 
 /// Delete the heap's version locks and evict cached index entries.

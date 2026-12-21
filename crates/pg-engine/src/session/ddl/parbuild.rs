@@ -796,7 +796,7 @@ impl Plan<'_> {
             }
             vals.truncate(self.cols.len());
             let ty = |n: usize| self.ix_types.get(n).cloned();
-            let key = crate::exec::sizing::index_key_of(self.t, self.ix, &ty, self.colls, vals, &row, &self.fmt);
+            let key = crate::exec::sizing::index_key_of(self.t, self.ix, &ty, self.colls, &vals, &row, &self.fmt);
             if self.ints.is_some() {
                 g.int_row(dkey.len() - 8, Some(key));
             } else {

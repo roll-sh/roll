@@ -1895,7 +1895,7 @@ impl Ddl<'_, '_> {
             self.cat.remove_name(v.schema, &v.name);
             self.cat.drop_comments(oid);
             if let Some(st) = &v.storage {
-                crate::exec::dml::truncate(st, self.ctx)?;
+                crate::exec::dml::drop_storage(st, self.ctx)?;
                 let mut txn = self.ctx.txn.borrow_mut();
                 txn.mark_new_storage(st.oid);
                 txn.seq_drops.push(st.oid);
@@ -6243,7 +6243,7 @@ impl Ddl<'_, '_> {
 
     /// Remove a table, its rows and its catalog entries.
     fn drop_table_now(&mut self, t: &Arc<Table>) -> Result<()> {
-        crate::exec::dml::truncate(t, self.ctx)?;
+        crate::exec::dml::drop_storage(t, self.ctx)?;
         crate::exec::pgstat::count_drop(self.ctx, t.oid);
         // (A rollback gives the table its rows back: its size models are laid out from them
         // again, each row on the page it had, and its row ids go on.)
@@ -6276,7 +6276,7 @@ impl Ddl<'_, '_> {
     }
 
     fn delete_index_rows(&self, t: &Table, ix: &Index) -> Result<()> {
-        self.delete_index_storage(t, ix, true)
+        self.delete_index_storage(t, ix)
     }
 
     /// The schema a DROP SCHEMA names, checked droppable by the current user. None: missing,
