@@ -10,7 +10,7 @@
 //! holds the queue), and the next message the user sends starts at once and the queue resumes
 //! after it.
 
-use super::{Fail, Host, Live, Res, Rt, attachments, handoff, now, suffix};
+use super::{Fail, Host, Live, Private, Res, Rt, attachments, handoff, now, suffix};
 use crate::provider::{ForkAt, ForkFrom, Item, ProviderEvent, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::*;
 use std::collections::{HashMap, HashSet};
@@ -249,12 +249,17 @@ impl Host {
         text: String,
         attachments: Vec<Attachment>,
         mode: SendMode,
+        bot_turn: Option<&str>,
         agent: bool,
     ) -> Res<Reply> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Fail::Invalid("the message is empty".into()));
         }
         let mut rt = self.lock(thread).await?;
+        // A bot turn's words go only to its own threads: never into another turn's (one that may
+        // run in full_access, or a lowered one's: docs/code/bots.md, "Its own sandbox"). Under the
+        // lock that sends them.
+        Self::own_turn(&rt.private, bot_turn)?;
         if agent {
             self.hold_for_agent(&mut rt)?;
         }
@@ -313,8 +318,9 @@ impl Host {
 
     /// T3's `queued-run.edit`: new text, and new files when `attachments` is set.
     /// `agent`: an agent edited it, so it runs at `auto_edit` at most.
-    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>, agent: bool) -> Res<Reply> {
+    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>, bot_turn: Option<&str>, agent: bool) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let i = Self::queued_at(&rt, message)?;
         if let Some(files) = &attachments {
             attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
@@ -338,8 +344,9 @@ impl Host {
     }
 
     /// T3's `queued-run.reorder`: in front of `before`, or last.
-    pub(crate) async fn message_reorder(&self, thread: &ThreadId, message: &str, before: Option<&str>) -> Res<Reply> {
+    pub(crate) async fn message_reorder(&self, thread: &ThreadId, message: &str, before: Option<&str>, bot_turn: Option<&str>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let from = Self::queued_at(&rt, message)?;
         if let Some(before) = before {
             Self::queued_at(&rt, before)?;
@@ -360,8 +367,9 @@ impl Host {
     /// T3's "Send now": a queued message steers the active run (`promote-to-steer`), or starts
     /// the next run on a thread whose queue is held (`queued-run.start`; the rest drains after
     /// it). A compaction can't be steered, so the message keeps its place.
-    pub(crate) async fn message_promote(&self, thread: &ThreadId, message: &str) -> Res<Reply> {
+    pub(crate) async fn message_promote(&self, thread: &ThreadId, message: &str, bot_turn: Option<&str>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         let i = Self::queued_at(&rt, message)?;
         if rt.active.as_ref().is_some_and(|a| a.compacting) {
             return Err(Fail::Conflict("the conversation is being compacted; the message goes once that's done".into()));
@@ -541,6 +549,12 @@ impl Host {
     /// A session for the thread's current provider and settings: the live one when it fits,
     /// else a new one resuming the provider's native conversation.
     pub(crate) async fn ensure_session(&self, rt: &mut Rt) -> Res<()> {
+        // A lowered bot turn's thread never starts or resumes above auto_edit (`bot.lower`).
+        self.hold_lowered(rt)?;
+        // No session takes the place of one whose stop its provider hasn't confirmed.
+        if rt.live.is_none() {
+            self.settle_owed(rt).await?;
+        }
         let provider = self.offered(&rt.thread.provider)?;
         let caps = provider.capabilities();
         let t = &rt.thread;
@@ -697,6 +711,18 @@ impl Host {
     pub(crate) async fn close_session(&self, rt: &mut Rt) {
         if let Some(live) = rt.live.take() {
             rt.generation += 1;
+            // A stop its provider owes still: asked once more, and kept if it doesn't say so.
+            if rt.private.unresolved_stop.is_some() {
+                // Asked once more; what it still owes is kept for the provider to answer for.
+                let provider = rt.private.unresolved_stop.as_ref().map_or_else(|| rt.thread.provider.clone(), |o| o.provider.clone());
+                rt.private.unresolved_stop = match live.session.stop().await {
+                    Ok(()) => None,
+                    Err(_) => Some(super::Owed { provider, ids: live.session.owed() }),
+                };
+                if let Err(e) = self.save_private(rt) {
+                    tracing::warn!("keeping whether a session stopped: {e:?}");
+                }
+            }
             live.session.close().await;
         }
     }
@@ -1111,6 +1137,20 @@ impl Host {
             {
                 return self.finish_run(rt, RunStatus::Failed, Some(format!("{fail:?}"))).await;
             }
+            // A mode lowered meanwhile that the session couldn't take in place ([`Host::lower_running`]):
+            // the new turn starts under it, in a new session when the provider needs one.
+            // (A bot turn's thread only, as the relay tagged it; any other goes on as it always did.)
+            let t = &rt.thread;
+            if (rt.private.bot_turn.is_some() || rt.private.lowered)
+                && rt.live.as_ref().is_some_and(|l| (l.runtime, l.interaction) != (t.runtime_mode, t.interaction_mode))
+                && let Err(e) = self.ensure_session(rt).await
+            {
+                let message = match e {
+                    Fail::Internal(e) => format!("{e:#}"),
+                    Fail::Provider(m) | Fail::Invalid(m) | Fail::Conflict(m) | Fail::NotFound(m) => m,
+                };
+                return self.finish_run(rt, RunStatus::Failed, Some(message)).await;
+            }
             let session = rt.live.as_ref().map(|l| l.session.clone());
             let sent = match session {
                 Some(session) => session.send(input).await,
@@ -1316,6 +1356,148 @@ impl Host {
         Ok(())
     }
 
+    /// The thread's runtime mode went down while a run goes on (`thread.configure`, `bot.lower`:
+    /// roll lowers a bot's turn that read outside text, docs/code/bots.md "Its own sandbox"): it
+    /// holds before the agent's next tool call, never only from the next run, and before this
+    /// returns. A session that takes a mode in its running turn
+    /// ([`crate::provider::Session::modes_reach_running_turn`]) has it in place once the provider
+    /// acknowledged it; any other session's process ends here, whatever its turn was doing, and the
+    /// same run goes on in a new session under the lower mode. What's compared is the live
+    /// session's mode, never the stored one. A parked run and a compaction run no tools: their next
+    /// turn starts a session with the thread's modes.
+    pub(crate) async fn lower_running(&self, rt: &mut Rt) -> Res<()> {
+        let (runtime, interaction) = (rt.thread.runtime_mode, rt.thread.interaction_mode);
+        let unresolved = rt.private.unresolved_stop.is_some();
+        // A stop its provider never confirmed, and its session gone meanwhile: the provider itself
+        // is asked about what it owed (never a session made since: it knows nothing of the old turn).
+        if unresolved && rt.live.is_none() {
+            return self.settle_owed(rt).await;
+        }
+        let Some(live) = rt.live.as_mut() else { return Ok(()) };
+        if !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
+            return Ok(());
+        }
+        let running = rt.active.as_ref().map(|a| !(a.parked || a.compacting));
+        // A parked run and a compaction run no tools: their next turn starts a session with the
+        // thread's modes.
+        if running == Some(false) && !unresolved {
+            return Ok(());
+        }
+        if !unresolved && live.capabilities.mode_switch && live.session.modes_reach_running_turn() && live.session.set_modes(runtime, interaction).await.is_ok() {
+            live.runtime = runtime;
+            live.interaction = interaction;
+            return Ok(());
+        }
+        // No run on it (or one that runs no tools): it ends for certain, whatever an agent of it
+        // still does (OpenCode's children on its shared server); the next run starts a session
+        // with the thread's modes.
+        if running != Some(true) {
+            return self.stop_live(rt).await;
+        }
+        let active = rt.active.as_mut().expect("checked");
+        // A stop was asked: it ends here, for certain.
+        if active.interrupting {
+            self.stop_live(rt).await?;
+            self.finish_run(rt, RunStatus::Interrupted, None).await?;
+            return Ok(());
+        }
+        let note = format!(
+            "roll lowered this thread's runtime mode to {}: from now on commands ask before they run. Go on with the task where you left off.",
+            super::tasks::name(&runtime)
+        );
+        // A steer waiting for the turn to end goes with it.
+        let steer = active.restart_with.take();
+        let input = match &steer {
+            Some(s) => TurnInput { text: format!("{note}\n\n{}", s.text), attachments: s.attachments.clone() },
+            None => TurnInput { text: note, attachments: Vec::new() },
+        };
+        // Nothing of the turn may run on: a provider whose turn could outlive its session's end
+        // (OpenCode's shared server) has to say it stopped, or this fails and nothing answers Ok.
+        if let Err(e) = self.stop_live(rt).await {
+            // Still the live session, still unresolved: the next lowering tries again.
+            if let Some(a) = rt.active.as_mut() {
+                a.restart_with = steer;
+            }
+            return Err(e);
+        }
+        let batch = self.cancel_requests(rt);
+        self.put(batch)?;
+        let provider = rt.thread.provider.0.clone();
+        let mut fresh = false;
+        let sent = async {
+            self.ensure_session(rt).await?;
+            let mut input = input;
+            // Its conversation couldn't be resumed: the new one gets the thread so far and what
+            // this run was asked, before the note (as a run's start hands a conversation over).
+            if !rt.private.native.contains_key(&provider) {
+                fresh = true;
+                let handoff = self.handoff_for(rt)?;
+                let asked = rt.active.as_ref().map(|a| a.run.steers.iter().fold(format!("What you were asked in this run: {}", a.run.prompt), |t, s| format!("{t}\n\nThen: {s}"))).unwrap_or_default();
+                input.text = handoff::prepend(handoff, format!("{asked}\n\n{}", input.text));
+            }
+            let session = rt.live.as_ref().map(|l| l.session.clone()).ok_or_else(|| Fail::Provider("the provider session ended".into()))?;
+            session.send(input).await.map_err(|e| Fail::Provider(format!("{e:#}")))
+        }
+        .await;
+        match sent {
+            Ok(()) => {
+                let ordinal = rt.active.as_ref().map(|a| a.run.ordinal);
+                if let Some(o) = ordinal {
+                    *rt.private.turns.entry(o).or_default() += 1;
+                    if fresh {
+                        rt.private.seen.insert(provider, o);
+                    }
+                    self.save_private(rt)?;
+                }
+            }
+            // The process is gone either way: the run ends, saying why.
+            Err(fail) => {
+                let message = match fail {
+                    Fail::Internal(e) => format!("{e:#}"),
+                    Fail::Provider(m) | Fail::Invalid(m) | Fail::Conflict(m) | Fail::NotFound(m) => m,
+                };
+                self.finish_run(rt, RunStatus::Failed, Some(message)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// End the live session for certain ([`crate::provider::Session::stop`]). On failure it stays
+    /// the live session, unresolved: whatever it runs is still counted, and a later lowering tries
+    /// again (it compares the live session's mode, which didn't change).
+    /// A stop that failed, its session gone since: the provider that ran it is asked about what it
+    /// owed (never a session made since: it knows nothing of the old turn). Ok once it says nothing
+    /// of it runs; nothing owed is Ok at once.
+    async fn settle_owed(&self, rt: &mut Rt) -> Res<()> {
+        let Some(owed) = rt.private.unresolved_stop.clone() else { return Ok(()) };
+        let provider = self.provider(&owed.provider)?;
+        provider.confirm_stopped(&owed.ids).await.map_err(|e| Fail::Provider(format!("the provider couldn't say its turn stopped: {e:#}")))?;
+        rt.private.unresolved_stop = None;
+        self.save_private(rt)?;
+        Ok(())
+    }
+
+    async fn stop_live(&self, rt: &mut Rt) -> Res<()> {
+        let Some(session) = rt.live.as_ref().map(|l| l.session.clone()) else { return Ok(()) };
+        if let Err(e) = session.stop().await {
+            // Kept, durably, until the provider says it stopped: what it still owes.
+            rt.private.unresolved_stop = Some(super::Owed { provider: rt.thread.provider.clone(), ids: session.owed() });
+            self.save_private(rt)?;
+            return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
+        }
+        rt.live = None;
+        rt.generation += 1;
+        // What its turn used so far counts: the next session's reports start from nothing.
+        if let Some(a) = rt.active.as_mut() {
+            let turn = std::mem::take(&mut a.usage_turn);
+            a.usage_done.add(&turn);
+        }
+        if rt.private.unresolved_stop.take().is_some() {
+            self.save_private(rt)?;
+        }
+        Ok(())
+    }
+
     /// Whether we interrupted a run. Check its id under the same lock as interrupting
     /// so a follow-up can't take its place in between.
     pub(crate) async fn run_interrupt(&self, thread: &ThreadId, expected: Option<&RunId>) -> Res<bool> {
@@ -1340,11 +1522,17 @@ impl Host {
         Ok(true)
     }
 
-    pub(crate) async fn request_respond(&self, by: &str, id: &RequestId, response: Response) -> Res<Reply> {
+    pub(crate) async fn request_respond(&self, by: &str, id: &RequestId, response: Response, outside: bool) -> Res<Reply> {
         let request = match self.store.get(EntityKind::Request, id.as_str())? {
             Some(Entity::Request(r)) => r,
             _ => return Err(Fail::NotFound(format!("no request {id}"))),
         };
+        // An answer from someone who read outside text into a bot turn's thread: the turn is lowered
+        // first (all of it, `bot.lower`), as this daemon knows the thread, before the answer reaches
+        // it. Its tag never changes, so it's read before the lowering takes the threads' locks.
+        if outside && let Some(turn) = self.store.thread_state::<Private>(&request.thread)?.and_then(|p| p.bot_turn) {
+            self.bot_lower(&turn).await?;
+        }
         match (&request.body, &response) {
             (RequestBody::Approval(approval), Response::Decision { decision, .. }) => {
                 if !approval.decisions.contains(decision) {

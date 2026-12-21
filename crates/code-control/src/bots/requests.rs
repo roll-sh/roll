@@ -388,7 +388,7 @@ async fn answer_thread(code: &Arc<Code>, caller: &Caller, handle: &str, r: &Requ
         hex::encode(&h[..6])
     };
     let by = if me == super::OPERATOR { super::OPERATOR.to_string() } else { caller.identity().unwrap_or_else(|| super::OPERATOR.into()) };
-    let cmd = agent_proto::Command::RequestRespond { request: pending.id.clone(), response };
+    let cmd = agent_proto::Command::RequestRespond { request: pending.id.clone(), response, outside: false };
     if let agent_proto::Reply::Error(e) = code.machine_command(&m, format!("bot_answer_{}_{digest}", r.id), by, cmd, None).await {
         use agent_proto::ErrorCode::*;
         return Err(match e.code {

@@ -281,6 +281,14 @@ pub trait Provider: Send + Sync {
     /// Start a session (or resume `cfg.resume`, or fork `cfg.fork`). Events come on the
     /// returned receiver until `Exited`.
     async fn start(&self, cfg: SessionConfig) -> anyhow::Result<(Box<dyn Session>, mpsc::Receiver<ProviderEvent>)>;
+
+    /// A stop that failed ([`Session::owed`]), asked again of the provider itself, never of a
+    /// session made since (its state knows nothing of the old turn): Ok only once the provider
+    /// says nothing of `owed` runs. A provider whose process is its turn owes nothing.
+    async fn confirm_stopped(&self, owed: &[String]) -> anyhow::Result<()> {
+        let _ = owed;
+        Ok(())
+    }
 }
 
 /// A live provider session. Methods take `&self` so the orchestrator can answer a request
@@ -311,10 +319,35 @@ pub trait Session: Send + Sync {
     /// otherwise the orchestrator restarts the session with `resume`.
     async fn set_modes(&self, runtime: RuntimeMode, interaction: InteractionMode) -> anyhow::Result<()>;
 
+    /// Whether [`Session::set_modes`] also holds the turn that's running, before its next tool
+    /// call: Claude Code's `set_permission_mode`, and an ACP agent known to apply its mode mid-turn
+    /// (none yet). Otherwise (Codex and OpenCode take their policy with each turn; other ACP
+    /// agents may run a command in their own mode) a lowered mode restarts the turn
+    /// ([`crate::orchestrator`]'s lowering).
+    fn modes_reach_running_turn(&self) -> bool {
+        false
+    }
+
     /// Drop the last `turns` turns from the native conversation. Only called when
     /// `capabilities().rollback` and the provider's style is [`RollbackStyle::DropTurns`].
     async fn rollback(&self, turns: u32) -> anyhow::Result<()>;
 
     /// End the session and its process.
     async fn close(&self);
+
+    /// End the session so that nothing of its turn runs on afterwards: `Ok` only once that's
+    /// certain (roll's lowering answers Ok on it, docs/code/bots.md "Its own sandbox"). The default
+    /// is [`Session::close`], which ends the provider's own process; a provider whose turn runs on
+    /// a shared server (OpenCode) stops the turn there first.
+    async fn stop(&self) -> anyhow::Result<()> {
+        self.close().await;
+        Ok(())
+    }
+
+    /// What a [`Session::stop`] that failed still owes: the provider's own ids of what may run on
+    /// (OpenCode's sessions on its shared server), for [`Provider::confirm_stopped`] to ask about
+    /// later, without this session. Empty for a provider whose process is its turn.
+    fn owed(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

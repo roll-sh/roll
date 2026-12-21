@@ -67,6 +67,7 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
         prompt: None,
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     })
     .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };

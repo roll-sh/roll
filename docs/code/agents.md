@@ -250,9 +250,13 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it.
-`isolated` is no field: a daemon names it only when agents run as their own user ("Two users"),
-and a bot's turn gets `full_access` only on a daemon that named it. A new
+`bot.more_mcp`, `bot.runtime_mode`, `bot.lower`, `thread.agent_ceiling`), and the relay sends it
+only to a daemon that named it. `bot.lower` names a command and the turn a thread is (`bot.start`'s
+`turn`, `thread.create`'s and `thread.fork`'s `bot_turn`): the daemon lowers a roll bot's turn's
+threads itself, running ones before their next tool call, so roll gives a bot's turn `full_access`
+only on a daemon that names it (docs/code/bots.md, "Its own sandbox"). `isolated` is no field: a
+daemon names it only when agents run as their own user ("Two users"), and a bot's turn gets
+`full_access` only on a daemon that named it too. A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the crate's and says nothing.

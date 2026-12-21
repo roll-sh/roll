@@ -2692,13 +2692,19 @@ impl Access {
     /// source, so a source the grant hasn't read from in the last minute is always written. A
     /// mark's hour may end that much early. A failed write is logged: the call it follows has
     /// answered already.
-    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark<'_>, what: &str) {
+    /// Whether the mark is in (written now, or recently enough): `false` when its write failed, and
+    /// the answer that set it is held.
+    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark<'_>, what: &str) -> bool {
         let key = match mark {
             flow::Mark::Untrusted => format!("flow:untrusted:{grant_id}"),
             flow::Mark::Private(source) => format!("flow:private:{grant_id}:{source}"),
         };
-        if !self.store.touch_due(&key) {
-            return;
+        // Only a mark that's in counts: a first write that failed, or one still being written by a
+        // call beside this one, is written again here.
+        // (With roll lowering bots' turns; off, claimed before the write, as it always was.)
+        let durable = self.turn_lowering();
+        if if durable { self.store.touched_lately(&key) } else { !self.store.touch_due(&key) } {
+            return true;
         }
         let (a, g, w, m) = (self.clone(), grant_id.to_string(), what.to_string(), mark.as_str());
         let source = match mark {
@@ -2712,9 +2718,21 @@ impl Access {
         .await;
         match r {
             // A bot's turn's roll code token is marked the same (docs/code/bots.md §5.14).
-            Ok(Ok(())) => self.told_marked(grant_id, m == "untrusted", what),
-            Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
-            Err(e) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
+            Ok(Ok(())) => {
+                if durable {
+                    self.store.touched_now(&key);
+                }
+                self.told_marked(grant_id, m == "untrusted", what);
+                true
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark");
+                false
+            }
         }
     }
 

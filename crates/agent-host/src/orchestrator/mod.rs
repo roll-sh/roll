@@ -23,6 +23,7 @@ mod forwards;
 mod gateway;
 mod handoff;
 mod idle;
+mod lower;
 mod pool;
 mod instructions;
 mod probes;
@@ -217,6 +218,27 @@ pub(crate) struct Private {
     /// bot does (its isolation and pool), with no MCP server at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot_child: Option<BotChild>,
+    /// The roll bot's turn this thread is (`bot.start`'s `turn`, `thread.create`'s and
+    /// `thread.fork`'s `bot_turn`; its agents and forks inherit it): `bot.lower` lowers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_turn: Option<String>,
+    /// It was a lowered turn's (`bot.lower`): it runs in `auto_edit` at most for good, whichever
+    /// turn goes on in it, and its agents and forks too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lowered: bool,
+    /// Its session was to stop for certain (`bot.lower`) and its provider hasn't said its turn
+    /// (and every agent of it) stopped: kept until it does ([`Host::lower_running`] asks again),
+    /// and `bot.lower` never answers Ok while a thread of the turn has it.
+    /// What it still owes ([`crate::provider::Session::owed`]), asked of the provider that ran it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unresolved_stop: Option<Owed>,
+}
+
+/// What a stop that failed owes: the provider that ran the session, and its ids of what may run on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Owed {
+    pub provider: agent_proto::ProviderId,
+    pub ids: Vec<String>,
 }
 
 /// What an agent a bot started keeps from the bot: how its provider runs, never a token.
@@ -706,6 +728,7 @@ impl Host {
                 prompt,
                 attachments,
                 orchestrator,
+                bot_turn,
             } => {
                 let spec = threads::NewThread {
                     project,
@@ -718,10 +741,11 @@ impl Host {
                     worktree,
                     title,
                     orchestrator,
+                    bot_turn,
                 };
                 self.thread_create(spec, prompt, attachments, grant).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode, turn } => {
                 let spec = threads::NewThread {
                     // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -739,13 +763,15 @@ impl Host {
                     worktree: true,
                     title: Some(title),
                     orchestrator: false,
+                    bot_turn: turn,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
-            Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
-                self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
+            Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
+                self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn.as_deref()).await
             }
-            Command::ThreadFork { thread, at, worktree } => self.thread_fork(&thread, at, worktree, agent_sender).await,
+            Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn, agent_sender).await,
+            Command::BotLower { turn } => self.bot_lower(&turn).await,
             Command::ThreadArchive { thread } => self.thread_archive(&thread, true).await,
             Command::ThreadUnarchive { thread } => self.thread_archive(&thread, false).await,
             Command::ThreadDelete { thread } => {
@@ -759,17 +785,19 @@ impl Host {
             Command::ThreadVisit { thread } => self.thread_visit(&thread).await,
             Command::ThreadAutoSettle { thread, enabled } => self.thread_auto_settle(&thread, enabled).await,
             Command::ThreadChangeEnded { thread, landed } => self.thread_change_ended(&thread, landed).await,
-            Command::MessageSend { thread, text, attachments, mode } => {
-                self.message_send(&thread, text, attachments, mode, agent_sender).await
+            Command::MessageSend { thread, text, attachments, mode, bot_turn } => {
+                self.message_send(&thread, text, attachments, mode, bot_turn.as_deref(), agent_sender).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
-            Command::MessageEdit { thread, message, text, attachments } => {
-                self.message_edit(&thread, &message, text, attachments, agent_sender).await
+            Command::MessageEdit { thread, message, text, attachments, bot_turn } => {
+                self.message_edit(&thread, &message, text, attachments, bot_turn.as_deref(), agent_sender).await
             }
-            Command::MessageReorder { thread, message, before } => {
-                self.message_reorder(&thread, &message, before.as_deref()).await
+            Command::MessageReorder { thread, message, before, bot_turn } => {
+                self.message_reorder(&thread, &message, before.as_deref(), bot_turn.as_deref()).await
             }
-            Command::MessagePromote { thread, message } => self.message_promote(&thread, &message).await,
+            Command::MessagePromote { thread, message, bot_turn } => {
+                self.message_promote(&thread, &message, bot_turn.as_deref()).await
+            }
             Command::RunInterrupt { thread, run } => {
                 // A person's Stop still tries to stop every child even if the parent is gone.
                 // Cleanup for a particular run needs a match before it can touch the children.
@@ -779,7 +807,7 @@ impl Host {
                 }
                 result.map(|_| Reply::Ok)
             }
-            Command::RequestRespond { request, response } => self.request_respond(by, &request, response).await,
+            Command::RequestRespond { request, response, outside } => self.request_respond(by, &request, response, outside).await,
             Command::CheckpointRollback { thread, checkpoint } => self.checkpoint_rollback(&thread, &checkpoint).await,
             Command::ThreadPublish { thread, message, land } => self.thread_publish(&thread, &message, land, grant).await,
             Command::TerminalOpen { project, thread, command, script, cols, rows } => {

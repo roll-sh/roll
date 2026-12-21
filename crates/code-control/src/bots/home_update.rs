@@ -47,24 +47,40 @@ pub(crate) fn missing(m: &MachineRow, needs: &[&'static str]) -> Vec<&'static st
     needs.iter().copied().filter(|f| !m.info.as_ref().is_some_and(|i| i.has(f))).collect()
 }
 
-/// The features the turn would use: roll's platform, `full_access` on its own sandbox, and always
-/// the daemon holding an agent's fork, message or edit to `auto_edit` (the relay refuses those to
-/// a daemon that can't, so the home is brought up to it first).
-pub(crate) fn needs(platform: bool, full_access: bool) -> Vec<&'static str> {
-    [platform.then_some(feature::BOT_MORE_MCP), full_access.then_some(feature::BOT_RUNTIME_MODE), Some(feature::AGENT_CEILING)].into_iter().flatten().collect()
+/// What a home's daemon must name for a turn's `full_access` on it: `bot.start`'s mode, and a
+/// running thread lowered when the turn reads outside text (`bots::lower`).
+pub(crate) const FULL_ACCESS: [&str; 2] = [feature::BOT_RUNTIME_MODE, feature::BOT_LOWER];
+
+/// Whether `m`'s daemon can take a turn's `full_access` ([`FULL_ACCESS`]).
+pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
+    missing(m, &FULL_ACCESS).is_empty()
+}
+
+/// The features the turn would use: roll's platform, `full_access` on its own sandbox (with roll
+/// lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode alone),
+/// and always the daemon holding an agent's fork, message or edit to `auto_edit` (the relay refuses
+/// those to a daemon that can't, so the home is brought up to it first).
+pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool) -> Vec<&'static str> {
+    let full: &[&str] = match (full_access, lowers) {
+        (false, _) => &[],
+        (true, true) => &FULL_ACCESS[..],
+        (true, false) => &[feature::BOT_RUNTIME_MODE],
+    };
+    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING]).collect()
 }
 
 /// What the person would miss, in words.
 fn what(missing: &[&str]) -> String {
-    let words: Vec<&str> = missing
+    let mut words: Vec<&str> = missing
         .iter()
         .map(|f| match *f {
             feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
-            feature::BOT_RUNTIME_MODE => "full access on its own sandbox",
+            feature::BOT_RUNTIME_MODE | feature::BOT_LOWER => "full access on its own sandbox",
             feature::AGENT_CEILING => "agents held to auto_edit in others' threads",
             other => other,
         })
         .collect();
+    words.dedup();
     words.join(" and ")
 }
 

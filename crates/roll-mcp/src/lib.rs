@@ -238,6 +238,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         m,
         upstream,
         items,
+        upstream_held: Default::default(),
         held,
         fronts: false,
         headers: HeaderMap::new(),
@@ -293,7 +294,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -648,7 +649,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, held, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -902,6 +903,10 @@ struct Ctx {
     items: Arc<Vec<gateway::OfferedItem>>,
     /// Their pinned tools held since a change (never listed): a call or a search says so.
     held: Arc<Vec<gateway::Held>>,
+    /// A bot's turn's grant whose turn wasn't lowered when its `tools/list` was answered: an
+    /// upstream's tools (their descriptions are the upstream's words) aren't listed in this
+    /// request, roll's own are (`Access::before_serving`).
+    upstream_held: std::sync::atomic::AtomicBool,
     /// The gateway fronts at least one reviewed upstream: the instructions say what its tools are.
     fronts: bool,
     headers: HeaderMap,
@@ -969,6 +974,7 @@ impl Ctx {
             upstream: self.upstream.clone(),
             items: self.items.clone(),
             held: self.held.clone(),
+            upstream_held: Default::default(),
             fronts: self.fronts,
             headers: self.headers.clone(),
             principal: Principal::Grant(g),
@@ -1099,7 +1105,8 @@ impl Ctx {
         // An upstream's tools, each by the action it was pinned with on that upstream: listed for
         // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
         // tool by name), or it asks for anything else.
-        for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
+        let shown = !self.upstream_held.load(std::sync::atomic::Ordering::Relaxed);
+        for o in self.upstream.iter().filter(|o| shown && self.reaches_upstream(o)) {
             let mut listed = o.definition.clone();
             // A grant that reaches it for some values only of its resource argument is told
             // which, in roll's words: a model needn't find out by being refused.
@@ -1174,6 +1181,13 @@ impl Ctx {
     fn tools(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.usable_tools().into_iter().map(std::borrow::Cow::into_owned).collect();
         self.drop_approvals(&mut out);
+        // With roll lowering bots' turns, a tool whose answer a turn gets cut until it's lowered
+        // (`catalog::TURN_CUT`) takes `details`: the rest, once it asks (`call_as`).
+        if self.m.config.access.as_ref().is_some_and(|a| a.turn_lowering()) {
+            for t in out.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| roll_access::catalog::turn_cut(n).is_some())) {
+                t["inputSchema"]["properties"]["details"] = json!({ "type": "boolean", "description": "A bot's turn: the whole answer (what's held until its commands ask first); asking makes them ask first" });
+            }
+        }
         out
     }
 
@@ -1264,6 +1278,40 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) else { continue };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        // A bot's turn's grant: anything past the handshake and the list of tools (an upstream's
+        // resources, prompts and completions too) waits for roll code to lower its turn, so its
+        // threads in full_access ask before a command (docs/code/bots.md, "Its own sandbox").
+        // Roll's tools whose answers are roll's own words (`catalog::TURN_TOOLS`, and `TURN_CUT`'s,
+        // cut to them in `call_as`) go on, and the
+        // tools' list lists roll's own: an upstream's tools (their descriptions are its words) only
+        // once the turn is lowered.
+        // Asking a cut tool for its `details` is outside text: it waits like any other tool.
+        let rolls_tool = method == "tools/call"
+            && params["name"].as_str().is_some_and(roll_access::catalog::turn_may_call)
+            && params["arguments"]["details"] != true;
+        if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
+            && g.kind != roll_auth::GrantKind::Session
+            && method == "tools/list"
+            && access.turn_lowering()
+            && ctx.upstream.iter().any(|o| ctx.reaches_upstream(o))
+            && !access.before_serving(&g.id).await
+        {
+            ctx.upstream_held.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
+            && g.kind != roll_auth::GrantKind::Session
+            && !rolls_tool
+            && access.turn_lowering()
+            && !matches!(method, "initialize" | "ping" | "server/discover" | "tools/list")
+            && !access.before_serving(&g.id).await
+        {
+            responses.push(if method == "tools/call" {
+                rpc_result(id, json!({ "content": [{ "type": "text", "text": lockdown::HELD }], "structuredContent": { "held": true, "error": lockdown::HELD }, "isError": true }))
+            } else {
+                rpc_error(id, -32000, lockdown::HELD.to_string())
+            });
+            continue;
+        }
         // The tags it sends back for an experimental ETag, checked before anything is read.
         let asked = match (ctx.etags && early::TAGGED.contains(&method)).then(|| early::asked(&ctx.headers, &params)) {
             Some(Err(why)) => {
@@ -2146,7 +2194,17 @@ fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
 
 /// [`call`], quiet for what looks something up on its own (a completion, `roll_find`'s lists,
 /// audited as `<quiet>:<tool>`): an `ask` is refused, never put to a person.
-async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
+async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
+    // A tool whose answer a bot's turn gets cut until it's lowered (`catalog::TURN_CUT`): its
+    // `details` is roll's, never sent, and asking for them went through the barrier already.
+    // With roll lowering bots' turns only: off, the call is as it always was (`details` unknown).
+    let lowering = ctx.m.config.access.as_ref().is_some_and(|a| a.turn_lowering());
+    let kept = roll_access::catalog::turn_cut(name).filter(|_| lowering);
+    let details = kept.is_some() && args.as_object_mut().and_then(|a| a.remove("details")).is_some_and(|d| d == true);
+    let cut = match (kept, &ctx.principal, &ctx.m.config.access) {
+        (Some(k), Principal::Grant(g), Some(access)) if !details && g.kind != roll_auth::GrantKind::Session && access.turn_waits(&g.id).await => Some(k),
+        _ => None,
+    };
     let label = quiet;
     let quiet = label.is_some();
     let redacted = kept_args(name, &args);
@@ -2199,7 +2257,12 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         outside = t.outside;
         narrowing = t.narrowing();
         from = AnswerFrom::Roll(t);
-        (run(ctx, t, &args, ext, via).await, format!("{} {}", t.method, t.path))
+        let mut result = run(ctx, t, &args, ext, via).await;
+        // Before the turn is lowered: only roll's own words of it.
+        if let Some(k) = cut {
+            result = cut_answer(name, k, result);
+        }
+        (result, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
         from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
@@ -2255,8 +2318,11 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         s["withheld"] = json!(notice);
         result["content"] = json!([{ "type": "text", "text": notice }]);
     }
-    // Before lockdown takes outside text out: what reaches the model is what marks the grant.
-    mark_flow(ctx, name, &args, &result, outside, from).await;
+    // Before lockdown takes outside text out: what reaches the model is what marks the grant. A
+    // bot's turn's answer bringing outside text waits for its threads to ask first, or is held.
+    if mark_flow(ctx, name, &args, &result, outside, from, cut.is_some()).await {
+        result = json!({ "content": [{ "type": "text", "text": lockdown::HELD }], "structuredContent": { "held": true, "error": lockdown::HELD }, "isError": true });
+    }
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
         let mut text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if !matches!(from, AnswerFrom::Upstream(_)) && (tools::answers_data(name) || lockdown::holds_outside(&result["structuredContent"])) {
@@ -2295,6 +2361,48 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
     operator_audit(ctx, row, name, &route, status, kept_args(name, &args), started).await;
     Some(result)
+}
+
+/// A tool's answer for a bot's turn that would wait for its lowering (`catalog::TURN_CUT`): only
+/// the fields `kept` names (roll's own words), and roll's line that the rest is held. An answer
+/// that waits on a person (`approval_pending`) is roll's own and stays whole.
+pub(crate) fn cut_answer(name: &str, kept: &[&str], mut result: Value) -> Value {
+    if result["structuredContent"]["status"] == "approval_pending" {
+        return result;
+    }
+    let mut s = keep_paths(&result["structuredContent"], kept, "");
+    if !s.is_object() {
+        s = json!({});
+    }
+    s["details_held"] = json!(roll_access::catalog::DETAILS_HELD);
+    let text = format!("{}\n{}", text::answer(name, s.clone(), None).0, roll_access::catalog::DETAILS_HELD);
+    result["structuredContent"] = s;
+    result["content"] = json!([{ "type": "text", "text": text }]);
+    result
+}
+
+/// `v` with only the fields `kept` names (`a.b`, `a[].b`), from `at` down.
+pub(crate) fn keep_paths(v: &Value, kept: &[&str], at: &str) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter_map(|(k, v)| {
+                    let p = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                    if kept.contains(&p.as_str()) {
+                        return Some((k.clone(), v.clone()));
+                    }
+                    let under = |sep: &str| kept.iter().any(|q| q.starts_with(&format!("{p}{sep}")));
+                    match v {
+                        Value::Object(_) if under(".") => Some((k.clone(), keep_paths(v, kept, &p))),
+                        Value::Array(a) if under("[].") => Some((k.clone(), Value::Array(a.iter().map(|i| keep_paths(i, kept, &format!("{p}[]"))).collect()))),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        ),
+        // A list's items are kept field by field; a bare value only where its path is named.
+        _ => Value::Null,
+    }
 }
 
 /// The id the operator's row of a call will have (`roll_auth::AuditRow`), when it's the
@@ -2375,45 +2483,69 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// upstream answered, the last three unless lockdown keeps them from the model) and data that isn't public (a product's data, a
 /// revealed value, any answer of an upstream that roll signs in to, whatever its tool was pinned
 /// as), with where it came from (roll, or the upstream). A person's session is a person, and the
-/// operator holds no grant: neither is marked. Refusals mark nothing.
-async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
-    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
-    // A refusal marks nothing, except a data tool's that said what its data says (`refused`'s
-    // `outside`): outside text as much as its answer.
-    let said_outside = result["isError"] == true && result["structuredContent"]["outside"] == true && tools::answers_data(name);
-    if g.kind == roll_auth::GrantKind::Session || (result["isError"] == true && !said_outside) || result["structuredContent"]["status"] == "approval_pending" {
-        return;
+/// operator holds no grant: neither is marked. A refusal marks nothing, except a data tool's that
+/// said what its data says (`refused`'s `outside`); with roll lowering bots' turns, any error that
+/// can carry someone else's words (an upstream's, a product's) marks its outside text too. `true`:
+/// the `untrusted` mark couldn't be written in time ([`lockdown::HELD_WAIT`]), so the answer is held.
+async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>, cut: bool) -> bool {
+    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return false };
+    if g.kind == roll_auth::GrantKind::Session || result["structuredContent"]["status"] == "approval_pending" {
+        return false;
     }
+    let error = result["isError"] == true;
     let s = &result["structuredContent"];
+    let lowering = access.turn_lowering();
+    // A data tool's refusal that said what its data says (`refused`'s `outside`) marks as its
+    // answer would, whatever the switch.
+    let said_outside = error && s["outside"] == true && tools::answers_data(name);
+    // With roll lowering bots' turns, any error that may carry someone else's words does too (a
+    // product's error quoting a row, an upstream's): never one roll made itself (an argument
+    // refused before the call, the gate's refusal).
+    let others = match from {
+        AnswerFrom::Upstream(_) => true,
+        _ => s["http_status"].as_u64().is_some_and(|c| !matches!(c, 401 | 403 | 409 | 429)),
+    };
+    if error && !said_outside && !(lowering && others) {
+        return false;
+    }
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
     // doesn't withhold it.
-    let data = !matches!(from, AnswerFrom::Upstream(_)) && tools::answers_data(name);
+    // An answer cut to roll's own words (`catalog::TURN_CUT`) brings none of it.
+    let data = !cut && !matches!(from, AnswerFrom::Upstream(_)) && tools::answers_data(name);
     let untrusted = data
         || (!ctx.lockdown
             && match from {
                 AnswerFrom::Upstream(_) => true,
                 _ => lockdown::holds_outside(s) || (!outside.is_empty() && has_field(s, outside)),
             });
-    let private = match from {
-        AnswerFrom::Roll(t) => t.private(),
-        AnswerFrom::Upstream(o) => o.private,
-        // What a read-only tool read is private unless the set showed it public: a private repo's
-        // issue as much as its files. A public repo's was anyone's to read already: it can't leak.
-        AnswerFrom::Fronted { read_only, public } => read_only && !public,
-    };
+    let private = (!error || said_outside)
+        && match from {
+            AnswerFrom::Roll(t) => t.private(),
+            AnswerFrom::Upstream(o) => o.private,
+            // What a read-only tool read is private unless the set showed it public: a private repo's
+            // issue as much as its files. A public repo's was anyone's to read already: it can't leak.
+            AnswerFrom::Fronted { read_only, public } => read_only && !public,
+        };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
     // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.
     let sensitive = match from {
-        AnswerFrom::Upstream(_) => sensitive_read(name, s.get("sensitive")),
+        AnswerFrom::Upstream(_) if !error => sensitive_read(name, s.get("sensitive")),
         _ => None,
     };
+    let mut held = false;
     if untrusted {
         let what = match from {
             AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
             _ if data => format!("{name}, data from the user's systems"),
             _ => format!("{name}, text by someone outside"),
         };
-        access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+        // A mark that isn't in holds the answer (a bot's turn was lowered before it got here:
+        // `Access::before_serving`, by method, never by what an answer holds).
+        if lowering {
+            held = !tokio::time::timeout(lockdown::HELD_WAIT, access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what)).await.unwrap_or(false);
+        } else {
+            access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+        }
     }
     // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
     // service's own deploy"): its own deploy can go on after reading it.
@@ -2431,6 +2563,7 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
     } else if private {
         access.mark(&g.id, source, name).await;
     }
+    held
 }
 
 /// The private mark's source for a roll apps tool about one service (a route under

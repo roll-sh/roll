@@ -2160,6 +2160,23 @@ impl Store {
         true
     }
 
+    /// Whether `key` was written in the last minute on this node ([`Store::touched_now`]), without
+    /// claiming it: a write that fails, or hasn't finished, leaves it due.
+    pub fn touched_lately(&self, key: &str) -> bool {
+        let now = code_sql::now_ms();
+        self.touched.lock().unwrap_or_else(|e| e.into_inner()).get(key).is_some_and(|last| now - last < TOUCH_MS)
+    }
+
+    /// `key` was written now (after its write is in): [`Store::touched_lately`] for a minute.
+    pub fn touched_now(&self, key: &str) {
+        let now = code_sql::now_ms();
+        let mut t = self.touched.lock().unwrap_or_else(|e| e.into_inner());
+        if t.len() > 4 * MAX_GRANTS {
+            t.clear();
+        }
+        t.insert(key.to_string(), now);
+    }
+
     /// A use claimed by [`Store::touch_due`] that wasn't written after all (a read region sent its
     /// request home): due again at once.
     pub fn untouch(&self, key: &str) {

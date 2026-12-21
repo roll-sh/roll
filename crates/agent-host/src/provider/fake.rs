@@ -246,6 +246,11 @@ pub struct FakeProvider {
     missing: std::sync::atomic::AtomicBool,
     /// The provider [`Script::Orchestrate`] sessions started from now on delegate to.
     delegate_to: Mutex<Option<String>>,
+    /// Sessions started from now on take a mode change in the running turn
+    /// ([`Session::modes_reach_running_turn`]), as Claude's do.
+    live_modes: AtomicBool,
+    /// How many [`Session::stop`]s fail from now on (the provider couldn't say its turn ended).
+    failing_stops: Arc<AtomicU32>,
     /// What each native conversation of [`Script::Orchestrate`] delegated and heard back.
     orchestrations: Mutex<HashMap<String, Arc<Mutex<Orchestration>>>>,
 }
@@ -294,7 +299,19 @@ impl FakeProvider {
             missing: std::sync::atomic::AtomicBool::new(false),
             delegate_to: Mutex::new(None),
             orchestrations: Mutex::new(HashMap::new()),
+            live_modes: AtomicBool::new(false),
+            failing_stops: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    /// The next `n` [`Session::stop`]s of its sessions fail.
+    pub fn fail_stops(&self, n: u32) {
+        self.failing_stops.store(n, Ordering::SeqCst);
+    }
+
+    /// Sessions started from now on take a mode change in the running turn, as Claude's do.
+    pub fn modes_reach_running_turn(&self, on: bool) {
+        self.live_modes.store(on, Ordering::SeqCst);
     }
 
     /// [`Script::Orchestrate`] sessions started from now on name this provider in
@@ -373,6 +390,14 @@ impl Provider for FakeProvider {
         self.id.clone()
     }
 
+    /// As a stop: the next of [`FakeProvider::fail_stops`] fails it.
+    async fn confirm_stopped(&self, _owed: &[String]) -> anyhow::Result<()> {
+        if self.failing_stops.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            anyhow::bail!("the fake provider can't say its turn stopped");
+        }
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.capabilities
     }
@@ -447,6 +472,8 @@ impl Provider for FakeProvider {
                 orchestration,
                 delegate_to: self.delegate_to.lock().unwrap().clone(),
                 changed: self.changed.clone(),
+                live_modes: self.live_modes.load(Ordering::SeqCst),
+                failing_stops: self.failing_stops.clone(),
             }),
         };
         sessions.push(session.clone());
@@ -481,6 +508,10 @@ struct Inner {
     orchestration: Arc<Mutex<Orchestration>>,
     delegate_to: Option<String>,
     changed: Arc<Notify>,
+    /// [`FakeProvider::modes_reach_running_turn`] when it started.
+    live_modes: bool,
+    /// [`FakeProvider::fail_stops`].
+    failing_stops: Arc<AtomicU32>,
 }
 
 impl FakeSession {
@@ -1308,6 +1339,18 @@ impl Session for FakeSession {
 
     async fn set_modes(&self, runtime: RuntimeMode, interaction: InteractionMode) -> anyhow::Result<()> {
         self.record(Call::SetModes(runtime, interaction));
+        Ok(())
+    }
+
+    fn modes_reach_running_turn(&self) -> bool {
+        self.inner.live_modes
+    }
+
+    async fn stop(&self) -> anyhow::Result<()> {
+        if self.inner.failing_stops.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            anyhow::bail!("the fake couldn't say its turn ended");
+        }
+        self.close().await;
         Ok(())
     }
 

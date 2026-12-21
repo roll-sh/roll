@@ -694,6 +694,25 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+    // A bot's turn's grant: before anything is served, roll code lowers its turn, so its threads in
+    // full_access ask before a command (docs/code/bots.md, "Its own sandbox"). No word in time,
+    // nobody to ask, or anything unknown: held, before any product runs. By route, never by what
+    // an answer holds.
+    // One of roll's own tools that answer in roll's words (`catalog::TURN_TOOLS`, or `TURN_CUT`,
+    // whose answer roll's MCP server cuts to them; roll's MCP
+    // server's call: a client can't send its `McpCall`) goes on, and so does a hop the node that
+    // took it decided (that node held it or let it through already).
+    let rolls_tool = req.extensions().get::<McpCall>().is_some_and(|c| crate::catalog::turn_may_call(&c.tool));
+    let hop_decided = decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
+    if access.turn_lowering()
+        && crate::turns::is_turn(&grant.created_by)
+        && !rolls_tool
+        && !hop_decided
+        && !crate::turns::serves_rolls_own(req.method().as_str(), &route)
+        && !access.before_outside(&grant.id).await
+    {
+        return deny(StatusCode::CONFLICT, "held", roll_auth::lockdown::HELD.to_string(), json!({}));
+    }
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)
     // keeps calling products, but manages no tokens: it can't rotate, change or make one that
     // outlives its grace.

@@ -1736,6 +1736,8 @@ export type Command =
       attachments?: Attachment[];
       /** Start an orchestrator: `prompt` is a goal it plans and delegates to subagents. */
       orchestrator?: boolean;
+      /** The roll bot's turn whose token made it (the relay sets it): `bot.lower` reaches it. */
+      bot_turn?: string;
     }
   /**
    * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
@@ -1770,7 +1772,11 @@ export type Command =
       private_to?: string;
       /** The turn's thread's runtime mode, which its agents inherit: `full_access` on the bot's own sandbox; `auto_edit` when absent. */
       runtime_mode?: RuntimeMode;
+      /** The turn (roll's id): its threads, agents and forks are its, and `bot.lower` lowers them. */
+      turn?: string;
     }
+  /** A bot's turn read outside text: its threads run in `auto_edit` at most from now on (roll's relay only). */
+  | { type: "bot.lower"; turn: string }
   | {
       type: "thread.configure";
       thread: ThreadId;
@@ -1782,8 +1788,10 @@ export type Command =
       options?: ModelOptions;
       runtime_mode?: RuntimeMode;
       interaction_mode?: InteractionMode;
+      /** The roll bot's turn whose token sends it (the relay sets it): only that turn's threads take it. */
+      bot_turn?: string;
     }
-  | { type: "thread.fork"; thread: ThreadId; at?: RunId; worktree?: boolean }
+  | { type: "thread.fork"; thread: ThreadId; at?: RunId; worktree?: boolean; runtime_mode?: RuntimeMode; bot_turn?: string }
   | { type: "thread.archive"; thread: ThreadId }
   | { type: "thread.unarchive"; thread: ThreadId }
   | { type: "thread.delete"; thread: ThreadId }
@@ -1795,7 +1803,8 @@ export type Command =
   | { type: "thread.visit"; thread: ThreadId }
   | { type: "thread.auto_settle"; thread: ThreadId; enabled: boolean }
   | { type: "thread.change_ended"; thread: ThreadId; landed: boolean }
-  | { type: "message.send"; thread: ThreadId; text: string; attachments?: Attachment[]; mode?: SendMode }
+  /** `bot_turn`: the roll bot's turn whose token sends it (the relay sets it): only that turn's threads take it. */
+  | { type: "message.send"; thread: ThreadId; text: string; attachments?: Attachment[]; mode?: SendMode; bot_turn?: string }
   | { type: "message.unqueue"; thread: ThreadId; message: string }
   /** T3's queue edit: `attachments` replaces the files when given. */
   | { type: "message.edit"; thread: ThreadId; message: string; text: string; attachments?: Attachment[] }
@@ -1804,7 +1813,8 @@ export type Command =
   /** T3's "Send now": steers the running run, or starts it on a held queue. */
   | { type: "message.promote"; thread: ThreadId; message: string }
   | { type: "run.interrupt"; thread: ThreadId; run?: RunId }
-  | { type: "request.respond"; request: RequestId; response: RequestResponse }
+  /** `outside`: from someone who read outside text (the relay sets it): a bot turn's thread's request lowers that turn first. */
+  | { type: "request.respond"; request: RequestId; response: RequestResponse; outside?: boolean }
   | { type: "checkpoint.rollback"; thread: ThreadId; checkpoint: CheckpointId }
   | { type: "thread.publish"; thread: ThreadId; message: string; land?: boolean }
   | {
@@ -3010,6 +3020,7 @@ export const commandD: Decoder<Command> = tagged("type", {
       prompt: optional(str),
       attachments: optional(array(attachmentD)),
       orchestrator: optional(bool),
+      bot_turn: optional(str),
     }),
   ),
   "bot.start": cmd<"bot.start">(
@@ -3031,8 +3042,10 @@ export const commandD: Decoder<Command> = tagged("type", {
       agents: optional(int),
       private_to: optional(str),
       runtime_mode: optional(runtimeModeD),
+      turn: optional(str),
     }),
   ),
+  "bot.lower": cmd<"bot.lower">(obj({ turn: str })),
   "thread.configure": cmd<"thread.configure">(
     obj({
       thread: str,
@@ -3043,9 +3056,10 @@ export const commandD: Decoder<Command> = tagged("type", {
       options: optional(map(optionValueD)),
       runtime_mode: optional(runtimeModeD),
       interaction_mode: optional(interactionModeD),
+      bot_turn: optional(str),
     }),
   ),
-  "thread.fork": cmd<"thread.fork">(obj({ thread: str, at: optional(str), worktree: optional(bool) })),
+  "thread.fork": cmd<"thread.fork">(obj({ thread: str, at: optional(str), worktree: optional(bool), runtime_mode: optional(runtimeModeD), bot_turn: optional(str) })),
   "thread.archive": cmd<"thread.archive">(obj({ thread: str })),
   "thread.unarchive": cmd<"thread.unarchive">(obj({ thread: str })),
   "thread.delete": cmd<"thread.delete">(obj({ thread: str })),
@@ -3057,14 +3071,14 @@ export const commandD: Decoder<Command> = tagged("type", {
   "thread.auto_settle": cmd<"thread.auto_settle">(obj({ thread: str, enabled: bool })),
   "thread.change_ended": cmd<"thread.change_ended">(obj({ thread: str, landed: bool })),
   "message.send": cmd<"message.send">(
-    obj({ thread: str, text: str, attachments: optional(array(attachmentD)), mode: optional(literal("queue", "steer")) }),
+    obj({ thread: str, text: str, attachments: optional(array(attachmentD)), mode: optional(literal("queue", "steer")), bot_turn: optional(str) }),
   ),
   "message.unqueue": cmd<"message.unqueue">(obj({ thread: str, message: str })),
   "message.edit": cmd<"message.edit">(obj({ thread: str, message: str, text: str, attachments: optional(array(attachmentD)) })),
   "message.reorder": cmd<"message.reorder">(obj({ thread: str, message: str, before: optional(str) })),
   "message.promote": cmd<"message.promote">(obj({ thread: str, message: str })),
   "run.interrupt": cmd<"run.interrupt">(obj({ thread: str, run: optional(str) })),
-  "request.respond": cmd<"request.respond">(obj({ request: str, response: responseD })),
+  "request.respond": cmd<"request.respond">(obj({ request: str, response: responseD, outside: optional(bool) })),
   "checkpoint.rollback": cmd<"checkpoint.rollback">(obj({ thread: str, checkpoint: str })),
   "thread.publish": cmd<"thread.publish">(obj({ thread: str, message: str, land: optional(bool) })),
   "terminal.open": cmd<"terminal.open">(

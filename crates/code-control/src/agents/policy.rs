@@ -16,18 +16,18 @@ use agent_proto::{Command, InteractionMode, RuntimeMode};
 /// Whether `caller`'s threads on `m` may run in `full_access`, from roll's records: it's a bot's
 /// turn whose words are its person's own (`bots::trusted_turn`: attended, in their chat, nothing
 /// untrusted in it), its token (`bearer`) has read nothing from outside since (the flow guard's
-/// live `untrusted` mark), and `m` is that bot's own sandbox (`bots::own_sandbox`). The one place
-/// the relay and the turn's `bot.start` decide it. Every other agent token, an unattended or
-/// untrusted turn, and any turn on another machine are `false`. A thread already running keeps
-/// its mode: the mark narrows only threads made after it.
-/// Whether a bot's trusted turn may run in `full_access` on its own sandbox at all ([`full_access`]).
-const BOT_FULL_ACCESS: bool = false;
-
+/// live `untrusted` mark), `m` is that bot's own sandbox (`bots::own_sandbox`), and its daemon
+/// lowers a running thread (`home_update::FULL_ACCESS`). The one place the relay and the turn's
+/// `bot.start` decide it. Every other agent token, an unattended or untrusted turn, and any turn on
+/// another machine are `false`. Once the token takes the mark, the turn holds outside text for good
+/// (`bot_turns.untrusted`, so `trusted_turn` is `false` after the mark's hour too), and its threads
+/// already in `full_access` drop to `auto_edit` (`bots::lower`). This is only roll's upper bound:
+/// the daemon holds a lowered turn's threads, agents and forks at `auto_edit` whatever it's sent.
 pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m: &MachineRow) -> crate::Result<bool> {
-    // Off until a running thread is lowered when its turn reads outside text (MCP gap review 18,
-    // item 1): a turn's first thread started in full_access kept it after reading an issue someone
-    // outside wrote, so injected commands ran without asking. Fail closed meanwhile.
-    if !BOT_FULL_ACCESS {
+    // Off on every deployment until providers run as a user of their own: the daemon's 0600
+    // agent.db holds the turn's token and endpoint keys, and a command in full_access runs as the
+    // same user (`Config::bots_full_access`).
+    if !code.config.bots_full_access {
         return Ok(false);
     }
     // Only where what agents run can't reach the daemon's data (docs/code/agents.md, "Two users"):
@@ -37,7 +37,10 @@ pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m:
     }
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
-    Ok(crate::bots::trusted_turn(code, turn)? && crate::mcp_flow::untrusted_now(code, bearer)?.is_none() && crate::bots::own_sandbox(code, &b.bot.id, m)?)
+    Ok(crate::bots::home_update::takes_full_access(m)
+        && crate::bots::trusted_turn(code, turn)?
+        && crate::mcp_flow::untrusted_now(code, bearer)?.is_none()
+        && crate::bots::own_sandbox(code, &b.bot.id, m)?)
 }
 
 /// The runtime mode an agent caller's new thread on the machine gets when it names none: what it
@@ -106,6 +109,7 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         Command::FsList { project: None, .. } => owner_only("list the machine's files outside a project"),
         Command::FsWrite { .. } => owner_only("write files"),
         Command::BotStart { .. } => Err("bot.start comes from roll's relay only".into()),
+        Command::BotLower { .. } => Err("bot.lower comes from roll's relay only".into()),
         Command::PoolSetup { .. }
         | Command::PoolSettings { .. }
         | Command::PoolStatus {}

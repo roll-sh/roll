@@ -351,6 +351,45 @@ impl Inner {
         session_path(&self.session, rest)
     }
 
+    /// Stop everything this session runs on the shared server, for certain ([`Session::stop`]).
+    async fn stop_everything(&self) -> anyhow::Result<()> {
+        let (children, running) = {
+            let mut s = self.state.lock().unwrap();
+            let running = !s.tr.quiet();
+            (s.tr.interrupting(), running)
+        };
+        for child in children {
+            match tokio::time::timeout(INTERRUPT_TIMEOUT, self.client().send(reqwest::Method::POST, &session_path(&child, "/interrupt"), None)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => bail!("its agent {child} couldn't be interrupted: {e}"),
+                Err(_) => bail!("its agent {child} didn't answer the interrupt"),
+            }
+        }
+        if !running {
+            return Ok(());
+        }
+        match tokio::time::timeout(INTERRUPT_TIMEOUT, self.client().send(reqwest::Method::POST, &self.path("/interrupt"), None)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => bail!("its turn couldn't be interrupted: {e}"),
+            Err(_) => bail!("its turn didn't answer the interrupt"),
+        }
+        let deadline = tokio::time::Instant::now() + STRAY_WAIT;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.state.lock().unwrap().tr.quiet() {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                if self.state.lock().unwrap().tr.quiet() {
+                    return Ok(());
+                }
+                bail!(STILL_STOPPING);
+            }
+        }
+    }
+
     /// An execution OpenCode started by itself (a report after an interrupted turn) must stop
     /// before a new turn, or its end would end the new one.
     async fn settle_stray(&self) -> anyhow::Result<()> {
@@ -656,6 +695,24 @@ impl Session for OpenCodeSession {
         Ok(())
     }
 
+    /// The turn runs on a server other sessions share, which closing leaves running: every agent's
+    /// execution and the session's own are interrupted, each interrupt answered, and the session
+    /// seen quiet (no execution, no turn open: a prompt sent but not started counts) before it
+    /// closes. Anything short of that fails, and the session stays as it was.
+    fn owed(&self) -> Vec<String> {
+        let mut owed = self.inner.state.lock().unwrap().tr.owed();
+        if !owed.contains(&self.inner.session) {
+            owed.push(self.inner.session.clone());
+        }
+        owed
+    }
+
+    async fn stop(&self) -> anyhow::Result<()> {
+        self.inner.stop_everything().await?;
+        self.close().await;
+        Ok(())
+    }
+
     async fn close(&self) {
         let inner = &self.inner;
         {
@@ -679,6 +736,30 @@ impl Drop for Inner {
     fn drop(&mut self) {
         self.server.unregister(&self.session);
         let _ = std::fs::remove_dir_all(&self.files);
+    }
+}
+
+/// The server's own word that OpenCode session `id` runs nothing: its interrupt answers
+/// `interrupted: false` (one that was running is asked again until it does, within
+/// [`STRAY_WAIT`]). A server that doesn't know the session (404) runs nothing of it. Anything else
+/// is no word: an error.
+pub(super) async fn confirm_quiet(client: &Client, id: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + STRAY_WAIT;
+    loop {
+        let answer = tokio::time::timeout(INTERRUPT_TIMEOUT, client.call::<serde_json::Value>(reqwest::Method::POST, &session_path(id, "/interrupt"), None)).await;
+        let interrupted = match answer {
+            Ok(Ok(Some(v))) => v.get("interrupted").or_else(|| v["data"].get("interrupted")).and_then(serde_json::Value::as_bool),
+            Ok(Err(e)) if e.status() == Some(404) => return Ok(()),
+            Ok(Ok(None)) => None,
+            Ok(Err(e)) => bail!("its agent {id} couldn't be asked: {e}"),
+            Err(_) => bail!("its agent {id} didn't answer"),
+        };
+        match interrupted {
+            Some(false) => return Ok(()),
+            Some(true) if tokio::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Some(true) => bail!(STILL_STOPPING),
+            None => bail!("OpenCode didn't say whether {id} runs"),
+        }
     }
 }
 

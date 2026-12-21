@@ -261,7 +261,8 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
 /// held or refused, and a steer on it would be lost with it, so the message is a turn of its own.
 /// Nor one whose report is in: it's over (§7.6), so a steer would be read by no one, and the
 /// person's message is the next turn, which waits for that run to wind down.
-fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str, direct: bool) -> Result<Option<String>> {
+#[allow(clippy::too_many_arguments)]
+fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str, direct: bool, lowering: bool) -> Result<Option<String>> {
     // A token's message must never steer a signed-in chat with the person's extra rights.
     let steering: Option<(String, Option<String>)> = c
         .query_row(
@@ -290,7 +291,15 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         if asking {
             return Err(Error::Coded(409, "answer_required", format!("@{} just asked a question. Check it before sending your reply.", bot.handle)));
         }
-        list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
+        // Words from a token that read outside text are outside text: they reach the turn only once
+        // its threads in full_access ask before a command (`lower::before_outside`, docs/code/bots.md
+        // "Its own sandbox").
+        // (With full access on; off, the steer is kept as it always was.)
+        let mut steer = json!({ "text": message, "by": by, "at": t, "key": key });
+        if lowering {
+            steer["outside"] = json!(crate::mcp_flow::handed_untrusted().is_some());
+        }
+        list.push(steer);
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
     // The running turn reads these words now: its token takes the sender's marks.
@@ -330,7 +339,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
         if !open {
             return Err(Error::Coded(409, "session_closed", "This session has ended: ask the bot again to open a new one.".into()));
         }
-        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key, false)? {
+        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key, false, code.full_access_enabled())? {
             return Ok((turn, vec![], Promises::default()));
         }
         let t = now();
@@ -420,7 +429,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             }
         };
         if let Some(by) = a.asked_by
-            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct)?
+            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key, a.direct, code.full_access_enabled())?
         {
             if by == a.person {
                 c.execute(MARK_READ, params![t, session])?;

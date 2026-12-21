@@ -166,6 +166,11 @@ pub struct Config {
     /// How long a person's email about one pull request or issue waits for more to say before it
     /// goes (`mail.rs`): what happens in that window is one mail.
     pub mail_window_ms: i64,
+    /// Whether a bot's trusted turn may run in `full_access` on its own sandbox at all
+    /// (`agents::policy::full_access`; docs/code/bots.md, "Its own sandbox"). Off: no deployment
+    /// sets it until providers run as a user of their own (agent.db's 0600 isn't isolation from
+    /// them); turning it on is its own change. Tests turn it on to exercise the lowering.
+    pub bots_full_access: bool,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -209,6 +214,7 @@ impl std::fmt::Debug for Config {
             ci_runners,
             merge_base_walk,
             mail_window_ms,
+            bots_full_access,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -245,6 +251,7 @@ impl std::fmt::Debug for Config {
             .field("ci_runs", ci_runs)
             .field("merge_base_walk", merge_base_walk)
             .field("mail_window_ms", mail_window_ms)
+            .field("bots_full_access", bots_full_access)
             .finish()
     }
 }
@@ -350,6 +357,8 @@ impl Config {
             ci_runners: ci_runners::RunnerConfig::default(),
             merge_base_walk: review::MAX_MERGE_BASE_WALK,
             mail_window_ms: 60_000,
+            // Off until providers run as a user of their own (docs/code/bots.md, "Its own sandbox").
+            bots_full_access: false,
         }
     }
 }
@@ -742,6 +751,12 @@ pub struct Databases {
 }
 
 impl Code {
+    /// Whether bots' trusted turns may run in full access at all ([`Config::bots_full_access`]):
+    /// everything that lowers a turn (its barrier, cut answers, turn-owned threads, its sandbox's
+    /// record, its registry refusal) runs only when it's on; off, every path is as it was.
+    pub(crate) fn full_access_enabled(&self) -> bool {
+        self.config.bots_full_access
+    }
     /// Open roll code: on `config.database` (Postgres, the two schemas) when set, else code-store's
     /// code.db and control.db, both SQLite, in `config.home`. (With `ROLL_CODE_TEST_DATABASE`
     /// set, tests put the SQLite ones in Postgres: see [`code_sql::Db::open_or_test`].) With
@@ -1202,6 +1217,28 @@ fn sqlite_or_test_db(dir: &std::path::Path) -> anyhow::Result<code_sql::Db> {
     Ok(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("control.db")), "control")?)
 }
 
+/// A request's own credential, whatever form it takes: `Authorization: Bearer <token>`, or the
+/// password of `Authorization: Basic …` (git's, and any client's that sends one). The one reader
+/// of it: the caller (`Caller`), the flow guard and a bot's turn's barrier (`bots::lower`) all
+/// see the same token, so no form of it is a way around either.
+pub(crate) fn credential(h: &axum::http::HeaderMap) -> Option<String> {
+    use base64::Engine;
+    let v = h.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, value) = v.split_once(' ')?;
+    let secret = if scheme.eq_ignore_ascii_case("bearer") {
+        value.to_string()
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        let decoded = base64::engine::general_purpose::STANDARD.decode(value.trim()).ok()?;
+        let s = String::from_utf8(decoded).ok()?;
+        s.split_once(':')?.1.to_string()
+    } else {
+        return None;
+    };
+    // Trimmed as resolving the caller trims it (`Code::caller`): one secret, whoever reads it.
+    let secret = secret.trim();
+    (!secret.is_empty()).then(|| secret.to_string())
+}
+
 pub(crate) fn hash_token(token: &str) -> String {
     use roll_crypto::sha2::Digest;
     hex::encode(roll_crypto::sha2::Sha256::digest(token.as_bytes()))
@@ -1217,6 +1254,12 @@ pub(crate) fn new_id(prefix: &str) -> String {
     roll_crypto::random(&mut b);
     let s: String = b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect();
     format!("{prefix}_{s}")
+}
+
+/// Whether `token` has the shape of a roll code owner token (and so maybe a bot turn's): `rlc_`
+/// and 48 hex digits ([`new_token`]). Anything else is never a turn's, with no lookup.
+pub(crate) fn may_be_owner_token(token: &str) -> bool {
+    token.len() == 52 && token.starts_with("rlc_") && token[4..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn new_token() -> String {

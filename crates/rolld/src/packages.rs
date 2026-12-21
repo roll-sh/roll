@@ -389,6 +389,11 @@ impl packages_control::Credentials for RollCredentials {
         let caller = tokio::task::spawn_blocking(move || code.caller(s.as_deref())).await.map_err(|e| e.to_string())?;
         Ok(match caller {
             Ok(code_control::Caller::Admin) => Some(Caller::operator(Some(secret.map_or_else(|| OPEN.to_string(), |s| format!("admin:{}", sha256_hex(s)))))),
+            // A bot's token (a turn's too) acts at the least of the bot's and its people's rights
+            // per repo, and a turn's waits for its lowering before it's served: a registry login
+            // carries neither, so it doesn't log in (as `resolve` refuses its handle).
+            // (With roll lowering bots' turns; off, it logs in as it always did.)
+            Ok(code_control::Caller::Owner { bot: Some(_), .. }) if self.code.lowers_turns() => None,
             Ok(code_control::Caller::Owner { id, name, token, .. }) => {
                 let handle = format!("code:{id}:{}", sha256_hex(secret.unwrap_or_default()));
                 Some(Caller { subject: Subject::OwnerToken { owner_id: id, owner: name, token }, grant: None, handle: Some(handle), internal: false })

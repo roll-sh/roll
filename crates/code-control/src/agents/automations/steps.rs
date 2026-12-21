@@ -439,6 +439,7 @@ impl StartAgent {
             prompt: Some(prompt),
             attachments: vec![],
             orchestrator: c.orchestrator,
+            bot_turn: None,
         };
         let Reply::Created { id: thread } = ctx.command(&machine, "thread", cmd).await? else { return fail("the machine didn't answer with a thread") };
         ctx.started_thread(&MachineId(machine.clone()), &ThreadId(thread.clone()));
@@ -566,7 +567,7 @@ impl StepKind for MessageAgent {
             let c: AgentMessage = ctx.config().map_err(StepOutcome::Fail)?;
             let (machine, t) = thread_of(ctx, c.thread.as_deref())?;
             let text = rendered(ctx, &c.text)?;
-            let reply = ctx.command(&machine, "message", Command::MessageSend { thread: t.id.clone(), text, attachments: vec![], mode: c.mode }).await?;
+            let reply = ctx.command(&machine, "message", Command::MessageSend { thread: t.id.clone(), text, attachments: vec![], mode: c.mode, bot_turn: None }).await?;
             let run = match reply {
                 Reply::Created { id } => Some(id),
                 _ => None,
@@ -660,7 +661,7 @@ impl StepKind for RespondAgent {
                 };
                 match response {
                     Some(response) => {
-                        ctx.command(&machine, &format!("respond_{}", r.id.as_str().trim_start_matches("req_")), Command::RequestRespond { request: r.id.clone(), response }).await?;
+                        ctx.command(&machine, &format!("respond_{}", r.id.as_str().trim_start_matches("req_")), Command::RequestRespond { request: r.id.clone(), response, outside: false }).await?;
                         answered.push(r.id.0.clone());
                     }
                     None => left.push(r.id.0.clone()),

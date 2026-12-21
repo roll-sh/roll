@@ -614,7 +614,7 @@ impl Code {
 
 /// What a repo-scoped route names.
 #[derive(Debug, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
     Repo(String, String),
     Change(String),
     Thread(String),
@@ -632,7 +632,7 @@ fn decode(s: &str) -> String {
 }
 
 /// Which repo-scoped thing a path names, if any.
-fn classify(path: &str) -> Option<Target> {
+pub(crate) fn classify(path: &str) -> Option<Target> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let t = match segs.as_slice() {
         ["v1", "code", "repos" | "clone-files", owner, repo, ..] => Target::Repo(decode(owner), decode(repo)),
@@ -774,12 +774,14 @@ impl http_body::Body for Held {
 
 /// `/internal/code/repos/{id}/{events,kick,github}`: signed requests from other nodes.
 pub(crate) fn internal_routes(code: Arc<Code>, cluster: Arc<Cluster>) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/internal/code/repos/{id}/events", post(internal_events))
         .route("/internal/code/repos/{id}/kick", post(internal_kick))
         .route("/internal/code/repos/{id}/github", post(internal_github))
-        .route("/internal/code/repos/{id}/search", post(internal_search))
-        .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
+        .route("/internal/code/repos/{id}/search", post(internal_search));
+    // A bot's turn lowered from another node: only with full access on (startup config).
+    let r = if code.full_access_enabled() { r.route("/internal/code/repos/{id}/lower", post(internal_lower)) } else { r };
+    r.layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(code)
 }
@@ -806,6 +808,10 @@ async fn internal_search(State(code): State<Arc<Code>>, Path(id): Path<String>, 
     internal(code, id, "search", req).await
 }
 
+async fn internal_lower(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "lower", req).await
+}
+
 /// An internal request, on the repo's owner.
 async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, req: Request, guard: Guard) -> Response {
     let body = match axum::body::to_bytes(req.into_body(), 32 << 20).await {
@@ -827,6 +833,16 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
         "kick" => {
             code.resume_repo(&repo_id).await;
             StatusCode::NO_CONTENT.into_response()
+        }
+        // A bot's turn read outside text on another node: `bot.lower` over the machine's link,
+        // here (docs/code/bots.md, "Its own sandbox").
+        // Only lowering turns (full access on): off, there's nothing to lower.
+        "lower" => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let (Some(machine), Some(turn)) = (v["machine"].as_str(), v["turn"].as_str()) else {
+                return Error::Invalid("machine and turn".into()).into_response();
+            };
+            if crate::bots::lower::lower_here(&code, machine, turn).await { StatusCode::NO_CONTENT.into_response() } else { StatusCode::BAD_GATEWAY.into_response() }
         }
         "github" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

@@ -36,6 +36,11 @@ async fn world(providers: Vec<Arc<FakeProvider>>, config: &str) -> World {
 
 /// A thread whose first turn keeps running (its provider is manual).
 async fn lead(w: &World, provider: &str, runtime_mode: RuntimeMode) -> ThreadId {
+    lead_of(w, provider, runtime_mode, None).await
+}
+
+/// [`lead`], a bot turn's thread (`turn`, as the relay tags it lowering turns).
+async fn lead_of(w: &World, provider: &str, runtime_mode: RuntimeMode, turn: Option<&str>) -> ThreadId {
     let reply = w
         .run(Command::ThreadCreate {
             project: w.project.clone(),
@@ -50,6 +55,7 @@ async fn lead(w: &World, provider: &str, runtime_mode: RuntimeMode) -> ThreadId 
             prompt: Some("lead the work".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: turn.map(String::from),
         })
         .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -574,6 +580,7 @@ async fn child_approvals_are_requests_on_the_child_and_end_a_sync_wait() {
     let respond = Command::RequestRespond {
         request: request.id.clone(),
         response: Response::Decision { decision: Decision::Accept, message: None },
+        outside: false,
     };
     assert_eq!(w.run(respond).await, Reply::Ok);
     w.wait("the node to run again", |s| task_node(s, &task).filter(|n| n.status == NodeStatus::Running)).await;
@@ -708,6 +715,7 @@ async fn orchestrator(w: &World, provider: &str, goal: &str) -> ThreadId {
             prompt: Some(goal.into()),
             attachments: Vec::new(),
             orchestrator: true,
+            bot_turn: None,
         })
         .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -846,7 +854,7 @@ async fn the_fake_orchestrator_delegates_through_the_server_and_sums_up_when_eve
     assert!(told.contains("## roll orchestration") && !told.contains("## You are"), "{told}");
 
     // Forking the orchestrator forks an orchestrator.
-    let Reply::Created { id } = w.run(Command::ThreadFork { thread: lead.clone(), at: None, worktree: false }).await else {
+    let Reply::Created { id } = w.run(Command::ThreadFork { thread: lead.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None }).await else {
         panic!("thread.fork")
     };
     assert!(w.state().await.thread(&ThreadId(id)).unwrap().orchestrator);
@@ -915,7 +923,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         prompt: "Split the work.".into(),
         thread: None,
         branch: if lead { String::new() } else { "bot/rev/a1b2c3".into() },
-        mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
         more_mcp: Vec::new(),
         isolated: true,
         pool: None,
@@ -925,6 +933,7 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         private_to: Some("own_ana".into()),
         // The relay's decision: the bot's own sandbox (a lead's here: none given).
         runtime_mode: (!lead).then_some(RuntimeMode::FullAccess),
+        turn: None,
     };
     let Reply::BotStarted { id, .. } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
     let bot = ThreadId(id);
@@ -959,4 +968,229 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit);
     let lead = claude.sessions().into_iter().last().unwrap();
     assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);
+}
+
+/// Lowering a thread's runtime mode lowers the agents it delegated to in the same step, a running
+/// one before its next tool call (roll lowers a bot's turn that read outside text; docs/code/bots.md,
+/// "Its own sandbox"): what the parent read reaches them through their tasks.
+#[tokio::test]
+async fn lowering_a_thread_lowers_the_agents_it_delegated_to() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    // A bot turn's thread (any other's new mode is for its next run, as it always was).
+    let parent = lead_of(&w, "codex", RuntimeMode::FullAccess, Some("btn_d")).await;
+    let mcp = Mcp::of(&codex.session(0).await).await;
+    let (_, child) = mcp.delegate(json!({ "task": "research the parser", "title": "Research" })).await;
+    let running = codex.session(1).await;
+    assert_eq!(running.config.runtime_mode, RuntimeMode::FullAccess, "it inherits its parent's mode");
+    w.wait_thread(&child, |t| t.status == ThreadStatus::Running).await;
+    let lower = Command::ThreadConfigure {
+        thread: parent.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: Some(RuntimeMode::AutoEdit),
+        interaction_mode: None,
+        bot_turn: None,
+    };
+    assert_eq!(w.run(lower).await, Reply::Ok);
+    let t = w.wait_thread(&child, |_| true).await;
+    assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit, "lowered in the same step");
+    // Its running turn's process ended, and it goes on in a session under the lower mode (its
+    // parent's does too).
+    codex.session(3).await;
+    assert!(running.calls().contains(&Call::Close));
+    let next = codex.sessions().into_iter().find(|s| s.config.resume.as_deref() == Some(running.native())).expect("the child's resumed session");
+    assert_eq!(next.config.runtime_mode, RuntimeMode::AutoEdit);
+}
+
+/// `bot.lower` (roll's, when a bot's turn read outside text; docs/code/bots.md, "Its own sandbox"):
+/// every thread of the turn, and the agents they delegated to, run in `auto_edit` before it answers
+/// Ok, a running one's process ended (none of these providers takes a mode mid-turn) and its run
+/// going on under the lower mode; a thread of another turn isn't touched. From then on the turn's
+/// new threads, forks and resumes start at `auto_edit`, and raising one is refused.
+#[tokio::test]
+async fn bot_lower_lowers_every_thread_of_the_turn_before_it_answers() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let create = |prompt: &str, turn: &str| Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some(prompt.into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some(turn.into()),
+    };
+    let made = |r: Reply| match r {
+        Reply::Created { id } => ThreadId(id),
+        r => panic!("{r:?}"),
+    };
+    let running = |t: &Thread| t.status == ThreadStatus::Running;
+    let lead = made(w.run(create("lead the work", "btn_1")).await);
+    w.wait_thread(&lead, running).await;
+    let lead_session = codex.session(0).await;
+    let (_, child) = Mcp::of(&lead_session).await.delegate(json!({ "task": "research the parser", "title": "Research" })).await;
+    let child_session = codex.session(1).await;
+    w.wait_thread(&child, running).await;
+    let done = made(w.run(create("a small thing", "btn_1")).await);
+    answer(&codex.session(2).await, "done");
+    w.wait_thread(&done, |t| t.active_run.is_none() && t.run_count == 1).await;
+    let other = made(w.run(create("another turn's", "btn_2")).await);
+    w.wait_thread(&other, running).await;
+    let other_session = codex.session(3).await;
+
+    assert_eq!(w.run(Command::BotLower { turn: "btn_1".into() }).await, Reply::Ok);
+    // Before it answered: each running thread's process ended, and every thread runs in auto_edit.
+    assert!(lead_session.calls().contains(&Call::Close) && child_session.calls().contains(&Call::Close));
+    let s = w.state().await;
+    for t in [&lead, &child, &done] {
+        assert_eq!(s.thread(t).unwrap().runtime_mode, RuntimeMode::AutoEdit, "{t}");
+    }
+    assert_eq!(s.thread(&other).unwrap().runtime_mode, RuntimeMode::FullAccess);
+    assert!(!other_session.calls().contains(&Call::Close));
+
+    // From now on: the turn's new thread, a fork of one of its threads, and raising one.
+    let later = made(w.run(create("later", "btn_1")).await);
+    assert_eq!(w.wait_thread(&later, running).await.runtime_mode, RuntimeMode::AutoEdit);
+    assert_eq!(codex.sessions().last().unwrap().config.runtime_mode, RuntimeMode::AutoEdit, "its session starts lowered");
+    let fork = made(w.run(Command::ThreadFork { thread: done.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None }).await);
+    assert_eq!(w.wait_thread(&fork, |_| true).await.runtime_mode, RuntimeMode::AutoEdit);
+    let raise = Command::ThreadConfigure {
+        thread: lead.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: Some(RuntimeMode::FullAccess),
+        interaction_mode: None,
+        bot_turn: None,
+    };
+    assert!(matches!(w.run(raise).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
+}
+
+/// A stop the provider couldn't confirm leaves the thread as it was, unresolved: `bot.lower` answers
+/// no Ok then, and the next one tries again until it holds (docs/code/bots.md, "Its own sandbox").
+#[tokio::test]
+async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("work".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_1".into()),
+    };
+    let Reply::Created { id } = w.run(create.clone()).await else { panic!() };
+    let thread = ThreadId(id);
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    let first = codex.session(0).await;
+    codex.fail_stops(1);
+    let lower = || Command::BotLower { turn: "btn_1".into() };
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "no Ok while its turn may still run");
+    assert!(!first.calls().contains(&Call::Close), "the session stays, unresolved");
+    assert_eq!(w.run(lower()).await, Reply::Ok);
+    assert!(first.calls().contains(&Call::Close));
+    let next = codex.session(1).await;
+    assert_eq!(next.config.runtime_mode, RuntimeMode::AutoEdit);
+
+    // A turn whose run ended, its session still live in full_access (an agent of it may still run
+    // there): it stops for certain too, and no Ok comes before its provider says it did.
+    let mut again = create;
+    if let Command::ThreadCreate { bot_turn, .. } = &mut again {
+        *bot_turn = Some("btn_2".into());
+    }
+    let Reply::Created { id } = w.run(again).await else { panic!() };
+    let quiet = ThreadId(id);
+    w.wait_thread(&quiet, |t| t.status == ThreadStatus::Running).await;
+    let live = codex.session(2).await;
+    live.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+    w.wait_thread(&quiet, |t| t.status != ThreadStatus::Running).await;
+    codex.fail_stops(1);
+    let lower = || Command::BotLower { turn: "btn_2".into() };
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "no Ok while a session of the turn hasn't stopped");
+    assert!(!live.calls().contains(&Call::Close), "the session stays, unresolved");
+    // Its session goes (the thread archived) without its stop confirmed: the provider itself is
+    // asked again, never a session made since, and no Ok comes before it answers.
+    codex.fail_stops(2);
+    assert_eq!(w.run(Command::ThreadArchive { thread: quiet.clone() }).await, Reply::Ok);
+    assert!(live.calls().contains(&Call::Close));
+    let made = codex.sessions().len();
+    assert!(matches!(w.run(lower()).await, Reply::Error(_)), "the provider hasn't said it stopped");
+    assert_eq!(w.run(lower()).await, Reply::Ok);
+    assert_eq!(codex.sessions().len(), made, "no session was made to ask");
+}
+
+/// An answer from someone who read outside text (`request.respond`'s `outside`, the relay's) into a
+/// bot turn's thread: this daemon lowers the turn first, as it knows the request's thread (never the
+/// relay's mirror), before the answer could reach it.
+#[tokio::test]
+async fn an_outside_answer_lowers_its_threads_turn_first() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("work".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_r".into()),
+    };
+    let Reply::Created { id } = w.run(create).await else { panic!() };
+    let thread = ThreadId(id);
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    let session = codex.session(0).await;
+    session.emit(ProviderEvent::Request {
+        id: "rpc-1".into(),
+        item: None,
+        body: RequestBody::Approval(Approval {
+            action: ApprovalAction::Command,
+            title: "Run `make deploy`".into(),
+            command: Some("make deploy".into()),
+            cwd: None,
+            files: Vec::new(),
+            reason: None,
+            tool: None,
+            input: Value::Null,
+            decisions: vec![Decision::Accept, Decision::Decline],
+        }),
+    });
+    let request = loop {
+        if let Some(r) = w.state().await.requests(&thread).pop() {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let respond = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None }, outside: true };
+    // Its session in full_access ends with the lowering, and the request with it: the answer never
+    // approves a command there.
+    assert!(matches!(w.run(respond).await, Reply::Error(ReplyError { code: ErrorCode::Conflict, .. })));
+    let t = w.wait_thread(&thread, |_| true).await;
+    assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit, "the turn was lowered before the answer");
+    assert!(session.calls().contains(&Call::Close));
 }

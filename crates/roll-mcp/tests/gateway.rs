@@ -309,6 +309,8 @@ struct Daemon {
     owner: Option<OwnerNode>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
+    /// roll code doesn't lower a bot's turn while it's set ([`Lowered`]).
+    hold: Arc<std::sync::atomic::AtomicBool>,
     _dir: tempfile::TempDir,
 }
 
@@ -341,6 +343,9 @@ impl Daemon {
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
         let people: Arc<People> = Default::default();
         let _ = access.people.set(people.clone());
+        // roll code, as rolld wires it: a bot's turn is lowered before it's served (at once here).
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        access.set_grant_events(Arc::new(Lowered(hold.clone())));
         // Projects, whose members reach the upstreams at home in them.
         let workspace = Arc::new(roll_workspace::Workspace::new(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap()).unwrap());
         workspace.set_people(Arc::new(Addresses(people.clone())));
@@ -384,7 +389,7 @@ impl Daemon {
         let products = if sets.is_empty() { Vec::new() } else { vec!["code".to_string()] };
         let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products, access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, sets);
-        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, access: kept, apps, owner, said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, access: kept, apps, owner, said: Default::default(), hold, _dir: dir }
     }
 
     async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
@@ -1940,6 +1945,12 @@ async fn a_persons_own_connection_is_theirs_and_their_own_bots_alone() {
     // Her own bot's turn, as her: her Linear's tools, called with her token.
     let connections = [id.clone()];
     let pal = d.turn("usr_ana", "bot_pal", &connections).await;
+    // Before her bot's turn is lowered, its list is roll's own tools: an upstream's (its words, in
+    // their descriptions) come once it is.
+    d.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = d.names(&pal).await;
+    assert!(before.iter().all(|n| !n.starts_with("linear__")), "{before:?}");
+    d.hold.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(d.names(&pal).await.contains(&"linear__list_issues".to_string()));
     let found = d.tool(&pal, "linear__list_issues").await;
     assert!(found["isError"] == false && said(&found).contains("\nthe issues of ana\n"), "{found}");
@@ -4023,4 +4034,26 @@ async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright
         assert_eq!(d.http(&own, Method::GET, &latest("tracker"), None).await.0, StatusCode::NOT_FOUND, "the operator's credential isn't {user}'s");
     }
     assert_eq!(d.http(OPERATOR, Method::GET, "/v1/access/approvals", None).await.1, json!([]));
+}
+
+/// roll code hearing of grants, lowering a bot's turn at once whenever it's asked to (unless it's
+/// told to hold, [`Daemon::hold`]).
+struct Lowered(Arc<std::sync::atomic::AtomicBool>);
+
+impl roll_access::turns::GrantEvents for Lowered {
+    fn lowering(&self) -> bool {
+        true
+    }
+    fn asked(&self, _: &roll_access::store::Approval) {}
+    fn created(&self, _: &str, _: &roll_access::turns::Made) {}
+    fn marked(&self, _: &str, _: bool, _: &str) {}
+    fn decided(&self, _: &roll_access::store::Approval) {}
+    fn before_outside(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let hold = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { !hold })
+    }
+    fn waits(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let hold = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { hold })
+    }
 }

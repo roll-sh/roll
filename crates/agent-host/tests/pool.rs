@@ -330,7 +330,7 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
         prompt: "Fix it.".into(),
         thread: None,
         branch: "bot/rev/pool".into(),
-        mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
         more_mcp: Vec::new(),
         isolated: true,
         pool: Some(pool),
@@ -339,6 +339,7 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
         agents: 1,
         private_to: None,
         runtime_mode: None,
+        turn: None,
     };
     // A box sealed for another home's client doesn't open here.
     let mut wrong = pool.clone();

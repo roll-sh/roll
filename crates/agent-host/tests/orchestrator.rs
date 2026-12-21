@@ -71,7 +71,7 @@ async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_c
     let thread = w.thread("codex", None, false).await;
     let note = Attachment { name: "README.md".into(), mime: "text/markdown".into(), data: STANDARD.encode("private notes\n"), text_offset: None };
     let binary = Attachment { name: "../../README.md".into(), mime: "application/octet-stream".into(), data: STANDARD.encode([0, 255, 7]), text_offset: None };
-    let send = |text: &str, attachments| Command::MessageSend { thread: thread.clone(), text: text.into(), attachments, mode: SendMode::Steer };
+    let send = |text: &str, attachments| Command::MessageSend { thread: thread.clone(), text: text.into(), attachments, mode: SendMode::Steer, bot_turn: None };
     let bad = Attachment { data: "%%%".into(), ..note.clone() };
     assert!(matches!(w.run(send("", vec![bad])).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
     assert!(matches!(w.run(send("", vec![note.clone()])).await, Reply::Created { .. }));
@@ -131,6 +131,7 @@ async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_c
         prompt: Some(" ".into()),
         attachments: vec![screenshot(0), screenshot(1)],
         orchestrator: false,
+        bot_turn: None,
     }).await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
     let session = fake.session(1).await;
@@ -324,11 +325,11 @@ async fn queued_messages_are_edited_reordered_and_sent_now() {
         let Reply::Created { id } = w.send(&thread, text, SendMode::Queue).await else { panic!() };
         ids.push(id);
     }
-    let edit = |message: &str, text: &str| Command::MessageEdit { thread: thread.clone(), message: message.into(), text: text.into(), attachments: None };
+    let edit = |message: &str, text: &str| Command::MessageEdit { thread: thread.clone(), message: message.into(), text: text.into(), attachments: None, bot_turn: None };
     assert_eq!(w.run(edit(&ids[0], "two, edited")).await, Reply::Ok);
     let empty = w.run(edit(&ids[0], "  ")).await;
     assert!(matches!(empty, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "{empty:?}");
-    let reorder = |message: &str, before: Option<&str>| Command::MessageReorder { thread: thread.clone(), message: message.into(), before: before.map(Into::into) };
+    let reorder = |message: &str, before: Option<&str>| Command::MessageReorder { thread: thread.clone(), message: message.into(), before: before.map(Into::into), bot_turn: None };
     assert_eq!(w.run(reorder(&ids[2], Some(&ids[0]))).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.queued.first().is_some_and(|m| m.text == "four")).await;
     assert_eq!(queued_texts(&t), ["four", "two, edited", "three"]);
@@ -339,7 +340,7 @@ async fn queued_messages_are_edited_reordered_and_sent_now() {
     assert!(matches!(unknown, Reply::Error(ReplyError { code: ErrorCode::NotFound, .. })), "{unknown:?}");
 
     // Send now, while the run goes: it steers the run and leaves the queue.
-    let promote = |message: &str| Command::MessagePromote { thread: thread.clone(), message: message.into() };
+    let promote = |message: &str| Command::MessagePromote { thread: thread.clone(), message: message.into(), bot_turn: None };
     assert_eq!(w.run(promote(&ids[1])).await, Reply::Ok);
     assert_eq!(session.wait_calls(|c| c.len() == 2).await[1], Call::Steer("three".into()));
     let t = w.wait_thread(&thread, |t| t.queued.len() == 2).await;
@@ -378,7 +379,7 @@ async fn compact_runs_as_a_compaction_and_steering_it_queues() {
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     // Steering a compaction queues the message instead; Send now refuses and keeps its place.
     let Reply::Created { id } = w.send(&thread, "then this", SendMode::Steer).await else { panic!("queued") };
-    let refused = w.run(Command::MessagePromote { thread: thread.clone(), message: id }).await;
+    let refused = w.run(Command::MessagePromote { thread: thread.clone(), message: id, bot_turn: None }).await;
     assert!(matches!(refused, Reply::Error(ReplyError { code: ErrorCode::Conflict, .. })), "{refused:?}");
     assert_eq!(w.wait_thread(&thread, |t| t.queued.len() == 1).await.queued[0].text, "then this");
 
@@ -495,6 +496,7 @@ async fn approvals_wait_and_are_answered_once() {
     let answer = |decision| Command::RequestRespond {
         request: request.id.clone(),
         response: Response::Decision { decision, message: None },
+        outside: false,
     };
     let refused = w.run(answer(Decision::AcceptForSession)).await;
     assert!(matches!(refused, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "{refused:?}");
@@ -530,6 +532,7 @@ async fn command_ids_are_idempotent() {
         prompt: Some("hi".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let (a, b) = tokio::join!(
         w.host.run("same".into(), "owner".into(), create.clone()),
@@ -641,6 +644,7 @@ async fn a_restart_interrupts_running_runs_and_resumes_the_native_thread() {
         text: "carry on".into(),
         attachments: Vec::new(),
         mode: SendMode::Queue,
+        bot_turn: None,
     })
     .await;
     assert!(matches!(reply, Reply::Created { .. }), "{reply:?}");
@@ -717,7 +721,7 @@ async fn a_request_pending_when_the_daemon_stops_is_answered_after_a_restart() {
     let fake2 = manual("codex", false);
     let host = open(&home, vec![fake2.clone()]).await;
     assert_eq!(check(&state(&host).await).id, request.id);
-    let answer = Command::RequestRespond { request: request.id.clone(), response: Response::Decision { decision: Decision::Accept, message: None } };
+    let answer = Command::RequestRespond { request: request.id.clone(), response: Response::Decision { decision: Decision::Accept, message: None }, outside: false };
     assert_eq!(run(&host, answer.clone()).await, Reply::Ok);
     let resumed = fake2.session(0).await;
     assert_eq!(resumed.config.resume.as_deref(), Some(session.native()));
@@ -790,7 +794,7 @@ async fn parked_questions_are_answered_as_a_message_and_cancel_ends_the_run() {
     let q = s.requests(&thread).pop().unwrap();
     assert_eq!(q.status, RequestStatus::Pending);
     let answers = [("color".to_string(), "Blue".to_string())].into();
-    assert_eq!(run(&host, Command::RequestRespond { request: q.id.clone(), response: Response::Answers { answers } }).await, Reply::Ok);
+    assert_eq!(run(&host, Command::RequestRespond { request: q.id.clone(), response: Response::Answers { answers }, outside: false }).await, Reply::Ok);
     let fresh = fake2.session(0).await;
     assert_eq!(fresh.config.resume, None);
     let said = sends(&fresh.wait_calls(|c| !sends(c).is_empty()).await);
@@ -798,7 +802,7 @@ async fn parked_questions_are_answered_as_a_message_and_cancel_ends_the_run() {
 
     // Cancel: the run ends, nothing is sent.
     let a = state(&host).await.requests(&other).pop().unwrap();
-    let cancel = Command::RequestRespond { request: a.id, response: Response::Decision { decision: Decision::Cancel, message: None } };
+    let cancel = Command::RequestRespond { request: a.id, response: Response::Decision { decision: Decision::Cancel, message: None }, outside: false };
     assert_eq!(run(&host, cancel).await, Reply::Ok);
     let s = state(&host).await;
     let t = s.thread(&other).unwrap();
@@ -915,6 +919,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
             prompt: Some("plan the refactor".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await
     else {
@@ -941,7 +946,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
     });
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Waiting).await;
     let request = w.state().await.requests(&thread).pop().unwrap();
-    let accept = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None } };
+    let accept = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None }, outside: false };
     assert_eq!(w.run(accept).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.interaction_mode == InteractionMode::Default).await;
     assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit);
@@ -949,7 +954,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
 
     // The next run reuses the session as is: it already left plan mode on its own.
-    w.run(Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue }).await;
+    w.run(Command::MessageSend { thread: thread.clone(), text: "go".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None }).await;
     let calls = session.wait_calls(|c| sends(c).len() == 2).await;
     assert!(!calls.iter().any(|c| matches!(c, Call::SetModes(..))), "{calls:?}");
     assert_eq!(fake.sessions().len(), 1);
@@ -976,6 +981,7 @@ async fn a_completed_plan_is_ready_until_the_next_run() {
             prompt: Some("plan the refactor".into()),
             attachments: Vec::new(),
             orchestrator: false,
+            bot_turn: None,
         })
         .await
     else {
@@ -994,7 +1000,7 @@ async fn a_completed_plan_is_ready_until_the_next_run() {
     assert!(t.plan_ready);
 
     // The next run (Refine, or Implement) retires it; a run without a plan doesn't bring it back.
-    w.run(Command::MessageSend { thread: thread.clone(), text: "shorter".into(), attachments: Vec::new(), mode: SendMode::Queue }).await;
+    w.run(Command::MessageSend { thread: thread.clone(), text: "shorter".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None }).await;
     let t = w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
     assert!(!t.plan_ready);
     session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
@@ -1222,6 +1228,7 @@ async fn a_checkout_an_agent_works_in_is_never_pulled_under_it() {
         prompt: Some("work".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     })
     .await
     {
@@ -1404,6 +1411,7 @@ async fn machine_settings_are_checked_stored_applied_and_reported_without_creden
         prompt: Some("go".into()),
         attachments: Vec::new(),
         orchestrator: false,
+        bot_turn: None,
     };
     let ids = |info: &MachineInfo| info.providers.iter().map(|p| p.id.0.clone()).collect::<Vec<_>>();
 

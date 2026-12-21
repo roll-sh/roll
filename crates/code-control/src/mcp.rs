@@ -183,6 +183,13 @@ pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
     scheme.eq_ignore_ascii_case("bearer").then(|| t.trim().to_string())
 }
 
+/// The request's token for the flow guard: [`bearer`]; with roll lowering bots' turns
+/// (`Code::full_access_enabled`), in whichever form it came ([`crate::credential`]), so no form of
+/// it is a way around a turn's barrier.
+pub(crate) fn token_of(code: &Code, h: &HeaderMap) -> Option<String> {
+    if code.full_access_enabled() { crate::credential(h) } else { bearer(h) }
+}
+
 fn token_key(h: &HeaderMap) -> String {
     bearer(h).map(|t| crate::hash_token(&t)).unwrap_or_default()
 }
@@ -576,6 +583,13 @@ const OPEN_WORLD: [&str; 11] = [
     "list_github_repos",
     "import_github_repo",
 ];
+
+/// roll code's tools a bot's turn calls before its turn is lowered (docs/code/bots.md, "Its own
+/// sandbox"; roll's platform's are `roll_access::catalog::TURN_TOOLS`): their answers are only
+/// roll's own words, and their routes run on the node the call came to, never a repo's, change's
+/// or bot's owner (a forward carries no tool's name, and the owner would hold it). Every other tool
+/// waits for the lowering (`bots::lower::before_serving`). `tests` checks both.
+pub const ROLLS_OWN_TOOLS: &[&str] = &["get_ai_review_pricing"];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
 /// makes on the way (a repo's default branch, `owner/repo#N`, a machine's or automation's name) is
@@ -1922,7 +1936,7 @@ struct Call<'a> {
 /// policy's `agents_ask` (`crate::mcp_policy`) for anyone but the operator.
 struct Held<'a> {
     code: &'a Code,
-    guard: Option<&'a crate::mcp_flow::Guard<'a>>,
+    guard: Option<&'a crate::mcp_flow::Guard>,
     agents_ask: bool,
 }
 
@@ -2211,7 +2225,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     }
     // The flow guard (crate::mcp_flow): the token's marks, read once; a request the call makes
     // that sends data out after what it read is refused, and the answer sets the marks it sets.
-    let bearer = bearer(headers);
+    let bearer = token_of(&m.code, headers);
     let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition)).transpose() {
         Ok(g) => g,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
@@ -2225,11 +2239,45 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, &m.code.config.web_url, name, args).await;
     let lockdown = conn.lockdown;
-    if let (Some(g), Some(b)) = (&guard, &bearer) {
+    if let (Some(g), Some(b)) = (&guard, &bearer)
+        && !m.code.full_access_enabled()
+    {
+        // As it always was: the marks written here, nothing held.
         match g.mark(b, args, &reads, &result, lockdown) {
             Ok(true) => m.maybe_prune(crate::db::now()),
             Ok(false) => {}
             Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
+        }
+    } else if let (Some(g), Some(b)) = (&guard, &bearer) {
+        let outside = g.brings_outside(&result, lockdown);
+        // The marks, in the database off the runtime. A bot's turn was lowered before this route ran
+        // (`bots::lower::before_serving`); an answer bringing outside text whose mark isn't in
+        // within the bound is held.
+        let (g2, b2, args2, result2) = (g.clone(), b.clone(), args.clone(), result.clone());
+        let work = async move {
+            match tokio::task::spawn_blocking(move || g2.mark(&b2, &args2, &reads, &result2, lockdown)).await {
+                Ok(Ok(true)) => {
+                    m.maybe_prune(crate::db::now());
+                    true
+                }
+                Ok(Ok(false)) => true,
+                Ok(Err(e)) => {
+                    tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written");
+                    false
+                }
+            }
+        };
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
+            work.await;
+            true
+        };
+        if !release {
+            let text = roll_auth::lockdown::HELD;
+            result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });
         }
     }
     // In lockdown, an outside record's text never reaches the model (roll_auth::lockdown, as
@@ -3248,6 +3296,37 @@ fn read_file_outcome(r: &Api, path: &str, rev: &str, args: &Value) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+
+    /// roll code's tools a bot's turn calls before it's lowered run where they're called (no
+    /// owner's route), and answer only roll's own words: every string in the answer is roll's.
+    #[test]
+    fn a_turns_tools_answer_in_rolls_words_where_they_are_called() {
+        for tool in super::ROLLS_OWN_TOOLS {
+            let routes: Vec<_> = super::ROUTES.iter().filter(|r| r.0 == *tool).collect();
+            assert!(!routes.is_empty(), "{tool} calls no route");
+            for (_, _, route) in routes {
+                let path = route.replace('{', "x").replace('}', "");
+                assert!(crate::cluster::classify(&path).is_none(), "{tool}'s {route} runs on an owner: a forward loses the tool's name");
+            }
+        }
+        // get_ai_review_pricing: roll's rates and its own notes, built from nothing a caller sent.
+        assert_eq!(super::ROLLS_OWN_TOOLS, &["get_ai_review_pricing"], "a new tool here needs its answer checked below");
+        let answer = code_review::pricing::pricing_view(&code_review::pricing::Rates::default());
+        let mut strings = Vec::new();
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        walk(&answer, &mut strings);
+        let rolls = ["USD", "pause", "byok_fallback", "standard_only", "Greptile Pro", "CodeRabbit Essentials", "a person never pays more than this per month for hosted standard reviews; agents pay per review"];
+        for s in strings {
+            assert!(rolls.contains(&s.as_str()), "get_ai_review_pricing answers {s:?}: is it roll's own words?");
+        }
+    }
     use super::*;
 
     #[test]

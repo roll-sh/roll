@@ -811,7 +811,9 @@ outside a turn manages nothing (403 `not_a_turn`).
 - **Receipts.** Each change is a row on the turn (`Turn.actions`, `bot_actions`: `{id, kind, target,
   text, at, undone_at, undoable}`, kinds `bot.created`, `self.updated`, `bot.updated`,
   `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`, `repo.created`
-  (§4.5), `profile.saved`, `profile.forgotten` (§7.9)) and an audit row naming the person and the bot
+  (§4.5), `profile.saved`, `profile.forgotten` (§7.9), `turn.lowered` ("Its own sandbox": the
+  turn read outside text and its threads in `full_access` dropped to `auto_edit`; not undoable),
+  `steer.held` and `home.moved` (the same section; not undoable)) and an audit row naming the person and the bot
   (none for the profile's: it's the person's, never the owner's record). `POST …/bots/{handle}/actions/{id}/undo` is the person's or
   the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
   once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
@@ -1879,7 +1881,7 @@ needs nothing set up.
 **An older home** (`bots/home_update.rs`; found 2026-12-19: @rollie's sandbox ran the 12-12 image's
 `roll`, took `bot.start`, dropped `more_mcp` and told its person the platform "didn't load"). A
 daemon names what it does in its hello's `features` (agent-proto `feature`: `bot.more_mcp`,
-`bot.runtime_mode`; docs/code/agents.md, "Features"), and an older one silently drops a field it
+`bot.runtime_mode`, `bot.lower`; docs/code/agents.md, "Features"), and an older one silently drops a field it
 doesn't know. So before `bot.start` the turn checks what it would use (the platform server; its
 own sandbox's `full_access`) against the home's last hello, and never sends it to a home that
 didn't name it:
@@ -2534,11 +2536,22 @@ Open before full access is turned on (#3086):
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 
-**Off for now (MCP gap review 18, item 1).** A turn's first thread kept `full_access` after the turn read outside text, so an injected command could run without asking. Until a running thread is lowered when its turn takes the `untrusted` mark, `agents::policy::BOT_FULL_ACCESS` is off and every bot thread, on its own sandbox too, runs in `auto_edit`. What follows describes the rule as it will be turned back on.
-
 **Its own sandbox.** A bot's own sandbox is disposable and its own (the user's request: "every
 permission by default so I don't have to grant and grant"), so a bot's trusted turn there never
-stops to ask before a command:
+stops to ask before a command, once it's on. **It's off on every deployment for now**
+(`Config::bots_full_access`, false; no flag sets it): a provider's commands run as the daemon's own
+user, so `agent.db`'s 0600 (the turn's token, endpoint keys) isn't isolation from them. It goes on
+in a change of its own once providers run as a user of their own. Until then every turn asks
+before commands, and every path is as it was before any of this: nothing below (the barrier and
+its lookups, cut answers and `details`, turn-owned threads and forks, the home's move, the
+registry's refusal, roll's words for a turn's failures) runs while it's off
+(`Code::full_access_enabled`, roll-access's `GrantEvents::lowering`); only tables, columns and
+indexes land. The daemon doesn't know the switch: what it does new (a lower mode reaching a
+running session and its agents, a steering restart on a mode change, a fork's cap, an answer's
+lowering) applies only to a thread carrying a bot turn's tag, which the relay sends (`bot.start`'s
+`turn`, `bot_turn`, a fork's `runtime_mode`, `request.respond`'s `outside`) only with it on; any
+other thread is as it always was, and the relay drops those fields from what a caller sends while
+it's off. What follows is what holds when it's on (the tests turn it on):
 - The turn's thread, and every thread it starts there (`thread.create` through the agents API,
   default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
   else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on
@@ -2551,17 +2564,107 @@ stops to ask before a command:
   read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
   run any command there, `curl` the bot's code or credentials out included, and the flow guard
   covers only roll's own calls.
-- **Reading outside text narrows later threads.** Once a trusted turn's token reads outside text
-  through roll (the flow guard's live `untrusted` mark, docs/mcp.md), every thread it makes after
-  that runs in `auto_edit`. The turn's own first thread keeps the mode it started with: it isn't
-  interrupted or lowered.
+- **A turn is lowered before it's served anything but roll's own words** (MCP gap review 18,
+  item 1: an issue's words ran a command with no ask in the thread that read them; and three
+  reviews found answers that carried outside text past a per-answer check). The daemon is the
+  truth of which threads are a turn's: `bot.start` carries the turn (`turn`), the relay stamps the
+  turn of the token on `thread.create`, `thread.fork`, `thread.configure` and `message.*`
+  (`bot_turn`, never the caller's to say), and an agent a thread delegates to and a fork of it
+  inherit it. Deny by default, by route, never by what an answer holds: at the two places every
+  request of a turn passes, whatever form its credential takes (a header's Bearer or Basic, git's
+  too: one reader, `code_control::credential`), rolld's gate for a turn's grant
+  (`roll_access::turns::SERVES_ROLLS_OWN`: roll's MCP server's own route) plus roll's MCP server
+  for its methods past the handshake and the tools' list, and roll code's routes for a turn's
+  token (`bots::lower::SERVES_ROLLS_OWN`: its report, and the agents' command route for
+  `thread.create`, `thread.fork`, `thread.configure`, `message.send` and `run.interrupt`, answered
+  with an id or Ok; a failure in roll's words, never the daemon's or a provider's), with the
+  tools whose answers are only roll's own words: making, changing, sizing, starting, stopping and
+  removing a turn's Redis and Postgres (`roll_access::catalog::TURN_TOOLS`, by name; roll code's
+  `mcp::ROLLS_OWN_TOOLS`), each answer's every field checked to be an id, a state, a number, a
+  time, an address or credential roll made, or a name the turn chose (or a Redis name, an
+  identifier) by roll-mcp's tests, which also read each answer's fields from its product's code
+  (a field it adds fails them until it's classified). Making, reading and deploying a service
+  (`apps_create_service`, `apps_get_service`, `apps_deploy`, `apps_get_deploy`,
+  `apps_wait_deploy`) go on too, their answers cut while the turn would wait
+  (`catalog::TURN_CUT`, field by field: ids, states, numbers, times, addresses roll made, service
+  and environment names; never a commit's message, what a build or the app printed, a repo or Git
+  URL someone chose, logs): the rest is one line of roll's, "details held until this turn asks
+  before commands; ask for them to see them", and asking (`details: true`) lowers the turn first.
+  The tests check every field of each answer's type in docs/apps/http-api.md is kept or named
+  withheld. Any other tool whose answer holds anyone else's text (a description, an issue, a log,
+  rows, a file, an upstream's answer) lowers the turn first.
+  The tools' list lists roll's own tools: an upstream's (their descriptions are its words) only
+  once the turn is lowered, which asking for them does. Any other request of a turn that may run threads
+  in `full_access` (`bot_turns.full_on`, written before `bot.start` or the command that could give
+  it, and only with full access on) first makes it hold outside text
+  for good (`bot_turns.untrusted`) and sends `bot.lower {turn}` to that machine, through the node
+  holding its link, all within five seconds (the database too). Only the daemon's Ok lets the
+  request run; a timeout, an error, no link, a node without roll code (nobody to ask) or anything
+  unknown refuses it, 409 `held`: "held: commands on your sandbox couldn't be made to ask first;
+  try again". A steer bringing words from a token that read outside text waits the same before
+  it's forwarded (the chat says it's held; marks that can't be read count as outside text). Once
+  Ok, roll asks no more (`bot_turns.lowered_at`) and the chat shows a receipt: "read outside text:
+  commands ask from now on". A turn's words, settings and forks go only to its own threads
+  (checked by the relay, and by the daemon under the thread's lock with the change), and, where it
+  may run in full access, only to a daemon that names `bot.lower` (an older one takes a turn's
+  threads as it always did otherwise). Words or an answer to a request from anyone whose token
+  read outside text (or whose marks can't be read), sent into a thread of a bot's turn (the
+  turn's, one it made or forked, or an agent of either: `bot_turn_threads`, kept as the mirror
+  sees each; one query), lower that turn first, whoever sends them; and a thread of a turn that
+  read outside text or was lowered is never raised past `auto_edit`, whoever asks, and a fork of
+  one is held to it. A bot's token never logs in to roll's registry (a login carries neither its
+  rights nor its turn's lowering). An allowlisted command's failure is in roll's words only while
+  its turn would wait. An answer to a request from such a token is marked (`request.respond`'s
+  `outside`), and the daemon lowers the request's thread's turn itself before it applies it, as it
+  knows the thread. Only a token's shape that can be a turn's (`rlc_…`) is looked up; git's
+  requests are admitted first. An error a tool answers marks a grant only when it can carry
+  someone else's words (a product's, an upstream's), never one roll made itself.
+- **The daemon lowers it** (`agent-host` `orchestrator/lower.rs`). `bot.lower` keeps the turn
+  lowered for good in `agent.db`, then lowers every thread of the turn and every agent of one to
+  `auto_edit` at most, and answers Ok only once each holds: in place where the provider takes a
+  mode in its running turn (Claude Code's `set_permission_mode`, acknowledged; an ACP agent only
+  once a recorded transcript shows it does, none yet), else the provider stops for certain (its
+  process ends; OpenCode's turn on its shared server is interrupted, every agent's too, each
+  interrupt answered, and seen quiet, a prompt sent but not started counting as running) and the
+  same run goes on in a new session under `auto_edit` (Codex and OpenCode take their policy per
+  turn, ACP agents may run a command in their own mode, Muse and Pi take modes at start). A stop
+  that can't be confirmed leaves the session as it was, unresolved (`unresolved_stop`, kept in
+  `agent.db` until the provider says it stopped): no Ok while any thread of the turn has one, and the next `bot.lower` tries
+  again. What a failed stop owes (OpenCode: its session and every agent's) is kept with it; once its
+  session is gone, the provider itself is asked about each (OpenCode's servers, by session: an
+  interrupt answered `interrupted: false`), never a session made since, whose state knows nothing
+  of the old turn; no session takes its place before the provider that ran it says so, and what
+  its turn used so far is counted before a new one starts. A session with no run on it (an agent of it may still run, OpenCode's on its shared
+  server) stops the same way. What it
+  compares is the live session's mode, never the stored one, so a replay checks again. From then
+  on any thread of the turn, or a thread once lowered whichever turn goes on in it, starts,
+  resumes and forks at `auto_edit` at most (every session start caps it), and raising one is
+  refused; a fork takes the stricter of its source's mode and the caller's most (`thread.fork`'s
+  `runtime_mode`, the relay's for an agent). roll's `full_access` decision is only an upper bound.
+- **Stated limit.** A daemon whose link is down keeps running until the link is back (every
+  request that would lower its turn is held meanwhile).
+- **Only a daemon that lowers a running thread** gets `full_access` (hello's `bot.lower`, with
+  `bot.runtime_mode`; "An older home"). On an older one the turn
+  starts in `auto_edit`, and its own sandbox moves to the current image first.
+- **What the agent fetches itself isn't seen.** Outside text the agent reads without roll (`curl`
+  in a shell, `gh`, a web fetch) sets no mark, so nothing lowers the turn: that stays a limit of
+  `full_access` on its own sandbox, and why only a turn whose words are its person's gets it.
 - roll decides it from its own records, never from what a daemon says
   (`agents::policy::full_access`: `bots::trusted_turn`, `mcp_flow::untrusted_now` and
   `bots::own_sandbox`, the one place the relay's commands route and the turn's `bot.start` both
-  ask): the caller is a bot's turn token; the turn is trusted and its token unmarked; the bot's
+  ask): the caller is a bot's turn token; the turn is trusted (it never read outside text) and its
+  token unmarked; the machine's daemon named `bot.lower`; the bot's
   `home` is
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
-  turn's home step: no route sets those ids); that sandbox is the bot's owner's, live, and is the
+  turn's home step: no route sets those ids; and `bot_sandboxes` records that its turn made it:
+  a sandbox someone else named `bot-<handle>` is never adopted, the bot's own gets a suffix. The
+  home step records it in the same write that stores the home, and the sandbox it's about to
+  make before it asks for it (`pending:<name>`), so a retry after a crash adopts that one rather
+  than making a second. A home sandbox from before roll
+  kept that record is never guessed at: the bot's next turn makes it a new sandbox of its own,
+  moves its home there and leaves the old one as it was, and its chat says once that it moved and
+  the old one can be deleted (`home.moved`); until then it runs in `auto_edit`); that sandbox is
+  the bot's owner's, live, and is the
   machine; and no other bot of the owner has the machine as its home. The bot's own
   `agent:<handle>` token outside a turn, and every other agent token, stay clamped.
 - `bot.start` carries the mode (`runtime_mode`; unset is `auto_edit`). The daemon applies it to a

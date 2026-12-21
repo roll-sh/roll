@@ -23,6 +23,8 @@ pub(crate) struct NewThread {
     pub worktree: bool,
     pub title: Option<String>,
     pub orchestrator: bool,
+    /// The roll bot's turn the thread is (`Private::bot_turn`).
+    pub bot_turn: Option<String>,
 }
 
 impl Host {
@@ -96,7 +98,7 @@ impl Host {
             inbox: Box::default(),
             private_to: None,
         };
-        self.store.put_thread_state(&id, &Private { auto_title, ..Private::default() })?;
+        self.store.put_thread_state(&id, &Private { auto_title, bot_turn: spec.bot_turn, ..Private::default() })?;
         let in_worktree = thread.worktree.is_some();
         self.put(vec![Entity::Thread(thread)])?;
         if in_worktree {
@@ -149,6 +151,8 @@ impl Host {
                 return Err(Fail::Conflict("the bot's thread is still running".into()));
             }
             rt.private.bot = Some(bot);
+            // This turn's from now on; a thread a lowered turn ran stays lowered (`hold_lowered`).
+            rt.private.bot_turn = spec.bot_turn;
             rt.thread.private_to = private_to;
             rt.thread.provider = spec.provider;
             rt.thread.model = spec.model;
@@ -230,7 +234,7 @@ impl Host {
             inbox: Box::default(),
             private_to: private_to.clone(),
         };
-        self.store.put_thread_state(&id, &Private { bot: Some(bot), ..Private::default() })?;
+        self.store.put_thread_state(&id, &Private { bot: Some(bot), bot_turn: spec.bot_turn, ..Private::default() })?;
         self.put(vec![Entity::Thread(thread)])?;
         if !lead {
             self.setup_worktree(&project.id, &id).await;
@@ -284,11 +288,13 @@ impl Host {
         options: Option<ModelOptions>,
         runtime_mode: Option<RuntimeMode>,
         interaction_mode: Option<InteractionMode>,
+        bot_turn: Option<&str>,
     ) -> Res<Reply> {
         if let Some(o) = &options {
             check_options(o).map_err(Fail::Invalid)?;
         }
         let mut rt = self.lock(thread).await?;
+        Self::own_turn(&rt.private, bot_turn)?;
         // Checked before anything changes: all of it or none.
         // An agent's words wait to run here (a steering restart, a queued message): they run at
         // `auto_edit` (agent_proto `feature::AGENT_CEILING`), so the mode isn't raised first.
@@ -334,6 +340,13 @@ impl Host {
         if let Some(options) = options {
             rt.thread.options = options;
         }
+        // A lower runtime mode reaches a run that's going on before its next tool call
+        // (`feature::THREAD_LOWERS_RUNNING`); anything else applies from the next run.
+        let lowered = runtime_mode.is_some_and(|m| super::tasks::runtime_rank(m) < super::tasks::runtime_rank(rt.thread.runtime_mode));
+        // A lowered bot turn's thread runs in auto_edit at most, whoever asks (`bot.lower`).
+        if runtime_mode.is_some_and(|m| super::tasks::runtime_rank(m) > super::tasks::runtime_rank(RuntimeMode::AutoEdit)) && self.is_lowered(&rt.private) {
+            return Err(Fail::Invalid("this thread's bot turn read outside text: it runs in auto_edit at most".into()));
+        }
         if let Some(mode) = runtime_mode {
             rt.thread.runtime_mode = mode;
         }
@@ -342,12 +355,53 @@ impl Host {
         }
         self.save_private(&rt)?;
         self.put_thread(&mut rt)?;
+        // Only a bot turn's thread (one the relay tagged, lowering turns): any other is as it always
+        // was, its new mode for its next run.
+        let tagged = rt.private.bot_turn.is_some() || rt.private.lowered;
+        if let Some(mode) = runtime_mode.filter(|_| tagged) {
+            // What the live session runs in decides, never the stored mode (a replay re-checks).
+            self.lower_running(&mut rt).await?;
+            drop(rt);
+            if lowered {
+                self.lower_descendants(thread, mode).await?;
+            }
+        }
         Ok(Reply::Ok)
     }
 
+    /// The agents `parent` delegated to, and theirs, take a runtime mode no wider than its new
+    /// `mode` in the same step, running ones before their next tool call: what a lowered thread
+    /// read reaches them through its tasks (roll lowers a bot's turn that read outside text).
+    async fn lower_descendants(&self, parent: &ThreadId, mode: RuntimeMode) -> Res<()> {
+        let mut todo = vec![parent.clone()];
+        // Each thread once, whatever the records say.
+        let mut seen = std::collections::HashSet::from([parent.clone()]);
+        while let Some(p) = todo.pop() {
+            for child in self.children_of(&p)? {
+                if !seen.insert(child.id.clone()) {
+                    continue;
+                }
+                todo.push(child.id.clone());
+                if super::tasks::runtime_rank(child.runtime_mode) <= super::tasks::runtime_rank(mode) {
+                    continue;
+                }
+                let mut rt = self.lock(&child.id).await?;
+                rt.thread.runtime_mode = mode;
+                self.save_private(&rt)?;
+                self.put_thread(&mut rt)?;
+                self.lower_running(&mut rt).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A fork: its source's turn (or `bot_turn`, the turn whose token forked it) and lowered state,
+    /// and the stricter of its source's runtime mode and `cap` (the caller's most).
     /// `agent_sender`: an agent asked, so the fork runs at `auto_edit` at most.
-    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, agent_sender: bool) -> Res<Reply> {
+    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, cap: Option<RuntimeMode>, bot_turn: Option<String>, agent_sender: bool) -> Res<Reply> {
         let mut src = self.lock(source).await?;
+        // A bot's turn forks only its own threads.
+        Self::own_turn(&src.private, bot_turn.as_deref())?;
         if !worktree {
             // The fork works in its parent's folder: a cleaned-up worktree comes back for it.
             self.ensure_worktree(&mut src).await?;
@@ -411,9 +465,17 @@ impl Host {
             model: s.model.clone(),
             effort: s.effort.clone(),
             options: s.options.clone(),
-            runtime_mode: match s.runtime_mode {
-                RuntimeMode::FullAccess if agent_sender => RuntimeMode::AutoEdit,
-                mode => mode,
+            // An agent's fork runs at `auto_edit` at most; and a bot turn's source caps it too (the
+            // relay sends a cap only lowering turns).
+            runtime_mode: {
+                let mode = match s.runtime_mode {
+                    RuntimeMode::FullAccess if agent_sender => RuntimeMode::AutoEdit,
+                    mode => mode,
+                };
+                match cap {
+                    Some(c) if (src.private.bot_turn.is_some() || src.private.lowered) && super::tasks::runtime_rank(c) < super::tasks::runtime_rank(mode) => c,
+                    _ => mode,
+                }
             },
             interaction_mode: s.interaction_mode,
             cwd: worktree.as_ref().map_or(s.cwd.clone(), |w| w.path.clone()),
@@ -451,7 +513,9 @@ impl Host {
         // Nothing is forked yet: the fork's first session forks the parent's native conversation
         // when it can, else hands the summary over (T3's lazy fork resolution).
         let transfer = (upto > 0).then(|| Transfer::Pending { provider: s.provider.0.clone(), upto });
-        self.store.put_thread_state(&id, &Private { preamble, transfer, ..Private::default() })?;
+        let bot_turn = bot_turn.or_else(|| src.private.bot_turn.clone());
+        let lowered = self.is_lowered(&src.private);
+        self.store.put_thread_state(&id, &Private { preamble, transfer, bot_turn, lowered, ..Private::default() })?;
         let (in_worktree, project) = (thread.worktree.is_some(), thread.project.clone());
         self.put(vec![Entity::Thread(thread)])?;
         drop(src);

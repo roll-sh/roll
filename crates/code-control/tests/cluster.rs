@@ -1539,3 +1539,46 @@ async fn an_owners_agents_follow_their_lease() {
     let (_, list) = net.req(q, "GET", "/v1/code/agents/acme/machines", None).await;
     assert_eq!(list[0]["online"], true, "{list}");
 }
+
+/// A bot's turn that read outside text (docs/code/bots.md, "Its own sandbox"), on a node without
+/// its machine's link: the answer waits while the node holding the link sends `bot.lower {turn}`
+/// as roll, and goes out only once the daemon answered Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_bots_lowering_reaches_its_daemon_from_any_node() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // Full access on (`Config::bots_full_access`; off on every deployment for now): roll lowers turns.
+    let net = net_with("lowering", 3, Arc::new(|c: &mut Config| c.bots_full_access = true)).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let m = net.ok(1, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" }))).await;
+    let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());
+    let owner = net.nodes[0].code.owner_or_404("acme").unwrap().id;
+    let o = net.owner(&format!("agents:{owner}")).expect("adding the machine took the lease");
+    let q = (o + 1) % 3;
+    let (mut ws, _) = agent_link(&net.nodes[q].url, &minted).await.expect("linked");
+    until("the link is on the holder", Duration::from_secs(10), || net.nodes[o].code.agents.online(&mid)).await;
+    // A turn that may run threads in full_access on the machine, and its grant on roll's platform.
+    let db = net.nodes[q].code.db.sql();
+    db.execute(
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, principal, attended, message, state, created_at, full_on) VALUES ('btn_1', 'bss_1', 1, 'k1', 'chat', 'own_x', 1, 'm', 'running', 1, ?)",
+        [mid.as_str()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO bot_platform_grants (grant_id, turn_id, session_id, bot_id, products, created_at) VALUES ('grt_1', 'btn_1', 'bss_1', 'bot_1', '[]', 1)", ()).unwrap();
+
+    let code = net.nodes[q].code.clone();
+    let answer = tokio::spawn(async move { code.platform_before_outside("grt_1").await });
+    match agent_recv(&mut ws).await {
+        Ok(agent_proto::RelayFrame::Command { id, command, by, .. }) => {
+            assert!(matches!(*command, agent_proto::Command::BotLower { ref turn } if turn == "btn_1"), "{command:?}");
+            assert_eq!(by, "roll");
+            assert!(!answer.is_finished(), "the answer waits for the daemon");
+            let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
+            ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(answer.await.unwrap(), "released once the daemon answered");
+    let row: (i64, bool) = db.query_row("SELECT untrusted, lowered_at IS NOT NULL FROM bot_turns WHERE id = 'btn_1'", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, (1, true), "it holds outside text, and roll asks no more");
+}

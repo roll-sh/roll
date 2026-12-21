@@ -22,6 +22,7 @@ pub(crate) mod goals;
 pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
+pub(crate) mod lower;
 pub(crate) mod manage;
 pub(crate) mod orgs;
 pub(crate) mod memory;
@@ -319,6 +320,21 @@ CREATE TABLE IF NOT EXISTS bot_schedules (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_at);
+-- The sandboxes a bot's turns made for it ("Its own sandbox"): only one of these is ever its home
+-- or its own, never one that merely has its name.
+CREATE TABLE IF NOT EXISTS bot_sandboxes (
+    sandbox_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_sandboxes_bot ON bot_sandboxes (bot_id);
+-- The threads a bot's turn made or forked on a machine (its daemon tags them too): the relay finds
+-- a thread's turn here (`bots::lower::turn_of_thread`), for messages and settings sent into it.
+CREATE INDEX IF NOT EXISTS bot_turns_thread ON bot_turns (thread_id);
+CREATE TABLE IF NOT EXISTS bot_turn_threads (
+    thread_id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL
+);
 "#;
 
 /// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
@@ -394,6 +410,10 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // The machine where the turn may run threads in full_access (`bots::lower`; "Its own
+    // sandbox"), written before any could; when its daemon lowered the turn after outside text.
+    ("bot_turns", "full_on", "TEXT"),
+    ("bot_turns", "lowered_at", "INTEGER"),
     // Routines that run unattended to the end (§5.12): the repo a routine's turns check out, its
     // standing approvals (`[Standing]`), and the routine a turn runs for (kept by its carry-ons).
     ("bot_schedules", "repo_id", "TEXT"),
@@ -594,6 +614,12 @@ pub(crate) fn trusted_turn(code: &Code, turn: &str) -> code_sql::Result<bool> {
 pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<bool> {
     let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
     let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
+    // One its turns made: a sandbox someone else made (a person's, with their secrets) never counts.
+    // (With full access on: until then, the home its turns use is as it always was.)
+    let ours = !code.full_access_enabled() || code.db.sql().query_row("SELECT 1 FROM bot_sandboxes WHERE sandbox_id = ? AND bot_id = ?", params![made, bot.id], |_| Ok(())).optional()?.is_some();
+    if !ours {
+        return Ok(false);
+    }
     let sandbox = crate::agents::sandbox::store::by_machine(code.db.sql(), &m.id)?;
     if m.revoked || m.owner_id != bot.owner_id || !sandbox.is_some_and(|s| s.id == made && s.owner_id == bot.owner_id) {
         return Ok(false);
@@ -803,3 +829,4 @@ pub(crate) fn parse_json(s: &str, default: Value) -> Value {
 pub(crate) fn json_list(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
+

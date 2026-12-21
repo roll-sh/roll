@@ -25,6 +25,19 @@ pub fn is_turn(created_by: &str) -> bool {
     created_by.starts_with(CREATED_BY)
 }
 
+/// The routes a bot's turn's grant reaches before roll code lowered its turn (docs/code/bots.md,
+/// "Its own sandbox"): only routes whose answer is roll's own words, never a customer's data or
+/// anyone's text. Every other route waits for the lowering ([`Access::before_outside`]). Only roll's
+/// MCP server's own route: it lets the handshake and the tools' list through and holds every other
+/// method itself (`Access::before_serving`), and what its tools call comes back through this gate.
+/// Nothing a turn makes on roll's platform: it answers with names the turn may have read.
+pub const SERVES_ROLLS_OWN: &[(&str, &str)] = &[("POST", "/v1/mcp")];
+
+/// Whether `method route` is one of [`SERVES_ROLLS_OWN`].
+pub fn serves_rolls_own(method: &str, route: &str) -> bool {
+    SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == method && *r == route)
+}
+
 /// What the flow guard holds of a turn's grant while it holds outside text, besides the policy's
 /// `flow_guard_acts`: every change, so words a turn just read never make, change, ship or remove
 /// anything without its person (an outsider's issue repointing staging's image and deploying it).
@@ -95,6 +108,27 @@ pub trait GrantEvents: Send + Sync + 'static {
     /// A person decided an approval, wherever they did (the approvals page, chat, the CLI): a card
     /// of it follows at once.
     fn decided(&self, approval: &store::Approval);
+    /// An answer bringing outside text is about to reach the grant's holder: whether it may now
+    /// (roll code holds it until a bot's turn's threads ask before a command, docs/code/bots.md
+    /// "Its own sandbox"). `false` withholds it. The one hook awaited on the request's path.
+    fn before_outside(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let _ = grant;
+        Box::pin(async { true })
+    }
+
+    /// Whether roll lowers bots' turns at all (roll code's full access is on): nothing below holds,
+    /// cuts or looks anything up for a turn's grant otherwise, and every path is as it always was.
+    fn lowering(&self) -> bool {
+        false
+    }
+
+    /// Whether outside text would wait for the grant's holder now (a bot's turn that may run
+    /// threads in `full_access` and wasn't lowered yet), without lowering it: roll's MCP server
+    /// cuts the answers of `catalog::TURN_CUT`'s tools then. Unknown is yes.
+    fn waits(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        let _ = grant;
+        Box::pin(async { true })
+    }
 }
 
 impl Access {
@@ -119,6 +153,66 @@ impl Access {
         if let Some(e) = self.grant_events.get() {
             e.decided(a);
         }
+    }
+
+    /// Whether an answer bringing outside text may reach `grant`'s holder now
+    /// ([`GrantEvents::before_outside`]). Off ([`Access::turn_lowering`]), or nobody listening: yes, as it always was (rolld always installs
+    /// a listener, one that says yes where no bot's turn can exist).
+    pub async fn before_outside(&self, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return true;
+        }
+        match self.grant_events.get() {
+            Some(e) => tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, e.before_outside(grant)).await.unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Whether roll lowers bots' turns at all ([`GrantEvents::lowering`]): nobody listening is no.
+    pub fn turn_lowering(&self) -> bool {
+        self.grant_events.get().is_some_and(|e| e.lowering())
+    }
+
+    /// Whether a grant's answers of `catalog::TURN_CUT`'s tools are cut now
+    /// ([`GrantEvents::waits`]): a bot's turn's grant whose turn would wait for its lowering. Not
+    /// a turn's: no. Anything unknown, nobody listening or no word in time: yes.
+    pub async fn turn_waits(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return false;
+        }
+        let (a, id) = (self.clone(), grant.to_string());
+        let decided = async {
+            match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {
+                Ok(Ok(false)) => false,
+                Ok(Ok(true)) => match self.grant_events.get() {
+                    Some(e) => e.waits(grant).await,
+                    None => true,
+                },
+                _ => true,
+            }
+        };
+        tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, decided).await.unwrap_or(true)
+    }
+
+    /// [`Access::before_outside`] for a grant known by id only (roll's MCP server): a turn's grant
+    /// waits for its lowering, any other goes on. A lookup that fails holds.
+    /// The lookup and the lowering share one bound ([`roll_auth::lockdown::HELD_WAIT`]).
+    pub async fn before_serving(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return true;
+        }
+        let (a, id) = (self.clone(), grant.to_string());
+        let decided = async {
+            match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {
+                Ok(Ok(false)) => true,
+                Ok(Ok(true)) => match self.grant_events.get() {
+                    Some(e) => e.before_outside(grant).await,
+                    None => false,
+                },
+                _ => false,
+            }
+        };
+        tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, decided).await.unwrap_or(false)
     }
 
     pub(crate) fn told_marked(&self, grant: &str, untrusted: bool, what: &str) {

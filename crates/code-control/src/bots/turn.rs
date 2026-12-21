@@ -1314,7 +1314,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // `full_access` is decided below, once the turn's `untrusted` is written; an attended chat on
     // its own sandbox may get it, and that's enough to bring the sandbox up to date for.
     let wants_full = t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
-    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full));
+    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full, code.full_access_enabled()));
     let mut outdated = None;
     if !lacking.is_empty() {
         let mut st = ctx.state().clone();
@@ -1334,7 +1334,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             }
         }
     }
-    let no_full = !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::BOT_RUNTIME_MODE));
+    let no_full = !super::home_update::takes_full_access(&m);
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
@@ -1470,7 +1470,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // before a command (docs/code/bots.md, "Its own sandbox"); anything else, auto_edit. After the
     // turn's `untrusted` is written above.
     // A home that can't take it (`no_full`) never gets it.
+    // A thread a lowered turn ran stays lowered on its daemon, whatever this says.
     let full_access = !no_full && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    if full_access {
+        // Before the thread can run so: outside text it reads waits for `bot.lower` (`bots::lower`).
+        super::lower::may_run_full(code, &t.id, &m.id).map_err(retry)?;
+    }
     let cmd = Command::BotStart {
         project,
         provider: ProviderId(bot.provider.clone()),
@@ -1480,7 +1485,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         prompt,
         thread: continuing.map(ThreadId),
         branch: branch.clone(),
-        mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
+        mcp: Box::new(BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) }),
         more_mcp,
         isolated: true,
         pool,
@@ -1497,6 +1502,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             (bot.personal() && bot.visibility != "public").then(|| bot.owner_id.clone())
         },
         runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
+        // The turn its threads are (`bot.lower` reaches them): sent only lowering turns.
+        turn: code.full_access_enabled().then(|| t.id.clone()),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),
@@ -1672,20 +1679,64 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             }
         }
         _ => {
-            if let Some(m) = h["machine"].as_str()
+            // Only a sandbox its own turns made is the bot's, never one that merely has its name (a
+            // person's, holding their secrets): "Its own sandbox".
+            // (With full access on; off, the bot's sandbox is the one named for it, as it always was.)
+            let on = code.full_access_enabled();
+            let rows: Vec<(String, i64)> = if on {
+                code.db.sql().query("SELECT sandbox_id, created_at FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(retry)?
+            } else {
+                Vec::new()
+            };
+            // A sandbox this bot's turn was about to make (written before it asked: `pending:<name>`)
+            // that an interrupted attempt made after all.
+            let pending: Vec<(String, i64)> = rows.iter().filter_map(|(id, at)| id.strip_prefix(PENDING).map(|n| (n.to_string(), *at))).collect();
+            let mine: Vec<String> = rows.into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(PENDING)).collect();
+            let ours = h["sandbox"].as_str().is_some_and(|s| mine.iter().any(|m| m == s));
+            // A home sandbox roll has no record of the bot making (from before roll kept one) moves
+            // only for full access: with it off (`Config::bots_full_access`), nothing about a live
+            // bot's home changes.
+            let moves = on && !ours && h["sandbox"].is_string();
+            if !moves
+                && let Some(m) = h["machine"].as_str()
                 && let Some(m) = machine(m)?
             {
                 return Ok(Some(m));
             }
+            // It moves: to a new sandbox of its own, the old one left as it is.
+            let old = h["sandbox"].as_str().filter(|_| moves).map(str::to_string);
             if code.sandboxes.backend.is_none() {
                 let text = format!("@{}'s home is a sandbox, and this server has none: {} can give it a machine as its home.", bot.handle, code.fixer(&bot.owner_id, false));
                 return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
             }
             let size = h["size"].as_str();
-            let name = format!("bot-{}", bot.handle);
+            let mut name = format!("bot-{}", bot.handle);
             let base = format!("/v1/code/agents/{}/sandboxes", ctx.owner().name);
             let list = ctx.api(Method::GET, &base, None).await;
-            let existing = list.body["sandboxes"].as_array().and_then(|l| l.iter().find(|s| s["name"] == name.as_str() && s["status"] != "deleting").cloned());
+            let live = |s: &&Value| s["status"] != "deleting";
+            let sandboxes: Vec<Value> = list.body["sandboxes"].as_array().cloned().unwrap_or_default();
+            let (existing, mut created) = if on {
+                match sandboxes.iter().filter(live).find(|s| s["id"].as_str().is_some_and(|id| mine.iter().any(|m| m == id))) {
+                    Some(s) => (Some(s.clone()), false),
+                    // One it was making when it was interrupted: its name, made since it said so.
+                    None => (sandboxes.iter().filter(live).find(|s| pending.iter().any(|(n, at)| s["name"] == n.as_str() && s["created_at"].as_i64().is_some_and(|c| c >= at * 1000))).cloned(), true),
+                }
+            } else {
+                // Off: the sandbox named for it, as it always was.
+                (sandboxes.iter().filter(live).find(|s| s["name"] == name.as_str()).cloned(), false)
+            };
+            let created_now = existing.is_none();
+            if on && existing.is_none() && sandboxes.iter().filter(live).any(|s| s["name"] == name.as_str()) {
+                name = format!("bot-{}-{}", bot.handle, t.id.chars().rev().take(6).collect::<String>());
+            }
+            if existing.is_none() && on {
+                // Written before it's asked for, so a retry after a crash finds it ours.
+                code.db
+                    .sql()
+                    .execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![format!("{PENDING}{name}"), bot.id, now()])
+                    .map_err(retry)?;
+            }
+            created |= created_now;
             let made = match existing {
                 Some(s) => s,
                 None => {
@@ -1702,11 +1753,48 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             };
             let (Some(sbx), Some(mid)) = (made["id"].as_str(), made["machine"].as_str()) else { return Err(StepOutcome::Retry("the sandbox route answered without an id".into())) };
             let stored = json!({ "kind": "sandbox", "size": size, "machine": mid, "sandbox": sbx });
-            code.db.sql().execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home]).map_err(retry)?;
+            // The home, that this turn made the sandbox (`bot_sandboxes`) and, when it moved there
+            // from one roll didn't record it made, the chat's word of it, in one write.
+            let old_name = old.as_ref().and_then(|o| sandboxes.iter().find(|s| s["id"] == o.as_str())).and_then(|s| s["name"].as_str()).map(str::to_string);
+            let said = code
+                .db
+                .sql()
+                .write(|c| -> code_sql::Result<Option<String>> {
+                    // With full access on, in the home's own write (it decides the bot's own sandbox).
+                    if created && on {
+                        c.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])?;
+                        c.execute(&format!("DELETE FROM bot_sandboxes WHERE bot_id = ? AND sandbox_id LIKE '{PENDING}%'"), [bot.id.as_str()])?;
+                    }
+                    if c.execute("UPDATE bots SET home = ? WHERE id = ? AND home = ?", params![stored.to_string(), bot.id, bot.home])? == 0 {
+                        return Ok(None);
+                    }
+                    match (&old, created) {
+                        (Some(o), true) => {
+                            let text = super::lower::moved_text(old_name.as_deref().unwrap_or(o));
+                            super::lower::note(c, &t.id, super::lower::MOVED, &text)
+                        }
+                        _ => Ok(None),
+                    }
+                })
+                .map_err(retry)?;
+            if let Some(session) = said {
+                code.push_bot_session(&session);
+            }
+            // Off: recorded after the home's write, and never in its way.
+            if created
+                && !on
+                && let Err(e) = code.db.sql().execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])
+            {
+                tracing::warn!(bot = %bot.id, error = %e, "recording the sandbox a bot's turn made");
+            }
             machine(mid)
         }
     }
 }
+
+/// What `bot_sandboxes` holds for a sandbox a turn is about to make, before it asks (its name after):
+/// a retry after a crash adopts the one it made ([`home`]).
+const PENDING: &str = "pending:";
 
 enum HomeProject {
     Ready(ProjectId),
@@ -1853,7 +1941,18 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         let steers: Vec<Value> = t.steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
         let mut sent = st["steered"].as_u64().unwrap_or(0) as usize;
         for (i, steer) in steers.iter().enumerate().skip(sent) {
-            let cmd = Command::MessageSend { thread: ThreadId(thread.clone()), text: steer["text"].as_str().unwrap_or_default().to_string(), attachments: vec![], mode: SendMode::Steer };
+            // Outside text waits for the turn's threads to ask first; held, it says so once and goes
+            // on later (docs/code/bots.md, "Its own sandbox").
+            if code.full_access_enabled() && steer["outside"] == true && !super::lower::before_outside(code, super::lower::Holder::Turn(t.id.clone())).await {
+                if st["held_steer"].as_u64() != Some(i as u64) {
+                    st["held_steer"] = json!(i);
+                    if let Err(e) = super::lower::steer_held(code, &t.id) {
+                        tracing::warn!(turn = %t.id, error = %e, "saying a steer was held");
+                    }
+                }
+                break;
+            }
+            let cmd = Command::MessageSend { thread: ThreadId(thread.clone()), text: steer["text"].as_str().unwrap_or_default().to_string(), attachments: vec![], mode: SendMode::Steer, bot_turn: None };
             match code.machine_command(m, format!("bot_{}_steer_{i}", t.id), "roll".into(), cmd, None).await {
                 Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => break,
                 Reply::Error(e) => tracing::info!(turn = %t.id, error = %e.message, "bots: a steer was refused"),

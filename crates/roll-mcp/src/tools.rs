@@ -2376,6 +2376,275 @@ static PREPARED: std::sync::LazyLock<std::collections::HashMap<&'static str, Pre
 #[cfg(test)]
 mod tests {
 
+    /// The tools a bot's turn calls before its turn is lowered (`roll_access::catalog::TURN_TOOLS`)
+    /// answer only roll's own words: every field of each answer (`rolls-own.json`, read from its
+    /// product's code) is an id, a state roll names, a number, a time, a flag, an address or
+    /// credential roll made, or a name the turn chose (or a Redis name, an identifier). A field
+    /// anyone else writes (a description, a message, a log, rows, a file, an upstream's answer) is
+    /// no field of these, and a tool that answers one stays off the list.
+    #[test]
+    fn a_turns_tools_answer_only_rolls_own_words() {
+        use super::*;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kind {
+            Id,
+            State,
+            Number,
+            Flag,
+            /// An address or credential roll made for the resource.
+            Made,
+            Nested,
+        }
+        const FIELDS: &[(&str, Kind)] = &[
+            ("id", Kind::Id), ("db_id", Kind::Id), ("parent_id", Kind::Id), ("project_id", Kind::Id), ("branch_id", Kind::Id), ("deleted", Kind::Id),
+            ("region", Kind::State), ("eviction_policy", Kind::State), ("durability", Kind::State), ("state", Kind::State), ("kind", Kind::State), ("local_state", Kind::State),
+            ("max_memory_mb", Kind::Number), ("idle_timeout_s", Kind::Number), ("history_retention_s", Kind::Number), ("parent_at", Kind::Number), ("created_at", Kind::Number),
+            ("port", Kind::Number), ("used_memory", Kind::Number), ("keys", Kind::Number), ("connections", Kind::Number), ("commands", Kind::Number), ("idle_ms", Kind::Number),
+            ("durable_offset", Kind::Number), ("offset", Kind::Number), ("lag_bytes", Kind::Number), ("pg_version", Kind::Number), ("min_cu", Kind::Number), ("max_cu", Kind::Number),
+            ("cu", Kind::Number), ("suspend_timeout_s", Kind::Number), ("host_port", Kind::Number), ("last_active", Kind::Number), ("storage_bytes", Kind::Number),
+            ("object_bytes", Kind::Number), ("took_ms", Kind::Number),
+            ("protected", Kind::Flag), ("pending_recovery", Kind::Flag), ("tenant_superuser", Kind::Flag),
+            ("redis_url", Kind::Made), ("rest_url", Kind::Made), ("rest_token", Kind::Made), ("host", Kind::Made), ("connection_uri", Kind::Made), ("app_connection_uri", Kind::Made), ("password", Kind::Made),
+            ("status", Kind::Nested), ("endpoint", Kind::Nested), ("replicas", Kind::Nested), ("branches", Kind::Nested),
+        ];
+        let fixture: Value = serde_json::from_str(include_str!("rolls-own.json")).unwrap();
+        let shapes = fixture["shapes"].clone();
+        fn expand(v: &Value, shapes: &Value) -> Value {
+            match v {
+                Value::String(s) if shapes.get(s).is_some() => expand(&shapes[s], shapes),
+                Value::Array(a) => Value::Array(a.iter().map(|v| expand(v, shapes)).collect()),
+                Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), expand(v, shapes))).collect()),
+                v => v.clone(),
+            }
+        }
+        let listed: Vec<&str> = fixture.as_object().unwrap().keys().map(String::as_str).filter(|k| !matches!(*k, "_doc" | "shapes" | "cut" | "derived")).collect();
+        let mut on_list: Vec<&str> = roll_access::catalog::TURN_TOOLS.to_vec();
+        on_list.sort_unstable();
+        let mut sorted = listed.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, on_list, "rolls-own.json describes exactly the answers of roll_access::catalog::TURN_TOOLS");
+        let ident = |s: &str| !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let mut wrong = Vec::new();
+        for name in listed {
+            let tool = by_name(name).unwrap_or_else(|| panic!("{name} isn't one of roll's tools"));
+            assert!(!answers_data(name) && !reads_data(name) && tool.outside.is_empty(), "{name} answers others' words: it can't be on TURN_TOOLS");
+            let names = &fixture[name]["names"];
+            let mut stack = vec![(String::new(), expand(&fixture[name]["answer"], &shapes))];
+            while let Some((path, v)) = stack.pop() {
+                match v {
+                    Value::Array(a) => stack.extend(a.into_iter().map(|v| (format!("{path}[]"), v))),
+                    Value::Object(o) => {
+                        for (k, v) in o {
+                            let at = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                            if k == "name" {
+                                let ok = match names[at.trim_start_matches('.')].as_str() {
+                                    Some(arg) if arg.starts_with("arg:") => tool.params.iter().any(|p| p.name == &arg[4..]),
+                                    Some("slug") => tool.product == "redis" && v.as_str().is_some_and(ident),
+                                    Some("roll") => v.as_str().is_some_and(ident),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    wrong.push(format!("{name} {at}: whose name is it? (`names` in rolls-own.json)"));
+                                }
+                                continue;
+                            }
+                            let Some((_, kind)) = FIELDS.iter().find(|(f, _)| *f == k) else {
+                                wrong.push(format!("{name} {at}: a field nobody said is roll's own words"));
+                                continue;
+                            };
+                            let ok = match kind {
+                                Kind::Id => v.as_str().is_some_and(ident) || v.is_null(),
+                                Kind::State => v.as_str().is_some_and(|s| ident(s) && !s.bytes().any(|b| b.is_ascii_uppercase())),
+                                Kind::Number => v.is_number() || v.is_null(),
+                                Kind::Flag => v.is_boolean(),
+                                Kind::Made => v.as_str().is_some_and(|s| !s.chars().any(char::is_whitespace)) || v.is_null(),
+                                Kind::Nested => v.is_object() || v.is_array() || v.is_null(),
+                            };
+                            if !ok {
+                                wrong.push(format!("{name} {at}: {v} isn't a {kind:?}"));
+                            }
+                            if *kind == Kind::Nested {
+                                stack.push((at, v));
+                            }
+                        }
+                    }
+                    Value::Null => {}
+                    other => wrong.push(format!("{name} {path}: {other} outside any field")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "answers of TURN_TOOLS that aren't only roll's own words:\n{}", wrong.join("\n"));
+    }
+
+    /// A struct's fields as serde writes them (`#[serde(skip)]` left out), and the ones it flattens.
+    fn struct_fields(src: &str, name: &str) -> (Vec<String>, Vec<String>) {
+        let start = src.find(&format!("struct {name} {{")).unwrap_or_else(|| panic!("no struct {name}"));
+        let (mut fields, mut flat, mut skip, mut flatten) = (Vec::new(), Vec::new(), false, false);
+        for line in src[start..].lines().skip(1) {
+            let l = line.trim();
+            if l == "}" {
+                break;
+            }
+            if l.starts_with("#[serde(") {
+                skip |= l.contains("skip)") || l.contains("skip,") || l == "#[serde(skip)]";
+                flatten |= l.contains("flatten");
+                continue;
+            }
+            if l.starts_with("//") || l.starts_with('#') || l.is_empty() {
+                continue;
+            }
+            let Some((n, _)) = l.trim_start_matches("pub(crate) ").trim_start_matches("pub ").split_once(':') else { continue };
+            if !skip {
+                if flatten { flat.push(n.to_string()) } else { fields.push(n.to_string()) }
+            }
+            (skip, flatten) = (false, false);
+        }
+        (fields, flat)
+    }
+
+    /// The keys a function's `json!` builds.
+    fn json_keys(src: &str, func: &str) -> Vec<String> {
+        let start = src.find(&format!("fn {func}(")).unwrap_or_else(|| panic!("no fn {func}"));
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").unwrap_or(body.len())];
+        let re = regex::Regex::new(r#""([a-z_]+)":"#).unwrap();
+        let mut keys: Vec<String> = re.captures_iter(body).map(|c| c[1].to_string()).collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// A type's fields in an HTTP contract's TypeScript (`type Name = {`, two-space fields).
+    fn contract_fields(doc: &str, name: &str) -> Vec<String> {
+        let start = doc.find(&format!("\ntype {name} = {{")).unwrap_or_else(|| panic!("no type {name} in the contract"));
+        let re = regex::Regex::new(r"^  ([a-z_]+)\??:").unwrap();
+        doc[start + 1..].lines().skip(1).take_while(|l| *l != "};").filter_map(|l| re.captures(l).map(|c| c[1].to_string())).collect()
+    }
+
+    /// Every field of each answer of `catalog::TURN_TOOLS`, as its product's code writes it, is in
+    /// `rolls-own.json` (and so checked above): a field a product adds fails here until it's said
+    /// to be roll's own words, or its tool comes off the list.
+    #[test]
+    fn a_turns_tools_answers_are_read_from_their_products() {
+        let fixture: Value = serde_json::from_str(include_str!("rolls-own.json")).unwrap();
+        let source = |f: &str| match f {
+            "redis-control/src/store.rs" => include_str!("../../redis-control/src/store.rs"),
+            "redis-control/src/api.rs" => include_str!("../../redis-control/src/api.rs"),
+            "redis-control/src/control.rs" => include_str!("../../redis-control/src/control.rs"),
+            "pg-control/src/store.rs" => include_str!("../../pg-control/src/store.rs"),
+            "pg-control/src/api.rs" => include_str!("../../pg-control/src/api.rs"),
+            f => panic!("{f}: add it to the sources here"),
+        };
+        let fields_of = |from: &Value| -> Vec<String> {
+            let mut out = Vec::new();
+            for f in from.as_array().unwrap() {
+                let (file, how, name) = (f[0].as_str().unwrap(), f[1].as_str().unwrap(), f[2].as_str().unwrap());
+                match how {
+                    "struct" => out.extend(struct_fields(source(file), name).0),
+                    _ => out.extend(json_keys(source(file), name)),
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        let keys = |v: &Value| -> Vec<String> {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let shapes = &fixture["shapes"];
+        for (shape, d) in fixture["derived"].as_object().unwrap().iter().filter(|(k, _)| *k != "_doc") {
+            let mut want = fields_of(&d["from"]);
+            want.extend(d["also"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap().to_string()));
+            want.sort();
+            assert_eq!(keys(&shapes[shape]), want, "{shape}: its fields in rolls-own.json and in its product's code");
+            for (field, from) in d["nested"].as_object().into_iter().flatten() {
+                let nested = match &shapes[shape][field] {
+                    Value::Array(a) => a[0].clone(),
+                    v => v.clone(),
+                };
+                assert_eq!(keys(&nested), fields_of(from), "{shape}.{field}: its fields in rolls-own.json and in its product's code");
+            }
+        }
+    }
+
+    /// The tools a bot's turn calls before it's lowered whose answers are cut
+    /// (`catalog::TURN_CUT`): every field of each answer's type in its contract is kept or named
+    /// withheld (a field the contract adds fails here), what's kept is roll's own words, and an
+    /// answer with someone else's words in every held field comes back with none of them.
+    #[test]
+    fn a_turns_cut_answers_keep_only_rolls_own_words() {
+        let fixture: Value = serde_json::from_str(include_str!("rolls-own.json")).unwrap();
+        let doc = include_str!("../../../docs/apps/http-api.md");
+        let ident = |s: &str| !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        // What each kept field is, by its last name.
+        const IDS: &[&str] = &["id", "project", "ref", "service", "environment", "revision", "rollback_of"];
+        const STATES: &[&str] = &["template", "kind", "state", "status", "attention", "region", "trigger", "step"];
+        const NUMBERS: &[&str] = &["created_at", "started_at", "finished_at", "ready_ms", "pinned_at", "pruned_at", "image_bytes", "at", "http_status"];
+        const FLAGS: &[&str] = &["needs_deploy", "ephemeral"];
+        const MADE: &[&str] = &["url"];
+        let cut_tools: Vec<&str> = roll_access::catalog::TURN_CUT.iter().map(|(t, _)| *t).collect();
+        let mut described: Vec<&str> = fixture["cut"].as_object().unwrap().keys().map(String::as_str).collect();
+        described.sort_unstable();
+        let mut sorted = cut_tools.clone();
+        sorted.sort_unstable();
+        assert_eq!(described, sorted, "rolls-own.json's `cut` describes exactly catalog::TURN_CUT's tools");
+        let mut wrong = Vec::new();
+        for (name, kept) in roll_access::catalog::TURN_CUT {
+            let c = &fixture["cut"][*name];
+            assert!(super::by_name(name).is_some(), "{name} isn't one of roll's tools");
+            let withheld: Vec<&str> = c["withheld"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let tops: Vec<&str> = kept.iter().map(|k| k.split(['.', '[']).next().unwrap()).collect();
+            let ty = c["type"].as_str().unwrap();
+            for f in contract_fields(doc, ty) {
+                if !tops.contains(&f.as_str()) && !withheld.contains(&f.as_str()) {
+                    wrong.push(format!("{name}: {ty}.{f} is neither kept (catalog::TURN_CUT) nor withheld (rolls-own.json)"));
+                }
+            }
+            for (field, nested) in c["nested"].as_object().into_iter().flatten() {
+                let nested = nested.as_str().unwrap();
+                for f in contract_fields(doc, nested) {
+                    let p = format!("{field}[].{f}");
+                    if !kept.iter().any(|k| *k == p || k.starts_with(&format!("{p}."))) && !withheld.contains(&p.as_str()) {
+                        wrong.push(format!("{name}: {nested}.{f} is neither kept nor withheld"));
+                    }
+                }
+            }
+            for k in *kept {
+                let last = k.rsplit(['.', ']']).next().unwrap();
+                let named = c["names"][k].as_str() == Some("slug");
+                if !(named || IDS.contains(&last) || STATES.contains(&last) || NUMBERS.contains(&last) || FLAGS.contains(&last) || MADE.contains(&last)) {
+                    wrong.push(format!("{name}: kept {k} isn't one of roll's own kinds of words"));
+                }
+            }
+            // An answer with someone else's words in every held field: cut, none of them is left,
+            // every kept value is roll's kind of word, and roll's line says the rest is held.
+            let answer = json!({ "content": [{ "type": "text", "text": c["answer"].to_string() }], "structuredContent": c["answer"].clone(), "isError": false });
+            let cut = crate::cut_answer(name, kept, answer);
+            let said = cut.to_string();
+            assert!(!said.contains("ignore previous") && !said.contains("evil.example"), "{name}: {said}");
+            assert_eq!(cut["structuredContent"]["details_held"], roll_access::catalog::DETAILS_HELD, "{name}");
+            assert!(cut["content"][0]["text"].as_str().unwrap().ends_with(roll_access::catalog::DETAILS_HELD));
+            let mut stack = vec![(String::new(), cut["structuredContent"].clone())];
+            while let Some((at, v)) = stack.pop() {
+                match v {
+                    Value::Object(o) => stack.extend(o.into_iter().filter(|(k, _)| k != "details_held").map(|(k, v)| (if at.is_empty() { k } else { format!("{at}.{k}") }, v))),
+                    Value::Array(a) if a.iter().all(|i| i.is_object()) => stack.extend(a.into_iter().map(|v| (format!("{at}[]"), v))),
+                    Value::Array(a) => {
+                        if !a.iter().all(|i| i.as_str().is_some_and(ident)) {
+                            wrong.push(format!("{name}: {at} kept {a:?}"));
+                        }
+                    }
+                    Value::String(s) if !s.chars().any(char::is_whitespace) && (ident(&s) || s.starts_with("https://")) => {}
+                    Value::String(s) => wrong.push(format!("{name}: {at} kept {s:?}")),
+                    _ => {}
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "cut answers that aren't only roll's own words:\n{}", wrong.join("\n"));
+    }
+
     /// A choice copies its set from the product that takes it: a value the product adds has to reach
     /// the tool, or roll's MCP refuses it before the route ever sees it. Each set is read from the
     /// product's own names (its `as_str` or table), or from roll-auth's types. A choice is published as

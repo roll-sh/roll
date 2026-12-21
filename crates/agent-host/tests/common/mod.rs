@@ -99,6 +99,7 @@ impl World {
                 prompt: prompt.map(String::from),
                 attachments: Vec::new(),
                 orchestrator: false,
+                bot_turn: None,
             })
             .await;
         let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -106,7 +107,7 @@ impl World {
     }
 
     pub async fn send(&self, thread: &ThreadId, text: &str, mode: SendMode) -> Reply {
-        self.run(Command::MessageSend { thread: thread.clone(), text: text.into(), attachments: Vec::new(), mode }).await
+        self.run(Command::MessageSend { thread: thread.clone(), text: text.into(), attachments: Vec::new(), mode, bot_turn: None }).await
     }
 
     pub async fn state(&self) -> Records {
