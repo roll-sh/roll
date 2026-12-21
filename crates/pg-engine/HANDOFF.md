@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Native index records after REINDEX and TRUNCATE (cand/a367-12, 2026-12-21)
+
+Native builds write directly to the store. A later DDL commit hid those writes with
+its old-file or whole-table range deletion. Evicting the graph after REINDEX on
+34619aade4 returned 0 of 10 HNSW neighbours. IVFFlat raised XX000 and Bloom lost
+its data pages. Reindex affected indexes on the fixed build to restore missing records.
+REINDEX builds once in the new file and ends the old range before that file.
+TRUNCATE and rewrites separate heap, TOAST and built-in index ranges. DROP keeps
+the full range. An older whole-table marker forces individual heap deletes until
+it retires, since narrowing that marker could expose deleted records on restart.
+Checked eviction and reopen probes passed for all three plus GIN, GiST and BRIN
+across 11 cases including concurrent rebuild, refill, repeated DDL and rollback.
+Checked HNSW, IVFFlat, drop_storage, big_tables, golden and wire suites passed.
+
 ## Packed B-tree appends and inline insert entries (cand/a367-11, 2026-12-21)
 
 A live single-TID append of the same encoded width keeps a plain leaf
