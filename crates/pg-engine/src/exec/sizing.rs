@@ -6457,32 +6457,26 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
 }
 
 /// A table's models, taken out while its rows are re-keyed in place.
+#[derive(Default)]
 pub struct Detached {
     heap: Option<Heap>,
     btrees: Vec<(u32, Btree)>,
     toast: Option<Toast>,
 }
 
-impl Detached {
-    /// Only a modelled heap uses the old-to-new key map in `reattach`.
-    pub(crate) fn needs_rekey(&self) -> bool {
-        self.heap.is_some()
-    }
+/// Only a modelled heap uses the old-to-new key map in `reattach`.
+pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
+    db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+}
 
-    /// Locks outlive rollback. A modelled heap records a lock by key and
-    /// TID without xmin, so neither the original nor the replacement may
-    /// be modelled. Check both the estimate and the committed records,
-    /// including those from before the heap outgrew its model. A cold
-    /// table may have no estimate yet. The transaction checks pending locks.
-    pub(crate) fn can_reuse_rowids(&self, oid: u32, rows: usize, db: &Database) -> bool {
-        if self.heap.is_some() || rows <= max_versions()
-            || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
-        {
-            return false;
-        }
-        let (a, b) = crate::txn::multixact::xmax_range(oid);
-        db.store.scan(&a, &b, db.store.visible_ts()).next().is_none()
-    }
+/// Move the old models only after the new rows have passed validation.
+/// The old layout must survive errors because only the deletion markers roll back.
+pub(crate) fn rekey_rewrite(old: &Table, new: &Table, keys: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) {
+    let db = &ctx.sess.db;
+    let saved = keys.map(|_| detach(old, db)).unwrap_or_default();
+    truncated(old, db);
+    indexes_emptied(old, ctx);
+    reattach(new, saved, keys.unwrap_or_default(), db);
 }
 
 /// Take a table's models out (its rows are about to be stored under new keys).
