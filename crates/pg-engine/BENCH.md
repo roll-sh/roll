@@ -35364,6 +35364,31 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Compact stored sort keys and integer datums (cand/a364-19, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| count(DISTINCT k) | 0.4904 / 0.3414 / 0.3414 / 0.4904 | 0.4904 | 0.3414 | -30.39% |
+| count and sum(DISTINCT k) | 0.5293 / 0.3803 / 0.3803 / 0.5293 | 0.5293 | 0.3803 | -28.15% |
+| count(DISTINCT g), 1k keys | 0.4879 / 0.3410 / 0.3410 / 0.4879 | 0.4879 | 0.3410 | -30.11% |
+| Sort by k, visible ties | 0.4592 / 0.3760 / 0.3760 / 0.4592 | 0.4592 | 0.3760 | -18.12% |
+| Sort by x and id, wide keys | 0.5040 / 0.5011 / 0.5011 / 0.5039 | 0.5040 | 0.5011 | -0.56% |
+
+| count(DISTINCT k) | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 0.4904 | 0.1917 | 60.0 | 59.9 | 78.4 | 113.0 |
+| Candidate | 0.3414 | 0.1420 | 44.8 | 44.1 | 70.3 | 105.0 |
+| Earlier PostgreSQL 18.6 | 0.3796 | 0.1794 | 52.6 | 50.5 | 146.2 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `1a048f27ea` and `a8a9fb8cb9`, replayed unchanged as `88f2e93979` on `36e64681ac` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup, 10 ms memory sampling, maximum peak by arm. Earlier PostgreSQL and a364-18 sampled every 200 ms. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.44, earlier PostgreSQL 0.33 |
+| Results | 100,000 distinct keys as in PostgreSQL 18.6. Controls matched base. |
+| Controls | Wide-key sort wall time 54.8 to 54.9 ms, sampled peak 62.3 to 65.0 MiB. All five cells ran in order on each server, so VmHWM is cumulative. |
+
 ## Presorted DISTINCT aggregates (cand/a364-18, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
