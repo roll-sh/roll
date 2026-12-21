@@ -35364,6 +35364,37 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Large OFFSET sorts (cand/a364-20, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| ORDER BY s | 1.1599 / 0.4987 / 0.4994 / 1.1599 | 1.1599 | 0.4991 | -56.97% |
+| ORDER BY x, id | 0.8417 / 0.5102 / 0.5106 / 0.8435 | 0.8426 | 0.5104 | -39.43% |
+| Top 100 | 0.3797 / 0.3796 / 0.3798 / 0.3797 | 0.3797 | 0.3797 | +0.02% |
+| ORDER BY k, visible ties | 0.7224 / 0.3858 / 0.3860 / 0.7224 | 0.7224 | 0.3859 | -46.58% |
+| ORDER BY k, no LIMIT | 0.3757 / 0.3820 / 0.3822 / 0.3757 | 0.3757 | 0.3821 | +1.71% |
+| count(DISTINCT k) | 0.3415 / 0.3429 / 0.3428 / 0.3415 | 0.3415 | 0.3428 | +0.38% |
+| Text with common prefix | 1.0760 / 0.7045 / 0.7037 / 1.0760 | 1.0760 | 0.7041 | -34.56% |
+
+| OFFSET 199990 LIMIT 10 | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Text base | 1.1599 | 0.8213 | 224.0 | 223.8 | 115.8 | 149.9 |
+| Text candidate | 0.4991 | 0.2299 | 74.0 | 73.9 | 84.6 | 120.5 |
+| Text earlier PostgreSQL 18.6 | 0.8677 | 0.5720 | 154.6 | 152.8 | 159.6 | — |
+| Float base | 0.8426 | 0.3629 | 98.6 | 98.2 | 97.9 | 149.9 |
+| Float candidate | 0.5104 | 0.1885 | 55.6 | 55.3 | 74.5 | 120.5 |
+| Float earlier PostgreSQL 18.6 | 0.5969 | 0.3376 | 96.3 | 94.2 | 146.2 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `a8a9fb8cb9` and `667c962fd3`, replayed unchanged through `f4e218a552` on cand/a364-19 (`df8e92d3ec`) |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Text ran first, so float VmHWM includes text. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.45, earlier PostgreSQL 0.33 |
+| Results | Both slices matched PostgreSQL 18.6. Disk usage 7248 kB text and 5104 kB float as in 18.6. Controls matched base. |
+| Controls | Unbounded integer sort 0.1434 to 0.1424 G cycles, wall 42.6 to 42.4 ms. count(DISTINCT k) 0.1469 to 0.1430 G cycles, wall 46.2 to 44.2 ms. |
+
 ## Compact stored sort keys and integer datums (cand/a364-19, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |

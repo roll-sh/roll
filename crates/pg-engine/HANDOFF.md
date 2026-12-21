@@ -46986,6 +46986,20 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Large OFFSET sorts** (cand/a364-20, 2026-12-21).
+When the SortTuple array alone cannot fit LIMIT + OFFSET, a plain scan
+can feed the full sort from its first row. Keep the bounded tuple charges.
+Placed updates on estimated heaps retain serial heap order for ties.
+A single bytewise text or varchar column can stay encoded. Compare the
+first eight bytes, then the whole string on collisions. No change to
+temp records or merging. Mutants broke prefix ties and run boundaries.
+Plain and checked unit, parallel_scan and query_spill tests passed,
+as did all three plain goldens. See BENCH for the plain dist pair.
+At 200k rows, text fell from 1.1599 to 0.4991 G instructions and float
+from 0.8426 to 0.5104 G (18.6 took 0.8677 and 0.5969). Unbounded integer
+sort rose 1.71% in instructions with cycles and wall time slightly lower.
+No change dropped. Next are top-N and the index range scan.
+
 **Compact stored sort keys and integer datums** (cand/a364-19, 2026-12-21).
 Sort a 40-bit key and 24-bit row position together in one word. Wider
 keys and longer runs keep the general sort. Equal keys with different
