@@ -627,7 +627,11 @@ async fn tools_map_onto_their_routes() {
     // Write tools, checked against what the routes then show.
     let w = c.tool("create_work", json!({ "repo": repo, "title": "Add d", "body": "please", "labels": ["feat"], "priority": 2 })).await;
     let wid = w["id"].as_str().unwrap().to_string();
-    assert_eq!(a.ok("GET", &format!("/v1/code/work/{wid}"), None).await, w);
+    // The tool's answer is the route's, with the dashboard's page of it (`web_url`, the tool's).
+    let mut seen = w.clone();
+    let page = seen.as_object_mut().unwrap().remove("web_url");
+    assert_eq!(a.ok("GET", &format!("/v1/code/work/{wid}"), None).await, seen);
+    assert!(page.as_ref().and_then(|p| p.as_str()).is_some_and(|p| p.ends_with("/acme/api/work/1")), "{page:?}");
     // A release as its route makes it, listed as its route lists it.
     let rel = c.tool("create_release", json!({ "repo": repo, "tag": "v1.0.0", "body": "notes" })).await;
     assert_eq!((rel["tag"].as_str(), rel["body"].as_str()), (Some("v1.0.0"), Some("notes")), "{rel}");
@@ -694,9 +698,17 @@ async fn tools_map_onto_their_routes() {
     assert!(c.tool("claim_work", json!({ "repo": repo, "agent": "bot", "labels": ["feat"] })).await["work"].is_null(), "nothing left with that label");
 
     // Read tools: the same JSON as their routes.
+    // A tool's answer is its route's, with the dashboard's page of what it is (`web_url`, the
+    // tool's own: a change, a work item, a repo).
+    let sans_page = |mut v: Value| {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("web_url");
+        }
+        v
+    };
     let same = |tool: Value, route: Value| {
         let route = if route.is_array() { json!({ "items": route }) } else { route };
-        assert_eq!(tool, route);
+        assert_eq!(sans_page(tool), route);
     };
     same(
         c.tool("search_code", json!({ "repo": repo, "query": "fn [a-c]", "regex": true, "case_sensitive": true, "path": "src/**", "limit": 2 })).await,
@@ -717,7 +729,7 @@ async fn tools_map_onto_their_routes() {
     same(c.tool("get_changeset", json!({ "repo": repo, "id": cs2 })).await, a.ok("GET", &format!("{p}/changesets/{cs2}"), None).await);
     same(c.tool("compare", json!({ "repo": repo, "base": cs1, "head": cs2 })).await, a.ok("GET", &format!("{p}/compare/{cs1}...{cs2}"), None).await);
     let gc = c.tool("get_change", json!({ "change": id })).await;
-    assert_eq!(gc["change"], a.ok("GET", &format!("/v1/code/changes/{id}"), None).await);
+    assert_eq!(sans_page(gc["change"].clone()), a.ok("GET", &format!("/v1/code/changes/{id}"), None).await);
     assert_eq!(gc["review_status"], a.ok("GET", &format!("/v1/code/changes/{id}/review-status"), None).await);
     assert_eq!(gc["threads"], a.ok("GET", &format!("/v1/code/changes/{id}/threads"), None).await);
     same(c.tool("list_repos", json!({})).await, a.ok("GET", "/v1/code/repos", None).await);
