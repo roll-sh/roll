@@ -604,6 +604,38 @@ fn modelled_integer_builds_match_the_serial_tree() {
     }
 }
 
+/// Sorting by the variable-width primary key within a group of equal
+/// secondary keys gives a different order than sorting by heap TID. A
+/// group spans several postings, including the NULL group.
+#[test]
+fn modelled_index_groups_follow_heap_tids() {
+    use pg_engine::exec::parscan::index_builds;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE mg (id text PRIMARY KEY, v int) WITH (roll_pk_clustered = true, autovacuum_enabled = off);
+        INSERT INTO mg SELECT (4097-i)::text, CASE WHEN i % 4 <> 0 THEN i % 4 END FROM generate_series(1,4096) i;
+        UPDATE mg SET v = -1 WHERE id::int % 11 = 0;
+        SET min_parallel_table_scan_size = 0");
+    let table = table_oid(&mut s, "mg");
+    let mut images = Vec::new();
+    for (workers, expected_builds) in [(0, 0), (2, 2)] {
+        run(&mut s, &format!("SET max_parallel_maintenance_workers = {workers}"));
+        let before = index_builds();
+        run(&mut s, "CREATE INDEX mg_post ON mg (v) WITH (fillfactor=75);
+            CREATE INDEX mg_plain ON mg (v) WITH (deduplicate_items=off)");
+        assert_eq!(index_builds() - before, expected_builds);
+        let mut image = Vec::new();
+        for name in ["mg_post", "mg_plain"] {
+            let index = table_oid(&mut s, name);
+            pg_engine::exec::sizing::with_btree(table, index, &s.state.db, |b| b.write_image(&mut image)).unwrap();
+        }
+        images.push(image);
+        run(&mut s, "DROP INDEX mg_post, mg_plain");
+    }
+    assert!(images[0] == images[1]);
+}
+
 /// What bulk statements leave in the heap model when their rows past the first few are
 /// modelled at the end (`sizing::with_defer_after`): the same TIDs and sizes as modelled row
 /// by row, for COPY and INSERT … SELECT, a failed COPY, and loads past the model's size

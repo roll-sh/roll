@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Build btree models in merge order (cand/a367-3, 2026-12-20)
+
+For eligible integer and date indexes, resolve row-key tails to heap TIDs in scan
+order. Release the heap lock, then build the model as the sorted run is written.
+Only equal keys need TID sorting. Keep the existing page builder and posting limits.
+The draft that permuted a second full set of keys needed extra memory and was dropped
+before testing. Serial and parallel model images match even with updated rows, NULLs,
+variable-width primary keys, multiple postings and deduplication disabled.
+BENCH has both orders. TPC-H SF 0.05 indexes fell from 6.54 to 4.30 G instructions,
+the full load from 17.23 to 14.98 G and both bulk builds from 0.864 to 0.640 G.
+The highest candidate peak RSS during indexes was 208.7 MiB, below both baselines.
+The TPC-H load is close to the sampled 18.6 result. Generated OLTP and analytic
+inserts and pgbench initialization remain to profile.
+
 ## Plain text COPY of dates, decimals and character fields (agent 367, cand/a367-2, 2026-12-20)
 
 Stored COPY lines now encode valid four-digit ISO dates, short decimals already at
@@ -46815,6 +46829,19 @@ Two lane B plain dist pairs at 1.35 / 1.26 foreign cores averaged 23.719 to 17.2
 instructions for TYPE and 17.137 to 14.394 G for volatile ADD. Peak anon + shmem fell from
 857 to 492 and 909 to 602 MiB. No timing claim. Still 5.70 / 6.09 G over the 18.6 references.
 Next are float8 to numeric conversion, heap placement and CREATE TABLE AS.
+
+**Direct float-to-numeric conversion in ALTER** (cand/a364-4, 2026-12-20).
+For finite magnitudes in [1, 10^15) for float8 and [1, 10^6) for float4, use the
+binary significand and powers of five to round exactly to DBL_DIG or FLT_DIG
+significant digits, ties to even. Keep the existing fallback outside these ranges.
+The rounding test covers carries, ties and powers of ten and rejects rounding ties up.
+All-targets check, 338 library tests and the whole golden suite passed.
+On lane B at 2.25 / 2.58 foreign cores, plain dist ALTER TYPE averaged 17.298 to
+14.367 G user instructions (-16.9%), peak anon + shmem 491.95 to 492.15 MiB.
+No timing claim. Still 2.77 G above the 18.6 reference. Volatile ADD is unchanged.
+Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
+including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
+Keep fresh keys and compression. Next reuse placement work in the final measure.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
