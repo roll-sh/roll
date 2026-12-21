@@ -4130,6 +4130,69 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         && reads_only_others(&plan.source, t)
 }
 
+/// The sink hides writes until it closes, and FreshUnique only knows the
+/// keys the outer load added. A nested INSERT would miss earlier keys. Even
+/// an IMMUTABLE function (e.g. an index expression) can call a volatile
+/// helper, so require plain indexes and built-in expressions throughout.
+fn isolated_load(plan: &InsertPlan) -> bool {
+    use crate::catalog::FIRST_USER_OID;
+    use crate::sql::plan::{Access, Plan};
+
+    // Even some built-ins invoke user code (pg_input_is_valid runs
+    // domain checks). Admit only operations that cannot call back.
+    fn expression(e: &Expr) -> bool {
+        use DataType::*;
+        let scalar = |t: &DataType| matches!(t,
+            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
+        let mut safe = true;
+        e.walk(&mut |x| {
+            safe &= match x {
+                Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
+                | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
+                | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
+                Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
+                Expr::Call(f, ..) => f.oid < FIRST_USER_OID && f.volatility != 'v' && matches!(f.name,
+                    "+" | "-" | "*" | "/" | "%" | "=" | "<>" | "<" | "<=" | ">" | ">=" | "||"
+                    | "md5" | "repeat" | "length" | "lower" | "upper" | "pg_current_xact_id_if_assigned"),
+                _ => false,
+            };
+        });
+        safe
+    }
+
+    fn source(p: &Plan) -> bool {
+        match p {
+            Plan::Project { input, exprs } => exprs.iter().all(expression) && source(input),
+            Plan::Filter { input, pred } => expression(pred) && source(input),
+            Plan::FunctionScan { calls, .. } => calls.iter().all(|c| {
+                c.func.oid < FIRST_USER_OID && c.func.name == "generate_series" && c.body.is_none()
+                    && c.domains.iter().all(Option::is_none) && c.args.iter().all(expression)
+            }),
+            Plan::Scan(s) => s.index.is_none() && matches!(s.access, Access::Unplanned | Access::Seq)
+                && s.table.foreign.is_none() && !s.table.columns.iter().any(|c| c.virtual_gen)
+                && s.part.is_none() && s.part_excl.is_none() && s.phv_quals.is_empty()
+                && s.filter.iter().all(expression) && s.excl.iter().flat_map(|es| es.iter()).all(expression)
+                && s.current_of.is_none() && s.mark.is_none() && s.sample.is_none(),
+            Plan::Values { rows, .. } => rows.iter().flatten().all(expression),
+            Plan::One | Plan::Empty { .. } => true,
+            _ => false,
+        }
+    }
+
+    let rules = &plan.rules;
+    rules.domain_checks.iter().all(Option::is_none)
+        && rules.defaults.iter().flatten().all(expression)
+        && rules.checks.iter().all(|(_, e)| expression(e))
+        && rules.indexes.iter().all(|b| {
+            b.index.method == "btree" && !index_has_exprs(b)
+                && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)
+        })
+        && match &plan.copy {
+            Some(c) => c.plain,
+            None => source(&plan.source),
+        }
+}
+
 /// Whether an INSERT's source makes at most one row: a single-row VALUES list (or one
 /// without a FROM item).
 fn at_most_one_row(p: &crate::sql::plan::Plan) -> bool {
@@ -4605,73 +4668,51 @@ impl InsertNode {
             && rules.part_check.is_none()
             && rules.table.foreign.is_none()
             && rules.generated.iter().all(Option::is_none);
-        // (A multi-insert COPY into unique indexes empty as it starts: `FreshUnique`.)
-        let mut fresh = match copied {
-            Some(c) if c.multi && simple && rules.indexes.iter().any(checks_rows) => FreshUnique::start(rules, ctx)?,
-            _ => None,
-        };
-        // A COPY whose rows and entries nothing reads before it ends (COPY's multi-insert
-        // rule, no RETURNING, RLS or unique / exclusion check but those `fresh` answers
-        // without reading the index, plain btree indexes; AFTER triggers fire once the sink
-        // is closed) writes them through the sink, each row once with its TID: held until its
-        // multi-insert batch is placed (`Txn::hold_rows`).
-        let bulk = copied.is_some_and(|c| c.multi)
-            && rules.table.has_rowid()
-            && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
-            && model_deferrable(&plan, ctx, &mut shape)
-            && !ctx.txn.borrow().sink_open();
-        if copied.is_some_and(|c| c.multi) {
+        let multi = copied.is_some_and(|c| c.multi);
+        if multi {
             crate::repl::log::multi_insert(ctx);
         }
-        // (`model_deferrable` once, and only where its answer is used: a source of at most
-        // one row, such as a single-row VALUES, has nothing to register as deferred inserts.)
-        let mut deferrable = None;
-        let mut deferrable = || *deferrable.get_or_insert_with(|| plan.copy.is_none() && model_deferrable(&plan, ctx, &mut shape));
+        let select = plan.copy.is_none() && !at_most_one_row(&plan.source);
+        let isolated = simple && (multi || select) && isolated_load(&plan);
+        let unique = rules.indexes.iter().any(checks_rows);
+        let deferrable = (select || isolated || (simple && !unique && plan.copy.is_none()))
+            && model_deferrable(&plan, ctx, &mut shape);
+        // Only the outer load's keys may enter an initially empty unique
+        // index while FreshUnique answers checks in place of reading it.
+        let fresh = if isolated && deferrable && unique {
+            let fresh = FreshUnique::start(rules, ctx)?;
+            if select {
+                SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            fresh
+        } else {
+            None
+        };
+        let plain = simple
+            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)))
+            && (multi || plan.copy.is_none() && deferrable);
+        // COPY holds its rows until their multi-insert batch has TIDs.
+        // INSERT … SELECT stores each row with its TID as it goes.
+        let bulk = isolated && deferrable && plain && rules.table.has_rowid() && !ctx.txn.borrow().sink_open();
+        let sink = bulk.then_some(false);
         let copy_load = match copied {
             Some(c) => Some(super::sizing::CopyLoad::start(&rules.table, c.multi, c.freeze, bulk, ctx)),
-            None if !at_most_one_row(&plan.source) && deferrable() => {
-                Some(super::sizing::CopyLoad::deferred_inserts(&rules.table, ctx))
-            }
+            None if select && deferrable => Some(super::sizing::CopyLoad::deferred_inserts(&rules.table, ctx)),
             _ => None,
         };
         if copy_load.as_ref().is_some_and(|l| l.held()) {
             ctx.txn.borrow_mut().hold_rows(rules.table.oid);
         }
-        // (An INSERT … SELECT of more than a row that reads only other tables, into unique indexes
-        // empty as it starts: their checks answered as a COPY's are, `FreshUnique`. Before, a
-        // unique index kept such an INSERT from the sink: each row's check read the index and the
-        // transaction's writes, and each row and entry went through the write buffer, its record
-        // and its spill: INSERT … SELECT into a table with a unique index +29% against 18.6.)
-        if fresh.is_none() && plan.copy.is_none() && simple && rules.indexes.iter().any(checks_rows) && !at_most_one_row(&plan.source) && deferrable() {
-            fresh = FreshUnique::start(rules, ctx)?;
-            SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        // So does an INSERT … SELECT that reads only other tables and models as it goes
-        // (`deferred_inserts`: each row stored once, with its TID while the table is modelled).
-        let select_bulk = plan.copy.is_none()
-            && rules.table.has_rowid()
-            && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
-            && deferrable()
-            && !ctx.txn.borrow().sink_open();
-        let sink = (bulk || select_bulk).then_some(false);
-        let plain = simple
-            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)))
-            && (copied.is_some_and(|c| c.multi)
-                || plan.copy.is_none()
-                    && !rules.view
-                    && plan.route.is_none()
-                    && rules.table.partkey.is_none()
-                    && deferrable());
         // Such a COPY into a table this transaction emptied (TRUNCATE, then COPY, as pgbench
         // -i and COPY FREEZE do) measures its rows as they go in: VACUUM finds them as it
         // left them without reading them (`txn::unchanged`).
-        if sink.is_some() && rules.triggers.is_empty() && ctx.txn.borrow().table_emptied(rules.table.oid)? {
+        if bulk && ctx.txn.borrow().table_emptied(rules.table.oid)? {
             let t = &rules.table;
             let types = t.columns.iter().map(|c| c.ty.clone()).collect();
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
             ctx.txn.borrow_mut().start_load(t.oid, types, virt);
         }
-        let sink_after = if select_bulk && plain && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
+        let sink_after = if bulk && select && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
             plan,
             source,
@@ -5520,11 +5561,6 @@ impl Node for InsertNode {
                 (Some(_), src) => self.insert_copied(src, ctx).inspect_err(|_| self.counts_on_error(ctx))?,
                 (None, Copied::Stored(_) | Copied::Decoded(_)) => unreachable!("only COPY's rows come stored"),
                 (None, Copied::Values(src)) => {
-                    // (Its rows are stored as they go, final: the sink takes them once there
-                    // are enough to be worth its room.)
-                    if !self.plain && self.sink == Some(false) && ctx.processed.get() >= self.sink_after {
-                        Self::open_select_sink(&mut self.sink, ctx);
-                    }
                     let r = if self.plain { self.insert_plain(src, ctx) } else { self.insert(src, ctx) };
                     r.inspect_err(|_| self.flush_plain_counts(ctx))?
                 }

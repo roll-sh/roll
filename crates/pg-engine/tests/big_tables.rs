@@ -641,6 +641,41 @@ fn sink_savepoint_rollback() {
     }
 }
 
+/// An IMMUTABLE index function can call a volatile helper. Its second
+/// INSERT must find the first one's primary key even during a bulk load.
+#[test]
+fn generated_load_index_callback_checks_unique_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(i int PRIMARY KEY);
+        CREATE TABLE r(i int, pad text);
+        CREATE FUNCTION audit_key(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x IN (1,2) THEN INSERT INTO audit VALUES (7); END IF; RETURN x; END $$;
+        CREATE FUNCTION k(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN audit_key(x); END $$");
+    let insert = "INSERT INTO r SELECT i, repeat('x',100) FROM generate_series(1,10000) i";
+    for (setup, sql) in [
+        ("CREATE INDEX r_i ON r (k(i))", insert),
+        ("DROP INDEX r_i;\nCREATE INDEX r_i ON r(i) WHERE k(i) > 0", insert),
+        ("ALTER FUNCTION k(int) VOLATILE", insert),
+        // The first source row runs before the sink would open. Make
+        // the second and third source rows collide.
+        ("DROP INDEX r_i;\nALTER FUNCTION k(int) IMMUTABLE",
+            "INSERT INTO r SELECT k(i-1), 'x' FROM generate_series(1,10000) i"),
+        ("ALTER TABLE r ADD CHECK (k(i-1) >= 0)", insert),
+    ] {
+        run(&mut s, setup);
+        let err = s.query(sql).unwrap_err();
+        assert_eq!(err.code, "23505", "{setup}");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
+    }
+    let err = s.query_copy("COPY r(i) FROM STDIN", b"1\n2\n3\n").unwrap_err();
+    assert_eq!(err.code, "23505");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
+}
+
 /// A domain function's EXCEPTION block rolls its own INSERT back, including
 /// when the outer statement is large enough to use the bulk sink.
 #[test]

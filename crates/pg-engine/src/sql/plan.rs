@@ -1222,6 +1222,8 @@ pub struct CopyLines {
     /// Rows are buffered (no BEFORE ROW triggers, no volatile defaults): index
     /// insertion happens later, when the line's text is gone.
     pub multi: bool,
+    /// Input needs no WHERE, DEFAULT marker or domain expression evaluation.
+    pub plain: bool,
     /// FREEZE: the rows go in frozen (HEAP_INSERT_FROZEN), their new pages all-visible.
     pub freeze: bool,
     /// FORMAT binary: an error's CONTEXT names the line without its text
