@@ -83,7 +83,7 @@ fn native_index_drops_keep_rebuilt_records() {
     assert!(plan.contains("u_bl"), "{plan}");
     let count = |s: &mut pg_engine::session::Session, a: i32| one(s, &format!("SELECT count(*) FROM u WHERE a = {a}"));
     for rebuild in ["TRUNCATE u", "REINDEX INDEX u_bl"] {
-        s.query("BEGIN").unwrap();
+        s.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
         s.query(rebuild).unwrap();
         if rebuild.starts_with("TRUNCATE") {
             s.query("INSERT INTO u SELECT i, i % 50 FROM generate_series(1, 300) i").unwrap();

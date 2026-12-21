@@ -63,7 +63,7 @@ impl Ddl<'_, '_> {
     }
 
     /// After a statement: the indexes of native methods it gave new storage (TRUNCATE, a
-    /// table rewrite, VACUUM FULL, CLUSTER, REINDEX) are built again there, as
+    /// table rewrite, VACUUM FULL, CLUSTER) are built again there, as
     /// PostgreSQL rebuilds an index in its new relfilenode.
     pub(super) fn rebuild_renewed_am_indexes(&mut self, before: &[(u32, (u32, u32))]) -> Result<()> {
         if before.is_empty() {
@@ -95,17 +95,22 @@ impl Ddl<'_, '_> {
         let Some(t) = self.cat.index_table(index.table).map(|t| (*t).clone()) else {
             return Ok(());
         };
-        // Native records are written directly to the store, before the DDL
-        // commits. Delete only the old file. A range covering unused file
-        // numbers could also erase a later rebuild in this transaction.
-        let mut start = index_prefix(t.oid, old.0);
-        start.extend_from_slice(&old.1.to_be_bytes());
-        let store = &self.ctx.sess.db.store;
-        let mut txn = self.ctx.txn.borrow_mut();
-        for entry in store.scan_raw(&start, &prefix_end(&start), store.visible_ts()) {
-            txn.delete(entry?.0)?;
-        }
-        drop(txn);
+        // Native records go straight to the store before the DDL commits.
+        // File numbers come from alloc_oid in increasing order. End the
+        // deletion at the new file, leaving later builds in this transaction
+        // alone too. Repeated rebuilds only widen the same marker. Point
+        // deletes would conflict with our own prior build at REPEATABLE READ.
+        let start = index_prefix(t.oid, old.0);
+        let end = if old.0 == index.id {
+            let node = self.cat.relfilenode(ix).unwrap_or(ix);
+            debug_assert!(node > old.1);
+            let mut end = start.clone();
+            end.extend_from_slice(&node.to_be_bytes());
+            end
+        } else {
+            prefix_end(&start)
+        };
+        self.ctx.txn.borrow_mut().delete_range(start.clone(), end)?;
         crate::ext::index_am::evict(self.ctx.sess.db.instance, &start);
         self.build_index(&t, &index)
     }
