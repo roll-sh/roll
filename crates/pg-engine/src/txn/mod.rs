@@ -2387,6 +2387,11 @@ impl TxnState {
         if self.snapshot_ts != self.statement_snapshot_ts() {
             return Ok(None);
         }
+        // commit_in writes pending xmax records after range deletions.
+        // Don't reuse a key that could receive an old version's lock.
+        if self.mx.as_ref().is_some_and(|mx| !mx.state.is_empty()) {
+            return Ok(None);
+        }
         // The first write assigns the XID and decides whether to capture
         // logical changes. A captured rewrite needs rewrite_insert per row.
         self.cur_xid();

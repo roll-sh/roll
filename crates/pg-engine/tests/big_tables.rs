@@ -335,7 +335,7 @@ fn alter_unindexed_column() {
 /// estimate, but belongs to the old tuple even if ALTER reuses its key.
 #[test]
 fn alter_rewrite_clears_old_xmax() {
-    let rewritten = |alter| with_max_versions(10, || {
+    let rewritten = |alter, pending| with_max_versions(10, || {
         let dir = tempfile::tempdir().unwrap();
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
@@ -346,16 +346,34 @@ fn alter_rewrite_clears_old_xmax() {
             CREATE UNIQUE INDEX t_i ON t (id)");
         let locked = "SELECT id FROM t WHERE xmax <> '0'::xid";
         assert_eq!(rows(&mut s, locked), ["[Int4(1)]"]);
-        run(&mut s, "BEGIN");
+        if pending {
+            run(&mut s, "BEGIN");
+            run(&mut s, alter);
+            run(&mut s, "ROLLBACK");
+            assert_eq!(rows(&mut s, locked), ["[Int4(1)]"], "after rollback of {alter}");
+            run(&mut s, "BEGIN;
+                SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        } else {
+            run(&mut s, "BEGIN");
+        }
         run(&mut s, alter);
         run(&mut s, "COMMIT");
         let stale = rows(&mut s, locked);
+        // A pending lock is written at commit. Check the persisted state too.
+        if pending {
+            drop(s);
+            eng.shutdown();
+            let reopened = open(dir.path());
+            s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
+        }
         let updated = rows(&mut s, "UPDATE t SET v = 99 WHERE xmax <> '0'::xid RETURNING id");
         (stale, updated)
     });
-    let change = rewritten("ALTER TABLE t ALTER COLUMN v TYPE bigint");
-    let add = rewritten("ALTER TABLE t ADD COLUMN d float8 DEFAULT random()");
-    assert_eq!([change, add], [(vec![], vec![]), (vec![], vec![])]);
+    for pending in [false, true] {
+        let change = rewritten("ALTER TABLE t ALTER COLUMN v TYPE bigint", pending);
+        let add = rewritten("ALTER TABLE t ADD COLUMN d float8 DEFAULT random()", pending);
+        assert_eq!([change, add], [(vec![], vec![]), (vec![], vec![])]);
+    }
 }
 
 /// A rewrite followed by TRUNCATE must recover the empty heap and index.

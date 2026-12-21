@@ -4858,6 +4858,11 @@ pub fn storage_rolled_back(rel: u32, db: &Database) {
     let cat = db.catalog();
     let owner = cat.toast_owner(rel).map_or(rel, |(t, _)| t.oid);
     let mut rf = db.relfiles.of(owner).write();
+    // An estimate survives forget(). The replacement started without
+    // locks, but the old heap's xmax records still belong to its rows.
+    if let Some(est) = rf.estimated.get_mut(&rel) {
+        estlocks::loaded(db, rel, est);
+    }
     match cat.tables.get(&rel) {
         Some(t) => forget(&mut rf, t),
         None => {
