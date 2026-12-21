@@ -2500,8 +2500,13 @@ in a change of its own once providers run as a user of their own. Until then eve
 before commands, and every path is as it was before any of this: nothing below (the barrier and
 its lookups, cut answers and `details`, turn-owned threads and forks, the home's move, the
 registry's refusal, roll's words for a turn's failures) runs while it's off
-(`Code::full_access_enabled`, roll-access's `GrantEvents::lowering`); only tables, columns and an
-index land. What follows is what holds when it's on (the tests turn it on):
+(`Code::full_access_enabled`, roll-access's `GrantEvents::lowering`); only tables, columns and
+indexes land. The daemon doesn't know the switch: what it does new (a lower mode reaching a
+running session and its agents, a steering restart on a mode change, a fork's cap, an answer's
+lowering) applies only to a thread carrying a bot turn's tag, which the relay sends (`bot.start`'s
+`turn`, `bot_turn`, a fork's `runtime_mode`, `request.respond`'s `outside`) only with it on; any
+other thread is as it always was, and the relay drops those fields from what a caller sends while
+it's off. What follows is what holds when it's on (the tests turn it on):
 - The turn's thread, and every thread it starts there (`thread.create` through the agents API,
   default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
   else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on

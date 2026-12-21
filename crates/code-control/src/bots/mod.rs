@@ -327,6 +327,7 @@ CREATE TABLE IF NOT EXISTS bot_sandboxes (
     bot_id TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS bot_sandboxes_bot ON bot_sandboxes (bot_id);
 -- The threads a bot's turn made or forked on a machine (its daemon tags them too): the relay finds
 -- a thread's turn here (`bots::lower::turn_of_thread`), for messages and settings sent into it.
 CREATE INDEX IF NOT EXISTS bot_turns_thread ON bot_turns (thread_id);

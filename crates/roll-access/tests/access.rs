@@ -7116,6 +7116,27 @@ async fn outside_text_waits_only_while_roll_code_lowers_turns() {
     assert!(d.access.before_outside("rlt_any").await, "nobody listening: as it always was");
     d.access.set_grant_events(Arc::new(Lowering(true.into())));
     assert!(!d.access.before_outside("rlt_any").await, "lowering turns, and roll code can't yet: held");
+    // roll code listening with full access off (it lowers no turn): as it always was, nothing asked.
+    let off = Daemon::new(200);
+    off.access.set_grant_events(Arc::new(NotLowering));
+    assert!(off.access.before_outside("rlt_any").await && !off.access.turn_lowering());
+    assert!(off.access.before_serving("rlt_any").await && !off.access.turn_waits("rlt_any").await, "no lookup, nothing held or cut");
+}
+
+/// roll code with full access off: it hears of grants and lowers no turn (it would hold everything).
+struct NotLowering;
+
+impl roll_access::turns::GrantEvents for NotLowering {
+    fn asked(&self, _: &roll_access::store::Approval) {}
+    fn created(&self, _: &str, _: &roll_access::turns::Made) {}
+    fn marked(&self, _: &str, _: bool, _: &str) {}
+    fn decided(&self, _: &roll_access::store::Approval) {}
+    fn before_outside(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        Box::pin(async { false })
+    }
+    fn waits(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
+        Box::pin(async { true })
+    }
 }
 
 /// roll code, holding a turn's requests while it can't lower the turn (`before_outside`).

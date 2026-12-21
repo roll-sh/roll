@@ -276,8 +276,25 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         bot_turn: None,
     };
     let lowered = |c: &Call| matches!(c, Call::Send(t) if t.starts_with("roll lowered this thread's runtime mode to auto_edit"));
+    // A bot turn's thread (the relay tags it, lowering turns).
+    let turn_thread = |provider: &str| Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId(provider.into()),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("go".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_t".into()),
+    };
     for (provider, fake) in [("claude", &live), ("codex", &per_turn), ("pi", &restarts)] {
-        let thread = w.thread(provider, Some("go"), false).await;
+        let Reply::Created { id } = w.run(turn_thread(provider)).await else { panic!() };
+        let thread = ThreadId(id);
         let first = fake.session(0).await;
         assert_eq!(first.config.runtime_mode, RuntimeMode::FullAccess);
         w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
@@ -302,6 +319,15 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         let t = w.wait_thread(&thread, |t| t.runtime_mode == RuntimeMode::AutoEdit).await;
         assert_eq!((t.status, t.run_count), (ThreadStatus::Running, 1), "{provider}");
     }
+    // Any other thread is as it always was: its new mode is for its next run, its session left be.
+    let thread = w.thread("pi", Some("go"), false).await;
+    let first = restarts.session(1 + 1).await;
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    assert_eq!(w.run(lower(&thread)).await, Reply::Ok);
+    let t = w.wait_thread(&thread, |t| t.runtime_mode == RuntimeMode::AutoEdit).await;
+    assert_eq!(t.status, ThreadStatus::Running);
+    assert!(!first.calls().contains(&Call::Close), "{:?}", first.calls());
+    assert_eq!(restarts.sessions().len(), 3);
 }
 
 #[tokio::test]

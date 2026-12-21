@@ -1069,8 +1069,10 @@ impl Host {
             self.put(batch)?;
             // A mode lowered meanwhile that the session couldn't take in place ([`Host::lower_running`]):
             // the new turn starts under it, in a new session when the provider needs one.
+            // (A bot turn's thread only, as the relay tagged it; any other goes on as it always did.)
             let t = &rt.thread;
-            if rt.live.as_ref().is_some_and(|l| (l.runtime, l.interaction) != (t.runtime_mode, t.interaction_mode))
+            if (rt.private.bot_turn.is_some() || rt.private.lowered)
+                && rt.live.as_ref().is_some_and(|l| (l.runtime, l.interaction) != (t.runtime_mode, t.interaction_mode))
                 && let Err(e) = self.ensure_session(rt).await
             {
                 let message = match e {

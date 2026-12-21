@@ -835,6 +835,8 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
         }
         // A bot's turn read outside text on another node: `bot.lower` over the machine's link,
         // here (docs/code/bots.md, "Its own sandbox").
+        // Only lowering turns (full access on): off, there's nothing to lower.
+        "lower" if !code.full_access_enabled() => StatusCode::NOT_FOUND.into_response(),
         "lower" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let (Some(machine), Some(turn)) = (v["machine"].as_str(), v["turn"].as_str()) else {

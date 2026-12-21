@@ -748,6 +748,24 @@ async fn command(
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
+    // What roll's relay alone sets is never a caller's: `outside` (an answer from someone who read
+    // outside text). Off, the fields lowering adds are dropped before the command is read, so what
+    // decoded before decodes the same; and `bot.lower` is a command this route doesn't know.
+    if let Some(c) = b["command"].as_object_mut() {
+        c.remove("outside");
+        if !lowering {
+            c.remove("bot_turn");
+            if kind == "thread.fork" {
+                c.remove("runtime_mode");
+            }
+        }
+    }
+    if !lowering && kind == "bot.lower" {
+        let mut probe = b.clone();
+        probe["command"]["type"] = json!("bot.lower\u{0}");
+        let said = serde_json::from_value::<CommandRequest>(probe).err().map(|e| e.to_string()).unwrap_or_default();
+        return Err(Error::Invalid(format!("invalid command: {}", said.replace("bot.lower\u{0}", "bot.lower").replace("`bot.lower`, ", ""))));
+    }
     if caller.agent().is_some() && b["command"]["type"] == "thread.create" && b["command"].get("runtime_mode").is_none() {
         b["command"]["runtime_mode"] = json!(super::policy::default_runtime(full_access));
     }
@@ -854,7 +872,8 @@ async fn command(
         | agent_proto::Command::MessageReorder { bot_turn, .. } => *bot_turn = stamp.clone(),
         agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
             *bot_turn = stamp.clone();
-            *runtime_mode = caller.agent().is_some().then(|| super::policy::default_runtime(full_access));
+            // The caller's most, lowering turns only (off, no fork carries one, as ever).
+            *runtime_mode = (lowering && caller.agent().is_some()).then(|| super::policy::default_runtime(full_access));
         }
         _ => {}
     }

@@ -694,7 +694,9 @@ pub const QUOTA: Quota = Quota { records: 250_000, size: 512 << 20, owner_size: 
 
 /// Store a batch of a machine's records, keeping the newest `seq` of each, within `quota`.
 /// `None` if the machine was revoked meanwhile.
-pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stamped], quota: Quota) -> code_sql::Result<Option<Mirroring>> {
+/// `turns`: roll lowers bots' turns (full access on), so an agent's or a fork's thread is recorded as
+/// its root's turn's (`bots::lower::follows_root`); off, nothing more is written than ever was.
+pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stamped], quota: Quota, turns: bool) -> code_sql::Result<Option<Mirroring>> {
     let now = code_sql::now_ms();
     // The newest of each record within the batch.
     let mut newest: HashMap<(&'static str, &str), &Stamped> = HashMap::new();
@@ -786,7 +788,8 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                     params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
                 )?;
                 // An agent delegated to, or a fork, is its root's bot turn's too (`bots::lower::turn_of`).
-                if let Entity::Thread(t) = &entity
+                if turns
+                    && let Entity::Thread(t) = &entity
                     && let Some(l) = &t.lineage
                     && l.root != t.id
                 {

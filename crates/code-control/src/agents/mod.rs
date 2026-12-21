@@ -453,32 +453,18 @@ impl Agents {
         if !quiet {
             self.touch(machine_id);
         }
-        // However this wait ends (an answer, the timeout, or its caller giving up on it: a dropped
-        // future), its waiter goes, and the command with its last one: never replayed on reconnect.
-        let mut waiting = Waiting { pending: &self.pending, key, rx: wrx };
-        match tokio::time::timeout(timeout, &mut waiting.rx).await {
+        match tokio::time::timeout(timeout, wrx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => error(ErrorCode::MachineOffline, "the machine went away"),
-            Err(_) => error(ErrorCode::Timeout, &format!("the machine didn't answer within {} s", timeout.as_secs())),
-        }
-    }
-}
-
-/// One caller's wait for a command's reply ([`Agents::command`]).
-struct Waiting<'a> {
-    pending: &'a Mutex<HashMap<(String, String), Pending>>,
-    key: (String, String),
-    rx: oneshot::Receiver<Reply>,
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.rx.close();
-        let mut pending = self.pending.lock();
-        if let Some(p) = pending.get_mut(&self.key) {
-            p.waiters.retain(|w| !w.is_closed());
-            if p.waiters.is_empty() {
-                pending.remove(&self.key);
+            Err(_) => {
+                let mut pending = self.pending.lock();
+                if let Some(p) = pending.get_mut(&key) {
+                    p.waiters.retain(|w| !w.is_closed());
+                    if p.waiters.is_empty() {
+                        pending.remove(&key);
+                    }
+                }
+                error(ErrorCode::Timeout, &format!("the machine didn't answer within {} s", timeout.as_secs()))
             }
         }
     }

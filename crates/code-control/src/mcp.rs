@@ -2237,7 +2237,16 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     marked.insert(roll_auth::mcp::McpCall { tool: name.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false, sent: None });
     let mut result = guarded(&m.api, headers, Some(&marked), Some(&held), &reads, name, args).await;
     let lockdown = conn.lockdown;
-    if let (Some(g), Some(b)) = (&guard, &bearer) {
+    if let (Some(g), Some(b)) = (&guard, &bearer)
+        && !m.code.full_access_enabled()
+    {
+        // As it always was: the marks written here, nothing held.
+        match g.mark(b, args, &reads, &result, lockdown) {
+            Ok(true) => m.maybe_prune(crate::db::now()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
+        }
+    } else if let (Some(g), Some(b)) = (&guard, &bearer) {
         let outside = g.brings_outside(&result, lockdown);
         // The marks, in the database off the runtime. A bot's turn was lowered before this route ran
         // (`bots::lower::before_serving`); an answer bringing outside text whose mark isn't in
@@ -2260,8 +2269,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
                 }
             }
         };
-        // Held only with roll lowering bots' turns; off, the marks are written as they always were.
-        let release = if outside && m.code.full_access_enabled() { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
             work.await;
             true
         };

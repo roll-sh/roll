@@ -1479,7 +1479,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             (bot.personal() && bot.visibility != "public").then(|| bot.owner_id.clone())
         },
         runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
-        turn: Some(t.id.clone()),
+        // The turn its threads are (`bot.lower` reaches them): sent only lowering turns.
+        turn: code.full_access_enabled().then(|| t.id.clone()),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),
@@ -1659,7 +1660,11 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
             // person's, holding their secrets): "Its own sandbox".
             // (With full access on; off, the bot's sandbox is the one named for it, as it always was.)
             let on = code.full_access_enabled();
-            let rows: Vec<(String, i64)> = code.db.sql().query("SELECT sandbox_id, created_at FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(retry)?;
+            let rows: Vec<(String, i64)> = if on {
+                code.db.sql().query("SELECT sandbox_id, created_at FROM bot_sandboxes WHERE bot_id = ?", [bot.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(retry)?
+            } else {
+                Vec::new()
+            };
             // A sandbox this bot's turn was about to make (written before it asked: `pending:<name>`)
             // that an interrupted attempt made after all.
             let pending: Vec<(String, i64)> = rows.iter().filter_map(|(id, at)| id.strip_prefix(PENDING).map(|n| (n.to_string(), *at))).collect();

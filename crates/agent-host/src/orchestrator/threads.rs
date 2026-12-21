@@ -345,7 +345,10 @@ impl Host {
         }
         self.save_private(&rt)?;
         self.put_thread(&mut rt)?;
-        if let Some(mode) = runtime_mode {
+        // Only a bot turn's thread (one the relay tagged, lowering turns): any other is as it always
+        // was, its new mode for its next run.
+        let tagged = rt.private.bot_turn.is_some() || rt.private.lowered;
+        if let Some(mode) = runtime_mode.filter(|_| tagged) {
             // What the live session runs in decides, never the stored mode (a replay re-checks).
             self.lower_running(&mut rt).await?;
             drop(rt);
@@ -451,8 +454,9 @@ impl Host {
             model: s.model.clone(),
             effort: s.effort.clone(),
             options: s.options.clone(),
+            // Capped only for a bot turn's source (the relay sends a cap only lowering turns).
             runtime_mode: match cap {
-                Some(c) if super::tasks::runtime_rank(c) < super::tasks::runtime_rank(s.runtime_mode) => c,
+                Some(c) if (src.private.bot_turn.is_some() || src.private.lowered) && super::tasks::runtime_rank(c) < super::tasks::runtime_rank(s.runtime_mode) => c,
                 _ => s.runtime_mode,
             },
             interaction_mode: s.interaction_mode,

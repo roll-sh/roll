@@ -460,14 +460,8 @@ pub(crate) fn hand_on(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<()
 
 fn give(c: &Conn<'_>, id: &str, m: &Marks) -> code_sql::Result<()> {
     m.add_to(c, Table::Handed, id)?;
-    let hashes = c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))?;
-    for hash in &hashes {
-        m.add_to(c, Table::Token, hash)?;
-    }
-    // A running turn's token handed outside text holds it for good (docs/code/bots.md, "Its own
-    // sandbox"; its threads are lowered when it next reads outside text through roll).
-    if m.untrusted.is_some() && !hashes.is_empty() {
-        crate::bots::lower::mark(c, id)?;
+    for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [id], |r| r.get::<_, String>(0))? {
+        m.add_to(c, Table::Token, &hash)?;
     }
     // A running turn's grant on roll's platform gets them too, once this write is in.
     crate::bots::platform::handed(c, id)
@@ -504,10 +498,6 @@ pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, privat
     let r = code.db.sql().write(|c| {
         for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [turn], |r| r.get::<_, String>(0))? {
             m.add_to(c, Table::Token, &hash)?;
-        }
-        // Outside text read on roll's platform: the turn holds it for good.
-        if untrusted.is_some() {
-            crate::bots::lower::mark(c, turn)?;
         }
         Ok::<_, crate::Error>(())
     });
@@ -1050,20 +1040,11 @@ impl Guard {
         let sql = self.code.db.sql();
         if untrusted {
             let what = if data { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
-            sql.write(|c| -> code_sql::Result<()> {
-                c.execute(
-                    "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what) VALUES (?, ?, ?) \
-                     ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
-                    params![self.token, now, what],
-                )?;
-                // A bot's turn that read outside text holds it for good (docs/code/bots.md, "Its
-                // own sandbox"; the answer waits for its threads to ask, `bots::lower`).
-                let turn: Option<String> = c.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
-                match turn {
-                    Some(turn) => crate::bots::lower::mark(c, &turn),
-                    None => Ok(()),
-                }
-            })?;
+            sql.execute(
+                "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what) VALUES (?, ?, ?) \
+                 ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
+                params![self.token, now, what],
+            )?;
         }
         if private {
             sql.execute(

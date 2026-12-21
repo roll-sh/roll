@@ -36,6 +36,11 @@ async fn world(providers: Vec<Arc<FakeProvider>>, config: &str) -> World {
 
 /// A thread whose first turn keeps running (its provider is manual).
 async fn lead(w: &World, provider: &str, runtime_mode: RuntimeMode) -> ThreadId {
+    lead_of(w, provider, runtime_mode, None).await
+}
+
+/// [`lead`], a bot turn's thread (`turn`, as the relay tags it lowering turns).
+async fn lead_of(w: &World, provider: &str, runtime_mode: RuntimeMode, turn: Option<&str>) -> ThreadId {
     let reply = w
         .run(Command::ThreadCreate {
             project: w.project.clone(),
@@ -50,7 +55,7 @@ async fn lead(w: &World, provider: &str, runtime_mode: RuntimeMode) -> ThreadId 
             prompt: Some("lead the work".into()),
             attachments: Vec::new(),
             orchestrator: false,
-            bot_turn: None,
+            bot_turn: turn.map(String::from),
         })
         .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -972,7 +977,8 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
 async fn lowering_a_thread_lowers_the_agents_it_delegated_to() {
     let codex = manual("codex");
     let w = world(vec![codex.clone()], "").await;
-    let parent = lead(&w, "codex", RuntimeMode::FullAccess).await;
+    // A bot turn's thread (any other's new mode is for its next run, as it always was).
+    let parent = lead_of(&w, "codex", RuntimeMode::FullAccess, Some("btn_d")).await;
     let mcp = Mcp::of(&codex.session(0).await).await;
     let (_, child) = mcp.delegate(json!({ "task": "research the parser", "title": "Research" })).await;
     let running = codex.session(1).await;
