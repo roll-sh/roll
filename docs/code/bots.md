@@ -2333,6 +2333,7 @@ labelled "API keys only" (§6.8).
 | 12b | `gateway` and it has no account for the bot's provider | hold | `gateway_no_account` | "Connect Claude to the model gateway: @rev runs on it, and it has no Claude account." | [roll] |
 | 12c | `gateway`, asked by a member, and the bot's model is outside the members' limits, or the member's day is used | refuse | `gateway_model` / `gateway_limit` | "@ana has used their 1000 tokens for today on acme's model gateway, so @rev can't run this for them until tomorrow (UTC)." | [roll] |
 | 13 | Home offline | hold | `home_offline` | §6.2 | [roll] |
+| 13b | The home is a sandbox whose daemon hasn't said hello yet (just made for the bot, or asleep since): started before the pool's or the gateway's key is sealed to it | hold while it starts | `home_starting` | "Starting @rollie's sandbox, bot-rollie-8mzg74. The turn starts once it's up." | [roll] |
 | 13a | The bot's own sandbox runs a roll older than the turn needs (§5.14, "An older home") | hold while it updates | `home_updating` | "Updating @rollie's sandbox to roll's current version. The turn starts once it's back." | [roll] |
 | 14 | Provider not signed in on the home (`AuthStatus::Missing`) | hold, and a `credential` request to the home's person | `signed_out` | "@rev's Claude sign-in on @ana's Mac has ended. @ana can sign in again from the machine card." | [roll] |
 | 15 | The model isn't on the home | refuse | `no_model` | "claude-opus-5-5 isn't available on @ana's Mac. Pick another model in @rev's settings." | [roll] |

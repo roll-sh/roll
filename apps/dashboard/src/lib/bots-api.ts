@@ -463,7 +463,7 @@ export interface Turn {
   state: TurnState;
   /**
    * Why it holds, was refused, failed or stopped: `paused`, `plan_busy`, `plan_paced`, `budget`,
-   * `no_unattended`, `asking`, `home_offline`, `no_pool`; `estop`, `bot_stopped`, `cap`,
+   * `no_unattended`, `asking`, `home_offline`, `home_starting`, `no_pool`; `estop`, `bot_stopped`, `cap`,
    * `declined`, `asker_no_plan`, `personal_bots_off`, `no_access`, `no_home`; `turn_minutes`,
    * `stopped`; `no_report`, `home_refused`, `clone_failed`; `needs_input` on a done turn
    * (`turnWhy` in bot-state.ts says each).

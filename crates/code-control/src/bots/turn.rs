@@ -172,6 +172,23 @@ pub(crate) struct SessionRow {
 
 const TURN_COLS: &str = "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential, t.key, t.pays_attended";
 
+/// In a chat, an earlier turn's open questions that `turn` came after: behind the conversation now
+/// (the person said something since, or answered a card), so they no longer wait on them.
+/// Withdrawn, with their events.
+fn withdraw_questions_behind(c: &code_sql::Conn<'_>, promised: &mut Promises, turn: &str) -> code_sql::Result<Vec<Kept>> {
+    let stale: Vec<String> = c.query(
+        "SELECT q.id FROM bot_requests q JOIN bot_turns e ON e.id = q.turn_id JOIN bot_turns t ON t.id = ? \
+         WHERE q.session_id = t.session_id AND q.kind = 'question' AND q.state = 'open' AND q.key LIKE 'question:%' AND e.seq < t.seq",
+        [turn],
+        |r| r.get(0),
+    )?;
+    let kept = super::events::requests(c, promised, &stale, "withdrawn")?;
+    for id in &stale {
+        c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+    }
+    Ok(kept)
+}
+
 fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
     Ok(TurnRow {
         id: r.get(0)?,
@@ -798,19 +815,8 @@ impl Code {
                 [t.id.as_str()],
                 |r| r.get::<_, bool>(0),
             )?;
-            // In a chat, an earlier turn's question this turn came after is behind the conversation
-            // now (the person said something since, or answered a card): it no longer waits on them.
             if s.subject_kind == "chat" {
-                let stale: Vec<String> = c.query(
-                    "SELECT q.id FROM bot_requests q JOIN bot_turns e ON e.id = q.turn_id JOIN bot_turns t ON t.id = ? \
-                     WHERE q.session_id = t.session_id AND q.kind = 'question' AND q.state = 'open' AND q.key LIKE 'question:%' AND e.seq < t.seq",
-                    [t.id.as_str()],
-                    |r| r.get(0),
-                )?;
-                kept.extend(super::events::requests(c, &mut promised, &stale, "withdrawn")?);
-                for id in &stale {
-                    c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
-                }
+                kept.extend(withdraw_questions_behind(c, &mut promised, &t.id)?);
             }
             if end.reason.as_deref() == Some("needs_input") && !went_on && !carded {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
@@ -911,6 +917,11 @@ impl Code {
             let mut kept: Vec<Kept> = Vec::new();
             if n == 1 {
                 kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.held", Some(&t.id))?);
+                // Waiting, it's still the conversation's latest: what an earlier turn asked is
+                // behind it, as when it ends.
+                if s.subject_kind == "chat" {
+                    kept.extend(withdraw_questions_behind(c, &mut promised, &t.id)?);
+                }
             }
             if let (Some(tc), 1) = (&s.tracking, n) {
                 kept.extend(edit_tracking(self, c, &mut promised, tc, &line)?);
@@ -1256,6 +1267,17 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // The last turn ended at its report while its run was still winding down: the conversation
     // goes on once that run is over (the home refuses a second run on a busy thread).
     if winding_down(code, &s, &m).map_err(retry)? {
+        return Ok(StepOutcome::Wait { after: Duration::from_secs(1) });
+    }
+    // A sandbox home whose daemon hasn't said hello yet (just made for the bot, or asleep since):
+    // started now, and the turn waits for its hello. Its seal key comes from that hello, and the
+    // pool's and the gateway's keys below are sealed to it, so nothing else would ever start it.
+    if m.sandbox.is_some() && m.info.as_ref().is_none_or(|i| i.seal_key.is_none()) {
+        code.hold_turn(&t, &s, "home_starting", &format!("Starting @{}'s sandbox, {}. The turn starts once it's up.", bot.handle, m.name)).map_err(retry)?;
+        if let Err(why) = code.wake_for_stream(&m).await {
+            code.hold_turn(&t, &s, "home_offline", &format!("@{}'s sandbox, {}, didn't start: {why}. It tries again shortly.", bot.handle, m.name)).map_err(retry)?;
+            return Ok(StepOutcome::Wait { after: Duration::from_secs(30) });
+        }
         return Ok(StepOutcome::Wait { after: Duration::from_secs(1) });
     }
     // On the org's pool (§6.3): its host now, its accounts, its live turns, and a client key
