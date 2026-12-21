@@ -199,35 +199,6 @@ impl Runs {
         self.add_file(f, linkable)
     }
 
-    /// The last fresh writes at commit (`Txn::link_fresh_buffer`). If they straddle a
-    /// linkable run without writing inside it, keep that gap between files so the run
-    /// can go straight to L1 (`Store::alone_at_bottom`). Don't cause a tier merge just
-    /// to make the cuts.
-    pub(super) fn write_fresh_buffer(&mut self, entries: Vec<(Vec<u8>, Ent)>) -> Result<()> {
-        let mut cuts = Vec::new();
-        for (f, _, linkable) in &self.files {
-            if !linkable {
-                continue;
-            }
-            let lo = user_key(&f.meta.first_key);
-            let at = entries.partition_point(|(k, _)| k.as_slice() < lo);
-            if at > 0 && at < entries.len() && entries[at].0.as_slice() > user_key(&f.meta.last_key) {
-                cuts.push(at);
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let tail = self.files.iter().rev().take_while(|f| f.1 == 0 && f.2).count();
-        cuts.truncate(LINKED_MERGE_FAN.saturating_sub(tail + 2));
-        let mut items = entries.into_iter();
-        let mut start = 0;
-        for end in cuts {
-            self.write(&mut items.by_ref().take(end - start), true)?;
-            start = end;
-        }
-        self.write(&mut items, true)
-    }
-
     /// `write` of fresh writes (`Txn::put_fresh`) given as slices in key order, each key
     /// once, all of command `cid` at journal place `ts`: a linkable run, encoded straight
     /// from the slices (a bulk load's sink, `Txn::flush_sink`; a parallel index build's
