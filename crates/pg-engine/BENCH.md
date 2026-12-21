@@ -13032,6 +13032,39 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Aggregating projected lookup runs and filtering stored text (cand/a365-6, 2026-12-21)
+
+| SF1 format 4, lane C, plain dist | 63a40615ae G user instructions | n6c G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q02 | 1.13481 | 1.13477 | -0.011 | +0.004 | -0.003 | -1.90 | 218.45 | 225.80 | +3.36 |
+| q08 | 0.90031 | 0.90072 | +0.001 | +0.089 | +0.045 | -0.26 | 163.20 | 164.05 | +0.52 |
+| q11 | 0.41353 | 0.37979 | -8.449 | -7.863 | -8.157 | -5.54 | 109.65 | 106.15 | -3.19 |
+| q13 | 3.52491 | 3.48824 | -0.429 | -1.646 | -1.040 | +1.76 | 652.55 | 647.25 | -0.81 |
+| q16 | 1.96494 | 1.96461 | -0.005 | -0.028 | -0.017 | +0.38 | 174.80 | 175.55 | +0.43 |
+| q17 | 1.31329 | 1.31329 | -0.005 | +0.005 | +0.000 | -0.54 | 123.05 | 123.25 | +0.16 |
+| q20 | 0.48197 | 0.46160 | -4.228 | -4.226 | -4.227 | -1.34 | 135.20 | 136.85 | +1.22 |
+| all | 63.26445 | 63.13651 | -0.166 | -0.238 | -0.202 | +0.21 | 5852.80 | 5855.20 | +0.04 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n6c = source of `f367be529f`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 0.17 / 0.12. Cycles and elapsed time vary with load. |
+| Peak anon + shmem (MiB), B/N and N/B | 1617.9 / 1619.7 / 1621.0 / 1617.0 |
+| VmHWM (MiB), B/N and N/B | 1658.8 / 1657.5 / 1659.3 / 1658.6 |
+| Other queries, combined instruction deltas | q01 -0.001%, q03 -0.001%, q04 -0.001%, q05 -0.006%, q06 +0.004%, q07 -0.004% |
+| Other queries, combined instruction deltas | q09 -0.352%, q10 +0.065%, q12 +0.035%, q14 -0.021%, q15 -0.108%, q18 -0.135% |
+| Other queries, combined instruction deltas | q19 -0.065%, q21 +0.009%, q22 -0.151% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 0.9769, q08 0.9736, q11 1.0040, q20 1.0546 |
+| Plans and results | q02, q08, q11 and q20 rows and COSTS OFF plans byte-identical to 18.6. Costed plans equal 63a40615ae, with existing differences from 18.6. |
+| Prior peak check, q10 alone after warmup | Exact n4/n5 plain dist binaries on lane C, 0.13 / 0.17 foreign cores, same SF1 data. All four hashes and counts match. |
+| q10 peak RssAnon, 5 ms samples (MiB), B/N and N/B | 1617.99 / 1617.45 / 1618.56 / 1617.78, mean change +0.12. The 200 ms sampler can miss about 5 MiB near this peak. |
+| q10 VmHWM (MiB), B/N and N/B | 1655.61 / 1655.00 / 1656.30 / 1655.61, mean change +0.04 |
+| Short recheck | Seven queries only, five runs per window, B/N and N/B on lane C at 0.14 / 0.10 foreign cores. Same hashes and counts. |
+| Median elapsed change in short runs | q02 +1.02%, q03 +0.64%, q05 +1.48%, q13 +2.79%, q19 −1.60%, q20 −1.84%, q21 +1.06% |
+| Watch q13 | Short runs −0.93% instructions, cycles +2.14%, elapsed −1.35 / +7.21%. Full pairs elapsed +2.62 / −4.05%. |
+| Watch q05 | Short runs +0.01% instructions, cycles +0.46%, elapsed +0.67 / +2.31%. Full pairs cycles −1.08%, elapsed +0.97 / +3.37%. |
+
 ## Planning sorted lookups once per block (cand/a365-5, 2026-12-21)
 
 | SF1 format 4, lane C, plain dist | ac5d0d12e4 G user instructions | n5 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
