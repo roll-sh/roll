@@ -5273,15 +5273,9 @@ pub(super) fn sort_stored_column(
     if !sort.begin_stored_datums() || !input.stored_rows_picked(ctx)? {
         return Ok(None);
     }
-    let (mut starts, mut row) = (Vec::new(), Vec::new());
     while let Some(b) = input.next_stored_batch(ctx)? {
         for data in b.rows() {
-            row.clear();
-            super::storedrow::pick(data, &[col as u32], col, &mut starts, &mut row)
-                .ok_or_else(|| crate::error::internal("a stored row short of the column a sort reads"))?;
-            if !sort.put_stored_datum(&row, true, ctx)? {
-                sort.put_made_datum(crate::storage::row::decode_row(&row)?, ctx)?;
-            }
+            sort.put_integer_column(data, col, ctx)?;
         }
     }
     Ok(Some(Box::new(SortedNode { out: sort.finish(ctx)?.0, held: None })))
