@@ -363,13 +363,6 @@ impl crate::txn::TxnState {
                 }
             }
         }
-        if !self.est_undo.is_empty() {
-            let mut writes = Vec::new();
-            crate::exec::sizing::estkeep::take_rewrites(&self.db, &self.catalog(), &self.est_undo, &mut writes);
-            for (key, value) in writes {
-                self.record(key, value, false);
-            }
-        }
         // (What it left in versions' xmax, kept as its WAL records are at PREPARE.)
         self.flush_state();
         Ok(())

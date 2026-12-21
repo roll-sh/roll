@@ -5078,6 +5078,18 @@ impl Binder<'_, '_> {
     /// the call also gets the column, the table and the row.
     fn stored_column_call(&mut self, e: Expr) -> Expr {
         let Expr::Call(def, args, ty) = &e else { return e };
+        // A reopened estimate has no per-value TOAST map. Record where
+        // this datum came from even on the first scan, before an INSERT
+        // or UPDATE has had a chance to register the table.
+        if !self.deparse && def.oid == 6316 && let [Expr::Col(i, _)] = args.as_slice() {
+            for r in &self.level().scope.rels {
+                if let Some(t) = &r.table && t.toast != 0
+                    && r.cols.iter().any(|c| c.table == t.oid && c.attnum > 0 && matches!(c.expr, Expr::Col(j, _) if j == *i))
+                {
+                    crate::exec::sizing::mark_tracked(self.ctx.sess.db.instance, t.oid);
+                }
+            }
+        }
         if self.deparse
             || args.len() != 1
             || !matches!(def.name, "pg_column_size" | "pg_column_compression")
