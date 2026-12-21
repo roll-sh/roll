@@ -2051,6 +2051,25 @@ fn repeated_groups_keep_float_order_and_text_extrema() {
             assert_eq!(got, with_chunks_per_worker(64, || out(&mut s, q)));
             s.query("SET max_parallel_workers_per_gather = 0").unwrap();
             assert_eq!(got, without_serial_inline(|| out(&mut s, q)));
+
+            // Alternate two sets of keys sharing the same low bits.
+            // Repeated and NULL keys send some batches through the
+            // general path. Numeric lanes use selection positions while
+            // floats, strings and counts use the original row numbers.
+            s.query(
+                "CREATE TABLE shifted AS SELECT CASE WHEN i BETWEEN 6000 AND 6500 THEN NULL \
+                 WHEN i BETWEEN 7000 AND 7600 THEN i % 3 ELSE i % 521 - 260 + (i / 521 % 2) * 2048 END AS g, \
+                 CASE WHEN i % 11 <> 0 THEN (i / 17.0)::numeric(12,3) END AS n, \
+                 CASE WHEN i % 13 <> 0 THEN (i / 7.0)::float8 END AS x, i % 7 AS bucket, md5(i::text) AS t \
+                 FROM generate_series(1,32000) i; ANALYZE shifted",
+            ).unwrap();
+            last_level_only(&s);
+            let q = "SELECT g, count(*), count(n), avg(n), sum(x), min(t), max(t) FROM shifted \
+                     WHERE bucket <> 0 GROUP BY g ORDER BY g";
+            let expected = without_serial_inline(|| out(&mut s, q));
+            assert_eq!(expected.len(), 1043);
+            s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+            assert_eq!(with_chunks_per_worker(2, || out(&mut s, q)), expected, "shifted integer groups");
         });
     });
 }
