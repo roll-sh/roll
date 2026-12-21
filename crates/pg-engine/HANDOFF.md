@@ -46947,16 +46947,16 @@ Next try skipping filters for dense row ids and reducing per-row encoding.
 **COPY FREEZE after nested TRUNCATE** (cand/a364-13b, 2026-12-21).
 Keep outer cleanup depths on rollback, but clear the newest storage marker for
 COPY FREEZE and in-place TRUNCATE. PostgreSQL 18.6 refused with 55000, accepted
-a released replacement and allocated a new file on re-truncation. No speed claim.
-Open after review: TRUNCATE in a savepoint after ALTER can miss est_undo,
+a released replacement and allocated a new file on the next TRUNCATE. No speed claim.
+Still open from review, TRUNCATE in a savepoint after ALTER can miss `est_undo`.
 ALTER TYPE ... RENAME VALUE rewrites rows, unlogged ctids can change after
 restart and PREPARE can lose the pages record across restart. Estimated heaps
 can return synthetic ctids in UPDATE RETURNING even when SELECT sees real ones.
-Deferred: REPEATABLE READ before a committed ALTER can still see old rows.
+REPEATABLE READ before a committed ALTER can still see old rows (deferred).
 Compare PG 18.6 TYPE, volatile ADD, SET UNLOGGED and TRUNCATE with metadata DDL,
 CLUSTER, VACUUM FULL and aborts. Cover lock waits, own writes, savepoints, 2PC,
-index-only, point and parallel reads. Track qualifying commits to the snapshot
-horizon. After locking, exclude committed heap, retained index and TOAST ranges
+index-only, point and parallel reads. Proposed approach tracks commits to the
+snapshot horizon. After locking, hide committed heap, index and TOAST ranges
 for older snapshots while preserving own writes and latest constraint checks.
 
 **Restore heap placement when ALTER rolls back** (cand/a364-13, 2026-12-21).
