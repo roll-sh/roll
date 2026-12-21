@@ -1870,13 +1870,42 @@ impl<'a> Pre<'a> {
         }
     }
 
+    /// One LIKE on stored text needs no column vectors. A short row
+    /// (missing default), external value or unexpected tag still goes
+    /// to the row path. The probe, when present, needs its own column.
+    #[inline(never)]
+    fn mark_like(b: &RowBatch, rows: std::ops::Range<usize>, col: usize, pat: &crate::sql::func::string::LikePattern, neg: bool, skip: &mut Vec<u8>) {
+        use crate::storage::{cols::{skip_cols, values_at}, row::peek_text};
+        let mark = |i| {
+            let bytes = b.value_in(i).0;
+            let data = &bytes[values_at(bytes)?..];
+            let n = *data.first()?;
+            if n >= 128 || n as usize <= col {
+                return None;
+            }
+            let mut pos = 1;
+            skip_cols(data, &mut pos, col).ok()?;
+            let Some(text) = peek_text(data, pos)? else { return Some(DROP) };
+            Some(if pat.matches_bytes(text)? != neg { PASSED } else { DROP })
+        };
+        skip.clear();
+        skip.extend(rows.map(|i| mark(i).unwrap_or(ROW)));
+    }
+
     /// What each row of `rows` comes to (`fate`), into `skip` (`Reader::next_row_with`).
     fn mark(&mut self, b: &RowBatch, lazy: Option<&LazyRows>, rows: std::ops::Range<usize>, skip: &mut Vec<u8>) {
-        match lazy {
-            Some(l) if !l.is_empty() => self.decode_lazy(b, l, rows.clone()),
-            _ => self.decode(b, rows.clone()),
+        if lazy.is_none_or(|l| l.is_empty()) && self.probe.is_none()
+            && let Some(super::vector::VB::Like { col, pat, neg }) = &self.plan.filter
+            && pat.by_bytes()
+        {
+            Self::mark_like(b, rows.clone(), *col, pat, *neg, skip);
+        } else {
+            match lazy {
+                Some(l) if !l.is_empty() => self.decode_lazy(b, l, rows.clone()),
+                _ => self.decode(b, rows.clone()),
+            }
+            self.fates(skip);
         }
-        self.fates(skip);
         let n = skip.iter().filter(|s| **s == DROP).count();
         self.off = !self.worth(rows.len(), n as u64);
     }
@@ -5437,6 +5466,34 @@ impl crate::storage::batch::WantKeys for KeyWant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_like_marks_passes_drops_and_undecided_rows() {
+        use crate::storage::row::{ROW_HEADER, ROW_HEADER_EXT, encode_row};
+        use crate::sql::func::string::LikePattern;
+        let mut batch = RowBatch::default();
+        for (h, text) in [
+            (ROW_HEADER, Some(Value::text("a"))),
+            (ROW_HEADER, Some(Value::Null)),
+            (ROW_HEADER, Some(Value::text("éclair"))),
+            (ROW_HEADER, Some(Value::text("xé"))),
+            (ROW_HEADER, Some(Value::Int4(19))),
+            (ROW_HEADER, None),
+            (ROW_HEADER_EXT, Some(Value::text("é"))),
+        ] {
+            let mut values = vec![Value::Int4(-1)];
+            values.extend(text);
+            let mut data = vec![h, 42];
+            data.extend_from_slice(&encode_row(&values));
+            batch.push_copy(b"k", &data);
+        }
+        let pat = LikePattern::new("é%", None).unwrap();
+        let mut skip = vec![99];
+        Pre::mark_like(&batch, 1..7, 1, &pat, false, &mut skip);
+        assert_eq!(skip, [DROP, PASSED, DROP, ROW, ROW, ROW]);
+        Pre::mark_like(&batch, 0..4, 1, &pat, true, &mut skip);
+        assert_eq!(skip, [PASSED, DROP, DROP, PASSED]);
+    }
 
     /// `stored_row` hands a row on with its out-of-line values put back: the bytes a reader
     /// of stored rows holds decode to the row's values, the value asked for by its key

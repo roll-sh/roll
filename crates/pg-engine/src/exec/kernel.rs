@@ -243,7 +243,21 @@ pub fn expr_num(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
         }
         Expr::Call(def, args, DataType::Numeric(_)) if args.len() == 2 && def.strict => {
             let op = crate::sql::func::ops::num_op(def.imp)?;
-            let (a, b) = (expr_num(&args[0], row)?, expr_num(&args[1], row)?);
+            // A column, including the scale-zero numeric coercion of an integer
+            // column, can be read here without a recursive call per operand.
+            #[inline(always)]
+            fn operand(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
+                match e {
+                    Expr::Col(i, _) => row.num(*i),
+                    Expr::Cast(a, DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric(m), _)
+                        if *m < 4 && let Expr::Col(i, _) = &**a && let Some(n) = int_of(row.get(*i)?) =>
+                    {
+                        Some(n.map(|x| (x as i128, 0)))
+                    }
+                    _ => expr_num(e, row),
+                }
+            }
+            let (a, b) = (operand(&args[0], row)?, operand(&args[1], row)?);
             let (Some((x, sx)), Some((y, sy))) = (a, b) else {
                 return Some(None);
             };

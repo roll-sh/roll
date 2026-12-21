@@ -41396,6 +41396,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Aggregating projected lookup runs and filtering stored text (agent 365, cand/a365-6, 2026-12-21)
+
+A projection that passes through a nested loop's rows now also passes through its run of
+matches. Both aggregate loops reuse one row, changing the inner values at each match.
+Borrow a single grouping column until insertion. Read numeric column operands directly.
+A parallel scan with a lone byte-compatible LIKE and no probe can mark the rows in place.
+BENCH has the plain dist SF1 pairs. All 22 hashes and counts match. Instructions fell
+0.20%, cycles +0.21%, elapsed +0.04%. q11 −8.16%, q20 −4.23%. All four results and
+COSTS OFF plans match 18.6, costed plans match the base. q13 elapsed −0.81% overall.
+Watch q13 cycles (+1.76%, +2.14% in short runs) and q05 elapsed (+2.22%, +1.48%).
+Dropped row-key packing after small q20 savings and slower q19–21 timings, then a separate
+integer/date recheck loop after flat total instructions and higher cycles.
+Next try preparing numeric operands once per lookup run on q11 (1.0040× 18.6), and
+skipping sorts for a single probe with verified ordered keys on q20 (1.0546×).
+
 ## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
 
 PointReader records each L1 block's first key once. Prefetch and plan by block, then

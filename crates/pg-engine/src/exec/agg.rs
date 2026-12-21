@@ -3356,6 +3356,15 @@ impl AggNode {
         Ok(hashed.order(self.table_buckets(ctx).unwrap_or(1)))
     }
 
+    /// A projection over a parameterized nested loop may have a run
+    /// of matches ready. Only ask such inputs for their projected tail.
+    fn lookup_runs(&self) -> bool {
+        use crate::sql::plan::{JoinKind, Plan};
+        let Some(Plan::Agg { input, .. }) = self.narrow.as_deref().or(self.plan.as_deref()) else { return false };
+        let Plan::Project { input, .. } = &**input else { return false };
+        matches!(&**input, Plan::Join { kind: JoinKind::Inner | JoinKind::Left, params, .. } if !params.is_empty())
+    }
+
     /// The planner's estimate of the groups.
     fn estimated_groups(&self, ctx: &ExecCtx) -> f64 {
         self.plan.as_ref().map_or(0.0, |p| super::pghash::agg_estimate(p, ctx).rows)
@@ -3664,6 +3673,20 @@ impl AggNode {
                     let st = states.as_mut().expect("the group");
                     for row in fvals.chunks_exact(fwidth) {
                         fed(&n.aggs, st, row)?;
+                    }
+                }
+            }
+            None if self.lookup_runs() => {
+                while let Some(mut row) = input.next(ctx)? {
+                    if states.is_none() {
+                        states = Some(begin()?);
+                    }
+                    let st = states.as_mut().expect("the group");
+                    fed(&self.aggs, st, &row)?;
+                    if let Some(mut tail) = input.projected_tail() {
+                        while tail.advance(&mut row, ctx)? {
+                            fed(&self.aggs, st, &row)?;
+                        }
                     }
                 }
             }
@@ -3988,19 +4011,28 @@ impl AggNode {
             macro_rules! turn {
                 ($row:expr, $exprs:expr, $kernels:expr, $aggs:expr, $cols:expr) => {{
                     ctx.check()?;
-                    key.clear();
-                    match $kernels {
-                        None => {
-                            for g in $exprs {
-                                key.push(eval(g, $row, ctx)?);
+                    // A plain column is already the whole key. Borrow it
+                    // for lookup and copy it only when inserting a group.
+                    let key: &[Value] = if let [crate::sql::expr::Expr::Col(i, _)] = ($exprs).as_slice()
+                        && let Some(v) = ($row).get(*i)
+                    {
+                        std::slice::from_ref(v)
+                    } else {
+                        key.clear();
+                        match $kernels {
+                            None => {
+                                for g in $exprs {
+                                    key.push(eval(g, $row, ctx)?);
+                                }
+                            }
+                            Some(ks) => {
+                                for (g, k) in $exprs.iter().zip(ks.iter()) {
+                                    key.push(super::nodes::eval_with(k.as_ref(), g, $row, ctx)?);
+                                }
                             }
                         }
-                        Some(ks) => {
-                            for (g, k) in $exprs.iter().zip(ks.iter()) {
-                                key.push(super::nodes::eval_with(k.as_ref(), g, $row, ctx)?);
-                            }
-                        }
-                    }
+                        &key
+                    };
                     let again = match last_on {
                         true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
                         false => None,
@@ -4012,17 +4044,17 @@ impl AggNode {
                             last_on = last_hit >= LAST_TRIED / 8;
                         }
                     }
-                    let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
-                    let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
+                    let hkey = if nondet && again.is_none() { Some(group_key(key, &colls)) } else { None };
+                    let h = if again.is_none() { index.hash(hkey.as_deref().unwrap_or(key)) } else { 0 };
                     let found = match again {
                         Some(g) => Some(g),
-                        None => find_group!(h, hkey.as_ref().unwrap_or(&key)),
+                        None => find_group!(h, hkey.as_deref().unwrap_or(key)),
                     };
                     let gi = match found {
                         Some(i) => i,
                         None if spill.as_ref().is_some_and(|s| s.spilling) => {
                             // Spill mode: the row goes to its partition.
-                            let hk = hkey.as_ref().unwrap_or(&key);
+                            let hk = hkey.as_deref().unwrap_or(key);
                             let pg = if red.iter().any(|r| *r) {
                                 let hk: Vec<Value> = hk.iter().zip(&red).filter(|(_, r)| !**r).map(|(v, _)| v.clone()).collect();
                                 hashed.hash(&hk)
@@ -4033,7 +4065,7 @@ impl AggNode {
                             continue;
                         }
                         None => {
-                            let key = key.clone();
+                            let key = key.to_vec();
                             let hkey = hkey.unwrap_or_default();
                             new_group!(h, key, hkey)
                         }
@@ -4097,6 +4129,19 @@ impl AggNode {
                         }
                     };
                     turn!(row, &n.groups, &n.kernels, &n.aggs, Some(&n.cols[..]));
+                }
+            } else if !parts && batch.is_none() && self.lookup_runs() {
+                while let Some(mut row) = input.next(ctx)? {
+                    let mut tail = input.projected_tail();
+                    let mut first = true;
+                    // A turn that spills or feeds a held group continues
+                    // this loop, advancing to the next inner match.
+                    while std::mem::take(&mut first) || match &mut tail {
+                        Some(t) => t.advance(&mut row, ctx)?,
+                        None => false,
+                    } {
+                        turn!(&row, &self.groups, key_kernels, &self.aggs, None);
+                    }
                 }
             } else {
             loop {
