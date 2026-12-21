@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Exact numeric division by powers of ten (cand/a367-7, 2026-12-21)
+
+INSERT SELECT computes the quotient and the assignment cast in separate
+projections, so matching a cast directly around division missed the load.
+For an integer cast to unconstrained numeric divided by a constant ±10^k
+with k from 0 to 38, use a checked coefficient shift. Share PostgreSQL's
+scale selection with ordinary division and fall back for rounding or overflow.
+Assignment casts still see the full quotient with trailing zeros.
+Plain dist analytic load saved 6.4% of instructions and 9.4% of cycles.
+Peak RSS rose 0.6 MiB. pgbench and OLTP instructions held steady. pgbench
+wall time varied by order, with an isolated median up 0.7% and mean up 2.6%.
+Gaps to 18.6 in G instructions are 0.23 for init, 0.57 for OLTP and 0.65
+for analytic. Next investigate reusing the input row for assignment casts.
+
 ## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
 
 An indexless heap can take 256 short generate_series rows at a time through
@@ -46957,6 +46971,20 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Estimated heap ctids after an unclean close and VACUUM** (cand/a364-16, 2026-12-21).
+On restore reserve offsets through the highest moved row on each old page.
+Treat unknown free space as zero when updating that count. No format change.
+When an UPDATE finds no room in the free space map, append its version.
+Treating scattered space as one hole had discarded all known positions.
+The unclean reopen case now gives 600 distinct ctids (597 on 60cb03ad1a).
+All 14 restart traces passed. A wide UPDATE kept row 36 at (0,36) as in
+PostgreSQL 18.6. On 12,000 updates with VACUUM at 6,000 the HOT, new-page
+and page counts went from 11,438 / 312 / 44 to 11,850 / 150 / 39 as in 18.6.
+Still open are synthetic ctids after other losses of placement (including
+INSERT after VACUUM), pruning on every update of a page and lost slot reuse
+past 4096 recent XIDs. Consider compacting the ~600 bytes of line pointer
+state per tracked page with updates. No speed claim.
 
 **Distinct live ctids after VACUUM on estimated heaps** (cand/a364-15, 2026-12-21).
 Both UPDATE paths consumed a count of free slots and returned the high water
