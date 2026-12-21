@@ -4068,73 +4068,13 @@ fn rows_once(p: &crate::sql::plan::Plan) -> bool {
 
 // ── INSERT ──
 
-/// Whether an INSERT's rows past its first few thousand can wait for its end to go in the
-/// heap model (`sizing::CopyLoad::deferred_inserts`): nothing the statement runs before it
-/// ends can read the table's model or the rows' TIDs. That is COPY's multi-insert rule (no
-/// BEFORE ROW trigger, no volatile default) plus no RETURNING or ON CONFLICT, no RLS or
-/// volatile check, and a source that runs nothing volatile and doesn't read the table
-/// (whose scan could prune the pages the rows go to).
-/// (`shape`: `deferrable_shape`'s answer, asked once.)
-fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx, shape: &mut Option<bool>) -> bool {
-    *shape.get_or_insert_with(|| deferrable_shape(plan)) && !trigger::any(&plan.rules.triggers, true, true, tt::INSERT, ctx)
-}
-
-/// A domain CHECK can call back into SQL, including through an array's
-/// element type or a composite field. Expr::walk visits the value being
-/// coerced, but the checks themselves live on the coercion.
-fn volatile_domain(d: &crate::sql::expr::DomainCoerce) -> bool {
-    d.checks.iter().any(|(_, e)| volatile_check(e))
-        || d.base.as_deref().is_some_and(volatile_domain)
-        || d.fields.iter().any(|(_, field)| volatile_domain(field))
-}
-
-fn volatile_check(e: &Expr) -> bool {
-    let mut volatile = e.is_volatile();
-    e.walk(&mut |x| {
-        if let Expr::CoerceToDomain(_, d) = x {
-            volatile |= volatile_domain(d);
-        }
-    });
-    volatile
-}
-
-/// `model_deferrable`'s conditions but the BEFORE ROW triggers that fire (which the
-/// session's settings decide): those of the plan alone.
-fn deferrable_shape(plan: &InsertPlan) -> bool {
-    let rules = &plan.rules;
-    let t = &rules.table;
-    if rules.view
-        || t.partkey.is_some()
-        || t.foreign.is_some()
-        || plan.route.is_some()
-        || plan.on_conflict.is_some()
-        || !plan.returning.is_empty()
-        || !rules.rls_checks.is_empty()
-        || rules.checks.iter().any(|(_, e)| volatile_check(e))
-        || rules.domain_checks.iter().flatten().any(|d| volatile_domain(d))
-    {
-        return false;
-    }
-    let volatile_default = rules.defaults.iter().flatten().any(|d| {
-        let mut v = false;
-        d.walk(&mut |e| match e {
-            crate::sql::expr::Expr::Call(f, ..) if f.volatility == 'v' && f.name != "nextval" => v = true,
-            crate::sql::expr::Expr::Subquery(_) => v = true,
-            Expr::CoerceToDomain(_, d) if volatile_domain(d) => v = true,
-            _ => {}
-        });
-        v
-    });
-    !volatile_default
-        && !crate::sql::paths::plan_volatile_deep(&plan.source)
-        && reads_only_others(&plan.source, t)
-}
-
+/// Can this simple INSERT defer its heap model work and use the bulk
+/// write paths? Nothing it runs may observe or change the rows or indexes.
 /// The sink hides writes until it closes, and FreshUnique only knows the
 /// keys the outer load added. A nested INSERT would miss earlier keys. Even
 /// an IMMUTABLE function (e.g. an index expression) can call a volatile
 /// helper, so require plain indexes and built-in expressions throughout.
-fn isolated_load(plan: &InsertPlan) -> bool {
+fn deferrable_shape(plan: &InsertPlan) -> bool {
     use crate::catalog::FIRST_USER_OID;
     use crate::sql::plan::{Access, Plan};
 
@@ -4160,15 +4100,17 @@ fn isolated_load(plan: &InsertPlan) -> bool {
         safe
     }
 
-    fn source(p: &Plan) -> bool {
+    fn source(p: &Plan, target: &Table) -> bool {
         match p {
-            Plan::Project { input, exprs } => exprs.iter().all(expression) && source(input),
-            Plan::Filter { input, pred } => expression(pred) && source(input),
+            Plan::Project { input, exprs } => exprs.iter().all(expression) && source(input, target),
+            Plan::Filter { input, pred } => expression(pred) && source(input, target),
             Plan::FunctionScan { calls, .. } => calls.iter().all(|c| {
-                c.func.oid < FIRST_USER_OID && c.func.name == "generate_series" && c.body.is_none()
+                c.func.oid < FIRST_USER_OID && c.func.name == "generate_series"
+                    && c.func.volatility != 'v' && c.body.is_none()
                     && c.domains.iter().all(Option::is_none) && c.args.iter().all(expression)
             }),
-            Plan::Scan(s) => s.index.is_none() && matches!(s.access, Access::Unplanned | Access::Seq)
+            Plan::Scan(s) => s.table.oid != target.oid && !target.inherits.contains(&s.table.oid)
+                && s.index.is_none() && matches!(s.access, Access::Unplanned | Access::Seq)
                 && s.table.foreign.is_none() && !s.table.columns.iter().any(|c| c.virtual_gen)
                 && s.part.is_none() && s.part_excl.is_none() && s.phv_quals.is_empty()
                 && s.filter.iter().all(expression) && s.excl.iter().flat_map(|es| es.iter()).all(expression)
@@ -4180,7 +4122,9 @@ fn isolated_load(plan: &InsertPlan) -> bool {
     }
 
     let rules = &plan.rules;
-    rules.domain_checks.iter().all(Option::is_none)
+    !rules.view && rules.table.partkey.is_none() && plan.route.is_none()
+        && !rules.table.columns.iter().any(|c| c.virtual_gen)
+        && rules.domain_checks.iter().all(Option::is_none)
         && rules.defaults.iter().flatten().all(expression)
         && rules.checks.iter().all(|(_, e)| expression(e))
         && rules.indexes.iter().all(|b| {
@@ -4189,7 +4133,7 @@ fn isolated_load(plan: &InsertPlan) -> bool {
         })
         && match &plan.copy {
             Some(c) => c.plain,
-            None => source(&plan.source),
+            None => source(&plan.source, &rules.table),
         }
 }
 
@@ -4203,54 +4147,6 @@ fn at_most_one_row(p: &crate::sql::plan::Plan) -> bool {
         P::Project { input, .. } => at_most_one_row(input),
         _ => false,
     }
-}
-
-/// Whether a plan (its sub-selects and CTEs too) is made only of plain reading nodes, none
-/// scanning table `t` or one it inherits from.
-fn reads_only_others(p: &crate::sql::plan::Plan, t: &crate::catalog::Table) -> bool {
-    use crate::sql::plan::Plan as P;
-    let ok = match p {
-        P::Scan(s) => s.table.oid != t.oid && !t.inherits.contains(&s.table.oid),
-        P::With { ctes, .. } => ctes.iter().all(|(_, c)| reads_only_others(c, t)),
-        // Column definition lists hold only domain OIDs until execution.
-        P::FunctionScan { calls, .. } => calls.iter().all(|c| c.domains.iter().all(Option::is_none)),
-        P::One
-        | P::Empty { .. }
-        | P::Values { .. }
-        | P::Barrier { .. }
-        | P::Context { .. }
-        | P::Filter { .. }
-        | P::Project { .. }
-        | P::ProjectSet { .. }
-        | P::Agg { .. }
-        | P::Window { .. }
-        | P::Sort { .. }
-        | P::Limit { .. }
-        | P::Distinct { .. }
-        | P::SetOp { .. }
-        | P::Append { .. }
-        | P::Join { .. }
-        | P::CteScan { .. }
-        | P::Recursive { .. }
-        | P::WorkScan { .. } => true,
-        _ => false,
-    };
-    if !ok {
-        return false;
-    }
-    let mut es = Vec::new();
-    crate::sql::explain::node_exprs(p, &mut es);
-    let mut fine = true;
-    for e in es {
-        e.walk(&mut |x| {
-            match x {
-                Expr::Subquery(s) => fine &= reads_only_others(&s.plan, t),
-                Expr::CoerceToDomain(_, d) => fine &= !volatile_domain(d),
-                _ => {}
-            }
-        });
-    }
-    fine && crate::sql::explain::plan_inputs(p).iter().all(|c| reads_only_others(c, t))
 }
 
 pub struct InsertNode {
@@ -4659,7 +4555,6 @@ impl InsertNode {
         let source = source(&plan, ctx)?;
         let last_table = plan.rules.table.oid;
         let copied = plan.copy.as_ref().filter(|_| !rules.view && rules.table.partkey.is_none());
-        // (And an INSERT … SELECT whose source runs nothing volatile: `model_deferrable`.)
         let simple = plan.on_conflict.is_none()
             && plan.returning.is_empty()
             && rules.triggers.is_empty()
@@ -4673,13 +4568,15 @@ impl InsertNode {
             crate::repl::log::multi_insert(ctx);
         }
         let select = plan.copy.is_none() && !at_most_one_row(&plan.source);
-        let isolated = simple && (multi || select) && isolated_load(&plan);
         let unique = rules.indexes.iter().any(checks_rows);
-        let deferrable = (select || isolated || (simple && !unique && plan.copy.is_none()))
-            && model_deferrable(&plan, ctx, &mut shape);
+        // Keep single-row INSERTs with unique checks on the ordinary
+        // path without walking their expressions.
+        let deferrable = simple
+            && (multi || select || plan.copy.is_none() && !unique)
+            && *shape.get_or_insert_with(|| deferrable_shape(&plan));
         // Only the outer load's keys may enter an initially empty unique
         // index while FreshUnique answers checks in place of reading it.
-        let fresh = if isolated && deferrable && unique {
+        let fresh = if deferrable && unique {
             let fresh = FreshUnique::start(rules, ctx)?;
             if select {
                 SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4688,12 +4585,11 @@ impl InsertNode {
         } else {
             None
         };
-        let plain = simple
-            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)))
-            && (multi || plan.copy.is_none() && deferrable);
+        let plain = simple && (multi || deferrable)
+            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)));
         // COPY holds its rows until their multi-insert batch has TIDs.
         // INSERT … SELECT stores each row with its TID as it goes.
-        let bulk = isolated && deferrable && plain && rules.table.has_rowid() && !ctx.txn.borrow().sink_open();
+        let bulk = (multi || select) && deferrable && plain && rules.table.has_rowid() && !ctx.txn.borrow().sink_open();
         let sink = bulk.then_some(false);
         let copy_load = match copied {
             Some(c) => Some(super::sizing::CopyLoad::start(&rules.table, c.multi, c.freeze, bulk, ctx)),

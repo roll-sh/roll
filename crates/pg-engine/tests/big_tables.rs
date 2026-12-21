@@ -679,6 +679,40 @@ fn generated_load_index_callback_checks_unique_keys() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
 }
 
+/// A SQL wrapper's STABLE declaration says nothing about the volatile
+/// helper it calls. Duplicate keys must abort both tables' writes.
+#[test]
+fn generated_load_stable_wrapper_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(k int PRIMARY KEY);
+        CREATE FUNCTION ins(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN INSERT INTO audit VALUES (CASE WHEN x IN (5000,6000,9998) THEN -1 ELSE x END); RETURN 1; END $$;
+        CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql STABLE AS 'SELECT ins(x)';
+        CREATE TABLE t(i int CHECK (w(i) > 0))");
+    let err = s.query("INSERT INTO t SELECT g FROM generate_series(1,10000) g").unwrap_err();
+    assert_eq!(err.code, "23505");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+}
+
+/// A volatile helper called through a STABLE PL/pgSQL wrapper sees
+/// previous rows of the statement, including before the first spill.
+#[test]
+fn generated_load_stable_wrapper_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE FUNCTION f(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x = 2 THEN RETURN EXISTS (SELECT 1 FROM t WHERE i = 1); END IF; RETURN true; END $$;
+        CREATE FUNCTION sw(x int) RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN f(x); END $$;
+        CREATE TABLE t(i int);
+        ALTER TABLE t ADD CHECK (sw(i));
+        INSERT INTO t SELECT g FROM generate_series(1,10000) g");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(10000)]"]);
+}
+
 /// A domain function's EXCEPTION block rolls its own INSERT back, including
 /// when the outer statement is large enough to use the bulk sink.
 #[test]
