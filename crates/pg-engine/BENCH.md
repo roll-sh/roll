@@ -3424,7 +3424,19 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
-## Keeping generated loads out of compaction (cand/a367-5d, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5e, 2026-12-21)
+
+| Shipped PGO, mean of both orders | G user instructions | G user cycles | Client ms |
+|---|---:|---:|---:|
+| pgbench init s1 | 1.559 → 1.397 (−10.4%) | 0.706 → 0.581 (−17.8%) | 219 → 200 (−8.6%) |
+| OLTP 100k | 2.727 → 2.360 (−13.5%) | 1.231 → 0.965 (−21.7%) | 333 → 295 (−11.3%) |
+| Analytic 200k | 6.986 → 6.947 (−0.6%) | 3.111 → 3.037 (−2.4%) | 834 → 821 (−1.5%) |
+| COPY 1M serial + now() | 12.615 → 12.347 (−2.1%) | 6.392 → 6.143 (−3.9%) | 2328.8 → 2329.5 (+0.03%) |
+
+| PGO conditions | Reading |
+|---|---|
+| Before the 5e rebase | 587f31a07c and 089d4682c1 each trained once. Both used the same merged profile. All 3441 hot functions covered, 7 of the top 300 changed size (1.25% of counts), no change in inline status. |
+| Lane A | Base then candidate, then reverse, 0.88 and 0.48 foreign cores. Excluded holds at 2.33 and 1.63. Same settings and order of loads as plain dist. Counters include CHECKPOINT. Times cover the client process or psql COPY command, excluding CHECKPOINT. COPY wall moved −5.3% then +5.4%. |
 
 | Plain dist, format 5 off | Base | Candidate | Candidate | Base | Mean change |
 |---|---:|---:|---:|---:|---:|
@@ -3451,7 +3463,7 @@ G (-21.7%).
 | COPY | Load the integers 1 through 1M from a text file into v of serial_load(id serial PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(), v int NOT NULL). In all four arms id matched v, the sum was 500000500000 and all timestamps were equal. |
 | Lane A | 0.50 and 0.32 foreign cores. Instructions decide. Client seconds excluding CHECKPOINT in table order were 0.23/0.20/0.23/0.23, 0.36/0.36/0.40/0.36, 1.00/0.97/0.99/0.97 and 2.701/2.720/2.701/3.017. Cycles and elapsed time are indicative only. |
 | COPY alone | The preceding analytic load left work for the base's flush thread. To isolate COPY's CPU and peak, start fresh servers with the same settings for COPY alone. Lane A 0.33 and 0.21 foreign cores, same order, no perf record. G instructions 15.037/15.026/15.028/15.040 (−0.1%), G cycles 7.942/7.769/7.755/7.638 (−0.4%), client seconds 2.761/2.733/2.727/2.649 (+0.9%). No elapsed time win established. |
-| COPY peak | Isolated VmHWM 196.1/195.6/205.5/196.5 MiB (+2.1%), anon + shmem 161.2/160.3/170.1/161.7 MiB (+2.3%). Both mixed and isolated peaks rose in the candidate-first pair only. Cause unresolved. |
+| COPY peak | Isolated VmHWM 196.1/195.6/205.5/196.5 MiB (+2.1%), anon + shmem 161.2/160.3/170.1/161.7 MiB (+2.3%). A separate comparison points to mimalloc retention. Mean peaks went from 197.1 to 205.5 MiB with the default purge delay (0.49/0.14 foreign cores) and 179.3 to 178.6 MiB with immediate purging (0.26/0.15). Both wrote the same four runs by row count. |
 | First pair only | Concurrent perf record at 4000003 user instructions per sample. Flush thread samples over total were 46/352 to 1/298, 68/551 to 1/508, 17/1440 to 1/1444 and 62/3459 to 15/3419. Samples undercount perf stat. |
 | Storage | Cgroup io.stat wbytes summed across devices in MiB changed from 13.27 to 7.12, 15.33 to 9.55, 32.16 to 28.99 and 272.76 to 270.45. |
 | Cache tradeoff | Initial cb4cc4a94e kept all blocks warm at 1.623 G pgbench instructions but raised peak RSS by 4.8 MiB at init and 10.0 MiB overall (1.84/1.07 foreign cores). Storage debug trace at 0.33 foreign cores showed the base dropping 16 cache chunks at compaction and remapping them for the next scan. The final candidate leaves cold blocks to the first query. |
