@@ -1978,6 +1978,40 @@ fn vector_batches_match_rows() {
     on_session_thread(vector_batches_match_rows_inner);
 }
 
+/// A key that repeats across batches. Compare a worker scan with short chunks and
+/// a row-at-a-time scan. The float sum sees the addition order, and a group's extrema
+/// can change even after many batches with losing strings, ties or NULLs.
+#[test]
+fn repeated_groups_keep_float_order_and_text_extrema() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::{RUN_ROWS, started_here, with_chunks_per_worker, without_serial_inline};
+        use std::sync::atomic::Ordering::Relaxed;
+        pg_engine::exec::sizing::with_max_versions(100, || {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = open(dir.path());
+            let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            s.query("CREATE TABLE a (g int, x float8, n numeric(9,2), t text)").unwrap();
+            s.query(
+                "INSERT INTO a SELECT i % 313, CASE (i / 313) % 4 WHEN 0 THEN 1e17 WHEN 2 THEN -1e17 ELSE 1 END, i / 13.0, \
+                 CASE WHEN i % 313 = 0 OR i % 13 = 0 THEN NULL WHEN i % 3 = 0 THEN '' ELSE 'é' || (i * 197 % 101) END \
+                 FROM generate_series(1, 32000) i",
+            )
+            .unwrap();
+            s.query("ANALYZE a").unwrap();
+            last_level_only(&s);
+            let q = "SELECT g, count(*), sum(x), avg(n), min(t), max(t) FROM a GROUP BY g ORDER BY g";
+            s.query("SET min_parallel_table_scan_size = 0; SET max_parallel_workers_per_gather = 2").unwrap();
+            let (started, before) = (started_here(), RUN_ROWS.load(Relaxed));
+            let got = out(&mut s, q);
+            assert_eq!(got.len(), 313);
+            assert!(started_here() > started && RUN_ROWS.load(Relaxed) > before);
+            assert_eq!(got, with_chunks_per_worker(64, || out(&mut s, q)));
+            s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+            assert_eq!(got, without_serial_inline(|| out(&mut s, q)));
+        });
+    });
+}
+
 /// min / max over a text or varchar column goes through column batches (`partial::best_rows`
 /// over the strings' bytes where they lie), and gives what the row path gives: columns of few
 /// values and of many (a column block's two string layouts), NULLs, a column added with a
