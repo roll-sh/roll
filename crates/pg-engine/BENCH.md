@@ -35258,6 +35258,20 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Input | maint3 spill SSTs before COMMIT, lane B at 2.96 foreign cores |
 | Replay | Zstandard 1.5.7 offline at 1.06 foreign cores. Verified every decompression. Calculated size with the writer's raw fallback, index offsets, bloom and footer. Level 1 matched each file exactly. |
 
+## ALTER keeps unaffected btree entries only on heaps without lock records (cand/a364-6e, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 10.3094 / 7.1109 / 7.1109 / 10.3095 | 508.4 / 364.4 / 326.5 / 512.5 | 539.0 / 426.2 / 426.0 / 542.8 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 10.6544 / 7.4510 / 7.4508 / 10.6543 | 598.4 / 443.2 / 491.9 / 614.4 | 645.2 / 525.4 / 524.1 / 645.2 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `33e127bda5` (same delta as 6d `dad39e0124`, measured before rebasing onto cand/a364-8) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE (all with xmax = 0), two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.54, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
+
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 
 b50 = origin `b87a427ab4`, n50 = `7a466b5102` (cand/a352-50 on it). TPC-H SF1 on lane C (362's `tpch.sh`, copied to
