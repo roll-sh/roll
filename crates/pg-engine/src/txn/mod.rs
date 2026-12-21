@@ -2368,6 +2368,61 @@ impl TxnState {
             .collect()
     }
 
+    /// ALTER of an unindexed column with unchanged row keys. Unlike a
+    /// put_fresh, these keys have older versions. The relation lock excludes
+    /// writers, the transaction has no earlier writes to supersede, and a
+    /// range deletion hides all older versions of the heap, including the
+    /// out-of-line values. Keep the entries between those two ranges.
+    pub(crate) fn begin_heap_replacement(&mut self, oid: u32) -> Result<Option<spill::FreshRun>> {
+        use crate::storage::keys::index_prefix;
+        if self.read_only || self.isolation.txn_snapshot() || self.serializable_tracked()
+            || !self.savepoints.is_empty() || self.wrote || !self.writes.is_empty() || self.runs.is_some()
+            || self.sink.is_some() || self.held.is_some() || self.loading.is_some()
+            || !self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
+        {
+            return Ok(None);
+        }
+        // An event trigger reads again at the statement's original snapshot.
+        // Entries committed during a lock wait would be invisible there.
+        if self.snapshot_ts != self.statement_snapshot_ts() {
+            return Ok(None);
+        }
+        // commit_in writes pending xmax records after range deletions.
+        // Don't reuse a key that could receive an old version's lock.
+        if self.mx.as_ref().is_some_and(|mx| !mx.state.is_empty()) {
+            return Ok(None);
+        }
+        // The first write assigns the XID and decides whether to capture
+        // logical changes. A captured rewrite needs rewrite_insert per row.
+        self.cur_xid();
+        if self.log.is_some() {
+            return Ok(None);
+        }
+        // Use TRUNCATE's exact marker key. A later TRUNCATE supersedes
+        // this deletion, and no marker is a prefix of another when SSTs
+        // append the inverted version. Recovery keeps only the latest
+        // marker per start, so never narrow a previous table deletion.
+        let start = index_prefix(oid, 0);
+        let end = index_prefix(oid, 1);
+        if self.get_raw(&crate::storage::rdel::marker_key(&start))?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {
+            return Ok(None);
+        }
+        self.delete_range(start, end)?;
+        self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
+        let ts = self.position() as u64 + 1;
+        self.journal.push((Vec::new(), None));
+        self.derived.clear();
+        let dir = self.db.store.spill_dir().join(self.id.to_string());
+        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
+        Ok(Some(runs.fresh_run(self.write_cid, ts, false)?))
+    }
+
+    /// The replacement heap, once for each row in key order. Subsequent
+    /// writes invalidate its link to the commit as for any other run.
+    pub(crate) fn finish_heap_replacement(&mut self, run: spill::FreshRun) -> Result<()> {
+        self.runs.as_mut().expect("began a replacement").add_fresh_run(run)
+    }
+
     /// Delete every key in [start, end) (TRUNCATE, DROP TABLE): one marker write that the
     /// store applies to the whole range at commit (`storage::rdel`) instead of a delete per
     /// key. Its own buffered writes in the range go (journaled, for savepoints and
@@ -2808,6 +2863,28 @@ impl TxnState {
 
     pub fn sink_open(&self) -> bool {
         self.sink.is_some()
+    }
+
+    /// The new heap of a plain CREATE TABLE AS. Its rows arrive in
+    /// ascending row-id order, unseen by the query that supplies them.
+    /// Require its own open sink, with no collection or sizing in it.
+    pub(crate) fn load_heap_run(&mut self) -> Result<Option<spill::FreshRun>> {
+        if self.sink.is_none() || self.held.is_some() || self.loading.is_some() {
+            return Ok(None);
+        }
+        let ts = self.position() as u64 + 1;
+        self.journal.push((Vec::new(), None));
+        self.derived.clear();
+        let dir = self.db.store.spill_dir().join(self.id.to_string());
+        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
+        runs.fresh_run(self.write_cid, ts, false).map(Some)
+    }
+
+    /// The new heap, once for each row in key order. Subsequent
+    /// writes invalidate its link to the commit as for any other run.
+    pub(crate) fn finish_heap_run(&mut self, run: spill::FreshRun) -> Result<()> {
+        self.wrote = true;
+        self.runs.as_mut().expect("began a heap run").add_fresh_run(run)
     }
 
     /// The load is done (or something is about to read its writes): what the sink holds goes

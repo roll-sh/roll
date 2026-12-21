@@ -3424,29 +3424,36 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
-## Keeping generated loads out of compaction (cand/a367-5c, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5d, 2026-12-21)
 
 | Plain dist, format 5 off | Base | Candidate | Candidate | Base | Mean change |
 |---|---:|---:|---:|---:|---:|
-| pgbench init s1, G user instructions | 1.842 | 1.670 | 1.670 | 1.877 | -10.2% |
-| OLTP 100k, G user instructions | 3.236 | 2.847 | 2.847 | 3.236 | -12.0% |
-| Analytic 200k, G user instructions | 8.234 | 8.182 | 8.183 | 8.234 | -0.6% |
-| pgbench init s1, G user cycles | 0.783 | 0.741 | 0.758 | 0.930 | -12.5% |
-| OLTP 100k, G user cycles | 1.579 | 1.234 | 1.198 | 1.624 | -24.1% |
-| Analytic 200k, G user cycles | 3.575 | 3.665 | 3.692 | 3.730 | +0.7% |
-| Peak RSS through pgbench init s1, MiB | 95.9 | 88.6 | 86.6 | 92.9 | -7.2% |
-| Peak RSS through OLTP 100k, MiB | 113.0 | 103.8 | 101.1 | 115.4 | -10.3% |
-| Peak RSS through Analytic 200k, MiB | 140.4 | 133.4 | 133.7 | 140.7 | -4.9% |
-| Peak anon + shmem through pgbench init s1, MiB | 60.1 | 51.0 | 49.2 | 56.5 | -14.1% |
-| Peak anon + shmem through OLTP 100k, MiB | 73.8 | 65.4 | 63.9 | 77.7 | -14.7% |
-| Peak anon + shmem through Analytic 200k, MiB | 103.1 | 96.0 | 96.2 | 103.6 | -7.0% |
+| pgbench init s1, G user instructions | 1.838 | 1.672 | 1.671 | 1.882 | -10.1% |
+| OLTP 100k, G user instructions | 3.236 | 2.848 | 2.848 | 3.236 | -12.0% |
+| Analytic 200k, G user instructions | 8.235 | 8.185 | 8.186 | 8.234 | -0.6% |
+| COPY 1M serial + now(), G user instructions | 15.388 | 15.085 | 15.085 | 15.388 | -2.0% |
+| pgbench init s1, G user cycles | 0.794 | 0.711 | 0.724 | 0.940 | -17.2% |
+| OLTP 100k, G user cycles | 1.346 | 1.304 | 1.272 | 1.369 | -5.1% |
+| Analytic 200k, G user cycles | 3.681 | 3.722 | 3.804 | 3.613 | +3.2% |
+| COPY 1M serial + now(), G user cycles | 8.033 | 7.899 | 7.880 | 8.331 | -3.6% |
+| Peak RSS through pgbench init s1, MiB | 95.9 | 85.9 | 88.7 | 92.6 | -7.4% |
+| Peak RSS through OLTP 100k, MiB | 112.8 | 103.2 | 102.9 | 115.5 | -9.7% |
+| Peak RSS through Analytic 200k, MiB | 142.3 | 133.7 | 134.4 | 142.9 | -6.0% |
+| Peak RSS through COPY 1M serial + now(), MiB | 266.2 | 264.1 | 275.6 | 262.9 | +2.0% |
+| Peak anon + shmem through pgbench init s1, MiB | 58.7 | 49.3 | 50.5 | 56.3 | -13.2% |
+| Peak anon + shmem through OLTP 100k, MiB | 75.9 | 64.2 | 65.1 | 77.7 | -15.9% |
+| Peak anon + shmem through Analytic 200k, MiB | 103.9 | 96.9 | 96.6 | 106.0 | -7.8% |
+| Peak anon + shmem through COPY 1M serial + now(), MiB | 228.6 | 226.9 | 238.7 | 225.7 | +2.5% |
 
 | Conditions | Reading |
 |---|---|
-| Builds | 63a40615ae and 28bdde6d6f before clean replay as 0aca4074d0 on 587f31a07c. Fresh plain dist server per arm, 2 GiB cache and synchronous commit. Run pgbench -i -I dtGvp, OLTP and analytic in order. Server cgroup perf stat includes CHECKPOINT after each. VmHWM and cgroup sampled every 5 ms. |
-| Lane A | 0.44 and 0.91 foreign cores. Instructions decide. Client seconds excluding CHECKPOINT in table order were 0.23/0.25/0.26/0.26, 0.40/0.36/0.40/0.43 and 1.00/1.01/1.01/1.12. Cycles and elapsed time are indicative only. |
-| First pair only | Concurrent perf record at 4000003 user instructions per sample. Flush thread samples over total were 45/351 to 0/325, 93/626 to 1/491 and 21/1458 to 2/1454. Samples undercount perf stat. Zero samples cannot establish zero work. |
-| Storage | Both orders kept the two 100k account heaps linked in L1 after CHECKPOINT. Cgroup io.stat wbytes summed across devices in MiB changed from 13.27 to 7.12, 15.33 to 9.55 and 32.16 to 28.99. |
+| Builds | 587f31a07c and 88a965811f. Fresh plain dist server per arm, 2 GiB cache and synchronous commit. Run pgbench -i -I dtGvp, OLTP, analytic and COPY in order. Server cgroup perf stat includes CHECKPOINT after each. VmHWM and cgroup sampled every 5 ms. |
+| COPY | Load the integers 1 through 1M from a text file into v of serial_load(id serial PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(), v int NOT NULL). In all four arms id matched v, the sum was 500000500000 and all timestamps were equal. |
+| Lane A | 0.50 and 0.32 foreign cores. Instructions decide. Client seconds excluding CHECKPOINT in table order were 0.23/0.20/0.23/0.23, 0.36/0.36/0.40/0.36, 1.00/0.97/0.99/0.97 and 2.701/2.720/2.701/3.017. Cycles and elapsed time are indicative only. |
+| COPY alone | The preceding analytic load left work for the base's flush thread. To isolate COPY's CPU and peak, start fresh servers with the same settings for COPY alone. Lane A 0.33 and 0.21 foreign cores, same order, no perf record. G instructions 15.037/15.026/15.028/15.040 (−0.1%), G cycles 7.942/7.769/7.755/7.638 (−0.4%), client seconds 2.761/2.733/2.727/2.649 (+0.9%). No elapsed time win established. |
+| COPY peak | Isolated VmHWM 196.1/195.6/205.5/196.5 MiB (+2.1%), anon + shmem 161.2/160.3/170.1/161.7 MiB (+2.3%). Both mixed and isolated peaks rose in the candidate-first pair only. Cause unresolved. |
+| First pair only | Concurrent perf record at 4000003 user instructions per sample. Flush thread samples over total were 46/352 to 1/298, 68/551 to 1/508, 17/1440 to 1/1444 and 62/3459 to 15/3419. Samples undercount perf stat. |
+| Storage | Cgroup io.stat wbytes summed across devices in MiB changed from 13.27 to 7.12, 15.33 to 9.55, 32.16 to 28.99 and 272.76 to 270.45. |
 | Cache tradeoff | Initial cb4cc4a94e kept all blocks warm at 1.623 G pgbench instructions but raised peak RSS by 4.8 MiB at init and 10.0 MiB overall (1.84/1.07 foreign cores). Storage debug trace at 0.33 foreign cores showed the base dropping 16 cache chunks at compaction and remapping them for the next scan. The final candidate leaves cold blocks to the first query. |
 | PostgreSQL 18.6 | Earlier reference from the same harness, 1.058/2.050/6.399 G, 1.76 foreign cores. Default roll maintenance_work_mem 64 MiB versus 256 MiB on PostgreSQL. All four arms matched PostgreSQL's 19 relpages and reltuples pairs and ordered COPY digests for accounts, dim, fact and pgbench_accounts. |
 
@@ -35257,6 +35264,40 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## CREATE TABLE AS skips unused keys and reuses short tuple sizes (cand/a364-9, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `CREATE TABLE m3 AS SELECT * FROM m` | 1 | 4.0980 / 3.5733 / 3.5733 / 4.0980 | 94.2 / 102.1 / 102.8 / 100.3 | 143.1 / 143.0 / 142.9 / 143.0 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `015f8a2b4d`, new `123d7564a3` (same delta as `e46ce61b52`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.40, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+| Diagnostic | Same CTAS and build with store compression disabled for raw writes, unchanged sync, 900k rows and sum(id) 450000700000 checked after each run |
+| Raw profile | 290 LBR samples at period 4,000,003, about 78% coverage. Input file layouts and checksum work differ, so deltas estimate net codec cost |
+
+| Diagnostic only, plain dist | G user instructions | New SST bytes | Lane B foreign cores |
+|---|---|---|---:|
+| Normal input and output | 3.5733 / 3.5734 | 15,725,642 | 0.89 |
+| Same compressed input, raw output | 2.0813 / 2.0813 | 49,233,707 | 0.89 |
+| Raw input and output, one profiled run | 1.4794 | 49,233,706 | 0.20 |
+
+## CREATE TABLE AS streams the heap into sorted runs (cand/a364-7, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `CREATE TABLE m3 AS SELECT * FROM m` | 1 | 4.8060 / 4.0980 / 4.0980 / 4.8060 | 206.1 / 96.5 / 100.4 / 205.8 | 235.3 / 142.8 / 143.6 / 236.1 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `015f8a2b4d` (patch of `8beda70f61`, rebased as `60b27dcd9a` onto 6e which already has the identical `FreshRun::push_row`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.42, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+
 ## ALTER reuses heap sizing and writes sorted index runs (cand/a364-5, 2026-12-21)
 
 | Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
@@ -35283,6 +35324,20 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 |---|---|
 | Input | maint3 spill SSTs before COMMIT, lane B at 2.96 foreign cores |
 | Replay | Zstandard 1.5.7 offline at 1.06 foreign cores. Verified every decompression. Calculated size with the writer's raw fallback, index offsets, bloom and footer. Level 1 matched each file exactly. |
+
+## ALTER keeps unaffected btree entries only on heaps without lock records (cand/a364-6e, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `ALTER COLUMN c TYPE numeric` | 1 | 10.3094 / 7.1109 / 7.1109 / 10.3095 | 508.4 / 364.4 / 326.5 / 512.5 | 539.0 / 426.2 / 426.0 / 542.8 |
+| `ADD COLUMN d int DEFAULT (random() * 100)::int` | 1 | 10.6544 / 7.4510 / 7.4508 / 10.6543 | 598.4 / 443.2 / 491.9 / 614.4 | 645.2 / 525.4 / 524.1 / 645.2 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `33e127bda5` (same delta as 6d `dad39e0124`, measured before rebasing onto cand/a364-8) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE (all with xmax = 0), two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.54, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | ALTER TYPE 11.6 G, ADD volatile 8.3 G (`maint.sh`, CTAS setup) |
 
 ## Static result types: the TPC-H 22 (2026-12-20, agent 352)
 

@@ -5854,7 +5854,7 @@ pub fn loaded(
     let mut load = Loading::start(t, frozen, rows.is_sorted_by(|a, b| a.0 < b.0));
     let mut tids = Vec::with_capacity(rows.len());
     for (k, r) in rows {
-        tids.extend(load.add_row(k, r, ctx));
+        load.add_row(k, r, ctx, &mut tids);
     }
     tids.extend(load.finish(ctx));
     tids
@@ -5896,8 +5896,10 @@ pub struct Loading<'t> {
     t: &'t Table,
     frozen: bool,
     in_order: bool,
+    fillfactor: usize,
     /// The rows not placed yet: (key, tuple length, values going out of line).
-    buf: Vec<(Vec<u8>, usize, Vec<NewExt>)>,
+    /// Keep a hidden row-id key inline (8 bytes of prefix and 9 of integer).
+    buf: Vec<(smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
     /// Past `max_versions`: the estimate placing the rows, the bulk insert it models.
     est: Option<(EstHeap, FastMap<(u32, u64), Bulk>, u64)>,
     /// The last key added (`in_order`'s check).
@@ -5914,6 +5916,7 @@ impl<'t> Loading<'t> {
             t,
             frozen,
             in_order,
+            fillfactor: heap_fillfactor(t),
             buf: Vec::new(),
             est: None,
             #[cfg(debug_assertions)]
@@ -5922,22 +5925,21 @@ impl<'t> Loading<'t> {
     }
 
     /// A row of values under `key`: its compression noted, its layout taken. The TIDs placed
-    /// now, of the rows added before it still unplaced and of this one (none while the load
-    /// may still be modelled).
-    pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Vec<Tid> {
+    /// now are appended to `tids`, all waiting rows before this one.
+    pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx, tids: &mut Vec<Tid>) {
         note_compression(self.t, row, Some(key), ctx);
         let (len, exts) = layout(self.t, row, ctx, &HashSet::new());
-        self.add(key, len, exts, ctx)
+        self.add(key, len, exts, ctx, tids)
     }
 
     /// A row stored as it was (no value out of line, its tuple of `len` bytes, at most
     /// `TOAST_THRESHOLD`: nothing compressed or noted, as `inserted_stored` takes it).
-    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx) -> Vec<Tid> {
+    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
         debug_assert!(len <= TOAST_THRESHOLD);
-        self.add(key, len, Vec::new(), ctx)
+        self.add(key, len, Vec::new(), ctx, tids)
     }
 
-    fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx) -> Vec<Tid> {
+    fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
         #[cfg(debug_assertions)]
         {
             if self.in_order {
@@ -5945,22 +5947,34 @@ impl<'t> Loading<'t> {
             }
             self.last = Some(key.to_vec());
         }
-        if self.est.is_some() {
-            return vec![self.place(key, len)];
+        if self.est.is_none() {
+            if self.buf.len() < max_versions() {
+                self.buf.push((smallvec::SmallVec::from_slice(key), len, exts));
+                return;
+            }
+            self.begin_estimate(ctx);
+            tids.reserve(self.buf.len() + 1);
+            for (k, len, _) in std::mem::take(&mut self.buf) {
+                tids.push(self.place(&k, len));
+            }
         }
-        self.buf.push((key.to_vec(), len, exts));
-        if self.buf.len() <= max_versions() {
-            return Vec::new();
-        }
-        self.begin_estimate(ctx);
-        std::mem::take(&mut self.buf).into_iter().map(|(k, len, _)| self.place(&k, len)).collect()
+        tids.push(self.place(key, len));
     }
 
     fn place(&mut self, key: &[u8], len: usize) -> Tid {
         let (est, bulk, txn) = self.est.as_mut().expect("loading into an estimate");
-        let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
         est.writes += 1;
-        tid.expect("a fresh heap places every row")
+        // A fresh load has only one writer, no free space to reuse and
+        // no updates. Only a page change needs add_in's bulk state and key.
+        let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
+        let reserve = heapsim::BLCKSZ * (100 - self.fillfactor.min(100)) / 100;
+        if need + reserve <= est.room && (est.items as usize) < relsize::MAX_HEAP_TUPLES {
+            est.room -= need;
+            est.items += 1;
+            return (est.fill, est.items);
+        }
+        est.add_in(len, self.fillfactor, Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)))
+            .expect("a fresh heap places every row")
     }
 
     fn begin_estimate(&mut self, ctx: &ExecCtx) {
@@ -5969,7 +5983,7 @@ impl<'t> Loading<'t> {
         // whatever the table's key. Rows in key order are as stored.
         // (A bulk insert skipping the free space map, as the modelled heap's: its
         // extensions' pages past the last row stay new.)
-        let ff = heap_fillfactor(self.t);
+        let ff = self.fillfactor;
         let est = EstHeap {
             order: if self.in_order { EstOrder::InOrder } else { EstOrder::Placed },
             ..EstHeap::default()
@@ -6018,7 +6032,7 @@ impl<'t> Loading<'t> {
         for (k, len, exts) in rows {
             if !exts.is_empty() {
                 let saved = save_toast(heaps, btrees, tt, &Vis::new(xids).with_multis(&ctx.sess.db.multis), t.toast, exts, xid, false);
-                tt.rows.insert(k.clone(), saved);
+                tt.rows.insert(k.to_vec(), saved);
             }
             tids.push(h.insert(&k, len, xid, 0, &mut mode));
         }
@@ -6467,6 +6481,21 @@ pub struct Detached {
 /// Only a modelled heap uses the old-to-new key map in `reattach`.
 pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
     db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+}
+
+/// Locks outlive rollback. A modelled heap records a lock by key and
+/// TID without xmin, so the replacement may not
+/// be modelled. Check both the estimate and the committed records,
+/// including those from before the heap outgrew its model. A cold
+/// table may have no estimate yet. The transaction checks pending locks.
+pub(crate) fn can_reuse_rowids(oid: u32, rows: usize, db: &Database) -> bool {
+    if rows <= max_versions()
+        || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
+    {
+        return false;
+    }
+    let (a, b) = crate::txn::multixact::xmax_range(oid);
+    db.store.scan(&a, &b, db.store.visible_ts()).next().is_none()
 }
 
 /// Move the old models only after the new rows have passed validation.

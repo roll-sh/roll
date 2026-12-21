@@ -13903,19 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
-## Keeping generated loads out of compaction (cand/a367-5c, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5d, 2026-12-21)
 
 A large plain INSERT SELECT opens the sink after first-row defaults and checks.
 The sink hides writes until it closes. In 5b an index or CHECK function could
-insert duplicate primary keys or miss earlier rows through a STABLE wrapper.
-COPY and later collisions past 10k rows also failed on 63a40615ae.
-Heap deferral, FreshUnique and the sink now require plain sources and targets
-with known built-in operations. Other loads use ordinary writes. Savepoints
-journal nested writes. At commit split buffered fresh writes around disjoint runs.
-Keeping all blocks cached added 5 MiB at init and 10 MiB overall. After a
-measured reload, unindexed ANALYZE and primary builds on modelled heaps reuse
-warm blocks and leave cold ones to queries. Peak RSS fell in both orders.
-Plain dist instructions fell 10.2% at pgbench init, 12.0% for OLTP and 0.6% for analytic.
+insert duplicate keys or miss earlier rows through a STABLE wrapper. In 5c an
+internal alias could disguise a callback as md5. Check registered names and
+OIDs before deferring, using FreshUnique or opening a sink. Sequence and time
+defaults, scalar casts and IN comparisons qualify. Retain rows for AFTER and
+transition events after close. Journal nested savepoint writes. Split buffered
+fresh writes around disjoint runs at commit. Keeping all blocks cached added
+5 MiB at init and 10 MiB overall. After a measured reload, unindexed ANALYZE
+and primary builds on modelled heaps reuse warm blocks and leave cold ones to queries.
+Plain dist pgbench and OLTP instructions fell 10% and 12%. Analytic cycles rose 3.2%.
+Serial COPY alone used similar CPU. Peak RSS rose in one order (BENCH).
 Next investigate heap placement, expression evaluation and btree inserts.
 
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
@@ -46898,6 +46899,35 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
+Plain streamed scans borrow values directly. Merge and TOAST paths keep
+their keys. Reuse short tuple lengths only after checking tags, text lengths
+and ASCII. Place rows that fit on a fresh bulk writer's current page directly.
+PostgreSQL 18.6 confirmed 1,802 matching values and ctids at fillfactor 75.
+The width-only mutant misplaced row 115. All targets, 66 big_tables tests
+in verify and verify-checked, and the three golden tests passed. The separate
+unoptimised insert_select_from_stored_rows stack overflow still reproduces.
+Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
+(−12.8%). VmHWM 143.1 to 143.0 MiB, 200 ms sampled peak 97.3 to 102.5 MiB.
+Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
+1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
+Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
+Keep row ids and stored bytes together while the sizing model delays TIDs.
+Reuse the output key, header and TID buffer. Once a plain scan supplies
+stored rows past the model limit, write sorted runs up to the spill limit.
+Decoded rows use the normal TOAST encoder. Savepoints and SSI keep the
+usual write path. Assign the XID before checking for logical capture.
+Tested mixed input across runs, rollback, update and restart. PostgreSQL
+18.6 confirmed all 1,400 values and TIDs match a decoded copy and all 100
+inserts reach test_decoding on the first write. Both mutants failed.
+Before rebase, plain and checked big_tables, all targets and golden passed.
+Plain dist, lane B at 0.42 foreign cores, 4.806 to 4.098 G user instructions
+(-14.7%), peak anonymous plus shared memory 205.95 to 98.45 MiB.
+CTAS is 0.94 G over the PostgreSQL 18.6 reference of 3.16 G. The profile
+puts about 54% in Zstandard. Next try keyless reads and reuse tuple lengths.
+
 **ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
 For a heap known to exceed the model limit, compute each tuple length once for
 compression, placement and the live page count. Measure plain btrees from column
@@ -46913,6 +46943,22 @@ original 857 and 909 MiB. TYPE is 1.29 G under the 18.6 reference. ADD is 2.35 G
 Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALTERs
 and CTAS. Next address the memory increase and ADD gap by investigating reuse
 of unchanged index entries, then streamed CTAS.
+
+**ALTER keeps btree entries on large heaps without lock records** (cand/a364-6e, 2026-12-21).
+Keep ordered row ids under AccessExclusiveLock for numeric rewrites of an
+unindexed column. Write new TIDs and xmin in one sorted run. Use TRUNCATE's
+marker key. Rebuild if an existing deletion is wider, snapshots disagree
+or logical capture is active after XID assignment.
+Use fresh keys for modelled heaps, small replacements, pending lock writes,
+locks in the estimate or any committed xmax record. Dropped 6c's changes
+to lock handling after three regressions on 23ba44d19f involving savepoint
+rollback, a later command error and a lock on a discarded heap after reopen.
+Defer the layout reset until conversion succeeds as in cand/a364-8.
+All 65 big_tables tests passed in both profiles, plus all targets and golden.
+6d plain dist, lane B at 0.54 foreign cores, G user instructions and peak MiB
+(anonymous + shared memory), TYPE 10.309 to 7.111, 510.4 to 345.4.
+ADD volatile 10.654 to 7.451, 606.4 to 467.6. No timing claim.
+TYPE is 4.49 G under the 18.6 reference. ADD is 0.85 G under. CTAS remains open.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
