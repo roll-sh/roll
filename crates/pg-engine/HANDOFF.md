@@ -46883,6 +46883,21 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
+Keep row ids and stored bytes together while the sizing model delays TIDs.
+Reuse the output key, header and TID buffer. Once a plain scan supplies
+stored rows past the model limit, write sorted runs up to the spill limit.
+Decoded rows use the normal TOAST encoder. Savepoints and SSI keep the
+usual write path. Assign the XID before checking for logical capture.
+Tested mixed input across runs, rollback, update and restart. PostgreSQL
+18.6 confirmed all 1,400 values and TIDs match a decoded copy and all 100
+inserts reach test_decoding on the first write. Both mutants failed.
+Before rebase, plain and checked big_tables, all targets and golden passed.
+Plain dist, lane B at 0.42 foreign cores, 4.806 to 4.098 G user instructions
+(-14.7%), peak anonymous plus shared memory 205.95 to 98.45 MiB.
+CTAS is 0.94 G over the PostgreSQL 18.6 reference of 3.16 G. The profile
+puts about 54% in Zstandard. Next try keyless reads and reuse tuple lengths.
+
 **ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
 For a heap known to exceed the model limit, compute each tuple length once for
 compression, placement and the live page count. Measure plain btrees from column
