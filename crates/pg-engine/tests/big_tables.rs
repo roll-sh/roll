@@ -266,6 +266,51 @@ fn rewrite_entries_and_constraints() {
     }
 }
 
+/// After ALTER, the same btree built with an always-true predicate under
+/// a savepoint goes through the general write and measure paths. Compare
+/// its pages, TIDs, duplicate keys and included NULLs after a restart.
+#[test]
+fn rewrite_index_pages_and_entries() {
+    let rewritten = |general| with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(1 << 16, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE rw (id int NOT NULL, k text, b text, payload text) WITH (fillfactor=60, autovacuum_enabled=off);
+            INSERT INTO rw SELECT i, CASE WHEN i % 11 <> 0 THEN repeat('x', 32) || (i % 7)::text END,
+                CASE WHEN i % 3 <> 0 THEN repeat('b', i % 180) END,
+                repeat('v', CASE WHEN i % 91 = 0 THEN 5000 ELSE i % 100 END) FROM generate_series(1, 1500) i;
+            CREATE UNIQUE INDEX rw_id ON rw (id DESC)");
+        let predicate = if general { "WHERE id > 0" } else { "" };
+        run(&mut s, &format!("CREATE INDEX rw_k ON rw (k DESC NULLS LAST) INCLUDE (b) {predicate}"));
+        run(&mut s, "BEGIN");
+        if general {
+            run(&mut s, "SAVEPOINT p");
+        }
+        run(&mut s, "ALTER TABLE rw ALTER COLUMN id TYPE bigint USING 1501 - id;
+            COMMIT");
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('rw', 'rw_k', 'rw_id') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let q = "SELECT id, ctid, length(b), length(payload) FROM rw WHERE id > 0 AND k = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2'";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_k"));
+        let mut by_index = rows(&mut s, q);
+        by_index.sort();
+        run(&mut s, "RESET enable_seqscan;
+            SET enable_indexscan = off;
+            SET enable_indexonlyscan = off");
+        let mut by_heap = rows(&mut s, q);
+        by_heap.sort();
+        assert_eq!(by_index, by_heap);
+        assert!(by_index.len() > 100);
+        (stats, by_index)
+    });
+    assert_eq!(rewritten(false), rewritten(true));
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
@@ -560,6 +605,47 @@ fn integer_key_builds_read_stored_rows() {
         assert_eq!(stats[0], stats[1]);
         assert_eq!(stats[0], stats[2]);
     });
+}
+
+/// Compare generated numeric values with the numeric_out / float8in path,
+/// including display zeros and values past exact binary64 operands.
+#[test]
+fn generated_load_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE gen (i int, x float8, y numeric(12,2), h text);
+        INSERT INTO gen SELECT i, (i::bigint * 2654435761 % 1000003) / 1000.0,
+            i::bigint / 8.0, md5(i::text) FROM generate_series(-100, 100) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen
+        WHERE x = ((i::bigint * 2654435761 % 1000003) / 1000.0)::text::float8
+          AND y = round(i::numeric / 8.0, 2)
+          AND length(h) = 32 AND h = encode(decode(h, 'hex'), 'hex')"), ["[Int8(201)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE i = 1 AND h = 'c4ca4238a0b923820dcc509a6f75849b'"), ["[Int8(1)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
+        (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
+        WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
+    let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
+    assert_eq!(err.code, "22012");
+    let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
+    assert_eq!(err.code, "22003");
+}
+
+#[test]
+fn analyze_after_load_counts_indexes_without_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE loaded (k int PRIMARY KEY, v int) WITH (autovacuum_enabled = off);
+        CREATE INDEX loaded_v ON loaded (v);
+        INSERT INTO loaded SELECT k, k % 7 FROM generate_series(1, 2000) k;
+        VACUUM ANALYZE loaded");
+    for (n, vacuum) in [(2000, ""), (1900, "DELETE FROM loaded WHERE k <= 100;\nVACUUM (ANALYZE, INDEX_CLEANUP OFF) loaded")] {
+        run(&mut s, vacuum);
+        let q = format!("SELECT count(*) FROM pg_class WHERE relname IN ('loaded_pkey','loaded_v')
+            AND reltuples = {n} AND relpages > 1 AND relpages * 8192 = pg_relation_size(oid)");
+        assert_eq!(rows(&mut s, &q), ["[Int8(2)]"]);
+    }
 }
 
 /// A savepoint forces the row-at-a-time build. Compare its entire btree image

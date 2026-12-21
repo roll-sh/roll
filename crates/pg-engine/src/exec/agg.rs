@@ -3356,6 +3356,15 @@ impl AggNode {
         Ok(hashed.order(self.table_buckets(ctx).unwrap_or(1)))
     }
 
+    /// A projection over a parameterized nested loop may have a run
+    /// of matches ready. Only ask such inputs for their projected tail.
+    fn lookup_runs(&self) -> bool {
+        use crate::sql::plan::{JoinKind, Plan};
+        let Some(Plan::Agg { input, .. }) = self.narrow.as_deref().or(self.plan.as_deref()) else { return false };
+        let Plan::Project { input, .. } = &**input else { return false };
+        matches!(&**input, Plan::Join { kind: JoinKind::Inner | JoinKind::Left, params, .. } if !params.is_empty())
+    }
+
     /// The planner's estimate of the groups.
     fn estimated_groups(&self, ctx: &ExecCtx) -> f64 {
         self.plan.as_ref().map_or(0.0, |p| super::pghash::agg_estimate(p, ctx).rows)
@@ -3664,6 +3673,20 @@ impl AggNode {
                     let st = states.as_mut().expect("the group");
                     for row in fvals.chunks_exact(fwidth) {
                         fed(&n.aggs, st, row)?;
+                    }
+                }
+            }
+            None if self.lookup_runs() => {
+                while let Some(mut row) = input.next(ctx)? {
+                    if states.is_none() {
+                        states = Some(begin()?);
+                    }
+                    let st = states.as_mut().expect("the group");
+                    fed(&self.aggs, st, &row)?;
+                    if let Some(mut tail) = input.projected_tail() {
+                        while tail.advance(&mut row, ctx)? {
+                            fed(&self.aggs, st, &row)?;
+                        }
                     }
                 }
             }
@@ -4097,6 +4120,16 @@ impl AggNode {
                         }
                     };
                     turn!(row, &n.groups, &n.kernels, &n.aggs, Some(&n.cols[..]));
+                }
+            } else if !parts && batch.is_none() && self.lookup_runs() {
+                while let Some(mut row) = input.next(ctx)? {
+                    let mut tail = input.projected_tail();
+                    let mut first = true;
+                    // A turn that spills or feeds a held group continues
+                    // this loop, advancing to the next inner match.
+                    while std::mem::take(&mut first) || tail.as_mut().map_or(Ok(false), |t| t.advance(&mut row, ctx))? {
+                        turn!(&row, &self.groups, key_kernels, &self.aggs, None);
+                    }
                 }
             } else {
             loop {

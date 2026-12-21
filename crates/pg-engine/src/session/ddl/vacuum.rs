@@ -1909,7 +1909,7 @@ impl Ddl<'_, '_> {
     /// table once an index. What each stores is what `index_built` one after the other
     /// stores: an index's measure reads its own model and the heap's, and the table's
     /// statistics are the same pass's each time.
-    pub(super) fn indexes_built(&mut self, t: &Table, indexes: &[crate::catalog::Index], rows: Option<Vec<(Vec<u8>, crate::exec::Row)>>) -> Result<()> {
+    pub(super) fn indexes_built(&mut self, t: &Table, indexes: &[crate::catalog::Index], rows: Option<super::table::RewrittenRows>) -> Result<()> {
         if indexes.is_empty() {
             return Ok(());
         }
@@ -2038,7 +2038,7 @@ impl Ddl<'_, '_> {
         t: &Table,
         indexes: Option<Option<u32>>,
         mut each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
-        rows_in: Option<Vec<(Vec<u8>, crate::exec::Row)>>,
+        rows_in: Option<super::table::RewrittenRows>,
     ) -> Result<Option<RowMeasure>> {
         let db = &self.ctx.sess.db;
         let blocks = crate::exec::sizing::heap_blocks(t, self.ctx);
@@ -2247,23 +2247,63 @@ impl Ddl<'_, '_> {
         if given_done {
             MEASURED_FROM_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // A large ALTER may have packed the heap while placing its rows.
+        // For btrees on columns the pass needs only the key bytes and tuple
+        // sizes. Read those by reference, as key_bytes and index_tuple do.
+        let mut packed_live = None;
         if let Some(given) = rows_in {
-            for (dkey, mut row) in given {
-                self.ctx.check()?;
-                rows += 1;
-                for &i in &virt {
-                    if let Some(v) = row.get_mut(i) {
-                        *v = Value::Null;
+            let plain = given.live.is_some() && modelled.is_none() && need.is_some() && ixs.iter().all(|ix| {
+                ix.bix.index.method == "btree" && ix.modelled.is_none() && ix.big.is_none() && ix.own.is_none()
+                    && ix.bix.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(i, _) if *i < t.columns.len()))
+            });
+            if plain {
+                packed_live = given.live;
+                rows = given.rows.len();
+                let keys: Vec<_> = ixs.iter_mut().map(|ix| {
+                    ix.tuples = rows;
+                    ix.keys.reserve(rows);
+                    let cols: Vec<_> = ix.bix.keys.iter().map(|k| match k {
+                        crate::sql::expr::Expr::Col(i, _) => *i,
+                        _ => unreachable!(),
+                    }).chain(ix.bix.index.include.iter().copied()).collect();
+                    (cols, relsize::fixed_index_tuple(&ix.types))
+                }).collect();
+                let mut key = Vec::new();
+                for (_, row) in given.rows {
+                    self.ctx.check()?;
+                    for (ix, (cols, fixed)) in ixs.iter_mut().zip(&keys) {
+                        key.clear();
+                        for &i in &cols[..ix.bix.keys.len()] {
+                            crate::storage::keys::encode_value(&mut key, &row[i], false);
+                        }
+                        let size = fixed.filter(|_| cols.iter().all(|&i| !row[i].is_null())).unwrap_or_else(|| {
+                            let mut size = relsize::IndexTupleSize::default();
+                            for (&i, ty) in cols.iter().zip(&ix.types) {
+                                size.push(&row[i], ty, &text);
+                            }
+                            size.size()
+                        });
+                        ix.keys.push(measure_key(&key, size));
                     }
                 }
-                let mut tid = (0, 0);
-                if modelled.is_none() {
-                    let size = self.row_tuple_size(t, &types, &virt, &mut row);
-                    packer.push(size);
-                    sample_bytes += size;
-                    tid = packer.last();
+            } else {
+                for (dkey, mut row) in given.rows {
+                    self.ctx.check()?;
+                    rows += 1;
+                    for &i in &virt {
+                        if let Some(v) = row.get_mut(i) {
+                            *v = Value::Null;
+                        }
+                    }
+                    let mut tid = (0, 0);
+                    if modelled.is_none() {
+                        let size = self.row_tuple_size(t, &types, &virt, &mut row);
+                        packer.push(size);
+                        sample_bytes += size;
+                        tid = packer.last();
+                    }
+                    measure_indexes!(&dkey[..], row, tid);
                 }
-                measure_indexes!(&dkey[..], row, tid);
             }
         }
         // (The loop twice: for a scan with column blocks whose rows it decodes from them
@@ -2433,7 +2473,7 @@ impl Ddl<'_, '_> {
         }
         let (modelled, live) = match modelled {
             Some(n) => (Some(n), n),
-            None => (None, estimated.or(kept_live.map(|k| k.0)).unwrap_or_else(|| packer.pages())),
+            None => (None, estimated.or(kept_live.map(|k| k.0)).or(packed_live).unwrap_or_else(|| packer.pages())),
         };
         if whole {
             let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, layout, rows, live, xmin: xmins, may_toast };

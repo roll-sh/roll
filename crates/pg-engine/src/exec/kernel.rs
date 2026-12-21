@@ -243,7 +243,21 @@ pub fn expr_num(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
         }
         Expr::Call(def, args, DataType::Numeric(_)) if args.len() == 2 && def.strict => {
             let op = crate::sql::func::ops::num_op(def.imp)?;
-            let (a, b) = (expr_num(&args[0], row)?, expr_num(&args[1], row)?);
+            // A column, including the scale-zero numeric coercion of an integer
+            // column, can be read here without a recursive call per operand.
+            let operand = |e: &Expr| match e {
+                Expr::Col(i, _) => row.num(*i),
+                Expr::Cast(a, DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric(m), _)
+                    if *m < 4 && let Expr::Col(i, _) = &**a =>
+                {
+                    match row.num(*i)? {
+                        n @ (None | Some((_, 0))) => Some(n),
+                        Some(_) => None,
+                    }
+                }
+                _ => expr_num(e, row),
+            };
+            let (a, b) = (operand(&args[0])?, operand(&args[1])?);
             let (Some((x, sx)), Some((y, sy))) = (a, b) else {
                 return Some(None);
             };
@@ -1300,6 +1314,11 @@ impl K {
         match self {
             K::Col(i) => row.int(*i),
             K::Const(v) => small_int(v),
+            // A widening cast leaves the operand in range. The inner
+            // expression still checks overflow in its own result type.
+            K::Cast(a, types, _) if matches!(&**types,
+                (DataType::Int2, DataType::Int4 | DataType::Int8) | (DataType::Int4, DataType::Int8)
+            ) => a.int(row),
             K::Int { op, args, ret, .. } => {
                 // (Both operands before a NULL one: the call is strict.)
                 let (a, b) = (operand(&args[0], row)?, operand(&args[1], row)?);
