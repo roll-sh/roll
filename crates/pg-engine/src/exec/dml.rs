@@ -7458,12 +7458,6 @@ pub fn truncate(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
     let end = super::toast::table_end(t.oid);
     // (One range deletion, however many rows, entries and values: `storage::rdel`.)
     ctx.txn.borrow_mut().delete_range(start, end)?;
-    reset_heap(t, ctx)
-}
-
-/// Reset version locks and layout after clearing a heap. A rewrite
-/// that kept the entries also rebuilds the indexes' size estimates.
-pub(crate) fn reset_heap(t: &Table, ctx: &ExecCtx) -> Result<()> {
     // (And the xmax kept for its versions: `multixact::XMAX_PREFIX`.)
     let (a, b) = crate::txn::multixact::xmax_range(t.oid);
     ctx.txn.borrow_mut().delete_range(a, b)?;
