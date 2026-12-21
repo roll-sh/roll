@@ -226,7 +226,8 @@ fn hash_join_batches_clean_up_after_completion_limit_and_error() {
 }
 
 /// PostgreSQL 18.6 Hash Right Semi Join. The first passing probe in heap
-/// order emits the entire chain once, even when stored in reverse key order.
+/// order emits the entire chain once. Updating the first stored row moves
+/// it past the other probes in heap order but leaves its storage key unchanged.
 #[test]
 fn right_semi_first_passing_probe() {
     use pg_engine::exec::scan::SEMI_MATCHES;
@@ -245,6 +246,7 @@ fn right_semi_first_passing_probe() {
         "insert into probes values (90,3,7,1),(80,2,1,2),(70,null,1,2),(60,1,3,4),
             (50,3,0,9),(40,2,4,5),(30,1,7,8),(20,4,2,2)",
         "insert into probes select g, g, g, g+1 from generate_series(100,1099) g",
+        "update probes set k=2, a=0 where id=90",
         "analyze owners",
         "analyze probes",
     ] {
@@ -259,8 +261,8 @@ fn right_semi_first_passing_probe() {
     // Old rows lack the new column. Restarting must neither lose nor repeat a match.
     q(&mut s, "alter table probes add column flag int default 1").unwrap();
     assert_eq!(q(&mut s, &sql.replace("a<b", "a<b and flag=1")).unwrap(), expected);
-    // A NULL comparison at the end of the range, after the earlier matches.
-    q(&mut s, "update probes set a=null where id=90").unwrap();
+    // A NULL comparison after the earlier matches.
+    q(&mut s, "update probes set a=null where id=20").unwrap();
     assert_eq!(q(&mut s, sql).unwrap(), expected);
     drop(s);
     eng.shutdown();
