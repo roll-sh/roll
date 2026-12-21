@@ -7901,7 +7901,7 @@ impl ScanNode {
         let Access::Bitmap(q, _) = &s.access else { return Ok(None) };
         let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
         if !spec.keys.is_empty() || !spec.unordered || self.bound.is_some() || self.proj.is_some()
-            || s.sys || s.with_key || ctx.instrumented() || index.predicate.is_some()
+            || s.sys || s.with_key || ctx.instrumented() || index.method != "btree" || index.predicate.is_some()
             || bounds.any.is_some() || bitmap_runs(q) || !ctx.outer.borrow().is_empty()
             || s.table.columns.iter().any(|c| c.virtual_gen)
             || !super::sizing::heap_scan_splits(&s.table, false, ctx)
@@ -7919,7 +7919,7 @@ impl ScanNode {
         }
         self.stat = StatTarget::Off;
         self.keys = Some(Keys::List(Vec::new().into_iter()));
-        self.plan = dense.plan;
+        std::mem::swap(&mut self.plan, &mut dense.plan);
         Ok(Some(par))
     }
 
