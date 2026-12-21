@@ -3424,6 +3424,32 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Keeping generated loads out of compaction (cand/a367-5b, 2026-12-21)
+
+| Plain dist, format 5 off | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|
+| pgbench init s1, G user instructions | 1.878 | 1.671 | 1.671 | 1.882 | -11.1% |
+| OLTP 100k, G user instructions | 3.236 | 2.847 | 2.847 | 3.236 | -12.0% |
+| Analytic 200k, G user instructions | 8.234 | 8.184 | 8.182 | 8.234 | -0.6% |
+| pgbench init s1, G user cycles | 0.950 | 0.731 | 0.700 | 0.917 | -23.4% |
+| OLTP 100k, G user cycles | 1.594 | 1.236 | 1.208 | 1.427 | -19.1% |
+| Analytic 200k, G user cycles | 3.677 | 3.666 | 3.622 | 3.606 | +0.1% |
+| Peak RSS through pgbench init s1, MiB | 91.1 | 85.8 | 88.6 | 93.5 | -5.5% |
+| Peak RSS through OLTP 100k, MiB | 114.6 | 103.5 | 103.4 | 111.2 | -8.4% |
+| Peak RSS through Analytic 200k, MiB | 139.3 | 132.1 | 140.6 | 137.0 | -1.3% |
+| Peak anon + shmem through pgbench init s1, MiB | 54.8 | 49.2 | 51.9 | 57.4 | -9.8% |
+| Peak anon + shmem through OLTP 100k, MiB | 78.5 | 66.9 | 66.4 | 74.2 | -12.7% |
+| Peak anon + shmem through Analytic 200k, MiB | 102.9 | 95.4 | 103.4 | 100.5 | -2.3% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | 63a40615ae and dc001877da (measured as 9a30a4eb30 before folding the fix into the first commit). Fresh server per arm, 2 GiB cache and synchronous commit. Run pgbench -i -I dtGvp, OLTP and analytic in order. Server cgroup perf stat includes CHECKPOINT after each. VmHWM and cgroup sampled every 5 ms. |
+| Lane A | 1.16 and 1.22 foreign cores. Instructions decide. Client seconds excluding CHECKPOINT in table order were 0.24/0.21/0.24/0.25, 0.37/0.34/0.33/0.41 and 1.05/0.96/0.94/0.97. Cycles and elapsed time are indicative only. |
+| First pair only | Concurrent perf record at 4000003 user instructions per sample. Flush thread samples over total fell from 52/368 to 0/312, 91/598 to 1/472 and 25/1466 to 1/1404. Samples undercount perf stat. Zero samples cannot establish zero work. |
+| Storage | Both orders kept the two 100k account heaps linked in L1 after CHECKPOINT. Cgroup io.stat wbytes summed across devices in MiB fell from 13.27 to 7.12, 15.33 to 9.55 and 32.16 to 28.99. |
+| Cache tradeoff | Initial cb4cc4a94e kept all blocks warm at 1.623 G pgbench instructions but raised peak RSS by 4.8 MiB at init and 10.0 MiB overall (1.84/1.07 foreign cores). Storage debug trace at 0.33 foreign cores showed the base dropping 16 cache chunks at compaction and remapping them for the next scan. The final candidate leaves cold blocks to the first query. |
+| PostgreSQL 18.6 | Earlier reference from the same harness, 1.058/2.050/6.399 G, 1.76 foreign cores. Default roll maintenance_work_mem 64 MiB versus 256 MiB on PostgreSQL. All four arms matched PostgreSQL's 19 relpages and reltuples pairs and ordered COPY digests for accounts, dim, fact and pgbench_accounts. |
+
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
 
 | Plain dist, format 4, lane A | Baseline | Candidate | Candidate | Baseline | Mean change |

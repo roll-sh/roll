@@ -1166,6 +1166,7 @@ impl Session {
             let copy = Arc::new(crate::sql::plan::CopyLines {
                 table: t.name.as_str().into(),
                 multi,
+                plain: rd.st.plain,
                 freeze: f.freeze,
                 binary: f.binary,
                 feed: Default::default(),

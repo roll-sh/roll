@@ -2957,7 +2957,7 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
     })
 }
 
-/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × / % and
+/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
 /// numeric + − × computed as numbers, numeric division by its pure call),
 /// for a node that evaluates its expressions a row at a
 /// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
@@ -4142,7 +4142,6 @@ impl Node for FunctionScanNode {
                 }
             }
         }
-        let single = self.iters.len() == 1 && !self.ordinality;
         let mut any = false;
         let mut row = Vec::new();
         for (((it, n), one), doms) in self.iters.iter_mut().zip(&self.ncols).zip(&self.one_field).zip(&self.domains) {
@@ -4151,9 +4150,6 @@ impl Node for FunctionScanNode {
                     any = true;
                     let r = srf_columns(r?, *n, *one);
                     check_domains(&r, doms, ctx)?;
-                    if single && r.capacity() == r.len() {
-                        return Ok(Some(r));
-                    }
                     row.extend(r);
                 }
                 None => {

@@ -40,6 +40,8 @@ pub struct Measured {
     pub ts: u64,
     /// The store's watch of the table (`Store::watch_untouched`).
     pub armed: u64,
+    /// Collected during a bulk reload, before any maintenance scan.
+    pub from_load: bool,
     /// The column types it was measured with (a stored row's size depends on them).
     pub layout: u64,
     pub rows: usize,
@@ -94,6 +96,13 @@ impl Unchanged {
         }
         self.forget(table);
         None
+    }
+
+    /// A one-pass maintenance scan after a whole-table reload. Keep using any
+    /// warm blocks, but don't populate the shared cache with the entire heap
+    /// alongside the sample or the index build's keys. Skip small heaps.
+    pub(crate) fn bulk_loaded(&self, store: &crate::storage::Store, table: u32) -> bool {
+        self.valid(store, table).is_some_and(|m| m.from_load && m.live >= 128)
     }
 
     fn put(&self, table: u32, m: Measured) {
@@ -168,6 +177,6 @@ impl Load {
     }
 
     pub(super) fn measured(&self, ts: u64) -> Measured {
-        Measured { ts, armed: 0, layout: self.layout, rows: self.rows, live: self.pages.pages(), xmin: self.xmin, may_toast: self.may_toast }
+        Measured { ts, armed: 0, from_load: true, layout: self.layout, rows: self.rows, live: self.pages.pages(), xmin: self.xmin, may_toast: self.may_toast }
     }
 }
