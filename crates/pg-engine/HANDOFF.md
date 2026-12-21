@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
+
+A projection that reads each input column in its own position can cast those
+values in the input row. The source finishes all expressions first. Casts run
+left to right with the session settings and the original explicitness flag.
+Repeated or reordered inputs, short rows and oversized buffers keep their old
+paths. The checked test compares results with ordinary evaluation and detects
+reversed errors when two casts fail.
+Plain dist analytic load fell from 7.050 to 6.903 G instructions (−2.1%).
+OLTP and pgbench instructions stayed flat. Both pairs saw heavy foreign load,
+so the slower control timings are inconclusive. Mean peak RSS fell in all three.
+Remaining gaps to 18.6 are 0.23 G for init, 0.57 G for OLTP and 0.51 G for
+analytic. Next investigate sizing projected values before encoding them.
+
 ## Exact numeric division by powers of ten (cand/a367-7, 2026-12-21)
 
 INSERT SELECT computes the quotient and the assignment cast in separate
