@@ -291,6 +291,297 @@ fn rewrite_entries_and_constraints() {
     }
 }
 
+/// A rewrite that leaves the indexed values alone must produce the same
+/// rows through the old indexes as a rebuild under a savepoint. Include
+/// gaps in the hidden row ids, and change a rewritten row before commit.
+#[test]
+fn alter_unindexed_column() {
+    let rewritten = |savepoint| with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(1 << 16, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE uq (id int NOT NULL, k int, v float8, payload text) WITH (autovacuum_enabled=off);
+            INSERT INTO uq SELECT i, CASE WHEN i % 11 <> 0 THEN i % 7 END, i / 2.0,
+                repeat('v', CASE WHEN i % 91 = 0 THEN 5000 ELSE i % 100 END) FROM generate_series(1, 1500) i;
+            CREATE UNIQUE INDEX uq_id ON uq (id);
+            CREATE INDEX uq_k ON uq (k DESC NULLS LAST);
+            DELETE FROM uq WHERE id % 10 = 3;
+            BEGIN;
+            ALTER TABLE uq ADD COLUMN f float8 DEFAULT random();
+            ROLLBACK");
+        assert_eq!(s.query("SELECT f FROM uq").err().unwrap().code, "42703");
+        let select = "SELECT id, ctid, v, d, length(payload) FROM uq WHERE id BETWEEN 10 AND 1400 ORDER BY id";
+        let mut inside = Vec::new();
+        run(&mut s, "SELECT setseed(0.25)");
+        for sql in ["ALTER TABLE uq ALTER COLUMN v TYPE numeric", "ALTER TABLE uq ADD COLUMN d int DEFAULT (random() * 100)::int"] {
+            run(&mut s, "BEGIN");
+            if savepoint {
+                run(&mut s, "SAVEPOINT p");
+            }
+            run(&mut s, sql);
+            if sql.contains("ADD COLUMN") {
+                let mut other = eng.connect(2, "postgres", "postgres", "t").unwrap();
+                run(&mut other, "BEGIN");
+                let busy = other.query("LOCK TABLE uq IN ROW EXCLUSIVE MODE NOWAIT");
+                assert_eq!(busy.err().unwrap().code, "55P03");
+                run(&mut other, "ROLLBACK");
+                run(&mut s, "SET LOCAL enable_seqscan = off;
+                    SET LOCAL enable_bitmapscan = off");
+                inside = rows(&mut s, select);
+                run(&mut s, "UPDATE uq SET k = 17, d = -1 WHERE id = 91;
+                    DELETE FROM uq WHERE id = 182");
+            }
+            run(&mut s, "COMMIT");
+        }
+        assert_eq!(inside.len(), 1252);
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let select_k = "SELECT id, ctid, d, length(payload) FROM uq WHERE k = 17";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {select}")).join("").contains("uq_id"));
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {select_k}")).join("").contains("uq_k"));
+        let by_id = rows(&mut s, select);
+        let by_k = rows(&mut s, select_k);
+        run(&mut s, "RESET enable_seqscan;
+            SET enable_indexscan = off;
+            SET enable_indexonlyscan = off");
+        assert_eq!(by_id, rows(&mut s, select));
+        assert_eq!(by_k, rows(&mut s, select_k));
+        assert!(s.query("INSERT INTO uq (id) VALUES (91)").is_err());
+        (inside, by_id, by_k)
+    });
+    assert_eq!(rewritten(false), rewritten(true));
+}
+
+const ALTER_TYPE: &str = "ALTER TABLE t ALTER COLUMN v TYPE bigint";
+const ALTER_ADD: &str = "ALTER TABLE t ADD COLUMN d float8 DEFAULT random()";
+const LOCKED_IDS: &str = "SELECT id FROM t WHERE xmax <> '0'::xid";
+const UPDATE_LOCKED: &str = "UPDATE t SET v = 99 WHERE xmax <> '0'::xid RETURNING id";
+
+/// Lock while the heap is modelled, then grow it beyond the model.
+fn locked_table(eng: &Engine) -> Session {
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
+        INSERT INTO t VALUES (1, 1);
+        SELECT * FROM t FOR UPDATE;
+        INSERT INTO t SELECT i, i FROM generate_series(2, 100) i;
+        CREATE UNIQUE INDEX t_i ON t (id)");
+    assert_eq!(rows(&mut s, LOCKED_IDS), ["[Int4(1)]"]);
+    s
+}
+
+/// The old heap's lock must not match rows in the new heap.
+#[test]
+fn alter_rewrite_clears_old_xmax() {
+    let rewritten = |alter, pending| with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = locked_table(&eng);
+        if pending {
+            run(&mut s, "BEGIN");
+            run(&mut s, alter);
+            run(&mut s, "ROLLBACK");
+            assert_eq!(rows(&mut s, LOCKED_IDS), ["[Int4(1)]"], "after rollback of {alter}");
+            run(&mut s, "BEGIN;
+                SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        } else {
+            run(&mut s, "BEGIN");
+        }
+        run(&mut s, alter);
+        run(&mut s, "COMMIT");
+        let stale = rows(&mut s, LOCKED_IDS);
+        // A pending lock is written at commit. Check the persisted state too.
+        if pending {
+            drop(s);
+            eng.shutdown();
+            let reopened = open(dir.path());
+            s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
+        }
+        let updated = rows(&mut s, UPDATE_LOCKED);
+        (stale, updated)
+    });
+    for pending in [false, true] {
+        let change = rewritten(ALTER_TYPE, pending);
+        let add = rewritten(ALTER_ADD, pending);
+        assert_eq!([change, add], [(vec![], vec![]), (vec![], vec![])]);
+    }
+}
+
+/// A savepoint rollback keeps the first rewrite, which has no old locks.
+#[test]
+fn alter_lock_savepoint() {
+    with_max_versions(10, || {
+        for (first, second) in [(ALTER_TYPE, ALTER_ADD), (ALTER_ADD, ALTER_TYPE), (ALTER_TYPE, "TRUNCATE t")] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = locked_table(&eng);
+            run(&mut s, "BEGIN");
+            run(&mut s, first);
+            run(&mut s, "SAVEPOINT p");
+            run(&mut s, second);
+            run(&mut s, "ROLLBACK TO p");
+            assert!(rows(&mut s, UPDATE_LOCKED).is_empty(), "{first}, {second}");
+            run(&mut s, "COMMIT");
+            assert!(rows(&mut s, LOCKED_IDS).is_empty());
+        }
+    });
+}
+
+/// An error in a later subcommand or trigger leaves the old heap with its lock.
+#[test]
+fn alter_lock_failed_command() {
+    with_max_versions(10, || {
+        for trigger in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = locked_table(&eng);
+            let (sql, code) = if trigger {
+                run(&mut s, "CREATE FUNCTION stop_rewrite() RETURNS event_trigger LANGUAGE plpgsql
+                    AS $$ BEGIN RAISE EXCEPTION 'stop rewrite'; END $$;
+                    CREATE EVENT TRIGGER stop_rewrite ON table_rewrite EXECUTE FUNCTION stop_rewrite()");
+                (ALTER_TYPE, "P0001")
+            } else {
+                ("ALTER TABLE t ALTER COLUMN v TYPE bigint, DROP COLUMN nonexistent", "42703")
+            };
+            run(&mut s, "BEGIN");
+            assert_eq!(s.query(sql).unwrap_err().code, code);
+            run(&mut s, "ROLLBACK");
+            assert_eq!(rows(&mut s, UPDATE_LOCKED), ["[Int4(1)]"]);
+        }
+    });
+}
+
+/// A lock written against the discarded heap cannot supersede the
+/// original version's committed lock record on disk.
+#[test]
+fn alter_lock_rollback_reopen() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = locked_table(&eng);
+        let q = "SELECT xmax FROM t WHERE id = 1";
+        let before = rows(&mut s, q);
+        run(&mut s, "BEGIN");
+        run(&mut s, ALTER_TYPE);
+        run(&mut s, "SELECT * FROM t WHERE id = 1 FOR UPDATE;
+            ROLLBACK");
+        drop(s);
+        eng.shutdown();
+        let reopened = open(dir.path());
+        let mut s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, q), before);
+    });
+}
+
+/// A rewrite followed by TRUNCATE must recover the empty heap and index.
+/// Nine tables before t and six after placed the former two markers
+/// on opposite sides of a restart in the commit's SST.
+#[test]
+fn alter_recovery_after_truncate() {
+    const CHILD: &str = "ALTER_TRUNCATE_CRASH_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        with_max_versions(10, || {
+            let eng = Engine::open(EngineOptions { sync: true, ..options(std::path::Path::new(&dir)) }).unwrap();
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            for i in 0..15 {
+                if i == 9 {
+                    run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
+                        INSERT INTO t SELECT g, g FROM generate_series(1, 100) g;
+                        CREATE UNIQUE INDEX t_id ON t (id)");
+                }
+                run(&mut s, &format!("CREATE TABLE pad{i} (id int)"));
+            }
+            // Keep the old versions and markers from being collected.
+            let _pin = s.state.db.store.pin_visible();
+            // Reversing the order across transactions must not replace a
+            // still-needed table deletion with a narrower heap deletion.
+            run(&mut s, "CREATE TABLE prev (id int, v int);
+                CREATE UNIQUE INDEX prev_id ON prev (id);
+                INSERT INTO prev VALUES (101, 101);
+                TRUNCATE prev;
+                INSERT INTO prev SELECT g, g FROM generate_series(1, 100) g;
+                ALTER TABLE prev ALTER COLUMN v TYPE bigint");
+            let pads = (0..15).map(|i| format!("pad{i}")).collect::<Vec<_>>().join(", ");
+            run(&mut s, &format!("BEGIN;
+                ALTER TABLE t ALTER COLUMN v TYPE bigint;
+                TRUNCATE t, {pads};
+                COMMIT"));
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+            std::process::exit(0); // Reopen without a clean shutdown.
+        });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "alter_recovery_after_truncate", "--nocapture", "--test-threads=1"])
+        .env(CHILD, dir.path()).status().unwrap();
+    assert!(status.success());
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+    run(&mut s, "INSERT INTO prev VALUES (101, 101)");
+    run(&mut s, "INSERT INTO t VALUES (1, 2)");
+}
+
+/// Logical decoding includes rewrites even when ALTER is the first write.
+#[test]
+fn alter_rewrite_decoding() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Engine::open(EngineOptions { settings: vec![("wal_level".into(), "logical".into())], ..options(dir.path()) }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE t (id int, v int);
+            INSERT INTO t SELECT i, i FROM generate_series(1, 100) i;
+            CREATE UNIQUE INDEX t_id ON t (id);
+            SELECT 'init' FROM pg_create_logical_replication_slot('td', 'test_decoding');
+            BEGIN;
+            ALTER TABLE t ALTER COLUMN v TYPE bigint;
+            COMMIT");
+        let changes = rows(&mut s, "SELECT data FROM pg_logical_slot_get_changes('td', NULL, NULL, 'include-rewrites', '1', 'include-xids', '0', 'skip-empty-xacts', '1')");
+        assert_eq!(changes.iter().filter(|r| r.contains("INSERT:")).count(), 100, "{changes:?}");
+    });
+}
+
+/// After waiting for a writer, ddl_command_end must see the writer's
+/// row through both an index lookup and a sequential scan.
+#[test]
+fn alter_rewrite_after_lock_wait() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
+            INSERT INTO t SELECT i, i FROM generate_series(1, 100) i;
+            CREATE UNIQUE INDEX t_id ON t (id);
+            CREATE TABLE seen (by_index bigint, by_heap bigint);
+            CREATE FUNCTION observe() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+                INSERT INTO seen SELECT (SELECT count(*) FROM t WHERE id = 101), (SELECT count(*) FROM t WHERE id + 0 = 101); END $$;
+            CREATE EVENT TRIGGER observe ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION observe();
+            BEGIN;
+            INSERT INTO t VALUES (101, 101)");
+        let other = eng.clone();
+        let alter = std::thread::spawn(move || with_max_versions(10, || {
+            let mut ddl = other.connect(2, "postgres", "postgres", "t").unwrap();
+            run(&mut ddl, "SET enable_seqscan = off;
+                SET enable_bitmapscan = off;
+                SET enable_indexonlyscan = off;
+                ALTER TABLE t ALTER COLUMN v TYPE bigint");
+        }));
+        let wait = "SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = 2";
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rows(&mut s, wait) != ["[Int8(1)]"] {
+            assert!(std::time::Instant::now() < deadline && !alter.is_finished(), "ALTER never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        run(&mut s, "COMMIT");
+        alter.join().unwrap();
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE id = 101"), ["[Int8(1)]"]);
+        assert_eq!(rows(&mut s, "SELECT * FROM seen"), ["[Int8(1), Int8(1)]"]);
+    });
+}
+
 /// After ALTER, the same btree built with an always-true predicate under
 /// a savepoint goes through the general write and measure paths. Compare
 /// its pages, TIDs, duplicate keys and included NULLs after a restart.
