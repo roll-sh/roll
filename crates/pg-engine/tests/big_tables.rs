@@ -1202,6 +1202,15 @@ fn generated_load_expressions() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
         (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
         WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
+    // Both assignment casts discard the division's display scale. Compare
+    // with an unbounded quotient sent through text, including halfway cases.
+    run(&mut s, "INSERT INTO gen (i,x,y) SELECT i, i / -100.00, i / 1000.0 FROM generate_series(-125,125) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE h IS NULL
+        AND x = (i / -100.00)::text::float8 AND y::text = ((i / 1000.0)::text::numeric(12,2))::text"), ["[Int8(251)]"]);
+    for sql in ["SELECT ((i + 1) / 100.0)::float8 FROM generate_series(2147483646,2147483647) i",
+                "SELECT (i / 100.0)::numeric(3,1) FROM generate_series(9994,9995) i"] {
+        assert_eq!(s.query(sql).unwrap_err().code, "22003");
+    }
     let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
     assert_eq!(err.code, "22012");
     let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
