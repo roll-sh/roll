@@ -774,6 +774,7 @@ fn dense_fetches_match_a_scan_inner() {
                 let (a, b) = (a + off, b + off);
                 qs.push((format!("SELECT abalance FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
                 qs.push((format!("SELECT aid, abalance FROM acc WHERE {c} BETWEEN {a} AND {b} ORDER BY {c}"), ix));
+                qs.push((format!("SELECT sum(abalance) FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
             }
         }
         for (a, b) in [(5, 6), (13, 13), (36, 36)] {
@@ -806,6 +807,22 @@ fn dense_fetches_match_a_scan_inner() {
         let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
         assert!(d > 12_000, "entries matched to rows of column blocks: {d}");
     }
+    // Values absent from the stored row use the added column default.
+    // The replacement version has an explicit NULL.
+    s.query("ALTER TABLE acc ADD COLUMN f float8 DEFAULT 1.5; UPDATE acc SET f = NULL WHERE aid = 5001").unwrap();
+    let sum = "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5100";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {sum}")).join(" ").contains("Index Scan using acc_pkey "));
+    let fetches = |s: &mut Session| {
+        out(s, "SELECT pg_stat_force_next_flush()");
+        let r = s.query("SELECT idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'acc_pkey'").unwrap();
+        r[0].rows[0][0].as_i64().unwrap()
+    };
+    let before = fetches(&mut s);
+    assert_eq!(out(&mut s, sum), ["[Float8(133.5)]"]);
+    assert_eq!(fetches(&mut s) - before, 90, "one heap fetch per row, including the NULL");
+    // Install these out of order. The sum must follow the index order.
+    s.query("UPDATE acc SET f = 1 WHERE aid = 5004; UPDATE acc SET f = 1e30 WHERE aid = 5002; UPDATE acc SET f = -1e30 WHERE aid = 5003").unwrap();
+    assert_eq!(out(&mut s, "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5004"), ["[Float8(1.0)]"]);
     // A prepared statement executed again after the table's values may be compressed
     // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
     // block, are put back, not sent as stored.
