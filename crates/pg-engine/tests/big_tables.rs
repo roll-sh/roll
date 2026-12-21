@@ -2208,7 +2208,8 @@ fn a_split_spgist_root_is_counted_once() {
 #[test]
 fn create_table_as_streams_its_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let eng = open(dir.path());
+    // Cross several sorted runs before updating and reopening the copy.
+    let eng = with_txn_spill_bytes(1 << 13, || open(dir.path()));
     let stored = || pg_engine::exec::dml::CTAS_STORED_ROWS.load(Ordering::Relaxed);
     with_max_versions(1000, || {
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();

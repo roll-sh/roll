@@ -4813,7 +4813,13 @@ impl Ddl<'_, '_> {
         let prefix = head.len();
         use crate::catalog::heapsim::Tid;
         use crate::txn::spill::FreshRun;
+        let limit = ctx.sess.db.store.txn_spill_bytes().max(1) as u64;
         let mut write = |key: &[u8], input: Input<'_>, tid: Tid, run: &mut Option<FreshRun>| {
+            if let Some(full) = run.take_if(|r| r.heap_full(limit)) {
+                let mut txn = ctx.txn.borrow_mut();
+                txn.finish_heap_run(full)?;
+                *run = txn.load_heap_run()?;
+            }
             match input {
                 Input::Decoded(r) => {
                     let mut txn = ctx.txn.borrow_mut();
@@ -4869,7 +4875,7 @@ impl Ddl<'_, '_> {
                         return Ok(());
                     }
                     // A plain scan (ScanNode::each_stored) past the model
-                    // limit: write one sorted run directly as the rows arrive.
+                    // limit: write sorted runs directly as the rows arrive.
                     if stored && sink {
                         run = ctx.txn.borrow_mut().load_heap_run()?;
                     }

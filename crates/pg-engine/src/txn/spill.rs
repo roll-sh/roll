@@ -79,6 +79,13 @@ pub(crate) struct FreshRun {
 }
 
 impl FreshRun {
+    /// A streaming heap load may be much larger than the transaction
+    /// buffer. Bound both the file and the hashes held for its bloom filter.
+    pub fn heap_full(&self, limit: u64) -> bool {
+        let w = self.w.as_ref().expect("not added yet");
+        w.entries() >= (limit / 8).max(1) || w.approx_size() >= limit
+    }
+
     /// The next write, in key order, its value in two parts put end to end.
     pub fn push(&mut self, k: &[u8], [v1, v2]: [&[u8]; 2]) -> Result<()> {
         self.val.clear();
