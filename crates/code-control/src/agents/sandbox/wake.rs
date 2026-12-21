@@ -85,13 +85,19 @@ impl Code {
     /// Send a command to one of the owner's machines and wait for its reply, waking it first if
     /// it's a sandbox that isn't running.
     pub(crate) async fn machine_command(&self, m: &MachineRow, id: String, by: String, command: Command, grant: Option<CodeGrant>) -> Reply {
+        self.machine_command_capped(m, id, by, command, grant, None).await
+    }
+
+    /// [`Self::machine_command`] for an agent sender's command, with the most it may run a turn
+    /// at (`RelayFrame::Command`'s `ceiling`, `agents::policy::full_access`).
+    pub(crate) async fn machine_command_capped(&self, m: &MachineRow, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<agent_proto::RuntimeMode>) -> Reply {
         if m.sandbox.is_some()
             && self.sandboxes.backend.is_some()
             && let Some(reply) = self.wake(m).await
         {
             return reply;
         }
-        self.agents.command(&m.id, id, by, command, grant, self.agents.command_timeout()).await
+        self.agents.command_capped(&m.id, id, by, command, grant, ceiling, self.agents.command_timeout()).await
     }
 
     /// Wake an asleep sandbox for a stream to the pool it hosts (`tunnel.rs`), waiting for its link

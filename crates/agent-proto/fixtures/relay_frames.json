@@ -51,6 +51,19 @@
     }
   },
   {
+    "type": "command",
+    "id": "cmd_3",
+    "by": "agent:bot",
+    "command": {
+      "type": "thread.fork",
+      "thread": "thr_a1b2c3d4e5f60718",
+      "worktree": true,
+      "runtime_mode": "full_access",
+      "bot_turn": "turn_1"
+    },
+    "ceiling": "full_access"
+  },
+  {
     "type": "ping"
   }
 ]

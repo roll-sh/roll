@@ -696,7 +696,7 @@ impl Host {
         self.store.put_thread_state(&rt.thread.id, &rt.private)
     }
 
-    async fn execute(&self, by: &str, command: Command, grant: Option<CodeGrant>) -> Res<Reply> {
+    async fn execute(&self, by: &str, command: Command, grant: Option<CodeGrant>, ceiling: Option<RuntimeMode>) -> Res<Reply> {
         match &command {
             Command::ThreadCreate { attachments, .. }
             | Command::MessageSend { attachments, .. }
@@ -706,8 +706,9 @@ impl Host {
         // An agent's command (`agent:<name>`) never runs a turn above `auto_edit`, whoever's
         // thread it reaches (agent_proto::feature::AGENT_CEILING): a fork of a `full_access`
         // thread gets `auto_edit`, and a message or an edit lowers the thread first, under its
-        // lock (`message_send`, `message_edit`).
-        let agent_sender = by.starts_with("agent:");
+        // lock (`message_send`, `message_edit`). The one exception is the relay's `ceiling`:
+        // [`agent_capped`] says when it lifts that.
+        let capped = |bot_turn: Option<&str>| agent_capped(by, ceiling, bot_turn, crate::user::agent().is_some());
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -770,7 +771,10 @@ impl Host {
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn.as_deref()).await
             }
-            Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn, agent_sender).await,
+            Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => {
+                let agent_sender = capped(bot_turn.as_deref());
+                self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn, agent_sender).await
+            }
             Command::BotLower { turn } => self.bot_lower(&turn).await,
             Command::ThreadArchive { thread } => self.thread_archive(&thread, true).await,
             Command::ThreadUnarchive { thread } => self.thread_archive(&thread, false).await,
@@ -786,11 +790,11 @@ impl Host {
             Command::ThreadAutoSettle { thread, enabled } => self.thread_auto_settle(&thread, enabled).await,
             Command::ThreadChangeEnded { thread, landed } => self.thread_change_ended(&thread, landed).await,
             Command::MessageSend { thread, text, attachments, mode, bot_turn } => {
-                self.message_send(&thread, text, attachments, mode, bot_turn.as_deref(), agent_sender).await
+                self.message_send(&thread, text, attachments, mode, bot_turn.as_deref(), capped(bot_turn.as_deref())).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
             Command::MessageEdit { thread, message, text, attachments, bot_turn } => {
-                self.message_edit(&thread, &message, text, attachments, bot_turn.as_deref(), agent_sender).await
+                self.message_edit(&thread, &message, text, attachments, bot_turn.as_deref(), capped(bot_turn.as_deref())).await
             }
             Command::MessageReorder { thread, message, before, bot_turn } => {
                 self.message_reorder(&thread, &message, before.as_deref(), bot_turn.as_deref()).await
@@ -1045,8 +1049,12 @@ impl crate::Daemon for Host {
     /// gets `conflict` instead of a second run. A network failure that kept nothing forgets the
     /// receipt, so the same id can run again.
     async fn run_granted(&self, id: String, by: String, command: Command, grant: Option<CodeGrant>) -> Reply {
+        self.run_framed(id, by, command, grant, None).await
+    }
+
+    async fn run_framed(&self, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<RuntimeMode>) -> Reply {
         if command.is_query() {
-            return self.execute(&by, command, grant).await.unwrap_or_else(Fail::into_reply);
+            return self.execute(&by, command, grant, ceiling).await.unwrap_or_else(Fail::into_reply);
         }
         let key = format!("{by}\n{id}");
         let gate = self.gate(&key);
@@ -1064,7 +1072,7 @@ impl crate::Daemon for Host {
                     }
                     reply
                 }
-                Ok(Receipt::New) => match self.execute(&by, command, grant).await {
+                Ok(Receipt::New) => match self.execute(&by, command, grant, ceiling).await {
                     Err(fail) if fail.is_transient() => {
                         if let Err(e) = self.store.forget_command(&by, &id) {
                             tracing::warn!("forgetting command {id}: {e:#}");
@@ -1085,6 +1093,17 @@ impl crate::Daemon for Host {
         self.ungate(&key, &gate);
         reply
     }
+}
+
+/// Whether `by`'s command is held to `auto_edit` (agent_proto `feature::AGENT_CEILING`): every
+/// agent sender's (`agent:<name>`) is, unless the relay's `ceiling` for it is `full_access`, this
+/// daemon runs agents as a user of their own (`isolated`), and the command is a bot turn's in its
+/// own threads (`bot_turn`, which each command checks against the thread's). The relay sends that
+/// ceiling only for a bot's trusted turn on its own sandbox with full access on
+/// (`agents::policy::full_access`), checked again against this link's hello as the frame goes
+/// out; a daemon whose agents run as itself never takes it. A person's command isn't held.
+pub(crate) fn agent_capped(by: &str, ceiling: Option<RuntimeMode>, bot_turn: Option<&str>, isolated: bool) -> bool {
+    by.starts_with("agent:") && !(ceiling == Some(RuntimeMode::FullAccess) && isolated && bot_turn.is_some())
 }
 
 pub(crate) fn hostname() -> String {

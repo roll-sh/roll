@@ -2118,7 +2118,15 @@ export type RelayFrame =
   | { type: "welcome"; machine: MachineId; owner: string; resume_from: number }
   | { type: "ack"; seq: number }
   | { type: "notice"; message: string }
-  | { type: "command"; id: string; by: string; command: Command; grant: CodeGrant | null }
+  | {
+      type: "command";
+      id: string;
+      by: string;
+      command: Command;
+      grant: CodeGrant | null;
+      /** The most an agent sender's command may run a turn at, as the relay decided it. */
+      ceiling?: RuntimeMode;
+    }
   | { type: "ping" };
 
 /** Git access to one roll code repo, for one command (daemons only). */
@@ -3246,7 +3254,7 @@ export const relayFrameD: Decoder<RelayFrame> = tagged("type", {
   welcome: obj<{ machine: string; owner: string; resume_from: number }>({ machine: str, owner: str, resume_from: int }),
   ack: obj<{ seq: number }>({ seq: int }),
   notice: obj<{ message: string }>({ message: str }),
-  command: obj<{ id: string; by: string; command: Command; grant: CodeGrant | null }>({
+  command: obj<{ id: string; by: string; command: Command; grant: CodeGrant | null; ceiling?: RuntimeMode }>({
     id: str,
     by: str,
     command: commandD,
@@ -3261,6 +3269,7 @@ export const relayFrameD: Decoder<RelayFrame> = tagged("type", {
         github: optional(obj<GrantGithub>({ owner: str, repo: str, url: str, default_branch: str })),
       }),
     ),
+    ceiling: optional(runtimeModeD),
   }),
   ping: obj<object>({}),
 } satisfies Record<RelayFrame["type"], Decoder<object>>);

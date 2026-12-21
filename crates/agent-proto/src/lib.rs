@@ -3162,6 +3162,14 @@ pub enum RelayFrame {
         /// this command alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant: Option<Box<CodeGrant>>,
+        /// The most an agent sender's (`agent:<name>`) command may run a turn at, as the relay
+        /// decided it for this command (`agents::policy::full_access`: a bot's trusted turn on its
+        /// own sandbox, with full access on). Unset, or anything but `full_access`: `auto_edit`
+        /// ([`feature::AGENT_CEILING`]). A daemon takes `full_access` from it only when it runs
+        /// agents as a user of their own ([`feature::ISOLATED`]) and for a command a bot's turn
+        /// tagged as its own (`bot_turn`); a person's command doesn't read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ceiling: Option<RuntimeMode>,
     },
     Ping,
 }

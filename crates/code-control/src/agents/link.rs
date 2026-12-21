@@ -266,6 +266,7 @@ async fn run(
             out = rx.recv() => {
                 // The channel only closes once the registry dropped this link.
                 let Some(f) = out else { return kicked(close.reason()) };
+                let f = within_hello(f, &hellos.borrow());
                 if socket.send(text(&f)).await.is_err() {
                     return End::Gone;
                 }
@@ -296,5 +297,51 @@ fn kicked(why: Kick) -> End {
         Kick::Replaced => End::Replaced,
         Kick::Revoked => End::Revoked,
         Kick::Moved => End::Moved,
+    }
+}
+
+/// A command's `full_access` ceiling goes out only to a daemon whose newest hello on this link
+/// names [`agent_proto::feature::ISOLATED`]: the relay decided it from the machine's row, and a
+/// frame waiting for its reply goes out again on the next link, whose daemon may be another
+/// (an older home, one that couldn't switch users). Anything else gets `auto_edit`.
+fn within_hello(mut f: RelayFrame, hello: &Option<agent_proto::MachineInfo>) -> RelayFrame {
+    if let RelayFrame::Command { ceiling, .. } = &mut f
+        && *ceiling == Some(agent_proto::RuntimeMode::FullAccess)
+        && !hello.as_ref().is_some_and(|i| i.has(agent_proto::feature::ISOLATED))
+    {
+        *ceiling = Some(agent_proto::RuntimeMode::AutoEdit);
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_proto::{Command, MachineInfo, RuntimeMode, ThreadId};
+
+    /// A `full_access` ceiling the relay decided from the machine's row reaches only a daemon whose
+    /// hello on this link names `isolated`; a frame sent again on a newer link of another daemon
+    /// (an older home, one that couldn't switch users) carries `auto_edit`.
+    #[test]
+    fn full_access_goes_out_only_to_an_isolated_hello() {
+        let frame = |ceiling| RelayFrame::Command {
+            id: "c".into(),
+            by: "agent:rev".into(),
+            command: Box::new(Command::ThreadFork { thread: ThreadId("thr_1".into()), at: None, worktree: false, runtime_mode: None, bot_turn: Some("turn_1".into()) }),
+            grant: None,
+            ceiling,
+        };
+        let ceiling = |f: RelayFrame| match f {
+            RelayFrame::Command { ceiling, .. } => ceiling,
+            _ => unreachable!(),
+        };
+        let mut isolated: MachineInfo = serde_json::from_value(serde_json::json!({ "hostname": "h", "os": "linux", "arch": "x86_64", "version": "1", "home": "/h", "providers": [] })).unwrap();
+        let single = isolated.clone();
+        isolated.features.push(agent_proto::feature::ISOLATED.into());
+        let full = Some(RuntimeMode::FullAccess);
+        assert_eq!(ceiling(within_hello(frame(full), &Some(isolated.clone()))), full);
+        assert_eq!(ceiling(within_hello(frame(full), &Some(single))), Some(RuntimeMode::AutoEdit));
+        assert_eq!(ceiling(within_hello(frame(full), &None)), Some(RuntimeMode::AutoEdit));
+        assert_eq!(ceiling(within_hello(frame(None), &Some(isolated))), None);
     }
 }

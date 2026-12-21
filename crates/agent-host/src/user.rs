@@ -861,9 +861,6 @@ mod tests {
             ("endpoints.rs", "the daemon's own 1Password reads"),
             // The org's pool proxy holds the pool's sign-ins, which agents must not reach.
             ("orchestrator/pool.rs", "the pool's proxy"),
-            // ACP agents the owner installs from the registry, into the daemon's directory that agents
-            // can run but not change (`Config::acp_dir`).
-            ("registry/packages.rs", "the owner's registry installs"),
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src.clone()];

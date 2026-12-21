@@ -1524,7 +1524,7 @@ fn relay_frames() -> Vec<RelayFrame> {
         RelayFrame::Welcome { machine: mch(), owner: "acme".into(), resume_from: 40 },
         RelayFrame::Ack { seq: 41 },
         RelayFrame::Notice { message: "roll didn't keep 3 of this machine's records".into() },
-        RelayFrame::Command { id: "cmd_1".into(), by: "acme".into(), command: Box::new(Command::RunInterrupt { thread: thr(), run: None }), grant: None },
+        RelayFrame::Command { id: "cmd_1".into(), by: "acme".into(), command: Box::new(Command::RunInterrupt { thread: thr(), run: None }), grant: None, ceiling: None },
         RelayFrame::Command {
             id: "cmd_2".into(),
             by: "agent:bot".into(),
@@ -1538,6 +1538,14 @@ fn relay_frames() -> Vec<RelayFrame> {
                 expires_at: T + 600_000,
                 github: Some(GrantGithub { owner: "acme".into(), repo: "roll".into(), url: "https://github.com/acme/roll".into(), default_branch: "main".into() }),
             })),
+            ceiling: None,
+        },
+        RelayFrame::Command {
+            id: "cmd_3".into(),
+            by: "agent:bot".into(),
+            command: Box::new(Command::ThreadFork { thread: thr(), at: None, worktree: true, runtime_mode: Some(RuntimeMode::FullAccess), bot_turn: Some("turn_1".into()) }),
+            grant: None,
+            ceiling: Some(RuntimeMode::FullAccess),
         },
         RelayFrame::Ping,
     ]

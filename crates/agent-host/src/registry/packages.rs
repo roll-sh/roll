@@ -2,8 +2,14 @@
 //! daemon's directory, never globally: T3 Code's `ensureGlobalPackage`,
 //! `discoverNpmGlobalPackage` and `discoverUvGlobalPackage` (`AcpRegistrySupport.ts`), with
 //! `npm_config_prefix` and `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` pointed at the agent's folder.
+//!
+//! Where agents run as a user of their own (docs/code/agents.md, "Two users"), the package
+//! manager runs as that user in a staging folder of its own, with none of the daemon's variables,
+//! and the daemon publishes what came out into its folder (`publish.rs`): a package's scripts
+//! never run as the daemon. What's checked (the manifest, the command) is the published copy.
 
 use super::index::Package;
+use super::publish::Staging;
 use anyhow::{Context, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -20,14 +26,21 @@ const TAIL: usize = 2048;
 
 /// `npm install --global <spec>` with the prefix at `prefix`; the package's command.
 pub async fn npm(npm: &Path, agent: &str, pkg: &Package, prefix: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(prefix)?;
+    let staging = Staging::new().await?;
+    let into = staging.as_ref().map_or(prefix, Staging::path);
+    if staging.is_none() {
+        std::fs::create_dir_all(prefix)?;
+    }
     let env = [
-        ("npm_config_prefix", prefix.as_os_str()),
+        ("npm_config_prefix", into.as_os_str()),
         ("npm_config_update_notifier", "false".as_ref()),
         ("npm_config_fund", "false".as_ref()),
         ("npm_config_audit", "false".as_ref()),
     ];
-    run(npm, &["install", "--global", &pkg.spec], &env).await?;
+    run(npm, &["install", "--global", &pkg.spec], &env, staging.as_ref()).await?;
+    if let Some(s) = &staging {
+        s.publish(prefix).await?;
+    }
     let root = if cfg!(windows) { prefix.join("node_modules") } else { prefix.join("lib").join("node_modules") };
     let package_root = pkg.name.split('/').fold(root, |p, part| p.join(part));
     let manifest = read_manifest(&package_root.join("package.json"))?;
@@ -45,9 +58,23 @@ pub async fn npm(npm: &Path, agent: &str, pkg: &Package, prefix: &Path) -> anyho
 /// `uv tool install --force <spec>` with its tools and commands under `root`; the package's
 /// command.
 pub async fn uv(uv: &Path, agent: &str, pkg: &Package, root: &Path) -> anyhow::Result<PathBuf> {
+    let staging = Staging::new().await?;
+    match &staging {
+        None => {
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin)?;
+            run(uv, &["tool", "install", "--force", &pkg.spec], &[("UV_TOOL_DIR", root.as_os_str()), ("UV_TOOL_BIN_DIR", bin.as_os_str())], None).await?;
+        }
+        Some(s) => {
+            // A Python uv downloads goes in the folder too (never the agent's own, which it
+            // could change), so the environment's interpreter is published with it.
+            let (bin, python) = (s.path().join("bin"), s.path().join(".python"));
+            let env = [("UV_TOOL_DIR", s.path().as_os_str()), ("UV_TOOL_BIN_DIR", bin.as_os_str()), ("UV_PYTHON_INSTALL_DIR", python.as_os_str())];
+            run(uv, &["tool", "install", "--force", &pkg.spec], &env, staging.as_ref()).await?;
+            s.publish(root).await?;
+        }
+    }
     let bin = root.join("bin");
-    std::fs::create_dir_all(&bin)?;
-    run(uv, &["tool", "install", "--force", &pkg.spec], &[("UV_TOOL_DIR", root.as_os_str()), ("UV_TOOL_BIN_DIR", bin.as_os_str())]).await?;
     command_candidates(agent, &pkg.name)
         .into_iter()
         .map(|c| bin.join(c))
@@ -104,13 +131,25 @@ fn read_manifest(path: &Path) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
-/// Runs a package manager, at most [`TIMEOUT`]; a failure says the end of what it printed.
-async fn run(program: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> anyhow::Result<()> {
+/// Runs a package manager, at most [`TIMEOUT`]; a failure says the end of what it printed. With a
+/// `staging` folder: as the agent user, in that folder, with none of roll's variables.
+async fn run(program: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)], staging: Option<&Staging>) -> anyhow::Result<()> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-    crate::user::tenant_env(cmd.as_std_mut());
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    match staging {
+        Some(s) => {
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().starts_with("ROLL_") {
+                    cmd.env_remove(&k);
+                }
+            }
+            cmd.current_dir(s.path());
+            crate::user::confine_tokio(&mut cmd);
+        }
+        None => crate::user::tenant_env(cmd.as_std_mut()),
     }
     let mut child = cmd.spawn().with_context(|| format!("starting {}", program.display()))?;
     let mut stderr = child.stderr.take().expect("piped");
