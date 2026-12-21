@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Indexed loads and integer projections (cand/a367-10, 2026-12-21)
+
+The B-tree model borrows the key values already formed for index checks.
+Column keys allocate for the known width. Complete input rows skip a
+second target-order check. Projections run date offsets and text joined
+with integers through the existing call kernel. Session-dependent text
+conversion stays with the evaluator, as do errors the kernel encounters.
+Plain dist OLTP 100k saved 8.0% of instructions, 9.3% of cycles and 9.4%
+wall. Analytic saved 2.2%, 2.6% and 4.4%. Pgbench init instructions held
+steady but wall rose 8.8%. In isolation init cycles fell 1.8% and wall
+rose 1.5% with opposite signs by order. No timing win claimed for init.
+The plain instruction gaps to 18.6 are 0.36 G OLTP and 0.20 G each for
+analytic and init. Next examine repeated key encoding and tuple sizing.
+
 ## Sizing generated rows before encoding (cand/a367-9, 2026-12-21)
 
 StoredInsert sizes a generated tuple while checking its projected values.
