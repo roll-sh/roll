@@ -2388,33 +2388,18 @@ impl TxnState {
         start.push(0);
         self.delete_range(start, index_prefix(oid, 1))?;
         self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
-        self.start_heap_run().map(Some)
-    }
-
-    /// The new heap of a plain CREATE TABLE AS. Its rows arrive in
-    /// ascending row-id order, unseen by the query that supplies them.
-    /// Require its own open sink, with no collection or sizing in it.
-    pub(crate) fn load_heap_run(&mut self) -> Result<Option<spill::FreshRun>> {
-        if self.sink.is_none() || self.held.is_some() || self.loading.is_some() {
-            return Ok(None);
-        }
-        self.start_heap_run().map(Some)
-    }
-
-    fn start_heap_run(&mut self) -> Result<spill::FreshRun> {
         let ts = self.position() as u64 + 1;
         self.journal.push((Vec::new(), None));
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false)
+        Ok(Some(runs.fresh_run(self.write_cid, ts, false)?))
     }
 
-    /// The new heap, once for each row in key order. Subsequent
+    /// The replacement heap, once for each row in key order. Subsequent
     /// writes invalidate its link to the commit as for any other run.
-    pub(crate) fn finish_heap_run(&mut self, run: spill::FreshRun) -> Result<()> {
-        self.wrote = true;
-        self.runs.as_mut().expect("began a heap run").add_fresh_run(run)
+    pub(crate) fn finish_heap_replacement(&mut self, run: spill::FreshRun) -> Result<()> {
+        self.runs.as_mut().expect("began a replacement").add_fresh_run(run)
     }
 
     /// Delete every key in [start, end) (TRUNCATE, DROP TABLE): one marker write that the

@@ -46874,21 +46874,6 @@ Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALT
 and CTAS. Next address the memory increase and ADD gap by investigating reuse
 of unchanged index entries, then streamed CTAS.
 
-**ALTER keeps unaffected btree entries** (cand/a364-6, 2026-12-21).
-A numeric cast or arithmetic default on one unindexed column can leave every
-entry unchanged. Keep hidden row ids in heap order under AccessExclusiveLock.
-Delete the heap and TOAST in separate ranges, replace xmax state, write rows
-with new TIDs and xmin as one sorted run. Keep sizing and commit paths.
-Use the normal rewrite for prior writes, savepoints, transaction snapshots,
-logical logging, expressions that can run SQL and ineligible indexes.
-Checked and plain big_tables, all targets and golden passed. Omitting rows
-failed the new rollback, update, locking and restart comparison.
-Plain dist, lane B at 0.78 foreign cores, G user instructions and peak MiB
-(anonymous + shared memory), TYPE 10.309 to 7.110, 505.2 to 343.8.
-ADD volatile 10.654 to 7.450, 606.6 to 442.6. No timing claim.
-TYPE is 4.49 G under the 18.6 reference. ADD is 0.85 G under.
-Next evaluate the streamed CREATE TABLE AS draft.
-
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide
 counters), and seven of its tests load 420,000 rows. The first two, parallel_scans_match_serial

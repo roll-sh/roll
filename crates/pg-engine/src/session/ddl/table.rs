@@ -4849,112 +4849,45 @@ impl Ddl<'_, '_> {
         let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
         let stored_ok = !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
         let none = vec![false; types.len()];
-        enum Input<'a> {
-            Decoded(Row),
-            Stored(&'a [u8]),
-        }
         enum Pend {
             Row(Row),
-            /// End of this stored row in the waiting batch's bytes.
-            Data(usize),
+            Data(Vec<u8>),
         }
-        let mut pending = Vec::<(i64, Pend)>::new();
-        let mut bytes = Vec::new();
-        let mut ids = VecDeque::new();
+        let mut pending: VecDeque<(Vec<u8>, Pend)> = VecDeque::new();
+        let mut ids: VecDeque<i64> = VecDeque::new();
         let mut n = 0u64;
         let mut load = crate::exec::sizing::Loading::start(t, false, true);
-        let mut tids = Vec::new();
         let xid = ctx.txn.borrow_mut().cur_xid();
-        let mut key = crate::storage::keys::index_prefix(t.oid, 0);
-        let set_key = |key: &mut Vec<u8>, id| {
-            key.truncate(8);
-            crate::storage::keys::encode_index_int(key, id, false);
-        };
-        let mut head = Vec::with_capacity(31);
-        head.push(crate::storage::row::ROW_HEADER_TID);
-        crate::storage::sst::put_varint(&mut head, xid);
-        let prefix = head.len();
-        use crate::catalog::heapsim::Tid;
-        use crate::txn::spill::FreshRun;
-        let mut write = |key: &[u8], input: Input<'_>, tid: Tid, run: &mut Option<FreshRun>| {
-            match input {
-                Input::Decoded(r) => {
-                    let mut txn = ctx.txn.borrow_mut();
-                    match run {
-                        Some(out) => crate::exec::toast::append_row(t, key, &r, xid, tid, out, &mut txn),
-                        None => crate::exec::toast::put_new_row(t, key.to_vec(), &r, xid, Some(tid), &mut txn),
+        // (A row's place known: it goes in, the oldest waiting first.)
+        let put = |pending: &mut VecDeque<(Vec<u8>, Pend)>, tids: Vec<crate::catalog::heapsim::Tid>| -> Result<()> {
+            for tid in tids {
+                let (key, p) = pending.pop_front().expect("a row waiting for its place");
+                match p {
+                    Pend::Row(r) => {
+                        crate::exec::toast::put_new_row(t, key, &r, xid, Some(tid), &mut ctx.txn.borrow_mut())?;
                     }
-                }
-                Input::Stored(data) => {
-                    head.truncate(prefix);
-                    crate::storage::sst::put_varint(&mut head, tid.0 as u64);
-                    crate::storage::sst::put_varint(&mut head, tid.1 as u64);
-                    if let Some(out) = run {
-                        head.extend_from_slice(data);
-                        out.push_row(key, &head)
-                    } else {
-                        ctx.txn.borrow_mut().put_fresh_parts(key, &head, data)
+                    Pend::Data(data) => {
+                        let mut row = Vec::with_capacity(data.len() + 31);
+                        row.push(crate::storage::row::ROW_HEADER_TID);
+                        crate::storage::sst::put_varint(&mut row, xid);
+                        crate::storage::sst::put_varint(&mut row, tid.0 as u64);
+                        crate::storage::sst::put_varint(&mut row, tid.1 as u64);
+                        row.extend_from_slice(&data);
+                        ctx.txn.borrow_mut().put_fresh(key, row)?;
                     }
                 }
             }
+            Ok(())
         };
-        let mut next = || -> Result<i64> {
+        let next_key = |ids: &mut VecDeque<i64>| -> Result<Vec<u8>> {
             if ids.is_empty() {
                 let mut v = Vec::with_capacity(1024);
                 ctx.sess.db.nextval_by_one_n(t.oid, 1024, || rowid_sequence(t), &mut v)?;
                 ids.extend(v);
             }
-            Ok(ids.pop_front().expect("a batch of row ids"))
+            Ok(data_key(t, &[], ids.pop_front()))
         };
-        with_bulk_sink(ctx, true, |sink| {
-            let mut run = None;
-            let mut stored = false;
-            // Loading gives out all waiting TIDs together. After that batch,
-            // each row can be written immediately, borrowing its stored bytes.
-            let mut put = |input: Option<(i64, Input<'_>)>, tids: &mut Vec<Tid>, key: &mut Vec<u8>| -> Result<()> {
-                if let Some((id, row)) = input {
-                    if let [tid] = tids.as_slice() {
-                        debug_assert!(pending.is_empty());
-                        write(key, row, *tid, &mut run)?;
-                        tids.clear();
-                        return Ok(());
-                    }
-                    let p = match row {
-                        Input::Decoded(r) => Pend::Row(r),
-                        Input::Stored(data) => {
-                            stored = true;
-                            bytes.extend_from_slice(data);
-                            Pend::Data(bytes.len())
-                        }
-                    };
-                    pending.push((id, p));
-                    if tids.is_empty() {
-                        return Ok(());
-                    }
-                    // A plain scan (ScanNode::each_stored) past the model
-                    // limit: write one sorted run directly as the rows arrive.
-                    if stored && sink {
-                        run = ctx.txn.borrow_mut().load_heap_run()?;
-                    }
-                }
-                debug_assert_eq!(pending.len(), tids.len());
-                let mut start = 0;
-                for ((id, p), tid) in std::mem::take(&mut pending).into_iter().zip(tids.drain(..)) {
-                    set_key(key, id);
-                    let row = match p {
-                        Pend::Row(r) => Input::Decoded(r),
-                        Pend::Data(end) => {
-                            let data = &bytes[start..end];
-                            start = end;
-                            Input::Stored(data)
-                        }
-                    };
-                    write(key, row, tid, &mut run)?;
-                }
-                debug_assert_eq!(start, bytes.len());
-                bytes = Vec::new();
-                Ok(())
-            };
+        with_bulk_sink(ctx, true, |_| {
             crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
                 match st {
                     Stored::Bytes(b) if stored_ok && !crate::storage::toast::has_external(b) => {
@@ -4975,31 +4908,27 @@ impl Ddl<'_, '_> {
                             let vals = crate::storage::row::decode_row(data)?;
                             debug_assert_eq!(crate::exec::sizing::layout(t, &vals, ctx, &Default::default()).0, len, "a stored row's length");
                         }
-                        let id = next()?;
-                        set_key(&mut key, id);
-                        load.add_stored(&key, len, ctx, &mut tids);
-                        put(Some((id, Input::Stored(data))), &mut tids, &mut key)?;
+                        let key = next_key(&mut ids)?;
+                        let tids = load.add_stored(&key, len, ctx);
+                        pending.push_back((key, Pend::Data(data.to_vec())));
                         crate::exec::dml::CTAS_STORED_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         n += 1;
+                        put(&mut pending, tids)?;
                         Ok(true)
                     }
                     Stored::Bytes(_) | Stored::Cols(..) => Ok(false),
                     Stored::Row(r) => {
-                        let id = next()?;
-                        set_key(&mut key, id);
-                        load.add_row(&key, &r, ctx, &mut tids);
-                        put(Some((id, Input::Decoded(r))), &mut tids, &mut key)?;
+                        let key = next_key(&mut ids)?;
+                        let tids = load.add_row(&key, &r, ctx);
+                        pending.push_back((key, Pend::Row(r)));
                         n += 1;
+                        put(&mut pending, tids)?;
                         Ok(true)
                     }
                 }
             })?;
-            let mut last = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
-            put(None, &mut last, &mut key)?;
-            if let Some(run) = run {
-                ctx.txn.borrow_mut().finish_heap_run(run)?;
-            }
-            Ok(())
+            let tids = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
+            put(&mut pending, tids)
         })?;
         crate::exec::pgstat::count_insert(ctx, t.oid, n as i64);
         crate::exec::pgstat::io_insert(ctx, t, n as i64, "bulkwrite");

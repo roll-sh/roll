@@ -5854,7 +5854,7 @@ pub fn loaded(
     let mut load = Loading::start(t, frozen, rows.is_sorted_by(|a, b| a.0 < b.0));
     let mut tids = Vec::with_capacity(rows.len());
     for (k, r) in rows {
-        load.add_row(k, r, ctx, &mut tids);
+        tids.extend(load.add_row(k, r, ctx));
     }
     tids.extend(load.finish(ctx));
     tids
@@ -5897,8 +5897,7 @@ pub struct Loading<'t> {
     frozen: bool,
     in_order: bool,
     /// The rows not placed yet: (key, tuple length, values going out of line).
-    /// Keep a hidden row-id key inline (8 bytes of prefix and 9 of integer).
-    buf: Vec<(smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
+    buf: Vec<(Vec<u8>, usize, Vec<NewExt>)>,
     /// Past `max_versions`: the estimate placing the rows, the bulk insert it models.
     est: Option<(EstHeap, FastMap<(u32, u64), Bulk>, u64)>,
     /// The last key added (`in_order`'s check).
@@ -5923,21 +5922,22 @@ impl<'t> Loading<'t> {
     }
 
     /// A row of values under `key`: its compression noted, its layout taken. The TIDs placed
-    /// now are appended to `tids`, all waiting rows before this one.
-    pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx, tids: &mut Vec<Tid>) {
+    /// now, of the rows added before it still unplaced and of this one (none while the load
+    /// may still be modelled).
+    pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Vec<Tid> {
         note_compression(self.t, row, Some(key), ctx);
         let (len, exts) = layout(self.t, row, ctx, &HashSet::new());
-        self.add(key, len, exts, ctx, tids)
+        self.add(key, len, exts, ctx)
     }
 
     /// A row stored as it was (no value out of line, its tuple of `len` bytes, at most
     /// `TOAST_THRESHOLD`: nothing compressed or noted, as `inserted_stored` takes it).
-    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
+    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx) -> Vec<Tid> {
         debug_assert!(len <= TOAST_THRESHOLD);
-        self.add(key, len, Vec::new(), ctx, tids)
+        self.add(key, len, Vec::new(), ctx)
     }
 
-    fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
+    fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx) -> Vec<Tid> {
         #[cfg(debug_assertions)]
         {
             if self.in_order {
@@ -5945,18 +5945,15 @@ impl<'t> Loading<'t> {
             }
             self.last = Some(key.to_vec());
         }
-        if self.est.is_none() {
-            if self.buf.len() < max_versions() {
-                self.buf.push((smallvec::SmallVec::from_slice(key), len, exts));
-                return;
-            }
-            self.begin_estimate(ctx);
-            tids.reserve(self.buf.len() + 1);
-            for (k, len, _) in std::mem::take(&mut self.buf) {
-                tids.push(self.place(&k, len));
-            }
+        if self.est.is_some() {
+            return vec![self.place(key, len)];
         }
-        tids.push(self.place(key, len));
+        self.buf.push((key.to_vec(), len, exts));
+        if self.buf.len() <= max_versions() {
+            return Vec::new();
+        }
+        self.begin_estimate(ctx);
+        std::mem::take(&mut self.buf).into_iter().map(|(k, len, _)| self.place(&k, len)).collect()
     }
 
     fn place(&mut self, key: &[u8], len: usize) -> Tid {
@@ -6021,7 +6018,7 @@ impl<'t> Loading<'t> {
         for (k, len, exts) in rows {
             if !exts.is_empty() {
                 let saved = save_toast(heaps, btrees, tt, &Vis::new(xids).with_multis(&ctx.sess.db.multis), t.toast, exts, xid, false);
-                tt.rows.insert(k.to_vec(), saved);
+                tt.rows.insert(k.clone(), saved);
             }
             tids.push(h.insert(&k, len, xid, 0, &mut mode));
         }
