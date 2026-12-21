@@ -41528,6 +41528,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Grouped index scans on modelled heaps (agent 365, cand/a365-10, 2026-12-21)
+
+SF 0.05 q18 spent 78% of instructions in the grouping below HAVING. When the caller
+reads every group, fetch unique entries in index order through snapshot chunks on
+unprunable heaps. Count fetches per batch and finish marks at exhaustion. LIMIT can
+still stop a serial stream early. Batching alone cost 924 M instructions against
+PostgreSQL 18.6's 892 M. Numbering consecutive single-word groups without hashing
+brought that to 828 M plain and 756 M with PGO. See BENCH "TPC-H grouped index scans".
+PGO q18 at SF 0.05 still uses 523 M cycles vs PG's 479 M, but takes 49 vs 116 ms.
+At SF1 the 22 used 3.73% fewer cycles and took 2.64% less time with PGO. All hashes
+matched. The existing SF1 q18 plan runs a serial merge join instead of PG's Gather
+Merge. All 63 rows match PG byte for byte in order. At SF 0.05 uncosted plans match.
+Watch SF1 q21. Its wall time rose 7.74% under cycle sampling but fell 2.26% with counters alone.
+Next instruction gaps at SF 0.05 are q06's bitmap heap scan and q09's nested loops.
+
 ## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
 
 SF1 q04, q09, q18 and q06 already beat 18.6 on 36e64681ac. The scoreboard used SF 0.05.
