@@ -5570,7 +5570,11 @@ impl SortNode {
         matches!(scan, Plan::Scan(s) if s.index.is_none()
             && matches!(s.access, Access::Seq | Access::Unplanned)
             && s.mark.is_none() && !s.with_key && s.sample.is_none()
-            && s.filter.is_none() && s.limit.is_none())
+            && s.filter.is_none() && s.limit.is_none()
+            // A whole scan above the parallel threshold can stream by
+            // key. A serial bounded sort sees placed updates in heap
+            // order, which can decide ties between different rows.
+            && !matches!(super::sizing::estimated_order(&s.table, ctx), Some((super::sizing::EstOrder::Placed, _))))
     }
 
     /// `next` of a Sort that hasn't read its input: the input read and sorted, then the
