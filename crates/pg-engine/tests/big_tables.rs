@@ -658,9 +658,12 @@ fn generated_load_index_callback_checks_unique_keys() {
         ("CREATE INDEX r_i ON r (k(i))", insert),
         ("DROP INDEX r_i;\nCREATE INDEX r_i ON r(i) WHERE k(i) > 0", insert),
         ("ALTER FUNCTION k(int) VOLATILE", insert),
+        // A collision after the original delayed opening and several spills.
+        ("DROP INDEX r_i;\nALTER FUNCTION k(int) IMMUTABLE;\nCREATE INDEX r_i ON r(k(i-10000))",
+            "INSERT INTO r SELECT i, repeat('x',100) FROM generate_series(1,11000) i"),
         // The first source row runs before the sink would open. Make
         // the second and third source rows collide.
-        ("DROP INDEX r_i;\nALTER FUNCTION k(int) IMMUTABLE",
+        ("DROP INDEX r_i",
             "INSERT INTO r SELECT k(i-1), 'x' FROM generate_series(1,10000) i"),
         ("ALTER TABLE r ADD CHECK (k(i-1) >= 0)", insert),
     ] {
