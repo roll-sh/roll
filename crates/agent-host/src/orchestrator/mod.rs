@@ -709,6 +709,12 @@ impl Host {
         // lock (`message_send`, `message_edit`). The one exception is the relay's `ceiling`:
         // [`agent_capped`] says when it lifts that.
         let capped = |bot_turn: Option<&str>| agent_capped(by, ceiling, bot_turn, crate::user::agent().is_some());
+        // A thread an agent makes or sets runs at `auto_edit` at most, unless the ceiling lifts it
+        // (the relay sends the same command again after a reconnect, maybe to another daemon).
+        let held = |mode: RuntimeMode, bot_turn: Option<&str>| match mode {
+            RuntimeMode::FullAccess if capped(bot_turn) => RuntimeMode::AutoEdit,
+            mode => mode,
+        };
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -732,12 +738,12 @@ impl Host {
                 bot_turn,
             } => {
                 let spec = threads::NewThread {
+                    runtime_mode: held(runtime_mode, bot_turn.as_deref()),
                     project,
                     provider,
                     model,
                     effort,
                     options,
-                    runtime_mode,
                     interaction_mode,
                     worktree,
                     title,
@@ -769,6 +775,7 @@ impl Host {
                 self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
+                let runtime_mode = runtime_mode.map(|m| held(m, bot_turn.as_deref()));
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn.as_deref()).await
             }
             Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => {

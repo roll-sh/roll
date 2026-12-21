@@ -41,8 +41,11 @@ impl Host {
         self.store.setting::<Stored>(pool::SETTING)?.ok_or_else(|| Fail::NotFound("there's no pool on this machine: set it up first".into()))
     }
 
+    /// The management API of the proxy this daemon started (none running: calls are refused where
+    /// agents run as their own user, `pool.rs`'s "Who gets the key").
     fn pool_management(&self, stored: &Stored) -> Res<Management> {
-        Ok(Management::new(self.pool_host()?.port, stored.management_key.clone())?)
+        let proxy = self.pool.proxy.lock().unwrap().as_ref().and_then(|c| c.id());
+        Ok(Management::new(self.pool_host()?.port, stored.management_key.clone(), proxy)?)
     }
 
     fn local_url(&self) -> Res<String> {
@@ -92,7 +95,6 @@ impl Host {
                 None => false,
             }
         };
-        let management = self.pool_management(stored)?;
         if running {
             return Ok(());
         }
@@ -120,6 +122,7 @@ impl Host {
             .spawn()
             .map_err(|e| Fail::Invalid(format!("starting the pool's proxy {}: {e}", cfg.proxy.display())))?;
         *self.pool.proxy.lock().unwrap() = Some(child);
+        let management = self.pool_management(stored)?;
         // Up when its management API answers.
         let mut last = None;
         for _ in 0..50 {

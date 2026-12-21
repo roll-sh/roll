@@ -2536,22 +2536,28 @@ What full access waited on (#3086), done:
   `auto_edit`. The daemon lifts its agent ceiling only for `full_access`, only where it runs
   agents as their own user, and only for a command tagged with a bot turn its thread is
   (`agent_capped`); a missing ceiling is `auto_edit`, and a daemon whose agents run as itself
-  never takes it.
+  never takes it. That holds for every agent command that sets a mode: a fork, a message or an
+  edit, a `thread.create`'s mode and a `thread.configure` raising one (held to `auto_edit`), so a
+  frame sent again after a reconnect can't make a `full_access` thread where it isn't lifted.
 - **Registry installs as the agent user** (#3114). `npm` and `uv` run as `agent` (`user::confine`),
-  in a staging folder of their own under its home, with none of roll's variables and any Python
-  uv downloads inside it. The daemon copies the result into its tools folder, opening every entry
+  in a staging folder of their own under its home, with none of roll's variables, and uv told to
+  use a Python of its own inside it (`UV_PYTHON_PREFERENCE=only-managed`). The daemon copies the result into its tools folder, opening every entry
   as the agent and never through a link (so a link swapped in can't make it read its own data),
   keeping folders, regular files (0644, or 0755 when the package made them executable: never
   setuid or writable by the agent) and links the kernel resolves inside the copy (or a Python
-  environment's to a system interpreter only root can change), pointing what named the staging
+  environment's chain to a `python…` in `/usr/bin` or `/usr/local/bin` that root owns, every
+  step outside the copy in folders only root can change), pointing what named the staging
   folder (a script's first lines, `pyvenv.cfg`) at the copy, with bounds on entries, bytes and
-  depth (`registry/publish.rs`). The manifest and the command are checked on the copy. A daemon
-  whose agents run as itself installs as before.
+  depth, counted as folders are read (`registry/publish.rs`). The manifest and the command are
+  checked on the copy. Acting as the agent (`user::as_agent`) also leaves the daemon's
+  supplementary groups behind on that thread. A daemon whose agents run as itself installs as
+  before.
 - **The pool's management API only to the proxy** (#3115). CLIProxyAPI can't listen on a Unix
   socket, so on a two-user daemon every management connection is checked before the key goes over
-  it: the kernel's record of the socket that accepted it (`/proc/net/tcp`, `tcp6`) must belong to
-  the daemon's user, which only the proxy it started does; a listener of the agent's on the port
-  gets nothing (`pool::check_listener`). The client-facing port is as it was.
+  it, from the kernel's records: the socket that accepted it (`/proc/net/tcp`, `tcp6`) is the
+  daemon's user's, and every socket listening where it connected is held by the proxy process the
+  daemon started (its `/proc/<pid>/fd`). A listener of the agent's, another process of the
+  daemon's user, or no proxy running gets nothing (`pool::check_listener`). The client-facing port is as it was.
 
 Full access is on (`Config::bots_full_access`: rolld's `--bots-full-access`,
 `ROLL_BOTS_FULL_ACCESS`, true by default; `false` turns it off).
