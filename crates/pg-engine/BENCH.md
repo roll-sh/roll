@@ -35395,6 +35395,38 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Results | Both slices matched PostgreSQL 18.6. Disk usage 7248 kB text and 5104 kB float as in 18.6. Controls matched base. |
 | Controls | Unbounded integer sort 0.1434 to 0.1424 G cycles, wall 42.6 to 42.4 ms. count(DISTINCT k) 0.1469 to 0.1430 G cycles, wall 46.2 to 44.2 ms. |
 
+## Single-column aggregates over index ranges (cand/a364-22, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Float sum | 0.1326 / 0.0881 / 0.0881 / 0.1326 | 0.1326 | 0.0881 | -33.56% |
+| Integer sum | 0.1291 / 0.0814 / 0.0814 / 0.1291 | 0.1291 | 0.0814 | -36.98% |
+| Text maximum | 0.1478 / 0.1006 / 0.1006 / 0.1478 | 0.1478 | 0.1006 | -31.93% |
+| Numeric sum | 0.1449 / 0.1009 / 0.1009 / 0.1449 | 0.1449 | 0.1009 | -30.37% |
+| 100-row sum | 0.0009 / 0.0008 / 0.0008 / 0.0009 | 0.0009 | 0.0008 | -9.55% |
+| Residual filter | 0.1249 / 0.1236 / 0.1236 / 0.1249 | 0.1249 | 0.1236 | -1.06% |
+| Two sums | 0.1378 / 0.1365 / 0.1365 / 0.1378 | 0.1378 | 0.1365 | -0.92% |
+| Index-only count | 0.0982 / 0.0982 / 0.0982 / 0.0982 | 0.0982 | 0.0982 | -0.01% |
+| 1000 projected rows | 0.0024 / 0.0023 / 0.0023 / 0.0024 | 0.0024 | 0.0023 | -1.31% |
+
+| sum(x) over 49001 rows | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Range sum base | 0.1326 | 0.0720 | 22.0 | 21.8 | 40.2 | 75.6 |
+| Range sum candidate | 0.0881 | 0.0290 | 12.5 | 12.3 | 40.7 | 76.0 |
+| Range sum earlier PostgreSQL 18.6 | 0.0612 | 0.0240 | 11.4 | 9.4 | 141.8 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `08904c5c7f` and `60203a6df1` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Range sum ran first. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.50, earlier PostgreSQL 0.33 |
+| Results | Range sum matched PostgreSQL 18.6. Controls matched base. |
+| Timing caveat | Foreign cores during the four sum(x) samples were 0.21 / 0.50 / 0.50 / 1.03. The last base reading inflated the mean. The first base took 0.0508 G cycles and 17.2 ms wall. |
+| Additional checks | Identical index counters, duplicate-key ordering, prepared queries, updates and rollback, SERIALIZABLE, missing defaults, TOAST and SQLSTATE 22003 on overflow. |
+| Replay | `b5dc1fce6e` on `f97d44b59f`, identical patch. The measured builds both included the independent Top-N change. |
+
 ## Compact stored sort keys and integer datums (cand/a364-19, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
