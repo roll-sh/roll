@@ -47030,6 +47030,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Singleton index entries in a fetched batch** (cand/a364-24, 2026-12-21).
+Consume adjacent singleton entries from the dense batch. Stop before ties,
+missing rows and the batch boundary for the ordered reader. Keep per-row
+cancellation, kill marks, heap fetches and statistics. Decode short tuple
+headers and projected floats in place, falling back for longer or invalid data.
+Plain dist, lane B, 49,001-row range sum fell from 0.0749 to 0.0609 G user
+instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, both profiles of unit, parallel_scan and heap_order_scan tests
+and plain goldens passed. Ignoring a tie across two batches changed the sum
+from 1 to 0 in the new test. No change dropped.
+Wall time averaged 10.8 ms against 9.4 ms in the earlier PostgreSQL run.
+Next compare the full analytic workload on origin once this lands.
+
 **Dense index key matching and projected values** (cand/a364-23, 2026-12-21).
 After checking every integer key is strictly increasing with one prefix,
 derive expected keys by position only if the span has no gaps. Still
