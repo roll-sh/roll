@@ -2799,8 +2799,8 @@ pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 /// A bitmap heap scan selecting many rows of a table too big to model, or a single
 /// exact bitmap under an aggregate on a modelled heap (`aggregate_bitmap`), run as a
-/// sequential scan of the table checking the bitmap's conditions and the filter: the same
-/// rows in the same (heap) order, read in the table's order (and in parallel) rather than
+/// sequential scan checking the bitmap and the filter. With an exact, unordered
+/// aggregate the keys suffice. Otherwise check the conditions in heap order rather than
 /// looked up one by one. Not under EXPLAIN ANALYZE (its counters are the bitmap's) or
 /// predicate locking (which locks what the scan reads); the cumulative statistics are
 /// counted as the bitmap scan counts them.
@@ -7417,10 +7417,6 @@ impl ScanNode {
             // (Rows nothing reads in order come as stored: no page is pruned as the scan
             // reaches it.)
             reordered = !computed.any_order && !super::sizing::heap_scan_splits(&p.table, p.sys, ctx);
-            // Displaced and listed rows bypass KeyedFill. An exact bitmap relies on it.
-            if reordered && self.keyset.is_some() {
-                return Ok(None);
-            }
             self.in_order = Some(!reordered);
         } else {
             // A table too big to model whose rows went in out of key order, every one placed
@@ -7890,11 +7886,12 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
-    /// An exact aggregate without groups consumes the entire bitmap. On a modelled
-    /// heap already in key order with nothing to prune, let the same keyed chunks as
-    /// on a large heap read it. Keep the pending bitmap and its counts intact until
-    /// the chunks have started, including when no worker is available.
+    /// An exact aggregate without groups consumes the entire bitmap. The keyed
+    /// chunks can read it in storage order even on a modelled heap, when nothing
+    /// is prunable and neither the answer nor an error can depend on that order.
     fn aggregate_bitmap(&mut self, spec: &Arc<super::partial::Spec>, ctx: &ExecCtx) -> Result<Option<super::parscan::ParScan>> {
+        use super::kernel::{K, StoredCmps};
+        use super::partial::Partial;
         let Some(Keys::Pending(run)) = &self.keys else { return Ok(None) };
         let Run::Bitmap(b) = &**run else { return Ok(None) };
         let s = &*b.src;
@@ -7904,14 +7901,34 @@ impl ScanNode {
             || s.sys || s.with_key || ctx.instrumented() || index.method != "btree" || index.predicate.is_some()
             || bounds.any.is_some() || bitmap_runs(q) || !ctx.outer.borrow().is_empty()
             || s.table.columns.iter().any(|c| c.virtual_gen)
-            || !super::sizing::heap_scan_splits(&s.table, false, ctx)
+            || !super::sizing::heap_unprunable(&s.table, ctx)
             || ctx.snapshot().is_none_or(|snap| ctx.txn.borrow().store_reader(&snap).is_none())
         {
             return Ok(None);
         }
+        // Plain arguments or a single arithmetic operation on two bounded
+        // numerics. Leave checked integer sums and fallible expressions serial.
+        let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
+            Some(crate::types::DataType::Numeric(m)) if *m >= 0));
+        if !spec.aggs.iter().all(|(arg, _, state)| match arg {
+            None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
+            Some(K::Num { args, .. }) => args.iter().all(bounded),
+            _ => false,
+        }) {
+            return Ok(None);
+        }
         let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, ctx)? else { return Ok(None) };
+        if let Some(f) = &dense.plan.filter
+            && !super::kernel::compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact())
+        {
+            return Ok(None);
+        }
+        // Keep the pending bitmap and its counts intact until the chunks have
+        // started. any_order keeps every chunk on KeyedFill, even for inserts
+        // that went into an earlier page's free space.
         let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
-        let Some(par) = dense.start_parallel(Some(spec.clone()), Vec::new(), Default::default(), ctx)? else {
+        let computed = super::Computed { any_order: true, ..Default::default() };
+        let Some(par) = dense.start_parallel(Some(spec.clone()), Vec::new(), computed, ctx)? else {
             return Ok(None);
         };
         if let StatTarget::Dense(c) = counts {

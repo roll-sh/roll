@@ -1915,7 +1915,7 @@ fn modelled_bitmap_aggregate() {
         let engine = open_tenth(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         s.query(
-            "CREATE TABLE t (id int, v numeric, d date); \
+            "CREATE TABLE t (id int, v numeric(15,2), d date); \
              INSERT INTO t SELECT i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END, \
              CASE WHEN i % 19 <> 0 THEN date '2024-01-01' + i % 100 END FROM generate_series(1,12000) i; \
              CREATE INDEX t_pkey ON t (d)",
@@ -1937,6 +1937,13 @@ fn modelled_bitmap_aggregate() {
         assert_eq!(delta(&mut s), [1, 2615, 0, 2615]);
         assert_eq!(out(&mut s, &format!("SELECT id {range} LIMIT 1")), ["[Int4(9)]"]);
         assert_eq!(delta(&mut s), [2, 5230, 0, 2616]);
+        let product = "SELECT sum(v * v) FROM t WHERE d >= date '2024-01-10' AND d < date '2024-01-01' + interval '1 month' AND v > 0.60 - 0.10";
+        let started = inline_started();
+        let bitmap = out(&mut s, product);
+        assert!(inline_started() > started);
+        s.query("RESET enable_seqscan; SET enable_bitmapscan = off").unwrap();
+        assert_eq!(bitmap, out(&mut s, product));
+        s.query("SET enable_seqscan = off; RESET enable_bitmapscan").unwrap();
         s.query("UPDATE t SET v=1.5 WHERE id=9").unwrap();
         let started = inline_started();
         assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1359::bigint, 1530.25"));
