@@ -35231,6 +35231,19 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## CREATE TABLE AS streams the heap into sorted runs (cand/a364-7, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `CREATE TABLE m3 AS SELECT * FROM m` | 1 | 4.8060 / 4.0980 / 4.0980 / 4.8060 | 206.1 / 96.5 / 100.4 / 205.8 | 235.3 / 142.8 / 143.6 / 236.1 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `81f2eb9ad5`, new `015f8a2b4d` (patch of `8beda70f61`, rebased as `60b27dcd9a` onto 6e which already has the identical `FreshRun::push_row`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.42, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+
 ## ALTER reuses heap sizing and writes sorted index runs (cand/a364-5, 2026-12-21)
 
 | Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
