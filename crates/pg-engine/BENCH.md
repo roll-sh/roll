@@ -35231,6 +35231,36 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Dense CREATE TABLE AS runs omit redundant Bloom filters (cand/a364-10, 2026-12-21)
+
+| Plain dist, format 4 | B / N / N / B | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| CTAS G user instructions | 3.57333 / 3.13453 / 3.13453 / 3.57331 <br> 3.57338 / 3.13452 / 3.13454 / 3.57334 | 3.57334 | 3.13453 | -12.28% |
+| CTAS G user cycles | 1.4151 / 1.2364 / 2.0214 / 1.3957 <br> 1.4234 / 1.1403 / 1.1465 / 1.4004 | 1.4087 | 1.3862 | -1.60% |
+| CTAS ms | 445.7 / 411.5 / 610.8 / 437.7 <br> 477.0 / 380.8 / 382.2 / 431.5 | 448.0 | 446.3 | -0.37% |
+| Peak anon + shmem MiB | 99.6 / 78.1 / 81.7 / 98.2 <br> 96.7 / 83.8 / 82.5 / 104.3 | 99.7 | 81.5 | -18.23% |
+| VmHWM MiB | 143.1 / 116.8 / 116.8 / 142.8 <br> 143.3 / 115.6 / 115.5 / 143.4 | 143.2 | 116.2 | -18.84% |
+| Heap SST bytes | 15,679,848 / 14,554,848 / 14,554,848 / 15,679,848 <br> 15,679,848 / 14,554,848 / 14,554,848 / 15,679,848 | 15,679,848 | 14,554,848 | -7.17% |
+| Bloom bytes | 1,125,000 / 0 / 0 / 1,125,000 <br> 1,125,000 / 0 / 0 / 1,125,000 | 1,125,000 | 0 | -100.00% |
+| User instructions per indexed lookup | 52,158.3 / 51,924.6 / 52,491.9 / 51,108.7 <br> 48,656.2 / 50,181.2 / 48,841.3 / 52,473.2 | 51,099.1 | 50,859.8 | -0.47% |
+| User cycles per indexed lookup | 57,677.5 / 60,725.2 / 58,701.1 / 58,410.8 <br> 57,769.8 / 58,506.1 / 58,071.6 / 60,149.3 | 58,501.8 | 59,001.0 | +0.85% |
+| Lookups/s | 27,408 / 25,873 / 26,884 / 26,477 <br> 27,846 / 27,576 / 27,576 / 25,420 | 26,788 | 26,977 | +0.71% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `123d7564a3`, new `48b01d5386` (same delta as `cc9a739f72`) |
+| CTAS | maint3, `CREATE TABLE m3 AS SELECT * FROM m`, fresh copy per arm, 900k live rows after DELETE, two source indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Point reads | Same new heap file after creating a unique index on id and running ANALYZE. Prepared `SELECT b,c FROM m3 WHERE id=$1` for random IDs ending in 7, all hits. One pgbench client, seed 364, 20k warmup then 50k measured |
+| Lane B foreign cores | 0.96 / 1.54, instructions first, elapsed time sensitive to load |
+| Earlier PostgreSQL 18.6 reference | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+| Fixed reader | Fresh server per arm on copies taken before shutdown. Same candidate reader on the B and N files, same lookup cell, 0.89 foreign cores. Blocks and block index identical across the first 14,554,792 bytes |
+
+| Fixed reader, B / N / N / B | B mean | N mean | Change |
+|---|---:|---:|---:|
+| User instructions per indexed lookup | 51,626.7 | 51,317.9 | −0.60% |
+| User cycles per indexed lookup | 58,332.9 | 58,075.7 | −0.44% |
+| Lookups/s | 26,762 | 26,358 | −1.51% |
+
 ## CREATE TABLE AS skips unused keys and reuses short tuple sizes (cand/a364-9, 2026-12-21)
 
 | Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
