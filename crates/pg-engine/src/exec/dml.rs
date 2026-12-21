@@ -3403,7 +3403,7 @@ pub fn new_row(rules: &TableRules, target: &[usize], src: Row, ctx: &ExecCtx) ->
         return Ok(src);
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];
-    let mut provided = vec![false; t.columns.len()];
+    let mut provided: smallvec::SmallVec<[bool; 32]> = smallvec::smallvec![false; t.columns.len()];
     for (v, c) in src.into_iter().zip(target) {
         row[*c] = v;
         provided[*c] = true;
@@ -4078,12 +4078,36 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
     use crate::catalog::FIRST_USER_OID;
     use crate::sql::plan::{Access, Plan};
 
+    // LANGUAGE internal can expose a built-in under another name. Check
+    // the implementing OID against the registry for that spelling, including
+    // operators (whose pg_proc name differs from the operator symbol).
+    fn registered(f: &crate::sql::func::FuncDef) -> bool {
+        let r = crate::sql::func::registry();
+        f.oid < FIRST_USER_OID && [&r.funcs, &r.binops, &r.prefix].iter().any(|defs| {
+            defs.get(f.name).is_some_and(|ds| ds.iter().any(|d| d.oid == f.oid))
+        })
+    }
+
+    fn safe_call(f: &crate::sql::func::FuncDef) -> bool {
+        // Sequence changes go to the sequence manager outside the sink.
+        registered(f) && (matches!(f.name, "nextval" | "setval")
+            || f.volatility != 'v' && matches!(f.name,
+                "+" | "-" | "*" | "/" | "%" | "=" | "<>" | "<" | "<=" | ">" | ">=" | "||"
+                | "md5" | "repeat" | "length" | "lower" | "upper" | "char_length" | "octet_length"
+                | "abs" | "round" | "btrim" | "ltrim" | "rtrim" | "substring" | "starts_with"
+                | "now" | "transaction_timestamp" | "statement_timestamp" | "current_timestamp"
+                | "current_date" | "current_time" | "localtime" | "localtimestamp"
+                | "pg_current_xact_id_if_assigned"))
+    }
+
     // Even some built-ins invoke user code (pg_input_is_valid runs
     // domain checks). Admit only operations that cannot call back.
     fn expression(e: &Expr) -> bool {
         use DataType::*;
         let scalar = |t: &DataType| matches!(t,
-            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
+            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Text | Bpchar(_) | Varchar(_) | Unknown
+            | Date | Time(_) | Timetz(_) | Timestamp(_) | Timestamptz(_) | Interval(_)
+            | Uuid | Json | Jsonb | Bytea | Oid | Regclass);
         let mut safe = true;
         e.walk(&mut |x| {
             safe &= match x {
@@ -4091,9 +4115,10 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
                 | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
                 | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
                 Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
-                Expr::Call(f, ..) => f.oid < FIRST_USER_OID && f.volatility != 'v' && matches!(f.name,
-                    "+" | "-" | "*" | "/" | "%" | "=" | "<>" | "<" | "<=" | ">" | ">=" | "||"
-                    | "md5" | "repeat" | "length" | "lower" | "upper" | "pg_current_xact_id_if_assigned"),
+                Expr::Call(f, ..) | Expr::IsDistinct(_, _, _, f) | Expr::NullIf(_, _, f, _)
+                | Expr::MinMax(_, _, _, f) | Expr::ArrayOp { op: f, .. } => safe_call(f),
+                Expr::InList(_, list, _) => list.iter().all(|(_, f)| safe_call(f)),
+                Expr::Array(..) | Expr::Collate(..) | Expr::SqlSyntax(_) => true,
                 _ => false,
             };
         });
@@ -4105,7 +4130,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
             Plan::Project { input, exprs } => exprs.iter().all(expression) && source(input, target),
             Plan::Filter { input, pred } => expression(pred) && source(input, target),
             Plan::FunctionScan { calls, .. } => calls.iter().all(|c| {
-                c.func.oid < FIRST_USER_OID && c.func.name == "generate_series"
+                c.func.name == "generate_series" && registered(&c.func)
                     && c.func.volatility != 'v' && c.body.is_none()
                     && c.domains.iter().all(Option::is_none) && c.args.iter().all(expression)
             }),
@@ -4187,10 +4212,12 @@ pub struct InsertNode {
     /// prepared).
     retry: Option<(Option<usize>, Prepared)>,
     /// A plain COPY or INSERT … SELECT: multi-insert (or a source running nothing volatile),
-    /// into a table without triggers, RLS, generated columns, partitions, foreign storage,
+    /// into a table without BEFORE ROW triggers, RLS, generated columns, partitions, foreign storage,
     /// view checks or unique / exclusion indexes (but a COPY's unique indexes `fresh`
     /// covers), no ON CONFLICT or RETURNING (`insert_plain`).
     plain: bool,
+    /// Keep a plain insert's rows for AFTER triggers or transition tables.
+    queue_after: bool,
     /// Its rows not counted in pg_stat yet (`flush_plain_counts`).
     plain_counts: std::cell::Cell<i64>,
     /// A multi-insert COPY on the general path: its rows not counted yet, per table
@@ -4237,6 +4264,7 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
+        && rules.triggers.is_empty()
         && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
         && t.columns.iter().all(|c| !c.dropped && !c.virtual_gen && c.generated.is_none())
@@ -4557,7 +4585,9 @@ impl InsertNode {
         let copied = plan.copy.as_ref().filter(|_| !rules.view && rules.table.partkey.is_none());
         let simple = plan.on_conflict.is_none()
             && plan.returning.is_empty()
-            && rules.triggers.is_empty()
+            // BEFORE STATEMENT has run. AFTER events (including WHEN
+            // tests) run in trigger::finish, after closing the sink.
+            && !trigger::any(&rules.triggers, true, true, tt::INSERT, ctx)
             && rules.rls_checks.is_empty()
             && rules.view_checks.is_empty()
             && rules.part_check.is_none()
@@ -4585,7 +4615,7 @@ impl InsertNode {
         } else {
             None
         };
-        let plain = simple && (multi || deferrable)
+        let plain = simple && (deferrable || multi && rules.triggers.is_empty())
             && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)));
         // COPY holds its rows until their multi-insert batch has TIDs.
         // INSERT … SELECT stores each row with its TID as it goes.
@@ -4602,7 +4632,7 @@ impl InsertNode {
         // Such a COPY into a table this transaction emptied (TRUNCATE, then COPY, as pgbench
         // -i and COPY FREEZE do) measures its rows as they go in: VACUUM finds them as it
         // left them without reading them (`txn::unchanged`).
-        if bulk && ctx.txn.borrow().table_emptied(rules.table.oid)? {
+        if bulk && rules.triggers.is_empty() && ctx.txn.borrow().table_emptied(rules.table.oid)? {
             let t = &rules.table;
             let types = t.columns.iter().map(|c| c.ty.clone()).collect();
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
@@ -4610,6 +4640,7 @@ impl InsertNode {
         }
         let sink_after = if bulk && select && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
+            queue_after: plain && trigger::wants_after(&rules.triggers, tt::INSERT, ctx),
             plan,
             source,
             done: false,
@@ -5001,7 +5032,7 @@ impl InsertNode {
     }
 
     /// A plain COPY's or INSERT … SELECT's row (`plain`): what `insert_new` does for a table without
-    /// triggers, RLS, generated columns, partitions, foreign storage, view checks or unique /
+    /// BEFORE ROW triggers, RLS, generated columns, partitions, foreign storage, view checks or unique /
     /// exclusion indexes (but those `fresh` checks, a COPY's), in the same order (defaults,
     /// domains, NOT NULL and CHECK, the row id, SSI, the index values and unique checks, the
     /// model, the write, the entries), without the general
@@ -5047,9 +5078,8 @@ impl InsertNode {
         }
         let xid = ctx.txn.borrow_mut().cur_xid();
         let fresh = t.has_rowid();
-        // (The key is the caller's only for RETURNING, which a plain insert hasn't; kept for
-        // the index entries when there are any.)
-        let kept = if rules.indexes.is_empty() { Vec::new() } else { dkey.clone() };
+        // AFTER events (including foreign keys) and index entries need the key.
+        let kept = if rules.indexes.is_empty() && rules.triggers.is_empty() { Vec::new() } else { dkey.clone() };
         if fresh {
             super::toast::put_new_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
         } else {
@@ -5465,6 +5495,10 @@ impl Node for InsertNode {
                 continue;
             };
             ctx.processed.set(ctx.processed.get() + 1);
+            if self.queue_after {
+                self.after.push(AfterRow { event: tt::INSERT, old: None, new: Some(row), key });
+                continue;
+            }
             if self.plan.returning.is_empty() {
                 continue;
             }
