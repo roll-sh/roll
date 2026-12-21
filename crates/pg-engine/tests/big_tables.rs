@@ -266,6 +266,51 @@ fn rewrite_entries_and_constraints() {
     }
 }
 
+/// After ALTER, the same btree built with an always-true predicate under
+/// a savepoint goes through the general write and measure paths. Compare
+/// its pages, TIDs, duplicate keys and included NULLs after a restart.
+#[test]
+fn rewrite_index_pages_and_entries() {
+    let rewritten = |general| with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(1 << 16, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE rw (id int NOT NULL, k text, b text, payload text) WITH (fillfactor=60, autovacuum_enabled=off);
+            INSERT INTO rw SELECT i, CASE WHEN i % 11 <> 0 THEN repeat('x', 32) || (i % 7)::text END,
+                CASE WHEN i % 3 <> 0 THEN repeat('b', i % 180) END,
+                repeat('v', CASE WHEN i % 91 = 0 THEN 5000 ELSE i % 100 END) FROM generate_series(1, 1500) i;
+            CREATE UNIQUE INDEX rw_id ON rw (id DESC)");
+        let predicate = if general { "WHERE id > 0" } else { "" };
+        run(&mut s, &format!("CREATE INDEX rw_k ON rw (k DESC NULLS LAST) INCLUDE (b) {predicate}"));
+        run(&mut s, "BEGIN");
+        if general {
+            run(&mut s, "SAVEPOINT p");
+        }
+        run(&mut s, "ALTER TABLE rw ALTER COLUMN id TYPE bigint USING 1501 - id;
+            COMMIT");
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('rw', 'rw_k', 'rw_id') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let q = "SELECT id, ctid, length(b), length(payload) FROM rw WHERE id > 0 AND k = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2'";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("").contains("rw_k"));
+        let mut by_index = rows(&mut s, q);
+        by_index.sort();
+        run(&mut s, "RESET enable_seqscan;
+            SET enable_indexscan = off;
+            SET enable_indexonlyscan = off");
+        let mut by_heap = rows(&mut s, q);
+        by_heap.sort();
+        assert_eq!(by_index, by_heap);
+        assert!(by_index.len() > 100);
+        (stats, by_index)
+    });
+    assert_eq!(rewritten(false), rewritten(true));
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
@@ -2173,6 +2218,38 @@ fn create_table_as_streams_its_rows() {
         run(&mut s, "CREATE TABLE f AS SELECT * FROM src1500");
         assert_eq!(rows(&mut s, "SELECT pg_relation_size('f') = pg_relation_size('m1500'), count(*) FROM f"), ["[Bool(true), Int8(1500)]"]);
     });
+}
+
+/// A generated load and small inserts in both neighbouring tables in one transaction.
+/// The rows and primary index are each linked whole, with no overlapping buffer file
+/// to make compaction rewrite them. A cursor sees the pre-load snapshot.
+#[test]
+fn generated_load_between_small_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(8 << 20, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE a (n int);\nCREATE TABLE b (n int PRIMARY KEY, pad text);\nCREATE TABLE c (n int)");
+    let store = s.state.db.store.clone();
+    store.flush_memtables().unwrap();
+    store.compact().unwrap();
+    run(&mut s, "BEGIN;\nINSERT INTO a VALUES (1);\nINSERT INTO c VALUES (3);\nDECLARE old_b CURSOR FOR SELECT count(*) FROM b");
+    run(&mut s, "INSERT INTO b SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i");
+    assert_eq!(rows(&mut s, "FETCH old_b"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT sum(n) FROM b"), ["[Int8(72006000)]"]);
+    run(&mut s, "COMMIT");
+    store.flush_all().unwrap();
+    store.place_linked().unwrap();
+    store.compact().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir().join("MANIFEST")).unwrap()).unwrap();
+    let linked = manifest["l1"].as_array().unwrap().iter().filter(|f| f["entries"] == 12000 && f["commit_ts"].is_number()).count();
+    assert_eq!(linked, 2, "{manifest}");
+    drop(store);
+    drop(s);
+    eng.shutdown();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT a.n, b.n, c.n FROM a, b, c WHERE b.n = 12000"), ["[Int4(1), Int4(12000), Int4(3)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
 }
 
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's

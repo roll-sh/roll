@@ -101,6 +101,33 @@ pub fn minimal_tuple_len_order_held(
     hoff + data_len(order.iter().map(|&i| (&row[i], &types[i])).chain(held.iter().map(|(v, t)| (v, t))), ctx)
 }
 
+/// The start of a MinimalTuple shared by a run of rows.
+pub(super) struct OrderPrefix {
+    n: usize,
+    null: bool,
+    off: i64,
+}
+
+impl OrderPrefix {
+    /// The first `outer` columns stay the same. Tuple order can interleave
+    /// both sides, so reuse only the layout before the first inner column.
+    pub(super) fn new(row: &[Value], outer: usize, types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> Self {
+        let n = order.iter().take_while(|&&i| i < outer).count();
+        let null = order[..n].iter().any(|&i| row[i].is_null());
+        let off = data_len_from(0, order[..n].iter().map(|&i| (&row[i], &types[i])), ctx);
+        Self { n, null, off }
+    }
+
+    #[inline]
+    pub(super) fn of(&self, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> i64 {
+        let rest = &order[self.n..];
+        let has_null = self.null || rest.iter().any(|&i| row[i].is_null());
+        let bitmap = if has_null { order.len().div_ceil(8) as i64 } else { 0 };
+        let hoff = maxalign(15 + bitmap + 8) - 8;
+        hoff + data_len_from(self.off, rest.iter().map(|&i| (&row[i], &types[i])), ctx)
+    }
+}
+
 /// `minimal_tuple_len_order` of rows read one after another whose leading columns (in
 /// `order`) stay from one row to the next (`hashjoin::same_value`: a nested loop's outer
 /// columns in each of an outer row's joined rows): the tuple's bytes up to the last of them
@@ -155,12 +182,8 @@ impl OrderLen {
         } else {
             self.miss = usize::MAX;
         }
-        let k = self.vals.len();
-        let has_null = self.null || order[k..].iter().any(|&i| row[i].is_null());
-        let bitmap = if has_null { order.len().div_ceil(8) as i64 } else { 0 };
-        let hoff = maxalign(15 + bitmap + 8) - 8;
-        let off = self.offs.last().copied().unwrap_or(0);
-        hoff + data_len_from(off, order[k..].iter().map(|&i| (&row[i], &types[i])), ctx)
+        let prefix = OrderPrefix { n: self.vals.len(), null: self.null, off: self.offs.last().copied().unwrap_or(0) };
+        prefix.of(row, types, order, ctx)
     }
 
     /// The tracked values from place `m` on become `row`'s.

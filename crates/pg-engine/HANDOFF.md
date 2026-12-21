@@ -13903,6 +13903,21 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Generated loads and index statistics (cand/a367-4, 2026-12-21)
+
+Analytic load spent CPU formatting each digest byte separately and evaluating
+numeric divisions row by row. md5 and encode now share bytea's hex writer.
+Arithmetic kernels handle numeric division, assignment casts and widening integers.
+Numeric to float8 skips text when both operands of the division are exactly representable.
+ANALYZE refreshes non-partial modelled btree counts even when VACUUM skips cleanup.
+All 19 relation counts and four ordered table digests match PostgreSQL 18.6.
+BENCH has both orders. Analytic 200k fell from 10.70 to 8.23 G user instructions
+against 6.40 G on 18.6. OLTP fell from 3.30 to 3.24 G against 2.05 G.
+No clear pgbench init change at 1.88 G against 1.06 G. Next check the 10,000-row
+write-buffer prefix of INSERT SELECT and compaction. The flush thread took
+about 15% of sampled instructions during OLTP load and pgbench init.
+Peak RSS averaged 1 MiB higher. The isolated pairs disagree on its direction.
+
 ## Build btree models in merge order (cand/a367-3, 2026-12-20)
 
 For eligible integer and date indexes, resolve row-key tails to heap TIDs in scan
@@ -41381,6 +41396,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Reusing outer rows in batched hash builds (agent 365, cand/a365-4, 2026-12-21)
+
+q02 builds 158,720 hash rows in runs of 80 per supplier. A projected nested loop can
+lend the remaining matches for one outer row to HashTable::build_projected. Hash the
+key columns in place and reuse the tuple layout up to the first changing column in
+target list order. In row order, encode the outer values once per run for later batches.
+Only current and skew rows need copies. Keep the same batch, spill and interrupt checks.
+BENCH "Reusing outer rows in batched hash builds" has the plain dist SF1 measurements.
+q02 saved 1,457 instructions per match (−16.59%, 1.0011× 18.6), wall −14.06%.
+All 22 −0.41% instructions, −1.28% wall. The earlier q16/q17 wall rises varied by
+order. Keep watching q17 (+2.45% in the short check). Hashes and row counts matched.
+The four target results and uncosted plans match 18.6. Costed plans equal the base.
+Next try reusing the joined row under q11's aggregates and cheaper block seeks for
+all three remaining gaps (q02 needs 8 instructions per match, q11 ~725, q20 58M total).
+
 ## Row decoding in index lookups (agent 365, cand/a365-3, 2026-12-20)
 
 The SF1 profiles put filtering and decoding in Lookup::add at 13% of q02 and 17% of q11,
@@ -46814,6 +46844,35 @@ Two lane B plain dist pairs at 1.35 / 1.26 foreign cores averaged 23.719 to 17.2
 instructions for TYPE and 17.137 to 14.394 G for volatile ADD. Peak anon + shmem fell from
 857 to 492 and 909 to 602 MiB. No timing claim. Still 5.70 / 6.09 G over the 18.6 references.
 Next are float8 to numeric conversion, heap placement and CREATE TABLE AS.
+
+**Direct float-to-numeric conversion in ALTER** (cand/a364-4, 2026-12-20).
+For finite magnitudes in [1, 10^15) for float8 and [1, 10^6) for float4, use the
+binary significand and powers of five to round exactly to DBL_DIG or FLT_DIG
+significant digits, ties to even. Keep the existing fallback outside these ranges.
+The rounding test covers carries, ties and powers of ten and rejects rounding ties up.
+All-targets check, 338 library tests and the whole golden suite passed.
+On lane B at 2.25 / 2.58 foreign cores, plain dist ALTER TYPE averaged 17.298 to
+14.367 G user instructions (-16.9%), peak anon + shmem 491.95 to 492.15 MiB.
+No timing claim. Still 2.77 G above the 18.6 reference. Volatile ADD is unchanged.
+Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
+including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
+Keep fresh keys and compression. Next reuse placement work in the final measure.
+
+**ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
+For a heap known to exceed the model limit, compute each tuple length once for
+compression, placement and the live page count. Measure plain btrees from column
+references. When the sink accepts every row and each index has one entry per row,
+write the heap first, then sort the packed keys per index for `put_index_run`.
+Keep the general route for savepoints, skipped entries and ineligible runs.
+The restart test with TOAST, NULLs, INCLUDE and spill catches missing entries.
+All-targets check, big_tables in both profiles and the whole golden suite passed.
+Lane B plain dist at 1.05 / 0.87 foreign cores averaged 14.367 to 10.309 G user
+instructions for TYPE and 14.394 to 10.654 G for ADD. No timing claim.
+Peak anon + shmem rose 492.1 to 508.8 and 602.6 to 614.4 MiB, still below the
+original 857 and 909 MiB. TYPE is 1.29 G under the 18.6 reference. ADD is 2.35 G over.
+Keep Zstandard level 1. Level −1 enlarged fresh files 15–19% across both ALTERs
+and CTAS. Next address the memory increase and ADD gap by investigating reuse
+of unchanged index entries, then streamed CTAS.
 
 **parallel_scan's big tables, a tenth the size** (cand/a363-18). tests/parallel_scan.rs is the
 gate's longest binary (361 s on one thread: its tests run one at a time, they read process-wide

@@ -296,8 +296,13 @@ fn natural_type(v: &Value) -> DataType {
 /// A row of hash keys' combined hash (ExecBuildHash32Expr with no initial value): each
 /// key's hash XORed into the running value rotated left one bit; a NULL hashes as 0.
 pub fn combine(keys: &[Value], types: &[DataType], cat: Option<&Catalog>) -> u32 {
+    combine_refs(keys.iter(), types, cat)
+}
+
+/// As `combine`, also for key columns borrowed directly from a joined row.
+pub(super) fn combine_refs<'a>(keys: impl Iterator<Item = &'a Value>, types: &[DataType], cat: Option<&Catalog>) -> u32 {
     let mut h: u32 = 0;
-    for (i, v) in keys.iter().enumerate() {
+    for (i, v) in keys.enumerate() {
         h = h.rotate_left(1);
         if !v.is_null() {
             h ^= hash32(v, types.get(i).unwrap_or(&DataType::Unknown), cat);

@@ -622,6 +622,32 @@ impl Numeric {
                 Numeric::NegInf
             };
         }
+        // For a magnitude with 1..=digits integer digits, %g rounds to
+        // a nonnegative scale. Compute abs(v) * 10^scale exactly as a binary
+        // fraction, then round the discarded bits to nearest, ties to even.
+        // The 53-bit significand times at most 5^14 fits in u128. The
+        // scaled magnitude stays below 10^15 < 2^52, so the binary shift
+        // is positive, and the rounded coefficient fits in i64.
+        let mag = v.abs();
+        let limit = if digits == 15 { 1e15 } else { 1e6 };
+        if (1.0..limit).contains(&mag) {
+            let mut scale = digits as u32 - 1 - (mag as u64).ilog10();
+            let bits = mag.to_bits();
+            let sig = (bits & ((1 << 52) - 1)) | (1 << 52);
+            // mag = sig * 2^(exponent - 1023 - 52). Fold the twos in
+            // 10^scale into the exponent and multiply only by the fives.
+            let scaled = u128::from(sig) * u128::from(5u64.pow(scale));
+            let shift = 1023 + 52 - (bits >> 52) as u32 - scale;
+            let whole = scaled >> shift;
+            let half = 1u128 << (shift - 1);
+            let rem = scaled & ((1u128 << shift) - 1);
+            let mut n = whole as i64 + i64::from(rem > half || (rem == half && whole & 1 == 1));
+            while scale != 0 && n % 10 == 0 {
+                scale -= 1;
+                n /= 10;
+            }
+            return Numeric::Finite { int: DecInt::from(if v < 0.0 { -n } else { n }), scale };
+        }
         // %.{digits}g, then parse.
         let s = format!("{:.*e}", digits - 1, v);
         let n: Numeric = s.parse().unwrap_or_else(|_| Numeric::zero());
@@ -1871,6 +1897,37 @@ mod tests {
             "0.333333333333333"
         );
         assert_eq!(Numeric::from_f64(1e20).to_string(), "100000000000000000000");
+    }
+
+    #[test]
+    fn float_rounding_and_scale() {
+        let compare = |v: f64, digits: usize| {
+            let text = format!("{:.*e}", digits - 1, v);
+            let expected = n(&text).normalize();
+            assert_eq!(Numeric::from_float(v, digits).to_string(), expected.to_string(), "{v:?} at {digits} digits");
+        };
+        // Exact halfway cases with even and odd last digits, including
+        // carries through the decimal point and the leftmost digit.
+        for v in [100_000_000_000_000.5, 100_000_000_000_001.5, 999_999_999_999_999.5, 1.0 + 1.0 / 32768.0] {
+            compare(v, 15);
+            compare(-v, 15);
+        }
+        for v in [100_000.5f32, 100_001.5, 999_999.5, 1.015625] {
+            compare(f64::from(v), 6);
+            compare(f64::from(-v), 6);
+        }
+        for i in 0..=15 {
+            let v = 10u64.pow(i) as f64;
+            for x in [v.next_down(), v, v.next_up(), v / 7.0] {
+                compare(x, 15);
+                compare(-x, 15);
+            }
+            let v = v as f32;
+            for x in [v.next_down(), v, v.next_up(), v / 7.0] {
+                compare(f64::from(x), 6);
+                compare(f64::from(-x), 6);
+            }
+        }
     }
 
     /// The i64 fast paths of add / sub / mul / cmp / checked give what the DecInt

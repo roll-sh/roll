@@ -3210,6 +3210,89 @@ mod projection_tests {
         });
     }
 
+    /// A projected lookup run and ordinary inserts must make the same
+    /// in-memory table and batch files, including skew and NULL keys.
+    #[test]
+    fn projected_run_matches_hash_inserts() {
+        use super::super::{hashjoin::HashTable, pghash::combine, workmem};
+        struct Runs {
+            pending: std::vec::IntoIter<(Row, Row)>,
+            inner: Row,
+        }
+        impl Node for Runs {
+            fn next(&mut self, _: &ExecCtx) -> Result<Option<Row>> {
+                Ok(self.pending.next().map(|(r, inner)| {
+                    self.inner = inner;
+                    r
+                }))
+            }
+            fn projected_tail(&mut self) -> Option<ProjectedTail<'_>> {
+                if self.inner.is_empty() {
+                    return None;
+                }
+                Some(ProjectedTail { rows: self.inner.chunks_exact_mut(4), cols: &[6, 8], nleft: 5 })
+            }
+        }
+        with_ctx(|ctx| {
+            let cat = ctx.catalog();
+            let types = [DataType::Int4, DataType::Text, DataType::Int8, DataType::Int4, DataType::Text];
+            // The outer int8 comes after the changing inner text in tuple order.
+            let order = [1, 0, 4, 2, 3];
+            let keys = [3, 0];
+            let ktypes = [DataType::Int4, DataType::Int4];
+            let hash = |r: &Row| combine(&[r[3].clone(), r[0].clone()], &ktypes, Some(&cat));
+            let rows: Vec<Row> = (0..101).map(|i| vec![
+                Value::Int4(i / 50), if i < 50 { Value::text("outer") } else { Value::Null }, Value::Int8(91),
+                if i % 11 == 0 { Value::Null } else { Value::Int4(i) },
+                Value::text("v".repeat(i as usize * 3)),
+            ]).collect();
+            for keep_nulls in [false, true] {
+                let mut want = HashTable::new(200_000.0, 128, true, ctx);
+                let mut got = HashTable::new(200_000.0, 128, true, ctx);
+                assert!(want.batched() && want.wants_skew());
+                let skew = rows.iter().skip(1).map(hash).find(|&h| want.batch_of(h) != 0).unwrap();
+                for table in [&mut want, &mut got] {
+                    table.build_skew(&[(skew, 0.1)]);
+                }
+                // Two distinct runs and a singleton. The projection picks three
+                // of the five outer columns and two of each inner row's four.
+                let mut pending = Vec::new();
+                for run in rows.chunks(50) {
+                    let size = workmem::OrderPrefix::new(&run[0], 3, &types, &order, ctx);
+                    for r in run {
+                        let len = workmem::minimal_tuple_len_order(r, &types, &order, ctx);
+                        assert_eq!(size.of(r, &types, &order, ctx), len);
+                        if keep_nulls || !r[3].is_null() {
+                            want.build_insert(r.clone(), hash(r), len, ctx).unwrap();
+                        }
+                    }
+                    let inner = run[1..].iter().flat_map(|r| [Value::Null, r[3].clone(), Value::Int4(-1), r[4].clone()]).collect();
+                    pending.push((run[0].clone(), inner));
+                }
+                let mut node = Runs { pending: pending.into_iter(), inner: Vec::new() };
+                got.build_projected(&mut node, &keys, &ktypes, keep_nulls, &types, &order, &cat, ctx).unwrap();
+                want.finish_build();
+                got.finish_build();
+                assert_eq!(want.stats().tuples, got.stats().tuples);
+                assert_eq!(want.stats().space_peak, got.stats().space_peak);
+                let mut batches = 0;
+                loop {
+                    let (a, ta, _) = want.take_batch();
+                    let (b, tb, _) = got.take_batch();
+                    assert_eq!(a, b);
+                    assert!(ta.scan().eq(tb.scan()));
+                    batches += 1;
+                    let more = want.new_batch(false, true, ctx).unwrap().is_some();
+                    assert_eq!(more, got.new_batch(false, true, ctx).unwrap().is_some());
+                    if !more {
+                        break;
+                    }
+                }
+                assert!(batches > 1);
+            }
+        });
+    }
+
     /// `OrderLen::of` is `minimal_tuple_len_order` of each row: runs of rows with the same
     /// leading values in the tuple's order (a numeric, a char(n), a text of 127 bytes and more:
     /// a long header, aligned), a run's values changing, a NULL among them (the bitmap), a
@@ -7743,6 +7826,31 @@ struct Ahead {
     rowwise: bool,
 }
 
+/// A lookup's remaining inner matches for the same outer row. The projection
+/// is in column order, so only its suffix changes.
+pub struct ProjectedTail<'a> {
+    rows: std::slice::ChunksExactMut<'a, Value>,
+    cols: &'a [u32],
+    nleft: usize,
+}
+
+impl ProjectedTail<'_> {
+    pub(super) fn inner_width(&self) -> usize {
+        self.cols.len()
+    }
+
+    /// Keep the outer values and move the inner ones as `ahead_step` would.
+    pub(super) fn advance(&mut self, row: &mut [Value], ctx: &ExecCtx) -> Result<bool> {
+        let Some(inner) = self.rows.next() else { return Ok(false) };
+        ctx.check()?;
+        let from = row.len() - self.cols.len();
+        for (v, &c) in row[from..].iter_mut().zip(self.cols) {
+            *v = std::mem::replace(&mut inner[c as usize - self.nleft], Value::Null);
+        }
+        Ok(true)
+    }
+}
+
 /// Whether running `p` shows in nothing but its rows, its errors and its scans' counts
 /// whenever it runs: no volatile call and no data change (`plan_observable`), and no function
 /// of the user's at all (a stable one may raise a notice).
@@ -8699,6 +8807,25 @@ impl Node for NestLoopNode {
     /// (An inner or left join's rows: both sides' columns.)
     fn row_width(&self) -> Option<usize> {
         matches!(self.kind, JoinKind::Inner | JoinKind::Left).then_some(self.nleft + self.nright)
+    }
+
+    fn projected_tail(&mut self) -> Option<ProjectedTail<'_>> {
+        let a = self.ahead.as_mut()?;
+        let pick = self.pick.as_deref()?;
+        if a.serial || self.cur.is_some() {
+            return None;
+        }
+        // Only ahead_step returning a matched row leaves a position in this run.
+        let super::lookup::Got::Rows(_, end) = *a.got.get(a.at)? else { return None };
+        let (from, to) = (a.pos?, end as usize);
+        if from >= to {
+            return None;
+        }
+        let first = pick.partition_point(|&c| (c as usize) < self.nleft);
+        let rows = a.rows[from..to].chunks_exact_mut(self.nright);
+        debug_assert!((to - from).is_multiple_of(self.nright));
+        a.pos = Some(to);
+        Some(ProjectedTail { rows, cols: &pick[first..], nleft: self.nleft })
     }
 
     /// (An inner or left join, before its first row, not under EXPLAIN ANALYZE: its rows
@@ -9756,6 +9883,15 @@ impl HashJoinNode {
                 [Expr::Col(c, _)] => Some(*c),
                 _ => None,
             };
+            // A projected join with plain column keys. Once batched, the table
+            // never needs prekeys or preints, even if its batch count grows.
+            if picked && base.is_none() && hj.batched()
+                && let Some(keys) = rkeys.iter()
+                    .map(|k| skew_column(std::slice::from_ref(k)).filter(|&i| i < ttypes.len()))
+                    .collect::<Option<Vec<_>>>()
+            {
+                return hj.build_projected(&mut *node, &keys, &ktypes, keep_nulls, &ttypes, &order, &cat, ctx);
+            }
             // (A scan's workers' rows a batch at a call, `Node::next_run`, read from its end.)
             let mut run: Vec<Row> = Vec::new();
             while let Some(mut r) = match run.pop() {

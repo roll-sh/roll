@@ -298,12 +298,67 @@ fn fk_action(s: &str) -> FkAction {
     }
 }
 
+/// Rows available for ALTER's final measure and, when computed at
+/// placement, the live heap pages they pack into.
+pub(crate) struct RewrittenRows {
+    pub(super) rows: Vec<(Vec<u8>, Row)>,
+    pub(super) live: Option<i32>,
+}
+
 /// A rewrite waits for every row to pass before storing any. Keep the entries
 /// in insertion order, with the number in each row (a partial index can skip it).
 struct RewriteEntries {
     data: Vec<u8>,
     ends: Vec<usize>,
     counts: Vec<usize>,
+}
+
+impl RewriteEntries {
+    /// With every index represented in every row, each column of the packed
+    /// entries is a whole index. Each entry is fresh and ends in its row id.
+    /// The sink must have accepted the heap, excluding savepoints and SSI.
+    fn runs_ok(&self, t: &Table, indexes: &[BoundIndex], ctx: &crate::exec::ExecCtx) -> Result<bool> {
+        use crate::storage::keys::{index_prefix, prefix_end};
+        if indexes.is_empty() || self.counts.is_empty() || self.counts.iter().any(|&n| n != indexes.len()) {
+            return Ok(false);
+        }
+        let txn = ctx.txn.borrow();
+        for bix in indexes {
+            let start = index_prefix(t.oid, bix.index.id);
+            if !txn.index_runs_direct(&start, &prefix_end(&start))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The heap sink has closed, so its journal place is past all earlier
+    /// snapshots. Write each index at that place, sorting its entries here
+    /// without copying them and their data keys through the sink again.
+    fn write_runs(&self, width: usize, first: &[u8], ctx: &crate::exec::ExecCtx) -> Result<()> {
+        let key = |i: usize| {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] };
+            &self.data[start..self.ends[i]]
+        };
+        let mut order = Vec::with_capacity(self.counts.len());
+        for col in 0..width {
+            order.clear();
+            for i in (col..self.ends.len()).step_by(width) {
+                ctx.check()?;
+                let prefix = crate::exec::sizing::btest::key_prefix(&key(i)[8..]);
+                order.push(([(prefix >> 64) as u64, prefix as u64], i));
+            }
+            crate::sort::radix_sort_by(&mut order, |e| e.0, |a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+            debug_assert!(order.windows(2).all(|p| key(p[0].1) < key(p[1].1)));
+            ctx.txn.borrow_mut().put_index_run(&first[..8], &mut |emit| {
+                for &(_, i) in &order {
+                    emit(key(i), first.len() - 8)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Ddl<'_, '_> {
@@ -4017,28 +4072,33 @@ impl Ddl<'_, '_> {
         crate::exec::sizing::reattach(new, saved, written.as_deref().unwrap_or_default(), &self.ctx.sess.db);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
-        let tids = if fresh {
-            crate::exec::sizing::loaded(new, &rows, false, self.ctx)
-        } else {
-            Vec::new()
-        };
         let keep = fresh && new.has_rowid();
+        let (tids, live) = if keep {
+            crate::exec::sizing::loaded_rewrite(new, &rows, self.ctx)
+        } else if fresh {
+            (crate::exec::sizing::loaded(new, &rows, false, self.ctx), None)
+        } else {
+            (Vec::new(), None)
+        };
         let ctx = self.ctx;
-        with_bulk_sink(ctx, new.has_rowid(), |sink| {
+        let direct = with_bulk_sink(ctx, new.has_rowid(), |sink| {
+            let direct = sink && live.is_some() && entries.runs_ok(new, &bixs, ctx)?;
             let xid = ctx.txn.borrow_mut().cur_xid();
             let mut start = 0;
-            let mut ends = entries.ends.into_iter();
-            for (i, ((dkey, nr), count)) in rows.iter_mut().zip(entries.counts).enumerate() {
+            let mut ends = entries.ends.iter();
+            for (i, (dkey, nr)) in rows.iter_mut().enumerate() {
                 let mut txn = ctx.txn.borrow_mut();
-                for _ in 0..count {
-                    let end = ends.next().expect("an entry for this row");
-                    let key = &entries.data[start..end];
-                    if sink {
-                        txn.put_fresh_parts(key, dkey, &[])?;
-                    } else {
-                        txn.put(key.to_vec(), dkey.clone())?;
+                if !direct {
+                    for _ in 0..entries.counts[i] {
+                        let end = *ends.next().expect("an entry for this row");
+                        let key = &entries.data[start..end];
+                        if sink {
+                            txn.put_fresh_parts(key, dkey, &[])?;
+                        } else {
+                            txn.put(key.to_vec(), dkey.clone())?;
+                        }
+                        start = end;
                     }
-                    start = end;
                 }
                 let dkey = if keep { dkey.clone() } else { std::mem::take(dkey) };
                 let tid = tids.get(i).copied();
@@ -4051,13 +4111,17 @@ impl Ddl<'_, '_> {
                     *nr = Vec::new();
                 }
             }
-            Ok(())
+            Ok(direct)
         })?;
+        if direct {
+            entries.write_runs(bixs.len(), &rows[0].0, ctx)?;
+        }
+        drop(entries);
         if fresh {
             self.laid_out.push((new.oid, Arc::new(new.clone())));
         }
         if keep {
-            self.laid_out_rows.push((new.oid, rows));
+            self.laid_out_rows.push((new.oid, RewrittenRows { rows, live }));
         }
         Ok(())
     }
