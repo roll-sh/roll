@@ -243,7 +243,7 @@ fn right_semi_first_passing_probe() {
         "insert into owners values (3,30),(1,10),(2,20),(1,11),(4,40),(null,50)",
         "create table probes(id int primary key, k int, a int, b int)",
         "insert into probes values (90,3,7,1),(80,2,1,2),(70,null,1,2),(60,1,3,4),
-            (50,3,0,9),(40,2,4,5),(30,1,7,8),(20,4,null,2)",
+            (50,3,0,9),(40,2,4,5),(30,1,7,8),(20,4,2,2)",
         "insert into probes select g, g, g, g+1 from generate_series(100,1099) g",
         "analyze owners",
         "analyze probes",
@@ -259,6 +259,9 @@ fn right_semi_first_passing_probe() {
     // Old rows lack the new column. Restarting must neither lose nor repeat a match.
     q(&mut s, "alter table probes add column flag int default 1").unwrap();
     assert_eq!(q(&mut s, &sql.replace("a<b", "a<b and flag=1")).unwrap(), expected);
+    // A NULL comparison at the end of the range, after the earlier matches.
+    q(&mut s, "update probes set a=null where id=90").unwrap();
+    assert_eq!(q(&mut s, sql).unwrap(), expected);
     drop(s);
     eng.shutdown();
 }
