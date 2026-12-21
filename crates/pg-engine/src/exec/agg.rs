@@ -2751,6 +2751,26 @@ pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> 
         }
         return st.acc.add(std::slice::from_ref(&v), ctx);
     }
+    // A presorted bare column has one value to compare with the last
+    // value fed. Only bpchar, composites and COLLATE keys can need
+    // normalization (nondeterministic_keys). Keep those on the general path.
+    if let Some(last) = &mut x.presorted
+        && let [crate::sql::expr::Expr::Col(i, ty)] = call.args.as_slice()
+        && !matches!(ty, T::Bpchar(_)) && !ty.holds_composite()
+        && let Some(v) = row.get(*i)
+    {
+        if call.def.skip_nulls && v.is_null() {
+            return Ok(());
+        }
+        if call.distinct {
+            match last {
+                Some(prev) if prev[0].cmp_total(v) == Ordering::Equal => return Ok(()),
+                Some(prev) => prev[0] = v.clone(),
+                None => *last = Some(vec![v.clone()]),
+            }
+        }
+        return st.acc.add(std::slice::from_ref(v), ctx);
+    }
     // (A sorted aggregate's row is its arguments then the keys that aren't one of them: made
     // with room for both, it never grows.)
     let room = match &x.buffered {
@@ -5008,13 +5028,35 @@ impl AggNode {
         if let Some(a) = aggs {
             self.aggs = a;
         }
-        let input = self.input.take().unwrap();
+        let mut input = self.input.take().unwrap();
         let types = self.input_types(plan_in);
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
         let held = self.sort_held();
         let target = self.sort_tuple(1, &keys, held.as_deref(), ctx);
-        let input = super::nodes::sort_all_as(input, &keys, types, held, target.as_deref(), counted, ctx)?;
+        // A single integer column sorted for every transition can stay a
+        // one-column row all the way through feed. Only remap the calls
+        // once the scan has supplied the sort and no group key needs it.
+        use crate::sql::expr::Expr;
+        let input = if n == 0 && counted.is_none() && target.is_none()
+            && let Some([c]) = held.as_deref()
+            && let [key] = keys.as_slice()
+            && let Some(ty @ (T::Int2 | T::Int4 | T::Int8)) = types.get(*c)
+            && matches!(&key.expr, Expr::Col(i, t) if i == c && t == ty)
+            && self.aggs.iter().all(|a| a.distinct && a.filter.is_none() && a.direct.is_empty()
+                && matches!(a.args.as_slice(), [Expr::Col(i, t)] if i == c && t == ty))
+            && let Some(sorted) = super::nodes::sort_stored_column(&mut input, *c, key, ctx)?
+        {
+            for a in &mut self.aggs {
+                a.args[0] = Expr::Col(0, ty.clone());
+                for k in &mut a.order_by {
+                    k.expr = a.args[0].clone();
+                }
+            }
+            sorted
+        } else {
+            super::nodes::sort_all_as(input, &keys, types, held, target.as_deref(), counted, ctx)?
+        };
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
         let open = if n == 0 { Some((Vec::new(), self.stream_states(&[], &presorted, ctx)?)) } else { None };

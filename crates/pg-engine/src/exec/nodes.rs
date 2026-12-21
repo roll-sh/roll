@@ -5257,6 +5257,36 @@ fn sort_counted(
     Ok(Box::new(SortedNode { out, held: if fits { held.map(|c| (c, width)) } else { None } }))
 }
 
+/// Sort a single integer column for aggregates that read just this
+/// column. A scan returning stored batches supplies missing attributes
+/// (rows written before ADD COLUMN) before we pick the column.
+#[inline(never)]
+pub(super) fn sort_stored_column(
+    input: &mut BoxNode,
+    col: usize,
+    key: &SortKey,
+    ctx: &ExecCtx,
+) -> Result<Option<BoxNode>> {
+    let ty = key.expr.ty();
+    let key = SortKey { expr: Expr::Col(0, ty.clone()), ..key.clone() };
+    let mut sort = super::extsort::ExtSort::new(&[key], vec![ty], None, None, false, ctx);
+    if !sort.begin_stored_datums() || !input.stored_rows_picked(ctx)? {
+        return Ok(None);
+    }
+    let (mut starts, mut row) = (Vec::new(), Vec::new());
+    while let Some(b) = input.next_stored_batch(ctx)? {
+        for data in b.rows() {
+            row.clear();
+            super::storedrow::pick(data, &[col as u32], col, &mut starts, &mut row)
+                .ok_or_else(|| crate::error::internal("a stored row short of the column a sort reads"))?;
+            if !sort.put_stored_datum(&row, true, ctx)? {
+                sort.put_made_datum(crate::storage::row::decode_row(&row)?, ctx)?;
+            }
+        }
+    }
+    Ok(Some(Box::new(SortedNode { out: sort.finish(ctx)?.0, held: None })))
+}
+
 /// The rows read before, then the rest of `input`'s.
 pub(super) struct PrefixNode {
     pub(super) rows: std::vec::IntoIter<Row>,

@@ -13903,6 +13903,21 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Sizing generated rows before encoding (cand/a367-9, 2026-12-21)
+
+StoredInsert sizes a generated tuple while checking its projected values.
+This avoids parsing the encoded row again, twice for rows with numerics.
+Checked builds verify the result against the stored bytes. The differential
+test covers 4,096 NULL masks and text, numeric and tuple size boundaries.
+Plain dist instructions fell 1.9% for pgbench init and 2.2% for analytic.
+The init wall increase disappeared in isolation. OLTP instructions held
+steady but cycles rose 3.1%, then 2.2% in isolation. Its primary key rules
+out StoredInsert. All 19 inspected helpers had identical normalized assembly.
+Undelivered micro-op slots rose 5.8%, suggesting a layout cost. The earlier
+merged PGO check in BENCH covers a367-6 through a367-8 only.
+Gaps to 18.6 are 0.20 G for init, 0.57 G for OLTP and 0.35 G for analytic.
+Next investigate OLTP projection and indexed insertion costs.
+
 ## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
 
 A projection that reads each input column in its own position can cast those
@@ -46985,6 +47000,20 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
+Compare a presorted bare column directly with the previous value when
+no key normalization applies. For unfiltered DISTINCT calls on the same
+integer column without GROUP BY, pick the stored datum and keep a single
+column through the existing tuplesort and transitions. EXPLAIN ANALYZE
+still uses the instrumented path. No spill format or accounting changes.
+Picking the wrong column gave 7,000 instead of PostgreSQL 18.6's 79.
+Both builds passed query_spill, and the plain golden suite passed.
+Plain dist, 200k count(DISTINCT k), two busy lane B pairs, 0.7855 to
+0.4904 G instructions (−37.6%, 18.6 took 0.3796). Peak anon + shmem
+72.6 to 78.0 MiB. See BENCH. Stored::order sorts 32-byte pairs of u128
+keys and u32 positions even when both fit in one u64. Try packing them
+and skipping generic tuple measurement for fixed-width datums next.
 
 **Ordered partial aggregates over recurring keys** (cand/a364-17, 2026-12-21).
 On plain unfiltered row-id scans with one grouping column and 1–2,048
