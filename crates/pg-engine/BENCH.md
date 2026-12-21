@@ -3463,6 +3463,21 @@ G (-21.7%).
 | Cycle samples naming StoredInsert | 53 → 17 | 0 → 0 |
 | Lane A, five databases per arm in each order, cycles:u period 4,000,003 | 0.18 foreign cores base first | 0.27 foreign cores candidate first |
 
+| Shipped PGO after separating stored inserts, mean of both orders | G user instructions | G user cycles | Client ms |
+|---|---:|---:|---:|
+| pgbench init s1 | 1.1469 → 1.1135 (−2.91%) | 0.4572 → 0.4485 (−1.92%) | 182.32 → 187.22 (+2.68%) |
+| OLTP 100k | 2.1561 → 2.1564 (+0.02%) | 0.9052 → 0.9054 (+0.03%) | 291.50 → 294.07 (+0.88%) |
+| Analytic 200k | 5.9804 → 5.8285 (−2.54%) | 2.4777 → 2.4432 (−1.39%) | 693.47 → 678.54 (−2.15%) |
+| pgbench init s1 alone | 1.1623 → 1.1326 (−2.55%) | 0.4508 → 0.4419 (−1.97%) | 177.76 → 174.14 (−2.04%) |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `36e64681ac` and `28234c8367`, one training each, identical merged profile `37f3c2350093`. Both covered all 3,457 hot functions. Sizes differed for 2 of the hottest 300 (0.51% of counts). |
+| Lane A | Five fresh databases per arm in each order. Foreign cores 0.21 base first, 0.19 in reverse, 0.23 both ways for init alone. Server user counters through CHECKPOINT, client time excluding CHECKPOINT. |
+| Timing spread | Init in sequence averaged 191.51 → 183.27 ms base first and 173.14 → 191.16 in reverse. Across both experiments init wall averaged 180.04 → 180.68 ms (+0.35%). OLTP median rose 4.06%. |
+| Earlier version | `9970a677d3` on merged PGO cost OLTP 4.44% wall and 4.42% in isolation. After separating the staging loop, the shared INSERT dispatcher shrank from 34,171 bytes on base to 26,346. |
+| Validation | All four ordered digests and 19 page and tuple counts matched PostgreSQL 18.6 in every run. Forced spills at 64 KiB also matched duplicate rejection, remaining row locations and the secondary index lookup on 100k accounts. |
+
 ## Cumulative load costs through a367-8 (2026-12-21)
 
 | Shipped PGO, mean of both orders | G user instructions | G user cycles | Client ms |

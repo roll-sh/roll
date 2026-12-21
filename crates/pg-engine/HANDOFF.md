@@ -13909,13 +13909,13 @@ StoredInsert sizes a generated tuple while checking its projected values.
 This avoids parsing the encoded row again, twice for rows with numerics.
 Checked builds verify the result against the stored bytes. The differential
 test covers 4,096 NULL masks and text, numeric and tuple size boundaries.
-Plain dist instructions fell 1.9% for pgbench init and 2.2% for analytic.
-The init wall increase disappeared in isolation. OLTP instructions held
-steady but cycles rose 3.1%, then 2.2% in isolation. Its primary key rules
-out StoredInsert. All 19 inspected helpers had identical normalized assembly.
-Undelivered micro-op slots rose 5.8%, suggesting a layout cost. The earlier
-merged PGO check in BENCH covers a367-6 through a367-8 only.
-Gaps to 18.6 are 0.20 G for init, 0.57 G for OLTP and 0.35 G for analytic.
+The first version cost OLTP 4.4% wall even with merged PGO. Its primary
+key excludes stored insertion, but the compiler inlined staging into the
+shared dispatcher. Now only eligible inserts call the separate staging loop.
+On merged PGO, mean OLTP cycles and wall changed +0.03% and +0.88%.
+Analytic saved 2.5% of instructions and 2.2% wall. Init saved 2.9% of
+instructions, with wall +2.7% in the sequence and −2.0% in isolation.
+No init timing win claimed. See BENCH for both orders and the earlier build.
 Next investigate OLTP projection and indexed insertion costs.
 
 ## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
