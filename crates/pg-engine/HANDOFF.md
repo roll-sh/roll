@@ -13903,7 +13903,7 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
-## Keeping generated loads out of compaction (cand/a367-5e, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
 
 A large plain INSERT SELECT opens the sink after first-row defaults and checks.
 The sink hides writes until it closes. In 5b an index or CHECK function could
@@ -13917,7 +13917,9 @@ fresh writes around disjoint runs at commit. Keeping all blocks cached added
 and primary builds on modelled heaps reuse warm blocks and leave cold ones to queries.
 On 5d, analytic cycles rose 3.2% in plain dist and fell 2.4% with merged PGO.
 PGO pgbench and OLTP instructions fell 10% and 13%. COPY wall was flat.
-5e tests both scan paths across CTAS, ALTER and savepoint rollback after rebasing.
+5e tests both scan paths across CTAS, ALTER and savepoint rollback. In 5f the parallel
+scan and join fixtures expect one spill each. A 3 MiB limit in the bitmap fixture
+keeps multiple heap and primary-key runs plus a spill after the sink opens earlier.
 Next investigate heap placement, expression evaluation and btree inserts.
 
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)

@@ -55,14 +55,10 @@ fn tenth(f: fn()) {
     })
 }
 
-/// A `TENTH` fixture's load went to the store as the 420,000 rows' did: its transactions
-/// spilled as often, `n` times since `before` (`txn::TXN_SPILLS`). The one size that decides
-/// a table's layout in the last level: a spilled transaction's run stays in row blocks
-/// there, and rows that came through the memtable are rewritten by a compaction, into column
-/// blocks where those are on (agent 356's review). An INSERT … SELECT into unique indexes
-/// empty as it starts writes through the sink past its first rows (`dml::FreshUnique`,
-/// cand/a356-30), at both sizes: its runs are linked into the last level in row blocks as a
-/// spilled run's are, and a sink's flush isn't a spill, so such a load counts fewer.
+/// Check the load's write-buffer spills. Spills and sink runs both reach the last level
+/// in row blocks, but only spills count here. At both 42,000 and 420,000 rows the scan
+/// and join fixtures' chr() projections keep them on the buffered path, with one spill.
+/// The bitmap fixture lowers the limit further to exercise multiple sink runs as well.
 fn spilled(before: usize, n: usize) {
     assert_eq!(pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed) - before, n, "the load's spills");
 }
@@ -304,7 +300,7 @@ fn parallel_scans_match_serial_inner() {
     s.query("CREATE COLLATION und_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
     s.query("UPDATE big SET s = 'abc' WHERE id % 101 = 0").unwrap();
     s.query("DELETE FROM big WHERE id % 103 = 0").unwrap();
-    spilled(spills, 0);
+    spilled(spills, 1);
     let stat_before = seq_read(&mut s);
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -458,7 +454,7 @@ fn parallel_joins_match_serial_inner() {
          ANALYZE big; ANALYZE dim; ANALYZE multi",
     )
     .unwrap();
-    spilled(spills, 0);
+    spilled(spills, 1);
     let run = |s: &mut Session| -> Vec<Vec<String>> { JOIN_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = JOIN_QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -1864,11 +1860,16 @@ fn bitmap_quals_on_entries() {
 }
 
 fn bitmap_quals_on_entries_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
-    let engine = open_tenth(dir.path());
+    // At the usual scaled limit the sink takes the whole INSERT from row one,
+    // writing just one run each for the heap and primary key. Force two flushes
+    // and a spill of the remaining writes in this transaction.
+    let engine = pg_engine::storage::with_txn_spill_bytes(3 << 20, || open_tenth(dir.path()));
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(TENTH).unwrap();
-    let spills = pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed);
+    let spills = pg_engine::txn::TXN_SPILLS.load(Relaxed);
+    let runs = pg_engine::txn::SINK_RUNS.load(Relaxed);
     s.query(
         "CREATE TABLE big4 (id int PRIMARY KEY, v int, d date, s text); \
          INSERT INTO big4 SELECT i, i % 1000, date '2020-01-01' + i % 3000, md5(i::text) FROM generate_series(1, 42000) i; \
@@ -1876,7 +1877,8 @@ fn bitmap_quals_on_entries_inner() {
          DELETE FROM big4 WHERE id % 7 = 0",
     )
     .unwrap();
-    // (big4's INSERT … SELECT writes through the sink: `spilled`.)
+    let written = pg_engine::txn::SINK_RUNS.load(Relaxed) - runs;
+    assert!(written >= 4, "expected multiple heap and primary-key runs, got {written} runs");
     spilled(spills, 1);
     s.query("VACUUM ANALYZE big4").unwrap();
     let queries = [
