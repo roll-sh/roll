@@ -13903,6 +13903,21 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Generated loads and index statistics (cand/a367-4, 2026-12-21)
+
+Analytic load spent CPU formatting each digest byte separately and evaluating
+numeric divisions row by row. md5 and encode now share bytea's hex writer.
+Arithmetic kernels handle numeric division, assignment casts and widening integers.
+Numeric to float8 skips text when both operands of the division are exactly representable.
+ANALYZE refreshes non-partial modelled btree counts even when VACUUM skips cleanup.
+All 19 relation counts and four ordered table digests match PostgreSQL 18.6.
+BENCH has both orders. Analytic 200k fell from 10.70 to 8.23 G user instructions
+against 6.40 G on 18.6. OLTP fell from 3.30 to 3.24 G against 2.05 G.
+No clear pgbench init change at 1.88 G against 1.06 G. Next check the 10,000-row
+write-buffer prefix of INSERT SELECT and compaction. The flush thread took
+about 15% of sampled instructions during OLTP load and pgbench init.
+Peak RSS averaged 1 MiB higher. The isolated pairs disagree on its direction.
+
 ## Build btree models in merge order (cand/a367-3, 2026-12-20)
 
 For eligible integer and date indexes, resolve row-key tails to heap TIDs in scan

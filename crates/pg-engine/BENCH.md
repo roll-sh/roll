@@ -3424,6 +3424,25 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Generated loads and index statistics (cand/a367-4, 2026-12-21)
+
+| Plain dist, format 4, lane A | Baseline | Candidate | Candidate | Baseline | Mean change |
+|---|---:|---:|---:|---:|---:|
+| Analytic 200k, G user instructions | 10.697 | 8.234 | 8.234 | 10.697 | -23.0% |
+| Analytic 200k, G user cycles | 4.794 | 3.820 | 4.181 | 4.881 | -17.3% |
+| OLTP 100k, G user instructions | 3.299 | 3.236 | 3.236 | 3.299 | -1.9% |
+| pgbench init s1, G user instructions | 1.836 | 1.878 | 1.884 | 1.902 | +0.6% |
+| Analytic peak RSS, MiB | 140.5 | 142.2 | 140.0 | 139.7 | +0.7% |
+| Analytic peak anonymous memory and shmem, MiB | 103.0 | 102.4 | 103.1 | 102.7 | -0.1% |
+
+| Conditions | Reading |
+|---|---|
+| Baseline and candidate | 574cbce1a5 and 373a4f6aa5 before replay. Fresh server per arm, 2 GiB cache, synchronous commit. Run pgbench init dtGvp, OLTP load and analytic load in order, with a CHECKPOINT in each measurement. |
+| Gate | 1.49 and 1.82 foreign cores. Server cgroup perf stat user instructions decide both orders. Cycles indicative only. VmHWM and cgroup sampled every 5 ms. |
+| Initial profile | 1.76 foreign cores. PostgreSQL 18.6 versus baseline in G instructions, pgbench 1.058 vs 1.881, OLTP 2.050 vs 3.298, analytic 6.399 vs 10.696. Roll default maintenance_work_mem 64 MiB, PostgreSQL 256 MiB. Concurrent perf record at period 4000003 undersampled, used only to rank functions. |
+| Checks | Both candidates matched all 19 PostgreSQL relpages and reltuples and the ordered COPY digests of accounts, dim, fact and pgbench_accounts. Both baselines had stale accounts_pkey and dim_pkey counts (1 page and 0 tuples instead of 276 and 100000). |
+| Isolated analytic memory check | Fresh server with analytic load alone, 2.27 and 2.36 foreign cores. Peak RSS 120.54 / 120.29 / 122.65 / 120.54 MiB and peak RssAnon 85.93 / 85.15 / 87.35 / 85.85 MiB. Peak memory parity remains uncertain. |
+
 ## Building the btree model in merge order (cand/a367-3, 2026-12-20)
 
 | Plain dist, format 4, lane A | Baseline | Candidate | Candidate | Baseline | Mean change |
