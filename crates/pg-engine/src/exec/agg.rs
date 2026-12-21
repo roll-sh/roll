@@ -4127,7 +4127,10 @@ impl AggNode {
                     let mut first = true;
                     // A turn that spills or feeds a held group continues
                     // this loop, advancing to the next inner match.
-                    while std::mem::take(&mut first) || tail.as_mut().map_or(Ok(false), |t| t.advance(&mut row, ctx))? {
+                    while std::mem::take(&mut first) || match &mut tail {
+                        Some(t) => t.advance(&mut row, ctx)?,
+                        None => false,
+                    } {
                         turn!(&row, &self.groups, key_kernels, &self.aggs, None);
                     }
                 }

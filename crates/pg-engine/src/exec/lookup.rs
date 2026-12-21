@@ -225,39 +225,6 @@ fn span_words_c(bytes: &[u8], n: usize, spans: impl Iterator<Item = (usize, (u32
     true
 }
 
-/// Row keys with a common prefix and up to four varying bytes fit
-/// together with their position in a single word. Return their unique
-/// spans in key order and each input's position among them. On a
-/// mismatch only the scratch space in `packs` has been used.
-fn sort_row_keys(bytes: &[u8], spans: &[(u32, u32)], packs: &mut Vec<u64>, sorted: &mut Vec<(u32, u32)>, slot: &mut Vec<u32>) -> bool {
-    let Some(prefix) = bytes.first_chunk::<13>() else { return false };
-    debug_assert!(sorted.is_empty() && u32::try_from(spans.len()).is_ok());
-    packs.clear();
-    packs.reserve(spans.len());
-    for (i, &(from, to)) in spans.iter().enumerate() {
-        let key = &bytes[from as usize..to as usize];
-        if key.len() != 17 || key[..13] != prefix[..] {
-            return false;
-        }
-        let suffix = u32::from_be_bytes(key[13..].try_into().unwrap());
-        packs.push((suffix as u64) << 32 | i as u64);
-    }
-    packs.sort_unstable();
-    slot.clear();
-    slot.resize(spans.len(), 0);
-    let mut last = None;
-    for &w in packs.iter() {
-        let i = w as u32 as usize;
-        let key = w >> 32;
-        if last != Some(key) {
-            sorted.push(spans[i]);
-            last = Some(key);
-        }
-        slot[i] = sorted.len() as u32 - 1;
-    }
-    true
-}
-
 /// The fewest keys `packed_sort` packs: a sort of fewer is an insertion sort, cheaper than the
 /// passes packing them takes (TPC-H q20's batches of a few row keys, +0.49% packed).
 const PACK_MIN: usize = 32;
@@ -1835,30 +1802,28 @@ impl Lookup {
         sc: &mut LookupScratch,
     ) -> bool {
         let span = |s: &(u32, u32)| &ekeys[s.0 as usize..s.1 as usize];
-        if !sort_row_keys(ekeys, espans, packs, sorted, slot) {
-            order.clear();
-            order.extend(0..espans.len() as u32);
-            let by_words = span_words(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
-            if by_words {
-                let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
-                if !packed_sort(words, len, order, packs) {
-                    order.sort_unstable_by_key(|&x| words[x as usize]);
-                }
-            } else {
-                order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
+        order.clear();
+        order.extend(0..espans.len() as u32);
+        let by_words = span_words(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
+        if by_words {
+            let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_unstable_by_key(|&x| words[x as usize]);
             }
-            slot.clear();
-            slot.resize(espans.len(), 0);
-            let mut last: Option<usize> = None;
-            for &e in order.iter() {
-                let e = e as usize;
-                let same = last.is_some_and(|l| if by_words { words[l] == words[e] } else { span(&espans[l]) == span(&espans[e]) });
-                if !same {
-                    sorted.push(espans[e]);
-                    last = Some(e);
-                }
-                slot[e] = sorted.len() as u32 - 1;
+        } else {
+            order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
+        }
+        slot.clear();
+        slot.resize(espans.len(), 0);
+        let mut last: Option<usize> = None;
+        for &e in order.iter() {
+            let e = e as usize;
+            let same = last.is_some_and(|l| if by_words { words[l] == words[e] } else { span(&espans[l]) == span(&espans[e]) });
+            if !same {
+                sorted.push(espans[e]);
+                last = Some(e);
             }
+            slot[e] = sorted.len() as u32 - 1;
         }
         let keys: Vec<&[u8]> = sorted.iter().map(span).collect();
         let r = sc.reader.get_or_insert_with(|| self.store.point_reader(self.ts, false));
@@ -2376,33 +2341,6 @@ mod tests {
         let mut sc = super::LookupScratch::default();
         super::entry_keys(&store, store.visible_ts(), true, &key, &mut sc).unwrap();
         assert!(sc.dkeys.contains(&live), "the visible row's entry is read: {:?}", sc.dkeys);
-    }
-
-    /// Packed positions must survive sorting and deduplication. A
-    /// differing prefix or length leaves both output buffers untouched.
-    #[test]
-    fn row_key_slots_survive_duplicates() {
-        let ids = [u32::MAX, 1, 0, 256, 1, 65536, 0, u32::MAX];
-        let mut bytes = Vec::new();
-        let mut spans = Vec::new();
-        for id in ids {
-            let from = bytes.len() as u32;
-            bytes.extend_from_slice(&[42; 13]);
-            bytes.extend_from_slice(&id.to_be_bytes());
-            spans.push((from, bytes.len() as u32));
-        }
-        let (mut packs, mut sorted, mut slot) = (Vec::new(), Vec::new(), Vec::new());
-        assert!(super::sort_row_keys(&bytes, &spans, &mut packs, &mut sorted, &mut slot));
-        assert_eq!(sorted, [spans[2], spans[1], spans[3], spans[5], spans[0]]);
-        assert_eq!(slot, [4, 1, 0, 2, 1, 3, 0, 4]);
-        sorted.clear();
-        spans[4].1 -= 1;
-        assert!(!super::sort_row_keys(&bytes, &spans, &mut packs, &mut sorted, &mut slot));
-        spans[4].1 += 1;
-        bytes[spans[5].0 as usize + 12] ^= 1;
-        assert!(!super::sort_row_keys(&bytes, &spans, &mut packs, &mut sorted, &mut slot));
-        assert!(sorted.is_empty());
-        assert_eq!(slot, [4, 1, 0, 2, 1, 3, 0, 4]);
     }
 
     /// `packed_sort` orders a batch's keys as the sort by their words does, equal keys in

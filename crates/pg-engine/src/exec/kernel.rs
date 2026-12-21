@@ -245,19 +245,19 @@ pub fn expr_num(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
             let op = crate::sql::func::ops::num_op(def.imp)?;
             // A column, including the scale-zero numeric coercion of an integer
             // column, can be read here without a recursive call per operand.
-            let operand = |e: &Expr| match e {
-                Expr::Col(i, _) => row.num(*i),
-                Expr::Cast(a, DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric(m), _)
-                    if *m < 4 && let Expr::Col(i, _) = &**a =>
-                {
-                    match row.num(*i)? {
-                        n @ (None | Some((_, 0))) => Some(n),
-                        Some(_) => None,
+            #[inline(always)]
+            fn operand(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
+                match e {
+                    Expr::Col(i, _) => row.num(*i),
+                    Expr::Cast(a, DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric(m), _)
+                        if *m < 4 && let Expr::Col(i, _) = &**a && let Some(n) = int_of(row.get(*i)?) =>
+                    {
+                        Some(n.map(|x| (x as i128, 0)))
                     }
+                    _ => expr_num(e, row),
                 }
-                _ => expr_num(e, row),
-            };
-            let (a, b) = (operand(&args[0])?, operand(&args[1])?);
+            }
+            let (a, b) = (operand(&args[0], row)?, operand(&args[1], row)?);
             let (Some((x, sx)), Some((y, sy))) = (a, b) else {
                 return Some(None);
             };
@@ -429,6 +429,8 @@ pub struct StoredCmps {
     /// Every comparison is of an integer (through an integer operator) with an integer
     /// constant: `passes_ints` compares the row.
     ints: bool,
+    /// Only numeric comparisons with the outer row and date/time bounds.
+    lookup: bool,
     /// No integer operator: no comparison can raise an error, so the first false one
     /// decides the row.
     exact: bool,
@@ -563,6 +565,20 @@ enum Against {
     /// A date or a timestamp of a date / timestamp comparison (`p_dt_*`: both sides as
     /// instants, `ops::date_instant`).
     Instant(i64),
+}
+
+impl Against {
+    #[inline]
+    fn cmp_dt(&self, x: crate::storage::row::Dt) -> Option<std::cmp::Ordering> {
+        use crate::storage::row::Dt;
+        Some(match (self, x) {
+            (Self::Date(y), Dt::Date(x)) => x.cmp(y),
+            (Self::Ts(y), Dt::Ts(x)) => x.cmp(y),
+            (Self::Instant(y), Dt::Date(x)) => crate::sql::func::ops::date_instant(x).cmp(y),
+            (Self::Instant(y), Dt::Ts(x)) => x.cmp(y),
+            _ => return None,
+        })
+    }
 }
 
 /// A value read for a comparison with the outer row's or another column (`How`'s: a
@@ -752,7 +768,11 @@ impl StoredCmps {
         let pairs = cmps.iter().any(|c| matches!(c.other, Other::Col(_)));
         let exact = cmps.iter().all(|c| c.op.is_none());
         let ints = cmps.iter().all(|c| c.int.is_some());
-        Some((StoredCmps { cmps, upto, pairs, exact, ints }, used))
+        let lookup = nleft.is_some() && exact && cmps.iter().all(|c| matches!(
+            (&c.other, c.how),
+            (Other::Outer(_), How::Num) | (Other::Const(Against::Date(_) | Against::Ts(_) | Against::Instant(_)), _)
+        ));
+        Some((StoredCmps { cmps, upto, pairs, exact, ints, lookup }, used))
     }
 
     /// The same comparisons over a row of the columns they read alone, in the stored row's
@@ -781,7 +801,7 @@ impl StoredCmps {
                 c
             })
             .collect();
-        (StoredCmps { cmps, upto: cols.len(), pairs: self.pairs, ints: self.ints, exact: self.exact }, cols)
+        (StoredCmps { cmps, upto: cols.len(), pairs: self.pairs, ints: self.ints, exact: self.exact, lookup: self.lookup }, cols)
     }
 
     /// Whether none of its comparisons can raise an error (no integer operator in one): a
@@ -816,7 +836,44 @@ impl StoredCmps {
         if self.ints {
             return self.passes_ints(data, outer);
         }
+        if self.lookup {
+            return self.passes_lookup(data, outer);
+        }
         self.passes_any(data, outer)
+    }
+
+    /// The common nested loop recheck needs neither the column offsets
+    /// for inner pairs nor the arithmetic and scaled numbers of the
+    /// general loop. Retry there if either key is not a plain integer.
+    #[inline(never)]
+    fn passes_lookup(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
+        use crate::storage::{cols::skip_cols, row::peek_dt, sst::get_varint};
+        let (mut pos, mut col) = (0, 0);
+        if (get_varint(data, &mut pos).ok()? as usize) < self.upto {
+            return None;
+        }
+        for c in &self.cmps {
+            if col < c.col {
+                skip_cols(data, &mut pos, c.col - col).ok()?;
+                col = c.col;
+            }
+            let o = match &c.other {
+                Other::Outer(j) => match (stored_int(data, pos), outer.get(*j).and_then(int_of)) {
+                    (Some(Some(x)), Some(Some(y))) => x.cmp(&y),
+                    (Some(_), Some(_)) => return Some(false),
+                    _ => return self.passes_other(data, outer),
+                },
+                Other::Const(k) => {
+                    let Some(x) = peek_dt(data, pos)? else { return Some(false) };
+                    k.cmp_dt(x)?
+                }
+                Other::Col(_) => return None,
+            };
+            if !(c.test)(if c.col_first { o } else { o.reverse() }) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// `passes_with` of comparisons all of an integer column (through an integer operator
@@ -870,7 +927,7 @@ impl StoredCmps {
     /// `passes_with` of any comparisons it makes.
     #[inline(always)]
     fn passes_any(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
-        use crate::storage::{cols::{skip, skip_cols}, row::{Dt, peek_dt, peek_num, peek_text}, sst::get_varint};
+        use crate::storage::{cols::{skip, skip_cols}, row::{peek_dt, peek_num, peek_text}, sst::get_varint};
         let mut pos = 0;
         let n = get_varint(data, &mut pos).ok()? as usize;
         if n < self.upto {
@@ -935,13 +992,7 @@ impl StoredCmps {
                             pass = false;
                             continue;
                         };
-                        match (against, x) {
-                            (Against::Date(y), Dt::Date(x)) => x.cmp(y),
-                            (Against::Ts(y), Dt::Ts(x)) => x.cmp(y),
-                            (Against::Instant(y), Dt::Date(x)) => crate::sql::func::ops::date_instant(x).cmp(y),
-                            (Against::Instant(y), Dt::Ts(x)) => x.cmp(y),
-                            _ => return None,
-                        }
+                        against.cmp_dt(x)?
                     }
                 };
                 pass &= (c.test)(if c.col_first { o } else { o.reverse() });
@@ -1611,6 +1662,37 @@ impl K {
 #[cfg(test)]
 mod tests {
     use super::{NumOp, num_op};
+
+    #[test]
+    fn lookup_bounds_match_general_comparisons() {
+        use super::{StoredCmps, compile};
+        use crate::sql::{expr::Expr, func::{ops::date_instant, resolve_binop}};
+        use crate::types::{DataType as T, Value as V};
+        let cmp = |op, a, b, x, y| {
+            let f = resolve_binop(op, &a, &b).unwrap();
+            compile(&Expr::Call(f.def, vec![x, y], T::Bool)).unwrap()
+        };
+        let ts = T::Timestamp(-1);
+        let date = Expr::Col(3, T::Date);
+        let key = cmp("=", T::Int4, T::Int4, Expr::Col(1, T::Int4), Expr::Col(0, T::Int4));
+        let lo = cmp("<=", T::Date, T::Date, Expr::Const(V::Date(5), T::Date), date.clone());
+        let hi = cmp("<", T::Date, ts.clone(), date, Expr::Const(V::Timestamp(date_instant(7)), ts));
+        let (checks, used) = StoredCmps::of_joined(&[&lo, &key, &hi], 1).unwrap();
+        assert!(checks.lookup && used == 3);
+        for d in [V::Date(4), V::Date(5), V::Date(6), V::Date(7), V::Null, V::Timestamp(0)] {
+            let mut data = vec![3];
+            for v in [V::Int2(3), V::Null, d] {
+                crate::storage::row::encode_value(&mut data, &v);
+            }
+            for outer in [V::Int8(3), V::Int4(4), V::Null, V::numeric("3.00".parse().unwrap())] {
+                let row = &[outer];
+                for cut in 0..=data.len() {
+                    let buf = &data[..cut];
+                    assert_eq!(checks.passes_with(buf, row), checks.passes_any(buf, row));
+                }
+            }
+        }
+    }
 
     /// `cols::skip_cols` steps over n values to where `skip_value` n times does, for every
     /// kind of value a row holds, and fails where it fails (a row cut short).

@@ -7927,6 +7927,7 @@ impl ProjectedTail<'_> {
     }
 
     /// Keep the outer values and move the inner ones as `ahead_step` would.
+    #[inline]
     pub(super) fn advance(&mut self, row: &mut [Value], ctx: &ExecCtx) -> Result<bool> {
         let Some(inner) = self.rows.next() else { return Ok(false) };
         ctx.check()?;
