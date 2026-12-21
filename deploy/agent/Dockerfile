@@ -4,8 +4,9 @@
 # "Two users"): on a fresh home the daemon is `roll`, and providers, terminals, git and everything
 # they start are `agent` (home /home/roll/agent), which can't read the daemon's data. The
 # container starts as root only for the daemon to drop to `roll` at once, keeping CAP_SETUID,
-# CAP_SETGID and CAP_KILL (the docker backend adds exactly those back), and starting again with a
-# fixed env (the container's goes only to what agents run). An older image's home, or a container
+# CAP_SETGID and CAP_KILL (the docker backend adds exactly those back). The container's env never
+# reaches a dynamically linked program as root: the static entrypoint (entry.c) hands it over in a
+# memfd that goes only to what agents run, and starts tini and roll with a fixed env. An older image's home, or a container
 # without those capabilities, runs as `roll` alone with none, as before, and a bot's turn there
 # never gets full access; root that can't drop doesn't start. It carries
 # git, node, ripgrep and the Codex and Claude Code CLIs at pinned versions. Providers are logged in
@@ -68,6 +69,14 @@ RUN set -eu; \
     printf '# The pinned CLIProxyAPI this image carries to host a pool (deploy/agent/Dockerfile).\n# `roll agent up` reads it through ROLL_AGENT_POOL when config.toml has no [pool].\n# No url and no listen: only this sandbox reaches it (docs/code/bots.md §6.3).\n[pool]\nproxy = "/usr/local/lib/cliproxyapi/cli-proxy-api"\nsha256 = "%s"\nversion = "v%s"\n' \
       "$binary" "$CLIPROXYAPI_VERSION" > /out/etc/roll/pool.toml
 
+# The entrypoint (deploy/agent/entry.c): static, against musl, so no loader reads the container's
+# env while it runs as root. It hands that env over in a memfd and starts tini with a fixed one.
+FROM debian:trixie-slim AS entry
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools binutils && rm -rf /var/lib/apt/lists/*
+COPY deploy/agent/entry.c /src/entry.c
+RUN mkdir -p /out && musl-gcc -static -Os -Wall -Wextra -Werror -o /out/roll-entry /src/entry.c && strip /out/roll-entry \
+ && ! readelf -l /out/roll-entry | grep -q INTERP
+
 FROM scratch AS roll-prebuilt
 COPY deploy/agent/.prebuilt/roll /usr/local/bin/roll
 
@@ -93,6 +102,7 @@ RUN apt-get update \
 # machined fetches layers one at a time. Keep the pinned proxy and its metadata
 # together, and the frequently changing daemon last.
 COPY --from=cliproxyapi /out/ /
+COPY --from=entry /out/roll-entry /usr/local/lib/roll/entry
 COPY --from=roll-bin /usr/local/bin/roll /usr/local/bin/roll
 # No USER: root, which `roll agent up` leaves for `roll` before anything else
 # (ROLL_AGENT_RUN_AS; agent_host::user). On a fresh home the daemon makes /home/roll/agent (roll's,
@@ -109,5 +119,6 @@ ENV IS_SANDBOX=1 \
     DISABLE_AUTOUPDATER=1 \
     ROLL_AGENT_POOL=/etc/roll/pool.toml \
     ROLL_AGENT_RUN_AS=agent
-ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
+# The static entrypoint first: tini and roll are dynamic, and start only with its fixed env.
+ENTRYPOINT ["/usr/local/lib/roll/entry", "/usr/bin/tini", "-s", "--"]
 CMD ["roll", "agent", "up"]

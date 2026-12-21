@@ -2487,9 +2487,10 @@ to start them. A home an older image laid out stays one user, as does a daemon t
 switch users: as `roll` with no capability, never root, and without the `isolated` feature. A
 bot's turn gets `full_access` only on a daemon that named it, and such a daemon never runs a
 `bot.start` in `full_access`. An agent's fork, message or edit never runs a turn above
-`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches. The container's env (the
-owner's keys, copied secrets) reaches only what agents run, never names that make programs load
-code.
+`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches, steered or queued. Two
+users only where roll's control plane made the sandbox for them (`ROLL_AGENT_LAYOUT`, which no
+tenant can set). The container's env (the owner's keys, copied secrets) reaches only what agents
+run, through a static entrypoint, never names that make programs load code.
 
 Accepted for now:
 - an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`

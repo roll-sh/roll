@@ -147,6 +147,12 @@ fn enter_child() {
         let e = std::process::Command::new(std::env::current_exe().unwrap()).args(std::env::args_os().skip(1)).env_remove("USERS_TEST_DROP_SETUID").exec();
         panic!("{e}");
     }
+    if std::env::var_os("USERS_TEST_BOUND_KILL").is_some() {
+        // CAP_KILL out of this thread's bounding set only: still permitted, so the drop goes
+        // ahead and fails after the uid changed (keeping it across exec needs it in the bounding set).
+        // SAFETY: prctl with integer arguments.
+        assert_eq!(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, 5 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) }, 0);
+    }
     match user::enter() {
         Err(e) => println!("REFUSED {e:#}"),
         Ok(()) => {
@@ -157,6 +163,9 @@ fn enter_child() {
             }
             println!("ISOLATED {}", user::features().iter().any(|f| f == feature::ISOLATED));
             println!("TENANT {:?} OWN {:?}", user::env_var("USERS_TEST_TENANT"), std::env::var("USERS_TEST_TENANT").ok());
+            println!("HOME {:?} DATA {:?}", std::env::var("HOME").ok(), agent_host::config::default_home().ok());
+            let memfds = std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().contains("roll-tenant-env"))).count();
+            println!("MEMFDS {memfds}");
         }
     }
 }
@@ -195,9 +204,17 @@ fn the_daemon_drops_to_its_user_and_only_a_fresh_home_gets_two() {
     let home = base.path().join("rolltest");
     useradd(&["-m", "-d", home.to_str().unwrap(), "-u", "61010", "-U", "rolltest"]);
     useradd(&["-M", "-d", home.join("agent").to_str().unwrap(), "-u", "61011", "-U", "agenttest"]);
-    let run = |data: &Path| {
-        enter_in_child(&[("ROLL_AGENT_RUN_AS", "agenttest"), ("ROLL_AGENT_DAEMON_USER", "rolltest"), ("ROLL_AGENT_HOME", data.to_str().unwrap()), ("USERS_TEST_TENANT", "t")], false)
+    let made_now = |data: &Path, layout: &str| {
+        enter_in_child(
+            &[("ROLL_AGENT_RUN_AS", "agenttest"), ("ROLL_AGENT_DAEMON_USER", "rolltest"), ("ROLL_AGENT_HOME", data.to_str().unwrap()), ("ROLL_AGENT_LAYOUT", layout), ("USERS_TEST_TENANT", "t")],
+            false,
+        )
     };
+    let run = |data: &Path| made_now(data, "two-users");
+    // A home roll didn't make for two users (no ROLL_AGENT_LAYOUT from the control plane) stays
+    // one user, even fresh.
+    let unmarked = home.join("unmarked");
+    assert!(made_now(&unmarked, "").contains("ISOLATED false"));
     // A fresh home: two users, the three capabilities (KILL, SETGID, SETUID) and no more.
     let fresh = home.join("fresh");
     let out = run(&fresh);
@@ -208,6 +225,21 @@ fn the_daemon_drops_to_its_user_and_only_a_fresh_home_gets_two() {
     assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
     // And it stays two users.
     assert!(run(&fresh).contains("ISOLATED true"));
+    // A drop that fails after the uid changed: the daemon's user with its own home and data
+    // directory, nothing kept, the handed-over env's memfd closed.
+    let out = enter_in_child(&[("ROLL_AGENT_RUN_AS", "agenttest"), ("ROLL_AGENT_DAEMON_USER", "rolltest"), ("USERS_TEST_BOUND_KILL", "1"), ("HOME", "/root")], false);
+    let data = home.join(".local/share/roll/agent");
+    for want in [
+        "Uid: 61010".to_string(),
+        "CapPrm: 0000000000000000".into(),
+        "CapAmb: 0000000000000000".into(),
+        "NoNewPrivs: 1".into(),
+        "ISOLATED false".into(),
+        format!("HOME Some({:?}) DATA Some({data:?})", home.to_str().unwrap()),
+        "MEMFDS 0".into(),
+    ] {
+        assert!(out.contains(&want), "{want} in {out}");
+    }
     // An older image's home: one user, nothing kept, nothing in it changed.
     let old = home.join("old");
     std::fs::create_dir(&old).unwrap();

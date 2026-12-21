@@ -117,7 +117,7 @@ impl Logos {
         if let Some(Cached::Picture(logo)) = self.cached(&print) {
             return logo;
         }
-        let logo = read_bounded(&path, MAX_PICTURE).and_then(|bytes| encode(rel, &bytes));
+        let logo = read_bounded(root, &path, MAX_PICTURE).and_then(|bytes| encode(rel, &bytes));
         self.remember(print, Cached::Picture(logo.clone()));
         logo
     }
@@ -128,7 +128,7 @@ impl Logos {
         if let Some(Cached::Href(href)) = self.cached(&print) {
             return href;
         }
-        let href = read_bounded(&path, MAX_SOURCE).and_then(|bytes| icon_href(&String::from_utf8_lossy(&bytes)));
+        let href = read_bounded(root, &path, MAX_SOURCE).and_then(|bytes| icon_href(&String::from_utf8_lossy(&bytes)));
         self.remember(print, Cached::Href(href.clone()));
         href
     }
@@ -164,10 +164,17 @@ fn inside(root: &Path, rel: &str) -> Option<(PathBuf, Fingerprint)> {
     Some((path, print))
 }
 
-/// At most `max` bytes of a file, or `None` if it holds more (or can't be read).
-fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
+/// At most `max` bytes of the regular file `path` (inside `root`), or `None` if it holds more (or
+/// can't be read). Opened beneath `root` as the agent user, without waiting on a FIFO
+/// (`crate::fs::open_beneath`).
+fn read_bounded(root: &Path, path: &Path, max: u64) -> Option<Vec<u8>> {
+    let rel = path.strip_prefix(root).ok()?;
+    let file = crate::fs::open_beneath(root, rel, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(max + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= max).then_some(bytes)
 }
 

@@ -749,11 +749,12 @@ async fn command(
         };
         super::policy::agent_may(&req.command, current, full_access).map_err(Error::Forbidden)?;
         // A daemon caps an agent's fork, message or edit of a `full_access` thread at
-        // `auto_edit` (agent_proto::feature::AGENT_CEILING); one too old to won't get them.
+        // `auto_edit` (agent_proto::feature::AGENT_CEILING); one too old to gets them only for a
+        // thread the mirror holds on it below `full_access` (none it doesn't know).
         if !full_access
             && let agent_proto::Command::ThreadFork { thread, .. } | agent_proto::Command::MessageSend { thread, .. } | agent_proto::Command::MessageEdit { thread, .. } = &req.command
             && !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::AGENT_CEILING))
-            && store::thread_of(code.db.sql(), &o.id, &thread.0)?.is_some_and(|(mid, t)| mid == m.id && t.runtime_mode == agent_proto::RuntimeMode::FullAccess)
+            && !store::thread_of(code.db.sql(), &o.id, &thread.0)?.is_some_and(|(mid, t)| mid == m.id && t.runtime_mode != agent_proto::RuntimeMode::FullAccess)
         {
             return Err(Error::Forbidden("this thread runs in full_access, and the machine's daemon is too old to hold an agent's turn there to auto_edit: update `roll` on it".into()));
         }

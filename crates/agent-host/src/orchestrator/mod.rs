@@ -164,6 +164,10 @@ pub(crate) struct Private {
     /// The provider's own conversation id, per provider id.
     #[serde(default)]
     native: BTreeMap<String, String>,
+    /// Queued messages an agent sent or edited (`agent:<name>`): whenever one runs (drained or
+    /// promoted) the thread is held to `auto_edit` first (agent_proto `feature::AGENT_CEILING`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) agent_queued: std::collections::BTreeSet<String>,
     /// The newest run ordinal each provider's native conversation contains. A provider missing
     /// here starts fresh and gets the whole thread (and `preamble`) handed over.
     #[serde(default)]
@@ -679,14 +683,9 @@ impl Host {
         }
         // An agent's command (`agent:<name>`) never runs a turn above `auto_edit`, whoever's
         // thread it reaches (agent_proto::feature::AGENT_CEILING): a fork of a `full_access`
-        // thread gets `auto_edit`, and a message or an edit to one lowers it first.
+        // thread gets `auto_edit`, and a message or an edit lowers the thread first, under its
+        // lock (`message_send`, `message_edit`).
         let agent_sender = by.starts_with("agent:");
-        if agent_sender
-            && let Command::MessageSend { thread, .. } | Command::MessageEdit { thread, .. } = &command
-            && self.stored_thread(thread)?.runtime_mode == RuntimeMode::FullAccess
-        {
-            self.thread_configure(thread, None, None, None, None, None, Some(RuntimeMode::AutoEdit), None).await?;
-        }
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -761,11 +760,11 @@ impl Host {
             Command::ThreadAutoSettle { thread, enabled } => self.thread_auto_settle(&thread, enabled).await,
             Command::ThreadChangeEnded { thread, landed } => self.thread_change_ended(&thread, landed).await,
             Command::MessageSend { thread, text, attachments, mode } => {
-                self.message_send(&thread, text, attachments, mode).await
+                self.message_send(&thread, text, attachments, mode, agent_sender).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
             Command::MessageEdit { thread, message, text, attachments } => {
-                self.message_edit(&thread, &message, text, attachments).await
+                self.message_edit(&thread, &message, text, attachments, agent_sender).await
             }
             Command::MessageReorder { thread, message, before } => {
                 self.message_reorder(&thread, &message, before.as_deref()).await

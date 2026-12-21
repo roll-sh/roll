@@ -250,6 +250,9 @@ impl Docker {
         // The image's own variables come back with the image; giving them again changes nothing.
         let had: std::collections::BTreeMap<String, String> = had.iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut env = had.clone();
+        // Never a name that makes programs load code, kept from before roll refused them: an
+        // image-only update takes it out too.
+        env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
         if let Some(change) = change {
             change.apply(&mut env);
             if env == had {

@@ -1499,7 +1499,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let (_, _, prompt, _, turn_token) = started(&start);
     assert!(!has_platform(&start) && matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "an older daemon would drop them: {:?}", start.1);
     assert!(!prompt.contains("## roll's platform"), "{prompt}");
-    assert!(prompt.contains("@rev's sandbox runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and full access on its own sandbox, and roll has no newer sandbox image for it yet."), "{prompt}");
+    assert!(prompt.contains("@rev's sandbox runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and full access on its own sandbox and agents held to auto_edit in others' threads, and roll has no newer sandbox image for it yet."), "{prompt}");
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "No platform here yet." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
@@ -1561,7 +1561,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let start = theirs.nth("bot.start", 1).await;
     let (_, _, prompt, _, _) = started(&start);
     assert!(!has_platform(&start), "{:?}", start.1);
-    assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest): update roll there and run `roll agent up` again."), "{prompt}");
+    assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and agents held to auto_edit in others' threads: update roll there and run `roll agent up` again."), "{prompt}");
 }
 
 /// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise

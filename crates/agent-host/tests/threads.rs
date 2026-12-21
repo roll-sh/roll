@@ -1569,3 +1569,28 @@ async fn an_agents_fork_or_message_runs_at_auto_edit_at_most() {
     assert!(!matches!(sent, Reply::Error(_)), "{sent:?}");
     assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
 }
+
+/// An agent's steering of a person's `full_access` run never reaches the session running at
+/// `full_access`: the thread is held to `auto_edit`, the session is interrupted, and the turn goes
+/// on in a session at `auto_edit` with the agent's words.
+#[tokio::test]
+async fn an_agents_steer_restarts_a_full_access_session_at_auto_edit() {
+    use agent_host::Daemon;
+    let fake = manual("codex", Capabilities { steer: true, ..Capabilities::default() });
+    let w = World::new(vec![fake.clone()]).await;
+    let thread = w.thread("codex", Some("work"), false).await;
+    let first = fake.session(0).await;
+    assert_eq!(first.config.runtime_mode, RuntimeMode::FullAccess);
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    let steer = Command::MessageSend { thread: thread.clone(), text: "from a bot".into(), attachments: Vec::new(), mode: SendMode::Steer };
+    let reply = w.host.run("steer-1".into(), "agent:helper".into(), steer).await;
+    assert_eq!(reply, Reply::Ok);
+    let calls = first.wait_calls(|c| c.contains(&Call::Interrupt)).await;
+    assert!(!calls.iter().any(|c| matches!(c, Call::Steer(_))), "{calls:?}");
+    first.emit(ProviderEvent::TurnEnded(TurnEnd::Interrupted));
+    let second = fake.session(1).await;
+    assert_eq!(second.config.runtime_mode, RuntimeMode::AutoEdit);
+    let calls = second.wait_calls(|c| c.iter().any(|c| matches!(c, Call::Send(t) if t.contains("from a bot")))).await;
+    assert!(!calls.is_empty());
+    assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+}

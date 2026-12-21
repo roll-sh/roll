@@ -564,6 +564,8 @@ impl Code {
                 return None;
             }
         }
+        // Never a name that makes programs load code (sealed before roll refused them).
+        spec.env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
         // Roll's machines: the account's spend cap isn't reached, and roll billing has the account
         // (its quotas at machines) before its first machine is made there.
         if let Some(account) = account {
@@ -655,12 +657,16 @@ impl Code {
     /// was made while its copier may, and isn't started once they may not; nor is one that doesn't
     /// say which variables they are (made before that was kept).
     async fn start_sandbox(&self, b: &dyn SandboxBackend, s: &mut SandboxRow, backend_id: &str, cold: bool) -> Result<(), BackendError> {
-        if cold && s.update_available(b) {
+        let updated = cold && s.update_available(b);
+        if updated {
             let image = b.update_image(backend_id, &s.spec(), false).await?;
             self.save_sandbox_image(s, image).await.map_err(|e| BackendError::Transient(e.to_string()))?;
         }
-        let (change, why, unresolved) = match self.copied(s).await {
-            Copied::Keep => return b.start(backend_id).await,
+        let (mut change, why, unresolved) = match self.copied(s).await {
+            Copied::Keep if !updated => return b.start(backend_id).await,
+            // A new image starts without the names that make programs load code an older roll
+            // let into its env (`EnvChange::scrub`).
+            Copied::Keep => (EnvChange::default(), None, s.secrets_unset.clone()),
             Copied::Unsure(why) => return Err(BackendError::Ours(why)),
             Copied::Fresh(change, unresolved) => (change, None, unresolved),
             Copied::TakeOut(why, Some(change)) => (change, Some(why), None),
@@ -668,6 +674,9 @@ impl Code {
                 return Err(BackendError::Ours(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
+        if updated {
+            change.scrub();
+        }
         let spec = s.spec();
         if b.start_with(backend_id, &spec, &change).await? {
             match why {

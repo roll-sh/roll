@@ -521,6 +521,18 @@ pub struct EnvChange {
 }
 
 impl EnvChange {
+    /// Also takes out every name that makes programs load code a backend may still hold from
+    /// before roll refused them ([`agent_proto::SANDBOX_ENV_INJECTION_KNOWN`]; a backend that
+    /// sees the env, docker, takes out every such name in [`EnvChange::apply`]).
+    pub fn scrub(&mut self) {
+        self.set.retain(|k, _| !agent_proto::sandbox_env_injects(k));
+        for k in agent_proto::SANDBOX_ENV_INJECTION_KNOWN {
+            if !self.unset.iter().any(|u| u == k) {
+                self.unset.push((*k).to_string());
+            }
+        }
+    }
+
     /// `env` with the change made.
     pub fn apply(&self, env: &mut BTreeMap<String, String>) {
         // Nor one that makes programs load code, kept from before roll refused them.

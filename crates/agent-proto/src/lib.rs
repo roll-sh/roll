@@ -3189,6 +3189,18 @@ pub const SANDBOX_ENV_INJECTION: &[&str] = &[
     "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
 ];
 
+/// Names of [`SANDBOX_ENV_INJECTION`] a backend that only takes names to unset (roll's machines,
+/// whose env is write-only) is told to take out when a sandbox's image changes: every exact name,
+/// and the prefixed ones glibc, the dynamic loader and malloc read.
+pub const SANDBOX_ENV_INJECTION_KNOWN: &[&str] = &[
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_BIND_NOT", "LD_DEBUG", "LD_DEBUG_OUTPUT", "LD_PROFILE",
+    "LD_PROFILE_OUTPUT", "LD_ORIGIN_PATH", "LD_DYNAMIC_WEAK", "LD_HWCAP_MASK", "LD_SHOW_AUXV", "LD_USE_LOAD_BIAS", "LD_ASSUME_KERNEL",
+    "LD_POINTER_GUARD", "LD_TRACE_LOADED_OBJECTS", "LD_WARN", "LD_VERBOSE", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "MALLOC_CHECK_",
+    "MALLOC_PERTURB_", "MALLOC_ARENA_MAX", "MALLOC_ARENA_TEST", "MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TOP_PAD_",
+    "MALLOC_TRIM_THRESHOLD_", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "HOSTALIASES", "BASH_ENV", "ENV", "NODE_OPTIONS",
+    "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+];
+
 /// Whether `name` is one of [`SANDBOX_ENV_INJECTION`].
 pub fn sandbox_env_injects(name: &str) -> bool {
     SANDBOX_ENV_INJECTION.iter().any(|p| match p.strip_suffix('*') {

@@ -151,7 +151,8 @@ impl Client {
 
     async fn read(&self, params: &Value) -> Result<Value, Refused> {
         let path = self.path(params)?;
-        let file = self.open(&path, libc::O_RDONLY).await?;
+        // Not waiting on a FIFO: the open doesn't block, and only a regular file is read.
+        let file = self.open(&path, libc::O_RDONLY | libc::O_NONBLOCK).await?;
         let shown = path.display().to_string();
         let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Refused> {
             let meta = file.metadata().map_err(|e| refused(format!("{shown}: {e}")))?;
@@ -192,7 +193,12 @@ impl Client {
         let path = self.path(params)?;
         let content = params["content"].as_str().ok_or_else(|| invalid("content is required"))?;
         if let Some(parent) = path.parent() {
-            crate::user::create_dir_all(parent).await.map_err(|e| refused(e.to_string()))?;
+            let root = std::fs::canonicalize(&self.root).map_err(|e| refused(e.to_string()))?;
+            let rel = parent.strip_prefix(&root).map_err(|_| refused("the path left the workspace"))?.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::fs::mkdir_beneath(&root, &rel))
+                .await
+                .map_err(|e| refused(e.to_string()))?
+                .map_err(|e| refused(e.to_string()))?;
         }
         // The parent may have been swapped for a link meanwhile: check the final path again (and
         // the open refuses a step out of the workspace itself).

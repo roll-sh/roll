@@ -6,7 +6,7 @@ use super::{Fail, Host, Res};
 use crate::fs::{self, FsError};
 use crate::git;
 use agent_proto::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 impl From<FsError> for Fail {
     fn from(e: FsError) -> Self {
@@ -73,17 +73,22 @@ impl Host {
     }
 
     pub(crate) async fn fs_list(&self, project: Option<&ProjectId>, path: &str) -> Res<Reply> {
-        let dir = match project {
-            Some(project) => fs::resolve(Path::new(&self.project(project)?.path), path).await?,
+        let (root, dir) = match project {
+            Some(project) => {
+                let root = PathBuf::from(&self.project(project)?.path);
+                let dir = fs::resolve(&root, path).await?;
+                (root, dir)
+            }
             None => {
                 let path = crate::config::expand_tilde(path.trim());
                 if !path.is_absolute() {
                     return Err(Fail::Invalid("without a project the path must be absolute".into()));
                 }
-                path
+                let dir = tokio::fs::canonicalize(&path).await.map_err(fs::FsError::from)?;
+                (dir.clone(), dir)
             }
         };
-        Ok(Reply::Entries { entries: fs::list(&dir).await? })
+        Ok(Reply::Entries { entries: fs::list(&root, &dir).await? })
     }
 
     pub(crate) async fn fs_read(&self, project: &ProjectId, path: &str) -> Res<Reply> {

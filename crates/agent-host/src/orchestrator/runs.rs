@@ -215,18 +215,45 @@ fn is_done(status: NodeStatus) -> bool {
     matches!(status, NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Interrupted)
 }
 
+/// Whether runtime mode `a` lets an agent do more without asking than `b`.
+pub(crate) fn above(a: RuntimeMode, b: RuntimeMode) -> bool {
+    let rank = |m| match m {
+        RuntimeMode::Ask => 0,
+        RuntimeMode::AutoEdit => 1,
+        RuntimeMode::FullAccess => 2,
+    };
+    rank(a) > rank(b)
+}
+
 impl Host {
+    /// Holds the thread to what an agent may run (`auto_edit`) before an agent's words run in it
+    /// (agent_proto `feature::AGENT_CEILING`). A live session above it isn't steered: the next
+    /// turn restarts it at the thread's mode (`steer`, `on_turn_ended`).
+    fn hold_for_agent(&self, rt: &mut Rt) -> Res<()> {
+        if above(rt.thread.runtime_mode, RuntimeMode::AutoEdit) {
+            rt.thread.runtime_mode = RuntimeMode::AutoEdit;
+            self.put_thread(rt)?;
+        }
+        Ok(())
+    }
+
+    /// `agent`: an agent sent it (`agent:<name>`), so it runs at `auto_edit` at most, now or when
+    /// it's drained from the queue.
     pub(crate) async fn message_send(
         &self,
         thread: &ThreadId,
         text: String,
         attachments: Vec<Attachment>,
         mode: SendMode,
+        agent: bool,
     ) -> Res<Reply> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(Fail::Invalid("the message is empty".into()));
         }
         let mut rt = self.lock(thread).await?;
+        if agent {
+            self.hold_for_agent(&mut rt)?;
+        }
         // A message brings the thread back: off the settled shelf, out of its snooze (T3).
         let inbox = &mut rt.thread.inbox;
         if inbox.settle.is_some() || inbox.snooze.is_some() {
@@ -241,14 +268,19 @@ impl Host {
         }
         // A compaction can't be steered: what would steer it waits behind it (T3).
         let compacting = rt.active.as_ref().is_some_and(|a| a.compacting);
-        match mode {
-            SendMode::Queue => self.enqueue(&mut rt, input),
-            SendMode::Steer if compacting => self.enqueue(&mut rt, input),
+        let queued = match mode {
+            SendMode::Queue => self.enqueue(&mut rt, input)?,
+            SendMode::Steer if compacting => self.enqueue(&mut rt, input)?,
             SendMode::Steer => {
                 self.steer(&mut rt, input).await?;
-                Ok(Reply::Ok)
+                return Ok(Reply::Ok);
             }
+        };
+        if agent && let Reply::Created { id } = &queued {
+            rt.private.agent_queued.insert(id.clone());
+            self.save_private(&rt)?;
         }
+        Ok(queued)
     }
 
     fn enqueue(&self, rt: &mut Rt, input: TurnInput) -> Res<Reply> {
@@ -269,13 +301,22 @@ impl Host {
         let i = Self::queued_at(&rt, message)?;
         rt.thread.queued.remove(i);
         self.put_thread(&mut rt)?;
+        if rt.private.agent_queued.remove(message) {
+            self.save_private(&rt)?;
+        }
         Ok(Reply::Ok)
     }
 
     /// T3's `queued-run.edit`: new text, and new files when `attachments` is set.
-    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>) -> Res<Reply> {
+    /// `agent`: an agent edited it, so it runs at `auto_edit` at most.
+    pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>, agent: bool) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
         let i = Self::queued_at(&rt, message)?;
+        if agent {
+            self.hold_for_agent(&mut rt)?;
+            rt.private.agent_queued.insert(message.to_string());
+            self.save_private(&rt)?;
+        }
         if let Some(files) = &attachments {
             attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
         }
@@ -321,6 +362,10 @@ impl Host {
             return Err(Fail::Conflict("the conversation is being compacted; the message goes once that's done".into()));
         }
         let queued = rt.thread.queued.remove(i);
+        if rt.private.agent_queued.remove(&queued.id) {
+            self.hold_for_agent(&mut rt)?;
+            self.save_private(&rt)?;
+        }
         let input = TurnInput { text: queued.text.clone(), attachments: queued.attachments.clone() };
         if rt.active.is_none() {
             self.put_thread(&mut rt)?;
@@ -1041,6 +1086,13 @@ impl Host {
             // the steering input. Requests of the interrupted turn are gone with it.
             let batch = self.cancel_requests(rt);
             self.put(batch)?;
+            // The thread was held below what the session runs at (an agent's message): the turn
+            // goes on in a session at the thread's mode, never the one above it.
+            if rt.live.as_ref().is_some_and(|l| above(l.runtime, rt.thread.runtime_mode))
+                && let Err(fail) = self.ensure_session(rt).await
+            {
+                return self.finish_run(rt, RunStatus::Failed, Some(format!("{fail:?}"))).await;
+            }
             let session = rt.live.as_ref().map(|l| l.session.clone());
             let sent = match session {
                 Some(session) => session.send(input).await,
@@ -1160,6 +1212,10 @@ impl Host {
             self.schedule_idle_compaction(&rt.thread, &active.run);
         }
         if let Some(next) = next {
+            if rt.private.agent_queued.remove(&next.id) {
+                self.hold_for_agent(rt).map_err(|f| anyhow::anyhow!("{f:?}"))?;
+                self.save_private(rt)?;
+            }
             let by = if next.delivers.is_empty() { StartedBy::Person } else { StartedBy::Delivery(next.delivers) };
             let input = TurnInput { text: next.text, attachments: next.attachments };
             // A failure is on the new run's record; nobody is waiting for this reply.
@@ -1209,7 +1265,9 @@ impl Host {
             return Err(Fail::Conflict("the run has no live session".into()));
         };
         let session = live.session.clone();
-        let native = live.capabilities.steer;
+        // Never into a session running above the thread's mode (it was held below it for an
+        // agent's words): the steering restart below goes on at the thread's mode.
+        let native = live.capabilities.steer && !above(live.runtime, rt.thread.runtime_mode);
         let active = rt.active.as_mut().expect("steer needs an active run");
         let input = active.files.prepare(self, live, input).await?;
         active.run.steers.push(text);

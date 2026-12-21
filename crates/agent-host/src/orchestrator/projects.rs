@@ -201,7 +201,8 @@ impl Host {
     pub(crate) async fn find_logo(&self, path: &str, icon: &ProjectIcon) -> Option<ProjectLogo> {
         let logos = self.logos.clone();
         let (path, icon) = (std::path::PathBuf::from(path), icon.clone());
-        tokio::task::spawn_blocking(move || logos.resolve(&path, &icon)).await.ok().flatten()
+        // As the agent user: a project's files are what agents work in (`crate::user`).
+        tokio::task::spawn_blocking(move || crate::user::as_agent(|| Ok(logos.resolve(&path, &icon))).ok().flatten()).await.ok().flatten()
     }
 
     /// Looks for the project's logo again and records it only if it changed.
