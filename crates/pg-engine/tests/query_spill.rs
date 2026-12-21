@@ -1267,3 +1267,47 @@ fn a_unions_ordered_arms_are_merged() {
     drop(s);
     eng.shutdown();
 }
+
+/// A LIMIT and OFFSET larger than the entire SortTuple array. Compare
+/// PostgreSQL 18.6's order within a tie and its run sizes. A short input
+/// still quicksorts in memory before reaching the bound.
+#[test]
+fn full_sort_with_a_large_offset() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+        for sql in [
+            "SET max_parallel_workers_per_gather=0",
+            "SET work_mem='64kB'",
+            "CREATE TABLE s(id int, k int, t text) WITH (autovacuum_enabled=off)",
+            "INSERT INTO s SELECT i, CASE WHEN i%11=0 THEN NULL ELSE i%19 END, md5(i::text) FROM generate_series(1,8192) i",
+        ] {
+            q(&mut s, sql).unwrap();
+        }
+        let ties = "SELECT id, k FROM s ORDER BY k NULLS FIRST OFFSET 4993 LIMIT 7";
+        let result = q(&mut s, ties).unwrap();
+        let expected = [2119, 2784, 2594, 2689, 2100, 2613, 2765].map(|i| vec![Value::Int4(i), Value::Int4(10)]);
+        assert_eq!(result, expected);
+        let text = "SELECT t FROM s ORDER BY t OFFSET 4993 LIMIT 7";
+        let expected = [
+            "9aa42b31882ec039965f3c4923ce901b",
+            "9ab0d88431732957a618d4a469a0d4c3",
+            "9ab8a8a9349eb1dd73ce155ce64c80fa",
+            "9abe36658bff8131d5a0923ebc196d0e",
+            "9ac1382fd8fc4b631594aa135d16ad75",
+            "9ac403da7947a183884c18a67d3aa8de",
+            "9ac5a6d86e8924182271bd820acbce0e",
+        ].map(|s| vec![Value::text(s)]);
+        assert_eq!(q(&mut s, text).unwrap(), expected);
+        for (sql, sort) in [
+            (ties, "external merge  Disk: 176kB"),
+            (text, "external merge  Disk: 320kB"),
+            ("SELECT id, k FROM s WHERE id<700 ORDER BY k DESC NULLS LAST LIMIT 3000", "quicksort  Memory: 52kB"),
+        ] {
+            let plan = q(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {sql}")).unwrap();
+            assert!(format!("{plan:?}").contains(sort), "{sql}: {plan:?}");
+            assert_no_spill_files(dir.path());
+        }
+    }).unwrap().join().unwrap();
+}

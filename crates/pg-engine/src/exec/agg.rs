@@ -3092,6 +3092,8 @@ pub struct AggNode {
     plan: Option<Arc<crate::sql::plan::Plan>>,
     /// Planned as a Finalize Aggregate over partial ones (decided at the first group).
     split: std::cell::OnceCell<bool>,
+    /// The caller consumes every group, even when the grouping streams.
+    whole: bool,
     /// Running as a GroupAggregate over its input's order (`Stream`).
     stream: Option<Box<Stream>>,
     /// The input a run of a plain aggregation read, for a rescan (ExecReScanAgg) to read
@@ -3135,6 +3137,7 @@ impl AggNode {
             out: Vec::new().into_iter(),
             plan: None,
             split: std::cell::OnceCell::new(),
+            whole: false,
             stream: None,
             spent: None,
             no_parts: std::cell::Cell::new(false),
@@ -3580,7 +3583,9 @@ impl AggNode {
         let key_types: Vec<_> = self.groups.iter().map(|g| g.ty()).collect();
         // (A streamed grouping's groups come in its input's order: the parts' order.)
         let unordered = !seq && !streamed && self.parts_unordered(&aggs, ctx);
-        let spec = Arc::new(super::partial::Spec::new(keys, trim, aggs, seq, unordered, &key_types));
+        let mut spec = super::partial::Spec::new(keys, trim, aggs, seq, unordered, &key_types);
+        spec.whole_stream = streamed && self.whole;
+        let spec = Arc::new(spec);
         Ok(match proj {
             Some(_) => input.pipeline_projected(spec, ctx)?,
             None => input.pipeline(Vec::new(), Some(spec), ctx)?,
@@ -3670,6 +3675,27 @@ impl AggNode {
             Ok(())
         };
         let mut states: Option<Vec<AggState>> = None;
+        // A single transition over one column of an index range.
+        // Consume values in index order, including for a floating sum.
+        if narrow.is_none()
+            && presorted_agg.is_none()
+            && let [a] = &self.aggs[..]
+            && let [crate::sql::expr::Expr::Col(col, _)] = &a.args[..]
+            && a.user.is_none() && a.direct.is_empty() && !a.def.kind.is_ordered()
+            && a.filter.is_none() && !a.distinct && a.order_by.is_empty()
+            && input.each_column(*col, &mut |v| {
+                ctx.check()?;
+                if states.is_none() {
+                    states = Some(begin()?);
+                }
+                if !a.def.skip_nulls || !v.is_null() {
+                    states.as_mut().expect("the group")[0].acc.add(std::slice::from_ref(v), ctx)?;
+                }
+                Ok(())
+            }, ctx)?.is_some()
+        {
+            return Ok(states);
+        }
         match narrow {
             // (A scan's batches of the columns read.)
             Some((n, true)) => {
@@ -4502,6 +4528,10 @@ impl AggNode {
 }
 
 impl Node for AggNode {
+    fn read_whole(&mut self, _ctx: &ExecCtx) {
+        self.whole = true;
+    }
+
     /// ExecReScanAgg of a plain aggregation (`rescans_plain`): its input rescanned, its
     /// row made again from what that reads.
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {

@@ -5273,15 +5273,9 @@ pub(super) fn sort_stored_column(
     if !sort.begin_stored_datums() || !input.stored_rows_picked(ctx)? {
         return Ok(None);
     }
-    let (mut starts, mut row) = (Vec::new(), Vec::new());
     while let Some(b) = input.next_stored_batch(ctx)? {
         for data in b.rows() {
-            row.clear();
-            super::storedrow::pick(data, &[col as u32], col, &mut starts, &mut row)
-                .ok_or_else(|| crate::error::internal("a stored row short of the column a sort reads"))?;
-            if !sort.put_stored_datum(&row, true, ctx)? {
-                sort.put_made_datum(crate::storage::row::decode_row(&row)?, ctx)?;
-            }
+            sort.put_integer_column(data, col, ctx)?;
         }
     }
     Ok(Some(Box::new(SortedNode { out: sort.finish(ctx)?.0, held: None })))
@@ -5506,6 +5500,9 @@ impl SortNode {
         if !s.begin_stored() || !input.stored_rows(ctx)? {
             return Ok(None);
         }
+        if self.bound.is_some_and(|b| b > 0) {
+            s = s.bounded();
+        }
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while let Some(b) = input.next_stored_batch(ctx)? {
             for data in b.rows() {
@@ -5531,7 +5528,6 @@ impl SortNode {
         if self.types.len() != 1
             || self.target.is_some()
             || self.mask.as_ref().is_some_and(|m| m.first() != Some(&true))
-            || super::fastsort::Packer::of(&self.keys).is_none()
         {
             return Ok(None);
         }
@@ -5553,6 +5549,34 @@ impl SortNode {
 }
 
 impl SortNode {
+    /// If even the SortTuple array cannot fit the bound, the sort
+    /// either finishes in memory or goes to tape before it can build a
+    /// heap. Feed the full sort from the start for plain scan columns.
+    /// Keep expressions, row locks and other access paths on their
+    /// original input and evaluation schedule.
+    fn full_sort_under_limit(&self, bound: usize, ctx: &ExecCtx) -> bool {
+        use crate::sql::plan::Access;
+        if !super::workmem::bound_cannot_fit(super::workmem::work_mem(ctx), bound)
+            || self.target.is_some()
+            || !self.keys.iter().all(|k| matches!(k.expr, Expr::Col(..)) && k.using.is_none())
+        {
+            return false;
+        }
+        let Some(input) = self.below.as_deref() else { return false };
+        let scan = match input {
+            Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => &**input,
+            _ => input,
+        };
+        matches!(scan, Plan::Scan(s) if s.index.is_none()
+            && matches!(s.access, Access::Seq | Access::Unplanned)
+            && s.mark.is_none() && !s.with_key && s.sample.is_none()
+            && s.filter.is_none() && s.limit.is_none()
+            // A whole scan above the parallel threshold can stream by
+            // key. A serial bounded sort sees placed updates in heap
+            // order, which can decide ties between different rows.
+            && !matches!(super::sizing::estimated_order(&s.table, ctx), Some((super::sizing::EstOrder::Placed, _))))
+    }
+
     /// `next` of a Sort that hasn't read its input: the input read and sorted, then the
     /// first row.
     /// (Out of `next`, which every row handed up goes through: with the whole sort in it
@@ -5579,8 +5603,9 @@ impl SortNode {
             if let Some(e) = self.keys.iter().find_map(|k| missing_sort_support(&k.expr.ty(), ctx)) {
                 return Err(e);
             }
+            let full = self.bound.is_some_and(|b| b > 0 && self.full_sort_under_limit(b, ctx));
             self.out = super::extsort::Sorted::Mem({
-                match self.bound.filter(|&b| b > 0) {
+                match self.bound.filter(|&b| b > 0 && !full) {
                     Some(b) => {
                         // A numeric multikey sort can prune by its first key only when
                         // ties still reach the full sort for the remaining comparisons.
@@ -5647,14 +5672,15 @@ impl SortNode {
                                     Some(s) => s,
                                     None => {
                                         self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                        let s = sort.insert(super::extsort::ExtSort::new(
+                                        let s = super::extsort::ExtSort::new(
                                             &self.keys,
                                             self.types.clone(),
                                             self.mask.clone(),
                                             self.narrow.as_ref(),
                                             false,
                                             ctx,
-                                        ));
+                                        );
+                                        let s = sort.insert(if full { s.bounded() } else { s });
                                         if let Some(t) = &self.target {
                                             s.layout(t);
                                         }

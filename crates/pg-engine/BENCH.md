@@ -13165,6 +13165,58 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H integer right semi joins (agent 365, 2026-12-21)
+
+| SF 0.05 | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new median ms | Δ % | PostgreSQL 18.6 M instructions |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | q04 | 1483.47 → 174.91 | -88.21 | 670.68 → 117.43 | -82.49 | 169.75 → 29.90 | -82.39 | 406.56 |
+| plain dist | q09 | 847.77 → 848.22 | +0.05 | 731.53 → 708.20 | -3.19 | 177.25 → 175.05 | -1.24 | 517.43 |
+| plain dist | q18 | 1545.59 → 1545.62 | +0.00 | 808.67 → 778.39 | -3.74 | 191.60 → 187.15 | -2.32 | 891.79 |
+| plain dist | q06 | 556.23 → 556.27 | +0.01 | 394.92 → 395.38 | +0.12 | 105.80 → 102.50 | -3.12 | 96.63 |
+| merged PGO | q04 | 1210.55 → 155.29 | -87.17 | 528.74 → 95.54 | -81.93 | 130.00 → 23.95 | -81.58 | 406.56 |
+| merged PGO | q09 | 732.40 → 732.30 | -0.01 | 539.03 → 526.55 | -2.31 | 132.20 → 125.90 | -4.77 | 517.43 |
+| merged PGO | q18 | 1256.51 → 1256.49 | -0.00 | 585.86 → 586.64 | +0.13 | 134.10 → 132.05 | -1.53 | 891.79 |
+| merged PGO | q06 | 474.29 → 474.29 | +0.00 | 308.75 → 308.78 | +0.01 | 79.30 → 77.75 | -1.95 | 96.63 |
+
+| SF1, 22 queries | Base → new G user instructions | Δ % | Base → new G cycles | Δ % | Base → new total ms | Δ % | Peak anon + shmem MiB, B/N/N/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | 63.33312 → 63.33703 | +0.01 | 56.62080 → 58.19975 | +2.79 | 5952.55 → 6239.55 | +4.82 | 1620.1 / 1613.2 / 1619.8 / 1617.2 |
+| merged PGO | 58.65499 → 58.66178 | +0.01 | 49.98587 → 49.64952 | -0.67 | 5256.95 → 5169.80 | -1.66 | 1618.8 / 1620.3 / 1620.6 / 1617.6 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | `36e64681ac` → `8cebc94186`, format 4, 2 GiB cache, workers 2 per Gather / 8 maximum |
+| Lane C | Fresh server and snapshot per arm, warm then five runs per query at SF 0.05 and one at SF1, B/N/N/B, server cgroup perf and client wall time |
+| PostgreSQL 18.6 | Separate warm five-run SF 0.05 comparison, 0.07 foreign cores, q04 44.6 ms |
+| plain dist foreign cores | SF 0.05 0.29 / 0.24, SF1 0.15 / 0.09 |
+| merged PGO foreign cores | SF 0.05 0.03 / 0.01, SF1 0.00 / 0.00 |
+| Merged profile | Both trained once, both using f33b21c998a2, 1 of 300 layout sizes changed (next_raw_ref −448 bytes) |
+| Results | All 22 SF1 counts and hashes match. Both scales match 18.6 rows for the four queries. COSTS OFF plans agree except SF1 q18 (serial on roll). |
+
+| SF1 plain dist vs PostgreSQL 18.6, three warm runs, 0.02 foreign cores | PG → base M instructions | Base / PG | PG → base M cycles | PG → base median ms |
+|---|---:|---:|---:|---:|
+| q04 | 1002.45 → 895.97 | 0.8938 | 1110.73 → 1013.41 | 143.60 → 95.00 |
+| q09 | 13187.54 → 6037.25 | 0.4578 | 13486.45 → 8287.70 | 1380.00 → 709.50 |
+| q18 | 40896.68 → 13923.99 | 0.3405 | 31072.13 → 11064.71 | 3128.90 → 764.70 |
+| q06 | 4760.51 → 2694.75 | 0.5661 | 4197.43 → 1899.88 | 471.60 → 223.60 |
+
+| SF1 merged PGO | Sweep cycles Δ | Sweep ms Δ | Five runs cycles Δ | Five runs median ms Δ | Profile cycles Δ | Profile median ms Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q12 | +0.73% | +1.00% | +0.458% | +0.523% | — | — |
+| q13 | +5.19% | +4.24% | -3.193% | -2.246% | — | — |
+| q14 | +1.12% | +3.79% | +1.427% | +1.738% | -0.178% | -1.505% |
+| q15 | +3.75% | +7.38% | +0.193% | -0.907% | — | — |
+| q17 | -0.03% | +1.87% | -0.252% | -2.107% | — | — |
+| q20 | +4.62% | +2.34% | +1.834% | +4.899% | -1.185% | -2.573% |
+| q21 | +2.04% | +0.26% | -0.244% | +0.919% | — | — |
+| q22 | +0.54% | +1.29% | +0.707% | -0.676% | — | — |
+
+| Focused SF1 checks | Conditions |
+|---|---|
+| Five runs | Eight queries at or above 1% in cycles or time, B/N/N/B, foreign cores 0.00 / 0.00 |
+| Profile | Remaining two, 24 runs of q14 and 32 of q20 per arm, B/N/N/B, foreign cores 0.08 / 0.00, cycles:u period 4000003 |
+| Scope | Median elapsed per arm, cycles per execution, both orders combined. Neither profile sampled semi_matches. |
+
 ## Planning sorted lookups once per block (cand/a365-5, 2026-12-21)
 
 | SF1 format 4, lane C, plain dist | ac5d0d12e4 G user instructions | n5 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
@@ -35363,6 +35415,123 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Parallel numeric Top-N (cand/a364-21, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Top 100 | 0.3797 / 0.1625 / 0.1625 / 0.3797 | 0.3797 | 0.1625 | -57.21% |
+| Ties with secondary winners | 0.3393 / 0.1609 / 0.1609 / 0.3392 | 0.3393 | 0.1609 | -52.57% |
+| Filtered with OFFSET | 0.4503 / 0.2894 / 0.2894 / 0.4502 | 0.4503 | 0.2894 | -35.73% |
+| Single key with ties | 0.3314 / 0.1591 / 0.1591 / 0.3315 | 0.3315 | 0.1591 | -52.01% |
+| Bound of 8200 | 0.7733 / 0.5775 / 0.5772 / 0.7733 | 0.7733 | 0.5773 | -25.34% |
+| Index range | 0.1326 / 0.1326 / 0.1326 / 0.1326 | 0.1326 | 0.1326 | +0.00% |
+| Float, OFFSET 199990 | 0.5104 / 0.5104 / 0.5104 / 0.5104 | 0.5104 | 0.5104 | +0.00% |
+
+| ORDER BY x DESC, id LIMIT 100 | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Top-N base | 0.3797 | 0.2635 | 84.0 | 23.9 | 54.3 | 89.1 |
+| Top-N candidate | 0.1625 | 0.0825 | 37.9 | 12.9 | 52.3 | 87.7 |
+| Top-N earlier PostgreSQL 18.6 | 0.2327 | 0.0993 | 40.6 | 21.8 | 140.6 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `667c962fd3` and `08904c5c7f` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Top-N ran first. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.32, earlier PostgreSQL 0.33 |
+| Results | Top-N, index range and large OFFSET matched PostgreSQL 18.6. Controls matched base. |
+| Bound of 8200 | Peak anon + shmem 60.7 to 62.3 MiB. VmHWM 95.4 to 97.9 MiB. Wall time 66.5 to 45.2 ms. |
+| Additional checks | Identical on both builds, including 31 kB Top-N heapsort, 64 kB work_mem spill and SQLSTATE 22012 from a late filter error. |
+
+## Large OFFSET sorts (cand/a364-20, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| ORDER BY s | 1.1599 / 0.4987 / 0.4994 / 1.1599 | 1.1599 | 0.4991 | -56.97% |
+| ORDER BY x, id | 0.8417 / 0.5102 / 0.5106 / 0.8435 | 0.8426 | 0.5104 | -39.43% |
+| Top 100 | 0.3797 / 0.3796 / 0.3798 / 0.3797 | 0.3797 | 0.3797 | +0.02% |
+| ORDER BY k, visible ties | 0.7224 / 0.3858 / 0.3860 / 0.7224 | 0.7224 | 0.3859 | -46.58% |
+| ORDER BY k, no LIMIT | 0.3757 / 0.3820 / 0.3822 / 0.3757 | 0.3757 | 0.3821 | +1.71% |
+| count(DISTINCT k) | 0.3415 / 0.3429 / 0.3428 / 0.3415 | 0.3415 | 0.3428 | +0.38% |
+| Text with common prefix | 1.0760 / 0.7045 / 0.7037 / 1.0760 | 1.0760 | 0.7041 | -34.56% |
+
+| OFFSET 199990 LIMIT 10 | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Text base | 1.1599 | 0.8213 | 224.0 | 223.8 | 115.8 | 149.9 |
+| Text candidate | 0.4991 | 0.2299 | 74.0 | 73.9 | 84.6 | 120.5 |
+| Text earlier PostgreSQL 18.6 | 0.8677 | 0.5720 | 154.6 | 152.8 | 159.6 | — |
+| Float base | 0.8426 | 0.3629 | 98.6 | 98.2 | 97.9 | 149.9 |
+| Float candidate | 0.5104 | 0.1885 | 55.6 | 55.3 | 74.5 | 120.5 |
+| Float earlier PostgreSQL 18.6 | 0.5969 | 0.3376 | 96.3 | 94.2 | 146.2 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `a8a9fb8cb9` and `667c962fd3`, replayed unchanged through `f4e218a552` on cand/a364-19 (`df8e92d3ec`) |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Text ran first, so float VmHWM includes text. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.45, earlier PostgreSQL 0.33 |
+| Results | Both slices matched PostgreSQL 18.6. Disk usage 7248 kB text and 5104 kB float as in 18.6. Controls matched base. |
+| Controls | Unbounded integer sort 0.1434 to 0.1424 G cycles, wall 42.6 to 42.4 ms. count(DISTINCT k) 0.1469 to 0.1430 G cycles, wall 46.2 to 44.2 ms. |
+
+## Single-column aggregates over index ranges (cand/a364-22, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Float sum | 0.1326 / 0.0881 / 0.0881 / 0.1326 | 0.1326 | 0.0881 | -33.56% |
+| Integer sum | 0.1291 / 0.0814 / 0.0814 / 0.1291 | 0.1291 | 0.0814 | -36.98% |
+| Text maximum | 0.1478 / 0.1006 / 0.1006 / 0.1478 | 0.1478 | 0.1006 | -31.93% |
+| Numeric sum | 0.1449 / 0.1009 / 0.1009 / 0.1449 | 0.1449 | 0.1009 | -30.37% |
+| 100-row sum | 0.0009 / 0.0008 / 0.0008 / 0.0009 | 0.0009 | 0.0008 | -9.55% |
+| Residual filter | 0.1249 / 0.1236 / 0.1236 / 0.1249 | 0.1249 | 0.1236 | -1.06% |
+| Two sums | 0.1378 / 0.1365 / 0.1365 / 0.1378 | 0.1378 | 0.1365 | -0.92% |
+| Index-only count | 0.0982 / 0.0982 / 0.0982 / 0.0982 | 0.0982 | 0.0982 | -0.01% |
+| 1000 projected rows | 0.0024 / 0.0023 / 0.0023 / 0.0024 | 0.0024 | 0.0023 | -1.31% |
+
+| sum(x) over 49001 rows | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Range sum base | 0.1326 | 0.0720 | 22.0 | 21.8 | 40.2 | 75.6 |
+| Range sum candidate | 0.0881 | 0.0290 | 12.5 | 12.3 | 40.7 | 76.0 |
+| Range sum earlier PostgreSQL 18.6 | 0.0612 | 0.0240 | 11.4 | 9.4 | 141.8 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `08904c5c7f` and `60203a6df1` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Range sum ran first. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.50, earlier PostgreSQL 0.33 |
+| Results | Range sum matched PostgreSQL 18.6. Controls matched base. |
+| Timing caveat | Foreign cores during the four sum(x) samples were 0.21 / 0.50 / 0.50 / 1.03. The last base reading inflated the mean. The first base took 0.0508 G cycles and 17.2 ms wall. |
+| Additional checks | Identical index counters, duplicate-key ordering, prepared queries, updates and rollback, SERIALIZABLE, missing defaults, TOAST and SQLSTATE 22003 on overflow. |
+| Replay | `b5dc1fce6e` on `f97d44b59f`, identical patch. The measured builds both included the independent Top-N change. |
+
+## Compact stored sort keys and integer datums (cand/a364-19, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| count(DISTINCT k) | 0.4904 / 0.3414 / 0.3414 / 0.4904 | 0.4904 | 0.3414 | -30.39% |
+| count and sum(DISTINCT k) | 0.5293 / 0.3803 / 0.3803 / 0.5293 | 0.5293 | 0.3803 | -28.15% |
+| count(DISTINCT g), 1k keys | 0.4879 / 0.3410 / 0.3410 / 0.4879 | 0.4879 | 0.3410 | -30.11% |
+| Sort by k, visible ties | 0.4592 / 0.3760 / 0.3760 / 0.4592 | 0.4592 | 0.3760 | -18.12% |
+| Sort by x and id, wide keys | 0.5040 / 0.5011 / 0.5011 / 0.5039 | 0.5040 | 0.5011 | -0.56% |
+
+| count(DISTINCT k) | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 0.4904 | 0.1917 | 60.0 | 59.9 | 78.4 | 113.0 |
+| Candidate | 0.3414 | 0.1420 | 44.8 | 44.1 | 70.3 | 105.0 |
+| Earlier PostgreSQL 18.6 | 0.3796 | 0.1794 | 52.6 | 50.5 | 146.2 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `1a048f27ea` and `a8a9fb8cb9`, replayed unchanged as `88f2e93979` on `36e64681ac` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup, 10 ms memory sampling, maximum peak by arm. Earlier PostgreSQL and a364-18 sampled every 200 ms. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.44, earlier PostgreSQL 0.33 |
+| Results | 100,000 distinct keys as in PostgreSQL 18.6. Controls matched base. |
+| Controls | Wide-key sort wall time 54.8 to 54.9 ms, sampled peak 62.3 to 65.0 MiB. All five cells ran in order on each server, so VmHWM is cumulative. |
 
 ## Presorted DISTINCT aggregates (cand/a364-18, 2026-12-21)
 

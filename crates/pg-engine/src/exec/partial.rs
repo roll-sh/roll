@@ -260,6 +260,9 @@ pub struct Spec {
     /// come in (exact aggregates, groups put out sorted on all their keys): a worker keeps
     /// one part over all its chunks (`parscan`).
     pub unordered: bool,
+    /// A GroupAggregate in index order whose caller reads every group. A scan can
+    /// read ahead without counting entries past the last group the caller asks for.
+    pub whole_stream: bool,
 }
 
 impl Spec {
@@ -283,7 +286,7 @@ impl Spec {
         key_types: &[crate::types::DataType],
     ) -> Spec {
         let words = Layout::of(&trim, &aggs, key_types).map(Arc::new);
-        Spec { keys, trim, aggs, seq, words, unordered }
+        Spec { keys, trim, aggs, seq, words, unordered, whole_stream: false }
     }
 }
 

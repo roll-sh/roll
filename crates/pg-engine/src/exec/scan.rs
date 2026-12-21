@@ -4018,8 +4018,8 @@ const NO_ROW: u32 = u32::MAX;
 /// An index entry's key columns' part of its key (the entry key is the key columns, then the
 /// data key's suffix: its value).
 fn entry_prefix(erb: &crate::storage::batch::RowBatch, i: usize) -> &[u8] {
-    let (k, d) = erb.get(i);
-    &k[..k.len().saturating_sub(d.len().saturating_sub(8))]
+    let k = erb.key(i);
+    &k[..k.len().saturating_sub(erb.value_len(i).saturating_sub(8))]
 }
 
 /// `fetch_dense`'s keys (`n` of them, `key(i)`): ascending keys of one integer key column
@@ -7687,26 +7687,43 @@ impl ScanNode {
         // entries made rows in batches (361's GROUP BY over an index, 734 M user instructions
         // a run on the row-at-a-time path).
         let serial = workers == 0;
-        // A modelled heap (its rows' heap order and pages the model's): only an aggregation's
-        // index-only scan, its entries' order not seen, each entry taken through the model as
-        // PostgreSQL's index-only scan takes it (`sizing::IosVis`: on a page the visibility map
-        // marks all-visible read from the index alone; else a heap fetch, the page reached and
-        // pruned as the row-at-a-time scan's fetch prunes it). Its rows came a row at a time,
-        // each fetched and decoded: `SELECT count(*) FROM part`, 2,906 instructions a row.
         let mut ios_cols = self.ios_cols.clone();
         let mut vis = None;
         if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
-            let counts = Arc::new(super::sizing::IosCounts::default());
-            let snap = super::sizing::IosVis::snapshot(ctx);
-            if spec.is_none()
-                || !stages.is_empty()
-                || super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx).is_none()
-            {
+            let Some(spec) = &spec else { return Ok(None) };
+            if !stages.is_empty() {
                 return Ok(None);
             }
-            let Some(cols) = index_only_columns_of(p, true, ctx) else { return Ok(None) };
-            ios_cols = Some(cols);
-            vis = Some((counts, snap));
+            if self.distinct {
+                // A regular index scan feeding a whole GroupAggregate. Unique entries
+                // have no ties to put in heap order. Each fetch through the snapshot
+                // counts once and reaching its page would prune nothing. Keep checked
+                // arithmetic and expressions on the row path.
+                use super::{kernel::K, partial::Partial};
+                if !spec.whole_stream
+                    || spec.words.is_none()
+                    || !spec.keys.iter().all(|k| matches!(k, K::Col(_)))
+                    || !spec.aggs.iter().all(|(arg, _, a)| matches!(arg, None | Some(K::Col(_))) && !matches!(a, Partial::SumInt(_)))
+                    || self.one_run
+                    || self.bound.is_some()
+                    || p.filter.is_some()
+                    || p.table.columns.iter().any(|c| c.virtual_gen)
+                    || !super::sizing::heap_unprunable(&p.table, ctx)
+                {
+                    return Ok(None);
+                }
+            } else {
+                // Index-only scan. Take each entry through the visibility map and
+                // prune the pages reached by heap fetches, as on the row path.
+                let counts = Arc::new(super::sizing::IosCounts::default());
+                let snap = super::sizing::IosVis::snapshot(ctx);
+                if super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx).is_none() {
+                    return Ok(None);
+                }
+                let Some(cols) = index_only_columns_of(p, true, ctx) else { return Ok(None) };
+                ios_cols = Some(cols);
+                vis = Some((counts, snap));
+            }
         }
         if serial && vis.is_none() {
             return Ok(None);
@@ -7940,17 +7957,15 @@ impl ScanNode {
         }
     }
 
-    /// A modelled heap's index-only scan read in parallel, at its end: its chunks' heap
-    /// fetches (pgstat_count_heap_fetch through the index), the dead tuples their prunes
-    /// reclaimed, and its ranges' dead entries marked (kill_prior_tuple: every entry was
-    /// passed, as the row-at-a-time scan marks them as it goes).
-    fn count_ios_vis(&mut self, ctx: &ExecCtx) {
+    /// Mark every index range passed at exhaustion and count entries beyond the
+    /// snapshot's rows. Index-only scans also report heap fetches and reclaimed tuples.
+    fn finish_parallel_index(&mut self, ctx: &ExecCtx) {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(c) = self.ios_vis.take() else { return };
         if let Some(k) = &mut self.kills {
             k.done();
+            self.count_kill_reads(ctx);
         }
-        self.count_kill_reads(ctx);
+        let Some(c) = self.ios_vis.take() else { return };
         let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));
         if let StatTarget::Index(ix) = self.stat
             && fetched > 0
@@ -7992,7 +8007,7 @@ impl ScanNode {
             let Some(piece) = par.next_piece()? else {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.count_ios_vis(ctx);
+                self.finish_parallel_index(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 return Ok(None);
@@ -8484,6 +8499,38 @@ impl Node for ScanNode {
         }
     }
 
+    /// Use the same ordered index fetches and accounting as each_picked.
+    /// The projection belongs to this read only. A scan that declines,
+    /// or one rescanned later, still returns the original row shape.
+    fn each_column(&mut self, col: usize, f: &mut dyn FnMut(&Value) -> Result<()>, ctx: &ExecCtx) -> Result<Option<()>> {
+        use super::Stored;
+        if !self.secondary || self.proj.is_some() || self.point || self.ios_cols.is_some()
+            || col >= self.plan.table.columns.len() || !self.project_columns(&[col as u32], ctx)
+        {
+            return Ok(None);
+        }
+        let mut buf = Vec::with_capacity(1);
+        let result = self.each_picked(&mut |r| {
+            match r {
+                Stored::Cols(data, cols) => {
+                    buf.clear();
+                    crate::storage::row::decode_cols(data, cols, &mut buf)?;
+                    // A missing value from ADD COLUMN needs projected_row's default.
+                    let Some(v) = buf.first() else { return Ok(false) };
+                    f(v)?;
+                }
+                Stored::Row(row) => {
+                    let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
+                    f(v)?;
+                }
+                Stored::Bytes(_) => return Ok(false),
+            }
+            Ok(true)
+        }, ctx);
+        self.proj = None;
+        result
+    }
+
     /// A plain index scan's rows (`picks`) as `next` returns them, each offered as its stored
     /// values (`pick`). Its parallel workers are tried first, as `next` tries them (None when
     /// they run: `next` reads their rows).
@@ -8680,7 +8727,7 @@ impl Node for ScanNode {
             None => {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.count_ios_vis(ctx);
+                self.finish_parallel_index(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 Ok(None)
@@ -8704,7 +8751,7 @@ impl Node for ScanNode {
             None => {
                 let n = par.trailing() as i64;
                 self.count_read(n, ctx);
-                self.count_ios_vis(ctx);
+                self.finish_parallel_index(ctx);
                 // (A modelled heap's pages, as the serial scan's end prunes them.)
                 self.prune_to(self.nblocks, ctx);
                 Ok(None)
@@ -9242,7 +9289,7 @@ impl ScanNode {
     /// The index tuples the scan's marks walked past its rows (`Kills::take_read`: entries
     /// of versions the snapshot doesn't see, which PostgreSQL's index scan returns and counts
     /// in idx_tup_read before its heap fetch or kill_prior_tuple passes them), counted. Where
-    /// the scan ends (`each_picked`'s paths, `next`'s end, `count_ios_vis`) and before a
+    /// the scan ends (`each_picked`'s paths, `next`'s end, `finish_parallel_index`) and before a
     /// rescan, not a row at a time (that cost range reads ~5 instructions a row). A scan
     /// stopped before its end and parked (under a LIMIT) leaves its out: `park` has no context.
     /// (Out of line: inlined at `each_picked`'s exits, it changed the registers of the row loop
