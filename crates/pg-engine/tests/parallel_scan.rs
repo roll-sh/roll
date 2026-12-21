@@ -507,6 +507,19 @@ fn parallel_joins_match_serial_inner() {
     for ((q, a), b) in JOIN_QUERIES.iter().zip(&rows).zip(&parallel) {
         assert_eq!(a, b, "{q}: column batches");
     }
+    // Repeated inner keys, including NULL and the empty string. Some
+    // probes miss, others join twice. Group order and float input order
+    // must survive the change from row probes to batches in a chunk.
+    s.query(
+        "CREATE TABLE labels (k int, label text); \
+         INSERT INTO labels SELECT i % 60, CASE i % 13 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'group ' || (i % 13) END \
+           FROM generate_series(0,119) i; ANALYZE labels",
+    ).unwrap();
+    let q = "SELECT d.label, count(*), count(b.x), sum(b.f), avg(b.f) \
+             FROM big b JOIN labels d ON b.g=d.k GROUP BY d.label ORDER BY 1";
+    let got = out(&mut s, q);
+    assert_eq!(got.len(), 13, "repeated inner keys");
+    assert_eq!(got, pg_engine::exec::parscan::without_vectors(|| out(&mut s, q)), "repeated inner keys");
 }
 
 /// A hash join probing an indexed integer column of a big table with few keys: the scan

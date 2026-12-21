@@ -10,55 +10,14 @@ use crate::storage::keys::{index_prefix, prefix_end};
 use crate::types::Value;
 
 impl Ddl<'_, '_> {
-    /// Delete an index's stored entries in this transaction: the index dropped (`gone`), or
-    /// cleared before it is built again (TRUNCATE, REINDEX, a rewrite).
-    ///
-    /// One range deletion where it can be (`storage::rdel`): it hides every version written
-    /// before this transaction commits. Entries of a built-in method a rebuild writes go in
-    /// through this transaction, after it. A native method's records are written outside
-    /// transactions, under the index's relfilenode (`AmIndex::of`), a rebuild's before this
-    /// commits: a range deletion keeps off the relfilenode the index is rebuilt under, whose
-    /// records (if it is the old one) go a key at a time, including those written outside
-    /// transactions since this transaction's snapshot.
-    pub(super) fn delete_index_storage(&self, t: &Table, ix: &Index, gone: bool) -> Result<()> {
-        if ix.id == 0 {
-            return Ok(());
+    /// A dropped index or the entries of a built-in method. The latter's
+    /// replacement entries commit in this transaction, alongside the deletion.
+    pub(super) fn delete_index_storage(&self, t: &Table, ix: &Index) -> Result<()> {
+        if ix.id != 0 {
+            let start = index_prefix(t.oid, ix.id);
+            self.ctx.txn.borrow_mut().delete_range(start.clone(), prefix_end(&start))?;
+            crate::ext::index_am::evict(self.ctx.sess.db.instance, &start);
         }
-        let start = index_prefix(t.oid, ix.id);
-        let end = prefix_end(&start);
-        let instance = self.ctx.sess.db.instance;
-        if gone || crate::ext::index_am::builtin_method(&ix.method) {
-            self.ctx.txn.borrow_mut().delete_range(start.clone(), end)?;
-            crate::ext::index_am::evict(instance, &start);
-            return Ok(());
-        }
-        let node = self.cat.relfilenode(ix.oid).unwrap_or(ix.oid);
-        let mut cur = start.clone();
-        cur.extend_from_slice(&node.to_be_bytes());
-        let cur_end = prefix_end(&cur);
-        {
-            let mut txn = self.ctx.txn.borrow_mut();
-            txn.delete_range(start.clone(), cur.clone())?;
-            txn.delete_range(cur_end.clone(), end)?;
-        }
-        let mut keys: Vec<Vec<u8>> = self
-            .ctx
-            .txn
-            .borrow()
-            .scan(&cur, &cur_end)
-            .map(|e| e.map(|(k, _)| k))
-            .collect::<Result<_>>()?;
-        let store = &self.ctx.sess.db.store;
-        for e in store.scan(&cur, &cur_end, store.visible_ts()) {
-            keys.push(e?.0);
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut txn = self.ctx.txn.borrow_mut();
-        for k in keys {
-            txn.delete(k)?;
-        }
-        crate::ext::index_am::evict(instance, &start);
         Ok(())
     }
 
@@ -95,16 +54,24 @@ impl Ddl<'_, '_> {
         if self.cat.access_methods.is_empty() {
             return Vec::new();
         }
-        self.cat
-            .indexes
-            .values()
-            .filter(|ix| crate::ext::index_am::is_native(&self.cat, &ix.method))
-            .map(|ix| (ix.oid, (ix.id, self.cat.relfilenode(ix.oid).unwrap_or(ix.oid))))
-            .collect()
+        self.cat.indexes.values().filter_map(|ix| self.native_file(ix)).collect()
+    }
+
+    fn native_file(&self, ix: &Index) -> Option<(u32, (u32, u32))> {
+        crate::ext::index_am::is_native(&self.cat, &ix.method)
+            .then(|| (ix.oid, (ix.id, self.cat.relfilenode(ix.oid).unwrap_or(ix.oid))))
+    }
+
+    /// Old native files to retire after CLUSTER or REFRESH assigns new ones.
+    pub(super) fn native_files(&self, t: &Table) -> Vec<(u32, (u32, u32))> {
+        if self.cat.access_methods.is_empty() {
+            return Vec::new();
+        }
+        t.indexes.iter().filter_map(|oid| self.native_file(self.cat.indexes.get(oid)?)).collect()
     }
 
     /// After a statement: the indexes of native methods it gave new storage (TRUNCATE, a
-    /// table rewrite, VACUUM FULL, CLUSTER, REINDEX) are built again there, as
+    /// table rewrite, VACUUM FULL) are built again there, as
     /// PostgreSQL rebuilds an index in its new relfilenode.
     pub(super) fn rebuild_renewed_am_indexes(&mut self, before: &[(u32, (u32, u32))]) -> Result<()> {
         if before.is_empty() {
@@ -113,8 +80,8 @@ impl Ddl<'_, '_> {
         let after = self.am_index_storage();
         let mut renewed = false;
         for (oid, storage) in after {
-            if before.iter().any(|(o, s)| *o == oid && *s != storage) {
-                self.rebuild_am_index(oid)?;
+            if let Some(&(_, old)) = before.iter().find(|(o, s)| *o == oid && *s != storage) {
+                self.rebuild_am_index(oid, old)?;
                 renewed = true;
             }
         }
@@ -126,7 +93,7 @@ impl Ddl<'_, '_> {
 
     /// An index of a native method given new storage: built again there. (Its old records go
     /// with the transaction, so a rollback finds them.)
-    pub(super) fn rebuild_am_index(&mut self, ix: u32) -> Result<()> {
+    pub(super) fn rebuild_am_index(&mut self, ix: u32, old: (u32, u32)) -> Result<()> {
         let Some(index) = self.cat.indexes.get(&ix).map(|i| (**i).clone()) else {
             return Ok(());
         };
@@ -136,7 +103,25 @@ impl Ddl<'_, '_> {
         let Some(t) = self.cat.index_table(index.table).map(|t| (*t).clone()) else {
             return Ok(());
         };
-        self.delete_index_storage(&t, &index, false)?;
+        // Native records go straight to the store before the DDL commits.
+        // File numbers come from alloc_oid in increasing order. End the
+        // deletion at the new file, leaving later builds in this transaction
+        // alone too. Repeated rebuilds only widen the same marker. Point
+        // deletes would conflict with our own prior build at REPEATABLE READ.
+        let start = index_prefix(t.oid, old.0);
+        let end = if old.0 == index.id {
+            let node = self.cat.relfilenode(ix).unwrap_or(ix);
+            if node <= old.1 {
+                return Err(crate::error::internal("native index replacement file number did not advance"));
+            }
+            let mut end = start.clone();
+            end.extend_from_slice(&node.to_be_bytes());
+            end
+        } else {
+            prefix_end(&start)
+        };
+        self.ctx.txn.borrow_mut().delete_range(start.clone(), end)?;
+        crate::ext::index_am::evict(self.ctx.sess.db.instance, &start);
         self.build_index(&t, &index)
     }
 
@@ -148,8 +133,7 @@ impl Ddl<'_, '_> {
         let am = AmIndex::of(&self.cat, t, ix, &bix.keys, self.ctx);
         // (A build starts from nothing: records a rolled-back build left under the same
         // relfilenode go.)
-        let old: Vec<(Vec<u8>, Option<Vec<u8>>)> = am.store.load()?.into_iter().map(|(k, _)| (k, None)).collect();
-        am.store.write(old)?;
+        am.store.clear()?;
         let keys = self.heap_ordered_keys(t)?;
         let blocks = crate::exec::sizing::fork_blocks(t.oid, crate::exec::sizing::Fork::Main, self.ctx)?.unwrap_or(0) as u32;
         // (Only the columns its keys, predicate and INCLUDE columns read are decoded, as the
