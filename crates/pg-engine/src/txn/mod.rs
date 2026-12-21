@@ -2382,11 +2382,27 @@ impl TxnState {
         {
             return Ok(None);
         }
-        let mut start = index_prefix(oid, 0);
-        // Every row key has a suffix. Use a distinct marker from a full
-        // TRUNCATE so a restart retains both ranges until their retirement.
-        start.push(0);
-        self.delete_range(start, index_prefix(oid, 1))?;
+        // An event trigger reads again at the statement's original snapshot.
+        // Entries committed during a lock wait would be invisible there.
+        if self.snapshot_ts != self.statement_snapshot_ts() {
+            return Ok(None);
+        }
+        // The first write assigns the XID and decides whether to capture
+        // logical changes. A captured rewrite needs rewrite_insert per row.
+        self.cur_xid();
+        if self.log.is_some() {
+            return Ok(None);
+        }
+        // Use TRUNCATE's exact marker key. A later TRUNCATE supersedes
+        // this deletion, and no marker is a prefix of another when SSTs
+        // append the inverted version. Recovery keeps only the latest
+        // marker per start, so never narrow a previous table deletion.
+        let start = index_prefix(oid, 0);
+        let end = index_prefix(oid, 1);
+        if self.get_raw(&crate::storage::rdel::marker_key(&start))?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {
+            return Ok(None);
+        }
+        self.delete_range(start, end)?;
         self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
         let ts = self.position() as u64 + 1;
         self.journal.push((Vec::new(), None));

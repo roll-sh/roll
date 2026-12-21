@@ -4029,7 +4029,6 @@ impl Ddl<'_, '_> {
             || old.pkey_index.is_some() || new.pkey_index.is_some()
             || old.indexes.is_empty() || old.indexes != new.indexes
             || new.columns.iter().any(|c| c.dropped || c.generated.is_some() || c.missing.is_some())
-            || crate::repl::log::logs_inserts(new, self.ctx)
         {
             return false;
         }
