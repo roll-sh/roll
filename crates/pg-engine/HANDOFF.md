@@ -46915,6 +46915,21 @@ Disabling the guard for unrelated commits reproduced the same wrong ctid.
 All targets, 67 big_tables and 5 twophase in verify and verify-checked,
 and all 3 plain golden tests passed. No performance claim.
 
+**Write dense CREATE TABLE AS runs without a Bloom filter** (cand/a364-10, 2026-12-21).
+CTAS queues row ids, tuple lengths and stored sizes once until the model
+decision. The estimated heap places subsequent rows directly. Dense fresh
+runs use the existing all-pass filter encoding. A short value whose hidden
+row id changes in the last byte only can use a four-byte entry between
+restarts. The 900k-row heap's blocks and block index matched byte for byte.
+The filter cost 1,125,000 bytes. No change to recovery, sync or compression.
+Plain dist, lane B at 0.96 / 1.54 foreign cores, 3.57334 to 3.13453 G user
+instructions (−12.28%), just under 18.6's 3.16 G. VmHWM 143.2 to 116.2 MiB.
+Indexed hits took 0.47% fewer instructions, 0.60% fewer with the reader
+held fixed. Throughput varied with load. No wall time claim.
+All targets, lib and big_tables in both verify profiles and golden passed.
+Wrong key bytes and wrong buffered lengths both failed tests. No codec change.
+All four maintenance cells are under their earlier 18.6 instruction counts.
+
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep
 their keys. Reuse short tuple lengths only after checking tags, text lengths
@@ -46928,6 +46943,22 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Restore heap placement when ALTER rolls back** (cand/a364-13, 2026-12-21).
+Save the estimate before SET UNLOGGED rekeys to materialize missing values
+or adopt a concurrent commit. Move that relation's update pages, spill, free
+space map and known moved row slots into rewrite undo. Keep each enclosing
+storage replacement until its own subtransaction ends. A rollback to a
+savepoint used to forget the parent, so the final rollback left a stale
+heap model that failed the scan order assertion. The assertion stays.
+On 193aee7b6e the three checked tests failed. PostgreSQL 18.6 kept id 165
+at (0,165) and put the next UPDATE at (0,227)..(0,229), as on a control.
+The base reported (1605158517,48479) and put new versions at (1,3)..(1,5).
+Page hints are live transaction state only. The shared row cache remains
+approximate and unplaced estimates lack moved keys. No format change.
+All targets and checked big_tables (71) and twophase (5) passed on 8fa285791e.
+Plain big_tables (86), twophase (5) and golden (3) passed on f057e2e649.
+Identical patch on 8a8ea790a4. No performance claim.
 
 **Expose TOAST chunk ids beyond the heap model** (cand/a364-12, 2026-12-21).
 On demand, apply PostgreSQL's row layout and identify each external value
