@@ -164,6 +164,10 @@ pub(crate) struct Private {
     /// The provider's own conversation id, per provider id.
     #[serde(default)]
     native: BTreeMap<String, String>,
+    /// Queued messages an agent sent or edited (`agent:<name>`): whenever one runs (drained or
+    /// promoted) the thread is held to `auto_edit` first (agent_proto `feature::AGENT_CEILING`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) agent_queued: std::collections::BTreeSet<String>,
     /// The newest run ordinal each provider's native conversation contains. A provider missing
     /// here starts fresh and gets the whole thread (and `preamble`) handed over.
     #[serde(default)]
@@ -335,6 +339,14 @@ impl Host {
     /// terminals `exited`) and gathers machine info.
     pub async fn open(config: Config, providers: Vec<Arc<dyn Provider>>) -> anyhow::Result<Arc<Host>> {
         std::fs::create_dir_all(&config.home)?;
+        if crate::user::agent().is_some() {
+            // Agents run as their own user: the daemon's data is its alone, and what they work in
+            // is theirs (docs/code/agents.md, "Two users").
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config.home, std::fs::Permissions::from_mode(0o700))?;
+            let work = config.work_dir();
+            crate::user::as_agent(|| std::fs::create_dir_all(&work))?;
+        }
         let store = Store::open(&config.db_path())?;
         store.prune_receipts(now().saturating_sub(RECEIPT_DAYS * 86_400_000))?;
         let providers: BTreeMap<_, _> = providers.into_iter().map(|p| (p.id(), p)).collect();
@@ -364,7 +376,7 @@ impl Host {
                 settings: None,
                 seal_key: None,
                 pool: None,
-                features: agent_proto::feature::all(),
+                features: crate::user::features(),
             }),
             probes,
             publishing: AsyncMutex::new(()),
@@ -669,6 +681,11 @@ impl Host {
             | Command::MessageEdit { attachments: Some(attachments), .. } => attachments::check(attachments)?,
             _ => {}
         }
+        // An agent's command (`agent:<name>`) never runs a turn above `auto_edit`, whoever's
+        // thread it reaches (agent_proto::feature::AGENT_CEILING): a fork of a `full_access`
+        // thread gets `auto_edit`, and a message or an edit lowers the thread first, under its
+        // lock (`message_send`, `message_edit`).
+        let agent_sender = by.starts_with("agent:");
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -712,8 +729,12 @@ impl Host {
                     model,
                     effort,
                     options: ModelOptions::new(),
-                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents inherit it.
-                    runtime_mode: runtime_mode.unwrap_or(RuntimeMode::AutoEdit),
+                    // The relay's to decide (`full_access` on the bot's own sandbox); its agents
+                    // inherit it. Never `full_access` where agents run as this daemon's own user.
+                    runtime_mode: match runtime_mode.unwrap_or(RuntimeMode::AutoEdit) {
+                        RuntimeMode::FullAccess if crate::user::agent().is_none() => RuntimeMode::AutoEdit,
+                        mode => mode,
+                    },
                     interaction_mode: InteractionMode::Default,
                     worktree: true,
                     title: Some(title),
@@ -724,7 +745,7 @@ impl Host {
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
             }
-            Command::ThreadFork { thread, at, worktree } => self.thread_fork(&thread, at, worktree).await,
+            Command::ThreadFork { thread, at, worktree } => self.thread_fork(&thread, at, worktree, agent_sender).await,
             Command::ThreadArchive { thread } => self.thread_archive(&thread, true).await,
             Command::ThreadUnarchive { thread } => self.thread_archive(&thread, false).await,
             Command::ThreadDelete { thread } => {
@@ -739,11 +760,11 @@ impl Host {
             Command::ThreadAutoSettle { thread, enabled } => self.thread_auto_settle(&thread, enabled).await,
             Command::ThreadChangeEnded { thread, landed } => self.thread_change_ended(&thread, landed).await,
             Command::MessageSend { thread, text, attachments, mode } => {
-                self.message_send(&thread, text, attachments, mode).await
+                self.message_send(&thread, text, attachments, mode, agent_sender).await
             }
             Command::MessageUnqueue { thread, message } => self.message_unqueue(&thread, &message).await,
             Command::MessageEdit { thread, message, text, attachments } => {
-                self.message_edit(&thread, &message, text, attachments).await
+                self.message_edit(&thread, &message, text, attachments, agent_sender).await
             }
             Command::MessageReorder { thread, message, before } => {
                 self.message_reorder(&thread, &message, before.as_deref()).await

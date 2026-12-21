@@ -159,6 +159,10 @@ fn exec_without_env(handed: &[u8]) -> anyhow::Error {
         cmd.env_remove(k);
     }
     // `read` has no close-on-exec flag (pipe(2) doesn't set one), so the new program inherits it.
+    // On roll's sandboxes the daemon keeps what it needs to run agents as their own user.
+    if let Err(e) = agent_host::user::keep_across_exec() {
+        return e.context("starting `roll agent up` again without ROLL_AGENT_TOKEN");
+    }
     anyhow::Error::new(cmd.exec()).context("starting `roll agent up` again without ROLL_AGENT_TOKEN")
 }
 
@@ -288,7 +292,7 @@ fn providers(config: &agent_host::config::Config) -> Vec<Arc<dyn Provider>> {
         // OpenCode 2's own server; a 1.x install runs as the ACP agent `acp:opencode`.
         Arc::new(OpenCode::new(config.provider(&OpenCode::provider_id()))),
         // Pi writes roll's extension for it under the data directory.
-        Arc::new(Pi::new(config.provider(&ProviderId(agent_host::provider::pi::ID.into())), config.home.join("pi"))),
+        Arc::new(Pi::new(config.provider(&ProviderId(agent_host::provider::pi::ID.into())), config.tools_dir().join("pi"))),
         // Muse Code's own server (`muse serve`, MSP on stdio).
         Arc::new(Muse::new(config.provider(&Muse::provider_id()))),
     ];

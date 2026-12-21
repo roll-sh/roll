@@ -1,8 +1,17 @@
 # The roll code agents sandbox: a machine roll hosts for an owner (docs/code/agents.md,
-# "Sandboxes"). It runs `roll agent up` as the non-root user `roll` with the machine token roll
-# gives it in its environment (ROLL_API_URL, ROLL_AGENT_TOKEN, ROLL_AGENT_MACHINE, …), and carries
+# "Sandboxes"). It runs `roll agent up` with the machine token roll gives it in its environment
+# (ROLL_API_URL, ROLL_AGENT_TOKEN, ROLL_AGENT_MACHINE, …), as two users (docs/code/agents.md,
+# "Two users"): on a fresh home the daemon is `roll`, and providers, terminals, git and everything
+# they start are `agent` (home /home/roll/agent), which can't read the daemon's data. The
+# container starts as root only for the daemon to drop to `roll` at once, keeping CAP_SETUID,
+# CAP_SETGID and CAP_KILL (the docker backend adds exactly those back). The container's env never
+# reaches a dynamically linked program as root: the static entrypoint (entry.c) hands it over in a
+# memfd that goes only to what agents run, and starts tini and roll with a fixed env. An older image's home, or a container
+# without those capabilities, runs as `roll` alone with none, as before, and a bot's turn there
+# never gets full access; root that can't drop doesn't start. It carries
 # git, node, ripgrep and the Codex and Claude Code CLIs at pinned versions. Providers are logged in
-# by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`), or
+# by the owner, in a terminal on the canvas (`claude /login`, `codex login --device-auth`: as
+# `agent`, so the logins are in its home), or
 # get API keys through the sandbox's env. It also carries a pinned CLIProxyAPI release, so the
 # sandbox can host an org's pool (docs/code/bots.md §6.3).
 #
@@ -60,6 +69,14 @@ RUN set -eu; \
     printf '# The pinned CLIProxyAPI this image carries to host a pool (deploy/agent/Dockerfile).\n# `roll agent up` reads it through ROLL_AGENT_POOL when config.toml has no [pool].\n# No url and no listen: only this sandbox reaches it (docs/code/bots.md §6.3).\n[pool]\nproxy = "/usr/local/lib/cliproxyapi/cli-proxy-api"\nsha256 = "%s"\nversion = "v%s"\n' \
       "$binary" "$CLIPROXYAPI_VERSION" > /out/etc/roll/pool.toml
 
+# The entrypoint (deploy/agent/entry.c): static, against musl, so no loader reads the container's
+# env while it runs as root. It hands that env over in a memfd and starts tini with a fixed one.
+FROM debian:trixie-slim AS entry
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools binutils && rm -rf /var/lib/apt/lists/*
+COPY deploy/agent/entry.c /src/entry.c
+RUN mkdir -p /out && musl-gcc -static -Os -Wall -Wextra -Werror -o /out/roll-entry /src/entry.c && strip /out/roll-entry \
+ && ! readelf -l /out/roll-entry | grep -q INTERP
+
 FROM scratch AS roll-prebuilt
 COPY deploy/agent/.prebuilt/roll /usr/local/bin/roll
 
@@ -79,21 +96,31 @@ RUN apt-get update \
  && npm install -g --omit=dev "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force \
  && git config --system init.defaultBranch main \
- && useradd --create-home --uid 10001 --shell /bin/bash roll
+ && useradd --create-home --uid 10001 --shell /bin/bash roll \
+ && useradd --no-create-home --home-dir /home/roll/agent --uid 10002 --user-group --shell /bin/bash agent \
+ && usermod -aG agent roll
 # machined fetches layers one at a time. Keep the pinned proxy and its metadata
 # together, and the frequently changing daemon last.
 COPY --from=cliproxyapi /out/ /
+COPY --from=entry /out/roll-entry /usr/local/lib/roll/entry
 COPY --from=roll-bin /usr/local/bin/roll /usr/local/bin/roll
-USER roll
+# No USER: root, which `roll agent up` leaves for `roll` before anything else
+# (ROLL_AGENT_RUN_AS; agent_host::user). On a fresh home the daemon makes /home/roll/agent (roll's,
+# group agent, 2770); an older image's home is left as it is.
 WORKDIR /home/roll
 # IS_SANDBOX: Claude Code allows full access in a sandbox it's told about (it refuses as root
-# otherwise; this runs as `roll` anyway). The CLIs are pinned in the image: they don't update
-# themselves into the home volume. ROLL_AGENT_POOL: the pool's proxy, as above.
+# otherwise; it runs as `agent` anyway). The CLIs are pinned in the image: they don't update
+# themselves into the home volume. ROLL_AGENT_POOL: the pool's proxy, as above. ROLL_AGENT_RUN_AS:
+# agents run as `agent`; a daemon that can't switch to it runs as one user and says so.
 ENV IS_SANDBOX=1 \
     SHELL=/bin/bash \
     LANG=en_US.UTF-8 \
     TERM=xterm-256color \
     DISABLE_AUTOUPDATER=1 \
-    ROLL_AGENT_POOL=/etc/roll/pool.toml
-ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
+    ROLL_AGENT_POOL=/etc/roll/pool.toml \
+    ROLL_AGENT_RUN_AS=agent
+# Read by the docker backend: new sandboxes of this image get ROLL_AGENT_LAYOUT (two users).
+LABEL sh.roll.agent.layout=two-users
+# The static entrypoint first: tini and roll are dynamic, and start only with its fixed env.
+ENTRYPOINT ["/usr/local/lib/roll/entry", "/usr/bin/tini", "-s", "--"]
 CMD ["roll", "agent", "up"]

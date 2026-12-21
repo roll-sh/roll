@@ -221,7 +221,7 @@ impl Host {
             })),
             seal_key: Some(self.seal_key()),
             pool: self.config.pool.as_ref().map(|p| p.version.clone()),
-            features: agent_proto::feature::all(),
+            features: crate::user::features(),
         }
     }
 }

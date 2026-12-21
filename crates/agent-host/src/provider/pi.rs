@@ -88,6 +88,7 @@ impl Pi {
         for (k, v) in self.cfg.get().env {
             cmd.env(k, v);
         }
+        crate::user::confine_tokio(&mut cmd);
         tokio::time::timeout(VERSION_TIMEOUT, cmd.output())
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("pi {} timed out", args.join(" "))))?

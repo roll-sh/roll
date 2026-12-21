@@ -748,6 +748,14 @@ async fn command(
             _ => None,
         };
         super::policy::agent_may(&req.command, current, full_access).map_err(Error::Forbidden)?;
+        // A daemon holds an agent's fork, message or edit to `auto_edit`, steered or queued
+        // (agent_proto::feature::AGENT_CEILING); one too old to gets none of them (a bot's turn
+        // brings its home up to it first: `home_update`).
+        if matches!(&req.command, agent_proto::Command::ThreadFork { .. } | agent_proto::Command::MessageSend { .. } | agent_proto::Command::MessageEdit { .. })
+            && !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::AGENT_CEILING))
+        {
+            return Err(Error::Forbidden("the machine's daemon is too old to hold an agent's messages to auto_edit: update `roll` on it".into()));
+        }
     }
     // Machine settings never carry a credential: refused here, before they reach the machine
     // (the daemon checks again).

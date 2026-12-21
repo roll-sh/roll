@@ -1,6 +1,7 @@
 //! The docker backend (self-hosted and development): each sandbox is a container of the sandbox
 //! image (`deploy/agent/Dockerfile`) run through the `docker` CLI, like code-preview's checks,
-//! and hardened: no new privileges, every capability dropped, memory (no swap), CPU and process
+//! and hardened: no new privileges, every capability dropped but what the daemon needs to run
+//! agents as their own user (CAP_SETUID, CAP_SETGID, CAP_KILL), memory (no swap), CPU and process
 //! limits, an init process, a named volume for the home directory, a network of their own where
 //! sandboxes can't reach each other (never the host's), no Docker socket, and gVisor's `runsc`
 //! runtime when Docker has it. Blocking the host and cloud metadata addresses from that network
@@ -60,7 +61,9 @@ pub struct DockerConfig {
     /// Map `host.docker.internal` to the host (a roll on the same machine, in development).
     pub host_gateway: bool,
     pub pids_limit: u32,
-    /// Capabilities to add back after dropping them all (the image needs none).
+    /// Capabilities to add back after dropping them all. The image starts `roll agent up` as
+    /// root, which keeps only CAP_SETUID, CAP_SETGID and CAP_KILL as `roll` to run agents as their
+    /// own user (docs/code/agents.md, "Two users"). Without them it runs as one user.
     pub cap_add: Vec<String>,
     /// Run this instead of the image's command (tests run a stand-in image).
     pub command: Vec<String>,
@@ -76,7 +79,7 @@ impl Default for DockerConfig {
             disk_limit: false,
             host_gateway: false,
             pids_limit: 1024,
-            cap_add: Vec::new(),
+            cap_add: ["SETUID", "SETGID", "KILL"].map(String::from).to_vec(),
             command: Vec::new(),
         }
     }
@@ -247,6 +250,9 @@ impl Docker {
         // The image's own variables come back with the image; giving them again changes nothing.
         let had: std::collections::BTreeMap<String, String> = had.iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut env = had.clone();
+        // Never a name that makes programs load code, kept from before roll refused them: an
+        // image-only update takes it out too.
+        env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
         if let Some(change) = change {
             change.apply(&mut env);
             if env == had {
@@ -359,6 +365,12 @@ impl SandboxBackend for Docker {
         Some(self.config.image.clone())
     }
 
+    /// By the image's own label (deploy/agent/Dockerfile's `sh.roll.agent.layout`).
+    async fn two_users(&self) -> bool {
+        let format = r#"{{index .Config.Labels "sh.roll.agent.layout"}}"#;
+        docker(&["image", "inspect", "-f", format, &self.config.image], TIMEOUT).await.is_ok_and(|l| l.trim() == "two-users")
+    }
+
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
         let out = match docker(&["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.Config.Image}}", check_name(backend_id)?], TIMEOUT).await {
             Ok(o) => o,
@@ -441,12 +453,14 @@ mod tests {
             "-v roll-sbx-abc-home:/home/roll",
             "--env-file /tmp/x.env",
             "--network roll-sandboxes",
+            "--cap-add SETUID --cap-add SETGID --cap-add KILL",
         ] {
             assert!(a.contains(want), "{want}: {a}");
         }
-        for never in ["--privileged", "--network host", "docker.sock", "rlm_secret", "--cap-add", "--storage-opt", "host-gateway"] {
+        for never in ["--privileged", "--network host", "docker.sock", "rlm_secret", "--storage-opt", "host-gateway"] {
             assert!(!a.contains(never), "{never}: {a}");
         }
+        assert_eq!(a.matches("--cap-add").count(), 3, "only what the daemon needs to run agents as their own user: {a}");
         let capped = Docker::new(DockerConfig { disk_limit: true, network: Some("theirs".into()), ..Default::default() }, None);
         let a = capped.run_args(&spec, "/tmp/x.env").await.join(" ");
         assert!(a.contains("--storage-opt size=8G") && a.contains("--network theirs") && !a.contains("roll-sandboxes"), "{a}");

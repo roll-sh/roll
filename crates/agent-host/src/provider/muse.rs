@@ -269,6 +269,7 @@ impl Muse {
         for (k, v) in muse_env(&cfg.env, &[]) {
             cmd.env(k, v);
         }
+        crate::user::confine_tokio(&mut cmd);
         let out = tokio::time::timeout(VERSION_TIMEOUT, cmd.output())
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "muse --version timed out"))??;

@@ -136,6 +136,9 @@ pub struct Machines {
     /// What new machines boot and updates move to ([`pinned_image`]), read again by
     /// [`SandboxBackend::refresh_image`].
     image: RwLock<String>,
+    /// The published image is two-user (its pin says `"two_users": true`, which roll's image
+    /// workflow writes for images built since); `ROLL_MACHINES_IMAGE` alone isn't known to be.
+    two_users: std::sync::atomic::AtomicBool,
     /// [`MachinesConfig::image_from`], opened.
     published: Option<pg_storage::Objects>,
 }
@@ -242,7 +245,7 @@ impl Machines {
     pub fn new(config: MachinesConfig) -> anyhow::Result<Machines> {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
         let published = config.image_from.as_deref().map(releases).transpose()?;
-        Ok(Machines { image: RwLock::new(config.image.clone()), config, http, published })
+        Ok(Machines { image: RwLock::new(config.image.clone()), config, http, published, two_users: Default::default() })
     }
 
     fn current(&self) -> String {
@@ -385,10 +388,17 @@ impl SandboxBackend for Machines {
         Some(self.current())
     }
 
+    async fn two_users(&self) -> bool {
+        self.two_users.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn refresh_image(&self) -> Result<bool, BackendError> {
         let Some(published) = &self.published else { return Ok(false) };
         let bytes = published.get(PIN_KEY).await.map_err(|e| BackendError::Transient(format!("reading {PIN_KEY} in {}: {e:#}", published.description)))?;
         let next = pinned_image(&self.config.image, bytes.as_deref()).map_err(BackendError::Permanent)?;
+        // The pin says so for the image it names (roll's image workflow writes it).
+        let two = bytes.as_deref().and_then(|b| serde_json::from_slice::<Value>(b).ok()).is_some_and(|pin| pin["two_users"] == true && pin["image"].as_str() == Some(next.as_str()));
+        self.two_users.store(two, std::sync::atomic::Ordering::SeqCst);
         let mut image = self.image.write().unwrap_or_else(|e| e.into_inner());
         if *image == next {
             return Ok(false);

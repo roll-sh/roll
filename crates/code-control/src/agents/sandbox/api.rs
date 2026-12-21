@@ -108,6 +108,10 @@ fn parse_env(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
         if k.starts_with("ROLL_") || ["HOME", "USER", "PATH", "SHELL", "IS_SANDBOX"].contains(&k.as_str()) {
             return Err(Error::Invalid(format!("env name {k} is reserved")));
         }
+        // The sandbox's entrypoint starts as root: nothing that makes a loader or a runtime load code.
+        if agent_proto::sandbox_env_injects(k) {
+            return Err(Error::Invalid(format!("env name {k} isn't allowed in a sandbox: it makes programs load code")));
+        }
         let Some(v) = v.as_str() else { return Err(Error::Invalid(format!("env {k} must be a string"))) };
         if v.chars().count() > MAX_ENV_VALUE || v.contains(['\n', '\r', '\0']) {
             return Err(Error::Invalid(format!("env {k}: one line of at most {MAX_ENV_VALUE} characters")));
@@ -237,6 +241,12 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     full.insert("ROLL_AGENT_MACHINE".into(), machine_id.clone());
     full.insert("ROLL_AGENT_OWNER".into(), o.name.clone());
     full.insert("ROLL_AGENT_NAME".into(), name.clone());
+    // Made now, on a disk of its own, with an image known to do it: its daemon may lay its home
+    // out for two users (agent_host's `user::LAYOUT_ENV`). Only roll sets it: an owner's env and
+    // copied secrets never hold `ROLL_*`.
+    if backend.two_users().await {
+        full.insert("ROLL_AGENT_LAYOUT".into(), "two-users".into());
+    }
     let sealed = sealer.seal(&seal_scope(&id), &serde_json::to_string(&full).unwrap_or_default());
     drop(full);
     let hub = code.agents.hub(&o.id);
@@ -460,6 +470,9 @@ mod tests {
             json!({ "1X": "x" }),
             json!({ "ROLL_AGENT_TOKEN": "x" }),
             json!({ "PATH": "/x" }),
+            json!({ "LD_PRELOAD": "/home/roll/x.so" }),
+            json!({ "GCONV_PATH": "/x" }),
+            json!({ "NODE_OPTIONS": "--require /x" }),
             json!({ "A": 1 }),
             json!({ "A": "two\nlines" }),
             json!({ "A": "x".repeat(MAX_ENV_VALUE + 1) }),

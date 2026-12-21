@@ -44,7 +44,7 @@ impl Host {
         let path = self.clone_target(&path, &repo)?;
         let parent = path.parent().filter(|_| path.is_absolute()).ok_or_else(|| Fail::Invalid("the path must be absolute".into()))?;
         let leaf = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| Fail::Invalid("invalid project path".into()))?;
-        tokio::fs::create_dir_all(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?;
+        crate::user::create_dir_all(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?;
         let dest = tokio::fs::canonicalize(parent).await.map_err(|e| Fail::Invalid(e.to_string()))?.join(leaf);
         let path = dest.to_str().ok_or_else(|| Fail::Invalid("the path is not UTF-8".into()))?.to_string();
         let guard = self.projects.lock().await;
@@ -201,7 +201,8 @@ impl Host {
     pub(crate) async fn find_logo(&self, path: &str, icon: &ProjectIcon) -> Option<ProjectLogo> {
         let logos = self.logos.clone();
         let (path, icon) = (std::path::PathBuf::from(path), icon.clone());
-        tokio::task::spawn_blocking(move || logos.resolve(&path, &icon)).await.ok().flatten()
+        // As the agent user: a project's files are what agents work in (`crate::user`).
+        tokio::task::spawn_blocking(move || crate::user::as_agent(|| Ok(logos.resolve(&path, &icon))).ok().flatten()).await.ok().flatten()
     }
 
     /// Looks for the project's logo again and records it only if it changed.

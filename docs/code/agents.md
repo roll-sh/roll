@@ -250,7 +250,9 @@ among them gives its waiters an `internal` error at once (not the timeout), and 
 keeps the records that parse. The daemon reconnects with jittered backoff (1 s doubling to 30 s).
 **Features.** A command field a daemon doesn't know is dropped without a word (serde skips it), so a
 field whose loss changes what a run can do is named in `hello`'s `features` (agent-proto `feature`:
-`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it. A new
+`bot.more_mcp`, `bot.runtime_mode`), and the relay sends it only to a daemon that named it.
+`isolated` is no field: a daemon names it only when agents run as their own user ("Two users"),
+and a bot's turn gets `full_access` only on a daemon that named it. A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the crate's and says nothing.
@@ -1778,7 +1780,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
       docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
-    dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
+    dropped but CAP_SETUID, CAP_SETGID and CAP_KILL (what the daemon needs to run agents as their
+    own user, "Two users" below), memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
     through a 0600 env file removed after `docker run`. Change `ROLL_SANDBOX_IMAGE` to a new
     reference to offer an update. Nothing publishes one for a self-hosted server: keep the image
@@ -1805,14 +1808,16 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     task. The env is kept sealed with `ROLL_SECRET_KEY` in S3 (`code/sandboxes/<id>.sealed`) until
     the sandbox is deleted, since every start needs it again, and goes to the task in a bundle
     behind a short presigned URL, never in the `RunTask` request; `fetch` writes it to
-    `/roll/env`, which the sandbox's command removes once read. After a deployment-key rotation
+    `/roll/env`, which the image's static entrypoint reads and removes before anything dynamic runs
+    ("Two users"). After a deployment-key rotation
     roll code's reseal (`code-control/src/reseal.rs`, the cluster singleton `reseal`) seals each
     kept env that only an older key opens again with the new one, a page of 250 after a cursor,
     each replaced only while it's still the object read (S3's `If-Match` on its ETag), so a start
     that wrote it meanwhile wins; a bucket without conditional puts gets none replaced and the
     reseal never reports done (docs/secrets.md, "Key rotation"). Its home is the task's storage:
     a sleep loses it (provider logins, `agent.db`); an EFS access point per sandbox would keep it.
-- **The image** is `deploy/agent/Dockerfile`: the non-root user `roll`, the `roll` CLI built from
+- **The image** is `deploy/agent/Dockerfile`: the users `roll` (the daemon) and `agent` (what
+  agents run, "Two users" below), the `roll` CLI built from
   this repository, git, node, ripgrep, and the codex and claude CLIs at pinned versions,
   `IS_SANDBOX=1`, and a pinned CLIProxyAPI release for hosting an org's pool, named by
   `ROLL_AGENT_POOL=/etc/roll/pool.toml` (docs/code/bots.md §8.6, "The pool"). Its command is `roll agent up`, which, with no login file, takes the machine token
@@ -1822,8 +1827,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   and which the user's other processes can read) hold the token: it writes what it took to a pipe,
   execs itself (same pid) with `ROLL_AGENT_LOGIN_FD` naming the pipe, and reads the login back
   from it. The token is never written to disk. With a login file the file wins, and the variables
-  are dropped the same way. (Providers and terminals run as the same user, so a sandbox is one
-  trust domain: the token only opens that sandbox's own link.)
+  are dropped the same way. Providers and terminals run as another user ("Two users" below), so
+  they can't read the daemon's `/proc` or its data either.
 - **Creating** makes the machine and its token at once and records the sandbox as `creating`; the
   token and the owner's env (provider keys such as `ANTHROPIC_API_KEY`) are sealed with
   `ROLL_SECRET_KEY`, bound to the sandbox, until the backend has them, then dropped. They go to the
@@ -1987,6 +1992,133 @@ or copies these credentials. A subscription login on a machine roll hosts is sti
 on a machine they rent, but it isn't their own computer: whether Anthropic's (and OpenAI's)
 consumer terms allow a subscription to be used from a hosted sandbox is an open policy question to
 settle with them before this is marketed; API keys have no such question.
+
+### Two users
+
+On roll's sandbox image, a sandbox made since two users came in runs the daemon and what agents
+run as two users (`agent_host::user`; docs/code/bots.md §7.3). The daemon is `roll`. Providers,
+everything they start (shells, MCP stdio servers, an ACP agent's terminals), the canvas's
+terminals, and git are `agent` (uid 10002, home `/home/roll/agent`). An `auto_edit` edit or an
+injected command therefore can't read or change what the daemon keeps:
+
+- **Only a sandbox made for it.** Two users only where roll's control plane said so when it made
+  the sandbox on a disk of its own (`ROLL_AGENT_LAYOUT=two-users` in its env: only roll sets
+  `ROLL_*`, an owner's env and copied secrets never hold one), and only with an image known to do
+  it (`SandboxBackend::two_users`: on roll's machines the deploy's pin says `"two_users": true`,
+  which the image workflow writes; the docker backend reads the image's `sh.roll.agent.layout`
+  label; on Fargate a task's home is fresh every start). And only on a home whose data directory
+  the daemon lays out itself, with a marker in it (`layout`) that no single user could have made:
+  a file owned by the agent user, made as that user (after the daemon checked it can act as it)
+  and moved into the daemon's own 0700 directory, where the agent user can't reach it. A boot that
+  can't switch users on such a home doesn't start (non-zero, said once; the backend starts it
+  again): one user there would let what agents run change the daemon's data, and its logins and
+  worktrees are the agent user's. Its marker and data stay, and the next boot that can goes on as
+  two users. Only a fresh home's first boot (no data yet) may fall back to one user. Any other home stays exactly as it is: nothing in it moves or
+  changes owner, the daemon runs as `roll` with no capability, and its `hello` doesn't name the
+  `isolated` feature. People's sandboxes become two-user when they're
+  made again; a bot gets a fresh sandbox of its own when full access is turned on (#3086).
+- **The daemon's data** (`~roll/.local/share/roll/agent`: `agent.db` with the seal key, the
+  endpoint keys sealed to it, settings and the lowered modes of bots' turns; `config.toml`; the
+  gateway's and the pool's sign-ins) is `roll`'s, 0700. `/home/roll` is 0711: an agent passes
+  through it to its own home but can't list it. The machine token is in neither (it's in the
+  daemon's memory), and an agent can't read the daemon's `/proc/<pid>/environ` or memory.
+- **What agents work in** is `agent`'s, under its home: worktrees and the leads' folders
+  (`<agent home>/.local/share/roll/agent`, `Config::work_dir`), roll code clones (`~/roll`), and
+  the providers' own logins (`~/.claude`, `~/.codex`). The home itself is `roll`'s, group `agent`,
+  setgid, 2770. What the daemon installs for agents to run (registry ACP agents, Pi's extension,
+  which holds a thread's mode) is in `~roll/.local/share/roll/agent-tools` (`Config::tools_dir`):
+  agents run it, never change it.
+- **Starting a child.** Every child the daemon starts for an agent goes through `user::confine`:
+  the agent's uid and gid, no supplementary groups, no capabilities, no new privileges, `HOME`,
+  `USER` and `SHELL` the agent's, the container's env and no `ROLL_*` variable the caller didn't
+  set. A test (`user::tests::every_child_is_confined_or_named`) fails on a `Command::new` that is
+  neither confined nor named as the daemon's own (1Password's `op`, the pool's proxy, registry
+  installs). Credentials an agent legitimately needs reach it as before: its provider login in
+  its home, an endpoint key in its provider's environment, the turn's MCP tokens in its MCP config
+  (Claude Code's in a 0600 file in a 0700 directory, both the agent's, written as it), and a code
+  grant (`rlg_`) only in the environment of the one git process that uses it.
+- **Files.** What the daemon makes where agents work (worktree folders, a clone's move into place,
+  the private index of a checkpoint, a terminal's PTY) is made with the agent's file system
+  identity (`user::as_agent`, `setfsuid`). Reading, writing and listing for the canvas, for an ACP
+  agent (`fs.list`, `fs.read`, `fs.write`, `fs/read_text_file`, `fs/write_text_file`) and a
+  project's logo are descriptor-relative and as the agent (`fs::open_beneath`, `fs::mkdir_beneath`):
+  `openat2` from the root's directory with `RESOLVE_BENEATH`, so the kernel refuses a step out of
+  the workspace at the open itself; a kernel without `openat2` walks the path a component at a
+  time with `O_NOFOLLOW` (no symlink, no `..`); folders are made with `mkdirat` from their parent's
+  descriptor; a listing reads the opened directory (`fdopendir`, `fstatat`); a read opens
+  `O_NONBLOCK` and reads only a regular file. The daemon reads what agents make (diffs) as a member
+  of the agent's group. Checkpoints
+  (`refs/roll/checkpoints/`, a private `GIT_INDEX_FILE`) are git run as the agent in its
+  repository, so the user switch changes nothing about them. GitHub's fallback (`gh auth token`,
+  git's credential helper) runs as the agent, whose logins they are.
+- **The container's env is the tenant's.** The owner's provider keys and copied secrets come in
+  the container's env, which nothing dynamically linked ever runs with as root: the image's
+  entrypoint is `deploy/agent/entry.c`, linked statically against musl (no loader, and musl reads
+  none of those names), on every backend (Fargate's task command starts it first thing when the
+  image has it, and it reads and removes the env `fetch` writes, `ROLL_AGENT_ENV_FILE`; the task's
+  own env holds nothing of the tenant's). It hands everything but roll's `ROLL_*` variables
+  and who and where the process is to the daemon in a sealed memfd (`ROLL_AGENT_TENANT_FD`; no
+  write, grow or shrink), drops names that make a loader or a
+  runtime load code (`LD_*`, `DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `NODE_OPTIONS`, …:
+  `agent_proto::SANDBOX_ENV_INJECTION`; a test keeps the two lists equal), and starts tini and
+  `roll` with a fixed env (`PATH`, `LANG`, `HOME` and the `ROLL_*` ones). `roll`'s own drop hands
+  the memfd on the same way. The daemon gives the tenant's env only to what agents run (and its own
+  `op`), and reads the few names it needs from it (`user::env_var`). roll also refuses those names
+  when a sandbox is made, leaves them out when its copied secrets are read again, takes them out of
+  a docker sandbox's env whenever its container is made again, never keeps or uploads them on
+  Fargate, and, on roll's machines (whose env it can't read), unsets the known ones
+  (`SANDBOX_ENV_INJECTION_KNOWN`) at the first start of a new image, and at the next start of a
+  sandbox whose copied secrets named one (`env_scrub`, set once by a migration for those alone, as
+  that start drops a sleeping machine's memory checkpoint; cleared, and the names dropped from its
+  copied variables, only once a start took them out).
+- **The privilege.** The container starts as root only for `roll agent up` to drop to `roll` first
+  thing (before its runtime's threads exist). On a fresh home it keeps CAP_SETUID, CAP_SETGID and
+  CAP_KILL across one exec (ambient), then only in its own permitted and effective sets, never
+  inherited by a child; it drops the rest of the bounding set where the container lets it. It's the
+  image's `ROLL_AGENT_RUN_AS=agent`. The docker backend adds those three capabilities back after
+  `--cap-drop ALL`, and no new privileges stays (they're kept, never gained by an exec). The
+  machines backend runs the image as it is: its VM and gVisor tiers give a container's root its
+  default capabilities. A setcap'd binary wasn't chosen: no new privileges ignores file
+  capabilities, and the home disk can't hold them.
+- **When it can't.** Anything that goes wrong on the way (no capabilities, no `agent` user, an
+  older home, a step that fails after the uid changed) ends as `roll` with every capability out
+  of every set it can clear, its own group only, no new privileges, `roll`'s own `HOME` and data
+  directory, and the memfd it made closed, all checked, or the daemon doesn't start (root that
+  can't drop to `roll`, or a home laid out for two users, above): never root. It says why once on stderr, and its `hello` doesn't name `isolated`. The
+  relay lets a bot's turn run in `full_access` only on a daemon that named it
+  (`agents::policy::full_access`), and such a daemon turns a `bot.start` asking for
+  `full_access` into `auto_edit` whatever it's sent.
+- **An agent's command never runs above `auto_edit`** (`feature::AGENT_CEILING`): the daemon
+  gives a fork an agent asked for of a `full_access` thread `auto_edit`, and lowers a
+  `full_access` thread, under its lock, before an agent's message or edit in it. A session
+  running above the thread's mode is never steered: the steering restart goes on in a session at
+  the thread's mode, held to `auto_edit` again when it runs. A queued message an agent sent or
+  edited keeps that: when it's promoted or drained, the thread is held to `auto_edit` first (a
+  promotion that fails keeps the mark). While an agent's words wait (a restart, a queued
+  message), the thread's mode isn't raised. A delegated follow-up carries its delegator's: from a
+  thread below `full_access`, the child is held to `auto_edit` too. The relay sends none of those
+  commands to a daemon that doesn't name the feature, and a bot's turn brings its home up to it
+  first (`home_update`).
+- **Rolling out.** Neither half waits for the other. An image from before two users under the
+  new servers: no `ROLL_AGENT_LAYOUT` (its pin, label or task says nothing of two users), and
+  Fargate's task command falls back to sourcing `/roll/env` as before. A new image under older
+  servers: no `ROLL_AGENT_LAYOUT` either, so one user; on roll's machines and Fargate the container's
+  root has its default capabilities to drop to `roll` with. The one order that matters is the
+  docker backend's, self-hosted: its containers get CAP_SETUID, CAP_SETGID and CAP_KILL from this
+  server on, and the new image under an older server (every capability dropped) refuses to start
+  rather than run as root, so update the server before `ROLL_SANDBOX_IMAGE`.
+- **Off the image** (a person's own `roll agent up`): `ROLL_AGENT_RUN_AS` is unset and nothing
+  changes. One user, as before: the person already trusts their own processes.
+
+Tests: `agent-host/tests/users.rs` (as root, in a container, `pnpm test:agents` runs it there: an
+agent's terminal can't read `agent.db` or `config.toml`, doesn't see `ROLL_AGENT_TOKEN`, and
+commits in its worktree; a checkpoint and a saved file work there; the drop with no agent user,
+root that can't drop, one that fails after the uid changed, a home roll didn't make for two
+users, a fresh home and an older one), `user::linux::tests::a_home_is_fresh_two_users_or_one`,
+`user::tests::the_entrypoint_leaves_out_the_same_names`, `fs::tests::the_walk_without_openat2_follows_no_link`,
+`agent-host/tests/threads.rs::{an_agents_fork_or_message_runs_at_auto_edit_at_most,an_agents_steer_restarts_a_full_access_session_at_auto_edit}`, and
+`roll-cli/tests/agent.rs` (the daemon's command line never holds its token: `/proc` isn't
+`hidepid`, so agents can read it).
 
 ## Canvas
 

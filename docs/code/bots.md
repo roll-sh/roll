@@ -2494,16 +2494,43 @@ it.
 | The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; works until 10 minutes after the turn's end (its report), deleted a day later |
 | The turn's platform grant (`rlt_…`, a workload grant, §5.14) | the provider process's MCP config (`platform`), never a child's config | roll's `/v1/mcp` only (its audience), at the bot's setting ∩ the person's session now | new; its secret deleted at the turn's end |
 
-**What changes for bots' sandboxes.** Today providers, terminals and the daemon run as one
-user in a sandbox (docs/code/agents.md:1522-1523). A prompt-injected agent can then read:
-- the daemon's `rlm_` (its config and its memory),
-- an `rlg_` grant from a git process's environment (`/proc/<pid>/environ` of the same user).
+**Two users on sandboxes** (docs/code/agents.md, "Two users"). On roll's sandbox image, a home
+the daemon lays out itself runs the daemon as `roll` and providers, terminals, everything they
+start and git as `agent`. The daemon's data (`agent.db` with the seal key and the endpoint keys
+sealed to it, the lowered modes of bots' turns, `config.toml`) is `roll`'s, 0700, so an injected
+command or an `auto_edit` edit can't read or change it, and can't read the daemon's `/proc` (its
+memory holds the `rlm_`). Every child goes through `user::confine` (the agent's ids, no
+capabilities, no `ROLL_*` variables); the daemon keeps only CAP_SETUID, CAP_SETGID and CAP_KILL
+to start them. A home an older image laid out stays one user, as does a daemon that couldn't
+switch users: as `roll` with no capability, never root, and without the `isolated` feature. A
+bot's turn gets `full_access` only on a daemon that named it, and such a daemon never runs a
+`bot.start` in `full_access`. An agent's fork, message or edit never runs a turn above
+`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches, steered, queued or
+delegated. Two users only where roll's control plane made the sandbox for them with an image known
+to do it (`ROLL_AGENT_LAYOUT`, which no tenant can set), on a home whose marker no single user
+could have made; a boot that can't switch users there doesn't start, its data kept. The container's env (the owner's keys, copied secrets) reaches only what agents
+run, through a static entrypoint, never names that make programs load code.
 
-For sandboxes that are bot homes:
-- providers and terminals run as a second user (`agent`), and the daemon stays `roll`;
-- the daemon runs `git push` itself, as `roll`, so grants never enter the agent user's
-  processes;
-- `/proc` is mounted `hidepid=2`.
+The rollout order of servers and the sandbox image doesn't matter on roll's machines or Fargate
+(docs/code/agents.md, "Two users", "Rolling out"): each half works with the other's older one, as
+one user until both are new. Self-hosted docker updates the server first.
+
+Accepted for now:
+- an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`
+  (it works in the agent's repository), so another of the agent's processes can read it there
+  for that git's few seconds. It's the same trust as the agent, and a grant is one repo, one ref,
+  ten minutes;
+- `/proc` isn't mounted `hidepid=2`: the agent's processes see the daemon's command lines (which
+  hold no credential: `roll-cli/tests/agent.rs` checks), never its environment or memory.
+
+Open before full access is turned on (#3086):
+- the relay's ceiling on its command frame, so a bot's trusted turn can fork and message its
+  own `full_access` threads; until then the daemon holds every agent sender to `auto_edit`
+  (#3116);
+- registry installs as the agent user in a staging directory, then published by the daemon
+  after a check: today their scripts run as `roll` (#3114);
+- the org pool's management API over a socket only `roll` can reach, or an endpoint that
+  authenticates the daemon: today it's loopback TCP behind the management key (#3115).
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 

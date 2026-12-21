@@ -165,7 +165,7 @@ impl Host {
         let (project, path, worktree) = if lead {
             let project = self.leads_project().await?;
             let dir = Path::new(&project.path).join(id.as_str());
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+            crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
             let path = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
             (project, path, None)
         } else {
@@ -245,8 +245,8 @@ impl Host {
     /// The project leads' turns run under: `<home>/leads`, made the first time, never a
     /// repository (a lead writes no code, docs/code/bots.md §7.5).
     async fn leads_project(&self) -> Res<Project> {
-        let dir = self.config.home.join("leads");
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+        let dir = self.config.work_dir().join("leads");
+        crate::user::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
         let dir = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
         let id = match self.project_add(dir, Some("Bots' leads".into()), None, None).await? {
             Reply::Created { id } => ProjectId(id),
@@ -289,6 +289,16 @@ impl Host {
             check_options(o).map_err(Fail::Invalid)?;
         }
         let mut rt = self.lock(thread).await?;
+        // Checked before anything changes: all of it or none.
+        // An agent's words wait to run here (a steering restart, a queued message): they run at
+        // `auto_edit` (agent_proto `feature::AGENT_CEILING`), so the mode isn't raised first.
+        if let Some(mode) = runtime_mode {
+            let queued = rt.thread.queued.iter().any(|m| rt.private.agent_queued.contains(&m.id));
+            let pending = rt.active.as_ref().is_some_and(|a| a.restart_agent) || queued;
+            if pending && super::runs::above(mode, rt.thread.runtime_mode) {
+                return Err(Fail::Conflict("an agent's message is waiting to run in this thread at auto_edit: raise its mode once that's run".into()));
+            }
+        }
         if let Some(title) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
             rt.thread.title = title;
             rt.private.auto_title = false;
@@ -335,7 +345,8 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool) -> Res<Reply> {
+    /// `agent_sender`: an agent asked, so the fork runs at `auto_edit` at most.
+    pub(crate) async fn thread_fork(&self, source: &ThreadId, at: Option<RunId>, worktree: bool, agent_sender: bool) -> Res<Reply> {
         let mut src = self.lock(source).await?;
         if !worktree {
             // The fork works in its parent's folder: a cleaned-up worktree comes back for it.
@@ -400,7 +411,10 @@ impl Host {
             model: s.model.clone(),
             effort: s.effort.clone(),
             options: s.options.clone(),
-            runtime_mode: s.runtime_mode,
+            runtime_mode: match s.runtime_mode {
+                RuntimeMode::FullAccess if agent_sender => RuntimeMode::AutoEdit,
+                mode => mode,
+            },
             interaction_mode: s.interaction_mode,
             cwd: worktree.as_ref().map_or(s.cwd.clone(), |w| w.path.clone()),
             worktree,

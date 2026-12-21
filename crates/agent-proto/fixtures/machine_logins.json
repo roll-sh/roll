@@ -515,7 +515,8 @@
         "pool": "v8.1.4",
         "features": [
           "bot.more_mcp",
-          "bot.runtime_mode"
+          "bot.runtime_mode",
+          "thread.agent_ceiling"
         ]
       },
       "sandbox": {

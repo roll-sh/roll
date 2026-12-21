@@ -57,6 +57,17 @@ if stale "$TARGET/.test-agents-rust.hash" "$rust_hash"; then
   for f in crates/{agent-proto,agent-host,model-gateway}/tests/*.rs; do targets+=(--test "$(basename "$f" .rs)"); done
   targets+=(--test agents --test agents_code --test agents_gateway --test automations --test linear --test coverage_map --test routes --test mcp --test agent --test gateway)
   rust_tests agents "${targets[@]}"
+  # Two users (agent-host/tests/users.rs) switches users, so it skips itself unless it's root: the
+  # same binary again, as root, in a container with only the capabilities it needs.
+  if docker info >/dev/null 2>&1; then
+    users=$(cargo test --no-run --message-format=json "${PKGS[@]}" --test users 2>/dev/null |
+      jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "users") | .executable' | tail -1)
+    docker run --rm --init --security-opt no-new-privileges --cap-drop ALL -e ROLL_USERS_TEST_CONTAINER=1 \
+      --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETPCAP \
+      -v "$(realpath "$users"):/users:ro" buildpack-deps:trixie-scm /users
+  else
+    echo "agents: no Docker; agent-host's two-users test ran only as this user (it skips itself)"
+  fi
   echo "$rust_hash" > "$TARGET/.test-agents-rust.hash"
 else
   echo "agents: Rust unchanged since its last green run; skipping it (--force to run anyway)"

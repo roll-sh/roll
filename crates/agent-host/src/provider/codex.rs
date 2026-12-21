@@ -280,6 +280,7 @@ impl Codex {
         for (k, v) in &self.cfg.get().env {
             cmd.env(k, v);
         }
+        crate::user::confine_tokio(&mut cmd);
         let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "codex --version timed out"))??;

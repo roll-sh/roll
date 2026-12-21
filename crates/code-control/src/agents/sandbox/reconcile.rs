@@ -48,7 +48,8 @@ fn fresh(keys: &[String], read: crate::Reread) -> (EnvChange, Option<String>) {
     let unresolved = (!unresolved.is_empty()).then(|| format!("left unset, as they don't resolve for whoever copied them: {}", unresolved.join("; ")));
     let mut set = BTreeMap::new();
     for (k, v) in read.values {
-        if !keys.contains(&k) {
+        // A name an older roll let in that makes programs load code is taken out (`unset`).
+        if !keys.contains(&k) || agent_proto::sandbox_env_injects(&k) {
             continue;
         }
         if v.chars().count() > 4096 || v.contains(['\n', '\r', '\0']) {
@@ -563,6 +564,8 @@ impl Code {
                 return None;
             }
         }
+        // Never a name that makes programs load code (sealed before roll refused them).
+        spec.env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
         // Roll's machines: the account's spend cap isn't reached, and roll billing has the account
         // (its quotas at machines) before its first machine is made there.
         if let Some(account) = account {
@@ -654,12 +657,18 @@ impl Code {
     /// was made while its copier may, and isn't started once they may not; nor is one that doesn't
     /// say which variables they are (made before that was kept).
     async fn start_sandbox(&self, b: &dyn SandboxBackend, s: &mut SandboxRow, backend_id: &str, cold: bool) -> Result<(), BackendError> {
-        if cold && s.update_available(b) {
+        let updated = cold && s.update_available(b);
+        if updated {
             let image = b.update_image(backend_id, &s.spec(), false).await?;
             self.save_sandbox_image(s, image).await.map_err(|e| BackendError::Transient(e.to_string()))?;
         }
-        let (change, why, unresolved) = match self.copied(s).await {
-            Copied::Keep => return b.start(backend_id).await,
+        // A new image, or a sandbox whose backend may still hold names that make programs load
+        // code (an older roll let them in): it starts without them (`EnvChange::scrub`), and is
+        // marked clean only once a start took them out.
+        let scrub = updated || s.env_scrub;
+        let (mut change, why, unresolved) = match self.copied(s).await {
+            Copied::Keep if !scrub => return b.start(backend_id).await,
+            Copied::Keep => (EnvChange::default(), None, s.secrets_unset.clone()),
             Copied::Unsure(why) => return Err(BackendError::Ours(why)),
             Copied::Fresh(change, unresolved) => (change, None, unresolved),
             Copied::TakeOut(why, Some(change)) => (change, Some(why), None),
@@ -667,8 +676,15 @@ impl Code {
                 return Err(BackendError::Ours(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
+        if scrub {
+            change.scrub();
+        }
         let spec = s.spec();
         if b.start_with(backend_id, &spec, &change).await? {
+            if s.env_scrub {
+                store::env_scrubbed(self.db.sql(), &s.id).map_err(|e| BackendError::Transient(e.to_string()))?;
+                s.env_scrub = false;
+            }
             match why {
                 Some(why) => self.secrets_taken_out(s, &why),
                 None => self.secrets_unset(s, unresolved.as_deref()),

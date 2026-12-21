@@ -108,6 +108,7 @@ fn read_manifest(path: &Path) -> anyhow::Result<Value> {
 async fn run(program: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> anyhow::Result<()> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    crate::user::tenant_env(cmd.as_std_mut());
     for (k, v) in env {
         cmd.env(k, v);
     }

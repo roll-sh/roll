@@ -65,6 +65,7 @@ impl Claude {
         cmd.env_remove("CLAUDECODE").env("CLAUDE_CODE_ENTRYPOINT", "sdk-ts");
         cmd.envs(self.cfg.get().env.iter().cloned()).envs(env.iter().cloned());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        crate::user::confine_tokio(&mut cmd);
         cmd
     }
 }
@@ -166,7 +167,7 @@ impl Provider for Claude {
         match tokio::time::timeout(PROBE_TIMEOUT, self.probe()).await {
             Ok(Ok(init)) => {
                 let base_url = self.cfg.get().env.iter().rev().find(|(k, _)| k == "ANTHROPIC_BASE_URL").map(|(_, v)| v.clone());
-                (info.auth, info.detail) = auth_status(&init, base_url.or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok()).as_deref());
+                (info.auth, info.detail) = auth_status(&init, base_url.or_else(|| crate::user::env_var("ANTHROPIC_BASE_URL")).as_deref());
             }
             Ok(Err(e)) => info.detail = Some(format!("Couldn't check the Claude login: {e:#}")),
             Err(_) => info.detail = Some("Timed out checking the Claude login".into()),
@@ -226,7 +227,7 @@ impl Claude {
         cmd.args(["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence"]);
         cmd.args(["--setting-sources", "user,project,local", "--settings", r#"{"disableAllHooks":true}"#]);
         cmd.args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#]);
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = crate::user::home() {
             cmd.current_dir(home);
         }
         let mut child = cmd.stderr(Stdio::null()).spawn().context("starting claude")?;
@@ -326,9 +327,10 @@ enum Open {
     Fork { from: String, at: Option<String> },
 }
 
-/// The session's `--mcp-config`: roll's MCP servers with their bearer tokens, in a file only this
-/// user can read (0600, in a 0700 directory of its own), because a command line is visible to
-/// every user on the machine (`ps`). Removed when the session closes or is dropped.
+/// The session's `--mcp-config`: roll's MCP servers with their bearer tokens, in a file only the
+/// user Claude Code runs as can read (0600, in a 0700 directory of its own; the agent user's on
+/// roll's sandboxes, written as it: `crate::user`), because a command line is visible to every
+/// user on the machine (`ps`). Removed when the session closes or is dropped.
 struct McpFile {
     dir: PathBuf,
     path: PathBuf,
@@ -339,15 +341,19 @@ impl McpFile {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let dir = std::env::temp_dir().join(format!("roll-claude-{:016x}", rand::random::<u64>()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let file = McpFile { path: dir.join("mcp.json"), dir };
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file.path)?;
-        f.write_all(config.to_string().as_bytes())?;
+        let text = config.to_string();
+        crate::user::as_agent(|| {
+            std::fs::DirBuilder::new().mode(0o700).create(&file.dir)?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file.path)?;
+            f.write_all(text.as_bytes())
+        })
+        .with_context(|| format!("writing {}", file.path.display()))?;
         Ok(file)
     }
 
     fn remove(&self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = crate::user::as_agent(|| std::fs::remove_dir_all(&self.dir));
     }
 }
 
@@ -501,6 +507,7 @@ impl Shared {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         // Its own process group, so closing the session also stops the MCP servers and shells it started.
         cmd.process_group(0);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().with_context(|| format!("starting {}", l.binary.display()))?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let stdin = child.stdin.take().context("claude stdin")?;

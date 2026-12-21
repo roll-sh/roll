@@ -172,7 +172,7 @@ async fn resumed() {
 pub async fn run(daemon: Arc<dyn Daemon>, cfg: LinkConfig, events: mpsc::UnboundedSender<LinkEvent>, shutdown: impl Future<Output = ()>) -> Result<(), LinkError> {
     tokio::pin!(shutdown);
     let (stop, stopping) = watch::channel(false);
-    let sandbox = std::env::var("IS_SANDBOX").as_deref() == Ok("1");
+    let sandbox = crate::user::env_var("IS_SANDBOX").as_deref() == Some("1");
     let mut backoff = BACKOFF_MIN;
     loop {
         let _ = events.send(LinkEvent::Connecting);
