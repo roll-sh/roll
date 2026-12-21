@@ -63,6 +63,17 @@ impl Best {
         }
     }
 
+    /// Compare a batch's winning string as borrowed bytes before allocating it.
+    fn add_batch(&mut self, b: &crate::storage::cols::ColBatch, c: usize, r: usize, ty: &crate::types::DataType) {
+        if let Some(col) = &b.cols[c]
+            && !col.nulls[r]
+            && !(matches!(col.data, crate::storage::cols::ColData::Bytes(_)) && self.changed_by(col.bytes(b, r)) == Some(false))
+            && let Ok(v) = col.value(b, r, ty)
+        {
+            self.add(&v);
+        }
+    }
+
     /// Whether the string of bytes `s`, read where it is stored, would change the best so
     /// far: what `replaces` says of its value, but false for a string the same as the best
     /// byte for byte (taking it changes nothing). None: the best isn't a string (the value
@@ -743,63 +754,11 @@ pub enum Seg {
     Rows(Vec<(Row, u8, bool)>),
 }
 
-/// One inner text column used as the group key of a hash join. The
-/// workers share these numbers, but each part assigns its own groups in
-/// probe order. A dictionary number alone never creates a group.
-pub(super) struct InnerGroups {
-    ids: Vec<u16>,
-    keys: Vec<Value>,
-}
-
-impl InnerGroups {
-    fn new(spec: &Spec, outer: usize, built: &super::pipe::Built) -> Option<Self> {
-        let [K::Col(c)] = spec.keys.as_slice() else { return None };
-        let col = c.checked_sub(outer)?;
-        // Only arguments available in the outer row and states that
-        // accept every value. Leave trimmed keys to the normal grouping.
-        if spec.trim != [false] || spec.words.is_some() || !spec.aggs.iter().all(|(a, _, st)| match (a, st) {
-            (None, Partial::Count(_)) => true,
-            (Some(K::Col(i)), Partial::Count(_) | Partial::Floats(_)) => *i < outer,
-            _ => false,
-        }) {
-            return None;
-        }
-        // Bound the shared table at 512 KiB of ids and 1,024 short
-        // values. Abandon high cardinality keys early.
-        let n = built.rows.len();
-        if n > 1 << 18 {
-            return None;
-        }
-        let mut ids = Vec::new();
-        let mut keys = Vec::new();
-        let mut map = super::fasthash::HashMap::default();
-        for i in 0..n {
-            let v = built.inner(i).get(col)?;
-            let text = match v {
-                Value::Null => None,
-                Value::Text(s) if s.len() <= 64 => Some(&**s),
-                _ => return None,
-            };
-            let id = *map.entry(text).or_insert_with(|| {
-                keys.push(v.clone());
-                (keys.len() - 1) as u16
-            });
-            if keys.len() > (n / 4).min(1024) {
-                return None;
-            }
-            ids.push(id);
-        }
-        Some(Self { ids, keys })
-    }
-}
-
 /// Aggregates a run of rows (a worker's chunk) into parts, handing rows it can't do over
 /// as rows.
 pub struct Partials<'a> {
     spec: &'a Spec,
     index: hashbrown::HashMap<Box<[Value]>, u32, super::fasthash::FastState>,
-    /// This part's group for each InnerGroups id, or u32::MAX until its first match.
-    inner_groups: Vec<u32>,
     /// The part's groups (`Groups::Values`), each aggregated row's group in order (when
     /// `Spec::seq`), the rows read and those aggregated.
     groups: Vec<(Vec<Value>, Vec<Partial>)>,
@@ -845,6 +804,8 @@ pub struct Partials<'a> {
     bkey: Vec<u8>,
     /// `batch_run`'s: groups by their key packed in a word (`packed_run`), and its scratch.
     pidx: hashbrown::HashMap<u64, u32, super::fasthash::FastState>,
+    /// Direct-mapped (integer key, group) cache for single-row groups in a batch.
+    int_groups: Vec<(i32, u32)>,
     run: RunScratch,
     /// `repeat`: a words spec whose rows' states are counts of no column but its keys' (or
     /// none), keyed by columns and constants alone, not read in the hash table's order
@@ -1023,7 +984,6 @@ impl<'a> Partials<'a> {
         Partials {
             spec,
             index: Default::default(),
-            inner_groups: Vec::new(),
             groups: Vec::new(),
             seq: Vec::new(),
             nread: 0,
@@ -1050,6 +1010,7 @@ impl<'a> Partials<'a> {
             bidx: Default::default(),
             bkey: Vec::new(),
             pidx: Default::default(),
+            int_groups: Vec::new(),
             run: Default::default(),
             repeatable: spec.words.as_ref().is_some_and(|l| l.states.iter().all(|s| matches!(s, WordState::Count)))
                 && !spec.seq
@@ -1191,49 +1152,6 @@ impl<'a> Partials<'a> {
     /// Rows read (the scan's: what its statistics count), aggregated or not.
     pub fn read(&mut self, n: u64) {
         self.nread += n;
-    }
-
-    /// As `row` for the joined rows described by `InnerGroups::new`.
-    /// A row the batch couldn't decode may already have made the group
-    /// through `row`, so resolve each id through the same index once.
-    pub(super) fn joined(
-        &mut self,
-        cache: &std::sync::OnceLock<Option<InnerGroups>>,
-        built: &super::pipe::Built,
-        inner: usize,
-        outer: &[Value],
-    ) -> bool {
-        // Wait for a match in a batch before walking the inner table.
-        let Some(dict) = cache.get_or_init(|| InnerGroups::new(self.spec, outer.len(), built)) else { return false };
-        if self.inner_groups.is_empty() {
-            self.inner_groups.resize(dict.keys.len(), u32::MAX);
-        }
-        let id = dict.ids[inner] as usize;
-        let mut g = self.inner_groups[id];
-        if g == u32::MAX {
-            let key = &dict.keys[id];
-            g = *self.index.entry(Box::new([key.clone()])).or_insert_with(|| {
-                let states = self.spec.aggs.iter().map(|(_, _, st)| st.clone()).collect();
-                self.groups.push((vec![key.clone()], states));
-                (self.groups.len() - 1) as u32
-            });
-            self.inner_groups[id] = g;
-        }
-        for (st, (arg, skip, _)) in self.groups[g as usize].1.iter_mut().zip(&self.spec.aggs) {
-            if let Some(K::Col(c)) = arg {
-                let v = &outer[*c];
-                if !*skip || !v.is_null() {
-                    st.add(v);
-                }
-            } else {
-                st.add(&Value::Null);
-            }
-        }
-        if self.spec.seq {
-            self.seq.push(g);
-        }
-        self.rows += 1;
-        true
     }
 
     /// A row that passed the filter: aggregated (true), or left for the serial path
@@ -1801,6 +1719,9 @@ impl<'a> Partials<'a> {
                 _ => return false,
             }
         }
+        if self.single_int_groups(plan, b, live, lanes) {
+            return true;
+        }
         // (2. Each row's group: an existing one's number, or a new one's, numbered after
         // the part's in the order their first rows come.)
         let base = self.groups() as u32;
@@ -1819,6 +1740,91 @@ impl<'a> Partials<'a> {
         run.touched.clear();
         self.run = run;
         ok
+    }
+
+    /// One integer key and at most one row per group in this batch.
+    /// The numeric lanes already hold each group's sum and each non-NULL
+    /// value is its group's best. No temporary sums or winner rows needed.
+    fn single_int_groups(
+        &mut self,
+        plan: &super::vector::AggPlan,
+        b: &crate::storage::cols::ColBatch,
+        live: &[u32],
+        lanes: &super::vector::Lanes,
+    ) -> bool {
+        use super::vector::{AggArg, LaneVals};
+        use crate::storage::cols::ColData;
+        let ([c], [crate::types::DataType::Int4]) = (plan.keys.as_slice(), plan.key_types.as_slice()) else { return false };
+        if self.spec.words.is_some() || live.len() < 16
+            || self.spec.aggs.iter().any(|(_, _, st)| matches!(st, Partial::AvgInt(..) | Partial::SumInt(_)))
+        {
+            return false;
+        }
+        let Some(col) = &b.cols[*c] else { return false };
+        let ColData::I32(keys) = &col.data else { return false };
+        // Prove distinctness before changing any state. A collision, a
+        // repeated key or a NULL leaves the entire batch to run_groups.
+        const SLOTS: usize = 2048;
+        let slot = |key: i32| key as usize & (SLOTS - 1);
+        let mut seen = [0u64; SLOTS / 64];
+        for &r in live {
+            let r = r as usize;
+            let k = slot(keys[r]);
+            let bit = 1u64 << (k % 64);
+            if col.nulls[r] || seen[k / 64] & bit != 0 {
+                return false;
+            }
+            seen[k / 64] |= bit;
+        }
+        self.int_groups.resize(SLOTS, (0, u32::MAX));
+        for (s, &r) in live.iter().enumerate() {
+            let r = r as usize;
+            let key = keys[r];
+            let cached = &mut self.int_groups[slot(key)];
+            // Across batches a slot may refer to a different key. The
+            // row path may also have made this group in the meantime.
+            if cached.0 != key || cached.1 == u32::MAX {
+                let g = self.index.entry(Box::new([Value::Int4(key)])).or_insert_with(|| {
+                    let states = self.spec.aggs.iter().map(|(_, _, st)| st.clone()).collect();
+                    self.groups.push((vec![Value::Int4(key)], states));
+                    (self.groups.len() - 1) as u32
+                });
+                *cached = (key, *g);
+            }
+            let g = cached.1;
+            for (i, (a, st)) in plan.args.iter().zip(&mut self.groups[g as usize].1).enumerate() {
+                match (a, st) {
+                    (AggArg::Star, Partial::Count(n)) => *n += 1,
+                    (AggArg::Count(c), Partial::Count(n)) => {
+                        *n += b.cols[*c].as_ref().is_some_and(|col| !col.nulls[r]) as i64;
+                    }
+                    (AggArg::Num(_), Partial::SumNum(sn)) => {
+                        let l = lanes.arg(i);
+                        if l.nulls.is_empty() || !l.nulls[s] {
+                            let x = match l.vals() {
+                                LaneVals::Narrow(v) => v[s] as i128,
+                                LaneVals::Wide(v) => v[s],
+                            };
+                            sn.add_wide(x, l.scale);
+                        }
+                    }
+                    (AggArg::Float(c), Partial::Floats(xs)) => {
+                        let col = b.cols[*c].as_ref().expect("a float column");
+                        let ColData::F64(v) = &col.data else { unreachable!("batch_run checked it") };
+                        if !col.nulls[r] {
+                            xs.push(v[r]);
+                        }
+                    }
+                    (AggArg::Best(c, ty), Partial::Best(bs)) => bs.add_batch(b, *c, r, ty),
+                    _ => unreachable!("batch_run checked each argument"),
+                }
+            }
+            if self.spec.seq {
+                self.seq.push(g);
+            }
+        }
+        self.rows += live.len();
+        true
     }
 
     /// `batch_run`'s groups into `run.gids` (false: a key it doesn't take; nothing
@@ -2195,15 +2201,8 @@ impl<'a> Partials<'a> {
                                 let (super::vector::AggArg::Best(c, ty), r) = (&plan.args[i], run.best[s * na + i]) else {
                                     unreachable!("a min / max's argument")
                                 };
-                                // The best text of this batch may still lose to an earlier
-                                // batch's. Compare its borrowed bytes before allocating it.
-                                if r != u32::MAX
-                                    && let Some(col) = &b.cols[*c]
-                                    && !(matches!(col.data, crate::storage::cols::ColData::Bytes(_))
-                                        && bs.changed_by(col.bytes(b, r as usize)) == Some(false))
-                                    && let Ok(v) = col.value(b, r as usize, ty)
-                                {
-                                    bs.add(&v);
+                                if r != u32::MAX {
+                                    bs.add_batch(b, *c, r as usize, ty);
                                 }
                             }
                         }
@@ -2299,9 +2298,9 @@ impl<'a> Partials<'a> {
             return None;
         }
         self.index.clear();
-        self.inner_groups.clear();
         self.bidx.clear();
         self.pidx.clear();
+        self.int_groups.clear();
         self.wtable.clear();
         let groups = match &self.spec.words {
             Some(l) => Groups::Words(l.clone(), std::mem::take(&mut self.words)),
