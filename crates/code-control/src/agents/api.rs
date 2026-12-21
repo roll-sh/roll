@@ -914,9 +914,8 @@ async fn command(
         Some(d) if lowering || outside_words => crate::bots::lower::turn_of(&code, &o.id, d)?,
         _ => None,
     };
-    // Off, into a bot turn's thread: nothing to lower, the turn holds it for good all the same.
-    if !lowering
-        && outside_words
+    // Into a bot turn's thread: the turn holds it for good, whatever lowering does below.
+    if outside_words
         && let Some(t) = &dest_turn
     {
         code.db.sql().write(|c| crate::bots::lower::mark(c, t))?;

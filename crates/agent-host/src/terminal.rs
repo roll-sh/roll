@@ -181,8 +181,8 @@ impl Pty {
         }
     }
 
-    /// The process group the terminal's child leads (it called setsid).
-    pub fn group(&self) -> i32 {
+    /// The session (and process group) the terminal's child leads (it called setsid).
+    pub fn session(&self) -> i32 {
         self.pid
     }
 

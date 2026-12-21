@@ -146,6 +146,36 @@ fn list(code: &Code, person: &str, kind: &str, pending: bool) -> Result<Vec<Valu
     )?)
 }
 
+/// The facts a bot's turn reads of its person ([`loads_facts`]). While full access is on, none that a
+/// turn learned while it held outside text, nor before full access last went on (what a turn read
+/// then wasn't all kept: `bots::lower::ENABLED`'s time, moved on when it goes on again): a turn
+/// that may run without asking never takes a stranger's words through a fact.
+fn facts_read(code: &Code, person: &str) -> Result<Vec<Value>> {
+    let all = list(code, person, "fact", false)?;
+    if !code.full_access_enabled() {
+        return Ok(all);
+    }
+    let sql = code.db.sql();
+    let since: i64 = sql.query_row("SELECT at FROM code_migrations WHERE name = ?", [super::lower::ENABLED], |r| r.get(0)).optional()?.unwrap_or(i64::MAX);
+    let mut kept = Vec::new();
+    for e in all {
+        let trusted = match e["source"]["turn"].as_str() {
+            // The person's own.
+            None if e["source"]["kind"] == "person" => true,
+            None => false,
+            Some(turn) => {
+                let clean = sql.query_row("SELECT COALESCE(untrusted, 0) = 0 FROM bot_turns WHERE id = ?", [turn], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false);
+                // `updated_at` is in seconds: one learned in the second it went on counts.
+                clean && e["updated_at"].as_i64().is_some_and(|at| at >= since / 1000)
+            }
+        };
+        if trusted {
+            kept.push(e);
+        }
+    }
+    Ok(kept)
+}
+
 /// A person's entries forgotten in the last week (theirs or a bot's), newest forget first, each with
 /// its `forgotten_at`: what `…/restore` brings back.
 fn forgotten(code: &Code, person: &str) -> Result<Vec<Value>> {
@@ -591,7 +621,7 @@ async fn bot_read(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         "preferences_off": !reads,
         "notes": if in_chat { Value::from(of("note")?) } else { Value::Null },
         "notes_off": !reads,
-        "facts": if facts { list(&code, &p, "fact", false)? } else { vec![] },
+        "facts": if facts { facts_read(&code, &p)? } else { vec![] },
         "facts_off": !facts,
     })))
 }
@@ -920,7 +950,7 @@ pub(crate) fn prompt_part(code: &Code, rights: &BotCaller, owner: &str, untruste
     let in_chat = rights.chat.is_some();
     let mut facts = 0;
     if loads_facts(&rights.bot, p, in_chat, untrusted) {
-        let lines: Vec<String> = list(code, p, "fact", false)?.iter().map(|e| format!("- {} ({})", e["text"].as_str().unwrap_or_default(), e["id"].as_str().unwrap_or_default())).collect();
+        let lines: Vec<String> = facts_read(code, p)?.iter().map(|e| format!("- {} ({})", e["text"].as_str().unwrap_or_default(), e["id"].as_str().unwrap_or_default())).collect();
         facts = lines.len();
         let known = match lines.is_empty() {
             true => "Nothing yet.".to_string(),

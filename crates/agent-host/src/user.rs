@@ -117,22 +117,10 @@ pub fn agent() -> Option<&'static Agent> {
     AGENT.get()
 }
 
-/// Now, in clock ticks since boot (what a process's start time in `/proc/<pid>/stat` counts).
-pub fn boot_ticks_now() -> u64 {
-    let secs: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
-    (secs * clock_ticks() as f64) as u64
-}
-
-fn clock_ticks() -> u64 {
-    // SAFETY: sysconf reads a constant of the system.
-    let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if t > 0 { t as u64 } else { 100 }
-}
-
-/// The processes of real user `uid` that started before `before` (clock ticks since boot), this
-/// process and the process groups in `keep` never among them. `/proc` that can't be read is an
-/// error (nothing can be said ended); a process that ended meanwhile is skipped.
-pub fn started_before(uid: u32, before: u64, keep: &[i32]) -> std::io::Result<Vec<i32>> {
+/// The processes of real user `uid` now, this process and the sessions in `keep` never among them
+/// (a person's terminal leads its own session; what's moved out of one with `setsid` isn't kept).
+/// `/proc` that can't be read is an error; a process that ended meanwhile is skipped.
+pub fn processes_of(uid: u32, keep: &[i32]) -> std::io::Result<Vec<i32>> {
     let me = std::process::id() as i32;
     // Gone meanwhile: nothing left of it to end.
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH);
@@ -156,38 +144,61 @@ pub fn started_before(uid: u32, before: u64, keep: &[i32]) -> std::io::Result<Ve
             Err(e) if gone(&e) => continue,
             Err(e) => return Err(e),
         };
-        // The fields after the command's `)`: the process group is the 3rd, the start time the 20th.
-        let fields: Vec<&str> = stat.rsplit_once(") ").map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
-        let (Some(group), Some(started)) = (fields.get(2).and_then(|g| g.parse::<i32>().ok()), fields.get(19).and_then(|s| s.parse::<u64>().ok())) else {
-            return Err(std::io::Error::other(format!("/proc/{pid}/stat can't be read")));
-        };
-        if started < before && !keep.contains(&group) {
+        // The fields after the command's `)`: the session is the 4th.
+        let session = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split_whitespace().nth(3)?.parse::<i32>().ok());
+        let Some(session) = session else { return Err(std::io::Error::other(format!("/proc/{pid}/stat can't be read"))) };
+        if !keep.contains(&session) {
             found.push(pid);
         }
     }
     Ok(found)
 }
 
-/// Ends every process of the agent user `uid` that started before `before` ([`started_before`],
-/// the process groups in `keep` left be): how many were sent SIGKILL. Any failure but a process
-/// that already ended is an error.
-pub fn kill_started_before(uid: u32, before: u64, keep: &[i32]) -> std::io::Result<usize> {
-    // SAFETY: a signal to a process of the agent user (CAP_KILL).
-    kill_each(started_before(uid, before, keep)?, |pid| if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) })
+/// Ends every process of the agent user `uid` but the sessions in `keep` ([`processes_of`]): each
+/// is stopped first, and the user's processes are read again until no new one appears (a watcher
+/// that forks again can't once it's stopped), then all are killed. How many. Any failure but a
+/// process that already ended is an error.
+pub fn freeze_and_kill(uid: u32, keep: &[i32]) -> std::io::Result<usize> {
+    let signal = |pid: i32, sig: libc::c_int| {
+        // SAFETY: a signal to a process of the agent user (CAP_KILL).
+        if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    freeze_then_kill(|| processes_of(uid, keep), signal)
 }
 
-/// `kill` on each of `pids`: how many it reached. One that already ended (ESRCH) is skipped; any
-/// other failure stops it, an error.
-fn kill_each(pids: Vec<i32>, kill: impl Fn(i32) -> std::io::Result<()>) -> std::io::Result<usize> {
-    let mut n = 0;
-    for pid in pids {
-        match kill(pid) {
-            Ok(()) => n += 1,
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(e) => return Err(std::io::Error::new(e.kind(), format!("ending process {pid}: {e}"))),
+/// How many times [`freeze_then_kill`] reads the processes again before it gives up (a process that
+/// keeps new ones coming faster than they're stopped).
+const FREEZE_ROUNDS: usize = 200;
+
+/// [`freeze_and_kill`] over `scan` and `signal`.
+fn freeze_then_kill(mut scan: impl FnMut() -> std::io::Result<Vec<i32>>, signal: impl Fn(i32, libc::c_int) -> std::io::Result<()>) -> std::io::Result<usize> {
+    let send = |pid: i32, sig| match signal(pid, sig) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("signalling process {pid}: {e}"))),
+    };
+    let mut stopped = std::collections::BTreeSet::new();
+    for _ in 0..FREEZE_ROUNDS {
+        let new: Vec<i32> = scan()?.into_iter().filter(|p| !stopped.contains(p)).collect();
+        if new.is_empty() {
+            let mut killed = 0;
+            for pid in stopped {
+                if send(pid, libc::SIGKILL)? {
+                    killed += 1;
+                }
+            }
+            return Ok(killed);
+        }
+        for pid in new {
+            send(pid, libc::SIGSTOP)?;
+            stopped.insert(pid);
         }
     }
-    Ok(n)
+    // Still new ones: end what's stopped, and say it didn't all end.
+    for pid in stopped {
+        let _ = send(pid, libc::SIGKILL);
+    }
+    Err(std::io::Error::other("the agent user's processes kept starting new ones"))
 }
 
 /// What this daemon's `hello` names ([`agent_proto::feature`]): every feature of this build,
@@ -1005,38 +1016,59 @@ mod tests {
 mod stray_tests {
     use std::os::unix::process::CommandExt;
 
-    /// A process of the user that started before a moment is found, and one after it isn't, nor
-    /// one in a process group left be (a person's terminal); only the children this test starts are
-    /// ended (the box's other processes are never touched).
+    /// A watcher that keeps forking (its children in its process group) doesn't outlive the
+    /// freeze: every one is stopped before any is killed. Only this test's own group is touched.
     #[test]
-    fn what_started_before_the_lowering_is_found_and_ended() {
-        let uid = unsafe { libc::getuid() };
-        let mut before = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let terminal = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let cut = super::boot_ticks_now() + 1;
-        std::thread::sleep(std::time::Duration::from_millis(1100 * 100 / super::clock_ticks().max(1)).max(std::time::Duration::from_millis(30)));
-        let after = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let found = super::started_before(uid, cut, &[terminal.id() as i32]).unwrap();
-        assert!(found.contains(&(before.id() as i32)), "the earlier one");
-        assert!(!found.contains(&(after.id() as i32)), "not the later one");
-        assert!(!found.contains(&(terminal.id() as i32)), "not a person's terminal");
-        // Ended as the lowering ends it (this one alone here).
-        assert_eq!(unsafe { libc::kill(before.id() as i32, libc::SIGKILL) }, 0);
-        assert!(!before.wait().unwrap().success());
-        for mut c in [after, terminal] {
-            c.kill().unwrap();
-            let _ = c.wait();
-        }
+    fn a_reforking_watcher_does_not_outlive_the_freeze() {
+        let watcher = std::process::Command::new("sh")
+            .args(["-c", "while :; do (sleep 30 &); sleep 0.01; done"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = watcher.id() as i32;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let in_group = || -> std::io::Result<Vec<i32>> {
+            let uid = unsafe { libc::getuid() };
+            Ok(super::processes_of(uid, &[])?
+                .into_iter()
+                .filter(|pid| {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    stat.rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<i32>().ok()) == Some(group)
+                })
+                .collect())
+        };
+        assert!(in_group().unwrap().len() > 1, "the watcher forked");
+        let signal = |pid: i32, sig| if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        assert!(super::freeze_then_kill(in_group, signal).unwrap() > 1);
+        let mut watcher = watcher;
+        let _ = watcher.wait();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let left: Vec<i32> = in_group().unwrap().into_iter().filter(|pid| !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z ")).collect();
+        assert!(left.is_empty(), "outlived the freeze: {left:?}");
     }
 
-    /// A process that ended meanwhile is no failure; any other failure to end one is, so the
-    /// lowering doesn't answer Ok.
+    /// A person's terminal leads its own session: left be.
     #[test]
-    fn a_kill_that_fails_is_an_error() {
+    fn a_persons_terminal_session_is_left_be() {
+        let terminal = std::process::Command::new("setsid").args(["sleep", "30"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pid = terminal.id() as i32;
+        let uid = unsafe { libc::getuid() };
+        assert!(super::processes_of(uid, &[]).unwrap().contains(&pid));
+        assert!(!super::processes_of(uid, &[pid]).unwrap().contains(&pid), "its session is kept");
+        let mut terminal = terminal;
+        terminal.kill().unwrap();
+        let _ = terminal.wait();
+    }
+
+    /// A process that ended meanwhile is no failure; any other failure to stop or end one is, so
+    /// the lowering doesn't answer Ok.
+    #[test]
+    fn a_signal_that_fails_is_an_error() {
         let err = |n| Err(std::io::Error::from_raw_os_error(n));
-        assert_eq!(super::kill_each(vec![1, 2, 3], |pid| if pid == 2 { err(libc::ESRCH) } else { Ok(()) }).unwrap(), 2);
-        assert!(super::kill_each(vec![1, 2], |pid| if pid == 2 { err(libc::EPERM) } else { Ok(()) }).is_err());
+        let mut scans = vec![vec![], vec![1, 2, 3]];
+        assert_eq!(super::freeze_then_kill(|| Ok(scans.pop().unwrap_or_default()), |pid, _| if pid == 2 { err(libc::ESRCH) } else { Ok(()) }).unwrap(), 2);
+        let mut scans = vec![vec![], vec![1, 2]];
+        assert!(super::freeze_then_kill(|| Ok(scans.pop().unwrap_or_default()), |pid, _| if pid == 2 { err(libc::EPERM) } else { Ok(()) }).is_err());
     }
 }

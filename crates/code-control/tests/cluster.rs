@@ -1585,8 +1585,9 @@ async fn a_bots_lowering_reaches_its_daemon_from_any_node() {
 
 /// Full access off at boot (a restart, a rollback) with a turn that may still run threads in it
 /// (`full_on`, not lowered): roll's barrier runs for it all the same, and the boot sends its daemon
-/// `bot.lower` once; its Ok lowers every turn on that sandbox (they run as its one agent user), so
-/// nothing more is sent, nothing is left to guard and every path is as it was.
+/// `bot.lower` once; its Ok marks every other turn on that sandbox for good (they run as its one agent
+/// user) but records it lowered only once its own `bot.lower` is answered (its `bot.start` may still
+/// have been on its way); then nothing is left to guard and every path is as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     use futures::SinkExt;
@@ -1610,13 +1611,19 @@ async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     }
     assert!(code.lowers_turns(), "a turn that may run in full access is guarded, whatever the switch");
     code.start_bot_guards();
-    match agent_recv(&mut ws).await {
-        Ok(agent_proto::RelayFrame::Command { id, command, .. }) => {
-            assert!(matches!(*command, agent_proto::Command::BotLower { ref turn } if turn == "btn_1"), "{command:?}");
-            let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
-            ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
+    let row = |turn: &str| code.db.sql().query_row("SELECT lowered_at IS NOT NULL, COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [turn], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))).unwrap();
+    for want in ["btn_1", "btn_2"] {
+        match agent_recv(&mut ws).await {
+            Ok(agent_proto::RelayFrame::Command { id, command, .. }) => {
+                assert!(matches!(*command, agent_proto::Command::BotLower { ref turn } if turn == want), "{command:?}");
+                if want == "btn_2" {
+                    assert_eq!(row("btn_2"), (false, 1), "marked by its sandbox's lowering, not recorded lowered before its own");
+                }
+                let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
+                ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
     until("lowered", Duration::from_secs(10), || {
         code.db.sql().query_row("SELECT COUNT(*) = 2 FROM bot_turns WHERE lowered_at IS NOT NULL", (), |r| r.get::<_, bool>(0)).unwrap()
@@ -1625,6 +1632,6 @@ async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     assert!(!code.lowers_turns(), "lowered: nothing left to guard");
     let untrusted: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE untrusted = 1", (), |r| r.get(0)).unwrap();
     assert_eq!(untrusted, 2, "both hold outside text for good");
-    // One lowering for the sandbox: nothing more reaches its daemon.
-    assert!(tokio::time::timeout(Duration::from_millis(500), agent_recv(&mut ws)).await.is_err(), "a second bot.lower");
+    // Nothing more reaches its daemon.
+    assert!(tokio::time::timeout(Duration::from_millis(500), agent_recv(&mut ws)).await.is_err(), "a third bot.lower");
 }

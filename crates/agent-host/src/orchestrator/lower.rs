@@ -72,11 +72,12 @@ impl Host {
     /// runs in `auto_edit` at most before this answers Ok, a running one in its live session.
     ///
     /// Where agents run as a user of their own (a bot's own sandbox), trust is the sandbox's: every
-    /// turn of it runs as that one user, so one turn's lowering lowers every bot turn here with it,
-    /// and then ends whatever of the agent user's started before (a watcher left behind with setsid
-    /// or nohup, a subagent of a session), people's terminals left be; the sessions it restarts
-    /// start after. A repeat that finds nothing left raised ends nothing. A process it can't end,
-    /// or `/proc` it can't read, is an error: no Ok.
+    /// turn of it runs as that one user, so one turn's lowering lowers every bot turn here with it.
+    /// When a thread of them ran above `auto_edit`, every process of the agent user is first stopped
+    /// and then ended (a watcher left behind with setsid or nohup, a subagent of a session, the
+    /// sessions themselves), people's terminals' sessions left be, and then each session starts
+    /// again under `auto_edit`, its run going on. A repeat that finds nothing above `auto_edit`
+    /// ends nothing. A process it can't end, or `/proc` it can't read, is an error: no Ok.
     pub(crate) async fn bot_lower(&self, turn: &str) -> Res<Reply> {
         if turn.is_empty() {
             return Err(Fail::Invalid("bot.lower needs a turn".into()));
@@ -95,16 +96,19 @@ impl Host {
         if wide {
             turns.extend(threads.iter().filter_map(|(_, t, _)| t.clone()));
         }
-        // Raised: a turn not lowered yet, or a thread of one above auto_edit.
-        let raised = turns.iter().any(|t| !self.store.setting::<bool>(&key(t)).is_ok_and(|v| v.unwrap_or(false)))
-            || threads.iter().any(|(_, t, up)| *up && t.as_ref().is_some_and(|t| turns.contains(t)));
+        // Raised: a thread of these turns above auto_edit (what ran there ran without asking).
+        let raised = threads.iter().any(|(_, t, up)| *up && t.as_ref().is_some_and(|t| turns.contains(t)));
         for t in &turns {
             self.store.put_setting(&key(t), &true)?;
         }
-        let since = agent.map(|_| crate::user::boot_ticks_now());
-        // Every live session of these turns starts again after `since` (a sandbox-wide lowering
-        // that ends what's older), so the ending spares them.
+        // Sandbox-wide: nothing of the agent user's goes on (stopped, then ended, before any session
+        // starts again), and every live session of these turns starts again below.
         let restart = raised && wide;
+        if restart && let Some(agent) = agent {
+            let ended = crate::user::freeze_and_kill(agent.uid, &self.terminal_sessions())
+                .map_err(|e| Fail::Provider(format!("what the agent user ran couldn't all be ended: {e}")))?;
+            tracing::info!(turn, turns = turns.len(), ended, "ended what the agent user ran before the lowering");
+        }
         let mut todo: Vec<ThreadId> = threads.into_iter().filter(|(_, t, _)| t.as_ref().is_some_and(|t| turns.contains(t))).map(|(id, _, _)| id).collect();
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = todo.pop() {
@@ -122,13 +126,6 @@ impl Host {
             }
             drop(rt);
             todo.extend(self.children_of(&id)?.into_iter().map(|c| c.id));
-        }
-        if raised && let (Some(before), Some(agent)) = (since, agent) {
-            let killed = crate::user::kill_started_before(agent.uid, before, &self.terminal_groups())
-                .map_err(|e| Fail::Provider(format!("what the agent user ran before the lowering couldn't all be ended: {e}")))?;
-            if killed > 0 {
-                tracing::info!(turn, turns = turns.len(), killed, "ended what the agent user ran before the lowering");
-            }
         }
         Ok(Reply::Ok)
     }

@@ -124,11 +124,11 @@ fn find(code: &Code, holder: &Holder) -> crate::Result<Found> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        // A turn that may run in full_access and is about to be lowered holds outside text for
-        // good from here (never full_access again, after the mark's hour too). Any other turn is
-        // marked by what its answers bring (the flow guard's marks, a platform grant's, words and
-        // answers from marked senders), not by the route: a turn's own profile write is a route.
-        if let Some((Some(_), false, _)) = &row {
+        // Served past roll's own words: the turn holds outside text for good from here (never
+        // full_access again, after the mark's hour too), whether or not it runs in it now. The
+        // routes whose answers are roll's own words (a personal bot's profile of its person among
+        // them) never come here (`SERVES_ROLLS_OWN`).
+        if row.is_some() {
             mark(c, &turn)?;
         }
         Ok(row)
@@ -177,26 +177,31 @@ pub(crate) async fn lower_here(code: &Code, machine: &str, turn: &str) -> bool {
 /// What the chat of another turn on the same sandbox says ([`lowered`]).
 pub(crate) const SANDBOX_RECEIPT: &str = "another turn on its sandbox read outside text: commands ask from now on";
 
-/// The daemon lowered the turn, and with it every turn on its sandbox (they all run as its one
-/// agent user, `bot.lower` on a two-user daemon): roll asks no more for any of them, they hold
-/// outside text for good, and each chat says so once. Their sessions, for the chats to show it.
+/// The daemon lowered the turn: roll asks no more for it, and its chat says so once. Every other
+/// turn on its sandbox (they all run as its one agent user, and the daemon lowered the ones it
+/// knows) holds outside text for good from here, its chat saying so once; it's recorded lowered
+/// only once its own `bot.lower` is answered (the barrier sends one, as for any turn: the daemon
+/// may not have had a turn whose `bot.start` was still on its way). Their sessions, for the chats.
 fn lowered(code: &Code, turn: &str) -> crate::Result<Vec<String>> {
     Ok(code.db.sql().write(|c| -> code_sql::Result<Vec<String>> {
+        let said_before = |c: &Conn<'_>, t: &str| c.query_row("SELECT 1 FROM bot_actions WHERE turn_id = ? AND kind = ?", params![t, KIND], |_| Ok(())).optional().map(|o| o.is_some());
         let mut said = Vec::new();
         if c.execute("UPDATE bot_turns SET lowered_at = ? WHERE id = ? AND lowered_at IS NULL", params![now_ms(), turn])? > 0
+            && !said_before(c, turn)?
             && let Some(s) = note(c, turn, KIND, RECEIPT)?
         {
             said.push(s);
         }
         let others: Vec<String> = c.query(
-            "SELECT id FROM bot_turns WHERE full_on = (SELECT full_on FROM bot_turns WHERE id = ?1) AND id <> ?1 AND lowered_at IS NULL",
+            "SELECT id FROM bot_turns WHERE full_on = (SELECT full_on FROM bot_turns WHERE id = ?1) AND id <> ?1 AND lowered_at IS NULL AND COALESCE(untrusted, 0) = 0",
             [turn],
             |r| r.get(0),
         )?;
         for t in others {
             mark(c, &t)?;
-            c.execute("UPDATE bot_turns SET lowered_at = ? WHERE id = ? AND lowered_at IS NULL", params![now_ms(), t])?;
-            if let Some(s) = note(c, &t, KIND, SANDBOX_RECEIPT)? {
+            if !said_before(c, &t)?
+                && let Some(s) = note(c, &t, KIND, SANDBOX_RECEIPT)?
+            {
                 said.push(s);
             }
         }

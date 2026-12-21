@@ -1476,7 +1476,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // A home that can't take it (`no_full`) never gets it.
     // A thread a lowered turn ran stays lowered on its daemon, whatever this says.
     // Only on a provider whose own web tools its daemon turns off (`ProviderId::turns_web_off`).
-    let full_access = !no_full && agent_proto::ProviderId(bot.provider.clone()).turns_web_off() && crate::agents::policy::full_access(code, &caller, Some(&token), &m).map_err(retry)?;
+    let full_access = !no_full && agent_proto::ProviderId(bot.provider.clone()).turns_web_off() && crate::agents::policy::may_start_full(code, &caller, Some(&token), &m).map_err(retry)?;
     if full_access {
         // Before the thread can run so: outside text it reads waits for `bot.lower` (`bots::lower`).
         super::lower::may_run_full(code, &t.id, &m.id).map_err(retry)?;

@@ -141,7 +141,11 @@ MCP) is [http-api.md](http-api.md). This file is the design: what is decided, an
    (Docker insists on one: use your handle); the password is one of:
    - a roll token: a scoped token (`rlt_…`), an OAuth access token (`rlo_…`), a person's own token
      (an `rlt_` with a user) or a workload's (CI's OIDC exchange);
-   - a roll code owner token (`rlc_…`), including an agent's (`agent:<name>`);
+   - a roll code owner token (`rlc_…`); an agent's (`agent:<name>`, a bot's, its turns' too) only
+     while bots' full access is off (rolld's `ROLL_BOTS_FULL_ACCESS`): a registry login carries
+     neither the bot's rights nor its turn's lowering. **Changed** (2026-12, #3120, full access on by
+     default): a bot's token no longer logs in to the registry (`401`); give it a scoped token
+     (`rlt_…`) instead;
    - the operator's token.
    rolld's gate takes grant tokens from `Basic` already (`roll_auth::grant_credential`): it decides
    the request with roll-access (the row for `/v2/token`) and puts `roll_auth::Grant` (and

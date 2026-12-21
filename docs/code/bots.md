@@ -2662,8 +2662,9 @@ it's off. What follows is what holds when it's on:
   (`bot_turns.untrusted`), with full access on or off and whether or not the turn may run in it:
   roll's MCP server's grant mark writes it before the answer goes out, roll code's flow guard with
   the token's hour-long mark, a message handed in by a sender that read outside text (a new turn's
-  start, a steer), and words or an answer from one into the turn's threads. The barrier's own
-  deny-by-route marks only a turn it lowers (a turn's own profile write is a route too). So a later command can't raise a thread of it
+  start, a steer), and words or an answer from one into the turn's threads. With full access on, the
+  barrier marks every turn it serves past roll's own words, by route, whether or not it may run in
+  full access (a personal bot's profile of its person is roll's own words: `SERVES_ROLLS_OWN`). So a later command can't raise a thread of it
   (`bots::lower::may_raise`), whatever raced the barrier. The first time a node starts with full
   access on (`code_migrations`: `bots_full_access_on`), every turn that had started is marked, so a
   chat from before goes on asking before commands; its next turn says so once
@@ -2690,14 +2691,19 @@ it's off. What follows is what holds when it's on:
   compares is the live session's mode, never the stored one, so a replay checks again.
 - **Trust is the sandbox's.** On a two-user daemon every turn of the bot runs as the one agent
   user, so a file one turn wrote is a file another may run. One turn's `bot.lower` lowers every bot
-  turn there together, and roll records them all lowered and holding outside text, each chat
-  saying so once ("another turn on its sandbox read outside text: commands ask from now on").
-  Every live session of them starts again, and then every process of the agent's user that
-  started before the lowering began ends (`user::kill_started_before`: a `setsid` or `nohup`
-  watcher, a subagent), people's terminals left be; so nothing a turn started in full access
-  outlives it. A person's own thread running on the bot's sandbox then ends too. A repeat that
-  finds nothing raised (every turn lowered, no thread above `auto_edit`) ends nothing. A process
-  it can't end (anything but one that already ended) or `/proc` it can't read is an error: no Ok.
+  turn the daemon knows there together; roll marks every other turn on the sandbox as holding
+  outside text for good, each chat saying so once ("another turn on its sandbox read outside text:
+  commands ask from now on"), and records one lowered only once its own `bot.lower` is answered
+  (the barrier sends one as for any turn: a turn whose `bot.start` was on its way wasn't among
+  those the daemon knew). When a thread of them ran above `auto_edit`, every process of the
+  agent's user is stopped, the list read again until no new one appears (a watcher that forks
+  again can't once stopped), and then all are killed (`user::freeze_and_kill`: a `setsid` or
+  `nohup` watcher, a subagent, the sessions themselves), people's terminals' sessions left be
+  (by session: what a person moves out of their terminal with `setsid` is killed too); then each
+  session starts again under `auto_edit`, its run going on. So nothing a turn started in full
+  access outlives it. A person's own thread running on the bot's sandbox then ends too. A repeat
+  that finds no thread above `auto_edit` ends nothing. A process it can't stop or end (anything
+  but one that already ended) or `/proc` it can't read is an error: no Ok.
   Accepted: an untrusted turn of the bot, asking before commands, can still write files there that
   a trusted turn later runs without asking (each bot session's `TMPDIR` is a folder of its thread's
   own under the agent's home, so nothing is handed over through a shared `/tmp` by default); a
@@ -2720,6 +2726,12 @@ it's off. What follows is what holds when it's on:
   thread, and by the daemon for every session it starts); any other stays at `auto_edit`. Outside text the agent reads in a
   shell (`curl`, `gh`) sets no mark, so nothing lowers the turn: that stays a limit of
   `full_access` on its own sandbox, and why only a turn whose words are its person's gets it.
+- **Only a turn that started in it.** A command gets `full_access` only for a turn whose dispatch
+  wrote `bot_turns.full_on` for that machine (`agents::policy::full_access`; the dispatch decides
+  with `may_start_full`): a turn that started at `auto_edit` (an ACP bot's, one dispatched with
+  full access off) never gains it later through `thread.create` or `thread.configure`.
+- **Facts.** While full access is on, a turn reads none of its person's facts (§7.9) that a turn
+  learned while it held outside text, or before full access last went on (`profile::facts_read`).
 - roll decides it from its own records, never from what a daemon says
   (`agents::policy::full_access`: `bots::trusted_turn`, `mcp_flow::untrusted_now` and
   `bots::own_sandbox`, the one place the relay's commands route and the turn's `bot.start` both
