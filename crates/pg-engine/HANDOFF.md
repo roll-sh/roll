@@ -46883,6 +46883,19 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Preserve estimated heap positions across prepared ALTER** (cand/a364-11, 2026-12-21).
+A completed rewrite used to replace the old layout before commit. Other
+commits and shutdown could then store that layout under the old relfilenode.
+On c69f77b2ca, ROLLBACK PREPARED after reopen returned (1605158517,48479)
+for row 165. PostgreSQL 18.6 preserved (0,165), xmin and the integer value.
+Move the prior estimate and btree summaries to transaction undo before the
+swap. Only the writer can flush its replacement, as part of COMMIT or into
+PREPARE's existing write set. Restore on abort before releasing table locks.
+No format change. Covers ALTER rewrites of estimated heaps only.
+Disabling the guard for unrelated commits reproduced the same wrong ctid.
+All targets, 67 big_tables and 5 twophase in verify and verify-checked,
+and all 3 plain golden tests passed. No performance claim.
+
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep
 their keys. Reuse short tuple lengths only after checking tags, text lengths
@@ -46896,19 +46909,6 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
-
-**Expose TOAST chunk ids beyond the heap model** (cand/a364-12, 2026-12-21).
-On demand, apply PostgreSQL's row layout and identify each external value
-by its stored pointer, or by heap, row, column and value when inline here.
-Direct pg_toast reads use the same ids. Track direct column arguments on
-the first query after reopen. PostgreSQL 18.6 gave 7 text and 4 bytea chunks,
-preserved the id on an unrelated update, and replaced it at ALTER TYPE.
-The base returned NULL. The first draft lost both ids on reopen.
-The ids are synthetic. Resolving a 32-bit collision takes a per-table map
-of requested identities and can depend on read order after reopening.
-Existing value tracking covers recent text, JSON and bytea below 1 MiB.
-Direct pg_toast reads materialize the result and still simulate compressed
-payloads. No storage format change or performance claim.
 
 **Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
 Keep row ids and stored bytes together while the sizing model delays TIDs.
