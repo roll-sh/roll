@@ -180,6 +180,9 @@ impl code_control::Platform for BotPlatform {
         }
     }
 
+    fn known_service(&self, name: &str) -> bool {
+        roll_mcp::gateway::personal::KNOWN.iter().any(|(id, ..)| *id == name)
+    }
     fn connected(&self, account: &str, name: &str) -> bool {
         self.access.connected_for_bots(account).is_ok_and(|ups| ups.iter().any(|u| u.name == name))
     }

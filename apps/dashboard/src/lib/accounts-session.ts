@@ -100,6 +100,12 @@ export function refreshSession(): Promise<void> {
   return loading;
 }
 
+/** The signed-in person's handle (their own roll code owner), once the session has answered; null when nobody is. */
+export async function signedInHandle(): Promise<string | null> {
+  if (state.status === "loading") await refreshSession();
+  return state.status === "signed_in" ? (state.user.handle ?? null) : null;
+}
+
 // A write waits for the session's first answer (its CSRF token), asking it if nothing has yet.
 setSessionLoader(() => (state.status === "loading" ? refreshSession() : Promise.resolve()));
 

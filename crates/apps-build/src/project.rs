@@ -20,6 +20,19 @@ fn ensure(ok: bool, m: impl FnOnce() -> String) -> Result<(), ProjectError> {
     if ok { Ok(()) } else { Err(ProjectError(m())) }
 }
 
+// What a file wrote is the repo's text: an error says where and what rule (roll's words), never
+// the value it found (an agent reads errors too; docs/mcp.md "Customer data is data").
+
+/// Where a parser stopped in `text`: its line, when it says (` (line 3)`).
+pub fn line_of(text: &str, at: Option<usize>) -> String {
+    at.filter(|a| *a <= text.len()).map(|a| format!(" (line {})", text[..a].matches('\n').count() + 1)).unwrap_or_default()
+}
+
+/// An entry of a table by its place in name order: "app 2" of `[apps]`.
+pub(crate) fn nth(kind: &str, i: usize) -> String {
+    format!("{kind} {} (in name order)", i + 1)
+}
+
 /// A root roll.toml's project: the services (`[apps.<name>]`) and databases
 /// (`[databases.<name>]`) it declares (Render's Blueprints). Each app's own settings stay in
 /// its root's roll.toml `[app]`.
@@ -159,49 +172,52 @@ pub fn valid_name(n: &str) -> bool {
 
 /// The `[apps]` and `[databases]` of `text` (the rest of roll.toml is other things'), checked.
 pub fn parse_project(text: &str) -> Result<ProjectFile, ProjectError> {
-    let v: toml::Table = toml::from_str(text).map_err(|e| err(format!("roll.toml isn't TOML: {e}")))?;
+    let v: toml::Table = toml::from_str(text).map_err(|e| err(format!("roll.toml isn't TOML{}", line_of(text, e.span().map(|s| s.start)))))?;
     let mut t = toml::Table::new();
     for k in ["apps", "databases"] {
         if let Some(x) = v.get(k) {
             t.insert(k.into(), x.clone());
         }
     }
-    let f: ProjectFile = toml::Value::Table(t).try_into().map_err(|e| err(format!("roll.toml's [apps] or [databases]: {e}")))?;
+    let f: ProjectFile = toml::Value::Table(t).try_into().map_err(|_| err("roll.toml's [apps] or [databases] has a setting roll doesn't take, or one of the wrong type"))?;
     ensure(!f.apps.is_empty(), || "roll.toml declares no [apps.<name>]".to_string())?;
-    for (n, d) in &f.databases {
-        ensure(valid_name(n), || format!("database {n:?}: a name is a-z, 0-9 and -, at most 32"))?;
-        ensure(DB_KINDS.contains(&d.kind.as_str()), || format!("database {n}: kind is {}", DB_KINDS.join(", ")))?;
-        ensure(!f.apps.contains_key(n), || format!("{n} is both a database and an app: a link would name either"))?;
+    let app_at = |name: &str| f.apps.keys().position(|k| k == name).unwrap_or(0);
+    for (i, (n, d)) in f.databases.iter().enumerate() {
+        let db = nth("database", i);
+        ensure(valid_name(n), || format!("{db}: a name is a-z, 0-9 and -, at most 32"))?;
+        ensure(DB_KINDS.contains(&d.kind.as_str()), || format!("{db}: kind is {}", DB_KINDS.join(", ")))?;
+        ensure(!f.apps.contains_key(n), || format!("{db} has an app's name too: a link would name either"))?;
     }
-    for (n, a) in &f.apps {
-        ensure(valid_name(n), || format!("app {n:?}: a name is a-z, 0-9 and -, at most 32"))?;
+    for (i, (n, a)) in f.apps.iter().enumerate() {
+        let app = nth("app", i);
+        ensure(valid_name(n), || format!("{app}: a name is a-z, 0-9 and -, at most 32"))?;
         if let Some(r) = &a.root {
-            ensure(!r.starts_with('/') && !r.split('/').any(|c| c == ".."), || format!("app {n}: root is a directory inside this one (or the repo)"))?;
+            ensure(!r.starts_with('/') && !r.split('/').any(|c| c == ".."), || format!("{app}: root is a directory inside this one (or the repo)"))?;
         }
         if let Some(t) = &a.template {
-            ensure(crate::templates::TEMPLATES.contains(&t.as_str()), || format!("app {n}: template is {}", crate::templates::TEMPLATES.join(", ")))?;
-            ensure([a.root.is_some(), a.image.is_some(), a.repo.is_some(), a.git.is_some(), a.build.is_some()].iter().all(|x| !x), || format!("app {n}: a template is its own source: no root, image, repo, git or build"))?;
+            ensure(crate::templates::TEMPLATES.contains(&t.as_str()), || format!("{app}: template is {}", crate::templates::TEMPLATES.join(", ")))?;
+            ensure([a.root.is_some(), a.image.is_some(), a.repo.is_some(), a.git.is_some(), a.build.is_some()].iter().all(|x| !x), || format!("{app}: a template is its own source: no root, image, repo, git or build"))?;
         }
         let sources = [a.image.is_some(), a.repo.is_some(), a.git.is_some()].into_iter().filter(|s| *s).count();
         if a.template.is_none() && !(sources == 1 && !(a.image.is_some() && a.root.is_some()) || sources == 0 && a.root.is_some()) {
-            return Err(err(format!("app {n}: give one of root (a directory to upload), image, repo, git (with root inside it) or template")));
+            return Err(err(format!("{app}: give one of root (a directory to upload), image, repo, git (with root inside it) or template")));
         }
-        ensure(a.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("app {n}: branch is for a repo or git"))?;
-        ensure(a.kind.as_deref().is_none_or(|k| ["web", "worker", "cron"].contains(&k)), || format!("app {n}: type is web, worker or cron"))?;
-        let bad = a.build.iter().flat_map(|b| b.keys()).find(|k| !BUILD_KEYS.contains(&k.as_str())).cloned();
-        ensure(bad.is_none(), || format!("app {n}: build.{} isn't a file's build setting ({})", bad.clone().unwrap_or_default(), BUILD_KEYS.join(", ")))?;
-        ensure(a.build.is_none() || a.image.is_none(), || format!("app {n}: an image is already built: build is for a root, repo or git"))?;
+        ensure(a.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("{app}: branch is for a repo or git"))?;
+        ensure(a.kind.as_deref().is_none_or(|k| ["web", "worker", "cron"].contains(&k)), || format!("{app}: type is web, worker or cron"))?;
+        let bad = a.build.iter().flat_map(|b| b.keys()).any(|k| !BUILD_KEYS.contains(&k.as_str()));
+        ensure(!bad, || format!("{app}: build takes only a file's build settings ({})", BUILD_KEYS.join(", ")))?;
+        ensure(a.build.is_none() || a.image.is_none(), || format!("{app}: an image is already built: build is for a root, repo or git"))?;
         // A database, or another app (Render's `fromService`: its private and public URLs).
         for l in &a.links {
-            ensure(l != n, || format!("app {n} links itself"))?;
-            ensure(f.databases.contains_key(l) || f.apps.contains_key(l), || format!("app {n} links {l}, which isn't in [databases] or [apps]"))?;
+            ensure(l != n, || format!("{app} links itself"))?;
+            ensure(f.databases.contains_key(l) || f.apps.contains_key(l), || format!("{app} links something that isn't in [databases] or [apps]"))?;
         }
         // Another app it goes live after: never itself, never round to itself through the file's.
         if let Some(l) = release_after(a) {
-            ensure(l != n, || format!("app {n}: run.release_after names itself"))?;
+            ensure(l != n, || format!("{app}: run.release_after names itself"))?;
             let mut chain = vec![n.as_str(), l];
             while let Some(next) = f.apps.get(*chain.last().expect("a leader")).and_then(release_after) {
-                ensure(next != n, || format!("app {n}: run.release_after makes a cycle ({} after {n})", chain.join(" after ")))?;
+                ensure(next != n, || format!("{app}: run.release_after makes a cycle (through {})", chain[1..].iter().map(|c| nth("app", app_at(c))).collect::<Vec<_>>().join(", ")))?;
                 if chain.contains(&next) {
                     break;
                 }
@@ -209,14 +225,14 @@ pub fn parse_project(text: &str) -> Result<ProjectFile, ProjectError> {
             }
         }
         for (e, env) in &a.environments {
-            ensure(valid_name(e) && e != "production", || format!("app {n}: environment {e:?} is a-z, 0-9 and - (production is the app's own settings)"))?;
-            ensure(env.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("app {n}: {e}'s branch is for a repo or git"))?;
+            ensure(valid_name(e) && e != "production", || format!("{app}: an environment's name is a-z, 0-9 and - (production is the app's own settings)"))?;
+            ensure(env.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("{app}: an environment's branch is for a repo or git"))?;
         }
-        for (k, v) in &a.variables {
+        for v in a.variables.values() {
             match v {
                 VarSpec::Value(_) => {}
-                VarSpec::Generate(g) => ensure(g.generate == "secret", || format!("app {n}: {k}'s generate is \"secret\""))?,
-                VarSpec::Ask(q) => ensure(!q.ask.trim().is_empty() && q.ask.len() <= 200 && q.default.as_ref().is_none_or(|d| d.len() <= 2000), || format!("app {n}: {k}'s ask is what to ask, at most 200 characters"))?,
+                VarSpec::Generate(g) => ensure(g.generate == "secret", || format!("{app}: a variable's generate is \"secret\""))?,
+                VarSpec::Ask(q) => ensure(!q.ask.trim().is_empty() && q.ask.len() <= 200 && q.default.as_ref().is_none_or(|d| d.len() <= 2000), || format!("{app}: a variable's ask is what to ask, at most 200 characters"))?,
             }
         }
     }
@@ -394,7 +410,13 @@ pub(crate) fn count_nodes(text: &str) -> Result<(), ProjectError> {
         }
     }
     let n = Cell::new(0);
-    Count(&n).deserialize(serde_yaml_ng::Deserializer::from_str(text)).map_err(|e| err(format!("the Compose file isn't one roll reads: {e}")))
+    Count(&n).deserialize(serde_yaml_ng::Deserializer::from_str(text)).map_err(|e| {
+        // Past the budget: roll's own words. Anything else the parser said can quote the file.
+        if n.get() > COMPOSE_NODES {
+            return err(format!("the Compose file expands past {COMPOSE_NODES} nodes (YAML aliases)"));
+        }
+        err(format!("the Compose file isn't YAML{}", e.location().map(|l| format!(" (line {})", l.line())).unwrap_or_default()))
+    })
 }
 
 /// A Compose file as roll.toml text: image and build services as `[apps.<name>]`, Postgres and
@@ -406,9 +428,9 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
     // Aliases expand as the file is read (a "billion laughs" file of a few KB is gigabytes): its
     // nodes are counted first, stopping at the budget, before any value is built.
     count_nodes(text)?;
-    let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|e| err(format!("the Compose file isn't YAML: {e}")))?;
+    let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|e| err(format!("the Compose file isn't YAML{}", e.location().map(|l| format!(" (line {})", l.line())).unwrap_or_default())))?;
     // `<<: *defaults`, as Compose files share settings.
-    v.apply_merge().map_err(|e| err(format!("the Compose file's merge keys: {e}")))?;
+    v.apply_merge().map_err(|_| err("the Compose file's merge keys (`<<:`) don't merge"))?;
     let services = v.get("services").and_then(|s| s.as_mapping()).ok_or_else(|| err("the Compose file has no services"))?;
     let str_of = |v: &serde_yaml_ng::Value| -> Option<String> {
         match v {
@@ -432,19 +454,23 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
             None
         }
     };
-    let name_of = |k: &str| -> Result<String, ProjectError> {
+    // A service is named by its place in the file (its name is the file's text, never in an error).
+    let nth = |i: usize| format!("the Compose file's service {}", i + 1);
+    let name_of = |i: usize, k: &str| -> Result<String, ProjectError> {
         let n: String = k.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').to_string();
-        ensure(valid_name(&n), || format!("service {k:?} has no name roll can use (a-z, 0-9 and -, at most 32)"))?;
+        ensure(valid_name(&n), || format!("{} has no name roll can use (a-z, 0-9 and -, at most 32)", nth(i)))?;
         Ok(n)
     };
     let mut dbs = std::collections::BTreeMap::new();
     let mut names = std::collections::BTreeMap::new();
-    for (k, svc) in services {
+    let mut place = std::collections::BTreeMap::new();
+    for (i, (k, svc)) in services.iter().enumerate() {
         let k = str_of(k).ok_or_else(|| err("a service's name isn't text"))?;
-        let n = name_of(&k)?;
-        if let Some(other) = names.insert(n.clone(), k.clone()) {
-            return Err(err(format!("services {other:?} and {k:?} would both be {n}: rename one")));
+        let n = name_of(i, &k)?;
+        if names.insert(n.clone(), k.clone()).is_some() {
+            return Err(err(format!("{} and {} would have the same name in roll: rename one", nth(place[&n]), nth(i))));
         }
+        place.insert(n.clone(), i);
         if let Some(kind) = svc.get("image").and_then(str_of).as_deref().and_then(db_kind) {
             dbs.insert(k.clone(), (n, kind));
         }
@@ -458,12 +484,12 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
         _ => "MONGODB_URL",
     };
     let (mut out, mut notes) = (String::new(), Vec::new());
-    for (k, svc) in services {
+    for (i, (k, svc)) in services.iter().enumerate() {
         let k = str_of(k).ok_or_else(|| err("a service's name isn't text"))?;
         if dbs.contains_key(&k) {
             continue;
         }
-        let name = name_of(&k)?;
+        let name = name_of(i, &k)?;
         out.push_str(&format!("[apps.{name}]\n"));
         match (svc.get("build"), svc.get("image").and_then(str_of)) {
             (Some(b), _) => {
@@ -490,7 +516,7 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
                 }
             }
             (None, Some(img)) => out.push_str(&format!("image = {}\n", q(&img))),
-            (None, None) => return Err(err(format!("service {k} has neither image nor build"))),
+            (None, None) => return Err(err(format!("{} has neither image nor build", nth(i)))),
         }
         // The container's own port: `8080:80` → 80, `80`, or `{target: 80}`.
         if let Some(p) = svc.get("ports").and_then(|p| p.as_sequence()).and_then(|s| s.first()) {

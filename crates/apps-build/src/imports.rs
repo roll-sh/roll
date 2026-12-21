@@ -50,10 +50,12 @@ impl Out {
     fn app(&mut self, name: &str) -> Result<&mut Table, ProjectError> {
         let n = name_of(name);
         if n.is_empty() {
-            return Err(err(format!("{name:?} has no name roll can use (a-z, 0-9 and -)")));
+            // Never the file's own name in an error: an agent reads errors too.
+            let _ = name;
+            return Err(err("a service in the file has no name roll can use (a-z, 0-9 and -)"));
         }
         if self.apps.contains_key(&n) {
-            return Err(err(format!("{name:?} would be the service {n} here, as another of the file's already is (roll's names are a-z, 0-9 and -, at most 32): rename one of them")));
+            return Err(err("two of the file's services would have the same name in roll (its names are a-z, 0-9 and -, at most 32): rename one of them"));
         }
         Ok(self.apps.entry(n).or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table"))
     }
@@ -151,7 +153,7 @@ fn volume(t: &mut Table, service: &str, what: &str, old: &str, mount: &str, size
 /// Render's `render.yaml` (a Blueprint): its services and databases.
 pub fn render_to_toml(yaml: &str) -> Result<(String, Vec<String>), ProjectError> {
     crate::project::count_nodes(yaml)?;
-    let v: serde_json::Value = serde_yaml_ng::from_str(yaml).map_err(|e| err(format!("render.yaml isn't YAML: {e}")))?;
+    let v: serde_json::Value = serde_yaml_ng::from_str(yaml).map_err(|e| err(format!("render.yaml isn't YAML{}", e.location().map(|l| format!(" (line {})", l.line())).unwrap_or_default())))?;
     let mut out = Out::default();
     let mut dbs = std::collections::BTreeMap::new();
     for d in v["databases"].as_array().into_iter().flatten() {
@@ -287,7 +289,7 @@ fn fly_gb(v: &Value) -> Option<i64> {
 
 /// Fly's `fly.toml`: its app (each of its processes a service), build, env, port and machines.
 pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
-    let f: Table = text.parse().map_err(|e| err(format!("fly.toml isn't TOML: {e}")))?;
+    let f: Table = text.parse().map_err(|e: toml::de::Error| err(format!("fly.toml isn't TOML{}", crate::project::line_of(text, e.span().map(|s| s.start)))))?;
     let app = f.get("app").and_then(Value::as_str).map(name_of).filter(|n| !n.is_empty()).unwrap_or_else(|| "web".into());
     let mut out = Out::default();
     let http = f.get("http_service").and_then(Value::as_table);
@@ -404,7 +406,7 @@ pub fn railway_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
     let v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => {
-            let t: Table = text.parse().map_err(|e| err(format!("railway.json isn't JSON (nor railway.toml TOML): {e}")))?;
+            let t: Table = text.parse().map_err(|e: toml::de::Error| err(format!("railway.json isn't JSON (nor railway.toml TOML){}", crate::project::line_of(text, e.span().map(|s| s.start)))))?;
             serde_json::to_value(t).map_err(|e| err(e.to_string()))?
         }
     };
@@ -492,7 +494,7 @@ fn heroku_service(base: Option<&str>, kind: &str, single: bool) -> String {
 /// variables (`generator: secret`, a required one with no value asked for), and Heroku Postgres
 /// and Redis as roll's databases, linked from every service.
 pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String, Vec<String>), ProjectError> {
-    let v: serde_json::Value = serde_json::from_str(app_json).map_err(|e| err(format!("app.json isn't JSON: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(app_json).map_err(|e| err(format!("app.json isn't JSON (line {})", e.line())))?;
     let mut out = Out::default();
     let mut dbs = Vec::new();
     for a in v["addons"].as_array().into_iter().flatten() {
@@ -762,7 +764,7 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
         release = crate::procfile_lines(h.procfile.unwrap_or("")).into_iter().find(|(k, _)| k == "release").map(|(_, c)| c);
     }
     if procs.is_empty() {
-        return Err(err(format!("{shown} has no process types on Heroku (its formation is empty): deploy it there first, or import its Procfile (`roll apps import Procfile`)")));
+        return Err(err("the Heroku app has no process types (its formation is empty): deploy it there first, or import its Procfile (`roll apps import Procfile`)"));
     }
     // The web one first: its service runs the release phase, and takes the domains.
     procs.sort_by_key(|(k, ..)| k != "web");
@@ -923,7 +925,7 @@ mod tests {
         // Nothing goes missing without a word: two processes that would share a name here are
         // refused, and a line that isn't read or a Procfile with only a release phase is noted.
         let e = procfile_to_toml("web: node web.js\nworker_1: node a.js\nworker-1: node b.js\n").unwrap_err().to_string();
-        assert!(e.contains("\"worker-1\"") && e.contains("rename one"), "{e}");
+        assert!(e.contains("same name in roll") && e.contains("rename one") && !e.contains("worker"), "never the file's own names: {e}");
         let (t, notes) = procfile_to_toml("Worker.x: node jobs.js\nrelease: node migrate.js\n").unwrap();
         assert!(t.contains("pre_deploy = \"node migrate.js\"") && !t.contains("start") && notes.iter().any(|n| n.contains("Procfile line 1 isn't carried over")) && notes.iter().any(|n| n.contains("no process but release")), "{t} {notes:?}");
     }

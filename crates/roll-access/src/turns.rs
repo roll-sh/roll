@@ -159,27 +159,47 @@ impl Access {
     /// operator's): a resource none of whose projects is the turn's space's, a create in another
     /// space's project, or a new project (`own_create`: the person's own) from a turn in an org's
     /// space. `None`: its space, or a grant with no space, or nothing a project says (an unplaced
-    /// resource, a project roll can't find: the rules and the product decide). Blocking.
-    pub(crate) fn turn_crossing(&self, grant: &str, target: &roll_auth::scope::Target, user: Option<&str>, own_create: bool) -> Option<String> {
+    /// resource, a project roll can't find: the rules and the product decide). A new project in an
+    /// org the request names (`org`) is in that org's space. Blocking.
+    pub(crate) fn turn_crossing(&self, grant: &str, target: &roll_auth::scope::Target, user: Option<&str>, own_create: bool, org: Option<&str>) -> Result<Option<String>> {
         use roll_auth::scope::Target;
-        let space = self.store.turn_space(grant).ok().flatten()?;
+        let Some(space) = self.store.turn_space(grant)? else { return Ok(None) };
+        // A new project in an org (`org` as the request names it): that org's space, which is a
+        // crossing from any other, its person's own included. One that names no org roll knows is
+        // the workspace's to refuse.
+        if own_create && let Some(name) = org {
+            let ws = self.workspace.get().ok_or_else(|| Error::Internal("no workspace to find the org in".into()))?;
+            let Some(id) = ws.org_id(name).map_err(|e| Error::Internal(e.to_string()))? else { return Ok(None) };
+            return Ok((id != space).then_some(id));
+        }
         let projects: Vec<String> = match target {
+            // Where it is couldn't be read: held, never "no crossing".
+            Target::One(r) if r.unread => return Err(Error::Internal(format!("couldn't read which project {} is in", r.product))),
             Target::Create { project: Some(p), .. } => vec![p.clone()],
             Target::One(r) => r.project.iter().chain(&r.also_in).cloned().collect(),
             _ => Vec::new(),
         };
         if projects.is_empty() {
-            return match user.filter(|_| own_create) {
+            return Ok(match user.filter(|_| own_create) {
                 Some(u) if u != space => Some(u.to_string()),
                 _ => None,
-            };
+            });
         }
-        let ws = self.workspace.get()?;
-        let owners: Vec<String> = projects.iter().filter_map(|p| ws.get(roll_workspace::Scope::All, p).ok().map(|p| p.owner)).collect();
+        let ws = self.workspace.get().ok_or_else(|| Error::Internal("no workspace to find the project in".into()))?;
+        // A project roll can't find is the product's to refuse; any other failure to look is an
+        // error (the request is held), never "no crossing".
+        let mut owners = Vec::new();
+        for p in &projects {
+            match ws.get(roll_workspace::Scope::All, p) {
+                Ok(p) => owners.push(p.owner),
+                Err(roll_workspace::Error::NotFound(_)) => {}
+                Err(e) => return Err(Error::Internal(e.to_string())),
+            }
+        }
         if owners.is_empty() || owners.contains(&space) {
-            return None;
+            return Ok(None);
         }
-        owners.into_iter().next()
+        Ok(owners.into_iter().next())
     }
 }
 

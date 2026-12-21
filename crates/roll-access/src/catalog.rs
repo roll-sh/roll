@@ -203,6 +203,10 @@ pub struct Row {
     /// isn't data going out when everything private the agent read came from that service
     /// (docs/mcp.md, "Flow guard", "A service's own deploy"; [`crate::flow::OWN_DEPLOY_FIELDS`]).
     pub own_deploy: bool,
+    /// The body field naming a URL the caller chose that the route fetches (a plan's or an
+    /// import's public Git repository): what's in it reaches whoever serves it, so the flow guard
+    /// counts the request as data going out whatever its action (`evaluate::egress`).
+    pub fetches: Option<&'static str>,
     /// A create whose product makes the resource unprotected (a Redis database: its own
     /// `protected` mark starts off, and a body asking for it is `admin`): a rule limited to
     /// unprotected resources (a developer's default, docs/members.md) may make it
@@ -510,7 +514,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -549,7 +553,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -712,6 +716,11 @@ impl Row {
     }
     const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
         self.session_only = Some(SessionOnly { what, page });
+        self
+    }
+    /// See [`Row::fetches`].
+    const fn fetches(mut self, field: &'static str) -> Row {
+        self.fetches = Some(field);
         self
     }
     const fn flow_holds(mut self, what: &'static str) -> Row {
@@ -2910,7 +2919,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/domains/{host}/claim", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps", "apps", R, Tgt::Product),
     // A plan or an import of a roll code repo reads it: read there too.
-    row("POST", "/v1/apps/plan", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
+    row("POST", "/v1/apps/plan", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)).fetches("git"),
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
     // The SSH listener's address and host key: public, for anyone's known_hosts.
     row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
@@ -2918,7 +2927,7 @@ static ROWS: &[Row] = &[
     // deployment's, the same for every caller, never a credential.
     row("GET", "/v1/apps/regions", "apps", R, Tgt::AnyGrant),
     row("GET", "/v1/apps/egress-ips", "apps", R, Tgt::AnyGrant),
-    row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
+    row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)).fetches("git"),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A page past the environment's gates: what its visitors' data shows.

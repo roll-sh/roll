@@ -597,6 +597,10 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         ui_declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| session_rest(v).is_some_and(|r| r.starts_with(ui::SESSION_FLAG))))
     };
     let url_elicitation = if modern { modern_url } else { declared.unwrap_or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(SESSION_URL))) };
+    // A bot's turn is no one at a screen, whatever its CLI declares: its person answers the card in
+    // the bot's chat, so it gets `approval_pending` to wait on (docs/code/bots.md §5.14), never a
+    // page to open (Claude Code took one, sent the call again and gave up after ten rounds).
+    let url_elicitation = url_elicitation && !turn_grant(&m, roll_auth::Grant::on(&ext)).await;
     // Who's calling, as it named itself in `initialize` (carried in the session id after), for
     // the audit log: a hint, never a proof.
     let named = messages.iter().find(|m| m["method"] == "initialize").and_then(|m| {
@@ -859,6 +863,13 @@ impl Wants {
             Wants::Named(_) => Wants::Nothing,
         }
     }
+}
+
+/// Whether `grant` is a bot's turn's (roll-access's `created_by`, read now).
+async fn turn_grant(m: &Mcp, grant: Option<&roll_auth::Grant>) -> bool {
+    let (Some(access), Some(g)) = (m.config.access.clone(), grant.filter(|g| g.kind == roll_auth::GrantKind::Token)) else { return false };
+    let id = g.id.to_string();
+    tokio::task::spawn_blocking(move || access.store.get(&id).is_ok_and(|g| roll_access::turns::is_turn(&g.created_by))).await.unwrap_or(false)
 }
 
 /// An upstream's tools offered now, its prompts and resources, and the pinned tools held.
@@ -2367,7 +2378,10 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// operator holds no grant: neither is marked. Refusals mark nothing.
 async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
-    if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
+    // A refusal marks nothing, except a data tool's that said what its data says (`refused`'s
+    // `outside`): outside text as much as its answer.
+    let said_outside = result["isError"] == true && result["structuredContent"]["outside"] == true && tools::answers_data(name);
+    if g.kind == roll_auth::GrantKind::Session || (result["isError"] == true && !said_outside) || result["structuredContent"]["status"] == "approval_pending" {
         return;
     }
     let s = &result["structuredContent"];
@@ -3096,6 +3110,13 @@ fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
         StatusCode::NOT_FOUND => format!("not found: {msg}"),
         _ => msg,
     };
+    // A tool that answers what customers or code authors wrote (`tools::DATA`) can say it in a
+    // refusal too (an import's file it can't read): fenced and marked as its answer would be
+    // (`mark_flow`). The gate's own refusals (401, 403) are roll's words.
+    if tools::answers_data(tool) && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        data["outside"] = json!(true);
+        return tool_error(lockdown::fence(tool, &text), data);
+    }
     tool_error(text, data)
 }
 

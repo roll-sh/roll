@@ -606,8 +606,19 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
     if kind == "fact" {
         return learn(&code, me, &p, &headers, &b);
     }
-    may_write(&code, me, &p, &headers)?;
     let turn = me.turn.clone().unwrap_or_default();
+    // A card to connect a service roll knows by name ("linear") writes nothing: the person signs in
+    // there themselves, from the card. Words a turn read can't steer that anywhere, so it's offered
+    // after outside text too (the turn's earlier reads mark it for an hour). An MCP server's URL
+    // could come from those words: it stays a turn's that read none.
+    if kind == "connection" && b.get("url").is_none_or(Value::is_null) {
+        if me.chat.is_none() {
+            let name = code.owner_name_of(&p);
+            return Err(Error::Coded(403, "not_your_chat", format!("@{} writes @{name}'s profile only in @{name}'s own chat with it: ask them to tell you there.", me.bot.handle)));
+        }
+        return connection_card(&code, me, &p, &turn, &b);
+    }
+    may_write(&code, me, &p, &headers)?;
     if kind == "secret" {
         return secret_card(&code, me, &p, &turn, &b).await;
     }
@@ -716,6 +727,13 @@ fn connection_card(code: &Code, me: &BotCaller, person: &str, turn: &str, b: &Va
         (None, Some(u), None) => url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.split('.').find(|l| !matches!(*l, "mcp" | "www" | "api")).unwrap_or(h).to_string())).unwrap_or_default(),
         _ => String::new(),
     };
+    // A service roll knows by name, never one a bot made up (its card would send the person
+    // nowhere, or to whatever a later catalogue names so).
+    if let (Some(s), None) = (&service, url)
+        && !code.platform.get().is_some_and(|p| p.known_service(s))
+    {
+        return Err(Error::Coded(400, "unknown_service", format!("roll doesn't know a service named {s}: name one roll knows, or give its MCP server's https URL")));
+    }
     match (&service, url) {
         (Some(s), None) if name_shaped(s) => {}
         (None, Some(u)) if u.len() <= 2048 && url::Url::parse(u).is_ok_and(|x| x.scheme() == "https" && x.host_str().is_some() && x.username().is_empty() && x.password().is_none()) => {}

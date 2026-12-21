@@ -345,6 +345,11 @@ pub trait Platform: Send + Sync {
     fn connected(&self, _account: &str, _name: &str) -> bool {
         false
     }
+    /// Whether roll knows the service `name` by name (the MCP gateway's catalogue: linear,
+    /// notion…): a connection card names only one of those, or an MCP server's URL.
+    fn known_service(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The deployment's MCP policy (docs/permissions.md, "MCP policy"; docs/mcp.md, "Flow guard") as

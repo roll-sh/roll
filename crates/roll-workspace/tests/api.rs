@@ -1495,6 +1495,21 @@ async fn an_orgs_projects_follow_its_roles_base_transfers_and_renames() {
     assert_eq!(s, StatusCode::FORBIDDEN, "a member makes no projects in the org");
     let (s, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
     assert_eq!((s, web["owner"].as_str(), web["role"].as_str()), (StatusCode::CREATED, Some(org_id.as_str()), Some("owner")), "{web}");
+    // In front of a person, a token or a bot's turn (making allowed, administering asked) makes a
+    // project where the person's org role may: ann's, not bob's.
+    let by_turn = |user: &str, name: &str| {
+        let mut req = Request::builder().method(Method::POST).uri("/v1/workspace/projects").header("content-type", "application/json").body(Body::from(json!({ "name": name, "org": "acme" }).to_string())).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_test".into() });
+        let rules = serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "ask", "delete": "ask" } }])).unwrap();
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_turn".into(), name: "bot @rev · btn_1".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(rules), user: Some(user.into()), ask_otherwise: false, consented: false });
+        let session = roll_auth::roles::session_scope(&api.ws.memberships_of(user).unwrap());
+        req.extensions_mut().insert(roll_auth::SessionGrant(roll_auth::Grant { id: "ses_test".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(session), user: Some(user.into()), ask_otherwise: false, consented: false }));
+        api.router.clone().oneshot(req)
+    };
+    assert_eq!(by_turn("usr_ann", "docs").await.unwrap().status(), StatusCode::CREATED, "ann's bot makes one where she may");
+    assert_eq!(by_turn("usr_bob", "docs2").await.unwrap().status(), StatusCode::FORBIDDEN, "bob's never: he's a member");
+    let docs = api.call_as(ann, Method::GET, "/v1/workspace/projects", None).await.1.as_array().unwrap().iter().find(|p| p["name"] == "docs").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(api.call_as(ann, Method::DELETE, &format!("/v1/workspace/projects/{docs}"), None).await.0, StatusCode::NO_CONTENT);
     let web = web["id"].as_str().unwrap().to_string();
     let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/projects", None).await;
     assert_eq!((names(&list), list[0]["role"].as_str()), (vec!["web"], Some("viewer")));
