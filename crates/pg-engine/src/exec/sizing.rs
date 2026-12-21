@@ -972,6 +972,7 @@ impl Ext {
 #[derive(Default)]
 struct Toast {
     next_id: u64,
+    ids: FastMap<u32, ToastSource>,
     rows: FastMap<Vec<u8>, Vec<Ext>>,
 }
 
@@ -1166,7 +1167,7 @@ thread_local! {
 }
 
 /// Table `t` of database `db` may store values compressed or out of line from now on.
-fn mark_tracked(db: u64, t: u32) {
+pub(crate) fn mark_tracked(db: u64, t: u32) {
     if let Ok(mut s) = TRACKED.lock()
         && s.insert((db, t))
     {
@@ -4905,46 +4906,114 @@ pub fn trigger_unpin(table: u32, pins: &[u32], ctx: &ExecCtx) {
     }
 }
 
-/// pg_column_toast_chunk_id: the chunk_id of `v`'s out-of-line copy, when it is a datum
-/// read from a table that stores it in its TOAST table.
-pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Option<u32> {
-    let (t, col, (_, key)) = read_from(v)?;
-    let key = key?;
-    let rf = ctx.sess.db.relfiles.of(t).read();
-    let ext = rf.toast.get(&t)?.rows.get(&key[..])?.iter().find(|e| e.col == col)?;
-    Some(ext.id as u32)
+/// A stored value's identity beyond the model. The pointer survives an
+/// update of a different column. A rewrite creates a new pointer. A value
+/// PostgreSQL would externalize can also be inline here (two medium values).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastSource {
+    Pointer(crate::storage::toast::ValueId),
+    Inline(u64, usize, u64),
+}
+
+/// Only for a query requesting chunk ids or the chunks themselves. The
+/// PostgreSQL layout decides what went out of line, independently of where
+/// the LSM stores the bytes. Both SQL interfaces use the same ids.
+fn estimated_exts(t: &Table, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Result<Vec<Ext>> {
+    let (_, exts) = layout(t, row, ctx, &HashSet::new());
+    if exts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(raw) = ctx.txn.borrow().get_raw(key)? else { return Ok(Vec::new()) };
+    let pointers = crate::storage::toast::pointers(&raw)?;
+    let node = ctx.catalog().relfilenode(t.oid).unwrap_or(t.oid);
+    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let ids = &mut rf.toast.entry(t.oid).or_default().ids;
+    let mut out = Vec::with_capacity(exts.len());
+    for e in exts {
+        let (source, hash) = match pointers.iter().find(|(i, _)| *i == e.col) {
+            Some((_, p)) => {
+                // A pointer's sequence number is unique within its writing
+                // process. After a restart a different xid can use it again.
+                let bits = (u128::from(p.xid) << 64) | u128::from(p.seq);
+                (ToastSource::Pointer(*p), key_hash(&bits.to_le_bytes()))
+            }
+            None => {
+                let h = key_hash(key) ^ u64::from(node);
+                (ToastSource::Inline(h, e.col, e.sig), h ^ e.sig ^ e.col as u64)
+            }
+        };
+        // PostgreSQL exposes only 32 bits. Resolve collisions in this
+        // table's namespace, keeping an unchanged value's id.
+        let mut id = hash as u32;
+        let step = (hash >> 32) as u32 | 1;
+        while id == 0 || ids.get(&id).is_some_and(|p| *p != source) {
+            id = id.wrapping_add(step);
+        }
+        ids.insert(id, source);
+        out.push(Ext { id: u64::from(id), col: e.col, bytes: e.bytes, sig: e.sig });
+    }
+    Ok(out)
+}
+
+/// pg_column_toast_chunk_id: the chunk_id of the out-of-line copy, when
+/// the datum came from a table that stores it in its TOAST table.
+pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Result<Option<u32>> {
+    let Some((oid, col, (xmin, Some(key)))) = read_from(v) else { return Ok(None) };
+    {
+        let rf = ctx.sess.db.relfiles.of(oid).read();
+        if !rf.untracked.contains(&oid) {
+            let ext = rf.toast.get(&oid)
+                .and_then(|tt| tt.rows.get(&key[..]))
+                .and_then(|es| es.iter().find(|e| e.col == col));
+            return Ok(ext.map(|e| e.id as u32));
+        }
+    }
+    let cat = ctx.catalog();
+    let Some(t) = cat.table(oid) else { return Ok(None) };
+    let Some(bytes) = ctx.txn.borrow().get(&key)? else { return Ok(None) };
+    if super::scan::row_xmin(&bytes)? != xmin {
+        return Ok(None);
+    }
+    let row = decode_table_row(t, &bytes)?;
+    let exts = estimated_exts(t, &key, &row, ctx)?;
+    Ok(exts.iter().find(|e| e.col == col).map(|e| e.id as u32))
 }
 
 /// The rows of table `t`'s TOAST table (chunk_id, chunk_seq, chunk_data), in chunk order:
 /// each out-of-line value of its rows cut into TOAST_MAX_CHUNK_SIZE pieces.
 pub fn toast_chunks(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, i32, Vec<u8>)>> {
     let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
-    if !ensure(t, &indexes, ctx)? {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<(Vec<u8>, Vec<Ext>)> = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
-        rf.toast.get(&t.oid).map_or_else(Vec::new, |tt| {
-            tt.rows.iter().map(|(k, e)| (k.clone(), e.clone())).collect()
-        })
-    };
     let mut out = Vec::new();
-    for (key, exts) in rows {
-        let latest = ctx.txn.borrow().get(&key)?;
-        let Some(bytes) = latest else {
-            continue;
-        };
-        let row = decode_table_row(t, &bytes)?;
+    let mut append = |row: &[Value], exts: Vec<Ext>| {
         for e in exts {
             let ty = t.columns.get(e.col).map_or(DataType::Text, |c| c.ty.clone());
-            let mut data = row
-                .get(e.col)
-                .and_then(|v| raw_bytes(v, &ty))
-                .unwrap_or_default();
+            let mut data = row.get(e.col).and_then(|v| raw_bytes(v, &ty)).unwrap_or_default();
             data.resize(e.bytes, 0);
             for (seq, chunk) in data.chunks(TOAST_CHUNK).enumerate() {
                 out.push((e.id as u32, seq as i32, chunk.to_vec()));
             }
+        }
+    };
+    if ensure(t, &indexes, ctx)? {
+        let rows: Vec<_> = {
+            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            rf.toast.get(&t.oid).map_or_else(Vec::new, |tt| {
+                tt.rows.iter().map(|(k, e)| (k.clone(), e.clone())).collect()
+            })
+        };
+        for (key, exts) in rows {
+            if let Some(bytes) = ctx.txn.borrow().get(&key)? {
+                append(&decode_table_row(t, &bytes)?, exts);
+            }
+        }
+    } else {
+        let start = index_prefix(t.oid, 0);
+        let scan = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        for r in scan {
+            ctx.check()?;
+            let (key, bytes) = r?;
+            let row = decode_table_row(t, &bytes)?;
+            append(&row, estimated_exts(t, &key, &row, ctx)?);
         }
     }
     out.sort_by_key(|c| (c.0, c.1));
