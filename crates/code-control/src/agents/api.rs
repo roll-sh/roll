@@ -748,28 +748,34 @@ async fn command(
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
-    // What roll's relay alone sets is never a caller's: `outside` (an answer from someone who read
-    // outside text). Off, the fields lowering adds are dropped before the command is read, so what
-    // decoded before decodes the same; and `bot.lower` is a command this route doesn't know.
-    if let Some(c) = b["command"].as_object_mut() {
-        c.remove("outside");
-        if !lowering {
-            c.remove("bot_turn");
-            if kind == "thread.fork" {
-                c.remove("runtime_mode");
-            }
-        }
-    }
-    if !lowering && kind == "bot.lower" {
-        let mut probe = b.clone();
-        probe["command"]["type"] = json!("bot.lower\u{0}");
-        let said = serde_json::from_value::<CommandRequest>(probe).err().map(|e| e.to_string()).unwrap_or_default();
-        return Err(Error::Invalid(format!("invalid command: {}", said.replace("bot.lower\u{0}", "bot.lower").replace("`bot.lower`, ", ""))));
-    }
     if caller.agent().is_some() && b["command"]["type"] == "thread.create" && b["command"].get("runtime_mode").is_none() {
         b["command"]["runtime_mode"] = json!(super::policy::default_runtime(full_access));
     }
     let mut req: CommandRequest = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid command: {e}")))?;
+    // What roll's relay alone sets is never a caller's (`outside`: an answer from someone who read
+    // outside text). With full access off, nothing lowering adds goes on: the command is as it
+    // always was, and `bot.lower` is one this route doesn't know.
+    match &mut req.command {
+        agent_proto::Command::RequestRespond { outside, .. } => *outside = false,
+        agent_proto::Command::BotLower { .. } if !lowering => return Err(Error::Invalid("invalid command: unknown variant `bot.lower`".into())),
+        _ => {}
+    }
+    if !lowering {
+        match &mut req.command {
+            agent_proto::Command::ThreadCreate { bot_turn, .. }
+            | agent_proto::Command::ThreadConfigure { bot_turn, .. }
+            | agent_proto::Command::MessageSend { bot_turn, .. }
+            | agent_proto::Command::MessageEdit { bot_turn, .. }
+            | agent_proto::Command::MessagePromote { bot_turn, .. }
+            | agent_proto::Command::MessageReorder { bot_turn, .. } => *bot_turn = None,
+            agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
+                *bot_turn = None;
+                *runtime_mode = None;
+            }
+            agent_proto::Command::BotStart { turn, .. } => *turn = None,
+            _ => {}
+        }
+    }
     if req.id.trim().is_empty() || req.id.len() > 128 {
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }

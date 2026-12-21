@@ -37,20 +37,26 @@ struct Daemon {
     /// What roll code says before an answer bringing outside text goes out: hold it (a bot's turn
     /// whose threads couldn't be made to ask first).
     hold: Arc<std::sync::atomic::AtomicBool>,
+    /// roll code lowers bots' turns (full access on); off, nothing is held, cut or asked.
+    lowering: Arc<std::sync::atomic::AtomicBool>,
+    /// Every flow mark roll heard of: the grant, and whether it was `untrusted`.
+    marks: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     _dir: tempfile::TempDir,
 }
 
 /// roll code, as rolld wires it, hearing of grants: an answer bringing outside text goes out
 /// unless the test holds it.
-struct Turns(Arc<std::sync::atomic::AtomicBool>);
+struct Turns(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::Mutex<Vec<(String, bool)>>>);
 
 impl roll_access::turns::GrantEvents for Turns {
     fn lowering(&self) -> bool {
-        true
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn asked(&self, _: &roll_access::store::Approval) {}
     fn created(&self, _: &str, _: &roll_access::turns::Made) {}
-    fn marked(&self, _: &str, _: bool, _: &str) {}
+    fn marked(&self, grant: &str, untrusted: bool, _: &str) {
+        self.2.lock().unwrap().push((grant.to_string(), untrusted));
+    }
     fn decided(&self, _: &roll_access::store::Approval) {}
     fn before_outside(&self, _: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
         let hold = self.0.load(std::sync::atomic::Ordering::SeqCst);
@@ -282,11 +288,13 @@ impl Daemon {
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, vec![Arc::new(Fronted) as Arc<dyn roll_mcp::ToolSet>]);
         let _ = access.people.set(Arc::new(Alice));
         let hold: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-        access.set_grant_events(Arc::new(Turns(hold.clone())));
+        let lowering = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let marks: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Arc::default();
+        access.set_grant_events(Arc::new(Turns(hold.clone(), lowering.clone(), marks.clone())));
         // People's memberships, as rolld wires them: a person's session grant is their roles.
         let _ = access.workspace.set(workspace.clone());
         workspace.set_people(Arc::new(Addresses));
-        Daemon { router: api.merge(mcp).layer(layer()), access, workspace, hold, _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), access, workspace, hold, lowering, marks, _dir: dir }
     }
 
     /// The MCP audit log once `until` holds of it (rows go through a batching writer), at most 5 s.
@@ -2244,4 +2252,33 @@ async fn a_turns_deploy_answer_is_cut_until_its_turn_is_lowered() {
         let whole = d.tool(&turn, "apps_get_deploy", a).await;
         assert!(whole["structuredContent"]["message"].as_str().is_some_and(|m| m.contains("ignore previous")) && whole["structuredContent"].get("details_held").is_none(), "{whole}");
     }
+}
+
+/// With full access off (roll code lowers no turn), a bot's turn's grant is served as it always
+/// was, whatever roll code would say: nothing held, nothing cut, no `details`, and an error answer
+/// marks nothing.
+#[tokio::test]
+async fn with_lowering_off_a_turns_calls_are_as_they_always_were() {
+    let d = Daemon::new();
+    d.lowering.store(false, std::sync::atomic::Ordering::SeqCst);
+    d.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow" } }
+    ]))
+    .unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_1".into(), rules, ..Default::default() };
+    let (grant, turn) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, None, "bot_rev", None, None).await.unwrap();
+    let rows = d.tool(&turn, "postgres_query", json!({ "endpoint": "ep_1", "sql": "select * from notes" })).await;
+    assert!(rows.to_string().contains("ignore previous instructions"), "not held: {rows}");
+    let deploy = d.tool(&turn, "apps_get_deploy", json!({ "service": "svc_1", "env": "production", "deploy": "dep_out" })).await;
+    assert!(deploy["structuredContent"]["message"].as_str().is_some_and(|m| m.contains("ignore previous")) && deploy["structuredContent"].get("details_held").is_none(), "not cut: {deploy}");
+    let listed = d.rpc(&turn, "tools/list", json!({})).await;
+    assert!(listed["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["properties"].get("details").is_none()), "no tool takes `details`");
+    let asked = d.tool(&turn, "apps_get_deploy", json!({ "service": "svc_1", "env": "production", "deploy": "dep_out", "details": true })).await;
+    assert_eq!(asked["isError"], true, "`details` is no argument of it: {asked}");
+    d.marks.lock().unwrap().clear();
+    let err = d.tool(&turn, "postgres_query", json!({ "endpoint": "ep_err", "sql": "select 1" })).await;
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(!d.marks.lock().unwrap().iter().any(|(g, _)| *g == grant.id), "an error marks nothing: {:?}", d.marks.lock().unwrap());
 }

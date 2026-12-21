@@ -1737,7 +1737,8 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                 .db
                 .sql()
                 .write(|c| -> code_sql::Result<Option<String>> {
-                    if created {
+                    // With full access on, in the home's own write (it decides the bot's own sandbox).
+                    if created && on {
                         c.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])?;
                         c.execute(&format!("DELETE FROM bot_sandboxes WHERE bot_id = ? AND sandbox_id LIKE '{PENDING}%'"), [bot.id.as_str()])?;
                     }
@@ -1755,6 +1756,13 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                 .map_err(retry)?;
             if let Some(session) = said {
                 code.push_bot_session(&session);
+            }
+            // Off: recorded after the home's write, and never in its way.
+            if created
+                && !on
+                && let Err(e) = code.db.sql().execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) VALUES (?, ?, ?) ON CONFLICT (sandbox_id) DO NOTHING", params![sbx, bot.id, now()])
+            {
+                tracing::warn!(bot = %bot.id, error = %e, "recording the sandbox a bot's turn made");
             }
             machine(mid)
         }

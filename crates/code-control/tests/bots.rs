@@ -1777,9 +1777,21 @@ async fn with_full_access_off_an_older_home_takes_a_turns_threads() {
     };
     let git = w.a.send(axum::http::Request::builder().uri("/git/acme/web.git/info/refs?service=git-upload-pack").header("authorization", basic).body(axum::body::Body::empty()).unwrap()).await;
     assert!(git.status().is_success(), "{}", git.status());
-    let (full_on, lowered): (Option<String>, Option<i64>) = w.a.code.db.sql().query_row("SELECT full_on, lowered_at FROM bot_turns WHERE id = ?", [first.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!((full_on, lowered), (None, None), "nothing to lower, nothing lowered");
-    // Its home from before roll kept who made it: kept, and brought up to date for the next turn.
+    // As it always was: the turn holds the outside text it read (`untrusted`, as roll's flow guard
+    // has kept it), and nothing about lowering is written.
+    let (full_on, lowered, untrusted): (Option<String>, Option<i64>, i64) = w
+        .a
+        .code
+        .db
+        .sql()
+        .query_row("SELECT full_on, lowered_at, COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [first.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    assert_eq!((full_on, lowered, untrusted), (None, None, 1), "nothing to lower, nothing lowered; untrusted as ever");
+    // The home its turn made is recorded (`bot_sandboxes`, on regardless).
+    let recorded: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_sandboxes", (), |r| r.get(0)).unwrap();
+    assert_eq!(recorded, 1, "the home its turn made");
+    // A home from before roll kept who made it (its record taken away): kept, and brought up to date
+    // for the next turn.
     w.a.code.db.sql().execute("DELETE FROM bot_sandboxes", ()).unwrap();
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Looked." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
