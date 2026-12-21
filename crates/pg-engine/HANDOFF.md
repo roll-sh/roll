@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Exact numeric division by powers of ten (cand/a367-7, 2026-12-21)
+
+INSERT SELECT computes the quotient and the assignment cast in separate
+projections, so matching a cast directly around division missed the load.
+For an integer cast to unconstrained numeric divided by a constant ±10^k
+with k from 0 to 38, use a checked coefficient shift. Share PostgreSQL's
+scale selection with ordinary division and fall back for rounding or overflow.
+Assignment casts still see the full quotient with trailing zeros.
+Plain dist analytic load saved 6.4% of instructions and 9.4% of cycles.
+Peak RSS rose 0.6 MiB. pgbench and OLTP instructions held steady. pgbench
+wall time varied by order, with an isolated median up 0.7% and mean up 2.6%.
+Gaps to 18.6 in G instructions are 0.23 for init, 0.57 for OLTP and 0.65
+for analytic. Next investigate reusing the input row for assignment casts.
+
 ## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
 
 An indexless heap can take 256 short generate_series rows at a time through
