@@ -845,18 +845,6 @@ impl Btree {
             p.items.push(&it);
             return;
         };
-        // A key strictly past the rightmost leaf's last key is new. No
-        // duplicate to mark or posting list to split, and no search for its
-        // position. Leave full pages and ties to the ordinary insertion.
-        if let Some(Some(p)) = self.pages.get_mut(self.last_leaf as usize)
-            && p.leaf && p.high.is_none() && p.items.live() != 0
-            && p.items.key_bytes(p.items.len() - 1, self.opts.nkey) < key.key_bytes(self.opts.nkey)
-            && p.free() >= key.size()
-        {
-            p.used += key.size();
-            p.items.push(&Item::plain(key, tid));
-            return;
-        }
         // The leaf the last insertion went to, if it holds this entry; else descend.
         let (mut blk, mut stack) = match self.holding_leaf(&key, tid) {
             Some(b) => (b, None),
@@ -3035,27 +3023,6 @@ mod tests {
         let mut w = v.clone();
         w.sort();
         assert_eq!(v, w);
-    }
-
-    /// The cached rightmost leaf must give exactly the same tree as a fresh
-    /// descent, including dead duplicates, INCLUDE values and splits.
-    #[test]
-    fn ascending_inserts_match_descent() {
-        let opts = BtreeOpts { nkey: 1, unique: true, nulls_not_distinct: false, dedup: false, fillfactor: 90 };
-        let (mut cached, mut reference) = (Btree::new(opts.clone()), Btree::new(opts));
-        let hint = InsertHint { unchanged: false, dead: &|_| true };
-        for i in 0..4000u32 {
-            let k = if i % 53 == 1 { i - 1 } else if i % 71 == 0 { i / 2 } else { i };
-            let key = Key::new(&[k.to_be_bytes().to_vec(), i.to_be_bytes().to_vec()], &[16, 24]);
-            let tid = (i / 200, (i % 200 + 1) as u16);
-            cached.insert(key.clone(), tid, &hint);
-            reference.last_leaf = 0;
-            reference.insert(key, tid, &hint);
-        }
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        cached.write_image(&mut a);
-        reference.write_image(&mut b);
-        assert!(a == b, "rightmost insertion changed the tree");
     }
 
     /// A size watch holds until the index gains a page, and fails for good once the model goes.

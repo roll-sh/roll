@@ -3424,7 +3424,7 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
-## Keeping generated loads out of compaction (cand/a367-5e, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
 
 | Shipped PGO, mean of both orders | G user instructions | G user cycles | Client ms |
 |---|---:|---:|---:|
