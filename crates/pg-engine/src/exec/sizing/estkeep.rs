@@ -902,6 +902,17 @@ pub(super) fn restore(t: &Table, ctx: &ExecCtx) -> Option<(EstHeap, Vec<(u32, bt
         saved.seq = Some(seq);
         saved.changes_bytes += v.len();
     }
+    // A crash discards the pages record. An UPDATE may have appended
+    // above the offset the original fill left behind. Never lend that
+    // offset to another row. Only a kept page knows the remaining room.
+    for &(page, off) in h.moved.values() {
+        if let Some((items, room)) = h.left.get_mut(page as usize)
+            && off > *items
+        {
+            *items = off;
+            *room = 0;
+        }
+    }
     h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false, left: Vec::new() };
     h.sent = Some(Sent::of(&h));
     let btrees = btrees.into_iter().filter(|(i, _)| ixs.contains(i)).collect();

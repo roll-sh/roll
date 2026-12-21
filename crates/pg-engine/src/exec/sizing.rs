@@ -432,6 +432,8 @@ type BulkOf<'a> = (&'a mut FastMap<(u32, u64), Bulk>, (u32, u64));
 enum Put<'a> {
     Row(Option<&'a [u8]>),
     Update(&'a [u8]),
+    /// An UPDATE that already tried the old page and the free space map.
+    Moved,
 }
 
 /// Whether the rows of a table too big to model are stored in its heap order
@@ -516,7 +518,10 @@ impl EstHeap {
         // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
         self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
-        if self.reusable >= need {
+        // The space measured by packing live rows afresh can be split
+        // over many pages. Once the actual page search failed, place the
+        // version at the end instead of losing every row's known TID.
+        if self.reusable >= need && (self.order == EstOrder::Unplaced || !matches!(put, Put::Moved)) {
             self.reusable -= need;
             self.order = EstOrder::Unplaced;
             return None;
@@ -3076,12 +3081,12 @@ fn untracked_write(
         match upd {
             Some((k, h, stored, xid, horizon, hot_ok)) => {
                 let mut rec = db.relfiles.pages.lock();
-                // (The page of the old version: the record's for a row updated before, else
-                // where the estimate put it, else its stored TID's.)
-                let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.flatten().or_else(|| e.rowid_tid(k)).map(|t| t.0));
-                match page {
-                    Some(page) => {
-                        let (at, n) = rec.update_on(e, t.oid, page, h, len, ff, xid, horizon, hot_ok);
+                // Only a known offset can be reused. The row cache
+                // alone says which page to try, never which slot to free.
+                let at = e.moved.get(&h).copied().or(stored.flatten()).or_else(|| e.rowid_tid(k));
+                match at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
+                    Some((page, off)) => {
+                        let (at, n) = rec.update_on(e, t.oid, (page, off), h, len, ff, xid, horizon, hot_ok, db.xids());
                         reclaimed = n;
                         match at {
                             Some(at) => {
@@ -3092,7 +3097,7 @@ fn untracked_write(
                             None => {
                                 tid = match rec.fsm_page(e, t.oid, len, ff, page) {
                                     Some(at) => Some(at),
-                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Row(None)),
+                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Moved),
                                 };
                                 e.in_place = false;
                                 stats.newpage = true;
@@ -3952,9 +3957,9 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
     let (mut run, mut slot) = (0, 0);
     for (key, len, stored) in rows {
         let h = key_hash(key);
-        let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.or_else(|| e.run_tid(key, &mut run)).map(|t| t.0));
-        if let Some(page) = page {
-            rec.deleted_on(t.oid, page, len, xid, &mut slot, e.page_left(page));
+        let at = e.moved.get(&h).copied().or(stored).or_else(|| e.run_tid(key, &mut run));
+        if let Some(at) = at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
+            rec.deleted_on(t.oid, at, len, xid, &mut slot, e.page_left(at.0));
         }
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);
@@ -6960,7 +6965,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
-        ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon);
+        ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
         // (Every page it counts all-visible, as its relallvisible: the map known again.)
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);

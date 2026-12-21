@@ -4417,25 +4417,65 @@ impl StoredInsert {
         Ok(true)
     }
 
-    /// A projected row already has the target types. Bound the scratch space before
-    /// encoding it, and leave copied compression methods to `plain_row`. As for rows
-    /// read from a table, `stored_len` checks NOT NULL, inline storage and heap size.
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
-        if row.len() != self.types.len() || !row.iter().all(|v| match v {
-            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_)
-            | Value::Float4(_) | Value::Float8(_) | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
-            Value::Text(s) => s.len() < 128 && super::sizing::read_compression(v).is_none(),
-            Value::Numeric(n) => !matches!(n.as_ref(), crate::types::Numeric::Finite { int, .. } if int.to_i128().is_none()),
-            _ => false,
-        }) {
-            return Ok(false);
+    /// `stored_len` for generated rows. Size each datum while checking that it
+    /// can be staged, before encoding would hide its length and numeric parts.
+    fn projected_len(&self, row: &[Value]) -> Option<usize> {
+        use crate::catalog::relsize::{datum_len_at, scaled_numeric_digits, tuple_header};
+        use crate::types::Numeric;
+        if row.len() != self.types.len() {
+            return None;
         }
+        let header = tuple_header(row.len(), false);
+        let mut off = header;
+        let mut has_null = false;
+        for (i, (v, ty)) in row.iter().zip(&self.types).enumerate() {
+            let width = match (v, ty) {
+                (Value::Null, _) if !self.not_null[i] => {
+                    has_null = true;
+                    continue;
+                }
+                (Value::Bool(_), DataType::Bool) => 1,
+                (Value::Int2(_), DataType::Int2) => 2,
+                (Value::Int4(_), DataType::Int4) | (Value::Float4(_), DataType::Float4)
+                | (Value::Date(_), DataType::Date) => 4,
+                (Value::Int8(_), DataType::Int8) | (Value::Float8(_), DataType::Float8)
+                | (Value::Timestamp(_), DataType::Timestamp(_))
+                | (Value::Timestamptz(_), DataType::Timestamptz(_)) => 8,
+                // The tag and one-byte length must also fit below 128 bytes.
+                (Value::Text(s), DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
+                    if s.len() < 126 && s.is_ascii() && super::sizing::read_compression(v).is_none() =>
+                {
+                    let len = match ty {
+                        DataType::Bpchar(m) if *m > 4 => s.len().max((*m - 4) as usize),
+                        _ => s.len(),
+                    };
+                    off += datum_len_at(off, ty, Some(len));
+                    continue;
+                }
+                (Value::Numeric(n), DataType::Numeric(_)) => {
+                    let digits = match n.as_ref() {
+                        Numeric::Finite { int, scale } => scaled_numeric_digits(int.to_i128()?.unsigned_abs(), *scale)?,
+                        Numeric::NaN | Numeric::PosInf | Numeric::NegInf => 0,
+                    };
+                    off += datum_len_at(off, ty, Some(2 + 2 * digits));
+                    continue;
+                }
+                _ => return None,
+            };
+            off = ((off + width - 1) & !(width - 1)) + width;
+        }
+        // The bitmap shifts all data by a multiple of MAXALIGN.
+        if has_null {
+            off += tuple_header(row.len(), true) - header;
+        }
+        (off <= super::sizing::TOAST_THRESHOLD).then_some(off)
+    }
+
+    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+        let Some(len) = self.projected_len(row) else { return Ok(false) };
         let start = staged.data.len();
         crate::storage::row::encode_row_into(&mut staged.data, row);
-        let Some(len) = self.stored_len(&staged.data[start..])? else {
-            staged.data.truncate(start);
-            return Ok(false);
-        };
+        debug_assert_eq!(self.stored_len(&staged.data[start..])?, Some(len));
         staged.rows.push((staged.data.len() as u32, len as u32));
         Ok(true)
     }
@@ -4558,6 +4598,51 @@ impl StoredInsert {
             }
         }
         Ok(())
+    }
+}
+
+/// A projected value and its encoded representation must produce the same
+/// heap placement or both require ordinary insertion.
+#[test]
+fn projected_lengths_match_stored_rows() {
+    use crate::types::{DataType as T, Numeric, Value as V};
+    let insert = |types: Vec<T>| StoredInsert {
+        estimated: std::cell::Cell::new(false),
+        none: vec![false; types.len()],
+        not_null: vec![false; types.len()],
+        types,
+    };
+    let check = |si: &StoredInsert, row: &[V]| {
+        let bytes = crate::storage::row::encode_row(row);
+        let len = si.stored_len(&bytes).unwrap();
+        assert_eq!(si.projected_len(row), len, "{row:?}");
+        len
+    };
+    // Every subset of NULLs, including a bitmap that grows the header.
+    let si = insert(vec![T::Bool, T::Int8, T::Int2, T::Date, T::Text, T::Float8, T::Int4, T::NUMERIC,
+                         T::Float4, T::Bpchar(14), T::Timestamp(-1), T::Timestamptz(-1)]);
+    let full = [V::Bool(true), V::Int8(8), V::Int2(2), V::Date(0), V::text("ab"), V::Float8(1.0), V::Int4(4),
+                V::numeric(Numeric::parse_pg("-10000.00010000").unwrap()), V::Float4(2.0), V::text("x"),
+                V::Timestamp(1), V::Timestamptz(2)];
+    for mask in 0..1 << full.len() {
+        let row: Row = full.iter().enumerate().map(|(i, v)| if mask & (1 << i) == 0 { v.clone() } else { V::Null }).collect();
+        assert!(check(&si, &row).is_some());
+    }
+    let mut si = insert(vec![T::Varchar(-1)]);
+    for n in [125, 126, 127, 128] {
+        assert_eq!(check(&si, &[V::text("x".repeat(n))]).is_some(), n < 126);
+    }
+    si.not_null[0] = true;
+    for v in [V::Null, V::text("é"), V::Int4(4)] {
+        assert_eq!(check(&si, &[v]), None);
+    }
+    let si = insert(vec![T::NUMERIC]);
+    for n in ["NaN", "Infinity", "-Infinity", "0", "1e-36", "1e-37", "1e40"] {
+        check(&si, &[V::numeric(Numeric::parse_pg(n).unwrap())]);
+    }
+    let si = insert(vec![T::Text; 16]);
+    for n in [124, 125] {
+        assert_eq!(check(&si, &vec![V::text("x".repeat(n)); 16]).is_some(), n == 124);
     }
 }
 
