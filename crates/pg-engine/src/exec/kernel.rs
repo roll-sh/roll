@@ -1300,6 +1300,11 @@ impl K {
         match self {
             K::Col(i) => row.int(*i),
             K::Const(v) => small_int(v),
+            // A widening cast leaves the operand in range. The inner
+            // expression still checks overflow in its own result type.
+            K::Cast(a, types, _) if matches!(&**types,
+                (DataType::Int2, DataType::Int4 | DataType::Int8) | (DataType::Int4, DataType::Int8)
+            ) => a.int(row),
             K::Int { op, args, ret, .. } => {
                 // (Both operands before a NULL one: the call is strict.)
                 let (a, b) = (operand(&args[0], row)?, operand(&args[1], row)?);

@@ -424,6 +424,25 @@ fn cast_routine(e: Error, from: &DataType, to: &DataType) -> Error {
     e.routine(r)
 }
 
+/// If both decimal operands are exactly representable, one rounded binary
+/// division gives the same double as parsing numeric_out. 10^22 still fits
+/// because only the bits of 5^22 count towards the significand.
+fn short_numeric_float8(n: &Numeric) -> Option<f64> {
+    let Numeric::Finite { int, scale } = n else { return None };
+    let mut x = int.to_i128()?;
+    let mut s = *scale;
+    // Division often leaves many fractional zeros at its display scale.
+    if x.unsigned_abs() > 1 << 53 {
+        let zeros = (int.trailing_zero_digits() as u32).min(s);
+        x /= 10i128.checked_pow(zeros)?;
+        s -= zeros;
+    }
+    if x.unsigned_abs() > 1 << 53 || s > 22 {
+        return None;
+    }
+    Some(x as f64 / 10u128.pow(s) as f64)
+}
+
 fn cast_value_here(
     v: Value,
     from: &DataType,
@@ -520,7 +539,10 @@ fn cast_value_here(
         }
         // numeric_float8 / numeric_float4: numeric_out, then float8in / float4in.
         (Value::Numeric(n), T::Float8) if n.is_finite() => {
-            Value::Float8(super::text::parse_float8(&n.to_string())?)
+            Value::Float8(match short_numeric_float8(n) {
+                Some(x) => x,
+                None => super::text::parse_float8(&n.to_string())?,
+            })
         }
         (Value::Numeric(n), T::Float4) if n.is_finite() => {
             Value::Float4(super::text::parse_float4(&n.to_string())?)

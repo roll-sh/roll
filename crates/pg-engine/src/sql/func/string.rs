@@ -613,9 +613,7 @@ fn md5(a: &[Value], _: &FnCtx) -> Result<Value> {
         }
     };
     let h = md5::Md5::digest(bytes);
-    Ok(text(
-        h.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-    ))
+    Ok(text(crate::types::text::hex_bytes(&h, "")))
 }
 fn sha256(a: &[Value], _: &FnCtx) -> Result<Value> {
     use sha2::Digest;
@@ -658,7 +656,7 @@ fn encode(a: &[Value], _: &FnCtx) -> Result<Value> {
         return Ok(Value::Null);
     };
     Ok(text(match s(&a[1]).to_ascii_lowercase().as_str() {
-        "hex" => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+        "hex" => crate::types::text::hex_bytes(b, ""),
         "base64" => {
             let e = base64::engine::general_purpose::STANDARD.encode(b);
             // Postgres wraps base64 output at 76 characters.

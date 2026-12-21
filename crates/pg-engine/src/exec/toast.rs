@@ -156,6 +156,20 @@ pub fn put_new_row(t: &Table, key: Vec<u8>, row: &[Value], xid: u64, tid: Option
     txn.put_fresh(key, bytes)
 }
 
+/// One row of a sorted heap run, with its stored TID.
+pub(crate) fn append_row(
+    t: &Table,
+    key: &[u8],
+    row: &[Value],
+    xid: u64,
+    tid: crate::catalog::heapsim::Tid,
+    run: &mut crate::txn::spill::FreshRun,
+    txn: &mut Txn,
+) -> Result<()> {
+    let (bytes, _) = encode(t, key, row, xid, Some(tid), &[], None, txn)?;
+    run.push_row(key, &bytes)
+}
+
 /// A whole heap replaced under its old keys. Its previous out-of-line
 /// values have been deleted, so every pointer is made afresh.
 pub(crate) fn replace_heap(
@@ -169,10 +183,9 @@ pub(crate) fn replace_heap(
     let xid = ctx.txn.borrow_mut().cur_xid();
     for ((key, row), tid) in rows.iter().zip(tids) {
         ctx.check()?;
-        let (bytes, _) = encode(t, key, row, xid, Some(*tid), &[], None, &mut ctx.txn.borrow_mut())?;
-        run.push_row(key, &bytes)?;
+        append_row(t, key, row, xid, *tid, &mut run, &mut ctx.txn.borrow_mut())?;
     }
-    ctx.txn.borrow_mut().finish_heap_replacement(run)
+    ctx.txn.borrow_mut().finish_heap_run(run)
 }
 
 /// The pointers of the version stored under `key` now (the one a writer holding its lock

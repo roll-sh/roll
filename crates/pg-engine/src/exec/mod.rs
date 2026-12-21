@@ -198,6 +198,12 @@ pub trait Node {
         })
     }
 
+    /// Take the rest of the projected rows for the outer row of a nested loop's
+    /// last `next`. A reader that asks must consume the whole run in order.
+    fn projected_tail(&mut self) -> Option<nodes::ProjectedTail<'_>> {
+        None
+    }
+
     /// How many rows `next` would still return, counted without making them, by a node that
     /// can (its filter evaluated on each as `next` would; None: it can't, and nothing was
     /// read). What `count(*)` over a catalog scan reads.

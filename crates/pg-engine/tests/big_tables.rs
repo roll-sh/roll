@@ -672,6 +672,47 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// Compare generated numeric values with the numeric_out / float8in path,
+/// including display zeros and values past exact binary64 operands.
+#[test]
+fn generated_load_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE gen (i int, x float8, y numeric(12,2), h text);
+        INSERT INTO gen SELECT i, (i::bigint * 2654435761 % 1000003) / 1000.0,
+            i::bigint / 8.0, md5(i::text) FROM generate_series(-100, 100) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen
+        WHERE x = ((i::bigint * 2654435761 % 1000003) / 1000.0)::text::float8
+          AND y = round(i::numeric / 8.0, 2)
+          AND length(h) = 32 AND h = encode(decode(h, 'hex'), 'hex')"), ["[Int8(201)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE i = 1 AND h = 'c4ca4238a0b923820dcc509a6f75849b'"), ["[Int8(1)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
+        (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
+        WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
+    let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
+    assert_eq!(err.code, "22012");
+    let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
+    assert_eq!(err.code, "22003");
+}
+
+#[test]
+fn analyze_after_load_counts_indexes_without_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE loaded (k int PRIMARY KEY, v int) WITH (autovacuum_enabled = off);
+        CREATE INDEX loaded_v ON loaded (v);
+        INSERT INTO loaded SELECT k, k % 7 FROM generate_series(1, 2000) k;
+        VACUUM ANALYZE loaded");
+    for (n, vacuum) in [(2000, ""), (1900, "DELETE FROM loaded WHERE k <= 100;\nVACUUM (ANALYZE, INDEX_CLEANUP OFF) loaded")] {
+        run(&mut s, vacuum);
+        let q = format!("SELECT count(*) FROM pg_class WHERE relname IN ('loaded_pkey','loaded_v')
+            AND reltuples = {n} AND relpages > 1 AND relpages * 8192 = pg_relation_size(oid)");
+        assert_eq!(rows(&mut s, &q), ["[Int8(2)]"]);
+    }
+}
+
 /// A savepoint forces the row-at-a-time build. Compare its entire btree image
 /// (prefix sizes, postings and TIDs included) with both sorted-run builds.
 #[test]
@@ -2234,6 +2275,22 @@ fn create_table_as_streams_its_rows() {
             assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t}_c")), [format!("[Int8({n})]")]);
             assert_eq!(rows(&mut s, &format!("SELECT * FROM {t}_c ORDER BY id")), rows(&mut s, &format!("SELECT * FROM {t} ORDER BY id")), "{t}");
         }
+        // A decoded row at the model limit, one on the first batch's flush,
+        // then both paths again. The new heap must preserve values and TIDs.
+        run(&mut s, "CREATE TABLE mix (id int, v text);
+            ALTER TABLE mix ALTER COLUMN v SET STORAGE EXTERNAL;
+            INSERT INTO mix SELECT i, CASE WHEN i IN (999, 1000, 1001, 1200) THEN repeat('x', 3000) ELSE repeat('b', i % 99) END || i FROM generate_series(1, 1400) i;
+            BEGIN;
+            CREATE TABLE copied AS SELECT * FROM mix;
+            ROLLBACK;
+            BEGIN;
+            CREATE TABLE copied AS SELECT * FROM mix;
+            SAVEPOINT sp;
+            UPDATE copied SET v = 'gone' WHERE id = 1001;
+            ROLLBACK TO sp;
+            CREATE TABLE decoded AS SELECT id, v || '' AS v FROM mix");
+        assert_eq!(rows(&mut s, "SELECT id, ctid, v FROM copied ORDER BY id"), rows(&mut s, "SELECT id, ctid, v FROM decoded ORDER BY id"));
+        run(&mut s, "UPDATE copied SET v = 'changed' WHERE id = 1200;\nCOMMIT");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2242,6 +2299,12 @@ fn create_table_as_streams_its_rows() {
         run(&mut s, "CREATE TABLE f AS SELECT * FROM src1500");
         assert_eq!(rows(&mut s, "SELECT pg_relation_size('f') = pg_relation_size('m1500'), count(*) FROM f"), ["[Bool(true), Int8(1500)]"]);
     });
+    eng.shutdown();
+    drop(eng);
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
+               rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
 }
 
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's

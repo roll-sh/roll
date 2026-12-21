@@ -506,6 +506,70 @@ impl HashTable {
         if self.nbatch > 1 { hash.rotate_right(self.nbuckets.trailing_zeros()) & (self.nbatch - 1) } else { 0 }
     }
 
+    /// A projected join with column keys, building a table in batches.
+    /// For a lookup's run of matches keep one working row. Only the table
+    /// and its skew buckets need owned copies.
+    pub(super) fn build_projected(
+        &mut self,
+        node: &mut dyn super::Node,
+        keys: &[usize],
+        ktypes: &[crate::types::DataType],
+        keep_nulls: bool,
+        types: &[crate::types::DataType],
+        order: &[usize],
+        cat: &crate::catalog::Catalog,
+        ctx: &ExecCtx,
+    ) -> Result<()> {
+        use crate::storage::row::encode_value;
+        let hash = |row: &[Value]| {
+            (keep_nulls || !keys.iter().any(|&c| row[c].is_null()))
+                .then(|| super::pghash::combine_refs(keys.iter().map(|&c| &row[c]), ktypes, Some(cat)))
+        };
+        let mut lens = super::workmem::OrderLen::default();
+        let mut enc = Vec::new();
+        while let Some(mut row) = node.next(ctx)? {
+            let Some(mut tail) = node.projected_tail() else {
+                if let Some(h) = hash(&row) {
+                    let len = lens.of(&row, types, order, ctx);
+                    self.build_insert(row, h, len, ctx)?;
+                }
+                continue;
+            };
+            let outer = row.len() - tail.inner_width();
+            let prefix = super::workmem::OrderPrefix::new(&row, outer, types, order, ctx);
+            enc.clear();
+            loop {
+                if let Some(h) = hash(&row) {
+                    let len = prefix.of(&row, types, order, ctx);
+                    let batch = self.batch_of(h);
+                    if batch == self.curbatch || self.skew_bucket(h).is_some() {
+                        self.build_insert(row.clone(), h, len, ctx)?;
+                    } else {
+                        // The file uses row order, independently of the tuple's order.
+                        // Encode its header and outer values once, on the first spill.
+                        if enc.is_empty() {
+                            crate::storage::sst::put_varint(&mut enc, row.len() as u64);
+                            for v in &row[..outer] {
+                                encode_value(&mut enc, v);
+                            }
+                        }
+                        let start = enc.len();
+                        for v in &row[outer..] {
+                            encode_value(&mut enc, v);
+                        }
+                        self.files.save_raw(batch as usize, INNER, h, &enc, len, ctx)?;
+                        enc.truncate(start);
+                        self.total_tuples += 1;
+                    }
+                }
+                if !tail.advance(&mut row, ctx)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// MultiExecPrivateHash: an inner row (not one of a NULL key it drops).
     pub fn build_insert(&mut self, row: Row, hash: u32, tlen: i64, ctx: &ExecCtx) -> Result<()> {
         match self.skew_bucket(hash) {
