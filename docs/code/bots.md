@@ -2487,9 +2487,10 @@ to start them. A home an older image laid out stays one user, as does a daemon t
 switch users: as `roll` with no capability, never root, and without the `isolated` feature. A
 bot's turn gets `full_access` only on a daemon that named it, and such a daemon never runs a
 `bot.start` in `full_access`. An agent's fork, message or edit never runs a turn above
-`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches, steered or queued. Two
-users only where roll's control plane made the sandbox for them (`ROLL_AGENT_LAYOUT`, which no
-tenant can set). The container's env (the owner's keys, copied secrets) reaches only what agents
+`auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches, steered, queued or
+delegated. Two users only where roll's control plane made the sandbox for them with an image known
+to do it (`ROLL_AGENT_LAYOUT`, which no tenant can set), on a home whose marker no single user
+could have made; a boot as one user ends that for good. The container's env (the owner's keys, copied secrets) reaches only what agents
 run, through a static entrypoint, never names that make programs load code.
 
 Accepted for now:

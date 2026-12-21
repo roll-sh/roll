@@ -365,6 +365,12 @@ impl SandboxBackend for Docker {
         Some(self.config.image.clone())
     }
 
+    /// By the image's own label (deploy/agent/Dockerfile's `sh.roll.agent.layout`).
+    async fn two_users(&self) -> bool {
+        let format = r#"{{index .Config.Labels "sh.roll.agent.layout"}}"#;
+        docker(&["image", "inspect", "-f", format, &self.config.image], TIMEOUT).await.is_ok_and(|l| l.trim() == "two-users")
+    }
+
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
         let out = match docker(&["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.Config.Image}}", check_name(backend_id)?], TIMEOUT).await {
             Ok(o) => o,

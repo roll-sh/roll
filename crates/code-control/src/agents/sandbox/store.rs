@@ -69,7 +69,11 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     -- Last image reported by the backend. NULL until first observed.
     image TEXT,
     -- Digest requested while pending. Retained on fallback until a successful boot or retry.
-    image_target TEXT
+    image_target TEXT,
+    -- 1: its backend may still hold names an older roll let into its env that make programs load
+    -- code (agent_proto::SANDBOX_ENV_INJECTION): its next start takes them out, then it's 0.
+    -- Sandboxes from before are 1; one made since starts 0 (its env was refused them).
+    env_scrub INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -101,6 +105,9 @@ pub struct SandboxRow {
     pub backend_id: Option<String>,
     pub image: Option<String>,
     pub image_target: Option<String>,
+    /// Its backend may still hold names that make programs load code: the next start takes them
+    /// out (`EnvChange::scrub`), and only then is this cleared ([`env_scrubbed`]).
+    pub env_scrub: bool,
     pub size: Size,
     /// What it's charged an hour, as of the last look.
     pub rates: Option<SandboxRates>,
@@ -181,7 +188,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -234,6 +241,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         },
         image: r.get(30)?,
         image_target: r.get(31)?,
+        env_scrub: r.get::<_, i64>(32)? != 0,
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -330,6 +338,11 @@ pub struct NewSandbox<'a> {
     pub project: Option<&'a str>,
 }
 
+/// Its backend took out the names that make programs load code ([`SandboxRow::env_scrub`]).
+pub fn env_scrubbed(db: &code_sql::Db, id: &str) -> code_sql::Result<()> {
+    db.write(|c| c.execute("UPDATE agent_sandboxes SET env_scrub = 0 WHERE id = ?", [id]).map(drop))
+}
+
 /// A sandbox and its machine, at once.
 pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created> {
     let now = code_sql::now_ms();
@@ -342,7 +355,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0)"),
             params![
                 n.id,
                 n.owner_id,

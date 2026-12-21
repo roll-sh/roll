@@ -204,9 +204,16 @@ impl Client {
         // the open refuses a step out of the workspace itself).
         let path = policy::contained(&self.root, &path.display().to_string())
             .ok_or_else(|| refused("the path left the workspace"))?;
-        let file = self.open(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC).await?;
+        // Not waiting on a FIFO, and only into a regular file (no truncation of anything else).
+        let file = self.open(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK).await?;
         let content = content.to_owned();
-        tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut &file, content.as_bytes()))
+        tokio::task::spawn_blocking(move || {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            file.set_len(0)?;
+            std::io::Write::write_all(&mut &file, content.as_bytes())
+        })
             .await
             .map_err(|e| refused(e.to_string()))?
             .map_err(|e| refused(format!("{}: {e}", path.display())))?;

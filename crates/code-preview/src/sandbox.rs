@@ -8,8 +8,10 @@
 //! owner's provider keys) again: this backend keeps it sealed with `ROLL_SECRET_KEY` in S3
 //! (`code/sandboxes/<id>.sealed`; bundles' `code/runs/` expires in a day) until the sandbox is deleted. Each start hands it to the
 //! task the way checks get theirs: in a bundle behind a presigned URL, never in the `RunTask`
-//! request. `fetch` writes it to `/roll/env` (owned by the sandbox's user, who removes it once
-//! it's read).
+//! request. `fetch` writes it to `/roll/env`, which the image's static entrypoint
+//! (deploy/agent/entry.c, `ROLL_AGENT_ENV_FILE`) reads and removes before anything dynamic runs,
+//! so the tenant's env reaches only what agents run. Names that make programs load code are never
+//! kept or handed over (`without_injection`).
 //!
 //! After a deployment-key rotation roll code's reseal (`code_control::reseal`, the cluster
 //! singleton `reseal`) has this backend seal each kept env that only an older key opens again
@@ -117,7 +119,9 @@ impl FargateSandboxes {
     }
 
     async fn keep(&self, spec: &SandboxSpec) -> Result<(), BackendError> {
-        let kept = Kept { env: spec.env.clone(), cpu: spec.size.cpu, memory_gb: spec.size.memory_gb, disk_gb: spec.size.disk_gb };
+        let mut env = spec.env.clone();
+        code_control::agents::sandbox::without_injection(&mut env);
+        let kept = Kept { env, cpu: spec.size.cpu, memory_gb: spec.size.memory_gb, disk_gb: spec.size.disk_gb };
         let json = serde_json::to_string(&kept).map_err(transient)?;
         let sealed = self.sealer.seal(&Self::scope(&spec.id), &json);
         self.fargate.s3().put(&self.kept_key(&spec.id), PutPayload::from(sealed.into_bytes())).await.map_err(transient)?;
@@ -198,7 +202,9 @@ impl FargateSandboxes {
 
     async fn launch(&self, sandbox_id: &str) -> Result<(), BackendError> {
         let name = task_name(sandbox_id);
-        let kept = self.kept(sandbox_id).await?;
+        let mut kept = self.kept(sandbox_id).await?;
+        // Kept before roll refused names that make programs load code: never handed over.
+        code_control::agents::sandbox::without_injection(&mut kept.env);
         let bundle = format!("{name}-{}", crate::docker::random_suffix());
         self.fargate.upload(&bundle, kept.env, None, None).await.map_err(transient)?;
         let url = self.fargate.bundle_url(&bundle).await.map_err(transient)?;
@@ -257,6 +263,12 @@ fn check(name: &str) -> Result<String, BackendError> {
 impl SandboxBackend for FargateSandboxes {
     fn name(&self) -> &'static str {
         "fargate"
+    }
+
+    /// A task's home is fresh every start (nothing is kept across a stop), so no older image's
+    /// single user ever wrote the home a two-user one lays out.
+    async fn two_users(&self) -> bool {
+        true
     }
 
     fn hourly_cost(&self, size: &Size) -> HourlyCost {

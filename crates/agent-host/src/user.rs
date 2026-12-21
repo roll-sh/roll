@@ -37,6 +37,8 @@ use std::sync::OnceLock;
 pub const RUN_AS: &str = "ROLL_AGENT_RUN_AS";
 /// The daemon's own user (`roll` when unset), which [`enter`] drops to from root.
 pub const DAEMON_USER: &str = "ROLL_AGENT_DAEMON_USER";
+/// Set by the root step when the daemon it starts runs as one user.
+const ONE_USER: &str = "ROLL_AGENT_ONE_USER";
 /// The memfd that carries the tenant's env from the root step to the daemon.
 pub const TENANT_FD: &str = "ROLL_AGENT_TENANT_FD";
 /// The file in the daemon's data directory that says the home was laid out for two users.
@@ -231,6 +233,12 @@ pub async fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// as the daemon's user with no capability: it mustn't start then.
 pub fn enter() -> anyhow::Result<()> {
     take_tenant();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(ONE_USER).is_some() {
+        // SAFETY: before any other thread exists (`roll`'s main calls this first).
+        unsafe { std::env::remove_var(ONE_USER) };
+        linux::one_user()?;
+    }
     let Some(name) = std::env::var(RUN_AS).ok().filter(|n| !n.trim().is_empty()) else {
         return Ok(());
     };
@@ -256,7 +264,11 @@ fn take_tenant() {
                 let _ = TENANT.set(vars);
                 let _ = TENANT_MEMFD.set(fd);
             }
-            Err(e) => eprintln!("roll agent: the container's env didn't come through ({e}): agents run without it"),
+            Err(e) => {
+                eprintln!("roll agent: the container's env didn't come through ({e}): agents run without it");
+                // SAFETY: the descriptor the root step named for this process alone.
+                unsafe { libc::close(fd) };
+            }
         }
     }
 }
@@ -454,8 +466,9 @@ mod linux {
                 cmd.env(k, v);
             }
             if agent.is_none() {
-                // One user: the start again doesn't try (or say it) a second time.
-                cmd.env_remove(super::RUN_AS);
+                // One user: the start again doesn't try (or say it) a second time, and takes the
+                // home's two-user marker out ([`one_user`]).
+                cmd.env_remove(super::RUN_AS).env(super::ONE_USER, "1");
             }
             cmd.env("PATH", super::DAEMON_PATH)
                 .env("LANG", "C.UTF-8")
@@ -489,12 +502,15 @@ mod linux {
             blob.extend_from_slice(v.as_bytes());
             blob.push(0);
         }
-        // SAFETY: a NUL-terminated name and no flags (not close-on-exec: the daemon's start again reads it).
-        let fd = cvt(unsafe { libc::memfd_create(c"roll-tenant-env".as_ptr(), 0) }.into())? as i32;
-        // SAFETY: the memfd we just made; nothing else owns it until the exec.
-        let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        // SAFETY: a NUL-terminated name; sealable, not close-on-exec (the daemon's start again reads it).
+        let fd = cvt(unsafe { libc::memfd_create(c"roll-tenant-env".as_ptr(), libc::MFD_ALLOW_SEALING) }.into())? as i32;
+        // SAFETY: the memfd we just made and own: closed if it isn't handed over.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
         f.write_all(&blob)?;
-        Ok(fd)
+        // What the daemon reads is what was written: no write, grow, shrink or new seal.
+        // SAFETY: fcntl on that descriptor.
+        cvt(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE) }.into())?;
+        Ok(std::os::fd::IntoRawFd::into_raw_fd(f))
     }
 
     /// The tenant's env from the memfd `fd` (read from its start, at most 4 MiB), which goes
@@ -544,7 +560,7 @@ mod linux {
             "this sandbox was made before two users (a new one gets them)"
         );
         let data = crate::config::default_home()?;
-        let fresh = match layout(&data)? {
+        let fresh = match layout(&data, agent.uid)? {
             Layout::Fresh => true,
             Layout::TwoUsers => false,
             Layout::OneUser => bail!("{} was laid out for one user by an older image, and stays so (a new sandbox gets two)", data.display()),
@@ -564,7 +580,7 @@ mod linux {
             ensure!(made? == agent.uid, "what it makes as {} isn't {}'s", agent.name, agent.name);
         }
         if fresh {
-            write_layout(&data)?;
+            write_layout(&data, &agent)?;
         }
         // Keep the three, not across exec: nothing the daemon starts inherits them.
         let _ = prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong);
@@ -582,28 +598,43 @@ mod linux {
         OneUser,
     }
 
-    pub(super) fn layout(data: &Path) -> std::io::Result<Layout> {
+    /// The home's layout from its data directory. Two users only by its marker: a regular file,
+    /// one link, owned by the agent user (`agent_uid`) inside the daemon's own 0700 directory.
+    /// Nothing that ran as `roll` alone (an older image, a boot that couldn't switch users) can
+    /// make a file another user owns, and the agent user can't reach that directory: only a
+    /// daemon that could act as the agent laid it out ([`write_layout`]).
+    pub(super) fn layout(data: &Path, agent_uid: u32) -> std::io::Result<Layout> {
         match std::fs::symlink_metadata(data) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Layout::Fresh),
             Err(e) => Err(e),
             Ok(m) if !m.is_dir() => Ok(Layout::OneUser),
-            Ok(_) => Ok(match std::fs::read_to_string(data.join(super::LAYOUT_FILE)) {
-                Ok(text) if text == super::LAYOUT => Layout::TwoUsers,
-                _ => Layout::OneUser,
-            }),
+            Ok(_) => {
+                let marker = data.join(super::LAYOUT_FILE);
+                let ok = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.uid() == agent_uid)
+                    && std::fs::read_to_string(&marker).is_ok_and(|text| text == super::LAYOUT);
+                Ok(if ok { Layout::TwoUsers } else { Layout::OneUser })
+            }
         }
     }
 
-    /// The data directory, made with its layout file in a sibling and renamed into place, so a
-    /// stop half-way never leaves a data directory without one.
-    fn write_layout(data: &Path) -> anyhow::Result<()> {
+    /// The data directory, made with its marker in a sibling and renamed into place, so a stop
+    /// half-way never leaves a data directory without one. The marker is made as the agent user
+    /// in its home (so it's that user's) and moved in by the daemon.
+    fn write_layout(data: &Path, agent: &Agent) -> anyhow::Result<()> {
         let parent = data.parent().context("the data directory has no parent")?;
         std::fs::create_dir_all(parent)?;
         let staged = parent.join(format!(".roll-agent-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staged);
         std::fs::DirBuilder::new().mode(0o700).create(&staged)?;
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(staged.join(super::LAYOUT_FILE))?.write_all(super::LAYOUT.as_bytes())?;
+        let made = agent.home.join(format!(".roll-layout-{}", std::process::id()));
+        {
+            let _as = FsIdentity::switch(agent.uid, agent.gid)?;
+            let _ = std::fs::remove_file(&made);
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o444).open(&made)?.write_all(super::LAYOUT.as_bytes())?;
+        }
+        std::fs::rename(&made, staged.join(super::LAYOUT_FILE))?;
         std::fs::rename(&staged, data).with_context(|| format!("making {}", data.display()))?;
+        ensure!(layout(data, agent.uid)? == Layout::TwoUsers, "{} didn't come out laid out for two users", data.display());
         Ok(())
     }
 
@@ -645,6 +676,7 @@ mod linux {
                 std::env::set_var("LOGNAME", &d.name);
                 std::env::set_var("SHELL", &d.shell);
             }
+            one_user()?;
         }
         ensure!(capget()? == (0, 0, 0), "capabilities left");
         for cap in 0..64 {
@@ -652,6 +684,16 @@ mod linux {
         }
         ensure!(prctl(libc::PR_GET_NO_NEW_PRIVS, 0)? == 1, "no new privileges isn't set");
         Ok(())
+    }
+
+    /// A home laid out for two users that runs one user now (what agents run could change the
+    /// daemon's data this time) is never two users again: its marker goes.
+    pub(super) fn one_user() -> anyhow::Result<()> {
+        let data = crate::config::default_home()?;
+        match std::fs::remove_file(data.join(super::LAYOUT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("taking {}'s two-user marker out: {e}", data.display()),
+            _ => Ok(()),
+        }
     }
 
     /// Every capability out of this thread's effective, permitted, inheritable and ambient sets.
@@ -759,20 +801,24 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        /// Only a home the daemon lays out itself gets two users; an older image's stays one.
+        /// Two users only by a marker another user owns (only a daemon that can act as the agent
+        /// makes one); an older image's home, or a marker its single user wrote, is one user.
         #[test]
         fn a_home_is_fresh_two_users_or_one() {
+            use std::os::unix::fs::MetadataExt;
             let dir = tempfile::tempdir().unwrap();
             let data = dir.path().join("share/roll/agent");
-            assert_eq!(super::layout(&data).unwrap(), super::Layout::Fresh);
-            super::write_layout(&data).unwrap();
-            assert_eq!(super::layout(&data).unwrap(), super::Layout::TwoUsers);
-            let old = dir.path().join("old");
-            std::fs::create_dir(&old).unwrap();
-            std::fs::write(old.join("agent.db"), "").unwrap();
-            assert_eq!(super::layout(&old).unwrap(), super::Layout::OneUser);
-            std::fs::write(old.join(super::super::LAYOUT_FILE), "something else").unwrap();
-            assert_eq!(super::layout(&old).unwrap(), super::Layout::OneUser);
+            assert_eq!(super::layout(&data, 1).unwrap(), super::Layout::Fresh);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("agent.db"), "").unwrap();
+            assert_eq!(super::layout(&data, 1).unwrap(), super::Layout::OneUser);
+            std::fs::write(data.join(super::super::LAYOUT_FILE), super::super::LAYOUT).unwrap();
+            let me = std::fs::metadata(&data).unwrap().uid();
+            // Written by this (the daemon's) user: forged. By the agent's: laid out.
+            assert_eq!(super::layout(&data, me.wrapping_add(1)).unwrap(), super::Layout::OneUser);
+            assert_eq!(super::layout(&data, me).unwrap(), super::Layout::TwoUsers);
+            std::fs::write(data.join(super::super::LAYOUT_FILE), "something else").unwrap();
+            assert_eq!(super::layout(&data, me).unwrap(), super::Layout::OneUser);
         }
 
         #[test]

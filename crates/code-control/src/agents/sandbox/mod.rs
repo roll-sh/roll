@@ -511,6 +511,12 @@ impl std::fmt::Debug for SandboxSpec {
     }
 }
 
+/// `env` without a name that makes programs load code ([`agent_proto::SANDBOX_ENV_INJECTION`]):
+/// what every backend hands a sandbox, kept envs too.
+pub fn without_injection(env: &mut BTreeMap<String, String>) {
+    env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
+}
+
 /// How a start changes a sandbox's env ([`SandboxBackend::start_with`]): the values copied from
 /// roll secrets as their copier reads them now, and the variables to take out. `Debug` shows only
 /// names.
@@ -654,6 +660,12 @@ pub trait SandboxBackend: Send + Sync {
     /// The configured image, when a sandbox can move to it.
     fn image(&self) -> Option<String> {
         None
+    }
+    /// Whether what a sandbox made now boots is known to lay a fresh home out for two users
+    /// (docs/code/agents.md, "Two users"): only then does its env say so (`ROLL_AGENT_LAYOUT`).
+    /// Unknown is `false`.
+    async fn two_users(&self) -> bool {
+        false
     }
     /// Read where the image is published again (machines: the deploy's pin). `true`: [`Self::image`]
     /// changed.

@@ -339,7 +339,13 @@ struct Budget {
 /// The names of the skills Cursor can run in `cwd` (T3's `inspectCursorSkills`): every directory
 /// holding a `SKILL.md` under the skill roots, project first. Symlinked roots are scanned once; a
 /// link out of a root shows its own `SKILL.md` but is never walked; `node_modules` is skipped.
+/// Scanned as the agent user (`crate::user`); a `SKILL.md` is read from its folder's descriptor,
+/// a regular file only (`crate::fs::open_beneath`).
 pub fn skill_names(cwd: &Path, home: Option<&Path>) -> BTreeSet<String> {
+    crate::user::as_agent(|| Ok(scan(cwd, home))).unwrap_or_default()
+}
+
+fn scan(cwd: &Path, home: Option<&Path>) -> BTreeSet<String> {
     let below = |base: &Path| [".cursor", ".agents", ".codex", ".claude"].map(|d| base.join(d).join("skills"));
     let mut roots: Vec<PathBuf> = below(cwd).into();
     if let Some(home) = home {
@@ -366,14 +372,15 @@ fn visit(root: &Path, dir: &Path, depth: usize, budget: &mut Budget, visited: &m
         return;
     }
     budget.stats -= 1;
-    let skill = dir.join("SKILL.md");
-    if let Ok(meta) = std::fs::metadata(&skill)
+    if let Ok(file) = crate::fs::open_beneath(&real, Path::new("SKILL.md"), libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        && let Ok(meta) = file.metadata()
         && meta.is_file()
         && let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::trim).filter(|n| !n.is_empty())
     {
         let mut visible = true;
+        let mut text = String::new();
         if meta.len() <= SKILL_BYTES.min(budget.bytes)
-            && let Ok(text) = std::fs::read_to_string(&skill)
+            && std::io::Read::read_to_string(&mut std::io::Read::take(file, SKILL_BYTES), &mut text).is_ok()
         {
             budget.bytes -= meta.len();
             visible = cli_visible(&text);

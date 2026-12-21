@@ -338,7 +338,12 @@ pub async fn write(root: &Path, rel: &str, text: &str) -> Result<String, FsError
     let text = text.to_owned();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        let mut file = open_beneath(&root, &rel, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW, 0o644)?;
+        // Not waiting on a FIFO, and only into a regular file (no truncation of anything else).
+        let mut file = open_beneath(&root, &rel, libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0o644)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("that's not a regular file"));
+        }
+        file.set_len(0)?;
         file.write_all(text.as_bytes())?;
         file.flush()
     })

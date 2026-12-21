@@ -1808,7 +1808,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     task. The env is kept sealed with `ROLL_SECRET_KEY` in S3 (`code/sandboxes/<id>.sealed`) until
     the sandbox is deleted, since every start needs it again, and goes to the task in a bundle
     behind a short presigned URL, never in the `RunTask` request; `fetch` writes it to
-    `/roll/env`, which the sandbox's command removes once read. After a deployment-key rotation
+    `/roll/env`, which the image's static entrypoint reads and removes before anything dynamic runs
+    ("Two users"). After a deployment-key rotation
     roll code's reseal (`code-control/src/reseal.rs`, the cluster singleton `reseal`) seals each
     kept env that only an older key opens again with the new one, a page of 250 after a cursor,
     each replaced only while it's still the object read (S3's `If-Match` on its ETag), so a start
@@ -2002,12 +2003,17 @@ injected command therefore can't read or change what the daemon keeps:
 
 - **Only a sandbox made for it.** Two users only where roll's control plane said so when it made
   the sandbox on a disk of its own (`ROLL_AGENT_LAYOUT=two-users` in its env: only roll sets
-  `ROLL_*`, an owner's env and copied secrets never hold one), never from a file an older image's
-  single user could have written; and only on a home whose data directory the daemon makes itself,
-  with a layout file in it (`layout`, written in a sibling and renamed into place, after it checked
-  that what it makes as the agent user is that user's). Any other home stays exactly as it is:
-  nothing in it moves or changes owner, the daemon runs as `roll` with no capability, and its
-  `hello` doesn't name the `isolated` feature. People's sandboxes become two-user when they're
+  `ROLL_*`, an owner's env and copied secrets never hold one), and only with an image known to do
+  it (`SandboxBackend::two_users`: on roll's machines the deploy's pin says `"two_users": true`,
+  which the image workflow writes; the docker backend reads the image's `sh.roll.agent.layout`
+  label; on Fargate a task's home is fresh every start). And only on a home whose data directory
+  the daemon lays out itself, with a marker in it (`layout`) that no single user could have made:
+  a file owned by the agent user, made as that user (after the daemon checked it can act as it)
+  and moved into the daemon's own 0700 directory, where the agent user can't reach it. A boot that
+  runs as one user on such a home takes the marker out for good: what agents ran that time could
+  have changed the daemon's data. Any other home stays exactly as it is: nothing in it moves or
+  changes owner, the daemon runs as `roll` with no capability, and its `hello` doesn't name the
+  `isolated` feature. People's sandboxes become two-user when they're
   made again; a bot gets a fresh sandbox of its own when full access is turned on (#3086).
 - **The daemon's data** (`~roll/.local/share/roll/agent`: `agent.db` with the seal key, the
   endpoint keys sealed to it, settings and the lowered modes of bots' turns; `config.toml`; the
@@ -2046,17 +2052,20 @@ injected command therefore can't read or change what the daemon keeps:
 - **The container's env is the tenant's.** The owner's provider keys and copied secrets come in
   the container's env, which nothing dynamically linked ever runs with as root: the image's
   entrypoint is `deploy/agent/entry.c`, linked statically against musl (no loader, and musl reads
-  none of those names). It hands everything but roll's `ROLL_*` variables and who and where the
-  process is to the daemon in a memfd (`ROLL_AGENT_TENANT_FD`), drops names that make a loader or a
+  none of those names), on every backend (Fargate's task runs it too, which reads and removes the
+  env `fetch` writes, `ROLL_AGENT_ENV_FILE`). It hands everything but roll's `ROLL_*` variables
+  and who and where the process is to the daemon in a sealed memfd (`ROLL_AGENT_TENANT_FD`; no
+  write, grow or shrink), drops names that make a loader or a
   runtime load code (`LD_*`, `DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `NODE_OPTIONS`, …:
   `agent_proto::SANDBOX_ENV_INJECTION`; a test keeps the two lists equal), and starts tini and
   `roll` with a fixed env (`PATH`, `LANG`, `HOME` and the `ROLL_*` ones). `roll`'s own drop hands
   the memfd on the same way. The daemon gives the tenant's env only to what agents run (and its own
   `op`), and reads the few names it needs from it (`user::env_var`). roll also refuses those names
   when a sandbox is made, leaves them out when its copied secrets are read again, takes them out of
-  a docker sandbox's env whenever its container is made again, and, on roll's machines (whose env
-  it can't read), unsets the known ones (`SANDBOX_ENV_INJECTION_KNOWN`) at the first start of a new
-  image.
+  a docker sandbox's env whenever its container is made again, never keeps or uploads them on
+  Fargate, and, on roll's machines (whose env it can't read), unsets the known ones
+  (`SANDBOX_ENV_INJECTION_KNOWN`) at the first start of a new image and at the next start of every
+  sandbox made before (`env_scrub`, cleared only once a start took them out).
 - **The privilege.** The container starts as root only for `roll agent up` to drop to `roll` first
   thing (before its runtime's threads exist). On a fresh home it keeps CAP_SETUID, CAP_SETGID and
   CAP_KILL across one exec (ambient), then only in its own permitted and effective sets, never
@@ -2078,10 +2087,13 @@ injected command therefore can't read or change what the daemon keeps:
   gives a fork an agent asked for of a `full_access` thread `auto_edit`, and lowers a
   `full_access` thread, under its lock, before an agent's message or edit in it. A session
   running above the thread's mode is never steered: the steering restart goes on in a session at
-  the thread's mode. A queued message an agent sent or edited keeps that: when it's promoted or
-  drained, the thread is held to `auto_edit` first. The relay sends those commands to a daemon
-  that doesn't name the feature only for a thread its mirror holds there below `full_access`, and
-  a bot's turn brings its home up to the feature first (`home_update`).
+  the thread's mode, held to `auto_edit` again when it runs. A queued message an agent sent or
+  edited keeps that: when it's promoted or drained, the thread is held to `auto_edit` first (a
+  promotion that fails keeps the mark). While an agent's words wait (a restart, a queued
+  message), the thread's mode isn't raised. A delegated follow-up carries its delegator's: from a
+  thread below `full_access`, the child is held to `auto_edit` too. The relay sends none of those
+  commands to a daemon that doesn't name the feature, and a bot's turn brings its home up to it
+  first (`home_update`).
 - **Off the image** (a person's own `roll agent up`): `ROLL_AGENT_RUN_AS` is unset and nothing
   changes. One user, as before: the person already trusts their own processes.
 

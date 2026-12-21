@@ -1587,6 +1587,18 @@ async fn an_agents_steer_restarts_a_full_access_session_at_auto_edit() {
     assert_eq!(reply, Reply::Ok);
     let calls = first.wait_calls(|c| c.contains(&Call::Interrupt)).await;
     assert!(!calls.iter().any(|c| matches!(c, Call::Steer(_))), "{calls:?}");
+    // While its words wait for the restart, the thread's mode isn't raised under them.
+    let raise = Command::ThreadConfigure {
+        thread: thread.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: None,
+        runtime_mode: Some(RuntimeMode::FullAccess),
+        interaction_mode: None,
+    };
+    assert!(is_err(&w.run(raise).await, ErrorCode::Conflict));
     first.emit(ProviderEvent::TurnEnded(TurnEnd::Interrupted));
     let second = fake.session(1).await;
     assert_eq!(second.config.runtime_mode, RuntimeMode::AutoEdit);

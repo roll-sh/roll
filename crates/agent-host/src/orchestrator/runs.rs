@@ -53,6 +53,9 @@ pub(crate) struct Active {
     thread_usage_before: Usage,
     /// Steering input waiting for the interrupted turn to end (T3's steering restart).
     restart_with: Option<TurnInput>,
+    /// An agent sent some of `restart_with`: the restart holds the thread to `auto_edit` again
+    /// (agent_proto `feature::AGENT_CEILING`), and its mode isn't raised meanwhile.
+    pub(crate) restart_agent: bool,
     interrupting: bool,
     /// The run is a compaction (`/compact` on a provider that can): it can't be steered, so
     /// messages sent to steer it queue behind it instead (T3's `CommandPolicy`).
@@ -104,6 +107,7 @@ impl Active {
             usage_turn: Usage::default(),
             thread_usage_before,
             restart_with: None,
+            restart_agent: false,
             interrupting: false,
             compacting: false,
             parked: false,
@@ -272,7 +276,7 @@ impl Host {
             SendMode::Queue => self.enqueue(&mut rt, input)?,
             SendMode::Steer if compacting => self.enqueue(&mut rt, input)?,
             SendMode::Steer => {
-                self.steer(&mut rt, input).await?;
+                self.steer(&mut rt, input, agent).await?;
                 return Ok(Reply::Ok);
             }
         };
@@ -362,23 +366,30 @@ impl Host {
             return Err(Fail::Conflict("the conversation is being compacted; the message goes once that's done".into()));
         }
         let queued = rt.thread.queued.remove(i);
-        if rt.private.agent_queued.remove(&queued.id) {
+        // An agent's: the thread is held to `auto_edit`; the mark stays until it's gone out.
+        let agent = rt.private.agent_queued.contains(&queued.id);
+        if agent {
             self.hold_for_agent(&mut rt)?;
-            self.save_private(&rt)?;
         }
         let input = TurnInput { text: queued.text.clone(), attachments: queued.attachments.clone() };
         if rt.active.is_none() {
             self.put_thread(&mut rt)?;
             let run = self.start_run(&mut rt, input).await?;
+            if rt.private.agent_queued.remove(&queued.id) {
+                self.save_private(&rt)?;
+            }
             return Ok(Reply::Created { id: run.0 });
         }
         self.put_thread(&mut rt)?;
-        if let Err(fail) = self.steer(&mut rt, input).await {
-            // Not sent: back in its place.
+        if let Err(fail) = self.steer(&mut rt, input, agent).await {
+            // Not sent: back in its place, still an agent's.
             let at = i.min(rt.thread.queued.len());
             rt.thread.queued.insert(at, queued);
             self.put_thread(&mut rt)?;
             return Err(fail);
+        }
+        if rt.private.agent_queued.remove(&queued.id) {
+            self.save_private(&rt)?;
         }
         Ok(Reply::Ok)
     }
@@ -1082,6 +1093,12 @@ impl Host {
         if !matches!(end, TurnEnd::Failed(_))
             && let Some(input) = active.restart_with.take()
         {
+            // An agent's words are in it: held to `auto_edit` again, whatever happened meanwhile.
+            if std::mem::take(&mut active.restart_agent)
+                && let Err(fail) = self.hold_for_agent(rt)
+            {
+                return self.finish_run(rt, RunStatus::Failed, Some(format!("{fail:?}"))).await;
+            }
             // T3's steering restart: the same run goes on with a new provider turn that carries
             // the steering input. Requests of the interrupted turn are gone with it.
             let batch = self.cancel_requests(rt);
@@ -1251,7 +1268,9 @@ impl Host {
         Ok((checkpoint, files))
     }
 
-    async fn steer(&self, rt: &mut Rt, input: TurnInput) -> Res<()> {
+    /// `agent`: an agent sent it, so whatever runs it runs at the thread's mode, held to
+    /// `auto_edit` (`restart_agent`).
+    async fn steer(&self, rt: &mut Rt, input: TurnInput, agent: bool) -> Res<()> {
         let text = attachments::with_names(&input.text, &input.attachments).into_owned();
         if rt.active.as_ref().is_some_and(|a| a.parked) {
             // Nothing is running to steer: the input goes on with the run, withdrawing what it
@@ -1278,6 +1297,7 @@ impl Host {
             return Ok(());
         }
         let active = rt.active.as_mut().expect("still active");
+        active.restart_agent |= agent;
         match &mut active.restart_with {
             Some(pending) => {
                 pending.text = format!("{}\n\n{}", pending.text, input.text);
@@ -1287,6 +1307,7 @@ impl Host {
                 active.restart_with = Some(input);
                 if let Err(e) = session.interrupt().await {
                     active.restart_with = None;
+                    active.restart_agent = false;
                     return Err(Fail::Provider(format!("{e:#}")));
                 }
             }

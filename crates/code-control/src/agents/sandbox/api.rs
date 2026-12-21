@@ -241,9 +241,12 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     full.insert("ROLL_AGENT_MACHINE".into(), machine_id.clone());
     full.insert("ROLL_AGENT_OWNER".into(), o.name.clone());
     full.insert("ROLL_AGENT_NAME".into(), name.clone());
-    // Made now, on a disk of its own: its daemon may lay its home out for two users (agent_host's
-    // `user::LAYOUT_ENV`). Only roll sets it: an owner's env and copied secrets never hold `ROLL_*`.
-    full.insert("ROLL_AGENT_LAYOUT".into(), "two-users".into());
+    // Made now, on a disk of its own, with an image known to do it: its daemon may lay its home
+    // out for two users (agent_host's `user::LAYOUT_ENV`). Only roll sets it: an owner's env and
+    // copied secrets never hold `ROLL_*`.
+    if backend.two_users().await {
+        full.insert("ROLL_AGENT_LAYOUT".into(), "two-users".into());
+    }
     let sealed = sealer.seal(&seal_scope(&id), &serde_json::to_string(&full).unwrap_or_default());
     drop(full);
     let hub = code.agents.hub(&o.id);

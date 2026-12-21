@@ -221,7 +221,8 @@ fn the_daemon_drops_to_its_user_and_only_a_fresh_home_gets_two() {
     for want in ["Uid: 61010", "CapInh: 0000000000000000", "CapPrm: 00000000000000e0", "CapEff: 00000000000000e0", "CapAmb: 0000000000000000", "NoNewPrivs: 1", "ISOLATED true", "TENANT Some(\"t\") OWN None"] {
         assert!(out.contains(want), "{want} in {out}");
     }
-    assert!(fresh.join(user::LAYOUT_FILE).is_file());
+    // Its marker is the agent user's (no single `roll` could have made it) in roll's 0700 directory.
+    assert_eq!(std::fs::metadata(fresh.join(user::LAYOUT_FILE)).unwrap().uid(), 61011);
     assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
     // And it stays two users.
     assert!(run(&fresh).contains("ISOLATED true"));
@@ -240,6 +241,20 @@ fn the_daemon_drops_to_its_user_and_only_a_fresh_home_gets_two() {
     ] {
         assert!(out.contains(&want), "{want} in {out}");
     }
+    // A marker an older image's single user wrote (its own file): one user.
+    let forged = home.join("forged");
+    std::fs::create_dir(&forged).unwrap();
+    std::fs::write(forged.join(user::LAYOUT_FILE), std::fs::read(fresh.join(user::LAYOUT_FILE)).unwrap()).unwrap();
+    chown_r(&forged, 61010);
+    assert!(run(&forged).contains("ISOLATED false"));
+    // A two-user home that boots as one user once (the drop fails part-way) is one user for good.
+    let out = enter_in_child(
+        &[("ROLL_AGENT_RUN_AS", "agenttest"), ("ROLL_AGENT_DAEMON_USER", "rolltest"), ("ROLL_AGENT_HOME", fresh.to_str().unwrap()), ("ROLL_AGENT_LAYOUT", "two-users"), ("USERS_TEST_BOUND_KILL", "1")],
+        false,
+    );
+    assert!(out.contains("ISOLATED false"), "{out}");
+    assert!(!fresh.join(user::LAYOUT_FILE).exists());
+    assert!(run(&fresh).contains("ISOLATED false"));
     // An older image's home: one user, nothing kept, nothing in it changed.
     let old = home.join("old");
     std::fs::create_dir(&old).unwrap();

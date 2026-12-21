@@ -662,10 +662,12 @@ impl Code {
             let image = b.update_image(backend_id, &s.spec(), false).await?;
             self.save_sandbox_image(s, image).await.map_err(|e| BackendError::Transient(e.to_string()))?;
         }
+        // A new image, or a sandbox whose backend may still hold names that make programs load
+        // code (an older roll let them in): it starts without them (`EnvChange::scrub`), and is
+        // marked clean only once a start took them out.
+        let scrub = updated || s.env_scrub;
         let (mut change, why, unresolved) = match self.copied(s).await {
-            Copied::Keep if !updated => return b.start(backend_id).await,
-            // A new image starts without the names that make programs load code an older roll
-            // let into its env (`EnvChange::scrub`).
+            Copied::Keep if !scrub => return b.start(backend_id).await,
             Copied::Keep => (EnvChange::default(), None, s.secrets_unset.clone()),
             Copied::Unsure(why) => return Err(BackendError::Ours(why)),
             Copied::Fresh(change, unresolved) => (change, None, unresolved),
@@ -674,11 +676,15 @@ impl Code {
                 return Err(BackendError::Ours(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
-        if updated {
+        if scrub {
             change.scrub();
         }
         let spec = s.spec();
         if b.start_with(backend_id, &spec, &change).await? {
+            if s.env_scrub {
+                store::env_scrubbed(self.db.sql(), &s.id).map_err(|e| BackendError::Transient(e.to_string()))?;
+                s.env_scrub = false;
+            }
             match why {
                 Some(why) => self.secrets_taken_out(s, &why),
                 None => self.secrets_unset(s, unresolved.as_deref()),
