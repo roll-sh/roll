@@ -759,6 +759,13 @@ fn dense_fetches_match_a_scan_inner() {
     last_level_only(&s);
     // (bid changed: not in place, every index given a new entry of the row's key.)
     s.query("UPDATE acc SET abalance = -aid, bid = bid + 30 WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    // A dense range of row IDs, but the index omits some live rows.
+    // The value fetched after each gap must still belong to that entry.
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    let sparse = "SELECT aid FROM acc WHERE nn BETWEEN 300040 AND 300080 ORDER BY nn";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {sparse}")).join(" ").contains("Index Scan using acc_nn "));
+    let wanted: Vec<_> = (40..=80).filter(|&i| i != 50).map(|i| format!("[Int4({i})]")).collect();
+    assert_eq!(out(&mut s, sparse), wanted);
     let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
     // (Each index, the offset of its column's values from aid's.)
     let ixs = [("aid", 0, "acc_pkey"), ("u", 100000, "acc_u"), ("dd", 200000, "acc_dd"), ("nn", 300000, "acc_nn")];
