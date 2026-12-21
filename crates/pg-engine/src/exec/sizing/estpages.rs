@@ -598,62 +598,6 @@ impl Record {
     }
 }
 
-/// Page state held by a rewrite. Save just this table's entries: the
-/// shared slots may be reused by other tables before rollback.
-#[derive(Default)]
-pub(super) struct SavedPages {
-    pages: Vec<Page>,
-    rows: Vec<(u64, (u32, bool))>,
-    fsm: Option<(Vec<u32>, usize)>,
-    spill: Vec<(u32, (u16, u16))>,
-}
-
-impl Record {
-    pub(super) fn take_table(&mut self, table: u32, heap: &EstHeap) -> SavedPages {
-        let mut old = SavedPages { fsm: self.fsm.remove(&table), ..Default::default() };
-        for p in self.pages.iter_mut().filter(|p| p.table == table) {
-            old.pages.push(std::mem::take(p));
-        }
-        self.spill.retain(|&(t, pg), v| {
-            if t == table {
-                old.spill.push((pg, *v));
-            }
-            t != table
-        });
-        // Row slots don't carry table ids. Look up the hashes of this
-        // heap's updated keys. Where the estimate lost its places, fall
-        // back to forget's invalidation of the row cache.
-        if heap.order == super::EstOrder::Unplaced {
-            if !old.pages.is_empty() {
-                self.rows.fill(0);
-            }
-        } else if !self.rows.is_empty() {
-            for &h in heap.moved.keys() {
-                if let Some(at) = self.row(h) {
-                    old.rows.push((h, at));
-                    self.set_row(h, None);
-                }
-            }
-        }
-        old
-    }
-
-    pub(super) fn restore_table(&mut self, table: u32, old: SavedPages) {
-        self.forget(table);
-        for p in old.pages {
-            let (i, _) = self.page_slot(table, p.page);
-            self.pages[i] = p;
-        }
-        self.spill.extend(old.spill.into_iter().map(|(pg, v)| ((table, pg), v)));
-        if let Some(fsm) = old.fsm {
-            self.fsm.insert(table, fsm);
-        }
-        for (row, at) in old.rows {
-            self.set_row(row, Some(at));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

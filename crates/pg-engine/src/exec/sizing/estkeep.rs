@@ -589,7 +589,6 @@ pub(crate) struct Replaced {
     heap: EstHeap,
     indexes: Vec<(u32, btest::BtEst)>,
     saved: Option<Saved>,
-    pages: estpages::SavedPages,
 }
 
 pub(crate) fn before_rewrite(t: &Table, ctx: &ExecCtx) {
@@ -611,8 +610,8 @@ pub(crate) fn before_rewrite(t: &Table, ctx: &ExecCtx) {
     };
     let first = rf.est_replacing.insert(oid);
     gone(db, &mut rf, oid);
-    let pages = db.relfiles.pages.lock().take_table(oid, &heap);
-    ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, heap, indexes, saved, pages });
+    db.relfiles.pages.lock().forget(oid);
+    ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, heap, indexes, saved });
 }
 
 /// End the replacements back to a savepoint or the transaction's start, before
@@ -626,7 +625,7 @@ pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commi
         }
         if !commit {
             rf.est_gone.retain(|&o| o != oid);
-            db.relfiles.pages.lock().restore_table(oid, old.pages);
+            db.relfiles.pages.lock().forget(oid);
             rf.heaps.remove(&oid);
             db.relfiles.note_untracked(oid);
             rf.untracked.insert(oid);

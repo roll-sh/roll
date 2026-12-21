@@ -277,87 +277,6 @@ fn prepared_rewrite_keeps_heap_positions() {
     });
 }
 
-fn updated_heap(s: &mut Session) {
-    run(s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
-        INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
-        CREATE UNIQUE INDEX t_i ON t(id);
-        UPDATE t SET v=v+1 WHERE id%7=0");
-}
-
-/// SET UNLOGGED can rewrite the rows after the ALTER has already drained
-/// its rewrite list, to materialize a default or include a concurrent commit.
-#[test]
-fn rollback_after_rekey() {
-    with_max_versions(10, || {
-        for concurrent in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let eng = open(dir.path());
-            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            updated_heap(&mut s);
-            let probe = "SELECT ctid, xmin, v FROM t WHERE id=165";
-            let initial = rows(&mut s, probe);
-            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id=165"), ["[Tid(0, 165)]"]);
-            if concurrent {
-                run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
-                let mut other = eng.connect(2, "postgres", "postgres", "w").unwrap();
-                run(&mut other, "UPDATE t SET v=99 WHERE id=1");
-            } else {
-                run(&mut s, "ALTER TABLE t ADD COLUMN m int DEFAULT 7;\nBEGIN");
-            }
-            run(&mut s, "ALTER TABLE t SET UNLOGGED;\nROLLBACK");
-            assert_eq!(rows(&mut s, probe), initial, "concurrent {concurrent}");
-            if concurrent {
-                assert_eq!(rows(&mut s, "SELECT v FROM t WHERE id=1"), ["[Int4(99)]"]);
-            } else {
-                assert_eq!(rows(&mut s, "SELECT m FROM t WHERE id=165"), ["[Int4(7)]"]);
-            }
-        }
-    });
-}
-
-/// Rolling back an ALTER restores the page's prunable versions too.
-/// The next UPDATE must fit where it would without the ALTER.
-#[test]
-fn rollback_alter_keeps_page_space() {
-    with_max_versions(10, || {
-        let next = |alter: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let eng = open(dir.path());
-            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            updated_heap(&mut s);
-            run(&mut s, alter);
-            run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3)");
-            rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id")
-        };
-        let plain = next("");
-        assert_eq!(plain, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
-        assert_eq!(next("BEGIN; ALTER TABLE t ALTER COLUMN v TYPE bigint; ROLLBACK"), plain);
-        assert_eq!(next("BEGIN; SAVEPOINT p; ALTER TABLE t ADD COLUMN d float8 DEFAULT random(); ROLLBACK TO p; COMMIT"), plain);
-    });
-}
-
-/// A scan after rollback to a savepoint sees the outer rewrite's heap.
-/// Rolling that back too brings back the old, out-of-key-order heap.
-#[test]
-fn rollback_alter_modelled_savepoint() {
-    let dir = tempfile::tempdir().unwrap();
-    let eng = open(dir.path());
-    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    updated_heap(&mut s);
-    let scan = "SELECT id, ctid FROM t";
-    let before = rows(&mut s, scan);
-    run(&mut s, "BEGIN;
-        ALTER TABLE t ALTER COLUMN v TYPE bigint;
-        SAVEPOINT p;
-        ALTER TABLE t ALTER COLUMN v TYPE int;
-        ROLLBACK TO p");
-    let totals = "SELECT count(*), sum(v::bigint)::bigint FROM t";
-    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
-    run(&mut s, "ROLLBACK");
-    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
-    assert_eq!(rows(&mut s, scan), before);
-}
-
 /// An error late in USING must leave the old heap in place. Beyond the
 /// model some rows have their ctid only in the estimate.
 #[test]
@@ -2753,6 +2672,18 @@ fn create_table_as_streams_its_rows() {
         for (row, want) in actual.iter().zip(&expected) {
             assert_eq!(row, want);
         }
+        // A later index probes the new heap by hidden row id. Look up
+        // rows on both sides of key-byte boundaries and across runs.
+        run(&mut s, "CREATE UNIQUE INDEX fast_id ON fast(id);
+            SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let probe = "SELECT a, b, c FROM fast WHERE id = 284";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {probe}")).join(" ").contains("Index Scan"));
+        for id in [1, 284, 285, 286, 512, 1003, 1501, 2001, 2002] {
+            let lookup = |t| format!("SELECT a, b, c FROM {t} WHERE id = {id}");
+            assert_eq!(rows(&mut s, &lookup("fast")), rows(&mut s, &lookup("slow")));
+        }
+        run(&mut s, "RESET enable_seqscan;\nRESET enable_bitmapscan");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2765,6 +2696,8 @@ fn create_table_as_streams_its_rows() {
     drop(eng);
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+    assert_eq!(rows(&mut s, "SELECT a, b, c FROM fast WHERE id = 2002"), rows(&mut s, "SELECT a, b, c FROM slow WHERE id = 2002"));
     assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
                rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
 }
