@@ -1901,6 +1901,8 @@ impl Lookup {
     /// its `slot`), filtered and counted as `rows` does, into `out`. Some(false): left to the
     /// executor's thread; None (nothing counted): a unique key's entry whose row the snapshot
     /// doesn't see.
+    // Keep this loop in the batch reader when a whole scan calls it too.
+    #[inline(always)]
     fn take(&self, l: &[Value], rows: &[Option<bytes::Bytes>], slot: &[u32], w: &Want, out: &mut Vec<Value>, sc: &mut LookupScratch) -> Option<bool> {
         let ents = w.ents.0 as usize..w.ents.1 as usize;
         let row_of = |e: usize| rows[slot[e] as usize].as_ref();
@@ -2136,6 +2138,8 @@ fn entry_keys(store: &Arc<Store>, ts: u64, unique: bool, start: &[u8], sc: &mut 
 /// `entry_keys` for `Lookup::batch`: the row keys appended to `ekeys` (each one's span to
 /// `espans`). A unique key's probed entry is taken without its row's visibility checked
 /// (Some(true): the multi-get checks it). None: a read failed.
+// As for Lookup::take, a separate call for every probe costs the join.
+#[inline(always)]
 fn entry_spans(
     store: &Arc<Store>,
     ts: u64,
