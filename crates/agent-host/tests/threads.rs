@@ -1721,6 +1721,41 @@ async fn an_agents_fork_or_message_runs_at_auto_edit_at_most() {
     assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
 }
 
+/// The relay's `full_access` ceiling (agent_proto `RelayFrame::Command`'s `ceiling`) never lifts
+/// an agent's cap on a daemon whose agents run as itself: a bot turn's fork and message of its own
+/// `full_access` thread still run at `auto_edit` here (`users.rs` has the isolated daemon's).
+#[tokio::test]
+async fn a_full_access_ceiling_is_ignored_where_agents_run_as_the_daemon() {
+    use agent_host::Daemon;
+    let w = World::new(vec![FakeProvider::new("codex")]).await;
+    let turn = Some("btn_1".to_string());
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: turn.clone(),
+    };
+    let Reply::Created { id } = w.run(create).await else { panic!("thread.create") };
+    let thread = ThreadId(id);
+    let full = Some(RuntimeMode::FullAccess);
+    let fork = Command::ThreadFork { thread: thread.clone(), at: None, worktree: false, runtime_mode: full, bot_turn: turn.clone() };
+    let Reply::Created { id } = w.host.run_framed("ceil-1".into(), "agent:rev".into(), fork, None, full).await else { panic!("thread.fork") };
+    assert_eq!(w.state().await.thread(&ThreadId(id)).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+    let send = Command::MessageSend { thread: thread.clone(), text: "hi".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: turn };
+    let sent = w.host.run_framed("ceil-2".into(), "agent:rev".into(), send, None, full).await;
+    assert!(!matches!(sent, Reply::Error(_)), "{sent:?}");
+    assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+}
+
 /// An agent's steering of a person's `full_access` run never reaches the session running at
 /// `full_access`: the thread is held to `auto_edit`, the session is interrupted, and the turn goes
 /// on in a session at `auto_edit` with the agent's words.

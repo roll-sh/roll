@@ -5,6 +5,12 @@
 //!   made, no control panel, no request log, cloaking off (the clients are the real CLIs), session
 //!   affinity on. Only the routing strategy, the client keys and accounts' order and switches
 //!   change after setup, through the management API.
+//! - **Who gets the key.** Where agents run as a user of their own (docs/code/agents.md, "Two
+//!   users"), they share the proxy's loopback and could listen on its port while it's down. The
+//!   proxy can't listen on a Unix socket, so the daemon checks every connection before it sends
+//!   the management key over it: the kernel's own record of the socket that accepted it
+//!   (`/proc/net/tcp`, `tcp6`) must belong to the daemon's user, as only the proxy the daemon
+//!   started is. Anything else gets nothing, and the call fails.
 //! - **The management client** ([`Management`]) can make exactly the calls in [`Call`], each one of
 //!   the proxy's endpoints. There is no call for downloading or uploading a credential, the
 //!   proxy's request tool, its logs or any other part of its config: no code path reaches them.
@@ -170,38 +176,25 @@ impl Call<'_> {
 
 /// The proxy's management API on loopback, with the management key.
 pub struct Management {
-    base: String,
+    port: u16,
     key: Zeroizing<String>,
-    http: reqwest::Client,
 }
+
+/// How long a management call may take, connecting included.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl Management {
     pub fn new(port: u16, key: Zeroizing<String>) -> anyhow::Result<Management> {
-        let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(15)).build()?;
-        Ok(Management { base: format!("http://127.0.0.1:{port}/v8/management"), key, http })
+        Ok(Management { port, key })
     }
 
     /// Makes `call`, and reads its answer (at most [`MAX_ANSWER`] bytes) as `T`. An error says the
     /// call and the status, never what the proxy answered.
     pub async fn call<T: serde::de::DeserializeOwned>(&self, call: Call<'_>) -> anyhow::Result<T> {
         let (method, path, query, body) = call.request();
-        let mut url = reqwest::Url::parse(&format!("{}{path}", self.base))?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query.iter());
-        }
-        let mut req = self.http.request(method.clone(), url).bearer_auth(self.key.as_str());
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let mut resp = req.send().await.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
-        let status = resp.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| anyhow::anyhow!("the pool's proxy stopped answering ({method} {path})"))? {
-            if bytes.len() + chunk.len() > MAX_ANSWER {
-                bail!("the pool's proxy answered too much ({method} {path})");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let (status, bytes) = tokio::time::timeout(CALL_TIMEOUT, self.send(&method, path, &query, body))
+            .await
+            .map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))??;
         if !status.is_success() {
             bail!("the pool's proxy refused {method} {path} ({})", status.as_u16());
         }
@@ -209,6 +202,127 @@ impl Management {
             return serde_json::from_value(serde_json::Value::Null).map_err(|_| anyhow::anyhow!("the pool's proxy answered nothing ({method} {path})"));
         }
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("the pool's proxy answered something roll doesn't read ({method} {path})"))
+    }
+
+    async fn send(&self, method: &reqwest::Method, path: &str, query: &[(&str, &str)], body: Option<serde_json::Value>) -> anyhow::Result<(hyper::StatusCode, Vec<u8>)> {
+        use http_body_util::BodyExt;
+        let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{}/v8/management{path}", self.port))?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter());
+        }
+        let target = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
+        check_listener(&stream).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
+        let conn = tokio::spawn(conn);
+        let mut req = hyper::Request::builder()
+            .method(method.clone())
+            .uri(target)
+            .header(hyper::header::HOST, format!("127.0.0.1:{}", self.port))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {}", self.key.as_str()));
+        let body = match body {
+            Some(b) => {
+                req = req.header(hyper::header::CONTENT_TYPE, "application/json");
+                serde_json::to_vec(&b)?
+            }
+            None => Vec::new(),
+        };
+        let resp = sender.send_request(req.body(http_body_util::Full::new(hyper::body::Bytes::from(body)))?).await;
+        let resp = resp.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
+        let status = resp.status();
+        let mut body = resp.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| anyhow::anyhow!("the pool's proxy stopped answering ({method} {path})"))?;
+            if let Some(chunk) = frame.data_ref() {
+                if bytes.len() + chunk.len() > MAX_ANSWER {
+                    bail!("the pool's proxy answered too much ({method} {path})");
+                }
+                bytes.extend_from_slice(chunk);
+            }
+        }
+        conn.abort();
+        Ok((status, bytes))
+    }
+}
+
+/// Where agents run as a user of their own: the socket that accepted `stream` on the proxy's side
+/// is the daemon's user's, or nothing is sent over it (the module's "Who gets the key").
+async fn check_listener(stream: &tokio::net::TcpStream) -> anyhow::Result<()> {
+    if crate::user::agent().is_none() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (ours, theirs) = (stream.local_addr()?, stream.peer_addr()?);
+        // SAFETY: a plain getter.
+        let me = unsafe { libc::geteuid() };
+        // The proxy's side may still be finishing the handshake: it shows up within moments.
+        for _ in 0..50 {
+            match sockets::owner(ours, theirs) {
+                Some(uid) if uid == me => return Ok(()),
+                Some(_) => break,
+                None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        bail!("something other than the pool's proxy listens on its port {}: roll didn't send it the management key", theirs.port())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        bail!("the pool's proxy can't be told apart from another listener here")
+    }
+}
+
+/// The kernel's table of TCP sockets (`/proc/net/tcp`, `tcp6`).
+#[cfg(target_os = "linux")]
+pub(crate) mod sockets {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    /// The user that owns the server's side of the connection `client` → `server` (the socket
+    /// that accepted it), if the kernel lists it.
+    pub(crate) fn owner(client: SocketAddr, server: SocketAddr) -> Option<u32> {
+        ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().find_map(|f| std::fs::read_to_string(f).ok().and_then(|t| find(&t, server, client)))
+    }
+
+    /// In one table's text: the uid of the row for `local` ↔ `remote`.
+    pub(crate) fn find(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+        table.lines().skip(1).find_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let (l, r, uid) = (parse(cols.get(1)?)?, parse(cols.get(2)?)?, cols.get(7)?.parse().ok()?);
+            (same(l, local) && same(r, remote)).then_some(uid)
+        })
+    }
+
+    fn same(a: SocketAddr, b: SocketAddr) -> bool {
+        let plain = |ip: IpAddr| match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            v4 => v4,
+        };
+        a.port() == b.port() && plain(a.ip()) == plain(b.ip())
+    }
+
+    /// `0100007F:1F90`: the address as the kernel's words in this machine's byte order, the port
+    /// as a number.
+    fn parse(s: &str) -> Option<SocketAddr> {
+        let (ip, port) = s.split_once(':')?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        let word = |w: &str| u32::from_str_radix(w, 16).ok().map(u32::to_ne_bytes);
+        let ip = match ip.len() {
+            8 => IpAddr::V4(Ipv4Addr::from(word(ip)?)),
+            32 => {
+                let mut b = [0u8; 16];
+                for i in 0..4 {
+                    b[i * 4..i * 4 + 4].copy_from_slice(&word(&ip[i * 8..i * 8 + 8])?);
+                }
+                IpAddr::V6(Ipv6Addr::from(b))
+            }
+            _ => return None,
+        };
+        Some(SocketAddr::new(ip, port))
     }
 }
 
@@ -336,4 +450,28 @@ pub fn digest_matches(path: &Path, want: &str) -> anyhow::Result<bool> {
     let mut hash = roll_crypto::sha2::Sha256::new();
     std::io::copy(&mut file, &mut hash)?;
     Ok(hex::encode(hash.finalize()) == want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of `/proc/net/tcp` and `tcp6` as the kernel writes it (a little-endian machine's): the
+    /// server's side of a connection, not the client's own.
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    fn the_kernels_socket_table_is_read_by_both_ends() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1001        0 4242 1 0 20 4 30 10 -1
+   1: 0100007F:D431 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4243 1 0 20 4 30 10 -1
+";
+        let (client, server) = ("127.0.0.1:54321".parse().unwrap(), "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(sockets::find(tcp, server, client), Some(1001));
+        assert_eq!(sockets::find(tcp, client, server), Some(1000));
+        let tcp6 = "  sl  local_address                         remote_address                        st
+   0: 0000000000000000FFFF00000100007F:1F90 0000000000000000FFFF00000100007F:D431 01 00000000:00000000 00:00000000 00000000  1001 0 7
+";
+        assert_eq!(sockets::find(tcp6, server, client), Some(1001), "a dual-stack listener's IPv4 connection");
+        assert_eq!(sockets::find(tcp6, server, "127.0.0.1:1".parse().unwrap()), None);
+    }
 }

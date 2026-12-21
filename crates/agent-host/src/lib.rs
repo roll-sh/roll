@@ -70,6 +70,13 @@ pub trait Daemon: Send + Sync + 'static {
         self.run(id, by, command).await
     }
 
+    /// [`Daemon::run_granted`] with the relay's `ceiling` for an agent sender's command
+    /// (`RelayFrame::Command`'s). A daemon that runs no agent turn ignores it.
+    async fn run_framed(&self, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<agent_proto::RuntimeMode>) -> Reply {
+        let _ = ceiling;
+        self.run_granted(id, by, command, grant).await
+    }
+
     /// The forwarded ports whose connections the link carries (`tunnel.rs`). None: no forwards.
     fn forwards(&self) -> Option<std::sync::Arc<tunnel::Forwards>> {
         None

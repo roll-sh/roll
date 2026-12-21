@@ -406,17 +406,24 @@ impl Agents {
     /// it again (another sender's is a conflict); a link that
     /// drops and comes back within the wait gets the command again (the daemon runs an id once).
     pub(crate) async fn command(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration) -> Reply {
-        self.command_as(machine_id, id, by, command, grant, timeout, false).await
+        self.command_as(machine_id, id, by, command, grant, None, timeout, false).await
+    }
+
+    /// [`Self::command`] with the relay's ceiling for an agent sender's command
+    /// (`RelayFrame::Command`'s `ceiling`; the link checks it again against the daemon's hello).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn command_capped(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<agent_proto::RuntimeMode>, timeout: Duration) -> Reply {
+        self.command_as(machine_id, id, by, command, grant, ceiling, timeout, false).await
     }
 
     /// [`Self::command`] that isn't the machine's activity: a sandbox's idle window goes on (a
     /// page that polls never keeps it up).
     pub(crate) async fn command_quiet(&self, machine_id: &str, id: String, by: String, command: Command) -> Reply {
-        self.command_as(machine_id, id, by, command, None, self.command_timeout(), true).await
+        self.command_as(machine_id, id, by, command, None, None, self.command_timeout(), true).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn command_as(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, timeout: Duration, quiet: bool) -> Reply {
+    async fn command_as(&self, machine_id: &str, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<agent_proto::RuntimeMode>, timeout: Duration, quiet: bool) -> Reply {
         let tx = match self.links.lock().get(machine_id) {
             Some(l) => l.tx.clone(),
             None => return error(ErrorCode::MachineOffline, "the machine isn't connected"),
@@ -436,7 +443,7 @@ impl Agents {
                     None
                 }
                 None => {
-                    let frame = RelayFrame::Command { id, by, command: Box::new(command), grant: grant.map(Box::new) };
+                    let frame = RelayFrame::Command { id, by, command: Box::new(command), grant: grant.map(Box::new), ceiling };
                     pending.insert(key.clone(), Pending { frame: frame.clone(), waiters: vec![wtx], quiet });
                     Some(frame)
                 }

@@ -2487,7 +2487,7 @@ it.
 | --- | --- | --- | --- |
 | A plan sign-in (`owner_plan`, `asker_plan`) | the CLI's own store on the person's home | the provider CLI only | none |
 | A pool sign-in | the proxy's sign-in directory on the pool host, user `pool`, 0700 | the proxy only | new |
-| The proxy's management key | `agent.db` (0600) on the pool host | the pool daemon only | new |
+| The proxy's management key | `agent.db` (0600) on the pool host | the pool daemon only, over a connection whose listener is the daemon's user's (two users) | new |
 | The pool's client keys | sealed to each org daemon, kept in its `agent.db` | that daemon's provider processes, as their endpoint | new, but the same as endpoint keys |
 | A pasted sign-in redirect (holds a one-time code) | sealed in the browser to the pool daemon | the proxy | new |
 | Endpoint keys | as today | as today | none |
@@ -2525,14 +2525,35 @@ Accepted for now:
 - `/proc` isn't mounted `hidepid=2`: the agent's processes see the daemon's command lines (which
   hold no credential: `roll-cli/tests/agent.rs` checks), never its environment or memory.
 
-Open before full access is turned on (#3086):
-- the relay's ceiling on its command frame, so a bot's trusted turn can fork and message its
-  own `full_access` threads; until then the daemon holds every agent sender to `auto_edit`
-  (#3116);
-- registry installs as the agent user in a staging directory, then published by the daemon
-  after a check: today their scripts run as `roll` (#3114);
-- the org pool's management API over a socket only `roll` can reach, or an endpoint that
-  authenticates the daemon: today it's loopback TCP behind the management key (#3115).
+What full access waited on (#3086), done:
+- **The relay's ceiling on its command frame** (#3116). The relay puts what it decided for an
+  agent's command on `RelayFrame::Command` (`ceiling`): `full_access` only for a bot's trusted
+  turn on its own sandbox, in its own threads, with full access on and nothing having lowered it
+  (`agents::policy::full_access`, `bots::lower::may_raise`); any other command carries none,
+  which a daemon reads as `auto_edit` for an agent (nothing changes on the wire while full access
+  is off). The link checks it again as the frame goes out, against that daemon's newest
+  hello: a frame sent again on a newer link of a daemon that doesn't name `isolated` carries
+  `auto_edit`. The daemon lifts its agent ceiling only for `full_access`, only where it runs
+  agents as their own user, and only for a command tagged with a bot turn its thread is
+  (`agent_capped`); a missing ceiling is `auto_edit`, and a daemon whose agents run as itself
+  never takes it.
+- **Registry installs as the agent user** (#3114). `npm` and `uv` run as `agent` (`user::confine`),
+  in a staging folder of their own under its home, with none of roll's variables and any Python
+  uv downloads inside it. The daemon copies the result into its tools folder, opening every entry
+  as the agent and never through a link (so a link swapped in can't make it read its own data),
+  keeping folders, regular files (0644, or 0755 when the package made them executable: never
+  setuid or writable by the agent) and links the kernel resolves inside the copy (or a Python
+  environment's to a system interpreter only root can change), pointing what named the staging
+  folder (a script's first lines, `pyvenv.cfg`) at the copy, with bounds on entries, bytes and
+  depth (`registry/publish.rs`). The manifest and the command are checked on the copy. A daemon
+  whose agents run as itself installs as before.
+- **The pool's management API only to the proxy** (#3115). CLIProxyAPI can't listen on a Unix
+  socket, so on a two-user daemon every management connection is checked before the key goes over
+  it: the kernel's record of the socket that accepted it (`/proc/net/tcp`, `tcp6`) must belong to
+  the daemon's user, which only the proxy it started does; a listener of the agent's on the port
+  gets nothing (`pool::check_listener`). The client-facing port is as it was.
+
+Full access itself stays off until a change of its own turns `Config::bots_full_access` on.
 
 On a person's own computer nothing changes: the person already trusts their own processes.
 

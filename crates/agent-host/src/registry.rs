@@ -17,6 +17,7 @@
 pub mod archive;
 pub mod index;
 mod packages;
+mod publish;
 
 use crate::config::{AcpAgent, Config};
 use crate::provider::acp::{self, Acp};

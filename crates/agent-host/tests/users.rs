@@ -117,6 +117,136 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
     // A file saved from the canvas is the agent's too.
     agent_host::fs::write(&worktree, "notes/plan.md", "# plan\n").await.unwrap();
     assert_eq!(std::fs::metadata(worktree.join("notes/plan.md")).unwrap().uid(), AGENT);
+
+    // Here (agents run as their own user) a bot's turn runs at the relay's ceiling in its own
+    // threads: its fork and message of its `full_access` thread stay `full_access` when the frame
+    // says so (agent_proto `RelayFrame::Command`'s `ceiling`, #3116); without it they're held to
+    // `auto_edit`, as is any agent's command in a thread that isn't the turn's.
+    let turn = Some("btn_1".to_string());
+    let Reply::Created { id } = run(&host, Command::ThreadCreate {
+        project: project.clone(),
+        provider: ProviderId("codex".into()),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: Some("a bot's turn".into()),
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: turn.clone(),
+    })
+    .await
+    else {
+        panic!("thread.create")
+    };
+    let own = ThreadId(id);
+    let full = Some(RuntimeMode::FullAccess);
+    let mode = async |t: &str| state(&host).await.thread(&ThreadId(t.into())).unwrap().runtime_mode;
+    let fork = |bot_turn: Option<String>| Command::ThreadFork { thread: own.clone(), at: None, worktree: false, runtime_mode: full, bot_turn };
+    let Reply::Created { id: kept } = host.run_framed("fork-1".into(), "agent:rev".into(), fork(turn.clone()), None, full).await else { panic!("fork") };
+    assert_eq!(mode(&kept).await, RuntimeMode::FullAccess);
+    let Reply::Created { id: held } = host.run_framed("fork-2".into(), "agent:rev".into(), fork(turn.clone()), None, None).await else { panic!("fork") };
+    assert_eq!(mode(&held).await, RuntimeMode::AutoEdit);
+    let send = Command::MessageSend { thread: own.clone(), text: "go on".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: turn };
+    assert!(!matches!(host.run_framed("send-1".into(), "agent:rev".into(), send, None, full).await, Reply::Error(_)));
+    assert_eq!(mode(own.as_str()).await, RuntimeMode::FullAccess);
+    // A person's `full_access` thread: no turn of the sender's, so the ceiling doesn't lift it.
+    let send = Command::MessageSend { thread: thread.clone(), text: "hi".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None };
+    run(&host, Command::ThreadConfigure { thread: thread.clone(), title: None, provider: None, model: None, effort: None, options: None, runtime_mode: full, interaction_mode: None, bot_turn: None }).await;
+    assert!(!matches!(host.run_framed("send-2".into(), "agent:rev".into(), send, None, full).await, Reply::Error(_)));
+    assert_eq!(mode(thread.as_str()).await, RuntimeMode::AutoEdit);
+
+    // A registry package's install runs as the agent, in a staging folder of its own with none of
+    // the daemon's variables, and the daemon publishes what came out into its tools folder (#3114).
+    let fake_bin = base.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let npm = format!(
+        "#!/bin/sh\np=\"$npm_config_prefix\"; m=\"$p/lib/node_modules/tiny-npm\"\nmkdir -p \"$m\" \"$p/bin\"\n\
+         printf '{{\"name\":\"tiny-npm\",\"version\":\"1.0.0\",\"bin\":{{\"tiny-npm\":\"cli.js\"}}}}' > \"$m/package.json\"\n\
+         {{ id -u; cat {db} >/dev/null 2>&1 && echo DB-READ || echo DB-DENIED; echo ${{ROLL_AGENT_TOKEN:-NO-TOKEN}}; pwd; }} > \"$m/ran.txt\"\n\
+         printf '#!/bin/sh\\necho tiny\\n' > \"$m/cli.js\"; chmod 4755 \"$m/cli.js\"\n\
+         ln -s ../lib/node_modules/tiny-npm/cli.js \"$p/bin/tiny-npm\"\n",
+        db = data.join("agent.db").display(),
+    );
+    std::fs::write(fake_bin.join("npm"), npm).unwrap();
+    std::fs::set_permissions(fake_bin.join("npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: nothing else this test runs reads PATH meanwhile.
+    unsafe { std::env::set_var("PATH", format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default())) };
+    let index = r#"{ "version": "1.0.0", "agents": [{ "id": "tiny-npm", "name": "Tiny npm", "version": "1.0.0", "distribution": { "npx": { "package": "tiny-npm@1.0.0" } } }] }"#;
+    let index = agent_host::registry::index::parse(index, None).unwrap();
+    let config = agent_host::config::Config::load_from(data.clone()).unwrap();
+    let registry = agent_host::registry::Registry::new(&config);
+    let installed = registry.install(&index.agents[0]).await.unwrap();
+    let tools = config.acp_dir();
+    assert!(installed.command.starts_with(&tools), "{}", installed.command.display());
+    assert_eq!(std::fs::read_link(&installed.command).unwrap(), Path::new("../lib/node_modules/tiny-npm/cli.js"));
+    let published = installed.command.parent().unwrap().parent().unwrap().join("lib/node_modules/tiny-npm");
+    let ran = std::fs::read_to_string(published.join("ran.txt")).unwrap();
+    let staged = home.join(".cache/roll/acp-staging");
+    for line in [&AGENT.to_string()[..], "DB-DENIED", "NO-TOKEN", &staged.to_string_lossy()] {
+        assert!(ran.contains(line), "{line} in {ran:?}");
+    }
+    // The daemon's, never the agent's to change; executable without its setuid bit.
+    let cli = std::fs::metadata(published.join("cli.js")).unwrap();
+    // SAFETY: a plain getter.
+    assert_eq!((cli.uid(), cli.mode() & 0o7777), (unsafe { libc::geteuid() }, 0o755));
+    // The staging folder goes once the install is done.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&staged).unwrap().next().is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "the staging folder stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The pool's management key goes only to a listener of the daemon's own user: something the
+    // agent listens with on the proxy's port gets nothing (#3115).
+    let serve = |listener: std::net::TcpListener| {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            if !got.is_empty() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"files\":[]}").await;
+            }
+            String::from_utf8_lossy(&got).into_owned()
+        })
+    };
+    let key = zeroize::Zeroizing::new("rmk_secret".to_string());
+    // A process of the agent's listening on the port: it says its port, then what it heard.
+    let squatter = "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\nprint(s.getsockname()[1], flush=True)\n\
+                    c, _ = s.accept()\nc.settimeout(2)\ngot = b''\ntry:\n    while b'\\r\\n\\r\\n' not in got:\n        d = c.recv(4096)\n        if not d: break\n        got += d\n\
+                    except OSError: pass\nprint(repr(got), flush=True)\n";
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(squatter).stdout(std::process::Stdio::piped());
+    user::confine(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    let called = agent_host::pool::Management::new(port, key.clone()).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.as_ref().is_err_and(|e| e.to_string().contains("something other than the pool's proxy")), "{:?}", called.map(|_| ()));
+    let mut heard = String::new();
+    std::io::BufRead::read_line(&mut out, &mut heard).unwrap();
+    assert_eq!(heard.trim(), "b''", "the agent's listener heard nothing");
+    child.wait().unwrap();
+    let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = own.local_addr().unwrap().port();
+    let heard = serve(own);
+    let called = agent_host::pool::Management::new(port, key).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.is_ok(), "{:?}", called.map(|_| ()));
+    assert!(heard.await.unwrap().contains("Bearer rmk_secret"));
 }
 
 /// `user::enter` in a process of its own: this binary again, running only [`enter_child`], which
