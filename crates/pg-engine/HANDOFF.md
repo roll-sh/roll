@@ -41381,6 +41381,22 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
+
+PointReader records each L1 block's first key once. Prefetch and plan by block, then
+seek on from that position for later keys. For batched reads, interpolate the block
+from the index words and accept only a checked bracket. Ties still use the same search.
+A verified row prediction can go directly to value_span when there are no range deletes.
+No file format, cache metadata or single-key lookup changes.
+BENCH "Planning sorted lookups once per block" has the plain dist SF1 measurements.
+All 22 matched hashes and counts, instructions −0.52%, cycles −1.11%, elapsed −3.65%.
+q02 saved ~174 instructions per match and reached 0.9776× 18.6. q08 is at 0.9732×.
+q17 elapsed fell in both orders. Watch q13 (−4.61% elapsed in the full pairs, +8.12%
+in the short check). The four results and uncosted plans match 18.6.
+Costed plans matched the base. For q11 (1.0961×) next try forwarding projected runs to
+the aggregate through ProjectNode. For q20 (1.1011×) look at ordering short batches
+of row keys and filtering stored dates. Neither gap has a demonstrated lower bound.
+
 ## Reusing outer rows in batched hash builds (agent 365, cand/a365-4, 2026-12-21)
 
 q02 builds 158,720 hash rows in runs of 80 per supplier. A projected nested loop can

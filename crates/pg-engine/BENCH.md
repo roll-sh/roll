@@ -13013,6 +13013,34 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Planning sorted lookups once per block (cand/a365-5, 2026-12-21)
+
+| SF1 format 4, lane C, plain dist | ac5d0d12e4 G user instructions | n5 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q02 | 1.16317 | 1.13558 | -2.278 | -2.465 | -2.372 | -2.95 | 234.65 | 232.90 | -0.75 |
+| q08 | 0.91879 | 0.90035 | -2.040 | -1.973 | -2.006 | -4.21 | 184.60 | 179.90 | -2.55 |
+| q11 | 0.42500 | 0.41463 | -2.521 | -2.362 | -2.442 | -4.91 | 124.25 | 117.70 | -5.27 |
+| q16 | 1.96538 | 1.96487 | -0.045 | -0.007 | -0.026 | -1.76 | 200.55 | 176.95 | -11.77 |
+| q17 | 1.31503 | 1.31327 | -0.138 | -0.129 | -0.134 | -2.64 | 136.00 | 127.60 | -6.18 |
+| q20 | 0.49581 | 0.48194 | -2.808 | -2.787 | -2.798 | -9.40 | 165.50 | 139.20 | -15.89 |
+| all | 63.56808 | 63.24026 | -0.538 | -0.493 | -0.516 | -1.11 | 6555.40 | 6316.00 | -3.65 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | n5 = source of `5831aa20a2`, same SF1 snapshot, 2 GiB cache, parallel workers 2 per Gather / 8 max |
+| Passes | Fresh server and copy per arm, warm all 22, then one server cgroup perf window per query, equal hashes and row counts |
+| Lane C foreign cores | 0.41 / 0.19. Cycles and elapsed time vary with load. |
+| Peak anon + shmem (MiB), B/N and N/B | 1617.2 / 1621.7 / 1620.8 / 1617.5 |
+| VmHWM (MiB), B/N and N/B | 1658.0 / 1659.9 / 1659.0 / 1658.2 |
+| Other queries, combined instruction deltas | q01 +0.001%, q03 -1.424%, q04 -0.005%, q05 -1.125%, q06 -0.004%, q07 -3.114% |
+| Other queries, combined instruction deltas | q09 -1.883%, q10 +0.065%, q12 -0.009%, q13 +0.270%, q14 -0.036%, q15 -0.001% |
+| Other queries, combined instruction deltas | q18 -0.120%, q19 -1.001%, q21 -0.068%, q22 -0.034% |
+| Candidate / 18.6 instructions (reference at 1.24 foreign cores) | q02 0.9776, q08 0.9732, q11 1.0961, q20 1.1011 |
+| Five-repetition check of q01, q10 and q13 only | 0.40 / 0.30 foreign cores, warm each, instructions and cycles per run, median elapsed time. All counts and hashes match. |
+| q01 / q10 / q13 instructions | +0.000% / −0.006% / −0.202% |
+| q01 / q10 / q13 cycles | −3.80% / +1.35% / +5.45% |
+| q01 / q10 / q13 elapsed | −1.99% / +0.32% / +8.12%, versus +3.94% / −3.41% / −4.61% in the full pairs |
+
 ## Reusing outer rows in batched hash builds (cand/a365-4, 2026-12-21)
 
 | SF1 format 4, lane C, plain dist | 63da3f8121 G user instructions | n4 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |
