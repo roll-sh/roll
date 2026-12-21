@@ -225,9 +225,16 @@ pub(crate) struct Private {
     /// Its session was to stop for certain (`bot.lower`) and its provider hasn't said its turn
     /// (and every agent of it) stopped: kept until it does ([`Host::lower_running`] asks again),
     /// and `bot.lower` never answers Ok while a thread of the turn has it.
-    /// What it still owes ([`crate::provider::Session::owed`]), asked of the provider itself.
+    /// What it still owes ([`crate::provider::Session::owed`]), asked of the provider that ran it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) unresolved_stop: Option<Vec<String>>,
+    pub(crate) unresolved_stop: Option<Owed>,
+}
+
+/// What a stop that failed owes: the provider that ran the session, and its ids of what may run on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Owed {
+    pub provider: agent_proto::ProviderId,
+    pub ids: Vec<String>,
 }
 
 /// What an agent a bot started keeps from the bot: how its provider runs, never a token.
@@ -779,7 +786,7 @@ impl Host {
                 }
                 result.map(|_| Reply::Ok)
             }
-            Command::RequestRespond { request, response } => self.request_respond(by, &request, response).await,
+            Command::RequestRespond { request, response, outside } => self.request_respond(by, &request, response, outside).await,
             Command::CheckpointRollback { thread, checkpoint } => self.checkpoint_rollback(&thread, &checkpoint).await,
             Command::ThreadPublish { thread, message, land } => self.thread_publish(&thread, &message, land, grant).await,
             Command::TerminalOpen { project, thread, command, script, cols, rows } => {

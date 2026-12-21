@@ -177,9 +177,17 @@ fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// The request's token, in whichever form it came ([`crate::credential`]).
 pub(crate) fn bearer(h: &HeaderMap) -> Option<String> {
-    crate::credential(h)
+    let v = header_str(h, "authorization")?;
+    let (scheme, t) = v.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| t.trim().to_string())
+}
+
+/// The request's token for the flow guard: [`bearer`]; with roll lowering bots' turns
+/// (`Code::full_access_enabled`), in whichever form it came ([`crate::credential`]), so no form of
+/// it is a way around a turn's barrier.
+pub(crate) fn token_of(code: &Code, h: &HeaderMap) -> Option<String> {
+    if code.full_access_enabled() { crate::credential(h) } else { bearer(h) }
 }
 
 fn token_key(h: &HeaderMap) -> String {
@@ -2215,7 +2223,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
     }
     // The flow guard (crate::mcp_flow): the token's marks, read once; a request the call makes
     // that sends data out after what it read is refused, and the answer sets the marks it sets.
-    let bearer = bearer(headers);
+    let bearer = token_of(&m.code, headers);
     let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition)).transpose() {
         Ok(g) => g,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
@@ -2252,7 +2260,8 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
                 }
             }
         };
-        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
+        // Held only with roll lowering bots' turns; off, the marks are written as they always were.
+        let release = if outside && m.code.full_access_enabled() { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
             work.await;
             true
         };

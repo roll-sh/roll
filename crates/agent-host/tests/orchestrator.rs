@@ -496,6 +496,7 @@ async fn approvals_wait_and_are_answered_once() {
     let answer = |decision| Command::RequestRespond {
         request: request.id.clone(),
         response: Response::Decision { decision, message: None },
+        outside: false,
     };
     let refused = w.run(answer(Decision::AcceptForSession)).await;
     assert!(matches!(refused, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })), "{refused:?}");
@@ -720,7 +721,7 @@ async fn a_request_pending_when_the_daemon_stops_is_answered_after_a_restart() {
     let fake2 = manual("codex", false);
     let host = open(&home, vec![fake2.clone()]).await;
     assert_eq!(check(&state(&host).await).id, request.id);
-    let answer = Command::RequestRespond { request: request.id.clone(), response: Response::Decision { decision: Decision::Accept, message: None } };
+    let answer = Command::RequestRespond { request: request.id.clone(), response: Response::Decision { decision: Decision::Accept, message: None }, outside: false };
     assert_eq!(run(&host, answer.clone()).await, Reply::Ok);
     let resumed = fake2.session(0).await;
     assert_eq!(resumed.config.resume.as_deref(), Some(session.native()));
@@ -793,7 +794,7 @@ async fn parked_questions_are_answered_as_a_message_and_cancel_ends_the_run() {
     let q = s.requests(&thread).pop().unwrap();
     assert_eq!(q.status, RequestStatus::Pending);
     let answers = [("color".to_string(), "Blue".to_string())].into();
-    assert_eq!(run(&host, Command::RequestRespond { request: q.id.clone(), response: Response::Answers { answers } }).await, Reply::Ok);
+    assert_eq!(run(&host, Command::RequestRespond { request: q.id.clone(), response: Response::Answers { answers }, outside: false }).await, Reply::Ok);
     let fresh = fake2.session(0).await;
     assert_eq!(fresh.config.resume, None);
     let said = sends(&fresh.wait_calls(|c| !sends(c).is_empty()).await);
@@ -801,7 +802,7 @@ async fn parked_questions_are_answered_as_a_message_and_cancel_ends_the_run() {
 
     // Cancel: the run ends, nothing is sent.
     let a = state(&host).await.requests(&other).pop().unwrap();
-    let cancel = Command::RequestRespond { request: a.id, response: Response::Decision { decision: Decision::Cancel, message: None } };
+    let cancel = Command::RequestRespond { request: a.id, response: Response::Decision { decision: Decision::Cancel, message: None }, outside: false };
     assert_eq!(run(&host, cancel).await, Reply::Ok);
     let s = state(&host).await;
     let t = s.thread(&other).unwrap();
@@ -945,7 +946,7 @@ async fn accepting_a_plan_leaves_plan_mode() {
     });
     w.wait_thread(&thread, |t| t.status == ThreadStatus::Waiting).await;
     let request = w.state().await.requests(&thread).pop().unwrap();
-    let accept = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None } };
+    let accept = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None }, outside: false };
     assert_eq!(w.run(accept).await, Reply::Ok);
     let t = w.wait_thread(&thread, |t| t.interaction_mode == InteractionMode::Default).await;
     assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit);

@@ -1547,7 +1547,8 @@ async fn an_owners_agents_follow_their_lease() {
 async fn a_bots_lowering_reaches_its_daemon_from_any_node() {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
-    let net = net("lowering", 3).await;
+    // Full access on (`Config::bots_full_access`; off on every deployment for now): roll lowers turns.
+    let net = net_with("lowering", 3, Arc::new(|c: &mut Config| c.bots_full_access = true)).await;
     net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
     let m = net.ok(1, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" }))).await;
     let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());

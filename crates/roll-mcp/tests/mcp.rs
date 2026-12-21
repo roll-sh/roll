@@ -45,6 +45,9 @@ struct Daemon {
 struct Turns(Arc<std::sync::atomic::AtomicBool>);
 
 impl roll_access::turns::GrantEvents for Turns {
+    fn lowering(&self) -> bool {
+        true
+    }
     fn asked(&self, _: &roll_access::store::Approval) {}
     fn created(&self, _: &str, _: &roll_access::turns::Made) {}
     fn marked(&self, _: &str, _: bool, _: &str) {}

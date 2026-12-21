@@ -4041,6 +4041,9 @@ async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright
 struct Lowered(Arc<std::sync::atomic::AtomicBool>);
 
 impl roll_access::turns::GrantEvents for Lowered {
+    fn lowering(&self) -> bool {
+        true
+    }
     fn asked(&self, _: &roll_access::store::Approval) {}
     fn created(&self, _: &str, _: &roll_access::turns::Made) {}
     fn marked(&self, _: &str, _: bool, _: &str) {}

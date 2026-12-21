@@ -10,7 +10,7 @@
 //! holds the queue), and the next message the user sends starts at once and the queue resumes
 //! after it.
 
-use super::{Fail, Host, Live, Res, Rt, attachments, handoff, now, suffix};
+use super::{Fail, Host, Live, Private, Res, Rt, attachments, handoff, now, suffix};
 use crate::provider::{ForkAt, ForkFrom, Item, ProviderEvent, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::*;
 use std::collections::{HashMap, HashSet};
@@ -494,6 +494,10 @@ impl Host {
     pub(crate) async fn ensure_session(&self, rt: &mut Rt) -> Res<()> {
         // A lowered bot turn's thread never starts or resumes above auto_edit (`bot.lower`).
         self.hold_lowered(rt)?;
+        // No session takes the place of one whose stop its provider hasn't confirmed.
+        if rt.live.is_none() {
+            self.settle_owed(rt).await?;
+        }
         let provider = self.offered(&rt.thread.provider)?;
         let caps = provider.capabilities();
         let t = &rt.thread;
@@ -653,9 +657,10 @@ impl Host {
             // A stop its provider owes still: asked once more, and kept if it doesn't say so.
             if rt.private.unresolved_stop.is_some() {
                 // Asked once more; what it still owes is kept for the provider to answer for.
+                let provider = rt.private.unresolved_stop.as_ref().map_or_else(|| rt.thread.provider.clone(), |o| o.provider.clone());
                 rt.private.unresolved_stop = match live.session.stop().await {
                     Ok(()) => None,
-                    Err(_) => Some(live.session.owed()),
+                    Err(_) => Some(super::Owed { provider, ids: live.session.owed() }),
                 };
                 if let Err(e) = self.save_private(rt) {
                     tracing::warn!("keeping whether a session stopped: {e:?}");
@@ -1283,12 +1288,8 @@ impl Host {
         let unresolved = rt.private.unresolved_stop.is_some();
         // A stop its provider never confirmed, and its session gone meanwhile: the provider itself
         // is asked about what it owed (never a session made since: it knows nothing of the old turn).
-        if let (Some(owed), None) = (rt.private.unresolved_stop.clone(), rt.live.as_ref()) {
-            let provider = self.provider(&rt.thread.provider)?;
-            provider.confirm_stopped(&owed).await.map_err(|e| Fail::Provider(format!("the provider couldn't say its turn stopped: {e:#}")))?;
-            rt.private.unresolved_stop = None;
-            self.save_private(rt)?;
-            return Ok(());
+        if unresolved && rt.live.is_none() {
+            return self.settle_owed(rt).await;
         }
         let Some(live) = rt.live.as_mut() else { return Ok(()) };
         if !unresolved && super::tasks::runtime_rank(live.runtime) <= super::tasks::runtime_rank(runtime) {
@@ -1382,16 +1383,33 @@ impl Host {
     /// End the live session for certain ([`crate::provider::Session::stop`]). On failure it stays
     /// the live session, unresolved: whatever it runs is still counted, and a later lowering tries
     /// again (it compares the live session's mode, which didn't change).
+    /// A stop that failed, its session gone since: the provider that ran it is asked about what it
+    /// owed (never a session made since: it knows nothing of the old turn). Ok once it says nothing
+    /// of it runs; nothing owed is Ok at once.
+    async fn settle_owed(&self, rt: &mut Rt) -> Res<()> {
+        let Some(owed) = rt.private.unresolved_stop.clone() else { return Ok(()) };
+        let provider = self.provider(&owed.provider)?;
+        provider.confirm_stopped(&owed.ids).await.map_err(|e| Fail::Provider(format!("the provider couldn't say its turn stopped: {e:#}")))?;
+        rt.private.unresolved_stop = None;
+        self.save_private(rt)?;
+        Ok(())
+    }
+
     async fn stop_live(&self, rt: &mut Rt) -> Res<()> {
         let Some(session) = rt.live.as_ref().map(|l| l.session.clone()) else { return Ok(()) };
         if let Err(e) = session.stop().await {
             // Kept, durably, until the provider says it stopped: what it still owes.
-            rt.private.unresolved_stop = Some(session.owed());
+            rt.private.unresolved_stop = Some(super::Owed { provider: rt.thread.provider.clone(), ids: session.owed() });
             self.save_private(rt)?;
             return Err(Fail::Provider(format!("the provider's turn couldn't be stopped to lower its mode: {e:#}")));
         }
         rt.live = None;
         rt.generation += 1;
+        // What its turn used so far counts: the next session's reports start from nothing.
+        if let Some(a) = rt.active.as_mut() {
+            let turn = std::mem::take(&mut a.usage_turn);
+            a.usage_done.add(&turn);
+        }
         if rt.private.unresolved_stop.take().is_some() {
             self.save_private(rt)?;
         }
@@ -1422,11 +1440,17 @@ impl Host {
         Ok(true)
     }
 
-    pub(crate) async fn request_respond(&self, by: &str, id: &RequestId, response: Response) -> Res<Reply> {
+    pub(crate) async fn request_respond(&self, by: &str, id: &RequestId, response: Response, outside: bool) -> Res<Reply> {
         let request = match self.store.get(EntityKind::Request, id.as_str())? {
             Some(Entity::Request(r)) => r,
             _ => return Err(Fail::NotFound(format!("no request {id}"))),
         };
+        // An answer from someone who read outside text into a bot turn's thread: the turn is lowered
+        // first (all of it, `bot.lower`), as this daemon knows the thread, before the answer reaches
+        // it. Its tag never changes, so it's read before the lowering takes the threads' locks.
+        if outside && let Some(turn) = self.store.thread_state::<Private>(&request.thread)?.and_then(|p| p.bot_turn) {
+            self.bot_lower(&turn).await?;
+        }
         match (&request.body, &response) {
             (RequestBody::Approval(approval), Response::Decision { decision, .. }) => {
                 if !approval.decisions.contains(decision) {

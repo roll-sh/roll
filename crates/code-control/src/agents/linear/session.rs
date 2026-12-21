@@ -483,7 +483,7 @@ impl StepKind for AgentSession {
             } else if let Some(r) = ask {
                 let response = answer(&r, &p.body, p.signal_value.as_deref());
                 ctx.log(LogLevel::Info, format!("{} answered {} in Linear", p.user_name, r.id.0));
-                let sent = Self::command(ctx, &machine, &format!("answer_{}", p.seq), Command::RequestRespond { request: r.id.clone(), response }).await;
+                let sent = Self::command(ctx, &machine, &format!("answer_{}", p.seq), Command::RequestRespond { request: r.id.clone(), response, outside: false }).await;
                 if sent.is_ok() {
                     pending = None;
                     st.asked = None;

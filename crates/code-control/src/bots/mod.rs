@@ -614,7 +614,8 @@ pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::M
     let Some(bot) = bot_by_id(code.db.sql(), bot_id)? else { return Ok(false) };
     let Some(made) = parse_json(&bot.home, Value::Null)["sandbox"].as_str().map(str::to_string) else { return Ok(false) };
     // One its turns made: a sandbox someone else made (a person's, with their secrets) never counts.
-    let ours: bool = code.db.sql().query_row("SELECT 1 FROM bot_sandboxes WHERE sandbox_id = ? AND bot_id = ?", params![made, bot.id], |_| Ok(())).optional()?.is_some();
+    // (With full access on: until then, the home its turns use is as it always was.)
+    let ours = !code.full_access_enabled() || code.db.sql().query_row("SELECT 1 FROM bot_sandboxes WHERE sandbox_id = ? AND bot_id = ?", params![made, bot.id], |_| Ok(())).optional()?.is_some();
     if !ours {
         return Ok(false);
     }

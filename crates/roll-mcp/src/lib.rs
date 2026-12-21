@@ -1170,6 +1170,13 @@ impl Ctx {
     fn tools(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.usable_tools().into_iter().map(std::borrow::Cow::into_owned).collect();
         self.drop_approvals(&mut out);
+        // With roll lowering bots' turns, a tool whose answer a turn gets cut until it's lowered
+        // (`catalog::TURN_CUT`) takes `details`: the rest, once it asks (`call_as`).
+        if self.m.config.access.as_ref().is_some_and(|a| a.turn_lowering()) {
+            for t in out.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| roll_access::catalog::turn_cut(n).is_some())) {
+                t["inputSchema"]["properties"]["details"] = json!({ "type": "boolean", "description": "A bot's turn: the whole answer (what's held until its commands ask first); asking makes them ask first" });
+            }
+        }
         out
     }
 
@@ -1274,7 +1281,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
             && method == "tools/list"
-            && !ctx.upstream.is_empty()
+            && access.turn_lowering()
+            && ctx.upstream.iter().any(|o| ctx.reaches_upstream(o))
             && !access.before_serving(&g.id).await
         {
             ctx.upstream_held.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1282,6 +1290,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         if let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access)
             && g.kind != roll_auth::GrantKind::Session
             && !rolls_tool
+            && access.turn_lowering()
             && !matches!(method, "initialize" | "ping" | "server/discover" | "tools/list")
             && !access.before_serving(&g.id).await
         {
@@ -2177,7 +2186,9 @@ fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
 async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
     // A tool whose answer a bot's turn gets cut until it's lowered (`catalog::TURN_CUT`): its
     // `details` is roll's, never sent, and asking for them went through the barrier already.
-    let kept = roll_access::catalog::turn_cut(name);
+    // With roll lowering bots' turns only: off, the call is as it always was (`details` unknown).
+    let lowering = ctx.m.config.access.as_ref().is_some_and(|a| a.turn_lowering());
+    let kept = roll_access::catalog::turn_cut(name).filter(|_| lowering);
     let details = kept.is_some() && args.as_object_mut().and_then(|a| a.remove("details")).is_some_and(|d| d == true);
     let cut = match (kept, &ctx.principal, &ctx.m.config.access) {
         (Some(k), Principal::Grant(g), Some(access)) if !details && g.kind != roll_auth::GrantKind::Session && access.turn_waits(&g.id).await => Some(k),
@@ -2471,6 +2482,17 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
     }
     let error = result["isError"] == true;
     let s = &result["structuredContent"];
+    let lowering = access.turn_lowering();
+    // An error marks nothing, as it always was; with roll lowering bots' turns, one that may carry
+    // someone else's words does (a product's error quoting a row, an upstream's): never one roll
+    // made itself (an argument refused before the call, the gate's refusal).
+    let others = match from {
+        AnswerFrom::Upstream(_) => true,
+        _ => s["http_status"].as_u64().is_some_and(|c| !matches!(c, 401 | 403 | 409 | 429)),
+    };
+    if error && !(lowering && others) {
+        return false;
+    }
     // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
     // doesn't withhold it.
     // An answer cut to roll's own words (`catalog::TURN_CUT`) brings none of it.
@@ -2504,7 +2526,11 @@ async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside:
         };
         // A mark that isn't in holds the answer (a bot's turn was lowered before it got here:
         // `Access::before_serving`, by method, never by what an answer holds).
-        held = !tokio::time::timeout(lockdown::HELD_WAIT, access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what)).await.unwrap_or(false);
+        if lowering {
+            held = !tokio::time::timeout(lockdown::HELD_WAIT, access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what)).await.unwrap_or(false);
+        } else {
+            access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+        }
     }
     // What roll apps answered about one service is that service's (docs/mcp.md, "Flow guard", "A
     // service's own deploy"): its own deploy can go on after reading it.

@@ -539,6 +539,7 @@ fn commands() -> Vec<Command> {
         Command::RequestRespond {
             request: req(),
             response: Response::Decision { decision: Decision::Decline, message: Some("use the fake runner".into()) },
+            outside: false,
         },
         Command::CheckpointRollback { thread: thr(), checkpoint: chk() },
         Command::ThreadPublish { thread: thr(), message: "Fix the flaky queue test".into(), land: true },

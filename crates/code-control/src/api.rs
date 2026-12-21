@@ -269,14 +269,14 @@ pub fn router(code: Arc<Code>) -> Router {
             router
         }
     };
-    let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    // A bot's turn's token is served nothing but roll's own words before its turn is lowered
+    // (crate::bots::lower::before_serving; docs/code/bots.md, "Its own sandbox"; with full access
+    // on only). On git, after its admission (`serve_read`) and on the repo's owner.
+    let lowering = || axum::middleware::from_fn_with_state(code.clone(), crate::bots::lower::before_serving);
+    let git = routed(git.route_layer(lowering())).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
     // A write by a token the flow guard marked hands its marks to the bot turns and routines it
     // starts (crate::mcp_flow::handing), on the node that serves it.
-    // A bot's turn's token is served nothing but roll's own words before its turn is lowered
-    // (crate::bots::lower::before_serving; docs/code/bots.md, "Its own sandbox").
-    let lowering = || axum::middleware::from_fn_with_state(code.clone(), crate::bots::lower::before_serving);
     let api = api.route_layer(lowering()).layer(axum::middleware::from_fn_with_state(code.clone(), crate::mcp_flow::handing));
-    let git = git.route_layer(lowering());
     let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).

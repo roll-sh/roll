@@ -304,13 +304,6 @@ impl Tool {
                 json!({ "type": "array", "items": { "type": "string", "enum": clearable }, "description": "Fields to set to none (each says what none is); a field left out, or null, stays as it is" }),
             );
         }
-        // Cut for a bot's turn until it's lowered (`catalog::TURN_CUT`): the rest, once it asks.
-        if catalog::turn_cut(self.name).is_some() {
-            props.insert(
-                "details".into(),
-                json!({ "type": "boolean", "description": "A bot's turn: the whole answer (what's held until its commands ask first); asking makes them ask first" }),
-            );
-        }
         props.insert(
             "approval".into(),
             // Every tool takes it: kept short (roll://guide and the server's instructions explain it).
@@ -358,7 +351,7 @@ impl Tool {
         let obj = args.as_object().cloned().unwrap_or_default();
         let clearable = self.params.iter().any(|p| p.at == At::BodyOrNull);
         for k in obj.keys() {
-            if k != "approval" && !(k == "details" && catalog::turn_cut(self.name).is_some()) && !(k == "clear" && clearable) && !self.params.iter().any(|p| p.name == k) {
+            if k != "approval" && !(k == "clear" && clearable) && !self.params.iter().any(|p| p.name == k) {
                 let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
                 return Err(roll_auth::mcp::unknown_argument(self.name, k, &names));
             }
@@ -2601,7 +2594,6 @@ mod tests {
         for (name, kept) in roll_access::catalog::TURN_CUT {
             let c = &fixture["cut"][*name];
             assert!(super::by_name(name).is_some(), "{name} isn't one of roll's tools");
-            assert!(super::by_name(name).unwrap().definition_ref()["inputSchema"]["properties"]["details"].is_object(), "{name} takes `details`");
             let withheld: Vec<&str> = c["withheld"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
             let tops: Vec<&str> = kept.iter().map(|k| k.split(['.', '[']).next().unwrap()).collect();
             let ty = c["type"].as_str().unwrap();

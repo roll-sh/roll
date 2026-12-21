@@ -116,6 +116,12 @@ pub trait GrantEvents: Send + Sync + 'static {
         Box::pin(async { true })
     }
 
+    /// Whether roll lowers bots' turns at all (roll code's full access is on): nothing below holds,
+    /// cuts or looks anything up for a turn's grant otherwise, and every path is as it always was.
+    fn lowering(&self) -> bool {
+        false
+    }
+
     /// Whether outside text would wait for the grant's holder now (a bot's turn that may run
     /// threads in `full_access` and wasn't lowered yet), without lowering it: roll's MCP server
     /// cuts the answers of `catalog::TURN_CUT`'s tools then. Unknown is yes.
@@ -150,19 +156,30 @@ impl Access {
     }
 
     /// Whether an answer bringing outside text may reach `grant`'s holder now
-    /// ([`GrantEvents::before_outside`]). Nobody listening is no: fail closed (rolld always installs
+    /// ([`GrantEvents::before_outside`]). Off ([`Access::turn_lowering`]), or nobody listening: yes, as it always was (rolld always installs
     /// a listener, one that says yes where no bot's turn can exist).
     pub async fn before_outside(&self, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return true;
+        }
         match self.grant_events.get() {
             Some(e) => tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, e.before_outside(grant)).await.unwrap_or(false),
             None => false,
         }
     }
 
+    /// Whether roll lowers bots' turns at all ([`GrantEvents::lowering`]): nobody listening is no.
+    pub fn turn_lowering(&self) -> bool {
+        self.grant_events.get().is_some_and(|e| e.lowering())
+    }
+
     /// Whether a grant's answers of `catalog::TURN_CUT`'s tools are cut now
     /// ([`GrantEvents::waits`]): a bot's turn's grant whose turn would wait for its lowering. Not
     /// a turn's: no. Anything unknown, nobody listening or no word in time: yes.
     pub async fn turn_waits(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return false;
+        }
         let (a, id) = (self.clone(), grant.to_string());
         let decided = async {
             match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {
@@ -181,6 +198,9 @@ impl Access {
     /// waits for its lowering, any other goes on. A lookup that fails holds.
     /// The lookup and the lowering share one bound ([`roll_auth::lockdown::HELD_WAIT`]).
     pub async fn before_serving(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.turn_lowering() {
+            return true;
+        }
         let (a, id) = (self.clone(), grant.to_string());
         let decided = async {
             match tokio::task::spawn_blocking(move || a.store.get(&id).map(|g| is_turn(&g.created_by))).await {

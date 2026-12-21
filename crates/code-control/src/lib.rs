@@ -751,6 +751,12 @@ pub struct Databases {
 }
 
 impl Code {
+    /// Whether bots' trusted turns may run in full access at all ([`Config::bots_full_access`]):
+    /// everything that lowers a turn (its barrier, cut answers, turn-owned threads, its sandbox's
+    /// record, its registry refusal) runs only when it's on; off, every path is as it was.
+    pub(crate) fn full_access_enabled(&self) -> bool {
+        self.config.bots_full_access
+    }
     /// Open roll code: on `config.database` (Postgres, the two schemas) when set, else code-store's
     /// code.db and control.db, both SQLite, in `config.home`. (With `ROLL_CODE_TEST_DATABASE`
     /// set, tests put the SQLite ones in Postgres: see [`code_sql::Db::open_or_test`].) With
@@ -1248,6 +1254,12 @@ pub(crate) fn new_id(prefix: &str) -> String {
     roll_crypto::random(&mut b);
     let s: String = b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect();
     format!("{prefix}_{s}")
+}
+
+/// Whether `token` has the shape of a roll code owner token (and so maybe a bot turn's): `rlc_`
+/// and 48 hex digits ([`new_token`]). Anything else is never a turn's, with no lookup.
+pub(crate) fn may_be_owner_token(token: &str) -> bool {
+    token.len() == 52 && token.starts_with("rlc_") && token[4..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn new_token() -> String {

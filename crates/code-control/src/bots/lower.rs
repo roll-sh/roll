@@ -324,6 +324,10 @@ pub(crate) fn held() -> axum::response::Response {
 /// daemon first ([`before_outside`]); no word in time: held, before the route runs. Whatever form
 /// the token comes in ([`crate::credential`]: a header's Bearer or Basic, git's too).
 pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::State<Arc<Code>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    // Off, nothing is lowered: as it always was.
+    if !code.full_access_enabled() {
+        return next.run(req).await;
+    }
     let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
     if SERVES_ROLLS_OWN.iter().any(|(m, r)| *m == req.method().as_str() && *r == route) {
         return next.run(req).await;
@@ -333,7 +337,8 @@ pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::St
     if req.extensions().get::<roll_auth::mcp::McpCall>().is_some_and(|c| crate::mcp::ROLLS_OWN_TOOLS.contains(&&*c.tool)) {
         return next.run(req).await;
     }
-    let Some(token) = crate::credential(req.headers()) else { return next.run(req).await };
+    // Only what can be a turn's token is looked up (no lookup for anything else).
+    let Some(token) = crate::credential(req.headers()).filter(|t| crate::may_be_owner_token(t)) else { return next.run(req).await };
     let hash = crate::hash_token(&token);
     // Only a turn's token waits (one indexed read, as resolving the caller does); unknown holds.
     let turn: String = match code.db.sql().query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [hash.as_str()], |r| r.get(0)).optional() {
@@ -369,9 +374,18 @@ fn waits(code: &Code, grant: &str) -> crate::Result<bool> {
 }
 
 impl Code {
+    /// Whether roll lowers bots' turns at all (full access on): roll's platform holds, cuts and
+    /// looks nothing up for a turn's grant otherwise.
+    pub fn lowers_turns(&self) -> bool {
+        self.full_access_enabled()
+    }
+
     /// roll's platform MCP asks whether a turn's grant's answers are cut (its turn would wait for
     /// its lowering): [`waits`], off the runtime; unknown is yes.
     pub async fn platform_waits(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.full_access_enabled() {
+            return false;
+        }
         let (code, grant) = (self.clone(), grant.to_string());
         !matches!(tokio::task::spawn_blocking(move || waits(&code, &grant)).await, Ok(Ok(false)))
     }
@@ -379,6 +393,9 @@ impl Code {
     /// roll's platform MCP is about to answer `grant` with outside text: whether it may (a bot's
     /// turn's threads ask first, docs/code/bots.md "Its own sandbox"); `false` withholds it.
     pub async fn platform_before_outside(self: &Arc<Self>, grant: &str) -> bool {
+        if !self.full_access_enabled() {
+            return true;
+        }
         before_outside(self, Holder::Grant(grant.to_string())).await
     }
 }

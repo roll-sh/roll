@@ -729,9 +729,13 @@ async fn command(
     // are an id or Ok): any other command lowers it first, or is held (`bots::lower`).
     let kind = b["command"]["type"].as_str().unwrap_or_default().to_string();
     let own_turn = caller.bot().and_then(|b| b.turn.clone());
+    // Everything that lowers a turn runs only with full access on (`Code::full_access_enabled`):
+    // off, this route is as it always was.
+    let lowering = code.full_access_enabled();
     // By the caller's own turn, whatever form its token came in (a header's Bearer or Basic).
     let allowed = crate::bots::lower::TURN_COMMANDS.contains(&kind.as_str());
-    if let Some(t) = &own_turn
+    if lowering
+        && let Some(t) = &own_turn
         && !allowed
         && !crate::bots::lower::before_outside(&code, crate::bots::lower::Holder::Turn(t.clone())).await
     {
@@ -739,8 +743,8 @@ async fn command(
     }
     // Answered in roll's words only while its turn would wait for its lowering (never with full
     // access off: nothing changes for a turn that can't run in it).
-    let screened = allowed && own_turn.as_deref().is_some_and(|t| crate::bots::lower::waits_turn(&code, t));
-    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::bearer(&headers).as_deref(), &m)?;
+    let screened = lowering && allowed && own_turn.as_deref().is_some_and(|t| crate::bots::lower::waits_turn(&code, t));
+    let full_access = caller.agent().is_some() && super::policy::full_access(&code, &caller, crate::mcp::token_of(&code, &headers).as_deref(), &m)?;
     // The wire's default for a person is full_access. Give agent callers the most they may have
     // by default, while keeping explicit requests subject to the same policy below.
     let mut b = b;
@@ -840,15 +844,16 @@ async fn command(
     {
         return Err(Error::Conflict("this machine runs an older roll that can't keep a bot's turn's threads apart: update roll there".into()));
     }
+    let stamp = if lowering { turn.clone() } else { None };
     match &mut req.command {
         agent_proto::Command::ThreadCreate { bot_turn, .. }
         | agent_proto::Command::ThreadConfigure { bot_turn, .. }
         | agent_proto::Command::MessageSend { bot_turn, .. }
         | agent_proto::Command::MessageEdit { bot_turn, .. }
         | agent_proto::Command::MessagePromote { bot_turn, .. }
-        | agent_proto::Command::MessageReorder { bot_turn, .. } => *bot_turn = turn.clone(),
+        | agent_proto::Command::MessageReorder { bot_turn, .. } => *bot_turn = stamp.clone(),
         agent_proto::Command::ThreadFork { bot_turn, runtime_mode, .. } => {
-            *bot_turn = turn.clone();
+            *bot_turn = stamp.clone();
             *runtime_mode = caller.agent().is_some().then(|| super::policy::default_runtime(full_access));
         }
         _ => {}
@@ -866,10 +871,10 @@ async fn command(
         agent_proto::Command::RequestRespond { request, .. } => Some(Dest::Request(request.as_str())),
         _ => None,
     };
-    let has_dest = dest.is_some();
+    let has_dest = lowering && dest.is_some();
     let dest_turn = match dest {
-        Some(d) => crate::bots::lower::turn_of(&code, &o.id, d)?,
-        None => None,
+        Some(d) if lowering => crate::bots::lower::turn_of(&code, &o.id, d)?,
+        _ => None,
     };
     // A turn's words, settings and forks go to its own threads only.
     if let Some(turn) = &turn
@@ -877,6 +882,14 @@ async fn command(
         && dest_turn.as_ref() != Some(turn)
     {
         return Err(Error::Forbidden("a bot's turn works only in its own threads".into()));
+    }
+    // An answer from someone who read outside text: its daemon lowers the request's thread's turn
+    // first, as it knows the thread (the mirror here may not yet).
+    if lowering
+        && crate::mcp_flow::handed_untrusted().is_some()
+        && let agent_proto::Command::RequestRespond { outside, .. } = &mut req.command
+    {
+        *outside = true;
     }
     // A fork of a thread whose turn read outside text or was lowered is held to auto_edit too.
     if let (Some(dest_turn), agent_proto::Command::ThreadFork { runtime_mode, .. }) = (&dest_turn, &mut req.command)
@@ -909,7 +922,7 @@ async fn command(
     let (grant, repo) = granted.map_or((None, None), |(g, r)| (Some(g), Some(r)));
     let reply = code.machine_command(&m, req.id, sender(&caller), req.command.clone(), grant).await;
     // A thread a turn made or forked is the turn's, as the relay knows it too.
-    if let (Some(turn), Reply::Created { id }) = (&turn, &reply)
+    if let (Some(turn), Reply::Created { id }) = (&stamp, &reply)
         && matches!(kind.as_str(), "thread.create" | "thread.fork")
     {
         crate::bots::lower::made_thread(&code, turn, id)?;

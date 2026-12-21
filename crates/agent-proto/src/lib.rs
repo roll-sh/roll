@@ -2515,7 +2515,15 @@ pub enum Command {
         run: Option<RunId>,
     },
     #[serde(rename = "request.respond")]
-    RequestRespond { request: RequestId, response: Response },
+    RequestRespond {
+        request: RequestId,
+        response: Response,
+        /// From someone who read outside text (roll's relay sets it, with full access on, never the
+        /// caller): a bot turn's thread's request lowers that turn first (`bot.lower`), as the
+        /// daemon finds it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside: bool,
+    },
     /// Restore the files to a checkpoint and drop the runs after it.
     #[serde(rename = "checkpoint.rollback")]
     CheckpointRollback { thread: ThreadId, checkpoint: CheckpointId },

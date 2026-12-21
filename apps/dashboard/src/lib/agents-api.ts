@@ -1813,7 +1813,8 @@ export type Command =
   /** T3's "Send now": steers the running run, or starts it on a held queue. */
   | { type: "message.promote"; thread: ThreadId; message: string }
   | { type: "run.interrupt"; thread: ThreadId; run?: RunId }
-  | { type: "request.respond"; request: RequestId; response: RequestResponse }
+  /** `outside`: from someone who read outside text (the relay sets it): a bot turn's thread's request lowers that turn first. */
+  | { type: "request.respond"; request: RequestId; response: RequestResponse; outside?: boolean }
   | { type: "checkpoint.rollback"; thread: ThreadId; checkpoint: CheckpointId }
   | { type: "thread.publish"; thread: ThreadId; message: string; land?: boolean }
   | {
@@ -3077,7 +3078,7 @@ export const commandD: Decoder<Command> = tagged("type", {
   "message.reorder": cmd<"message.reorder">(obj({ thread: str, message: str, before: optional(str) })),
   "message.promote": cmd<"message.promote">(obj({ thread: str, message: str })),
   "run.interrupt": cmd<"run.interrupt">(obj({ thread: str, run: optional(str) })),
-  "request.respond": cmd<"request.respond">(obj({ request: str, response: responseD })),
+  "request.respond": cmd<"request.respond">(obj({ request: str, response: responseD, outside: optional(bool) })),
   "checkpoint.rollback": cmd<"checkpoint.rollback">(obj({ thread: str, checkpoint: str })),
   "thread.publish": cmd<"thread.publish">(obj({ thread: str, message: str, land: optional(bool) })),
   "terminal.open": cmd<"terminal.open">(

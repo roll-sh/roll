@@ -56,9 +56,15 @@ pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
     missing(m, &FULL_ACCESS).is_empty()
 }
 
-/// The features the turn would use: roll's platform, and `full_access` on its own sandbox.
-pub(crate) fn needs(platform: bool, full_access: bool) -> Vec<&'static str> {
-    let full = if full_access { &FULL_ACCESS[..] } else { &[] };
+/// The features the turn would use: roll's platform, and `full_access` on its own sandbox (with
+/// roll lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode
+/// alone, as it always was).
+pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool) -> Vec<&'static str> {
+    let full: &[&str] = match (full_access, lowers) {
+        (false, _) => &[],
+        (true, true) => &FULL_ACCESS[..],
+        (true, false) => &[feature::BOT_RUNTIME_MODE],
+    };
     platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).collect()
 }
 

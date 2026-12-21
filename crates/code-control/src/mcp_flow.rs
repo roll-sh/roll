@@ -371,14 +371,16 @@ pub(crate) async fn handing(State(code): State<Arc<Code>>, req: Request, next: N
 
 async fn handed(code: Arc<Code>, req: Request, next: Next) -> Response {
     let mut marks = req.extensions().get::<roll_auth::mcp::FlowMarks>().map(|f| Marks { untrusted: f.untrusted.clone(), private: f.private.clone() }).unwrap_or_default();
-    if let Some(bearer) = crate::mcp::bearer(req.headers()) {
+    if let Some(bearer) = crate::mcp::token_of(&code, req.headers()) {
         match code.db.sql().read(|c| Marks::read(c, Table::Token, &crate::hash_token(&bearer))) {
             Ok(m) => marks.merge(&m),
-            // Unknown is outside text: what it hands a bot's turn waits for its lowering.
-            Err(e) => {
+            // Unknown is outside text (with roll lowering bots' turns): what it hands a bot's turn
+            // waits for its lowering.
+            Err(e) if code.full_access_enabled() => {
                 tracing::warn!(error = %e, "reading a token's flow guard marks");
                 marks.merge(&Marks { untrusted: Some((crate::db::now_ms(), "the token's marks couldn't be read".into())), private: None });
             }
+            Err(e) => tracing::warn!(error = %e, "reading a token's flow guard marks"),
         }
     }
     let marks = marks.live(crate::db::now_ms());
@@ -1035,8 +1037,14 @@ impl Guard {
         if !(untrusted || private) {
             return Ok(false);
         }
-        // A caller that can't be read is an error, never "nothing to mark": the answer is held.
-        if !matches!(self.code.caller(Some(bearer))?, Caller::Owner { .. } | Caller::App { .. }) {
+        // A caller that can't be read is an error, never "nothing to mark": the answer is held
+        // (with roll lowering bots' turns; off, as it always was: nothing to mark).
+        let caller = match self.code.caller(Some(bearer)) {
+            Ok(c) => c,
+            Err(e) if self.code.full_access_enabled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        if !matches!(caller, Caller::Owner { .. } | Caller::App { .. }) {
             return Ok(false);
         }
         let sql = self.code.db.sql();

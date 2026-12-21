@@ -575,6 +575,7 @@ async fn child_approvals_are_requests_on_the_child_and_end_a_sync_wait() {
     let respond = Command::RequestRespond {
         request: request.id.clone(),
         response: Response::Decision { decision: Decision::Accept, message: None },
+        outside: false,
     };
     assert_eq!(w.run(respond).await, Reply::Ok);
     w.wait("the node to run again", |s| task_node(s, &task).filter(|n| n.status == NodeStatus::Running)).await;
@@ -1130,4 +1131,60 @@ async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
     assert!(matches!(w.run(lower()).await, Reply::Error(_)), "the provider hasn't said it stopped");
     assert_eq!(w.run(lower()).await, Reply::Ok);
     assert_eq!(codex.sessions().len(), made, "no session was made to ask");
+}
+
+/// An answer from someone who read outside text (`request.respond`'s `outside`, the relay's) into a
+/// bot turn's thread: this daemon lowers the turn first, as it knows the request's thread (never the
+/// relay's mirror), before the answer could reach it.
+#[tokio::test]
+async fn an_outside_answer_lowers_its_threads_turn_first() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("work".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_r".into()),
+    };
+    let Reply::Created { id } = w.run(create).await else { panic!() };
+    let thread = ThreadId(id);
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    let session = codex.session(0).await;
+    session.emit(ProviderEvent::Request {
+        id: "rpc-1".into(),
+        item: None,
+        body: RequestBody::Approval(Approval {
+            action: ApprovalAction::Command,
+            title: "Run `make deploy`".into(),
+            command: Some("make deploy".into()),
+            cwd: None,
+            files: Vec::new(),
+            reason: None,
+            tool: None,
+            input: Value::Null,
+            decisions: vec![Decision::Accept, Decision::Decline],
+        }),
+    });
+    let request = loop {
+        if let Some(r) = w.state().await.requests(&thread).pop() {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let respond = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None }, outside: true };
+    // Its session in full_access ends with the lowering, and the request with it: the answer never
+    // approves a command there.
+    assert!(matches!(w.run(respond).await, Reply::Error(ReplyError { code: ErrorCode::Conflict, .. })));
+    let t = w.wait_thread(&thread, |_| true).await;
+    assert_eq!(t.runtime_mode, RuntimeMode::AutoEdit, "the turn was lowered before the answer");
+    assert!(session.calls().contains(&Call::Close));
 }

@@ -158,15 +158,16 @@ async fn an_image_pushed_through_rolld_pulls_back_and_goes_public() {
     assert_eq!(a.bytes().await.unwrap().to_vec(), layer);
     let list = r.call(reqwest::Method::GET, "/v1/packages/owners/acme/packages", None, None).await.1;
     assert_eq!(list[0]["image"], json!(format!("{}/acme/web", r.registry)), "{list}");
-    // A bot's token doesn't log in: a registry login can't carry its rights (the least of its own
-    // and its people's), nor hold a turn's until it's lowered.
+    // A bot's token logs in as it always did while full access is off (every deployment's for
+    // now; with it on, a registry login can't carry its rights nor hold a turn's until it's
+    // lowered, and it doesn't log in).
     let (st, b) = r.call(reqwest::Method::POST, "/v1/code/agents/acme/bots", Some(ADMIN), Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } }))).await;
     assert!(st == 200 || st == 201, "{b}");
     let (st, t) = r.call(reqwest::Method::POST, "/v1/code/owners/acme/tokens", Some(ADMIN), Some(json!({ "name": "agent:rev" }))).await;
     assert!(st == 200 || st == 201, "{t}");
     let bot = t["token"].as_str().unwrap();
     let a = r.http.get(format!("{}/v2/token?scope=repository:acme/web:pull", r.api)).basic_auth("ci", Some(format!(" {bot} "))).send().await.unwrap();
-    assert_eq!(a.status(), 401);
+    assert_eq!(a.status(), 200);
     // A wrong password is refused at the token endpoint, not let through as nobody.
     let a = r.http.get(format!("{}/v2/token?scope=repository:acme/web:push", r.api)).basic_auth("ci", Some("rlc_not-a-token")).send().await.unwrap();
     assert_eq!(a.status(), 401);

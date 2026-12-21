@@ -1064,7 +1064,7 @@ async fn settling_by_hand_and_what_brings_a_thread_back() {
 /// Accepts the thread's pending request.
 async fn answer(w: &World, thread: &ThreadId) {
     let request = w.state().await.requests(thread).into_iter().find(|r| r.status == RequestStatus::Pending).unwrap();
-    let respond = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None } };
+    let respond = Command::RequestRespond { request: request.id, response: Response::Decision { decision: Decision::Accept, message: None }, outside: false };
     assert_eq!(w.run(respond).await, Reply::Ok);
     w.wait_thread(thread, |t| t.pending_requests == 0).await;
 }

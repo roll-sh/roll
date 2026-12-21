@@ -2663,7 +2663,9 @@ impl Access {
         };
         // Only a mark that's in counts: a first write that failed, or one still being written by a
         // call beside this one, is written again here.
-        if self.store.touched_lately(&key) {
+        // (With roll lowering bots' turns; off, claimed before the write, as it always was.)
+        let durable = self.turn_lowering();
+        if if durable { self.store.touched_lately(&key) } else { !self.store.touch_due(&key) } {
             return true;
         }
         let (a, g, w, m) = (self.clone(), grant_id.to_string(), what.to_string(), mark.as_str());
@@ -2679,7 +2681,9 @@ impl Access {
         match r {
             // A bot's turn's roll code token is marked the same (docs/code/bots.md §5.14).
             Ok(Ok(())) => {
-                self.store.touched_now(&key);
+                if durable {
+                    self.store.touched_now(&key);
+                }
                 self.told_marked(grant_id, m == "untrusted", what);
                 true
             }

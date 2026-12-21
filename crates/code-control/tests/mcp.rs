@@ -2063,7 +2063,7 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     owner.tool("respond_agent_request", json!({ "owner": "acme", "machine": "box", "request": "req_1", "decision": "decline", "message": "not now" })).await;
     let (_, by, cmd) = seen.recv().await.unwrap();
     assert_eq!(by, "admin");
-    assert_eq!(cmd, Command::RequestRespond { request: agent_proto::RequestId("req_1".into()), response: Response::Decision { decision: Decision::Decline, message: Some("not now".into()) } });
+    assert_eq!(cmd, Command::RequestRespond { request: agent_proto::RequestId("req_1".into()), response: Response::Decision { decision: Decision::Decline, message: Some("not now".into()) }, outside: false });
     owner.tool("respond_agent_request", json!({ "owner": "acme", "machine": "box", "request": "req_2", "answers": { "q1": "yes" } })).await;
     assert!(matches!(seen.recv().await.unwrap().2, Command::RequestRespond { response: Response::Answers { .. }, .. }));
     assert!(owner.tool_err("respond_agent_request", json!({ "owner": "acme", "machine": "box", "request": "req_1" })).await.contains("decision"));

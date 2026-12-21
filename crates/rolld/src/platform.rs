@@ -248,6 +248,10 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
         })
     }
 
+    fn lowering(&self) -> bool {
+        self.0.upgrade().is_some_and(|code| code.lowers_turns())
+    }
+
     fn waits(&self, grant: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'static>> {
         let (code, grant) = (self.0.upgrade(), grant.to_string());
         Box::pin(async move {

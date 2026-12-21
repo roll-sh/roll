@@ -661,7 +661,7 @@ impl StepKind for RespondAgent {
                 };
                 match response {
                     Some(response) => {
-                        ctx.command(&machine, &format!("respond_{}", r.id.as_str().trim_start_matches("req_")), Command::RequestRespond { request: r.id.clone(), response }).await?;
+                        ctx.command(&machine, &format!("respond_{}", r.id.as_str().trim_start_matches("req_")), Command::RequestRespond { request: r.id.clone(), response, outside: false }).await?;
                         answered.push(r.id.0.clone());
                     }
                     None => left.push(r.id.0.clone()),

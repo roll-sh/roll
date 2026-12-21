@@ -2497,7 +2497,11 @@ stops to ask before a command, once it's on. **It's off on every deployment for 
 (`Config::bots_full_access`, false; no flag sets it): a provider's commands run as the daemon's own
 user, so `agent.db`'s 0600 (the turn's token, endpoint keys) isn't isolation from them. It goes on
 in a change of its own once providers run as a user of their own. Until then every turn asks
-before commands, and what follows is what holds when it's on (the tests turn it on):
+before commands, and every path is as it was before any of this: nothing below (the barrier and
+its lookups, cut answers and `details`, turn-owned threads and forks, the home's move, the
+registry's refusal, roll's words for a turn's failures) runs while it's off
+(`Code::full_access_enabled`, roll-access's `GrantEvents::lowering`); only tables, columns and an
+index land. What follows is what holds when it's on (the tests turn it on):
 - The turn's thread, and every thread it starts there (`thread.create` through the agents API,
   default and asked; the agents it delegates to inherit its mode), run in `full_access`. Anywhere
   else (a person's machine, another bot's sandbox, an org's shared machine, a member's home on
@@ -2542,7 +2546,7 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   The tools' list lists roll's own tools: an upstream's (their descriptions are its words) only
   once the turn is lowered, which asking for them does. Any other request of a turn that may run threads
   in `full_access` (`bot_turns.full_on`, written before `bot.start` or the command that could give
-  it; turns running at the upgrade got the machine they run on) first makes it hold outside text
+  it, and only with full access on) first makes it hold outside text
   for good (`bot_turns.untrusted`) and sends `bot.lower {turn}` to that machine, through the node
   holding its link, all within five seconds (the database too). Only the daemon's Ok lets the
   request run; a timeout, an error, no link, a node without roll code (nobody to ask) or anything
@@ -2560,7 +2564,11 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   read outside text or was lowered is never raised past `auto_edit`, whoever asks, and a fork of
   one is held to it. A bot's token never logs in to roll's registry (a login carries neither its
   rights nor its turn's lowering). An allowlisted command's failure is in roll's words only while
-  its turn would wait.
+  its turn would wait. An answer to a request from such a token is marked (`request.respond`'s
+  `outside`), and the daemon lowers the request's thread's turn itself before it applies it, as it
+  knows the thread. Only a token's shape that can be a turn's (`rlc_…`) is looked up; git's
+  requests are admitted first. An error a tool answers marks a grant only when it can carry
+  someone else's words (a product's, an upstream's), never one roll made itself.
 - **The daemon lowers it** (`agent-host` `orchestrator/lower.rs`). `bot.lower` keeps the turn
   lowered for good in `agent.db`, then lowers every thread of the turn and every agent of one to
   `auto_edit` at most, and answers Ok only once each holds: in place where the provider takes a
@@ -2575,7 +2583,8 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   again. What a failed stop owes (OpenCode: its session and every agent's) is kept with it; once its
   session is gone, the provider itself is asked about each (OpenCode's servers, by session: an
   interrupt answered `interrupted: false`), never a session made since, whose state knows nothing
-  of the old turn. A session with no run on it (an agent of it may still run, OpenCode's on its shared
+  of the old turn; no session takes its place before the provider that ran it says so, and what
+  its turn used so far is counted before a new one starts. A session with no run on it (an agent of it may still run, OpenCode's on its shared
   server) stops the same way. What it
   compares is the live session's mode, never the stored one, so a replay checks again. From then
   on any thread of the turn, or a thread once lowered whichever turn goes on in it, starts,
@@ -2599,7 +2608,9 @@ before commands, and what follows is what holds when it's on (the tests turn it 
   a sandbox its turns made (`{"kind":"sandbox","machine":…,"sandbox":…}`, written only by the
   turn's home step: no route sets those ids; and `bot_sandboxes` records that its turn made it:
   a sandbox someone else named `bot-<handle>` is never adopted, the bot's own gets a suffix. The
-  home step records it in the same write that stores the home. A home sandbox from before roll
+  home step records it in the same write that stores the home, and the sandbox it's about to
+  make before it asks for it (`pending:<name>`), so a retry after a crash adopts that one rather
+  than making a second. A home sandbox from before roll
   kept that record is never guessed at: the bot's next turn makes it a new sandbox of its own,
   moves its home there and leaves the old one as it was, and its chat says once that it moved and
   the old one can be deleted (`home.moved`); until then it runs in `auto_edit`); that sandbox is

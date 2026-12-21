@@ -704,7 +704,8 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // took it decided (that node held it or let it through already).
     let rolls_tool = req.extensions().get::<McpCall>().is_some_and(|c| crate::catalog::turn_may_call(&c.tool));
     let hop_decided = decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
-    if crate::turns::is_turn(&grant.created_by)
+    if access.turn_lowering()
+        && crate::turns::is_turn(&grant.created_by)
         && !rolls_tool
         && !hop_decided
         && !crate::turns::serves_rolls_own(req.method().as_str(), &route)
