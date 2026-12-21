@@ -6469,6 +6469,21 @@ pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
     db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
 }
 
+/// Locks outlive rollback. A modelled heap records a lock by key and
+/// TID without xmin, so the replacement may not
+/// be modelled. Check both the estimate and the committed records,
+/// including those from before the heap outgrew its model. A cold
+/// table may have no estimate yet. The transaction checks pending locks.
+pub(crate) fn can_reuse_rowids(oid: u32, rows: usize, db: &Database) -> bool {
+    if rows <= max_versions()
+        || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
+    {
+        return false;
+    }
+    let (a, b) = crate::txn::multixact::xmax_range(oid);
+    db.store.scan(&a, &b, db.store.visible_ts()).next().is_none()
+}
+
 /// Move the old models only after the new rows have passed validation.
 /// The old layout must survive errors because only the deletion markers roll back.
 pub(crate) fn rekey_rewrite(old: &Table, new: &Table, keys: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) {
