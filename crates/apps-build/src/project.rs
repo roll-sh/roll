@@ -29,7 +29,7 @@ pub fn line_of(text: &str, at: Option<usize>) -> String {
 }
 
 /// An entry of a table by its place in name order: "app 2" of `[apps]`.
-fn nth(kind: &str, i: usize) -> String {
+pub(crate) fn nth(kind: &str, i: usize) -> String {
     format!("{kind} {} (in name order)", i + 1)
 }
 

@@ -317,6 +317,12 @@ impl Daemon {
     }
 
     fn with(wait_ms: u64, configure: impl FnOnce(&mut Config)) -> Daemon {
+        Daemon::with_resolvers(wait_ms, configure, |_| {})
+    }
+
+    /// [`Daemon::with`], its resolvers changed by `resolve` last (a node without roll code: none
+    /// for a turn's crossing).
+    fn with_resolvers(wait_ms: u64, configure: impl FnOnce(&mut Config), resolve: impl FnOnce(&mut Resolvers)) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let ws_db = test_db(dir.path().join("workspace.db"), "workspace");
         let workspace = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
@@ -330,7 +336,7 @@ impl Daemon {
         resolvers.by_kind.insert("postgres-project", Arc::new(PostgresProjects));
         resolvers.workspace = Some(Arc::new(WorkspaceResolver(workspace.clone())));
         // Previews keep each preview's project themselves: `pv_in_<project>` is in `<project>`.
-        resolvers.project_fn("previews", |id: &str| id.strip_prefix("pv_in_").map(String::from));
+        resolvers.project_fn("previews", |id: &str| Ok(id.strip_prefix("pv_in_").map(String::from)));
         resolvers.protected_fn("previews", |_, _| Some(false));
         // Search: bob owns `cl_bobs` himself; clusters have no environments, and only
         // `cl_foreign` is marked protected.
@@ -344,6 +350,7 @@ impl Daemon {
         // Metadata documents from 127.0.0.1 (the test's own server) are allowed here only.
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(wait_ms), metadata_allow_private: true, ..Config::default() };
         configure(&mut config);
+        resolve(&mut resolvers);
         let access = Access::with_db(test_db(dir.path().join("access.db"), "access"), config, resolvers).unwrap();
         let rules = vec![
             roll_auth::Rule { route: "/v1/open", access: roll_auth::Access::Public("a shared link") },
@@ -7109,6 +7116,57 @@ async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
     let body = json!({ "name": "web", "source": { "kind": "repo", "repo": "acme/web" } });
     let (s, out) = tool_call(&d, &shut, Method::POST, &format!("/v1/apps/projects/{}/services", site.id), Some(body), &[]).await;
     assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
+}
+
+/// docs/code/bots.md §5.14: a bot's turn's yes to a crossing is for where it lands. The project
+/// moving to another org (keeping its id) needs a fresh decision; back where it was, the yes holds.
+/// A node that can't ask roll code about that space's rules refuses the crossing as unavailable.
+#[tokio::test]
+async fn a_crossings_yes_is_for_where_it_lands() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let until = code_sql::now_ms() + 60_000;
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!(["workspace", "redis"].iter().map(|p| json!({ "product": p, "resources": "*", "actions": { "read": "allow", "write": "allow" } })).collect::<Vec<_>>())).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_c".into(), rules: rules.clone(), ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    let ana = roll_workspace::Actor { id: "usr_ana".into(), user: Some("usr_ana".into()), ..Default::default() };
+    let initech = d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let globex = d.workspace.create_org(&ana, Some("usr_ana"), "globex", None).unwrap();
+    let site = d.workspace.create(&initech.id, "site", "", None).unwrap();
+    let make = |approval: Option<String>| {
+        let (d, t, site) = (&d, t.clone(), site.id.clone());
+        async move {
+            let mut h = vec![("x-roll-project", site.clone())];
+            h.extend(approval.map(|a| ("x-roll-approval", a)));
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            tool_call(d, &t, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &h).await
+        }
+    };
+    let (s, asked) = make(None).await;
+    assert_eq!((s, asked["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{asked}");
+    let apr = asked["approval"].as_str().unwrap().to_string();
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    d.workspace.transfer_project(&ana, &site.id, &globex.id).unwrap();
+    let (s, stale) = make(Some(apr.clone())).await;
+    assert_eq!((s, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_mismatch")), "another org: {stale}");
+    let (s, again) = make(None).await;
+    assert_eq!((s, again["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{again}");
+    assert_ne!(again["approval"].as_str(), Some(apr.as_str()), "a fresh decision");
+    d.workspace.transfer_project(&ana, &site.id, &initech.id).unwrap();
+    let (s, ran) = make(Some(apr.clone())).await;
+    assert_eq!((s, ran["id"].as_str()), (StatusCode::CREATED, Some("rds_new")), "where she said yes: {ran}");
+
+    let d = Daemon::with_resolvers(200, |_| {}, |r| r.turn_space = None);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_n".into(), rules, ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let (s, out) = tool_call(&d, &t, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{out}");
+    let (s, _) = tool_call(&d, &t, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "home" })), &[]).await;
+    assert_eq!(s, StatusCode::CREATED, "its own space needs no answer");
 }
 
 /// docs/code/bots.md §5.14: a service made from the bot's repo, its production deploy approved by

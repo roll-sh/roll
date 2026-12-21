@@ -1454,10 +1454,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 // came from (the chat's card, the approvals page).
                 let bot = ctx.grant.created_by.strip_prefix(crate::turns::CREATED_BY).unwrap_or_default().to_string();
                 let (a, g, d) = (access.clone(), ctx.grant.id.clone(), dest.clone());
-                let may = match a.resolvers.turn_space.clone() {
-                    Some(f) => tokio::task::spawn_blocking(move || f(&bot, &g, &d)).await.unwrap_or(false),
-                    None => true,
+                // No roll code here to ask (a node without it): unavailable, never let through.
+                let Some(f) = a.resolvers.turn_space.clone() else {
+                    return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "roll can't check that space's rules for this bot here; try again".into(), json!({}));
                 };
+                let may = tokio::task::spawn_blocking(move || f(&bot, &g, &d)).await.unwrap_or(false);
                 if !may {
                     ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
                     return deny(StatusCode::FORBIDDEN, "not_its_space", format!("this bot doesn't work in that space ({dest}): its owner's or the org's settings keep it out"), json!({}));
@@ -1863,8 +1864,20 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             // A flow guard's ask is bound to the call too, its tool and arguments: a fronted tool's
             // request is one of several the call makes, and another call can make the same one.
             let call = flow.as_ref().and(ctx.mcp.as_ref()).map(|m| format!("\ncall {}", m.binding())).unwrap_or_default();
+            // A crossing is bound to where it lands and where the turn works: a project that
+            // changed hands keeps its id, and its yes is no yes for another space.
+            let crossed = match &crossing {
+                Some(dest) => {
+                    let (a, g) = (access.clone(), ctx.grant.id.clone());
+                    match blocking(move || a.store.turn_space(&g)).await {
+                        Ok(space) => format!("\ncrossing {dest} from {}", space.unwrap_or_default()),
+                        Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "roll couldn't tell which space this turn works in; try again".into(), json!({})),
+                    }
+                }
+                None => String::new(),
+            };
             let request_hash = hash(&format!(
-                "{}\n{}\n{}\n{:?}\n{}{call}",
+                "{}\n{}\n{}\n{:?}\n{}{call}{crossed}",
                 ctx.method,
                 original.path_and_query().map_or("", |p| p.as_str()),
                 hex::encode(sha2_of(&bytes)),

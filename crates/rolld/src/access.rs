@@ -171,7 +171,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(previews) = p.previews {
         // A preview is in its project (it's on no canvas): a member's role there reaches it.
         let pv = previews.clone();
-        r.project_fn("previews", move |id: &str| pv.store.row(id).ok().map(|r| r.project_id));
+        r.project_fn("previews", move |id: &str| match pv.store.row(id) {
+            Ok(r) => Ok(Some(r.project_id)),
+            Err(roll_previews::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
         // A preview's own environment is never protected (docs/members.md): a developer's default
         // reaches it.
         r.protected_fn("previews", |_, _| Some(false));
@@ -187,7 +191,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // card says: a move, or a transfer accepted by another owner, changes who reaches it in
         // the write that moves it. A deleted one stays its project's, for its restore.
         let a = apps.clone();
-        r.project_fn("apps", move |id: &str| a.store.service_any(id).ok().map(|(s, _)| s.project));
+        r.project_fn("apps", move |id: &str| match a.store.service_any(id) {
+            Ok((s, _)) => Ok(Some(s.project)),
+            Err(apps_control::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
         // Whether an environment, or a service as a whole, is protected: roll apps' own answer
         // (docs/members.md), the one its second checks use too.
         let a = apps.clone();

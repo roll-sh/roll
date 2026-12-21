@@ -173,6 +173,8 @@ impl Access {
             return Ok((id != space).then_some(id));
         }
         let projects: Vec<String> = match target {
+            // Where it is couldn't be read: held, never "no crossing".
+            Target::One(r) if r.unread => return Err(Error::Internal(format!("couldn't read which project {} is in", r.product))),
             Target::Create { project: Some(p), .. } => vec![p.clone()],
             Target::One(r) => r.project.iter().chain(&r.also_in).cloned().collect(),
             _ => Vec::new(),

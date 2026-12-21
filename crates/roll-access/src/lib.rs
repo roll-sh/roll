@@ -514,7 +514,7 @@ pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Syn
 pub type WholeProtectedFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
 /// The workspace project `product`'s resource `id` is in (`None`: not known, or gone).
-pub type ProjectFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type ProjectFn = Arc<dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 
 /// Workspace projects' trust bases read for one request ([`Access::resource_with`]).
 #[derive(Default)]
@@ -573,7 +573,8 @@ impl Resolvers {
     /// Register the project `product`'s resources are in, for a product that keeps it itself:
     /// `f(id)`. A rule naming the project then matches them (a member's role, a token confined to
     /// the project).
-    pub fn project_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+    /// `Err`: the lookup failed (not a resource that isn't there, which is `Ok(None)`).
+    pub fn project_fn(&mut self, product: &'static str, f: impl Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
         self.projects.insert(product, Arc::new(f));
     }
 
@@ -980,6 +981,7 @@ impl Access {
         }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
+        let mut unread = false;
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per
         // workspace project (secrets' environments, previews' settings): their routes name it.
         let mut projects = if kind == "project" {
@@ -987,7 +989,11 @@ impl Access {
         } else if let Some(p) = resolved.as_ref().and_then(|r| r.projects.clone()) {
             p
         } else if let Some(f) = self.resolvers.projects.get(product) {
-            f(&id).into_iter().collect()
+            // A failed lookup is unknown, never "in no project" (a bot's turn's crossing holds).
+            f(&id).unwrap_or_else(|_| {
+                unread = true;
+                None
+            }).into_iter().collect()
         } else {
             let wk = catalog::workspace_kind(product);
             let mut on = wk.map(|wk| self.resolvers.projects_of(wk, &id)).unwrap_or_default();
@@ -1005,7 +1011,7 @@ impl Access {
         };
         let project = (!projects.is_empty()).then(|| projects.remove(0));
         let protected = self.resolvers.protected_whole.get(product).and_then(|f| f(&id));
-        Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, ..Default::default() }
+        Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
     /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
