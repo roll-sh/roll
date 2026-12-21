@@ -862,6 +862,8 @@ enum NewGroup {
     Values(Vec<Value>, Vec<Value>, Box<[u8]>, Option<u64>),
     /// Its NULLs and key words (`Layout`).
     Words(Vec<u64>),
+    /// A single key in an ordered stream. Its NULL flag and value fit inline.
+    Ordered([u64; 2]),
 }
 
 /// `Partials::batch_run`'s buffers, kept from batch to batch.
@@ -1728,6 +1730,33 @@ impl<'a> Partials<'a> {
         ok
     }
 
+    /// The groups arrive in order, so only the last group of the preceding batch
+    /// can continue here. Compare the column in place and number each new run once.
+    fn ordered_groups(&self, l: &Layout, col: &crate::storage::cols::Col, live: &[u32], base: u32, run: &mut RunScratch) -> bool {
+        use crate::storage::cols::ColData as D;
+        let mut last = self.words.len().checked_sub(l.stride).map(|p| [self.words[p], self.words[p + 1]]);
+        for &r in live {
+            let r = r as usize;
+            let key = if col.nulls[r] {
+                [1, 0]
+            } else {
+                let w = match (l.keys[0], &col.data) {
+                    (WordKey::Int2 | WordKey::Int4, D::I32(v)) | (WordKey::Date, D::Date(v)) => v[r] as i64 as u64,
+                    (WordKey::Int8, D::I64(v)) => v[r] as u64,
+                    (WordKey::Bool, D::Bool(v)) => v[r] as u64,
+                    _ => return false,
+                };
+                [0, w]
+            };
+            if last != Some(key) {
+                run.newg.push(NewGroup::Ordered(key));
+                last = Some(key);
+            }
+            run.gids.push(base + run.newg.len() as u32 - 1);
+        }
+        true
+    }
+
     /// `batch_run`'s groups into `run.gids` (false: a key it doesn't take; nothing
     /// changed but what the lookups remember of existing groups).
     fn run_groups(&mut self, plan: &super::vector::AggPlan, b: &crate::storage::cols::ColBatch, live: &[u32], base: u32, run: &mut RunScratch) -> bool {
@@ -1740,6 +1769,15 @@ impl<'a> Partials<'a> {
         }
         if let Some(l) = self.spec.words.clone() {
             use std::hash::BuildHasher;
+            if self.spec.whole_stream
+                && matches!(l.keys.as_slice(), [WordKey::Int2 | WordKey::Int4 | WordKey::Int8 | WordKey::Bool | WordKey::Date])
+                && let [c] = plan.keys[..]
+                && let Some(col) = &b.cols[c]
+                && col.odd.is_empty()
+                && WordKey::of(&plan.key_types[0]) == Some(l.keys[0])
+            {
+                return self.ordered_groups(&l, col, live, base, run);
+            }
             let nk = 1 + l.keys.len();
             // (The row before's key and group: a sorted input's rows come a group at a time.)
             let mut prev: (Vec<u64>, u32) = (Vec::new(), u32::MAX);
@@ -2063,6 +2101,14 @@ impl<'a> Partials<'a> {
                     if let Some(k) = pk {
                         self.pidx.insert(k, g);
                     }
+                }
+                NewGroup::Ordered(key) => {
+                    let stride = self.spec.words.as_ref().expect("a words spec").stride;
+                    let at = self.words.len();
+                    self.words.extend_from_slice(&key);
+                    self.words.resize(at + stride, 0);
+                    // A row outside the batch kernel can continue the last group.
+                    self.wlast = Some(at / stride);
                 }
                 NewGroup::Words(key) => {
                     let l = self.spec.words.clone().expect("a words spec");
