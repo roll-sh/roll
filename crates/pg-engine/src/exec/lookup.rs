@@ -177,9 +177,9 @@ struct BatchBufs {
     /// The entries' row keys, end to end (`espans`: spans; `Want::ents`: a range of them).
     ekeys: Vec<u8>,
     espans: Vec<(u32, u32)>,
-    /// Scratch for sorting row keys when the entries are out of order or repeat.
+    /// The batch's distinct row keys (spans of `ekeys`), ascending: the multi-get's.
     sorted: Vec<(u32, u32)>,
-    /// Per entry of `espans`, its row key's place in the multi-get.
+    /// Per entry (of `espans`), its row key's place in `sorted`.
     slot: Vec<u32>,
     /// The keys a sort orders, as words (`span_words`).
     words: Vec<(u128, u128)>,
@@ -187,45 +187,16 @@ struct BatchBufs {
     packs: Vec<u64>,
 }
 
-impl BatchBufs {
-    /// Return distinct row keys in ascending order, with the position of each
-    /// original entry in `slot`. One index range can already have its row
-    /// keys in order. Check strictly, since duplicates must share a slot.
-    #[inline]
-    fn ordered_entry_keys(&mut self) -> Vec<&[u8]> {
-        let Self { ekeys, espans, order, sorted, slot, words, packs, .. } = self;
-        let ekeys = ekeys.as_slice();
-        let span = |s: &(u32, u32)| &ekeys[s.0 as usize..s.1 as usize];
-        slot.clear();
-        if order.len() == 1 && espans.is_sorted_by(|a, b| span(a) < span(b)) {
-            slot.extend(0..espans.len() as u32);
-            return espans.iter().map(span).collect();
-        }
-        sorted.clear();
-        order.clear();
-        order.extend(0..espans.len() as u32);
-        let by_words = span_words(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
-        if by_words {
-            let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
-            if !packed_sort(words, len, order, packs) {
-                order.sort_unstable_by_key(|&x| words[x as usize]);
-            }
-        } else {
-            order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
-        }
-        slot.resize(espans.len(), 0);
-        let mut last: Option<usize> = None;
-        for &e in order.iter() {
-            let e = e as usize;
-            let same = last.is_some_and(|l| if by_words { words[l] == words[e] } else { span(&espans[l]) == span(&espans[e]) });
-            if !same {
-                sorted.push(espans[e]);
-                last = Some(e);
-            }
-            slot[e] = sorted.len() as u32 - 1;
-        }
-        sorted.iter().map(span).collect()
+/// A single index range often already yields its row keys in order.
+/// Equal keys still need deduplication before the sorted multi-get.
+fn ordered_range(bytes: &[u8], spans: &[(u32, u32)], slot: &mut Vec<u32>) -> bool {
+    let key = |&(a, b): &(u32, u32)| &bytes[a as usize..b as usize];
+    if !spans.is_sorted_by(|a, b| key(a) < key(b)) {
+        return false;
     }
+    slot.clear();
+    slot.extend(0..spans.len() as u32);
+    true
 }
 
 /// Each span's (of `bytes`) first and last 16 bytes as numbers, big-endian, into `words` at its
@@ -1266,6 +1237,50 @@ impl Lookup {
         !self.cache && matches!(self.kind, JoinKind::Inner | JoinKind::Left)
     }
 
+    /// One enclosing row of a correlated scan. There is only one probe
+    /// and no following hash stage, so read its range without building a
+    /// batch of outer keys. Column blocks still use their own reader.
+    pub fn whole(&self, l: &Row, got: &mut Vec<Got>, out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
+        if self.cols.is_some() {
+            self.batch(std::slice::from_ref(l), got, out, sc, None);
+            return matches!(got.first(), Some(Got::Rows(..)));
+        }
+        truncate_row(out, 0);
+        let mut b = std::mem::take(&mut sc.batch);
+        let read = self.whole_range(l, out, sc, &mut b);
+        sc.batch = b;
+        // A failed read or a unique probe with an invisible row gets
+        // the same second chance as How::Alone in a batch.
+        read.unwrap_or_else(|| self.rows(l, out, sc))
+    }
+
+    fn whole_range(&self, l: &[Value], out: &mut Vec<Value>, sc: &mut LookupScratch, b: &mut BatchBufs) -> Option<bool> {
+        let BatchBufs { starts, order, ekeys, espans, sorted, slot, words, packs, .. } = b;
+        starts.clear();
+        starts.extend_from_slice(&self.prefix);
+        for (k, desc, nulls_first, coll, pad) in &self.keys {
+            let Some(v) = k.run(l) else { return Some(false) };
+            if v.is_null() {
+                return Some(true);
+            }
+            let v = super::scan::padded(v, *pad);
+            encode_index_value(starts, &v, *desc, *nulls_first, coll.as_ref());
+        }
+        ekeys.clear();
+        espans.clear();
+        let probed = entry_spans(&self.store, self.ts, self.unique, starts, sc, ekeys, espans)?;
+        if espans.len() >= sc.cap() {
+            return Some(false);
+        }
+        let mut rows = Vec::new();
+        sorted.clear();
+        if !espans.is_empty() && !self.multi_get::<true>(ekeys, espans, order, sorted, slot, words, packs, &mut rows, sc) {
+            return None;
+        }
+        let w = Want { key: (0, starts.len() as u32), how: How::Batch, ents: (0, espans.len() as u32), probed };
+        self.take(l, &rows, slot, &w, out, sc)
+    }
+
     /// `rows` of each of the outer rows `ls`, into `got` (each one's) and `out`: the index
     /// keys made, the entries read in key order (the entries' scan sought on from one key to
     /// the next), then every entry's row read by one sorted multi-get
@@ -1289,12 +1304,13 @@ impl Lookup {
             _ => None,
         };
         let mut b = std::mem::take(&mut sc.batch);
-        let BatchBufs { starts, wants, order, ekeys, espans, words, packs, .. } = &mut b;
+        let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words, packs } = &mut b;
         starts.clear();
         wants.clear();
         order.clear();
         ekeys.clear();
         espans.clear();
+        sorted.clear();
         // The index keys.
         for l in ls {
             let at = starts.len() as u32;
@@ -1317,15 +1333,13 @@ impl Lookup {
         // The entries, in key order.
         let span = |s: &(u32, u32)| s.0 as usize..s.1 as usize;
         order.extend((0..wants.len() as u32).filter(|&i| wants[i as usize].how == How::Batch));
-        if order.len() > 1 {
-            if span_words(starts, wants.len(), order.iter().map(|&i| (i as usize, wants[i as usize].key)), words) {
-                let len = order.first().map_or(16, |&i| (wants[i as usize].key.1 - wants[i as usize].key.0) as usize);
-                if !packed_sort(words, len, order, packs) {
-                    order.sort_by_key(|&i| words[i as usize]);
-                }
-            } else {
-                order.sort_by(|&x, &y| starts[span(&wants[x as usize].key)].cmp(&starts[span(&wants[y as usize].key)]));
+        if span_words(starts, wants.len(), order.iter().map(|&i| (i as usize, wants[i as usize].key)), words) {
+            let len = order.first().map_or(16, |&i| (wants[i as usize].key.1 - wants[i as usize].key.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_by_key(|&i| words[i as usize]);
             }
+        } else {
+            order.sort_by(|&x, &y| starts[span(&wants[x as usize].key)].cmp(&starts[span(&wants[y as usize].key)]));
         }
         let mut ok = true;
         for &i in order.iter() {
@@ -1352,17 +1366,11 @@ impl Lookup {
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<bytes::Bytes>> = Vec::new();
         if ok && !espans.is_empty() {
-            let keys = b.ordered_entry_keys();
-            let reader = sc.reader.get_or_insert_with(|| self.store.point_reader(self.ts, false));
-            match reader.get_sorted_cols(&keys, true, self.reads.as_deref()) {
-                Ok(found) => rows = found,
-                Err(_) => ok = false,
-            }
+            ok = self.multi_get::<false>(ekeys, espans, order, sorted, slot, words, packs, &mut rows, sc);
         }
         // Each outer row's rows, in turn.
         let mut one = Vec::new();
-        let slot = &b.slot;
-        for (l, w) in ls.iter().zip(&b.wants) {
+        for (l, w) in ls.iter().zip(wants.iter()) {
             let n = out.len();
             let mut how = w.how;
             if how == How::Batch {
@@ -1833,6 +1841,62 @@ impl Lookup {
         Some(true)
     }
 
+    /// The rows of the entries' row keys (`espans`, spans of `ekeys`) into `rows`, by one
+    /// multi-get through the worker's reader of the distinct keys ascending (`sorted`; each
+    /// entry's place there into `slot`; `order` a buffer). False: a read failed.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_get<const ONE: bool>(
+        &self,
+        ekeys: &[u8],
+        espans: &[(u32, u32)],
+        order: &mut Vec<u32>,
+        sorted: &mut Vec<(u32, u32)>,
+        slot: &mut Vec<u32>,
+        words: &mut Vec<(u128, u128)>,
+        packs: &mut Vec<u64>,
+        rows: &mut Vec<Option<bytes::Bytes>>,
+        sc: &mut LookupScratch,
+    ) -> bool {
+        let span = |s: &(u32, u32)| &ekeys[s.0 as usize..s.1 as usize];
+        let spans = if ONE && ordered_range(ekeys, espans, slot) {
+            espans
+        } else {
+            order.clear();
+            order.extend(0..espans.len() as u32);
+            let by_words = span_words(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
+            if by_words {
+                let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
+                if !packed_sort(words, len, order, packs) {
+                    order.sort_unstable_by_key(|&x| words[x as usize]);
+                }
+            } else {
+                order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
+            }
+            slot.clear();
+            slot.resize(espans.len(), 0);
+            let mut last: Option<usize> = None;
+            for &e in order.iter() {
+                let e = e as usize;
+                let same = last.is_some_and(|l| if by_words { words[l] == words[e] } else { span(&espans[l]) == span(&espans[e]) });
+                if !same {
+                    sorted.push(espans[e]);
+                    last = Some(e);
+                }
+                slot[e] = sorted.len() as u32 - 1;
+            }
+            &sorted[..]
+        };
+        let keys: Vec<&[u8]> = spans.iter().map(span).collect();
+        let r = sc.reader.get_or_insert_with(|| self.store.point_reader(self.ts, false));
+        match r.get_sorted_cols(&keys, true, self.reads.as_deref()) {
+            Ok(r) => {
+                *rows = r;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// `batch`'s rows for outer row `l` (`w`) from the multi-get's `rows` (each entry's at
     /// its `slot`), filtered and counted as `rows` does, into `out`. Some(false): left to the
     /// executor's thread; None (nothing counted): a unique key's entry whose row the snapshot
@@ -1865,7 +1929,7 @@ impl Lookup {
         Some(true)
     }
 
-    /// The multi-get for `batch_cols`: the rows of column blocks handed back unmade
+    /// `multi_get` for `batch_cols`: the rows of column blocks handed back unmade
     /// (`PointReader::get_sorted_found`).
     #[allow(clippy::too_many_arguments)]
     fn multi_get_found(
@@ -2341,34 +2405,16 @@ mod tests {
     }
 
     #[test]
-    fn index_range_keys_map_back_to_their_entries() {
-        let mut b = super::BatchBufs::default();
-        for n in [1, 2] {
-            for entries in [
-                &["a", "ab", "b"][..],
-                &["a", "ab", "ab", "b"],
-                &["b", "ab", "a", "ab"],
-                &["a"],
-                &["00000000000000001", "00000000000000003", "00000000000000002", "00000000000000001"],
-            ] {
-                b.ekeys.clear();
-                b.espans.clear();
-                b.order.clear();
-                b.order.extend(0..n);
-                for e in entries {
-                    let start = b.ekeys.len() as u32;
-                    b.ekeys.extend_from_slice(e.as_bytes());
-                    b.espans.push((start, b.ekeys.len() as u32));
-                }
-                let keys = b.ordered_entry_keys();
-                let mut want: Vec<_> = entries.iter().map(|e| e.as_bytes()).collect();
-                want.sort_unstable();
-                want.dedup();
-                assert_eq!(keys, want);
-                let positions: Vec<_> = entries.iter().map(|e| want.binary_search(&e.as_bytes()).unwrap() as u32).collect();
-                assert_eq!(b.slot, positions);
-            }
-        }
+    fn only_distinct_ascending_ranges_have_identity_slots() {
+        let bytes = b"aabb";
+        let (a, ab, b) = ((0, 1), (1, 3), (3, 4));
+        let mut slot = vec![99];
+        assert!(super::ordered_range(bytes, &[a, ab, b], &mut slot));
+        assert_eq!(slot, [0, 1, 2]);
+        assert!(!super::ordered_range(bytes, &[a, (1, 2), b], &mut slot));
+        assert!(!super::ordered_range(bytes, &[a, b, ab], &mut slot));
+        assert!(super::ordered_range(bytes, &[b], &mut slot));
+        assert_eq!(slot, [0]);
     }
 
     /// `packed_sort` orders a batch's keys as the sort by their words does, equal keys in

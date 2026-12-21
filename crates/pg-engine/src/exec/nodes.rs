@@ -185,7 +185,7 @@ pub(super) fn whole_scan(agg: Option<&Plan>, node: BoxNode, ctx: &ExecCtx) -> Bo
 /// (a correlated SubPlan's: TPC-H q20's sum over lineitem by l_partkey and l_suppkey, 8,332
 /// runs of 7 rows): from its second run on, a plain scan by equality with the enclosing
 /// row's values reads its index entries, its rows and its filter as a nested loop's lookup
-/// reads an outer row's (`Lookup::batch` of one outer row, the enclosing row: the entries
+/// reads an outer row's (`Lookup::whole` for the enclosing row, the entries
 /// where the last level holds them, the rows by one sorted multi-get, the filter over the
 /// stored values, only the columns read decoded), where the scan node's rescan binds its
 /// ranges, opens its iterators and fetches again. The aggregate reads every row of a run, so
@@ -254,15 +254,13 @@ impl WholeScan {
 
     /// This run's rows read by the lookup into `rows` (false: the run is `scan`'s).
     fn looked_up(&mut self, ctx: &ExecCtx) -> Result<bool> {
-        use super::lookup::Got;
         if self.lk.is_none() {
             self.lk = Some(self.lookup(ctx)?);
         }
         let Some(Some(b)) = &mut self.lk else { return Ok(false) };
         let (lk, sc) = &mut **b;
         let Some(frame) = ctx.outer.borrow().last().cloned() else { return Ok(false) };
-        lk.batch(std::slice::from_ref(&*frame), &mut self.got, &mut self.rows, sc, None);
-        if matches!(self.got.first(), Some(Got::Rows(..))) {
+        if lk.whole(&frame, &mut self.got, &mut self.rows, sc) {
             lk.take_counts(sc);
             lk.flush(ctx);
             self.left = 0;
