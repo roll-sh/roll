@@ -47016,6 +47016,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Dense index key matching and projected values** (cand/a364-23, 2026-12-21).
+After checking every integer key is strictly increasing with one prefix,
+derive expected keys by position only if the span has no gaps. Still
+match each heap row to its entry. Reuse key prefixes for ties and marks.
+Borrow the row batch in place and decode a single projected datum directly.
+Plain dist, lane B, sum(x) over 49,001 entries fell from 0.0881 to 0.0748 G
+user instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, plain and checked unit, parallel_scan and heap_order_scan tests
+and all plain goldens passed. Allowing one gap fetched row 50 with a NULL
+index key, caught by the regression. No change dropped.
+Next try consuming adjacent singletons in the current batch, preserving
+the ordered path for ties, missing rows and batch boundaries.
+
 **Parallel numeric Top-N** (cand/a364-21, 2026-12-21).
 Each worker sees a subsequence in input order. Reuse its first-key cutoff
 across chunks for fixed-width numeric columns within the slot budget.

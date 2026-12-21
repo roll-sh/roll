@@ -35485,6 +35485,38 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Dense index key matching and projected values (cand/a364-23, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Float sum | 0.0881 / 0.0748 / 0.0748 / 0.0881 | 0.0881 | 0.0748 | -15.09% |
+| Integer sum | 0.0814 / 0.0686 / 0.0687 / 0.0814 | 0.0814 | 0.0686 | -15.62% |
+| Text maximum | 0.1006 / 0.0882 / 0.0882 / 0.1006 | 0.1006 | 0.0882 | -12.34% |
+| Numeric sum | 0.1009 / 0.0819 / 0.0819 / 0.1009 | 0.1009 | 0.0819 | -18.81% |
+| 100-row sum | 0.0008 / 0.0008 / 0.0008 / 0.0008 | 0.0008 | 0.0008 | -2.96% |
+| Residual filter | 0.1236 / 0.1198 / 0.1198 / 0.1236 | 0.1236 | 0.1198 | -3.07% |
+| Two sums | 0.1365 / 0.1327 / 0.1327 / 0.1365 | 0.1365 | 0.1327 | -2.78% |
+| Index-only count | 0.0982 / 0.0982 / 0.0982 / 0.0982 | 0.0982 | 0.0982 | 0.00% |
+| 1000 projected rows | 0.0023 / 0.0021 / 0.0021 / 0.0023 | 0.0023 | 0.0021 | -8.68% |
+
+| sum(x) over 49001 rows | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Range sum base | 0.0881 | 0.0308 | 12.9 | 12.7 | 40.5 | 76.1 |
+| Range sum candidate | 0.0748 | 0.0253 | 10.8 | 10.6 | 40.8 | 75.9 |
+| Range sum earlier PostgreSQL 18.6 | 0.0612 | 0.0240 | 11.4 | 9.4 | 141.8 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `60203a6df1` and `3871b34282` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Range sum ran first. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.33, earlier PostgreSQL 0.33 |
+| Results | Range sum matched PostgreSQL 18.6. Controls matched base. |
+| Controls | Index-only count was level in instructions, cycles down 5.1%, wall time up 5.9%. No index-only code changed. |
+| Additional checks | Identical on both builds for gaps, reordered keys, bigint near its upper limit, numeric, TOAST, duplicate keys, prepared queries, rollback, SERIALIZABLE, index counters and overflow (22003). |
+| Replay | `b7082d6dbc` on `0b95490301`, identical patch. The intervening scan change handles right semi joins on sequential scans. |
+
 ## Parallel numeric Top-N (cand/a364-21, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
