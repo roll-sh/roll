@@ -487,6 +487,15 @@ pub struct Resolvers {
     /// product asks about the person). A person's session holds no rule for such a product, so
     /// this is their reach there ([`Access::acting_may`] as them, a lent repo).
     pub person_reach: HashMap<&'static str, PersonReachFn>,
+    /// Per product people aren't members of (roll code): whether a bot's turn (the bot's id and
+    /// its turn's grant) may `action` its resource `id` now, as the product decides it for the bot
+    /// (its own access within its person and asker, read on every request). A turn's grant holds no
+    /// rule for such a product: what it lends there (the repo a service builds from) is this.
+    pub turn_reach: HashMap<&'static str, TurnReachFn>,
+    /// Whether a bot's turn (the bot's id and its grant) may work in space `namespace` (a person's
+    /// `usr_…`, an org's `org_…`) at all: the org's `personal_bots`, the owner's `personal_work`,
+    /// as roll code decides them now. Asked at every crossing, approved or not.
+    pub turn_space: Option<TurnSpaceFn>,
 }
 
 /// An answer for `kind` that may need another node ([`Resolvers::checks`]).
@@ -495,13 +504,17 @@ pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Opt
 /// Whether person `p` may `action` resource `id` themselves, as its product decides it
 /// ([`Resolvers::person_reach`]). Blocking; never cached.
 pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
+/// Whether bot `bot`'s turn (its grant `grant`) may work in space `namespace` ([`Resolvers::turn_space`]).
+pub type TurnSpaceFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
+/// Whether bot `bot`'s turn (its grant `grant`) may `action` resource `id` now ([`Resolvers::turn_reach`]).
+pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it).
 pub type WholeProtectedFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
 /// The workspace project `product`'s resource `id` is in (`None`: not known, or gone).
-pub type ProjectFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type ProjectFn = Arc<dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 
 /// Workspace projects' trust bases read for one request ([`Access::resource_with`]).
 #[derive(Default)]
@@ -560,7 +573,8 @@ impl Resolvers {
     /// Register the project `product`'s resources are in, for a product that keeps it itself:
     /// `f(id)`. A rule naming the project then matches them (a member's role, a token confined to
     /// the project).
-    pub fn project_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+    /// `Err`: the lookup failed (not a resource that isn't there, which is `Ok(None)`).
+    pub fn project_fn(&mut self, product: &'static str, f: impl Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
         self.projects.insert(product, Arc::new(f));
     }
 
@@ -587,6 +601,12 @@ impl Resolvers {
     /// resource `id`: `f(person, id, action)` ([`Resolvers::person_reach`]).
     pub fn person_reach_fn(&mut self, product: &'static str, f: impl Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync + 'static) {
         self.person_reach.insert(product, Arc::new(f));
+    }
+
+    /// Register what `product` (one people aren't members of) lets a bot's turn do with its
+    /// resource `id`: `f(bot, grant, id, action)` ([`Resolvers::turn_reach`]).
+    pub fn turn_reach_fn(&mut self, product: &'static str, f: impl Fn(&str, &str, &str, Action) -> bool + Send + Sync + 'static) {
+        self.turn_reach.insert(product, Arc::new(f));
     }
 
     /// Whether `env` of `product`'s resource `id` is protected, as the product says now.
@@ -961,6 +981,7 @@ impl Access {
         }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
+        let mut unread = false;
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per
         // workspace project (secrets' environments, previews' settings): their routes name it.
         let mut projects = if kind == "project" {
@@ -968,7 +989,11 @@ impl Access {
         } else if let Some(p) = resolved.as_ref().and_then(|r| r.projects.clone()) {
             p
         } else if let Some(f) = self.resolvers.projects.get(product) {
-            f(&id).into_iter().collect()
+            // A failed lookup is unknown, never "in no project" (a bot's turn's crossing holds).
+            f(&id).unwrap_or_else(|_| {
+                unread = true;
+                None
+            }).into_iter().collect()
         } else {
             let wk = catalog::workspace_kind(product);
             let mut on = wk.map(|wk| self.resolvers.projects_of(wk, &id)).unwrap_or_default();
@@ -986,7 +1011,7 @@ impl Access {
         };
         let project = (!projects.is_empty()).then(|| projects.remove(0));
         let protected = self.resolvers.protected_whole.get(product).and_then(|f| f(&id));
-        Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, ..Default::default() }
+        Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
     /// The workspace project `workspace_kind ref` is at home in, if it has one it can read.
@@ -1878,9 +1903,22 @@ impl Access {
             let name = mail_name(&a.grant_name);
             let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
             let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
+            // A bot's turn's grant ("bot @rollie · btn_…"): its person asked the bot, which asks on a
+            // card in their chat with it. Not a token of theirs to revoke.
+            let (m, g) = (me.clone(), a.grant_id.clone());
+            let turn = tokio::task::spawn_blocking(move || m.store.get(&g).is_ok_and(|g| turns::is_turn(&g.created_by))).await.unwrap_or(false);
+            let bot = turn.then(|| mail_name(a.grant_name.strip_prefix("bot @").and_then(|r| r.split_whitespace().next()).unwrap_or("bot")));
             for to in deciders(&gates, user.as_deref(), &admins) {
                 let own = user.as_deref() == Some(to.as_str());
-                let (subject, text) = if own {
+                let (subject, text) = if let (true, Some(bot)) = (own, &bot) {
+                    (
+                        format!("@{bot} waits on your yes"),
+                        format!(
+                            "@{bot} asks to {} in {}.{because} Its card is in your chat with @{bot}; you can also see what it asks and approve or deny it at {url}. It waits until it expires.\n",
+                            a.action, a.product,
+                        ),
+                    )
+                } else if own {
                     (
                         format!("Your roll token \"{name}\" waits on your approval"),
                         format!(

@@ -215,6 +215,23 @@ impl Actor {
         (self.user.is_none() || self.grant.is_some()) && ok(&self.grant) && ok(&self.session)
     }
 
+    /// Whether the person may do `person` in `project` (their own roles there) and the credential
+    /// in front of them `grant` (what the request itself is: a token's or a bot's turn's rules).
+    /// Making a project in an org is the person's admin right, while the request is a make.
+    pub fn allowed_split(&self, project: &str, grant: roll_auth::scope::Action, person: roll_auth::scope::Action) -> bool {
+        use roll_auth::scope::{Outcome, Resource, Target};
+        let r = Target::One(Resource { project: Some(project.into()), ..Resource::new("workspace", project) });
+        let ok = |s: &Option<Rules>, a| s.as_ref().is_none_or(|s| s.outcome(&r, a) == Outcome::Allow);
+        // The session is the person's roles. With none, a person's own session is the grant and
+        // stands for both; no person (the operator, an admin acting as it) has every role.
+        let person_ok = match (&self.session, &self.user) {
+            (Some(_), _) => ok(&self.session, person),
+            (None, Some(_)) => ok(&self.grant, person),
+            (None, None) => true,
+        };
+        (self.user.is_none() || self.grant.is_some()) && ok(&self.grant, grant) && person_ok
+    }
+
     /// Whether this actor may give or take away `role` in `project`: they manage it, and the role's
     /// rules are covered by theirs (`Rule::covers`), so nobody grants more than they hold.
     pub fn may_grant(&self, project: &str, role: Role, environments: Option<&[String]>) -> bool {

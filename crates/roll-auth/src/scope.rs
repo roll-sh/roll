@@ -743,6 +743,9 @@ pub struct Resource {
     /// A call of an upstream's tool: which of the tool's constraint sets its arguments meet
     /// ([`Rule::within`]).
     pub args: Args,
+    /// Where it is couldn't be read (the product's lookup failed; not a resource that isn't
+    /// there): `project` is unknown, never "in none". A bot's turn's crossing holds on it.
+    pub unread: bool,
 }
 
 impl Resource {

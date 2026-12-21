@@ -23,6 +23,10 @@
 //!   writing allowed, deleting asked; once it holds outside text, writing asks too). Never an
 //!   org's bot's turn, nor a turn for anyone else: the gateway asks roll code again on every call
 //!   ([`Code::personal_bot_of`]).
+//! - **The repos it builds from**: a service made from a repo lends the repo to roll apps. A
+//!   turn's grant holds no rule for roll code: the gate asks roll code, on every request, whether
+//!   the bot may read that repo now ([`Code::turn_reads_repo`]: its access within its person and
+//!   asker, as roll code decides the bot's own requests).
 
 use super::BotRow;
 use crate::db::now;
@@ -230,6 +234,37 @@ pub fn rules(products: &[String], projects: Option<&[String]>, trusted: bool, co
     Value::Array(out)
 }
 
+impl Code {
+    /// Whether the bot of turn grant `grant` may read repo `repo` (`owner/name`) now: the gate's
+    /// answer for a repo the grant lends (a service built from it, a plan of it). Only a live turn's
+    /// grant, as roll code decides the bot's own request in that turn (its access, its person's and
+    /// asker's rights, an org's `personal_bots`), read now.
+    pub fn turn_reads_repo(&self, bot_id: &str, grant: &str, repo: &str) -> bool {
+        let Some((turn, _, bot, _)) = turn_of(self, grant) else { return false };
+        if bot != bot_id {
+            return false;
+        }
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        let (Ok(Some(b)), Ok(r)) = (super::bot_by_id(self.db.sql(), &bot), self.find_repo(owner, name)) else { return false };
+        self.bot_caller_with(b, Some(turn), None).is_ok_and(|me| me.permission_on(&r).is_some())
+    }
+
+    /// Whether the bot of turn grant `grant` may work in space `namespace` at all (`place::may_work_in`:
+    /// an org's `personal_bots`, its owner's `personal_work`), read now: the gate asks it at every
+    /// crossing, so a yes from anywhere (the chat's card, the approvals page) never takes a bot
+    /// where its space's rules keep it out.
+    pub fn turn_may_work_in(&self, bot_id: &str, grant: &str, namespace: &str) -> bool {
+        let Some((turn, _, bot, _)) = turn_of(self, grant) else { return false };
+        if bot != bot_id {
+            return false;
+        }
+        let (Some(p), Ok(Some(b)), Ok(Some(t))) = (self.platform.get(), super::bot_by_id(self.db.sql(), &bot), super::turn::turn_by_id(self.db.sql(), &turn)) else { return false };
+        // The whole placement rule (`place::may_place`): an org's bot never makes things in another
+        // org, and the space's own rules; a failure to look refuses.
+        p.owner_of_namespace(namespace).is_some_and(|owner| super::place::may_place(self, &b, &t.principal, &owner).is_ok())
+    }
+}
+
 /// What a turn's platform will be, decided before its prompt is written: the person it acts as,
 /// the products and projects it reaches, and where new resources go.
 pub(crate) struct Plan {
@@ -374,7 +409,8 @@ pub(crate) fn prompt_block(plan: &Plan) -> String {
          credential ask {who} first: the call answers `approval_pending` at once, and {who} gets a card in this chat. Park that step and go on with the \
          rest, as \"Steps that wait on a yes\" says. A refusal (`not allowed`, a product that isn't open to members) is final for this \
          turn: say what you couldn't do and who can. One product failing (\"Postgres isn't available here yet\") stops only that step: say so in \
-         words the person can act on, and go on with the rest.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.{connections}",
+         words the person can act on, and go on with the rest. Once you've read text from outside (logs, a page, an issue), the tools that \
+         show a credential or send data out go away and every change asks: the rest stay, so carry on with them.\n\nFor the usual jobs, follow roll's playbooks: ship a service, debug a failing service, review a preview.{connections}",
         products = plan.products.join(", "),
     )
 }

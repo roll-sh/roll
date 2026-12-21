@@ -2,31 +2,19 @@
 //! resolver that refuses private addresses, a check for addresses written out (IP literals never
 //! reach the resolver), no redirects, timeouts, and bounded reads.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Resolves names, refusing private addresses.
-pub struct PublicOnly;
+/// Resolves names, refusing private addresses: roll's one (`roll_net`, NAT64 and site-local
+/// prefixes included), as AGENTS.md asks of every tenant-chosen URL.
+pub use roll_net::PublicOnly;
 
-impl reqwest::dns::Resolve for PublicOnly {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let public: Vec<SocketAddr> = addrs.into_iter().filter(|a| !crate::model::private_ip(a.ip())).collect();
-            if public.is_empty() {
-                return Err(format!("{host} resolves to a private address").into());
-            }
-            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-/// Whether `host` (a URL's host, `[…]` for IPv6) is a private address written out or `localhost`.
+/// Whether `host` (a URL's host, `[…]` for IPv6) is a private address written out or `localhost`
+/// (`roll_net::literal_private_host`: IP literals never reach the resolver).
 pub fn literal_private(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost") || h.to_ascii_lowercase().ends_with(".localhost") || h.parse().is_ok_and(crate::model::private_ip)
+    let bracketed = if h.contains(':') { format!("[{h}]") } else { h.to_string() };
+    url::Url::parse(&format!("https://{bracketed}/")).map_or(true, |u| roll_net::literal_private_host(&u))
 }
 
 /// A client for tenant-chosen URLs: public addresses only (unless `allow_private`, local

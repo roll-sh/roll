@@ -354,7 +354,8 @@ const RUNNING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "r
 /** What a waiting request asks, in the row's few words: a question's own words, else what it is ("Approve the plan?"). */
 export function askLine(r: InboxItem["request"]): string {
   const asked = r.kind === "question" ? r.body.split("\n").find((l) => l.trim())?.trim() : null;
-  return `Asks: ${asked || r.title}`;
+  // The bot's own row names it already: "Asks: Run `npm test`", not "Asks: @rollie asks to go ahead: …".
+  return `Asks: ${asked || r.title.replace(/^@[\w.-]+ asks to go ahead: /, "")}`;
 }
 
 export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: readonly InboxItem[], now: number, ownerStopped = false, me: string | null = null): TeamRow {

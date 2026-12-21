@@ -147,28 +147,31 @@ pub fn read(root: &Path) -> Result<Option<AppConfig>, ReadError> {
     parse(&text).map_err(ReadError::Invalid)
 }
 
+/// How an error names `[app.previews]`.
+const PREVIEWS: &str = "[app.previews]";
+
 pub fn parse(text: &str) -> Result<Option<AppConfig>, String> {
-    let f: File = toml::from_str(text).map_err(|e| format!("roll.toml: {}", e.message()))?;
+    // The repo's text: where and what rule, never a value it holds (crate::project's rule).
+    let f: File = toml::from_str(text).map_err(|e| format!("roll.toml: a setting roll doesn't know, or one of the wrong type{}", crate::project::line_of(text, e.span().map(|s| s.start))))?;
     let Some(app) = &f.app else { return Ok(None) };
-    let blocks = app.environments.iter().flatten().map(|(n, e)| (format!("app.environments.{n}"), e)).chain(app.previews.iter().map(|p| ("app.previews".to_string(), &**p)));
-    let mut all = vec![("app".to_string(), app)];
-    for (name, e) in blocks {
+    let mut all = vec![("[app]".to_string(), app)];
+    for (name, e) in app.blocks() {
         if e.environments.is_some() || e.previews.is_some() {
-            return Err(format!("roll.toml: [{name}] holds settings, not more blocks"));
+            return Err(format!("roll.toml: {name} holds settings, not more blocks"));
         }
         all.push((name, e));
     }
     for (name, e) in &all {
         if let Some(p) = &e.packages {
-            crate::packages::check(p).map_err(|why| format!("roll.toml [{name}]: {why}"))?;
+            crate::packages::check(p).map_err(|why| format!("roll.toml {name}: {why}"))?;
         }
         // A file in the tree only tightens: an `allow` rule could let past a rule of the
         // environment's that a later one of its own would stop.
         if e.firewall.iter().flatten().any(|r| r.get("action").and_then(|a| a.as_str()) == Some("allow")) {
-            return Err(format!("roll.toml [{name}]: firewall rules here only tighten (deny, limit or challenge); an allow rule is the environment's setting"));
+            return Err(format!("roll.toml {name}: firewall rules here only tighten (deny, limit or challenge); an allow rule is the environment's setting"));
         }
-        if e.screenshots.is_some() && name != "app.previews" {
-            return Err(format!("roll.toml: screenshots go in [app.previews.screenshots], not [{name}]"));
+        if e.screenshots.is_some() && name != PREVIEWS {
+            return Err(format!("roll.toml: screenshots go in [app.previews.screenshots], not {name}"));
         }
     }
     for (_, e) in all {
@@ -203,13 +206,19 @@ pub fn screenshots(root: &Path) -> Result<Option<toml::Table>, ReadError> {
 impl AppConfig {
     /// Every block's run settings exist (before a push: a deploy checks only what it applies).
     pub fn check_all(&self) -> Result<(), String> {
-        let blocks = std::iter::once(("app".to_string(), self)).chain(self.environments.iter().flatten().map(|(n, e)| (format!("app.environments.{n}"), e))).chain(self.previews.iter().map(|p| ("app.previews".to_string(), &**p)));
-        for (name, e) in blocks {
-            if let Some(k) = e.run.iter().flat_map(|r| r.keys()).find(|k| !RUN_KEYS.contains(&k.as_str())) {
-                return Err(format!("roll.toml: [{name}.run] has no setting {k}"));
+        for (name, e) in std::iter::once(("[app]".to_string(), self)).chain(self.blocks()) {
+            if let Some(i) = e.run.iter().flat_map(|r| r.keys()).position(|k| !RUN_KEYS.contains(&k.as_str())) {
+                return Err(format!("roll.toml {name}: run's {} isn't a run setting roll knows", crate::project::nth("setting", i)));
             }
         }
         Ok(())
+    }
+
+    /// Its environments' and previews' blocks, each with how an error names it: never by the
+    /// name the file gave it (the repo's text), by its place.
+    fn blocks(&self) -> impl Iterator<Item = (String, &AppConfig)> {
+        let envs = self.environments.iter().flatten().enumerate().map(|(i, (_, e))| (format!("[app.environments] {}", crate::project::nth("environment", i)), e));
+        envs.chain(self.previews.iter().map(|p| (PREVIEWS.to_string(), &**p)))
     }
 
     /// The blocks that apply in `env`, in the order they're applied, each with what its lines
@@ -298,7 +307,8 @@ mod tests {
     fn its_shape_is_checked_and_its_build_settings_planned_with() {
         assert!(parse("[app]\nbuidl = \"x\"\n").is_err(), "a typo isn't ignored");
         let typo = parse("[app.environments.staging.run]\nmin_instaces = 1\n").unwrap().unwrap();
-        assert!(typo.check_all().unwrap_err().contains("min_instaces"), "nor in run, before a push");
+        let e = typo.check_all().unwrap_err();
+        assert!(e.contains("[app.environments] environment 1 (in name order): run's setting 1") && !e.contains("min_instaces"), "nor in run, before a push, named by its place: {e}");
         assert!(parse("[app.run]\nvolume = { mount = \"/data\", size_gb = 9 }\n").is_err(), "a push can't move a volume");
         let push = "[app.environments.production.run]\npush = [{ stream = \"st_aaaaaaaaaaaa\", topic = \"t\", group = \"g\", path = \"/e\" }]\n";
         assert!(parse(push).unwrap_err().to_string().contains("push is the service's setting"), "nor subscribe to a stream");

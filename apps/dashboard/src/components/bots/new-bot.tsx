@@ -116,7 +116,9 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
       const free = (h: string) => (known.has(h) ? Promise.resolve(false) : viewerBots.handleFree(place.owner, h).catch(() => true));
       const h = handleEdited ? handle : await uniqueHandle(handle, free);
       if (!h || (handleEdited && !(await free(h)))) throw new Error(`@${handle} is taken in ${place.owner}. Pick another handle.`);
-      const personal = place.org && !options.manage;
+      // A person's own bot (in their own account, or theirs in an org) is theirs alone (`members`):
+      // in an org it shows as "@ana's bot" (docs/code/bots.md §4.7). Only an org's bot is public.
+      const personal = !place.org || !options.manage;
       const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template, fullAccess }, options, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
       addTeamBot(bot);
       onClose();

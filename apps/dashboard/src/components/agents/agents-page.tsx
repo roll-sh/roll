@@ -143,7 +143,7 @@ export function AgentsPage({
               </span>
             </div>
           )}
-          <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : retry ? <Trouble onRetry={retry} /> : error ? <SignIn /> : undefined}>
+          <CenterNote shimmer={!error} action={need === "owner" ? <NoOwner /> : need === "pick" ? <OwnerSwitcher owner="" /> : retry ? <Trouble onRetry={retry} /> : error ? <SignIn /> : undefined}>
             {error ?? "Connecting…"}
           </CenterNote>
         </>

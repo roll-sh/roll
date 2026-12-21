@@ -79,7 +79,9 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
     case "delete":
       return { ...base, verb: "Delete", thing: what };
     case "deploy":
-      return { ...base, verb: "Deploy", thing: what };
+      // A make that ships at once (a service from a repo goes to production as it's made): what it
+      // makes and where, never the gate's placeholder ("new in prj_…").
+      return p.creates ? { ...base, verb: "Create and deploy", thing: what, name: p.name ?? null, project: p.project ?? null } : { ...base, verb: "Deploy", thing: what };
     case "reveal":
       return { ...base, verb: bot ? `Give @${bot} the password of` : "Show the password of", thing: what };
     case "admin":

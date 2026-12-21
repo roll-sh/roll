@@ -105,6 +105,12 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/apps/services", access: Access::User("roll apps: the services in a person's projects, as their role there allows (docs/members.md)") },
     Rule { route: "/v1/apps/projects", access: Access::User("roll apps: what apps keeps for a person's projects, as their role there allows (docs/members.md)") },
     Rule { route: "/v1/apps/transfers", access: Access::User("roll apps: a service offered between projects, decided by each side's admins") },
+    // What a person decides with before making a service (roll's playbooks call them first): its
+    // price, and a dry run of how roll would build a repo they read (the gate asks roll code as
+    // them, `apps_repo`'s lend), a public Git URL or a project file. They make nothing.
+    Rule { route: "/v1/apps/quote", access: Access::User("roll apps: what a service would cost, before a person makes one") },
+    Rule { route: "/v1/apps/plan", access: Access::User("roll apps: how roll would build a person's code, before they make a service") },
+    Rule { route: "/v1/apps/import", access: Access::User("roll apps: what a project file would make, before a person makes it") },
     // …except what reaches past one tenant (catalog::OPERATOR_ONLY): the operator's, before any
     // product sees a person.
     Rule { route: "/v1/apps/services/{id}/environments/{env}/views/{name}", access: Access::Operator },

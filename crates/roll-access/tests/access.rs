@@ -220,6 +220,7 @@ fn postgres() -> Router {
         .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh", "redis_url": "redis://default:fresh@rds-new:6379" }))) }))
         .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
+        .route("/v1/apps/projects/{project}/services", post(|| async { axum::Json(json!({ "id": "svc_in" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
@@ -316,16 +317,26 @@ impl Daemon {
     }
 
     fn with(wait_ms: u64, configure: impl FnOnce(&mut Config)) -> Daemon {
+        Daemon::with_resolvers(wait_ms, configure, |_| {})
+    }
+
+    /// [`Daemon::with`], its resolvers changed by `resolve` last (a node without roll code: none
+    /// for a turn's crossing).
+    fn with_resolvers(wait_ms: u64, configure: impl FnOnce(&mut Config), resolve: impl FnOnce(&mut Resolvers)) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let ws_db = test_db(dir.path().join("workspace.db"), "workspace");
         let workspace = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
         let mut resolvers = Resolvers::default();
         resolvers.by_kind.insert("endpoint", Arc::new(Endpoints));
+        // roll code's answer for a bot's turn: bot_rev reads acme/web, nothing else.
+        resolvers.turn_reach_fn("code", |bot: &str, _grant: &str, repo: &str, _| matches!(bot, "bot_rev" | "bot_shut") && repo == "acme/web");
+        // roll code's answer for a turn's crossing: bot_shut works in no org (its `personal_bots` is off).
+        resolvers.turn_space = Some(Arc::new(|bot: &str, _grant: &str, namespace: &str| !(bot == "bot_shut" && namespace.starts_with("org_"))));
         resolvers.by_kind.insert("default-branch", Arc::new(DefaultBranch));
         resolvers.by_kind.insert("postgres-project", Arc::new(PostgresProjects));
         resolvers.workspace = Some(Arc::new(WorkspaceResolver(workspace.clone())));
         // Previews keep each preview's project themselves: `pv_in_<project>` is in `<project>`.
-        resolvers.project_fn("previews", |id: &str| id.strip_prefix("pv_in_").map(String::from));
+        resolvers.project_fn("previews", |id: &str| Ok(id.strip_prefix("pv_in_").map(String::from)));
         resolvers.protected_fn("previews", |_, _| Some(false));
         // Search: bob owns `cl_bobs` himself; clusters have no environments, and only
         // `cl_foreign` is marked protected.
@@ -339,6 +350,7 @@ impl Daemon {
         // Metadata documents from 127.0.0.1 (the test's own server) are allowed here only.
         let mut config = Config { locked: true, approval_wait: std::time::Duration::from_millis(wait_ms), metadata_allow_private: true, ..Config::default() };
         configure(&mut config);
+        resolve(&mut resolvers);
         let access = Access::with_db(test_db(dir.path().join("access.db"), "access"), config, resolvers).unwrap();
         let rules = vec![
             roll_auth::Rule { route: "/v1/open", access: roll_auth::Access::Public("a shared link") },
@@ -6984,6 +6996,13 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(a.summary.starts_with("other space (usr_ana): "), "{}", a.summary);
     let (s, org) = tool_call(&d, &t1, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" })), &[]).await;
     assert_eq!((s, org["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "an org is its person's to make: {org}");
+    // A project in an org, from a turn in her own space: that org's space, so her card.
+    let ana = roll_workspace::Actor { id: "usr_ana".into(), user: Some("usr_ana".into()), ..Default::default() };
+    let initech = d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let (s, crossed) = tool_call(&d, &t1, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, crossed["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{crossed}");
+    let a = d.access.store.approval(crossed["approval"].as_str().unwrap()).unwrap();
+    assert!(a.summary.starts_with(&format!("other space ({}): ", initech.id)), "{}", a.summary);
 
     // Deleting asks; the turn ends before Ana answers. The grant is dead, its approval isn't.
     let (s, pending) = tool_call(&d, &t1, Method::DELETE, "/v1/redis/databases/rds_new", None, &[]).await;
@@ -6999,7 +7018,7 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &gb.id).unwrap(), 0, "another person's approvals are never a turn's");
     assert_eq!(tool_call(&d, &tb, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await.0, StatusCode::FORBIDDEN);
     let (g2, t2) = mint("usr_ana", "btn_2").await.unwrap();
-    assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &g2.id).unwrap(), 2, "the delete she approved and the org still waiting");
+    assert_eq!(d.access.store.rebind_turn(std::slice::from_ref(&g1.id), &g2.id).unwrap(), 3, "the delete she approved, and the org and the org's project still waiting");
     let (s, ran) = tool_call(&d, &t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await;
     assert_eq!((s, ran["grant"].as_str(), ran["approved"]["id"].as_str()), (StatusCode::OK, Some(g2.id.as_str()), Some(apr.as_str())), "{ran}");
     assert_eq!(tool_call(&d, &t2, Method::DELETE, "/v1/redis/databases/rds_new", None, &[("x-roll-approval", &apr)]).await.0, StatusCode::FORBIDDEN, "once");
@@ -7024,6 +7043,150 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     let (s, _) = tool_call(&d, &tb, Method::GET, &format!("/v1/secrets/projects/{prj}/environments/development/secrets"), None, &[]).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "Ana's project isn't Bo's");
     assert!(d.access.mint_turn(roll_access::store::NewGrant { name: "x".into(), rules: rules(true), ..Default::default() }, until, Some("usr_gone"), "bot_rev", None, None).await.is_err(), "nobody to act as");
+}
+
+/// docs/code/bots.md §5.14: a repo a bot's turn lends (a service built from it, a plan of it, even
+/// behind a route any grant may call) is roll code's answer for that bot now, never a rule on its
+/// grant, and the token that asked the turn must reach it too.
+#[tokio::test]
+async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let until = code_sql::now_ms() + 60_000;
+    let apps = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let with_code = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow" } },
+        { "product": "code", "resources": "*", "actions": { "read": "allow" } },
+    ])).unwrap();
+    let turn = |asked: Option<String>| {
+        let new = roll_access::store::NewGrant { name: "bot @rev · btn_p".into(), rules: apps.clone(), ..Default::default() };
+        let access = d.access.clone();
+        async move { access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, asked.as_deref()).await.unwrap().1 }
+    };
+    let plan = |t: String, repo: &'static str| {
+        let d = &d;
+        async move { tool_call(d, &t, Method::POST, "/v1/apps/plan", Some(json!({ "repo": repo })), &[]).await.0 }
+    };
+    // Asked in person: what the bot reads now, whatever the grant's rules hold.
+    let t = turn(None).await;
+    assert_eq!(plan(t.clone(), "acme/web").await, StatusCode::OK, "the bot reads it");
+    assert_eq!(plan(t, "acme/infra").await, StatusCode::FORBIDDEN, "the bot doesn't read it");
+    // Asked with a token: that token must reach the repo too.
+    let (reads, _) = d.access.store.create(&roll_access::store::NewGrant { name: "reads code".into(), rules: with_code, ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    assert_eq!(plan(turn(Some(reads.id.clone())).await, "acme/web").await, StatusCode::OK);
+    let (no_code, _) = d.access.store.create(&roll_access::store::NewGrant { name: "apps only".into(), rules: apps.clone(), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    assert_eq!(plan(turn(Some(no_code.id.clone())).await, "acme/web").await, StatusCode::FORBIDDEN, "the token that asked reads no code");
+    // The token that asked, as the gate takes it now: suspended, the turn's lend is refused.
+    let within = turn(Some(reads.id.clone())).await;
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{}/suspend", reads.id), None).await.0, StatusCode::OK);
+    assert_eq!(plan(within, "acme/web").await, StatusCode::FORBIDDEN, "the token that asked is suspended");
+    // The guardrails hold a lent repo as any other: a `never` on it refuses it, whatever roll code says.
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/web" }], "actions": ["read"] }] }))).await.0, StatusCode::OK);
+    let (s, refused) = tool_call(&d, &turn(None).await, Method::POST, "/v1/apps/plan", Some(json!({ "repo": "acme/web" })), &[]).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{refused}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [] }))).await.0, StatusCode::OK);
+    // A Git URL its caller chose is data going out, whatever the route's action: held once the turn
+    // read outside text and something private; a roll repo isn't.
+    let (g, t) = d.access.mint_turn(roll_access::store::NewGrant { name: "bot @rev · btn_g".into(), rules: apps.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev", None, None).await.unwrap();
+    d.access.mark(&g.id, roll_access::flow::Mark::Untrusted, "apps_plan, text by the code's authors").await;
+    d.access.mark(&g.id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query, the shop's rows").await;
+    let (s, held) = tool_call(&d, &t, Method::POST, "/v1/apps/plan", Some(json!({ "git": "https://example.com/acme/app.git" })), &[]).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{held}");
+    assert!(held["flow"].as_str().is_some_and(|f| f.contains("fetches a URL its caller chose")), "the flow guard holds it: {held}");
+    assert_eq!(plan(t, "acme/web").await, StatusCode::OK, "a roll repo sends nothing out");
+    // A crossing into a space whose rules keep the bot out is refused at the gate, whoever approves.
+    let ana = roll_workspace::Actor { id: "usr_ana".into(), user: Some("usr_ana".into()), ..Default::default() };
+    d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let ws = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let (_, shut) = d.access.mint_turn(roll_access::store::NewGrant { name: "bot @shut · btn_s".into(), rules: ws, ..Default::default() }, until, Some("usr_ana"), "bot_shut", Some("usr_ana"), None).await.unwrap();
+    let (s, out) = tool_call(&d, &shut, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
+    // A write that lends a read is classified by the write: the asking token's ask on the read
+    // (a weaker outcome about a read) never turns the crossing off.
+    let org = d.workspace.orgs(roll_workspace::Scope::All).unwrap().into_iter().find(|o| o.name == "initech").unwrap();
+    let site = d.workspace.create(&org.id, "site", "", None).unwrap();
+    let deploys = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        { "product": "code", "resources": "*", "actions": { "read": "ask" } },
+    ])).unwrap();
+    let (asking, _) = d.access.store.create(&roll_access::store::NewGrant { name: "asks for code".into(), rules: deploys.clone(), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @shut · btn_w".into(), rules: deploys, ..Default::default() };
+    let (_, shut) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_shut", Some("usr_ana"), Some(&asking.id)).await.unwrap();
+    let body = json!({ "name": "web", "source": { "kind": "repo", "repo": "acme/web" } });
+    let (s, out) = tool_call(&d, &shut, Method::POST, &format!("/v1/apps/projects/{}/services", site.id), Some(body), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
+}
+
+/// docs/code/bots.md §5.14: a bot's turn's yes to a crossing is for where it lands. The project
+/// moving to another org (keeping its id) needs a fresh decision; back where it was, the yes holds.
+/// A node that can't ask roll code about that space's rules refuses the crossing as unavailable.
+#[tokio::test]
+async fn a_crossings_yes_is_for_where_it_lands() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let until = code_sql::now_ms() + 60_000;
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!(["workspace", "redis"].iter().map(|p| json!({ "product": p, "resources": "*", "actions": { "read": "allow", "write": "allow" } })).collect::<Vec<_>>())).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_c".into(), rules: rules.clone(), ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    let ana = roll_workspace::Actor { id: "usr_ana".into(), user: Some("usr_ana".into()), ..Default::default() };
+    let initech = d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let globex = d.workspace.create_org(&ana, Some("usr_ana"), "globex", None).unwrap();
+    let site = d.workspace.create(&initech.id, "site", "", None).unwrap();
+    let make = |approval: Option<String>| {
+        let (d, t, site) = (&d, t.clone(), site.id.clone());
+        async move {
+            let mut h = vec![("x-roll-project", site.clone())];
+            h.extend(approval.map(|a| ("x-roll-approval", a)));
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            tool_call(d, &t, Method::POST, "/v1/redis/databases", Some(json!({ "name": "cache" })), &h).await
+        }
+    };
+    let (s, asked) = make(None).await;
+    assert_eq!((s, asked["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{asked}");
+    let apr = asked["approval"].as_str().unwrap().to_string();
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    d.workspace.transfer_project(&ana, &site.id, &globex.id).unwrap();
+    let (s, stale) = make(Some(apr.clone())).await;
+    assert_eq!((s, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_mismatch")), "another org: {stale}");
+    let (s, again) = make(None).await;
+    assert_eq!((s, again["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{again}");
+    assert_ne!(again["approval"].as_str(), Some(apr.as_str()), "a fresh decision");
+    d.workspace.transfer_project(&ana, &site.id, &initech.id).unwrap();
+    let (s, ran) = make(Some(apr.clone())).await;
+    assert_eq!((s, ran["id"].as_str()), (StatusCode::CREATED, Some("rds_new")), "where she said yes: {ran}");
+
+    let d = Daemon::with_resolvers(200, |_| {}, |r| r.turn_space = None);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_n".into(), rules, ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), None).await.unwrap();
+    d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let (s, out) = tool_call(&d, &t, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{out}");
+    let (s, _) = tool_call(&d, &t, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "home" })), &[]).await;
+    assert_eq!(s, StatusCode::CREATED, "its own space needs no answer");
+}
+
+/// docs/code/bots.md §5.14: a service made from the bot's repo, its production deploy approved by
+/// its person, runs when sent again: decided again as the gate decides it, the repo is still roll
+/// code's answer for the bot.
+#[tokio::test]
+async fn an_approved_service_from_the_bots_repo_runs() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_d".into(), rules, ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, Some("usr_ana"), "bot_rev", None, None).await.unwrap();
+    let body = json!({ "name": "shop", "source": { "kind": "repo", "repo": "acme/web" } });
+    let (s, pending) = tool_call(&d, &t, Method::POST, "/v1/apps/services", Some(body.clone()), &[]).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "its production deploy asks: {pending}");
+    let apr = pending["approval"].as_str().unwrap().to_string();
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    let (s, made) = tool_call(&d, &t, Method::POST, "/v1/apps/services", Some(body), &[("x-roll-approval", &apr)]).await;
+    assert!(s.is_success(), "made on her yes: {s} {made}");
 }
 
 /// docs/code/bots.md §5.12 with a bot's turn's grant, which the flow guard holds at every change
