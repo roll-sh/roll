@@ -3403,7 +3403,7 @@ pub fn new_row(rules: &TableRules, target: &[usize], src: Row, ctx: &ExecCtx) ->
         return Ok(src);
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];
-    let mut provided = vec![false; t.columns.len()];
+    let mut provided: smallvec::SmallVec<[bool; 32]> = smallvec::smallvec![false; t.columns.len()];
     for (v, c) in src.into_iter().zip(target) {
         row[*c] = v;
         provided[*c] = true;
@@ -3990,9 +3990,21 @@ impl FreshUnique {
     }
 }
 
-/// Rows a bulk load (a held COPY, an INSERT … SELECT) stores through the write buffer before
-/// it opens the sink, whose room is the buffer's size: a small load isn't worth that.
+/// Open the sink after this many rows unless the source already looks large. Starting
+/// with the first row keeps a buffered prefix from spanning the table and all its indexes
+/// in one file at commit, which would force the store to compact the sink's runs.
 const SINK_AFTER: u64 = 10_000;
+
+fn large_insert_source(p: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan as P;
+    match p {
+        P::Project { input, .. } => large_insert_source(input),
+        P::Values { rows, .. } => rows.len() >= SINK_AFTER as usize,
+        P::Scan(s) => s.est.1 >= SINK_AFTER as f64 && s.limit.is_none_or(|n| n >= SINK_AFTER as usize),
+        P::FunctionScan { calls, .. } => calls.iter().any(|c| crate::sql::costs::call_rows(&c.func, &c.args) >= SINK_AFTER as f64),
+        _ => false,
+    }
+}
 
 /// Write an inserted row and its index entries; its AFTER ROW event queued.
 fn store_inserted(
@@ -4056,45 +4068,98 @@ fn rows_once(p: &crate::sql::plan::Plan) -> bool {
 
 // ── INSERT ──
 
-/// Whether an INSERT's rows past its first few thousand can wait for its end to go in the
-/// heap model (`sizing::CopyLoad::deferred_inserts`): nothing the statement runs before it
-/// ends can read the table's model or the rows' TIDs. That is COPY's multi-insert rule (no
-/// BEFORE ROW trigger, no volatile default) plus no RETURNING or ON CONFLICT, no RLS or
-/// volatile check, and a source that runs nothing volatile and doesn't read the table
-/// (whose scan could prune the pages the rows go to).
-/// (`shape`: `deferrable_shape`'s answer, asked once.)
-fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx, shape: &mut Option<bool>) -> bool {
-    *shape.get_or_insert_with(|| deferrable_shape(plan)) && !trigger::any(&plan.rules.triggers, true, true, tt::INSERT, ctx)
-}
-
-/// `model_deferrable`'s conditions but the BEFORE ROW triggers that fire (which the
-/// session's settings decide): those of the plan alone.
+/// Can this simple INSERT defer its heap model work and use the bulk
+/// write paths? Nothing it runs may observe or change the rows or indexes.
+/// The sink hides writes until it closes, and FreshUnique only knows the
+/// keys the outer load added. A nested INSERT would miss earlier keys. Even
+/// an IMMUTABLE function (e.g. an index expression) can call a volatile
+/// helper, so require plain indexes and built-in expressions throughout.
 fn deferrable_shape(plan: &InsertPlan) -> bool {
-    let rules = &plan.rules;
-    let t = &rules.table;
-    if rules.view
-        || t.partkey.is_some()
-        || t.foreign.is_some()
-        || plan.route.is_some()
-        || plan.on_conflict.is_some()
-        || !plan.returning.is_empty()
-        || !rules.rls_checks.is_empty()
-        || rules.checks.iter().any(|(_, e)| e.is_volatile())
-    {
-        return false;
+    use crate::catalog::FIRST_USER_OID;
+    use crate::sql::plan::{Access, Plan};
+
+    // LANGUAGE internal can expose a built-in under another name. Check
+    // the implementing OID against the registry for that spelling, including
+    // operators (whose pg_proc name differs from the operator symbol).
+    fn registered(f: &crate::sql::func::FuncDef) -> bool {
+        let r = crate::sql::func::registry();
+        f.oid < FIRST_USER_OID && [&r.funcs, &r.binops, &r.prefix].iter().any(|defs| {
+            defs.get(f.name).is_some_and(|ds| ds.iter().any(|d| d.oid == f.oid))
+        })
     }
-    let volatile_default = rules.defaults.iter().flatten().any(|d| {
-        let mut v = false;
-        d.walk(&mut |e| match e {
-            crate::sql::expr::Expr::Call(f, ..) if f.volatility == 'v' && f.name != "nextval" => v = true,
-            crate::sql::expr::Expr::Subquery(_) => v = true,
-            _ => {}
+
+    fn safe_call(f: &crate::sql::func::FuncDef) -> bool {
+        // Sequence changes go to the sequence manager outside the sink.
+        registered(f) && (matches!(f.name, "nextval" | "setval")
+            || f.volatility != 'v' && matches!(f.name,
+                "+" | "-" | "*" | "/" | "%" | "=" | "<>" | "<" | "<=" | ">" | ">=" | "||"
+                | "md5" | "repeat" | "length" | "lower" | "upper" | "char_length" | "octet_length"
+                | "abs" | "round" | "btrim" | "ltrim" | "rtrim" | "substring" | "starts_with"
+                | "now" | "transaction_timestamp" | "statement_timestamp" | "current_timestamp"
+                | "current_date" | "current_time" | "localtime" | "localtimestamp"
+                | "pg_current_xact_id_if_assigned"))
+    }
+
+    // Even some built-ins invoke user code (pg_input_is_valid runs
+    // domain checks). Admit only operations that cannot call back.
+    fn expression(e: &Expr) -> bool {
+        use DataType::*;
+        let scalar = |t: &DataType| matches!(t,
+            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Text | Bpchar(_) | Varchar(_) | Unknown
+            | Date | Time(_) | Timetz(_) | Timestamp(_) | Timestamptz(_) | Interval(_)
+            | Uuid | Json | Jsonb | Bytea | Oid | Regclass);
+        let mut safe = true;
+        e.walk(&mut |x| {
+            safe &= match x {
+                Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
+                | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
+                | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
+                Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
+                Expr::Call(f, ..) | Expr::IsDistinct(_, _, _, f) | Expr::NullIf(_, _, f, _)
+                | Expr::MinMax(_, _, _, f) | Expr::ArrayOp { op: f, .. } => safe_call(f),
+                Expr::InList(_, list, _) => list.iter().all(|(_, f)| safe_call(f)),
+                Expr::Array(..) | Expr::Collate(..) | Expr::SqlSyntax(_) => true,
+                _ => false,
+            };
         });
-        v
-    });
-    !volatile_default
-        && !crate::sql::paths::plan_volatile_deep(&plan.source)
-        && reads_only_others(&plan.source, t)
+        safe
+    }
+
+    fn source(p: &Plan, target: &Table) -> bool {
+        match p {
+            Plan::Project { input, exprs } => exprs.iter().all(expression) && source(input, target),
+            Plan::Filter { input, pred } => expression(pred) && source(input, target),
+            Plan::FunctionScan { calls, .. } => calls.iter().all(|c| {
+                c.func.name == "generate_series" && registered(&c.func)
+                    && c.func.volatility != 'v' && c.body.is_none()
+                    && c.domains.iter().all(Option::is_none) && c.args.iter().all(expression)
+            }),
+            Plan::Scan(s) => s.table.oid != target.oid && !target.inherits.contains(&s.table.oid)
+                && s.index.is_none() && matches!(s.access, Access::Unplanned | Access::Seq)
+                && s.table.foreign.is_none() && !s.table.columns.iter().any(|c| c.virtual_gen)
+                && s.part.is_none() && s.part_excl.is_none() && s.phv_quals.is_empty()
+                && s.filter.iter().all(expression) && s.excl.iter().flat_map(|es| es.iter()).all(expression)
+                && s.current_of.is_none() && s.mark.is_none() && s.sample.is_none(),
+            Plan::Values { rows, .. } => rows.iter().flatten().all(expression),
+            Plan::One | Plan::Empty { .. } => true,
+            _ => false,
+        }
+    }
+
+    let rules = &plan.rules;
+    !rules.view && rules.table.partkey.is_none() && plan.route.is_none()
+        && !rules.table.columns.iter().any(|c| c.virtual_gen)
+        && rules.domain_checks.iter().all(Option::is_none)
+        && rules.defaults.iter().flatten().all(expression)
+        && rules.checks.iter().all(|(_, e)| expression(e))
+        && rules.indexes.iter().all(|b| {
+            b.index.method == "btree" && !index_has_exprs(b)
+                && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)
+        })
+        && match &plan.copy {
+            Some(c) => c.plain,
+            None => source(&plan.source, &rules.table),
+        }
 }
 
 /// Whether an INSERT's source makes at most one row: a single-row VALUES list (or one
@@ -4107,51 +4172,6 @@ fn at_most_one_row(p: &crate::sql::plan::Plan) -> bool {
         P::Project { input, .. } => at_most_one_row(input),
         _ => false,
     }
-}
-
-/// Whether a plan (its sub-selects and CTEs too) is made only of plain reading nodes, none
-/// scanning table `t` or one it inherits from.
-fn reads_only_others(p: &crate::sql::plan::Plan, t: &crate::catalog::Table) -> bool {
-    use crate::sql::plan::Plan as P;
-    let ok = match p {
-        P::Scan(s) => s.table.oid != t.oid && !t.inherits.contains(&s.table.oid),
-        P::With { ctes, .. } => ctes.iter().all(|(_, c)| reads_only_others(c, t)),
-        P::One
-        | P::Empty { .. }
-        | P::Values { .. }
-        | P::FunctionScan { .. }
-        | P::Barrier { .. }
-        | P::Context { .. }
-        | P::Filter { .. }
-        | P::Project { .. }
-        | P::ProjectSet { .. }
-        | P::Agg { .. }
-        | P::Window { .. }
-        | P::Sort { .. }
-        | P::Limit { .. }
-        | P::Distinct { .. }
-        | P::SetOp { .. }
-        | P::Append { .. }
-        | P::Join { .. }
-        | P::CteScan { .. }
-        | P::Recursive { .. }
-        | P::WorkScan { .. } => true,
-        _ => false,
-    };
-    if !ok {
-        return false;
-    }
-    let mut es = Vec::new();
-    crate::sql::explain::node_exprs(p, &mut es);
-    let mut fine = true;
-    for e in es {
-        e.walk(&mut |x| {
-            if let crate::sql::expr::Expr::Subquery(s) = x {
-                fine &= reads_only_others(&s.plan, t);
-            }
-        });
-    }
-    fine && crate::sql::explain::plan_inputs(p).iter().all(|c| reads_only_others(c, t))
 }
 
 pub struct InsertNode {
@@ -4178,9 +4198,11 @@ pub struct InsertNode {
     copy_err: Option<Error>,
     /// COPY FROM's bulk insert into the table's modelled heap.
     copy_load: Option<super::sizing::CopyLoad>,
-    /// COPY's fresh writes through the transaction's sink (`Txn::open_sink`): None, not
+    /// Fresh writes through the transaction's sink (`Txn::open_sink`): None, not
     /// for this load; Some(false) once it may, Some(true) while open.
     sink: Option<bool>,
+    /// INSERT … SELECT opens the sink on the first actual row at or past this count.
+    sink_after: u64,
     /// The last row went to a partition laid out as the root: RETURNING reads it from the
     /// routing's own (virtual) slot, which has no transaction system columns.
     virtual_slot: bool,
@@ -4190,10 +4212,12 @@ pub struct InsertNode {
     /// prepared).
     retry: Option<(Option<usize>, Prepared)>,
     /// A plain COPY or INSERT … SELECT: multi-insert (or a source running nothing volatile),
-    /// into a table without triggers, RLS, generated columns, partitions, foreign storage,
+    /// into a table without BEFORE ROW triggers, RLS, generated columns, partitions, foreign storage,
     /// view checks or unique / exclusion indexes (but a COPY's unique indexes `fresh`
     /// covers), no ON CONFLICT or RETURNING (`insert_plain`).
     plain: bool,
+    /// Keep a plain insert's rows for AFTER triggers or transition tables.
+    queue_after: bool,
     /// Its rows not counted in pg_stat yet (`flush_plain_counts`).
     plain_counts: std::cell::Cell<i64>,
     /// A multi-insert COPY on the general path: its rows not counted yet, per table
@@ -4213,19 +4237,15 @@ pub struct InsertNode {
     shape: Option<bool>,
 }
 
+/// Rows INSERT … SELECT copied as stored (`StoredInsert::flush`), for tests.
+#[doc(hidden)]
+pub static STORED_INSERTS: crate::counter::Counter = crate::counter::Counter::new();
+
 thread_local! {
-    /// Rows placed by StoredInsert on this thread. Other sessions can be loading
-    /// generated rows while a test measures the rows of its own INSERT.
-    static STORED_INSERTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A plain COPY's rows that went in as stored (`InsertNode::insert_stored_copy`), on the
     /// thread running the statement: a test reads its own session's, not those of the tests
     /// running beside it (`stored_copy_rows`).
     static STORED_COPY_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[doc(hidden)]
-pub fn stored_inserts() -> u64 {
-    STORED_INSERTS.with(std::cell::Cell::get)
 }
 
 /// `STORED_COPY_ROWS` of this thread, for tests.
@@ -4244,6 +4264,7 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
+        && rules.triggers.is_empty()
         && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
         && t.columns.iter().all(|c| !c.dropped && !c.virtual_gen && c.generated.is_none())
@@ -4392,29 +4413,6 @@ impl StoredInsert {
         Ok(true)
     }
 
-    /// A projected row already has the target types. Bound the scratch space before
-    /// encoding it, and leave copied compression methods to `plain_row`. As for rows
-    /// read from a table, `stored_len` checks NOT NULL, inline storage and heap size.
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
-        if row.len() != self.types.len() || !row.iter().all(|v| match v {
-            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_)
-            | Value::Float4(_) | Value::Float8(_) | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
-            Value::Text(s) => s.len() < 128 && super::sizing::read_compression(v).is_none(),
-            Value::Numeric(n) => !matches!(n.as_ref(), crate::types::Numeric::Finite { int, .. } if int.to_i128().is_none()),
-            _ => false,
-        }) {
-            return Ok(false);
-        }
-        let start = staged.data.len();
-        crate::storage::row::encode_row_into(&mut staged.data, row);
-        let Some(len) = self.stored_len(&staged.data[start..])? else {
-            staged.data.truncate(start);
-            return Ok(false);
-        };
-        staged.rows.push((staged.data.len() as u32, len as u32));
-        Ok(true)
-    }
-
     /// The staged rows in, in their order, as `insert` puts each in: their row ids taken
     /// together, placed in the model as a run (`sizing::inserted_stored_run`) while the
     /// table is modelled, then in its estimate as a run (`inserted_stored_past`), each stored
@@ -4513,7 +4511,7 @@ impl StoredInsert {
         }
         drop(txn);
         plain_counts.set(plain_counts.get() + tids.len() as i64);
-        STORED_INSERTS.with(|n| n.set(n.get() + tids.len() as u64));
+        STORED_INSERTS.fetch_add(tids.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(from) = rest {
             return self.flush_rest(plan, data, rows, from, plain_counts, ctx);
         }
@@ -4527,9 +4525,9 @@ impl StoredInsert {
         for i in from..rows.len() {
             let v = &data[if i == 0 { 0 } else { rows[i - 1].0 as usize }..rows[i].0 as usize];
             if self.insert_data(plan, v, plain_counts, ctx)? {
-                STORED_INSERTS.with(|n| n.set(n.get() + 1));
+                STORED_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
-                InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, ctx)?;
+                InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, None, ctx)?;
             }
         }
         Ok(())
@@ -4547,44 +4545,6 @@ struct Staged {
     ids: Vec<i64>,
     keys: Vec<u8>,
     tids: Vec<Option<crate::catalog::heapsim::Tid>>,
-}
-
-/// Only pure projections over built-in immutable functions may run ahead
-/// of heap placement. In particular a stable function can observe the XID
-/// assigned by the previous row, and a domain check can execute SQL.
-fn generated_rows(mut source: &crate::sql::plan::Plan) -> bool {
-    use crate::catalog::FIRST_USER_OID;
-    use crate::sql::plan::Plan;
-    fn pure(e: &Expr) -> bool {
-        use DataType::*;
-        let scalar = |t: &DataType| matches!(t,
-            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
-        let mut safe = true;
-        e.walk(&mut |x| {
-            safe &= match x {
-                Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
-                | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
-                | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
-                Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
-                // Even an immutable built-in can execute user SQL through
-                // a support function. Stick to pure operators and strings.
-                Expr::Call(f, ..) => f.oid < FIRST_USER_OID && f.volatility == 'i'
-                    && f.coll.as_deref().is_none_or(|c| crate::catalog::partition::comparator_fn(c).is_none())
-                    && (crate::sql::func::ops::pure(f.imp).is_some() || matches!(f.name, "md5" | "repeat")),
-                _ => false,
-            };
-        });
-        safe
-    }
-    while let Plan::Project { input, exprs } = source {
-        if !exprs.iter().all(pure) {
-            return false;
-        }
-        source = input;
-    }
-    matches!(source, Plan::FunctionScan { calls, .. } if calls.iter().all(|c|
-        c.func.oid < FIRST_USER_OID && c.func.name == "generate_series" && c.func.volatility == 'i'
-            && c.body.is_none() && c.domains.iter().all(Option::is_none) && c.args.iter().all(pure)))
 }
 
 /// Rows an INSERT … SELECT stages before it puts them in (`Staged`).
@@ -4623,82 +4583,64 @@ impl InsertNode {
         let source = source(&plan, ctx)?;
         let last_table = plan.rules.table.oid;
         let copied = plan.copy.as_ref().filter(|_| !rules.view && rules.table.partkey.is_none());
-        // (And an INSERT … SELECT whose source runs nothing volatile: `model_deferrable`.)
         let simple = plan.on_conflict.is_none()
             && plan.returning.is_empty()
-            && rules.triggers.is_empty()
+            // BEFORE STATEMENT has run. AFTER events (including WHEN
+            // tests) run in trigger::finish, after closing the sink.
+            && !trigger::any(&rules.triggers, true, true, tt::INSERT, ctx)
             && rules.rls_checks.is_empty()
             && rules.view_checks.is_empty()
             && rules.part_check.is_none()
             && rules.table.foreign.is_none()
             && rules.generated.iter().all(Option::is_none);
-        // (A multi-insert COPY into unique indexes empty as it starts: `FreshUnique`.)
-        let mut fresh = match copied {
-            Some(c) if c.multi && simple && rules.indexes.iter().any(checks_rows) => FreshUnique::start(rules, ctx)?,
-            _ => None,
-        };
-        // A COPY whose rows and entries nothing reads before it ends (COPY's multi-insert
-        // rule, no RETURNING, RLS or unique / exclusion check but those `fresh` answers
-        // without reading the index, plain btree indexes; AFTER triggers fire once the sink
-        // is closed) writes them through the sink, each row once with its TID: held until its
-        // multi-insert batch is placed (`Txn::hold_rows`).
-        let bulk = copied.is_some_and(|c| c.multi)
-            && rules.table.has_rowid()
-            && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
-            && model_deferrable(&plan, ctx, &mut shape)
-            && !ctx.txn.borrow().sink_open();
-        if copied.is_some_and(|c| c.multi) {
+        let multi = copied.is_some_and(|c| c.multi);
+        if multi {
             crate::repl::log::multi_insert(ctx);
         }
-        // (`model_deferrable` once, and only where its answer is used: a source of at most
-        // one row, such as a single-row VALUES, has nothing to register as deferred inserts.)
-        let mut deferrable = None;
-        let mut deferrable = || *deferrable.get_or_insert_with(|| plan.copy.is_none() && model_deferrable(&plan, ctx, &mut shape));
+        let select = plan.copy.is_none() && !at_most_one_row(&plan.source);
+        let unique = rules.indexes.iter().any(checks_rows);
+        // Keep single-row INSERTs with unique checks on the ordinary
+        // path without walking their expressions.
+        let deferrable = simple
+            && (multi || select || plan.copy.is_none() && !unique)
+            && *shape.get_or_insert_with(|| deferrable_shape(&plan));
+        // Only the outer load's keys may enter an initially empty unique
+        // index while FreshUnique answers checks in place of reading it.
+        let fresh = if deferrable && unique {
+            let fresh = FreshUnique::start(rules, ctx)?;
+            if select {
+                SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            fresh
+        } else {
+            None
+        };
+        let plain = simple && (deferrable || multi && rules.triggers.is_empty())
+            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)));
+        // COPY holds its rows until their multi-insert batch has TIDs.
+        // INSERT … SELECT stores each row with its TID as it goes.
+        let bulk = (multi || select) && deferrable && plain && rules.table.has_rowid() && !ctx.txn.borrow().sink_open();
+        let sink = bulk.then_some(false);
         let copy_load = match copied {
             Some(c) => Some(super::sizing::CopyLoad::start(&rules.table, c.multi, c.freeze, bulk, ctx)),
-            None if !at_most_one_row(&plan.source) && deferrable() => {
-                Some(super::sizing::CopyLoad::deferred_inserts(&rules.table, ctx))
-            }
+            None if select && deferrable => Some(super::sizing::CopyLoad::deferred_inserts(&rules.table, ctx)),
             _ => None,
         };
         if copy_load.as_ref().is_some_and(|l| l.held()) {
             ctx.txn.borrow_mut().hold_rows(rules.table.oid);
         }
-        // (An INSERT … SELECT of more than a row that reads only other tables, into unique indexes
-        // empty as it starts: their checks answered as a COPY's are, `FreshUnique`. Before, a
-        // unique index kept such an INSERT from the sink: each row's check read the index and the
-        // transaction's writes, and each row and entry went through the write buffer, its record
-        // and its spill: INSERT … SELECT into a table with a unique index +29% against 18.6.)
-        if fresh.is_none() && plan.copy.is_none() && simple && rules.indexes.iter().any(checks_rows) && !at_most_one_row(&plan.source) && deferrable() {
-            fresh = FreshUnique::start(rules, ctx)?;
-            SELECT_FRESH.fetch_add(fresh.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        // So does an INSERT … SELECT that reads only other tables and models as it goes
-        // (`deferred_inserts`: each row stored once, with its TID while the table is modelled).
-        let select_bulk = plan.copy.is_none()
-            && rules.table.has_rowid()
-            && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
-            && deferrable()
-            && !ctx.txn.borrow().sink_open();
-        let sink = (bulk || select_bulk).then_some(false);
-        let plain = simple
-            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)))
-            && (copied.is_some_and(|c| c.multi)
-                || plan.copy.is_none()
-                    && !rules.view
-                    && plan.route.is_none()
-                    && rules.table.partkey.is_none()
-                    && deferrable());
         // Such a COPY into a table this transaction emptied (TRUNCATE, then COPY, as pgbench
         // -i and COPY FREEZE do) measures its rows as they go in: VACUUM finds them as it
         // left them without reading them (`txn::unchanged`).
-        if sink.is_some() && rules.triggers.is_empty() && ctx.txn.borrow().table_emptied(rules.table.oid)? {
+        if bulk && rules.triggers.is_empty() && ctx.txn.borrow().table_emptied(rules.table.oid)? {
             let t = &rules.table;
             let types = t.columns.iter().map(|c| c.ty.clone()).collect();
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
             ctx.txn.borrow_mut().start_load(t.oid, types, virt);
         }
+        let sink_after = if bulk && select && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
+            queue_after: plain && trigger::wants_after(&rules.triggers, tt::INSERT, ctx),
             plan,
             source,
             done: false,
@@ -4712,6 +4654,7 @@ impl InsertNode {
             copy_err: None,
             copy_load,
             sink,
+            sink_after,
             virtual_slot: false,
             queue_mark: None,
             retry: None,
@@ -5019,9 +4962,18 @@ impl InsertNode {
         r
     }
 
+    fn open_select_sink(sink: &mut Option<bool>, ctx: &ExecCtx) {
+        let mut txn = ctx.txn.borrow_mut();
+        *sink = txn.open_sink().then_some(true);
+        if sink.is_some() {
+            txn.sink_runs_ok();
+        }
+    }
+
     /// `plain_row` of this insert's row.
     fn insert_plain(&mut self, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
-        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_ref(), src, ctx)
+        let open = self.sink == Some(false) && self.plan.copy.is_none() && ctx.processed.get() >= self.sink_after;
+        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_ref(), src, open.then_some(&mut self.sink), ctx)
     }
 
     /// A plain COPY's stored row (`CopyRow::Stored`): whether the COPY's `StoredInsert` took
@@ -5041,52 +4993,38 @@ impl InsertNode {
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
     fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, source_done, .. } = self;
+        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
         let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
-        let generated = generated_rows(&plan.source);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
-            if *sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
+            if *sink == Some(false) && ctx.processed.get() >= *sink_after {
                 si.flush(plan, &mut staged, plain_counts, ctx)?;
-                let mut txn = ctx.txn.borrow_mut();
-                *sink = txn.open_sink().then_some(true);
-                if sink.is_some() {
-                    txn.sink_runs_ok();
-                }
+                // StoredInsert accepts only complete rows without defaults
+                // to evaluate, CHECK constraints or domains.
+                Self::open_select_sink(sink, ctx);
             }
             match s {
                 super::Stored::Bytes(b) => {
                     if !si.stage(b, &mut staged)? {
                         return Ok(false);
                     }
+                    if staged.rows.len() >= STAGED_ROWS {
+                        si.flush(plan, &mut staged, plain_counts, ctx)?;
+                    }
                 }
-                super::Stored::Row(ref r) if generated && si.stage_values(r, &mut staged)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    Self::plain_row(plan, plain_counts, None, r, ctx)?;
+                    Self::plain_row(plan, plain_counts, None, r, None, ctx)?;
                 }
-            }
-            if staged.rows.len() >= STAGED_ROWS {
-                si.flush(plan, &mut staged, plain_counts, ctx)?;
             }
             ctx.processed.set(ctx.processed.get() + 1);
             Ok(true)
         };
-        let done = if generated {
-            // Keep the pending prefix even when evaluation of the next row fails.
-            // Its dead tuples and pg_stat counts must survive the statement error.
-            (|| loop {
-                ctx.check()?;
-                let Some(row) = source.next(ctx)? else { return Ok(Some(())) };
-                each(super::Stored::Row(row))?;
-            })()
-        } else {
-            source.each_stored(&mut each, ctx)
-        };
+        let done = source.each_stored(&mut each, ctx);
         drop(each);
         let flushed = si.flush(plan, &mut staged, plain_counts, ctx);
         *source_done = done?.is_some();
@@ -5094,7 +5032,7 @@ impl InsertNode {
     }
 
     /// A plain COPY's or INSERT … SELECT's row (`plain`): what `insert_new` does for a table without
-    /// triggers, RLS, generated columns, partitions, foreign storage, view checks or unique /
+    /// BEFORE ROW triggers, RLS, generated columns, partitions, foreign storage, view checks or unique /
     /// exclusion indexes (but those `fresh` checks, a COPY's), in the same order (defaults,
     /// domains, NOT NULL and CHECK, the row id, SSI, the index values and unique checks, the
     /// model, the write, the entries), without the general
@@ -5102,13 +5040,25 @@ impl InsertNode {
     /// flushed (CopyMultiInsertBufferFlush's heap_multi_insert): a row failing its
     /// constraints drops the buffer's rows before it uncounted. (A temporary table's I/O
     /// counts follow its model row by row.)
-    fn plain_row(plan: &InsertPlan, plain_counts: &std::cell::Cell<i64>, fresh: Option<&FreshUnique>, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
+    fn plain_row(
+        plan: &InsertPlan,
+        plain_counts: &std::cell::Cell<i64>,
+        fresh: Option<&FreshUnique>,
+        src: Row,
+        open: Option<&mut Option<bool>>,
+        ctx: &ExecCtx,
+    ) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
         let rules = &plan.rules;
         let t = &rules.table;
         // (A COPY row's defaults and constraints fail it before it is buffered, as
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
         check_row_except(rules, &[], &row, if checked { &plan.target } else { &[] }, ctx)?;
+        // Opening the sink assigns the XID. Defaults and CHECKs on the
+        // first row can still see an unassigned XID until the write.
+        if let Some(sink) = open {
+            Self::open_select_sink(sink, ctx);
+        }
         let rowid = if t.has_rowid() {
             Some(ctx.sess.db.nextval_by_one(t.oid, || crate::session::ddl::rowid_sequence(t))?)
         } else {
@@ -5128,9 +5078,8 @@ impl InsertNode {
         }
         let xid = ctx.txn.borrow_mut().cur_xid();
         let fresh = t.has_rowid();
-        // (The key is the caller's only for RETURNING, which a plain insert hasn't; kept for
-        // the index entries when there are any.)
-        let kept = if rules.indexes.is_empty() { Vec::new() } else { dkey.clone() };
+        // AFTER events (including foreign keys) and index entries need the key.
+        let kept = if rules.indexes.is_empty() && rules.triggers.is_empty() { Vec::new() } else { dkey.clone() };
         if fresh {
             super::toast::put_new_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
         } else {
@@ -5538,15 +5487,6 @@ impl Node for InsertNode {
                 (Some(_), src) => self.insert_copied(src, ctx).inspect_err(|_| self.counts_on_error(ctx))?,
                 (None, Copied::Stored(_) | Copied::Decoded(_)) => unreachable!("only COPY's rows come stored"),
                 (None, Copied::Values(src)) => {
-                    // (Its rows are stored as they go, final: the sink takes them once there
-                    // are enough to be worth its room.)
-                    if self.sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
-                        let mut txn = ctx.txn.borrow_mut();
-                        self.sink = txn.open_sink().then_some(true);
-                        if self.sink.is_some() {
-                            txn.sink_runs_ok();
-                        }
-                    }
                     let r = if self.plain { self.insert_plain(src, ctx) } else { self.insert(src, ctx) };
                     r.inspect_err(|_| self.flush_plain_counts(ctx))?
                 }
@@ -5555,6 +5495,10 @@ impl Node for InsertNode {
                 continue;
             };
             ctx.processed.set(ctx.processed.get() + 1);
+            if self.queue_after {
+                self.after.push(AfterRow { event: tt::INSERT, old: None, new: Some(row), key });
+                continue;
+            }
             if self.plan.returning.is_empty() {
                 continue;
             }
