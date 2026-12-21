@@ -30,6 +30,11 @@ pub(crate) fn full_access(code: &Code, caller: &Caller, bearer: Option<&str>, m:
     if !code.config.bots_full_access {
         return Ok(false);
     }
+    // Only where what agents run can't reach the daemon's data (docs/code/agents.md, "Two users"):
+    // a sandbox whose daemon couldn't switch users runs every command as itself.
+    if !m.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::ISOLATED)) {
+        return Ok(false);
+    }
     let (Caller::Owner { bot: Some(b), .. }, Some(bearer)) = (caller, bearer) else { return Ok(false) };
     let Some(turn) = &b.turn else { return Ok(false) };
     Ok(crate::bots::home_update::takes_full_access(m)

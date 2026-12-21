@@ -882,8 +882,17 @@ fn subcommand_name() -> Option<String> {
     None
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // roll's agent sandbox image starts `roll agent up` as root to run agents as their own user:
+    // it drops to the daemon's user here, before the runtime's threads exist (agent_host::user).
+    #[cfg(unix)]
+    if subcommand_name().as_deref() == Some("agent") {
+        agent_host::user::enter()?;
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     reset_sigpipe();
     // A FIPS build refuses to run unless aws-lc's FIPS module is in FIPS mode (roll-tls).
     roll_tls::require_fips().map_err(anyhow::Error::msg)?;

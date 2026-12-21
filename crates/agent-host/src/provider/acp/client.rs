@@ -7,7 +7,9 @@
 //! boundary, a command without arguments run by the shell (Devin sends shell source). Unlike
 //! T3, a terminal's `cwd` must be inside the workspace. File reads and writes have no T3
 //! counterpart for generic agents; they follow `crate::fs` (paths resolved with symlinks
-//! followed, refused when they leave the workspace).
+//! followed, refused when they leave the workspace), and the open itself is
+//! `crate::fs::open_beneath`: as the agent user, refused by the kernel if it would leave the
+//! workspace by the time it happens.
 
 use super::policy::{self, Access};
 use super::wire;
@@ -136,18 +138,36 @@ impl Client {
         policy::contained(&self.root, &path).ok_or_else(|| refused(format!("{path} is outside the workspace")))
     }
 
+    /// `path` (from [`Client::path`]) opened beneath the workspace, as the agent user.
+    async fn open(&self, path: &Path, flags: libc::c_int) -> Result<std::fs::File, Refused> {
+        let root = std::fs::canonicalize(&self.root).map_err(|e| refused(e.to_string()))?;
+        let rel = path.strip_prefix(&root).map_err(|_| refused("the path left the workspace"))?.to_path_buf();
+        let shown = path.display().to_string();
+        tokio::task::spawn_blocking(move || crate::fs::open_beneath(&root, &rel, flags, 0o644))
+            .await
+            .map_err(|e| refused(e.to_string()))?
+            .map_err(|e| refused(format!("{shown}: {e}")))
+    }
+
     async fn read(&self, params: &Value) -> Result<Value, Refused> {
         let path = self.path(params)?;
-        let meta = tokio::fs::metadata(&path).await.map_err(|e| refused(format!("{}: {e}", path.display())))?;
-        if !meta.is_file() {
-            return Err(refused(format!("{} isn't a file", path.display())));
-        }
-        if meta.len() > READ_MAX {
-            return Err(refused(format!("{} is bigger than {} MiB", path.display(), READ_MAX >> 20)));
-        }
-        let mut buf = Vec::new();
-        let file = tokio::fs::File::open(&path).await.map_err(|e| refused(e.to_string()))?;
-        file.take(READ_MAX).read_to_end(&mut buf).await.map_err(|e| refused(e.to_string()))?;
+        // Not waiting on a FIFO: the open doesn't block, and only a regular file is read.
+        let file = self.open(&path, libc::O_RDONLY | libc::O_NONBLOCK).await?;
+        let shown = path.display().to_string();
+        let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Refused> {
+            let meta = file.metadata().map_err(|e| refused(format!("{shown}: {e}")))?;
+            if !meta.is_file() {
+                return Err(refused(format!("{shown} isn't a file")));
+            }
+            if meta.len() > READ_MAX {
+                return Err(refused(format!("{shown} is bigger than {} MiB", READ_MAX >> 20)));
+            }
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_MAX), &mut buf).map_err(|e| refused(e.to_string()))?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| refused(e.to_string()))??;
         let text = String::from_utf8(buf).map_err(|_| refused(format!("{} isn't UTF-8 text", path.display())))?;
         // `line` is 1-based; `limit` counts lines.
         let line = params["line"].as_u64().unwrap_or(1).max(1) as usize;
@@ -173,12 +193,30 @@ impl Client {
         let path = self.path(params)?;
         let content = params["content"].as_str().ok_or_else(|| invalid("content is required"))?;
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| refused(e.to_string()))?;
+            let root = std::fs::canonicalize(&self.root).map_err(|e| refused(e.to_string()))?;
+            let rel = parent.strip_prefix(&root).map_err(|_| refused("the path left the workspace"))?.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::fs::mkdir_beneath(&root, &rel))
+                .await
+                .map_err(|e| refused(e.to_string()))?
+                .map_err(|e| refused(e.to_string()))?;
         }
-        // The parent may have been swapped for a link meanwhile: check the final path again.
+        // The parent may have been swapped for a link meanwhile: check the final path again (and
+        // the open refuses a step out of the workspace itself).
         let path = policy::contained(&self.root, &path.display().to_string())
             .ok_or_else(|| refused("the path left the workspace"))?;
-        tokio::fs::write(&path, content).await.map_err(|e| refused(format!("{}: {e}", path.display())))?;
+        // Not waiting on a FIFO, and only into a regular file (no truncation of anything else).
+        let file = self.open(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK).await?;
+        let content = content.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            file.set_len(0)?;
+            std::io::Write::write_all(&mut &file, content.as_bytes())
+        })
+            .await
+            .map_err(|e| refused(e.to_string()))?
+            .map_err(|e| refused(format!("{}: {e}", path.display())))?;
         Ok(json!({}))
     }
 
@@ -204,15 +242,13 @@ impl Client {
         if live >= MAX_LIVE {
             return Err(refused(format!("more than {MAX_LIVE} running terminals")));
         }
-        let mut cmd = if args.is_empty() && command.contains(char::is_whitespace) {
-            let mut sh = tokio::process::Command::new("/bin/sh");
-            sh.arg("-c").arg(&command);
-            sh
+        let (program, argv) = if args.is_empty() && command.contains(char::is_whitespace) {
+            ("/bin/sh", vec!["-c".to_string(), command.to_string()])
         } else {
-            let mut cmd = tokio::process::Command::new(&command);
-            cmd.args(&args);
-            cmd
+            (&*command, args.iter().map(|a| a.to_string()).collect())
         };
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(&argv);
         cmd.current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         for (k, v) in &self.env {
             cmd.env(k, v);
@@ -224,6 +260,7 @@ impl Client {
         }
         #[cfg(unix)]
         cmd.process_group(0);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| refused(format!("couldn't start {command}: {e}")))?;
         let pgid = child.id().map(|id| id as i32);
         terminals.next += 1;

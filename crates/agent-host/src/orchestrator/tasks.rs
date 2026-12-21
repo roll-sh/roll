@@ -728,7 +728,11 @@ impl Host {
         let child = self.task_child(caller, id)?;
         // New work: its result reaches the parent again, even after a cancel.
         self.tasks.cancel(&child, false);
-        self.message_send(&child, message, Vec::new(), mode, None).await?;
+        // The delegating thread's provenance goes with its words: one held below `full_access`
+        // (an agent's turn, a thread an agent's message lowered) holds its child to `auto_edit`
+        // too (agent_proto `feature::AGENT_CEILING`).
+        let agent = self.stored_thread(caller)?.runtime_mode != RuntimeMode::FullAccess;
+        self.message_send(&child, message, Vec::new(), mode, None, agent).await?;
         self.view(&child).await
     }
 

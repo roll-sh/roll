@@ -338,6 +338,8 @@ pub fn codex_use(spec: &EndpointSpec, key: Option<&str>) -> Result<EndpointUse, 
 pub async fn read_reference(reference: &str) -> Result<Secret, String> {
     let mut cmd = tokio::process::Command::new("op");
     cmd.args(["read", "--no-newline", reference]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // The daemon's own read (its endpoint keys), with the container's env (a service account's token).
+    crate::user::tenant_env(cmd.as_std_mut());
     let out = match tokio::time::timeout(OP_TIMEOUT, cmd.output()).await {
         Err(_) => return Err("1Password: `op read` didn't answer in 30 s (is 1Password unlocked?)".into()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err("1Password: the `op` CLI isn't installed on this machine".into()),

@@ -56,16 +56,17 @@ pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
     missing(m, &FULL_ACCESS).is_empty()
 }
 
-/// The features the turn would use: roll's platform, and `full_access` on its own sandbox (with
-/// roll lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode
-/// alone, as it always was).
+/// The features the turn would use: roll's platform, `full_access` on its own sandbox (with roll
+/// lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode alone),
+/// and always the daemon holding an agent's fork, message or edit to `auto_edit` (the relay refuses
+/// those to a daemon that can't, so the home is brought up to it first).
 pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool) -> Vec<&'static str> {
     let full: &[&str] = match (full_access, lowers) {
         (false, _) => &[],
         (true, true) => &FULL_ACCESS[..],
         (true, false) => &[feature::BOT_RUNTIME_MODE],
     };
-    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).collect()
+    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING]).collect()
 }
 
 /// What the person would miss, in words.
@@ -75,6 +76,7 @@ fn what(missing: &[&str]) -> String {
         .map(|f| match *f {
             feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
             feature::BOT_RUNTIME_MODE | feature::BOT_LOWER => "full access on its own sandbox",
+            feature::AGENT_CEILING => "agents held to auto_edit in others' threads",
             other => other,
         })
         .collect();

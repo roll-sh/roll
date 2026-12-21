@@ -1302,8 +1302,17 @@ pub mod feature {
     /// `thread.fork`'s `bot_turn`): a bot's turn gets `full_access` only where roll can take it
     /// back, in the running thread too, when the turn reads outside text.
     pub const BOT_LOWER: &str = "bot.lower";
+    /// An agent's command (`by` is `agent:<name>`) never runs a turn above `auto_edit`: a fork
+    /// of a `full_access` thread gets `auto_edit`, and a message or an edit to one lowers it
+    /// first. The relay sends an agent's fork, message or edit of a `full_access` thread only to a
+    /// daemon that names it.
+    pub const AGENT_CEILING: &str = "thread.agent_ceiling";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING];
+    /// Not a field: this daemon runs agents as a user of their own that can't read its data
+    /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
+    /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
+    pub const ISOLATED: &str = "isolated";
 
     /// [`ALL`], as a hello carries it.
     pub fn all() -> Vec<String> {
@@ -3230,6 +3239,34 @@ pub struct Machine {
     pub created_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Millis>,
+}
+
+/// Environment variable names a sandbox's env never carries (docs/code/agents.md, "Two users"):
+/// they make the dynamic loader or a language runtime load code, and the sandbox's entrypoint
+/// starts as root. A trailing `*` is a prefix.
+pub const SANDBOX_ENV_INJECTION: &[&str] = &[
+    "LD_*", "DYLD_*", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "HOSTALIASES", "MALLOC_*", "BASH_ENV", "ENV",
+    "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+];
+
+/// Names of [`SANDBOX_ENV_INJECTION`] a backend that only takes names to unset (roll's machines,
+/// whose env is write-only) is told to take out when a sandbox's image changes: every exact name,
+/// and the prefixed ones glibc, the dynamic loader and malloc read.
+pub const SANDBOX_ENV_INJECTION_KNOWN: &[&str] = &[
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_BIND_NOW", "LD_BIND_NOT", "LD_DEBUG", "LD_DEBUG_OUTPUT", "LD_PROFILE",
+    "LD_PROFILE_OUTPUT", "LD_ORIGIN_PATH", "LD_DYNAMIC_WEAK", "LD_HWCAP_MASK", "LD_SHOW_AUXV", "LD_USE_LOAD_BIAS", "LD_ASSUME_KERNEL",
+    "LD_POINTER_GUARD", "LD_TRACE_LOADED_OBJECTS", "LD_WARN", "LD_VERBOSE", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "MALLOC_CHECK_",
+    "MALLOC_PERTURB_", "MALLOC_ARENA_MAX", "MALLOC_ARENA_TEST", "MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TOP_PAD_",
+    "MALLOC_TRIM_THRESHOLD_", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "HOSTALIASES", "BASH_ENV", "ENV", "NODE_OPTIONS",
+    "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+];
+
+/// Whether `name` is one of [`SANDBOX_ENV_INJECTION`].
+pub fn sandbox_env_injects(name: &str) -> bool {
+    SANDBOX_ENV_INJECTION.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == *p,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

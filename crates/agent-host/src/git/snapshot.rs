@@ -1,5 +1,8 @@
 //! Bootstrap a checkout in a private sibling directory. Git sees the files only
 //! after both digests pass. Only the original API and git fetch carry roll auth.
+//! On roll's sandboxes every file is made as the agent user (`crate::user`), whose
+//! checkout it is: git runs as it, and the daemon opens what it downloads with its
+//! file system identity.
 use super::{Git, git};
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -80,7 +83,8 @@ async fn download(
         })
         .buffered(8);
     tokio::pin!(ranges);
-    let mut out = fs::File::create_new(path).await?;
+    let at = path.to_path_buf();
+    let mut out = fs::File::from_std(crate::user::as_agent_blocking(move || std::fs::File::create_new(&at)).await?);
     let mut digest = Sha256::new();
     let mut written = 0;
     while let Some(bytes) = ranges.try_next().await? {
@@ -140,9 +144,10 @@ async fn install(
     );
     let parent = dest.parent().context("invalid destination")?;
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    fs::create_dir_all(parent).await?;
-    let stage = tempfile::Builder::new().prefix(".roll-clone-").tempdir_in(parent)?;
-    let dir = stage.path();
+    crate::user::create_dir_all(parent).await?;
+    let at = parent.to_path_buf();
+    let stage = Stage(crate::user::as_agent_blocking(move || tempfile::Builder::new().prefix(".roll-clone-").tempdir_in(&at).map(tempfile::TempDir::keep)).await?);
+    let dir = stage.0.as_path();
     let local = |args: &[&str]| -> Git<'_> {
         let mut cmd = git(dir, args);
         cmd.sealed = matches!(auth, Auth::Machine(_));
@@ -195,6 +200,17 @@ async fn install(
     if matches!(auth, Auth::Machine(_)) {
         local(&["config", "--local", super::CLONED_KEY, "true"]).run().await?;
     }
-    fs::rename(dir, dest).await?;
+    crate::user::rename(dir, dest).await?;
     Ok(())
+}
+
+/// The staging directory, removed (as the agent user, whose it is) unless it became the clone.
+struct Stage(std::path::PathBuf);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = crate::user::as_agent(|| std::fs::remove_dir_all(&self.0));
+        }
+    }
 }

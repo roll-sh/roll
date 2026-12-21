@@ -168,6 +168,8 @@ jobs:
               exit 0
             fi
           fi
-          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs}' |
+          # two_users: this image lays a fresh home out for two users (deploy/agent/entry.c and
+          # agent_host::user): the servers give new sandboxes ROLL_AGENT_LAYOUT only then.
+          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs, two_users: true}' |
             aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$PIN_KEY"
           echo "published to s3://$BUCKET/$PIN_KEY: the servers boot it within a minute" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -8,7 +8,9 @@
 //!
 //! A terminal is a child in its own session (`setsid`) with the PTY as its controlling terminal,
 //! running the login shell or `$SHELL -lc <command>`. Both PTY ends are close-on-exec, so other
-//! children of the daemon (git, providers) never hold them open.
+//! children of the daemon (git, providers) never hold them open. On roll's sandboxes it runs as
+//! the agent user (`crate::user`), and its PTY is that user's (made with its file system
+//! identity), so `/dev/tty` opens in it.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -74,8 +76,11 @@ fn cvt(ret: libc::c_int) -> std::io::Result<libc::c_int> {
     if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret) }
 }
 
-/// The user's shell: `$SHELL`, else `/bin/sh`.
+/// The user's shell: the agent user's, else `$SHELL`, else `/bin/sh`.
 pub fn shell() -> String {
+    if let Some(a) = crate::user::agent().filter(|a| !a.shell.as_os_str().is_empty()) {
+        return a.shell.to_string_lossy().into_owned();
+    }
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
 }
 
@@ -86,8 +91,7 @@ pub fn spawn(spec: &Spawn<'_>) -> std::io::Result<Spawned> {
     // coerces to Linux's `*const` parameters and is what macOS's libc declares.
     // macOS's libc takes `*mut winsize`; Linux's `*const` makes clippy call the `&mut` needless.
     #[allow(clippy::unnecessary_mut_passed)]
-    let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
-    cvt(opened)?;
+    crate::user::as_agent(|| cvt(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) }))?;
     // SAFETY: openpty returned two fresh descriptors that nothing else owns.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     for fd in [&master, &slave] {
@@ -109,6 +113,7 @@ pub fn spawn(spec: &Spawn<'_>) -> std::io::Result<Spawned> {
         .stdout(slave.try_clone()?)
         .stderr(slave)
         .kill_on_drop(false);
+    crate::user::confine_tokio(&mut cmd);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(|| {

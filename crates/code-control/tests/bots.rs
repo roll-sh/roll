@@ -623,6 +623,8 @@ struct Home {
 /// What a machine says in its `hello`: Claude, a seal key, and the gateway it hosts.
 fn hello_info(gateway: Option<agent_proto::GatewayInfo>) -> agent_proto::MachineInfo {
     let mut info = common::daemon::info();
+    // Its agents run as a user of their own (docs/code/agents.md, "Two users").
+    info.features.push(agent_proto::feature::ISOLATED.into());
     info.seal_key = Some("A".repeat(43));
     info.providers = vec![ProviderInfo::new(ProviderId("claude".into()), "Claude".into(), Default::default())];
     if let Some(g) = gateway {
@@ -1739,7 +1741,7 @@ async fn with_full_access_off_an_older_home_takes_a_turns_threads() {
         }
     }).await.unwrap();
     // Without the mode a turn's full access needs, as roll asked of homes before (`bot.runtime_mode`).
-    let older = agent_proto::MachineInfo { features: vec![agent_proto::feature::BOT_MORE_MCP.into()], ..hello_info(None) };
+    let older = agent_proto::MachineInfo { features: vec![agent_proto::feature::BOT_MORE_MCP.into(), agent_proto::feature::AGENT_CEILING.into()], ..hello_info(None) };
     let home = Home::link_saying(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone(), older).await;
     let start = home.nth("bot.start", 1).await;
     let (_, _, _, _, token) = started(&start);
@@ -1847,7 +1849,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let (_, _, prompt, _, turn_token) = started(&start);
     assert!(!has_platform(&start) && matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "an older daemon would drop them: {:?}", start.1);
     assert!(!prompt.contains("## roll's platform"), "{prompt}");
-    assert!(prompt.contains("@rev's sandbox runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and full access on its own sandbox, and roll has no newer sandbox image for it yet."), "{prompt}");
+    assert!(prompt.contains("@rev's sandbox runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and full access on its own sandbox and agents held to auto_edit in others' threads, and roll has no newer sandbox image for it yet."), "{prompt}");
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "No platform here yet." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
@@ -1909,7 +1911,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let start = theirs.nth("bot.start", 1).await;
     let (_, _, prompt, _, _) = started(&start);
     assert!(!has_platform(&start), "{:?}", start.1);
-    assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest): update roll there and run `roll agent up` again."), "{prompt}");
+    assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and agents held to auto_edit in others' threads: update roll there and run `roll agent up` again."), "{prompt}");
 }
 
 /// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise

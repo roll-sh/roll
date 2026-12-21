@@ -193,7 +193,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if !spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT") && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
+        if !spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT") && crate::user::env_var_os("OPENCODE_CONFIG_CONTENT").is_none() {
             cmd.env("OPENCODE_CONFIG_CONTENT", "{}");
         }
         // roll's own password is the only one (`OPENCODE_PASSWORD` overrides a 1.x
@@ -204,6 +204,7 @@ impl Server {
         cmd.env("OPENCODE_PASSWORD", &password);
         #[cfg(unix)]
         cmd.process_group(0);
+        crate::user::confine_tokio(&mut cmd);
         let mut child = cmd.spawn().with_context(|| format!("starting {} serve", spec.binary.display()))?;
         let process = Process { pgid: child.id().map(|p| p as i32), child: tokio::sync::Mutex::new(None) };
         let stdout = child.stdout.take().context("opencode stdout")?;

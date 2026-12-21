@@ -399,8 +399,9 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
 - **Sandboxes.** A running sandbox is one task named `roll-sbx-<id>` (`startedBy`), in group
   `roll-sandbox`. Asleep or stopped means no task, so waking needs its env again: the backend
   keeps it sealed with `ROLL_SECRET_KEY` at `code/sandboxes/<id>.sealed` until the sandbox is
-  deleted, and hands it over in a bundle on each start; `fetch` writes it to `/roll/env` for the
-  sandbox's user, who removes it once read.
+  deleted, and hands it over in a bundle on each start; `fetch` writes it to `/roll/env`, which
+  the image's static entrypoint reads and removes (`ROLL_AGENT_ENV_FILE`; docs/code/agents.md,
+  "Two users").
 - **The network** (`deploy/cloud/aws/roll-cloud.yaml`): tasks run in subnets of their own
   (`10.80.64.0/18`) whose network ACL refuses everything to and from the VPC except fleet nodes
   reaching a preview on its port (and the replies to the nodes' ephemeral ports), and in

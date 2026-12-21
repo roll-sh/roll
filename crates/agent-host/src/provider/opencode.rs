@@ -79,6 +79,7 @@ impl OpenCode {
         for (k, v) in &self.cfg.get().env {
             cmd.env(k, v);
         }
+        crate::user::confine_tokio(&mut cmd);
         let out = tokio::time::timeout(VERSION_TIMEOUT, cmd.output())
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "opencode --version timed out"))??;
@@ -167,7 +168,7 @@ fn catalog(models: Vec<wire::Model>) -> Vec<ModelInfo> {
 
 /// Where the status probe lists models: the user's home.
 fn probe_dir() -> String {
-    std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "/".into())
+    crate::user::home().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
 }
 
 #[async_trait]
