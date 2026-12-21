@@ -2302,17 +2302,19 @@ impl Block {
         i
     }
 
-    /// `seek` with the starting entry from `plan_seek`.
+    /// `seek` with the starting entry from `plan_seek`. True if the
+    /// prediction already verified the visible user key at `pos`.
     #[inline]
-    pub(super) fn seek_planned(&self, i: usize, key: &[u8], pos: &mut BlockPos) {
+    pub(super) fn seek_planned(&self, i: usize, key: &[u8], pos: &mut BlockPos) -> bool {
         let mut r = i >> self.rlog;
         if i != r << self.rlog {
             if self.try_row_at(i, key, pos) {
-                return;
+                return true;
             }
             r = self.restart_for(key);
         }
         self.seek_from(r, key, pos);
+        false
     }
 
     /// Check a predicted row strictly inside a restart interval. From the restart up
@@ -5885,6 +5887,11 @@ impl SstReader {
         self.index.find(key)
     }
 
+    /// As `find_block`, with a short search for evenly spaced keys in a batch.
+    pub(super) fn find_block_batched(&self, key: &[u8]) -> usize {
+        self.index.find_inner::<true>(key)
+    }
+
     /// Whether `key` is at or below block `b`'s last key: past a key `find_block` found in
     /// `b`, it is in `b` too.
     pub fn block_holds(&self, b: usize, key: &[u8]) -> bool {
@@ -6122,6 +6129,37 @@ impl BlockIndex {
     /// seek as before `SstReader::may_hold_range` called it too.)
     #[inline(always)]
     fn find(&self, key: &[u8]) -> usize {
+        self.find_inner::<false>(key)
+    }
+
+    /// Estimate the block from the high bits of the first and last
+    /// words. In a file of consecutive row IDs it is usually within
+    /// two of the estimate rounded up. Accept only if the window
+    /// brackets the first word >= `w`. Ties still use the full search.
+    #[inline]
+    fn near(&self, w: u64) -> Option<usize> {
+        let n = self.words.len();
+        if n < TOP {
+            return None;
+        }
+        let first = self.words[0] >> 32;
+        let span = (self.words[n - 1] >> 32) - first;
+        if span == 0 {
+            return None;
+        }
+        let offset = (w >> 32).checked_sub(first)?;
+        let guess = (offset.checked_mul((n - 1) as u64)? / span) as usize;
+        let start = guess.checked_sub(2)?;
+        let a = self.words.get(start..)?.first_chunk::<6>()?;
+        if a[0] >= w || a[5] < w {
+            return None;
+        }
+        let before = a[1..5].iter().filter(|&&x| x < w).count();
+        Some(start + 1 + before)
+    }
+
+    #[inline(always)]
+    fn find_inner<const BATCH: bool>(&self, key: &[u8]) -> usize {
         let n = self.words.len();
         if n == 0 {
             return 0;
@@ -6136,12 +6174,16 @@ impl BlockIndex {
             std::cmp::Ordering::Equal => {}
         }
         let w = word(&key[c..]);
-        // (Sampled word j is words[j * TOP]: the first word >= w is after the last sample
-        // below it and at or before the next.)
-        let j = self.top.partition_point(|&x| x < w);
-        let from = if j == 0 { 0 } else { (j - 1) * TOP + 1 };
-        let to = (j * TOP + 1).min(n);
-        let lo = from + self.words[from..to].partition_point(|&x| x < w);
+        let lo = if BATCH && let Some(i) = self.near(w) {
+            i
+        } else {
+            // The first word >= w is after the last sample below it and
+            // at or before the next. Sample j is words[j * TOP].
+            let j = self.top.partition_point(|&x| x < w);
+            let from = if j == 0 { 0 } else { (j - 1) * TOP + 1 };
+            let to = (j * TOP + 1).min(n);
+            from + self.words[from..to].partition_point(|&x| x < w)
+        };
         // (Equal words are few but for keys alike in their first 8 bytes past `common`.)
         let mut hi = lo;
         let (mut a, mut b) = loop {
@@ -6263,14 +6305,45 @@ mod tests {
                 probe.truncate(rnd(probe.len() as u64 + 1) as usize);
                 probe.extend((0..rnd(12)).map(|_| rnd(4) as u8));
                 let want = keys.partition_point(|k| k.as_slice() < probe.as_slice());
+                assert_eq!(ix.find_inner::<true>(&probe), want);
                 assert_eq!(ix.find(&probe), want, "{keys:?} {probe:?}");
             }
             for (i, k) in keys.iter().enumerate() {
+                assert_eq!(ix.find_inner::<true>(k), i);
                 assert_eq!(ix.find(k), i);
             }
             long += !ix.words2.is_empty() as usize;
         }
         assert!(long > 10, "{long}");
+    }
+
+    /// A nearly uniform series, a gap and a run of equal leading words.
+    /// Search between blocks as well as on both sides of each version.
+    #[test]
+    fn batched_block_bounds() {
+        let key = |id: u32, version: u64| [id.to_be_bytes().as_slice(), &version.to_be_bytes()].concat();
+        for gap in [0, 1000] {
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
+            let mut keys = Vec::new();
+            for i in 1..=256 {
+                let id = i * 5 + if i > 100 { gap } else { 0 };
+                let versions = if gap != 0 && i == 180 { 12 } else { 1 };
+                for v in 1..=versions {
+                    let k = key(id, v * 2);
+                    ix.keys.extend_from_slice(&k);
+                    ix.ends.push(ix.keys.len() as u32);
+                    keys.push(k);
+                }
+            }
+            ix.index_words();
+            for id in 0..=1281 + gap {
+                for v in [0, 2, 13, 25] {
+                    let probe = key(id, v);
+                    let want = keys.partition_point(|k| k < &probe);
+                    assert_eq!(ix.find_inner::<true>(&probe), want, "gap {gap}, id {id}, version {v}");
+                }
+            }
+        }
     }
 
     /// A full cache's bulk read goes through a ring (`BlockCache::insert_bulk`): the block it
@@ -6808,8 +6881,12 @@ mod tests {
             for id in 224..323 {
                 for sk in [key(42, id, 6), key(42, id, 7), key(42, id, 12), key(41, id, 12)] {
                     let i = b.plan_seek(&sk);
-                    b.seek_planned(i, &sk, &mut p);
+                    let verified = b.seek_planned(i, &sk, &mut p);
                     let want = entries.partition_point(|(k, _)| k < &sk);
+                    if verified {
+                        assert_eq!(user_key(&entries[want].0), user_key(&sk));
+                        assert!(key_ts(&entries[want].0) <= key_ts(&sk));
+                    }
                     assert_eq!(p.index(), want, "id {id}, rlog {rlog}, plan {i}");
                     for (k, v) in entries[want..].iter().take(2) {
                         assert_eq!(p.key(), k);

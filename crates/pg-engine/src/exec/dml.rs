@@ -3990,21 +3990,9 @@ impl FreshUnique {
     }
 }
 
-/// Open the sink after this many rows unless the source already looks large. Starting
-/// with the first row keeps a buffered prefix from spanning the table and all its indexes
-/// in one file at commit, which would force the store to compact the sink's runs.
+/// Rows a bulk load (a held COPY, an INSERT … SELECT) stores through the write buffer before
+/// it opens the sink, whose room is the buffer's size: a small load isn't worth that.
 const SINK_AFTER: u64 = 10_000;
-
-fn large_insert_source(p: &crate::sql::plan::Plan) -> bool {
-    use crate::sql::plan::Plan as P;
-    match p {
-        P::Project { input, .. } => large_insert_source(input),
-        P::Values { rows, .. } => rows.len() >= SINK_AFTER as usize,
-        P::Scan(s) => s.est.1 >= SINK_AFTER as f64 && s.limit.is_none_or(|n| n >= SINK_AFTER as usize),
-        P::FunctionScan { calls, .. } => calls.iter().any(|c| crate::sql::costs::call_rows(&c.func, &c.args) >= SINK_AFTER as f64),
-        _ => false,
-    }
-}
 
 /// Write an inserted row and its index entries; its AFTER ROW event queued.
 fn store_inserted(
@@ -4190,11 +4178,9 @@ pub struct InsertNode {
     copy_err: Option<Error>,
     /// COPY FROM's bulk insert into the table's modelled heap.
     copy_load: Option<super::sizing::CopyLoad>,
-    /// Fresh writes through the transaction's sink (`Txn::open_sink`): None, not
+    /// COPY's fresh writes through the transaction's sink (`Txn::open_sink`): None, not
     /// for this load; Some(false) once it may, Some(true) while open.
     sink: Option<bool>,
-    /// INSERT … SELECT opens the sink on the first actual row at or past this count.
-    sink_after: u64,
     /// The last row went to a partition laid out as the root: RETURNING reads it from the
     /// routing's own (virtual) slot, which has no transaction system columns.
     virtual_slot: bool,
@@ -4227,15 +4213,19 @@ pub struct InsertNode {
     shape: Option<bool>,
 }
 
-/// Rows INSERT … SELECT copied as stored (`StoredInsert::flush`), for tests.
-#[doc(hidden)]
-pub static STORED_INSERTS: crate::counter::Counter = crate::counter::Counter::new();
-
 thread_local! {
+    /// Rows placed by StoredInsert on this thread. Other sessions can be loading
+    /// generated rows while a test measures the rows of its own INSERT.
+    static STORED_INSERTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A plain COPY's rows that went in as stored (`InsertNode::insert_stored_copy`), on the
     /// thread running the statement: a test reads its own session's, not those of the tests
     /// running beside it (`stored_copy_rows`).
     static STORED_COPY_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn stored_inserts() -> u64 {
+    STORED_INSERTS.with(std::cell::Cell::get)
 }
 
 /// `STORED_COPY_ROWS` of this thread, for tests.
@@ -4402,6 +4392,29 @@ impl StoredInsert {
         Ok(true)
     }
 
+    /// A projected row already has the target types. Bound the scratch space before
+    /// encoding it, and leave copied compression methods to `plain_row`. As for rows
+    /// read from a table, `stored_len` checks NOT NULL, inline storage and heap size.
+    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+        if row.len() != self.types.len() || !row.iter().all(|v| match v {
+            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_)
+            | Value::Float4(_) | Value::Float8(_) | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
+            Value::Text(s) => s.len() < 128 && super::sizing::read_compression(v).is_none(),
+            Value::Numeric(n) => !matches!(n.as_ref(), crate::types::Numeric::Finite { int, .. } if int.to_i128().is_none()),
+            _ => false,
+        }) {
+            return Ok(false);
+        }
+        let start = staged.data.len();
+        crate::storage::row::encode_row_into(&mut staged.data, row);
+        let Some(len) = self.stored_len(&staged.data[start..])? else {
+            staged.data.truncate(start);
+            return Ok(false);
+        };
+        staged.rows.push((staged.data.len() as u32, len as u32));
+        Ok(true)
+    }
+
     /// The staged rows in, in their order, as `insert` puts each in: their row ids taken
     /// together, placed in the model as a run (`sizing::inserted_stored_run`) while the
     /// table is modelled, then in its estimate as a run (`inserted_stored_past`), each stored
@@ -4500,7 +4513,7 @@ impl StoredInsert {
         }
         drop(txn);
         plain_counts.set(plain_counts.get() + tids.len() as i64);
-        STORED_INSERTS.fetch_add(tids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        STORED_INSERTS.with(|n| n.set(n.get() + tids.len() as u64));
         if let Some(from) = rest {
             return self.flush_rest(plan, data, rows, from, plain_counts, ctx);
         }
@@ -4514,7 +4527,7 @@ impl StoredInsert {
         for i in from..rows.len() {
             let v = &data[if i == 0 { 0 } else { rows[i - 1].0 as usize }..rows[i].0 as usize];
             if self.insert_data(plan, v, plain_counts, ctx)? {
-                STORED_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STORED_INSERTS.with(|n| n.set(n.get() + 1));
             } else {
                 InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, ctx)?;
             }
@@ -4534,6 +4547,17 @@ struct Staged {
     ids: Vec<i64>,
     keys: Vec<u8>,
     tids: Vec<Option<crate::catalog::heapsim::Tid>>,
+}
+
+/// A plain, nonvolatile INSERT can stage a function scan's output as it is
+/// projected. Leave scans with a function body or domain checks on the row path.
+fn generated_rows(mut source: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan;
+    while let Plan::Project { input, .. } = source {
+        source = input;
+    }
+    matches!(source, Plan::FunctionScan { calls, .. }
+        if calls.iter().all(|c| c.body.is_none() && c.domains.iter().all(Option::is_none)))
 }
 
 /// Rows an INSERT … SELECT stages before it puts them in (`Staged`).
@@ -4647,7 +4671,6 @@ impl InsertNode {
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
             ctx.txn.borrow_mut().start_load(t.oid, types, virt);
         }
-        let sink_after = if select_bulk && plain && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
             plan,
             source,
@@ -4662,7 +4685,6 @@ impl InsertNode {
             copy_err: None,
             copy_load,
             sink,
-            sink_after,
             virtual_slot: false,
             queue_mark: None,
             retry: None,
@@ -4992,14 +5014,15 @@ impl InsertNode {
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
     fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
+        let InsertNode { plan, source, stored, plain_counts, sink, source_done, .. } = self;
         let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
+        let generated = generated_rows(&plan.source);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
-            if *sink == Some(false) && ctx.processed.get() >= *sink_after {
+            if *sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
                 si.flush(plan, &mut staged, plain_counts, ctx)?;
                 let mut txn = ctx.txn.borrow_mut();
                 *sink = txn.open_sink().then_some(true);
@@ -5012,20 +5035,32 @@ impl InsertNode {
                     if !si.stage(b, &mut staged)? {
                         return Ok(false);
                     }
-                    if staged.rows.len() >= STAGED_ROWS {
-                        si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    }
                 }
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
-                    si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    Self::plain_row(plan, plain_counts, None, r, ctx)?;
+                    if !generated || !si.stage_values(&r, &mut staged)? {
+                        si.flush(plan, &mut staged, plain_counts, ctx)?;
+                        Self::plain_row(plan, plain_counts, None, r, ctx)?;
+                    }
                 }
+            }
+            if staged.rows.len() >= STAGED_ROWS {
+                si.flush(plan, &mut staged, plain_counts, ctx)?;
             }
             ctx.processed.set(ctx.processed.get() + 1);
             Ok(true)
         };
-        let done = source.each_stored(&mut each, ctx);
+        let done = if generated {
+            // Keep the pending prefix even when evaluation of the next row fails.
+            // Its dead tuples and pg_stat counts must survive the statement error.
+            (|| loop {
+                ctx.check()?;
+                let Some(row) = source.next(ctx)? else { return Ok(Some(())) };
+                each(super::Stored::Row(row))?;
+            })()
+        } else {
+            source.each_stored(&mut each, ctx)
+        };
         drop(each);
         let flushed = si.flush(plan, &mut staged, plain_counts, ctx);
         *source_done = done?.is_some();
@@ -5479,7 +5514,7 @@ impl Node for InsertNode {
                 (None, Copied::Values(src)) => {
                     // (Its rows are stored as they go, final: the sink takes them once there
                     // are enough to be worth its room.)
-                    if self.sink == Some(false) && ctx.processed.get() >= self.sink_after {
+                    if self.sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
                         let mut txn = ctx.txn.borrow_mut();
                         self.sink = txn.open_sink().then_some(true);
                         if self.sink.is_some() {

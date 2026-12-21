@@ -877,7 +877,7 @@ impl Ddl<'_, '_> {
             }
             // (The xmins kept for the next VACUUM while nothing changes; not its heap's
             // numbers: a layout no measure has, so `unchanged_measure` doesn't take them.)
-            let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, from_load: false, layout: 0, rows, live: 0, xmin: xmins, may_toast: external };
+            let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, layout: 0, rows, live: 0, xmin: xmins, may_toast: external };
             db.unchanged.keep(&db.store, t.oid, m);
         }
         if main {
@@ -2476,7 +2476,7 @@ impl Ddl<'_, '_> {
             None => (None, estimated.or(kept_live.map(|k| k.0)).or(packed_live).unwrap_or_else(|| packer.pages())),
         };
         if whole {
-            let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, from_load: false, layout, rows, live, xmin: xmins, may_toast };
+            let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, layout, rows, live, xmin: xmins, may_toast };
             let db = &self.ctx.sess.db;
             db.unchanged.keep(&db.store, t.oid, m);
         }

@@ -387,8 +387,9 @@ impl PointReader {
         // (Its own, not in the buffers every point read moves and drops.)
         let mut sorted: Vec<Step> = Vec::with_capacity(keys.len());
         let mut f = 0;
-        // (The block the last key searched for went to.)
-        let mut last: Option<(usize, usize)> = None;
+        // A block is needed only once, even when some intervening keys
+        // were answered by newer sources. Record the first seek into it.
+        let mut files: Vec<(usize, usize, usize)> = Vec::with_capacity(keys.len());
         for (i, k) in keys.iter().enumerate() {
             let k = k.as_ref();
             let at = seek.len();
@@ -397,13 +398,13 @@ impl PointReader {
             let s = at..seek.len();
             let sk = &seek[s.clone()];
             if newer && let Some(hit) = newest_above_l1(view, k, sk, held, pos)? {
-                sorted.push(Step { i, seek: s, l1: L1::No, hit: Some(hit) });
+                sorted.push(Step { seek: s, source: Source::Resolved(Some(hit)) });
                 continue;
             }
-            let l1_at = if let Some((lf, lb)) = last.filter(|&(lf, lb)| l1[lf].block_holds(lb, sk)) {
-                L1::Block(lf, lb)
+            let source = if files.last().is_some_and(|&(f, b, _)| l1[f].block_holds(b, sk)) {
+                Source::Block(files.len() - 1)
             } else if held.get_mut(slot).is_some_and(|h| h.holding(sk).is_some()) {
-                L1::Held
+                Source::Held
             } else {
                 // (The walk's first two steps here, as a batch's sorted keys mostly take them;
                 // further on, a gallop.)
@@ -416,54 +417,31 @@ impl PointReader {
                 }
                 match l1.get(f) {
                     Some(sst) if k >= user_key(&sst.meta.first_key) => {
-                        let b = sst.find_block(sk);
+                        let b = sst.find_block_batched(sk);
                         if b < sst.block_count() {
-                            last = Some((f, b));
-                            L1::Block(f, b)
+                            files.push((f, b, i));
+                            Source::Block(files.len() - 1)
                         } else {
-                            L1::No
+                            Source::Resolved(None)
                         }
                     }
-                    _ => L1::No,
+                    _ => Source::Resolved(None),
                 }
             };
-            sorted.push(Step { i, seek: s, l1: l1_at, hit: None });
+            sorted.push(Step { seek: s, source });
         }
-        // The blocks, from the cache (or the file), their restarts asked for.
-        let mut blocks: Vec<(usize, usize, Arc<super::sst::Block>)> = Vec::new();
-        for st in sorted.iter() {
-            let L1::Block(f, b) = st.l1 else { continue };
-            if blocks.last().is_some_and(|l| (l.0, l.1) == (f, b)) {
-                continue;
-            }
+        // Keep the cache reads, restart searches and seeks in separate
+        // passes so each can prefetch the cache lines for the next.
+        let mut blocks = files.into_iter().map(|(f, b, first)| {
             let block = l1[f].block(b)?;
             block.prefetch_restarts();
-            blocks.push((f, b, block));
+            Ok(BatchBlock { first, start: 0, block })
+        }).collect::<Result<Vec<_>>>()?;
+        for b in &mut blocks {
+            b.start = if C && b.block.has_keys() { KEYS } else { b.block.plan_seek(&seek[sorted[b.first].seek.clone()]) };
         }
-        // Plan the first seek in each block and ask for its entries. Later keys
-        // in that block are sought on from the one before.
-        // (A column block with a key column: each of its keys found there, `KEYS`.)
-        let mut plan: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-        let (mut bi, mut prev, mut keyed) = (0, None, false);
-        for st in sorted.iter() {
-            let L1::Block(f, b) = st.l1 else { continue };
-            while (blocks[bi].0, blocks[bi].1) != (f, b) {
-                bi += 1;
-            }
-            if prev == Some(bi) {
-                plan.push((bi, if C && keyed { KEYS } else { usize::MAX }));
-                continue;
-            }
-            let block = &blocks[bi].2;
-            keyed = C && block.has_keys();
-            let start = if keyed { KEYS } else { block.plan_seek(&seek[st.seek.clone()]) };
-            plan.push((bi, start));
-            prev = Some(bi);
-        }
-        // The reads, in key order.
-        let (mut pi, mut pos_in) = (0, None);
-        // (The last block read and the seek key its search found it by: the reader holds it.)
-        let mut keep: Option<(usize, std::ops::Range<usize>)> = None;
+        // The reads, in key order. Hold the last block sought for the next batch.
+        let (mut pos_in, mut keep) = (None, None);
         // (Rows found in the batch's blocks, their values asked for and read after every seek:
         // a row's first byte was a miss of its own, one row after another.)
         let mut found: Vec<(usize, usize, (u32, u32))> = Vec::with_capacity(sorted.len());
@@ -472,34 +450,31 @@ impl PointReader {
         // (The block of the last key found in a key column and the row found: the next key in
         // that block is at or after it, `Block::key_seek_from`.)
         let mut last_col: Option<(usize, u32)> = None;
-        for st in sorted.iter() {
-            let key = keys[st.i].as_ref();
+        for (i, st) in sorted.iter().enumerate() {
+            let key = keys[i].as_ref();
             let sk = &seek[st.seek.clone()];
-            let (block, bpos) = match st.l1 {
-                L1::No => {
-                    if let Some((_, Some(v))) = st.hit.as_ref().and_then(|h| deleted_by_range(view, key, Some(h.clone()), ts)) {
-                        out[st.i] = Some(owned(view, key, v, resolve, ts)?);
+            let (block, bpos) = match st.source {
+                Source::Resolved(ref hit) => {
+                    if let Some((_, Some(v))) = hit.as_ref().and_then(|h| deleted_by_range(view, key, Some(h.clone()), ts)) {
+                        out[i] = Some(owned(view, key, v, resolve, ts)?);
                     }
                     continue;
                 }
-                L1::Held => {
+                Source::Held => {
                     let (block, hpos) = held[slot].holding(sk).expect("a held block");
                     block.seek_on(sk, hpos);
                     (block, hpos)
                 }
-                L1::Block(..) => {
-                    let (b, start) = plan[pi];
-                    pi += 1;
-                    let block = &*blocks[b].2;
+                Source::Block(b) => {
+                    let BatchBlock { first, start, ref block } = blocks[b];
+                    let block = &**block;
                     match start {
-                        usize::MAX if pos_in == Some(b) => block.seek_on(sk, pos),
-                        usize::MAX => block.seek(sk, pos),
                         KEYS if C => match block.key_seek_from(sk, last_col.filter(|l| l.0 == b).map_or(0, |l| l.1 as usize)) {
                             Some((row, same, vts)) => {
                                 pos_in = None;
                                 last_col = Some((b, row));
                                 if same && (view.rdels.is_empty() || view.rdels.covering(key, vts, ts).is_none()) {
-                                    colrows.push((st.i, b, row));
+                                    colrows.push((i, b, row));
                                 }
                                 continue;
                             }
@@ -507,9 +482,19 @@ impl PointReader {
                                 block.seek(sk, pos);
                             }
                         },
-                        i => {
-                            block.seek_planned(i, sk, pos);
-                            keep = Some((b, st.seek.clone()));
+                        _ if i != first && pos_in == Some(b) => block.seek_on(sk, pos),
+                        _ if i != first => block.seek(sk, pos),
+                        _ => {
+                            keep = Some(b);
+                            // A checked prediction already matched the visible key.
+                            if block.seek_planned(start, sk, pos)
+                                && view.rdels.is_empty()
+                                && let Some(span) = block.value_span(pos)
+                            {
+                                found.push((i, b, span));
+                                pos_in = Some(b);
+                                continue;
+                            }
                         }
                     }
                     pos_in = Some(b);
@@ -521,7 +506,7 @@ impl PointReader {
                 // reads it.)
                 pos_in = None;
                 if let Some((_, Some(v))) = deleted_by_range(view, key, file_get(l1, false, None, key, sk, pos)?, ts) {
-                    out[st.i] = Some(owned(view, key, v, resolve, ts)?);
+                    out[i] = Some(owned(view, key, v, resolve, ts)?);
                 }
                 continue;
             }
@@ -533,21 +518,21 @@ impl PointReader {
             if !view.rdels.is_empty() && view.rdels.covering(key, vts, ts).is_some() {
                 continue;
             }
-            if let L1::Block(..) = st.l1
+            if let Source::Block(b) = st.source
                 && let Some(span) = block.value_span(bpos)
             {
-                found.push((st.i, plan[pi - 1].0, span));
+                found.push((i, b, span));
                 continue;
             }
             if block.is_cols() {
                 // (A column block's row (never stored out of line): made after the seeks; the
                 // held block's now.)
-                match st.l1 {
-                    L1::Block(..) => colrows.push((st.i, plan[pi - 1].0, bpos.index() as u32)),
+                match st.source {
+                    Source::Block(b) => colrows.push((i, b, bpos.index() as u32)),
                     _ => {
                         let mut v = Vec::new();
                         block.row_into(bpos.index() as u32, cols, &mut v);
-                        out[st.i] = Some(Bytes::from(v));
+                        out[i] = Some(Bytes::from(v));
                     }
                 }
                 continue;
@@ -556,9 +541,9 @@ impl PointReader {
                 None => {}
                 Some(v) if resolve && super::toast::has_external(v) => {
                     let v = block.value_plain(bpos).expect("a value");
-                    out[st.i] = Some(super::toast::resolve(view, key, v, ts)?);
+                    out[i] = Some(super::toast::resolve(view, key, v, ts)?);
                 }
-                Some(_) => out[st.i] = block.value_plain(bpos),
+                Some(_) => out[i] = block.value_plain(bpos),
             }
         }
         if !colrows.is_empty() {
@@ -570,7 +555,7 @@ impl PointReader {
             }
         }
         for (i, b, span) in found {
-            let block = &*blocks[b].2;
+            let block = &*blocks[b].block;
             out[i] = Some(match resolve && super::toast::has_external(block.span_ref(span)) {
                 true => super::toast::resolve(view, keys[i].as_ref(), block.span(span), ts)?,
                 false => block.span(span),
@@ -578,11 +563,12 @@ impl PointReader {
         }
         // (Held for the reader's next reads: a nested loop's next outer row's keys are often
         // in it.)
-        if let Some((b, s)) = keep
+        if let Some(b) = keep
             && pos_in == Some(b)
             && let Some(h) = held.get_mut(slot)
         {
-            h.keep(blocks[b].2.clone(), &seek[s], pos);
+            let last = &blocks[b];
+            h.keep(last.block.clone(), &seek[sorted[last.first].seek.clone()], pos);
         }
         Ok(out)
     }
@@ -597,11 +583,11 @@ thread_local! {
 /// `get_sorted_found`'s rows of column blocks (key place, block, row), unmade, into `FOUND`.
 #[cold]
 #[inline(never)]
-fn found_cols(colrows: &[(usize, usize, u32)], blocks: &[(usize, usize, Arc<super::sst::Block>)]) {
+fn found_cols(colrows: &[(usize, usize, u32)], blocks: &[BatchBlock]) {
     FOUND.with(|f| {
         if let Some(fo) = f.borrow_mut().as_mut() {
             for &(i, b, row) in colrows {
-                fo[i] = Some(Found::Col(blocks[b].2.clone(), row));
+                fo[i] = Some(Found::Col(blocks[b].block.clone(), row));
             }
         }
     });
@@ -611,12 +597,12 @@ fn found_cols(colrows: &[(usize, usize, u32)], blocks: &[(usize, usize, Arc<supe
 /// block's run at a time, each a slice of it in its key's place.
 #[cold]
 #[inline(never)]
-fn make_col_rows(colrows: &[(usize, usize, u32)], blocks: &[(usize, usize, Arc<super::sst::Block>)], cols: Option<&[bool]>, out: &mut [Option<Bytes>]) {
+fn make_col_rows(colrows: &[(usize, usize, u32)], blocks: &[BatchBlock], cols: Option<&[bool]>, out: &mut [Option<Bytes>]) {
     let (mut buf, mut ends, mut rows) = (Vec::new(), Vec::with_capacity(colrows.len()), Vec::new());
     for run in colrows.chunk_by(|a, b| a.1 == b.1) {
         rows.clear();
         rows.extend(run.iter().map(|r| r.2));
-        blocks[run[0].1].2.rows_into(&rows, cols, &mut buf, &mut ends);
+        blocks[run[0].1].block.rows_into(&rows, cols, &mut buf, &mut ends);
     }
     let all = Bytes::from(buf);
     let mut s = 0;
@@ -673,21 +659,26 @@ fn l1_find_col(ssts: &[Arc<SstReader>], mut held: Option<&mut Held>, key: &[u8],
 /// `get_sorted_cols`' plan for a key in a column block with a key column (`Block::key_seek`).
 const KEYS: usize = usize::MAX - 1;
 
-/// A key of `PointReader::get_sorted`: its place in the keys, its seek key's bytes,
-/// where in L1 it is, or the version a source newer than L1 holds.
-struct Step {
-    i: usize,
-    seek: std::ops::Range<usize>,
-    l1: L1,
-    hit: Option<Version>,
+/// The first key in a block and the entry planned for its seek. Later
+/// keys in the same block can seek on from the previous position.
+struct BatchBlock {
+    first: usize,
+    start: usize,
+    block: Arc<super::sst::Block>,
 }
 
-/// Where in L1 a key of `PointReader::get_sorted` is: in no file, in the block the
-/// reader holds, or in a file's block.
-enum L1 {
-    No,
+/// One per input key, in order.
+struct Step {
+    seek: std::ops::Range<usize>,
+    source: Source,
+}
+
+enum Source {
+    /// A newer version, or no file containing the key.
+    Resolved(Option<Version>),
     Held,
-    Block(usize, usize),
+    /// Index in the batch's list of blocks.
+    Block(usize),
 }
 
 /// A row read owned under `key`, its out-of-line values put back when `resolve`.

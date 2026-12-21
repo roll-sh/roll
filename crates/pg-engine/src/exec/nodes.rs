@@ -4142,6 +4142,7 @@ impl Node for FunctionScanNode {
                 }
             }
         }
+        let single = self.iters.len() == 1 && !self.ordinality;
         let mut any = false;
         let mut row = Vec::new();
         for (((it, n), one), doms) in self.iters.iter_mut().zip(&self.ncols).zip(&self.one_field).zip(&self.domains) {
@@ -4150,6 +4151,9 @@ impl Node for FunctionScanNode {
                     any = true;
                     let r = srf_columns(r?, *n, *one);
                     check_domains(&r, doms, ctx)?;
+                    if single {
+                        return Ok(Some(r));
+                    }
                     row.extend(r);
                 }
                 None => {

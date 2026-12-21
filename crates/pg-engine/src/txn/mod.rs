@@ -2898,7 +2898,7 @@ impl TxnState {
     }
 
     /// At the commit of a transaction that spilled: the buffer's writes in tables and indexes
-    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to linkable runs of
+    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to a linkable run of
     /// their own, so the runs of a load into a table with indexes link (the buffer's last
     /// entries are in every run's index range) and these aren't merged into the commit's
     /// file either. (Journal places mean nothing past the commit.)
@@ -2918,7 +2918,7 @@ impl TxnState {
             }
         }
         self.writes = rest.into_iter().collect();
-        runs.write_fresh_buffer(linkable)
+        runs.write(&mut linkable.into_iter(), true)
     }
 
     /// The sink's writes go in (`open_sink`): sorted, as linkable runs of the spilled writes

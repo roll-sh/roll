@@ -607,6 +607,41 @@ fn integer_key_builds_read_stored_rows() {
     });
 }
 
+/// Generated rows can cross the model limit or fall back between batches. A
+/// reordered target always takes the ordinary insertion path as a reference.
+#[test]
+fn generated_heap_runs() {
+    use pg_engine::exec::dml::stored_inserts;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE gen (i int, q int NOT NULL, v numeric(8,2), s text) WITH (fillfactor=75, autovacuum_enabled=off);
+            CREATE TABLE slow (LIKE gen INCLUDING ALL) WITH (fillfactor=75, autovacuum_enabled=off)");
+        let tail = "CASE WHEN i % 11 <> 0 THEN i / 8.0 END, CASE WHEN i = 29 THEN repeat('x', 500) ELSE 'ok' END FROM generate_series(-400, 400) i";
+        let before = stored_inserts();
+        run(&mut s, &format!("INSERT INTO gen SELECT i, i / 3, {tail}"));
+        assert_eq!(stored_inserts() - before, 800);
+        run(&mut s, &format!("INSERT INTO slow(q,i,v,s) SELECT i / 3, i, {tail}"));
+        let read = |s: &mut Session, t| rows(s, &format!("SELECT ctid, i, q, v, s FROM {t} ORDER BY i"));
+        assert_eq!(read(&mut s, "gen"), read(&mut s, "slow"));
+        assert_eq!(rows(&mut s, "SELECT q FROM gen WHERE i = -4"), ["[Int4(-1)]"]);
+        for (expr, code) in [("1 / (i - 277)", "22012"), ("CASE WHEN i <> 277 THEN i END", "23502")] {
+            for sql in [format!("INSERT INTO gen SELECT i, {expr}, NULL, ''"),
+                        format!("INSERT INTO slow(q,i,v,s) SELECT {expr}, i, NULL, ''")] {
+                let err = s.query(&format!("{sql} FROM generate_series(1, 300) i")).unwrap_err();
+                assert_eq!(err.code, code);
+            }
+            run(&mut s, "SELECT pg_stat_force_next_flush()");
+            assert_eq!(rows(&mut s, "SELECT pg_relation_size('gen') = pg_relation_size('slow'),
+                (SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'gen') =
+                (SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'slow')"), ["[Bool(true), Bool(true)]"]);
+        }
+        let err = s.query("SELECT i / (-1) FROM generate_series('-9223372036854775808'::bigint, '-9223372036854775807'::bigint) i").unwrap_err();
+        assert_eq!(err.code, "22003");
+    });
+}
+
 /// Compare generated numeric values with the numeric_out / float8in path,
 /// including display zeros and values past exact binary64 operands.
 #[test]
@@ -1716,7 +1751,7 @@ fn hash_gin_brin_sizes_past_the_model() {
 /// added) go in decoded, and a NULL for a NOT NULL column fails as it does.
 #[test]
 fn insert_select_from_stored_rows() {
-    use pg_engine::exec::dml::STORED_INSERTS;
+    use pg_engine::exec::dml::stored_inserts;
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
     with_max_versions(500, || {
@@ -1735,9 +1770,9 @@ CREATE TABLE dst2 (LIKE src);
 CREATE TABLE dnn (LIKE src);
 ALTER TABLE dnn ALTER COLUMN a SET NOT NULL",
         );
-        let before = STORED_INSERTS.load(Ordering::Relaxed);
+        let before = stored_inserts();
         run(&mut s, "BEGIN;\nINSERT INTO dst SELECT * FROM src");
-        let copied = STORED_INSERTS.load(Ordering::Relaxed) - before;
+        let copied = stored_inserts() - before;
         assert!(copied > 2900 && copied < 3000, "{copied} rows copied as stored");
         assert_eq!(rows(&mut s, "SELECT n_tup_ins FROM pg_stat_xact_user_tables WHERE relname = 'dst'"), ["[Int8(3000)]"]);
         run(&mut s, "COMMIT;\nINSERT INTO dst2 SELECT * FROM src WHERE id > 0");
@@ -2218,67 +2253,6 @@ fn create_table_as_streams_its_rows() {
         run(&mut s, "CREATE TABLE f AS SELECT * FROM src1500");
         assert_eq!(rows(&mut s, "SELECT pg_relation_size('f') = pg_relation_size('m1500'), count(*) FROM f"), ["[Bool(true), Int8(1500)]"]);
     });
-}
-
-/// A whole-table reload followed by statistics and a primary key build.
-/// Maintenance leaves cold blocks for the first query to cache.
-#[test]
-fn reload_maintenance_keeps_the_heap_out_of_cache() {
-    use pg_engine::storage::{keys, take_reads};
-    let dir = tempfile::tempdir().unwrap();
-    let eng = open(dir.path());
-    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    run(&mut s, "CREATE TABLE r (id int NOT NULL, pad text) WITH (autovacuum_enabled = off);
-        BEGIN;
-        TRUNCATE r;
-        INSERT INTO r SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i;
-        COMMIT;
-        VACUUM ANALYZE r;
-        ALTER TABLE r ADD PRIMARY KEY (id)");
-    let oid = table_oid(&mut s, "r");
-    let store = &s.state.db.store;
-    let start = keys::index_prefix(oid, 0);
-    let read = || {
-        take_reads();
-        let scan = store.scan(&start, &keys::prefix_end(&start), store.visible_ts());
-        for row in scan { row.unwrap(); }
-        take_reads().iter().any(|&(t, ix, _, _)| t == oid && ix == 0)
-    };
-    assert!(read(), "cold after maintenance");
-    assert!(!read(), "cached after the first scan");
-    assert_eq!(rows(&mut s, "SELECT length(pad) FROM r WHERE id = 10000"), ["[Int4(100)]"]);
-}
-
-/// A generated load and small inserts in both neighbouring tables in one transaction.
-/// The rows and primary index are each linked whole, with no overlapping buffer file
-/// to make compaction rewrite them. A cursor sees the pre-load snapshot.
-#[test]
-fn generated_load_between_small_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let eng = with_txn_spill_bytes(8 << 20, || open(dir.path()));
-    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    run(&mut s, "CREATE TABLE a (n int);\nCREATE TABLE b (n int PRIMARY KEY, pad text);\nCREATE TABLE c (n int)");
-    let store = s.state.db.store.clone();
-    store.flush_memtables().unwrap();
-    store.compact().unwrap();
-    run(&mut s, "BEGIN;\nINSERT INTO a VALUES (1);\nINSERT INTO c VALUES (3);\nDECLARE old_b CURSOR FOR SELECT count(*) FROM b");
-    run(&mut s, "INSERT INTO b SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i");
-    assert_eq!(rows(&mut s, "FETCH old_b"), ["[Int8(0)]"]);
-    assert_eq!(rows(&mut s, "SELECT sum(n) FROM b"), ["[Int8(72006000)]"]);
-    run(&mut s, "COMMIT");
-    store.flush_all().unwrap();
-    store.place_linked().unwrap();
-    store.compact().unwrap();
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir().join("MANIFEST")).unwrap()).unwrap();
-    let linked = manifest["l1"].as_array().unwrap().iter().filter(|f| f["entries"] == 12000 && f["commit_ts"].is_number()).count();
-    assert_eq!(linked, 2, "{manifest}");
-    drop(store);
-    drop(s);
-    eng.shutdown();
-    let eng = open(dir.path());
-    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    assert_eq!(rows(&mut s, "SELECT a.n, b.n, c.n FROM a, b, c WHERE b.n = 12000"), ["[Int4(1), Int4(12000), Int4(3)]"]);
-    assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
 }
 
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
