@@ -6457,17 +6457,26 @@ fn rewritten_estimated(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> R
 }
 
 /// A table's models, taken out while its rows are re-keyed in place.
+#[derive(Default)]
 pub struct Detached {
     heap: Option<Heap>,
     btrees: Vec<(u32, Btree)>,
     toast: Option<Toast>,
 }
 
-impl Detached {
-    /// Only a modelled heap uses the old-to-new key map in `reattach`.
-    pub(crate) fn needs_rekey(&self) -> bool {
-        self.heap.is_some()
-    }
+/// Only a modelled heap uses the old-to-new key map in `reattach`.
+pub(crate) fn needs_rekey(t: &Table, db: &Database) -> bool {
+    db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid)
+}
+
+/// Move the old models only after the new rows have passed validation.
+/// The old layout must survive errors because only the deletion markers roll back.
+pub(crate) fn rekey_rewrite(old: &Table, new: &Table, keys: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) {
+    let db = &ctx.sess.db;
+    let saved = keys.map(|_| detach(old, db)).unwrap_or_default();
+    truncated(old, db);
+    indexes_emptied(old, ctx);
+    reattach(new, saved, keys.unwrap_or_default(), db);
 }
 
 /// Take a table's models out (its rows are about to be stored under new keys).

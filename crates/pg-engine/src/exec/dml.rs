@@ -7453,6 +7453,15 @@ pub(super) fn with_old_new(
 
 /// TRUNCATE: delete every row and index entry of a table.
 pub fn truncate(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
+    truncate_rows(t, ctx)?;
+    super::sizing::truncated(t, &ctx.sess.db);
+    super::sizing::indexes_emptied(t, ctx);
+    Ok(())
+}
+
+/// Delete the stored rows and entries. ALTER defers resetting the heap
+/// layout until all row conversions and index keys have succeeded.
+pub(crate) fn truncate_rows(t: &Table, ctx: &ExecCtx) -> Result<()> {
     // (Rows, index entries and out-of-line values.)
     let start = crate::storage::keys::index_prefix(t.oid, 0);
     let end = super::toast::table_end(t.oid);
@@ -7463,7 +7472,5 @@ pub fn truncate(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
     ctx.txn.borrow_mut().delete_range(a, b)?;
     // (Its indexes' cached entries go with their records: `index_am::evict`.)
     crate::ext::index_am::evict(ctx.sess.db.instance, &crate::storage::keys::index_prefix(t.oid, 0)[..4]);
-    super::sizing::truncated(t, &ctx.sess.db);
-    super::sizing::indexes_emptied(t, ctx);
     Ok(())
 }

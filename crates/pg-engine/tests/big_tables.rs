@@ -225,6 +225,31 @@ fn rewrite_past_the_model_measured_from_its_rows() {
     });
 }
 
+/// An error late in USING must leave the old heap in place. Beyond the
+/// model some rows have their ctid only in the estimate.
+#[test]
+fn failed_alter_preserves_tuple_ids() {
+    for (limit, lock) in [(10, false), (10, true), (1000, true)] {
+        with_max_versions(limit, || {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
+                INSERT INTO t SELECT i, i FROM generate_series(1, 100) i;
+                CREATE UNIQUE INDEX t_i ON t (id)");
+            if lock {
+                run(&mut s, "SELECT * FROM t WHERE id = 12 FOR UPDATE");
+            }
+            let select = "SELECT ctid, xmin, xmax, v FROM t WHERE id = 12";
+            let before = rows(&mut s, select);
+            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id = 12"), ["[Tid(0, 12)]"]);
+            let e = s.query("ALTER TABLE t ALTER COLUMN v TYPE bigint USING 1 / (v - 90)").unwrap_err();
+            assert_eq!(e.code, "22012");
+            assert_eq!(rows(&mut s, select), before, "limit {limit}");
+        });
+    }
+}
+
 /// A partial expression index skips rows between full entries. Check the row
 /// each entry points to after a volatile default and a type conversion, and
 /// that a failed conversion leaves the rebuilt indexes usable.
