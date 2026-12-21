@@ -46874,6 +46874,15 @@ Before this change the fresh write path used about 5.7 / 5.5 G on TYPE / ADD,
 including 2.2 / 2.1 G compressing rows and new entries (sampled, approximate).
 Keep fresh keys and compression. Next reuse placement work in the final measure.
 
+**Keep tuple IDs when ALTER conversion fails** (cand/a364-8, 2026-12-21).
+Defer replacing the heap model or estimate until every row and index key
+has converted successfully. Range deletions remain in the transaction and
+roll back on error. TRUNCATE still resets the layout immediately.
+On 63a40615ae, division by zero in USING at row 90 changed row 12's ctid
+from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
+checks ctid, xmin, xmax and value on estimated and modelled heaps.
+This addresses failures during conversion. No performance claim.
+
 **ALTER reuses heap sizing and writes sorted index runs** (cand/a364-5, 2026-12-21).
 For a heap known to exceed the model limit, compute each tuple length once for
 compression, placement and the live page count. Measure plain btrees from column
