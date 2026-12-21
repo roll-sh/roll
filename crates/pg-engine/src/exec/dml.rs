@@ -7665,19 +7665,19 @@ pub(crate) fn delete_table_entries(t: &Table, ctx: &ExecCtx) -> Result<()> {
     use crate::storage::keys::{index_prefix, prefix_end};
     let cat = ctx.catalog();
     let mut txn = ctx.txn.borrow_mut();
-    let start = index_prefix(t.oid, 0);
+    let mut start = index_prefix(t.oid, 0);
     let end = index_prefix(t.oid, 1);
     // Older engines emitted a whole-table marker at the heap's start.
     // Recovery keeps only the newest marker per start. Until the wider
     // one is retired, don't narrow it and expose previously deleted keys.
     let marker = crate::storage::rdel::marker_key(&start);
     if txn.get_latest_raw(&marker)?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {
-        for entry in txn.scan_latest(&start, &end).raw() {
-            txn.delete(entry?.0)?;
-        }
-    } else {
-        txn.delete_range(start, end)?;
+        // Every heap key has a row id or primary key past the prefix.
+        // Its first possible suffix gives the heap its own marker without
+        // point deletes conflicting with rows newer than our snapshot.
+        start.push(0);
     }
+    txn.delete_range(start, end)?;
     txn.delete_range(crate::storage::toast::prefix(t.oid), super::toast::table_end(t.oid))?;
     for oid in t.indexes.iter().chain(&t.pkey_index) {
         if let Some(ix) = cat.index(*oid)

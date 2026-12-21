@@ -54,16 +54,24 @@ impl Ddl<'_, '_> {
         if self.cat.access_methods.is_empty() {
             return Vec::new();
         }
-        self.cat
-            .indexes
-            .values()
-            .filter(|ix| crate::ext::index_am::is_native(&self.cat, &ix.method))
-            .map(|ix| (ix.oid, (ix.id, self.cat.relfilenode(ix.oid).unwrap_or(ix.oid))))
-            .collect()
+        self.cat.indexes.values().filter_map(|ix| self.native_file(ix)).collect()
+    }
+
+    fn native_file(&self, ix: &Index) -> Option<(u32, (u32, u32))> {
+        crate::ext::index_am::is_native(&self.cat, &ix.method)
+            .then(|| (ix.oid, (ix.id, self.cat.relfilenode(ix.oid).unwrap_or(ix.oid))))
+    }
+
+    /// Old native files to retire after CLUSTER or REFRESH assigns new ones.
+    pub(super) fn native_files(&self, t: &Table) -> Vec<(u32, (u32, u32))> {
+        if self.cat.access_methods.is_empty() {
+            return Vec::new();
+        }
+        t.indexes.iter().filter_map(|oid| self.native_file(self.cat.indexes.get(oid)?)).collect()
     }
 
     /// After a statement: the indexes of native methods it gave new storage (TRUNCATE, a
-    /// table rewrite, VACUUM FULL, CLUSTER) are built again there, as
+    /// table rewrite, VACUUM FULL) are built again there, as
     /// PostgreSQL rebuilds an index in its new relfilenode.
     pub(super) fn rebuild_renewed_am_indexes(&mut self, before: &[(u32, (u32, u32))]) -> Result<()> {
         if before.is_empty() {
@@ -103,7 +111,9 @@ impl Ddl<'_, '_> {
         let start = index_prefix(t.oid, old.0);
         let end = if old.0 == index.id {
             let node = self.cat.relfilenode(ix).unwrap_or(ix);
-            debug_assert!(node > old.1);
+            if node <= old.1 {
+                return Err(crate::error::internal("native index replacement file number did not advance"));
+            }
             let mut end = start.clone();
             end.extend_from_slice(&node.to_be_bytes());
             end

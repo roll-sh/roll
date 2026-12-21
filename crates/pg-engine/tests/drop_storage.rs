@@ -131,11 +131,72 @@ fn truncate_preserves_older_table_marker() {
         let marker = marker_key(&index_prefix(oid, 0));
         let end = pg_engine::exec::toast::table_end(oid);
         store.commit(vec![(marker, Some(end.into()))], |_| Ok(())).unwrap();
-        s.query("INSERT INTO t VALUES (2); TRUNCATE t; INSERT INTO t VALUES (3)").unwrap();
+        s.query("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t").unwrap();
+        let mut writer = pg_engine::session::Session::new(pg_engine::session::state::SessionState::new(
+            s.state.db.clone(), s.state.cluster.clone(), "postgres", 4243,
+        ));
+        writer.query("INSERT INTO t VALUES (2)").unwrap();
+        s.query("TRUNCATE t; INSERT INTO t VALUES (3); COMMIT").unwrap();
         retired
     };
     let store = open_store(dir.path());
     let mut s = engine_session(store.clone(), "d");
     assert_eq!(one(&mut s, "SELECT i FROM t"), "[[Int4(3)]]");
     assert!(store.get(&retired, store.visible_ts()).unwrap().is_none());
+}
+
+/// Native builds write outside the transaction. An aborted heap swap must
+/// leave the previous index pointing at its original heap keys.
+#[test]
+fn native_indexes_follow_heap_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "d");
+    s.query("CREATE EXTENSION vector;
+             CREATE TABLE t(i int PRIMARY KEY, h vector(3), v vector(3));
+             INSERT INTO t SELECT i, ('['||i||',1,1]')::vector, ('['||i||',1,1]')::vector
+                 FROM generate_series(400,1,-1) i;
+             CREATE INDEX hh ON t USING hnsw(h vector_l2_ops);
+             CREATE INDEX vv ON t USING ivfflat(v vector_l2_ops) WITH (lists=4)").unwrap();
+    for sql in ["BEGIN; CLUSTER t USING t_pkey; ROLLBACK", "CLUSTER t USING t_pkey", "VACUUM FULL t"] {
+        s.query(sql).unwrap();
+        pg_engine::ext::index_am::evict(s.state.db.instance, &[]);
+        for reopen in [false, true] {
+            if reopen {
+                drop(s);
+                s = engine_session(open_store(dir.path()), "d");
+            }
+            s.query("SET enable_seqscan=off; SET ivfflat.probes=4").unwrap();
+            for (col, ix) in [("h", "hh"), ("v", "vv")] {
+                let q = format!("SELECT i FROM t ORDER BY {col} <-> '[7,1,1]' LIMIT 1");
+                assert!(one(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).contains(ix));
+                assert_eq!(one(&mut s, &q), "[[Int4(7)]]", "{sql}, {ix}, reopen {reopen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn refresh_keeps_the_previous_native_index_until_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "d");
+    s.query("CREATE EXTENSION vector;
+             CREATE TABLE t(i int, v vector(3));
+             INSERT INTO t SELECT i, ('['||i||',1,1]')::vector FROM generate_series(1,100) i;
+             CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
+             CREATE INDEX mv_h ON mv USING hnsw(v vector_l2_ops);
+             INSERT INTO t VALUES (101,'[101,1,1]')").unwrap();
+    for (end, expected) in [("ROLLBACK", 100), ("COMMIT", 101)] {
+        s.query(&format!("BEGIN; REFRESH MATERIALIZED VIEW mv; {end}")).unwrap();
+        pg_engine::ext::index_am::evict(s.state.db.instance, &[]);
+        for reopen in [false, true] {
+            if reopen {
+                drop(s);
+                s = engine_session(open_store(dir.path()), "d");
+            }
+            s.query("SET enable_seqscan=off").unwrap();
+            let q = "SELECT i FROM mv ORDER BY v <-> '[101,1,1]' LIMIT 1";
+            assert!(one(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).contains("mv_h"));
+            assert_eq!(one(&mut s, q), format!("[[Int4({expected})]]"), "{end}, reopen {reopen}");
+        }
+    }
 }

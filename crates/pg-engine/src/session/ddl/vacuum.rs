@@ -1636,6 +1636,11 @@ impl Ddl<'_, '_> {
             };
             measured = given.as_ref().map(|g| RowMeasure::new(g.rows.len(), g.live, Vec::new()));
             for b in &bixs {
+                // Native builds clear their file outside the transaction.
+                // Wait for the heap swap to assign a replacement file.
+                if crate::ext::index_am::is_native(&self.cat, &b.index.method) {
+                    continue;
+                }
                 let built = self.build_index_from(t, &b.index, given.as_ref())?;
                 match (&mut measured, built) {
                     (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
@@ -1649,7 +1654,11 @@ impl Ddl<'_, '_> {
             let items = self.cluster_items(t, bix, sort, both)?;
             order = Some(items.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
         }
+        let native = self.native_files(t);
         let n = self.measure_rewritten_laid(t, order.as_deref(), laid, measured)?;
+        for (oid, old) in native {
+            self.rebuild_am_index(oid, old)?;
+        }
         if let Some((pages, dead, began)) = before {
             self.send_rewrite_end(t, pages, dead, n, &began);
         }

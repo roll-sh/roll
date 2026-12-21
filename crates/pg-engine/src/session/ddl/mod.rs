@@ -169,9 +169,12 @@ pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
         apply_rewrite_views(ctx, None)?;
     }
     let mut d = Ddl::new(ctx, sql);
-    // REINDEX must rebuild each native index before the per-table
-    // transaction commits, so it handles its file changes itself.
-    let am_before = if matches!(node, NodeEnum::ReindexStmt(_)) { Vec::new() } else { d.am_index_storage() };
+    // REINDEX rebuilds before its per-table commit. CLUSTER and REFRESH
+    // rebuild in the relation owner's context, before leaving the command.
+    let am_before = match node {
+        NodeEnum::ReindexStmt(_) | NodeEnum::ClusterStmt(_) | NodeEnum::RefreshMatViewStmt(_) => Vec::new(),
+        _ => d.am_index_storage(),
+    };
     let latest = LatestReads::begin(ctx, node);
     let tag = d.run(node).and_then(|t| d.rebuild_renewed_am_indexes(&am_before).map(|_| t));
     drop(latest);
