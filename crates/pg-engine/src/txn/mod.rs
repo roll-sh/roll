@@ -1098,6 +1098,15 @@ impl std::ops::DerefMut for Txn {
     }
 }
 
+#[derive(Default)]
+struct StorageChanges {
+    /// Each enclosing replacement still needs cleanup on an outer abort.
+    depths: smallvec::SmallVec<[usize; 1]>,
+    /// rd_newRelfilelocatorSubid names the last depth until that change
+    /// aborts. PostgreSQL then clears it even if an older depth survives.
+    newest_valid: bool,
+}
+
 pub struct TxnState {
     /// Lock owner id (every transaction has one).
     pub id: u64,
@@ -1234,10 +1243,8 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
-    /// Subtransaction depths that gave each relation new storage (TRUNCATE,
-    /// rewrite). On ROLLBACK TO, an outer replacement still needs cleanup
-    /// if its transaction later aborts.
-    new_storage: HashMap<u32, smallvec::SmallVec<[usize; 1]>>,
+    /// Storage replacements (TRUNCATE, rewrite) by relation.
+    new_storage: HashMap<u32, StorageChanges>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
@@ -4987,7 +4994,8 @@ impl TxnState {
         for d in self.lo_descs.iter_mut().flatten() {
             d.subid = d.subid.min(i);
         }
-        for depths in self.new_storage.values_mut() {
+        for changes in self.new_storage.values_mut() {
+            let depths = &mut changes.depths;
             if depths.last().is_some_and(|&d| d > i) {
                 depths.retain(|d| *d < i);
                 depths.push(i);
@@ -5008,16 +5016,17 @@ impl TxnState {
     /// Relation `rel` got new storage (a new relfilenode) in the current subtransaction.
     pub fn mark_new_storage(&mut self, rel: u32) {
         let depth = self.savepoints.len();
-        let depths = self.new_storage.entry(rel).or_default();
-        if depths.last() != Some(&depth) {
-            depths.push(depth);
+        let changes = self.new_storage.entry(rel).or_default();
+        if changes.depths.last() != Some(&depth) {
+            changes.depths.push(depth);
         }
+        changes.newest_valid = true;
     }
 
     /// Whether `rel` was created, or given new storage, in the current subtransaction
     /// (rd_createSubid / rd_newRelfilelocatorSubid), so TRUNCATE can empty it in place.
     pub fn storage_new_here(&self, rel: u32) -> bool {
-        if self.new_storage.get(&rel).and_then(|d| d.last()) == Some(&self.savepoints.len()) {
+        if self.new_storage.get(&rel).is_some_and(|s| s.newest_valid && s.depths.last() == Some(&self.savepoints.len())) {
             return true;
         }
         let base = match self.savepoints.last() {
@@ -5435,16 +5444,17 @@ impl TxnState {
     }
 
     /// Undo storage replacements at and below the aborted nesting level
-    /// before releasing the table locks. Keep each parent's marker so an
+    /// before releasing the table locks. Keep each parent's depth so an
     /// eventual outer abort also discards its replacement heap.
     fn rollback_rewrites(&mut self, depth: usize, keep: usize) {
         crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, keep, false);
-        self.new_storage.retain(|&rel, depths| {
-            if depths.last().is_some_and(|&d| d >= depth) {
-                depths.retain(|d| *d < depth);
+        self.new_storage.retain(|&rel, changes| {
+            if changes.depths.last().is_some_and(|&d| d >= depth) {
+                changes.depths.retain(|d| *d < depth);
+                changes.newest_valid = false;
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
             }
-            !depths.is_empty()
+            !changes.depths.is_empty()
         });
     }
 

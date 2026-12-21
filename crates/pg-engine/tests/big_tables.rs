@@ -358,6 +358,49 @@ fn rollback_alter_modelled_savepoint() {
     assert_eq!(rows(&mut s, scan), before);
 }
 
+/// Aborting the most recent TRUNCATE clears COPY FREEZE eligibility, even
+/// when the parent truncated the table too. Releasing a truncation promotes
+/// it, and aborting an unrelated savepoint leaves it alone.
+#[test]
+fn copy_freeze_after_nested_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let copy = "COPY t FROM STDIN (FREEZE)";
+    let nested = "BEGIN;
+        TRUNCATE t;
+        SAVEPOINT s;
+        TRUNCATE t;
+        ROLLBACK TO s;
+        RELEASE s";
+    run(&mut s, "CREATE TABLE t (i int)");
+    run(&mut s, nested);
+    let err = s.query_copy(copy, b"1\n").unwrap_err();
+    assert_eq!(err.code, "55000");
+    assert_eq!(err.message, "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction");
+    run(&mut s, "ROLLBACK;
+        BEGIN;
+        SAVEPOINT s;
+        TRUNCATE t;
+        RELEASE s;
+        SAVEPOINT u;
+        ROLLBACK TO u;
+        RELEASE u");
+    s.query_copy(copy, b"2\n").unwrap();
+    run(&mut s, "COMMIT");
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), ["[Int4(2)]"]);
+
+    // Replacing storage again at the original depth sets the marker anew.
+    run(&mut s, nested);
+    let file = "SELECT pg_relation_filenode('t')";
+    let before = rows(&mut s, file);
+    run(&mut s, "TRUNCATE t");
+    assert_ne!(rows(&mut s, file), before);
+    s.query_copy(copy, b"3\n").unwrap();
+    run(&mut s, "COMMIT");
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), ["[Int4(3)]"]);
+}
+
 /// An error late in USING must leave the old heap in place. Beyond the
 /// model some rows have their ctid only in the estimate.
 #[test]
