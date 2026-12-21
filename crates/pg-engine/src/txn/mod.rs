@@ -2883,7 +2883,7 @@ impl TxnState {
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false).map(Some)
+        runs.fresh_run(self.write_cid, ts, false).map(|r| Some(r.dense_heap()))
     }
 
     /// The new heap, once for each row in key order. Subsequent
