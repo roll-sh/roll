@@ -13903,6 +13903,67 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
+
+A projection that reads each input column in its own position can cast those
+values in the input row. The source finishes all expressions first. Casts run
+left to right with the session settings and the original explicitness flag.
+Repeated or reordered inputs, short rows and oversized buffers keep their old
+paths. The checked test compares results with ordinary evaluation and detects
+reversed errors when two casts fail.
+Plain dist analytic load fell from 7.050 to 6.903 G instructions (−2.1%).
+OLTP and pgbench instructions stayed flat. Both pairs saw heavy foreign load,
+so the slower control timings are inconclusive. Mean peak RSS fell in all three.
+Remaining gaps to 18.6 are 0.23 G for init, 0.57 G for OLTP and 0.51 G for
+analytic. Next investigate sizing projected values before encoding them.
+
+## Exact numeric division by powers of ten (cand/a367-7, 2026-12-21)
+
+INSERT SELECT computes the quotient and the assignment cast in separate
+projections, so matching a cast directly around division missed the load.
+For an integer cast to unconstrained numeric divided by a constant ±10^k
+with k from 0 to 38, use a checked coefficient shift. Share PostgreSQL's
+scale selection with ordinary division and fall back for rounding or overflow.
+Assignment casts still see the full quotient with trailing zeros.
+Plain dist analytic load saved 6.4% of instructions and 9.4% of cycles.
+Peak RSS rose 0.6 MiB. pgbench and OLTP instructions held steady. pgbench
+wall time varied by order, with an isolated median up 0.7% and mean up 2.6%.
+Gaps to 18.6 in G instructions are 0.23 for init, 0.57 for OLTP and 0.65
+for analytic. Next investigate reusing the input row for assignment casts.
+
+## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
+
+An indexless heap can take 256 short generate_series rows at a time through
+StoredInsert. Only pure built-in projections run ahead of placement. Flush the
+pending rows on error so the preceding insert attempts still count. Long rows
+and callbacks keep their usual path. Reuse single-function result vectors and
+evaluate checked integer division in kernels. A strictly larger btree key that
+fits the rightmost leaf needs no search or duplicate handling. Tests compare
+CTIDs and counts against ordinary insertion and btree images against full descents.
+Plain dist used 23.4% fewer instructions for pgbench init, 8.2% fewer for OLTP
+and 8.0% fewer for analytic load. Analytic peak RSS rose 0.4% with mixed orders.
+The gaps to 18.6 are 0.23, 0.57 and 1.13 G instructions. Numeric division
+and casts in the analytic projections are the next target.
+
+## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
+
+A large plain INSERT SELECT opens the sink after first-row defaults and checks.
+The sink hides writes until it closes. In 5b an index or CHECK function could
+insert duplicate keys or miss earlier rows through a STABLE wrapper. In 5c an
+internal alias could disguise a callback as md5. Check registered names and
+OIDs before deferring, using FreshUnique or opening a sink. Sequence and time
+defaults, scalar casts and IN comparisons qualify. Retain rows for AFTER and
+transition events after close. Journal nested savepoint writes. Split buffered
+fresh writes around disjoint runs at commit. Keeping all blocks cached added
+5 MiB at init and 10 MiB overall. After a measured reload, unindexed ANALYZE
+and primary builds on modelled heaps reuse warm blocks and leave cold ones to queries.
+On 5d, analytic cycles rose 3.2% in plain dist and fell 2.4% with merged PGO.
+PGO pgbench and OLTP instructions fell 10% and 13%. COPY wall was flat.
+5e tests both scan paths across CTAS, ALTER and savepoint rollback. In 5f the parallel
+scan and join fixtures expect one spill each. A 3 MiB limit in the bitmap fixture
+keeps multiple heap and primary-key runs plus a spill after the sink opens earlier.
+Next investigate heap placement, expression evaluation and btree inserts.
+
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
 
 Analytic load spent CPU formatting each digest byte separately and evaluating
@@ -41396,20 +41457,6 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
-## Matching literal prefixes on stored text (agent 365, cand/a365-7, 2026-12-21)
-
-A scan with just LIKE or NOT LIKE on a text column and no probe can test the stored bytes
-against a nonempty literal followed by %. Use the parsed literal so escapes are respected.
-Missing, external or unexpected values go to the row reader. Other patterns keep the matcher.
-BENCH has the plain dist SF1 pairs. q20 −5.46% instructions and −8.11% cycles. All 22 hashes
-and counts match. Four results and COSTS OFF plans equal 18.6, costed plans equal the base.
-Wall time rose 7.84%. Three spikes reversed in the quiet check. Watch q11, q13 and q14.
-Held cand/a365-6 after its merged PGO comparison. q13 +6.66% cycles, the 22 +1.02% cycles
-and +0.58% elapsed. This candidate leaves grouping, numeric evaluation and joins unchanged.
-Dropped three single-probe sort shortcuts. They saved 1.14–1.75% on q20 but moved work
-out of the ordinary join loop and lost the gain elsewhere.
-Remaining gaps on plain dist are 17.95M instructions on q20 and 35.31M on q11.
-
 ## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
 
 PointReader records each L1 block's first key once. Prefetch and plan by block, then
@@ -46896,6 +46943,146 @@ On 63a40615ae, division by zero in USING at row 90 changed row 12's ctid
 from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
+
+**Preserve estimated heap positions across prepared ALTER** (cand/a364-11, 2026-12-21).
+A completed rewrite used to replace the old layout before commit. Other
+commits and shutdown could then store that layout under the old relfilenode.
+On c69f77b2ca, ROLLBACK PREPARED after reopen returned (1605158517,48479)
+for row 165. PostgreSQL 18.6 preserved (0,165), xmin and the integer value.
+Move the prior estimate and btree summaries to transaction undo before the
+swap. Only the writer can flush its replacement, as part of COMMIT or into
+PREPARE's existing write set. Restore on abort before releasing table locks.
+No format change. Covers ALTER rewrites of estimated heaps only.
+Disabling the guard for unrelated commits reproduced the same wrong ctid.
+All targets, 67 big_tables and 5 twophase in verify and verify-checked,
+and all 3 plain golden tests passed. No performance claim.
+
+**Write dense CREATE TABLE AS runs without a Bloom filter** (cand/a364-10, 2026-12-21).
+CTAS queues row ids, tuple lengths and stored sizes once until the model
+decision. The estimated heap places subsequent rows directly. Dense fresh
+runs use the existing all-pass filter encoding. A short value whose hidden
+row id changes in the last byte only can use a four-byte entry between
+restarts. The 900k-row heap's blocks and block index matched byte for byte.
+The filter cost 1,125,000 bytes. No change to recovery, sync or compression.
+Plain dist, lane B at 0.96 / 1.54 foreign cores, 3.57334 to 3.13453 G user
+instructions (−12.28%), just under 18.6's 3.16 G. VmHWM 143.2 to 116.2 MiB.
+Indexed hits took 0.47% fewer instructions, 0.60% fewer with the reader
+held fixed. Throughput varied with load. No wall time claim.
+All targets, lib and big_tables in both verify profiles and golden passed.
+Wrong key bytes and wrong buffered lengths both failed tests. No codec change.
+All four maintenance cells are under their earlier 18.6 instruction counts.
+
+**Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
+Plain streamed scans borrow values directly. Merge and TOAST paths keep
+their keys. Reuse short tuple lengths only after checking tags, text lengths
+and ASCII. Place rows that fit on a fresh bulk writer's current page directly.
+PostgreSQL 18.6 confirmed 1,802 matching values and ctids at fillfactor 75.
+The width-only mutant misplaced row 115. All targets, 66 big_tables tests
+in verify and verify-checked, and the three golden tests passed. The separate
+unoptimised insert_select_from_stored_rows stack overflow still reproduces.
+Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
+(−12.8%). VmHWM 143.1 to 143.0 MiB, 200 ms sampled peak 97.3 to 102.5 MiB.
+Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
+1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
+Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
+Compare a presorted bare column directly with the previous value when
+no key normalization applies. For unfiltered DISTINCT calls on the same
+integer column without GROUP BY, pick the stored datum and keep a single
+column through the existing tuplesort and transitions. EXPLAIN ANALYZE
+still uses the instrumented path. No spill format or accounting changes.
+Picking the wrong column gave 7,000 instead of PostgreSQL 18.6's 79.
+Both builds passed query_spill, and the plain golden suite passed.
+Plain dist, 200k count(DISTINCT k), two busy lane B pairs, 0.7855 to
+0.4904 G instructions (−37.6%, 18.6 took 0.3796). Peak anon + shmem
+72.6 to 78.0 MiB. See BENCH. Stored::order sorts 32-byte pairs of u128
+keys and u32 positions even when both fit in one u64. Try packing them
+and skipping generic tuple measurement for fixed-width datums next.
+
+**Ordered partial aggregates over recurring keys** (cand/a364-17, 2026-12-21).
+On plain unfiltered row-id scans with one grouping column and 1–2,048
+estimated groups, widen worker ranges to rebuild groups less often.
+Target 16 rows per group up to a span of 16,384, keeping four ranges per
+worker. The 200k mixed aggregate uses 13 ranges in place of 192. Explicit
+chunk counts, PART_ROWS and the input order for float sums stay unchanged.
+Compare batch text extrema as borrowed bytes before allocating winners.
+Best::changed_by applies the existing tie rule. Reversing the check fails
+the new parallel_scan test. All 1,000 groups match serial PostgreSQL 18.6.
+Plain dist lane B, 1.2160 to 0.4071 G user instructions (18.6 took 0.4601).
+CPU fell from 262.7 to 88.8 ms, still above 18.6 at 68.0 ms. See BENCH.
+Next tackle count(DISTINCT) and the large OFFSET sorts.
+
+**Estimated heap ctids after an unclean close and VACUUM** (cand/a364-16, 2026-12-21).
+On restore reserve offsets through the highest moved row on each old page.
+Treat unknown free space as zero when updating that count. No format change.
+When an UPDATE finds no room in the free space map, append its version.
+Treating scattered space as one hole had discarded all known positions.
+The unclean reopen case now gives 600 distinct ctids (597 on 60cb03ad1a).
+All 14 restart traces passed. A wide UPDATE kept row 36 at (0,36) as in
+PostgreSQL 18.6. On 12,000 updates with VACUUM at 6,000 the HOT, new-page
+and page counts went from 11,438 / 312 / 44 to 11,850 / 150 / 39 as in 18.6.
+Still open are synthetic ctids after other losses of placement (including
+INSERT after VACUUM), pruning on every update of a page and lost slot reuse
+past 4096 recent XIDs. Consider compacting the ~600 bytes of line pointer
+state per tracked page with updates. No speed claim.
+
+**Distinct live ctids after VACUUM on estimated heaps** (cand/a364-15, 2026-12-21).
+Both UPDATE paths consumed a count of free slots and returned the high water
+mark, giving ids 4, 6 and 8 the same (0,254) on 281208d542. Track offsets
+retired by UPDATE and DELETE. Pruning transfers HOT roots and frees dead
+heap-only members past the horizon. VACUUM releases ended chains' roots.
+Allocate the lowest known free pointer on the original or free space map page.
+Only reuse after a known commit. Losing XID history or evicting a page can
+forgo reuse. Clean close keeps offsets in page cache v3. Reading v2 ignores
+hole counts and keeps the high water mark. Crash recovery remains unchanged.
+Matched PostgreSQL 18.6 at (0,35), (0,70), (0,105), 200 distinct after more
+updates. After an aborted DELETE and 20 committed deletes, offsets 2, 3 and
+4 matched with a restart before or after VACUUM. No speed claim.
+
+**COPY FREEZE after nested TRUNCATE** (cand/a364-13b, 2026-12-21).
+Keep outer cleanup depths on rollback, but clear the newest storage marker for
+COPY FREEZE and in-place TRUNCATE. PostgreSQL 18.6 refused with 55000, accepted
+a released replacement and allocated a new file on the next TRUNCATE. No speed claim.
+Still open from review, TRUNCATE in a savepoint after ALTER can miss `est_undo`.
+ALTER TYPE ... RENAME VALUE rewrites rows, unlogged ctids can change after
+restart and PREPARE can lose the pages record across restart. Estimated heaps
+can return synthetic ctids in UPDATE RETURNING even when SELECT sees real ones.
+REPEATABLE READ before a committed ALTER can still see old rows (deferred).
+Compare PG 18.6 TYPE, volatile ADD, SET UNLOGGED and TRUNCATE with metadata DDL,
+CLUSTER, VACUUM FULL and aborts. Cover lock waits, own writes, savepoints, 2PC,
+index-only, point and parallel reads. Proposed approach tracks commits to the
+snapshot horizon. After locking, hide committed heap, index and TOAST ranges
+for older snapshots while preserving own writes and latest constraint checks.
+
+**Restore heap placement when ALTER rolls back** (cand/a364-13, 2026-12-21).
+Save the estimate before SET UNLOGGED rekeys to materialize missing values
+or adopt a concurrent commit. Move that relation's update pages, spill, free
+space map and known moved row slots into rewrite undo. Keep each enclosing
+storage replacement until its own subtransaction ends. A rollback to a
+savepoint used to forget the parent, so the final rollback left a stale
+heap model that failed the scan order assertion. The assertion stays.
+On 193aee7b6e the three checked tests failed. PostgreSQL 18.6 kept id 165
+at (0,165) and put the next UPDATE at (0,227)..(0,229), as on a control.
+The base reported (1605158517,48479) and put new versions at (1,3)..(1,5).
+Page hints are live transaction state only. The shared row cache remains
+approximate and unplaced estimates lack moved keys. No format change.
+All targets and checked big_tables (71) and twophase (5) passed on 8fa285791e.
+Plain big_tables (86), twophase (5) and golden (3) passed on f057e2e649.
+Identical patch on 8a8ea790a4. No performance claim.
+
+**Expose TOAST chunk ids beyond the heap model** (cand/a364-12, 2026-12-21).
+On demand, apply PostgreSQL's row layout and identify each external value
+by its stored pointer, or by heap, row, column and value when inline here.
+Direct pg_toast reads use the same ids. Track direct column arguments on
+the first query after reopen. PostgreSQL 18.6 gave 7 text and 4 bytea chunks,
+preserved the id on an unrelated update, and replaced it at ALTER TYPE.
+The base returned NULL. The first draft lost both ids on reopen.
+The ids are synthetic. Resolving a 32-bit collision takes a per-table map
+of requested identities and can depend on read order after reopening.
+Existing value tracking covers recent text, JSON and bytea below 1 MiB.
+Direct pg_toast reads materialize the result and still simulate compressed
+payloads. No storage format change or performance claim.
 
 **Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
 Keep row ids and stored bytes together while the sizing model delays TIDs.

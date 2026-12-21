@@ -782,6 +782,58 @@ pub fn external_at(b: &[u8], col: usize) -> bool {
     b.get(pos) == Some(&tag::EXTERNAL)
 }
 
+/// A previous short tuple's layout for CREATE TABLE AS. For fixed-width
+/// datums and short strings the tags and string lengths alone determine
+/// every alignment and the final length. All other rows are sized as usual.
+#[derive(Default)]
+pub(crate) struct ShortTuple {
+    width: usize,
+    len: usize,
+    checks: Vec<(usize, u8, u8)>,
+}
+
+impl ShortTuple {
+    fn same(&self, b: &[u8]) -> bool {
+        if self.len == 0 || self.width != b.len() {
+            return false;
+        }
+        for &(at, t, n) in &self.checks {
+            if b[at] != t || (t == tag::TEXT && (b[at + 1] != n || !b[at + 2..at + 2 + n as usize].is_ascii())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The column count was checked, and the same types apply to every row.
+    pub(crate) fn size(&mut self, b: &[u8], at: usize, types: &[DataType], none: &[bool]) -> Option<usize> {
+        if at == 1 && self.same(b) {
+            return Some(self.len);
+        }
+        self.len = 0;
+        self.checks.clear();
+        let mut next = at;
+        let mut cache = at == 1;
+        let len = stored_tuple_len_with(b, types, none, |i, t, bytes| {
+            if bytes >= 128 {
+                return false;
+            }
+            if cache {
+                let text = t == tag::TEXT && bytes >= 2 && b.get(next + 1) == Some(&((bytes - 2) as u8));
+                cache = text || t == tag::NULL || fixed_stored(&types[i], t).is_some();
+                self.checks.push((next, t, if text { (bytes - 2) as u8 } else { 0 }));
+                next += bytes;
+            }
+            true
+        })?;
+        if cache && next == b.len() && self.checks.len() == types.len() {
+            self.len = len;
+            self.width = b.len();
+        }
+        Some(len)
+    }
+}
+
 /// What `relsize::heap_tuple_len` gives the stored row `b` (its encoded values) taken as
 /// `types`, the columns `null` stored as nulls (virtual generated ones), without decoding it.
 /// None when a value's size needs it decoded: anything but nulls, booleans, fixed-size numbers,

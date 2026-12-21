@@ -2831,10 +2831,9 @@ struct ProjectNode {
     topk: Option<super::TopWish>,
     /// Per expression, the input column it is when no other expression reads that column:
     /// moved out of the input row rather than copied (`NOT_MOVED`: evaluated). None: every
-    /// expression is evaluated (decided at the first row, `project_moves`).
+    /// expression is evaluated and no cast can run in place (decided at the first row).
     moves: Option<Box<[u32]>>,
-    /// `moves` with a spare column for each NULL among the outputs, where every other output
-    /// is moved (`project_inplace`). None: there is no NULL, or an output is evaluated.
+    /// Columns and NULLs, or casts of columns in their original positions.
     inplace: Option<Box<InPlace>>,
     /// The input runs a pipeline for an aggregation above (`pipeline_projected`): its
     /// parts pass through, its rows are projected.
@@ -2957,8 +2956,9 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
     })
 }
 
-/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
-/// numeric + − × computed as numbers, numeric division by its pure call),
+/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × / % and
+/// numeric + − × computed as numbers, numeric division by its pure call or
+/// as a scaled integer for a constant power of ten),
 /// for a node that evaluates its expressions a row at a
 /// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
 /// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
@@ -2969,7 +2969,7 @@ pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option
     let arithmetic = |k: &K| matches!(k, K::Int { .. } | K::Num { .. } | K::Call { ret: crate::types::DataType::Numeric(_), .. });
     let ks: Box<[Option<K>]> = exprs
         .map(|e| match e {
-            Expr::Call(..) => super::kernel::compile(e).filter(arithmetic),
+            Expr::Call(..) => super::kernel::scaled_integer(e).or_else(|| super::kernel::compile(e).filter(arithmetic)),
             // An assignment cast around an arithmetic result, e.g. INSERT ... SELECT.
             Expr::Cast(a, ..) if matches!(a.as_ref(), Expr::Call(..)) => super::kernel::compile(e)
                 .filter(|k| matches!(k, K::Cast(a, ..) if arithmetic(a))),
@@ -3065,43 +3065,65 @@ fn permute(r: &mut Row, from: &[u32]) {
     r.truncate(from.len());
 }
 
-/// A projection whose outputs are its input's columns, each read by that output alone, and
-/// NULLs (`open_node`'s, for an output nothing above reads, and the query's own): `perm` is
-/// `moves` with a column no output moves for each NULL, so the row is put in place as
-/// `project_moving` puts a projection of columns alone; `nulls` are the NULL outputs, set
-/// after it. 361's windows: a sort's hidden key, `id, r, NULL` over `id, k, …, r`, made a
-/// new row each time.
-struct InPlace {
-    perm: Box<[u32]>,
-    nulls: Box<[u32]>,
+enum InPlace {
+    /// `moves` with a spare column for each NULL, set to NULL after the permutation.
+    Nulls { perm: Box<[u32]>, nulls: Box<[u32]> },
+    /// INSERT SELECT's assignment projection, for example. Each output reads
+    /// only its own slot. Store the positions to cast in evaluation order.
+    Casts(Box<[usize]>),
 }
 
 impl InPlace {
-    /// Of `exprs` and their `moves` (`project_moves`): None unless every output is a moved
-    /// column or a NULL, and one is a NULL.
-    fn of(exprs: &[Expr], moves: &[u32]) -> Option<Box<InPlace>> {
+    fn of(exprs: &[Expr], moves: Option<&[u32]>) -> Option<Box<InPlace>> {
+        if exprs.iter().any(|e| matches!(e, Expr::Cast(..))) {
+            let mut casts = Vec::new();
+            for (i, e) in exprs.iter().enumerate() {
+                match e {
+                    Expr::Col(c, _) if *c == i => {}
+                    Expr::Cast(a, ..) if matches!(**a, Expr::Col(c, _) if c == i) => casts.push(i),
+                    _ => return None,
+                }
+            }
+            return Some(Box::new(InPlace::Casts(casts.into_boxed_slice())));
+        }
+        let moves = moves?;
         let nulls: Box<[u32]> = (0..moves.len() as u32).filter(|&i| moves[i as usize] == NOT_MOVED).collect();
         if nulls.is_empty() || !nulls.iter().all(|&i| matches!(exprs[i as usize], Expr::Const(Value::Null, _))) {
             return None;
         }
         let mut spare = (0u32..).filter(|c| !moves.contains(c));
         let perm = moves.iter().map(|&m| if m == NOT_MOVED { spare.next().unwrap() } else { m }).collect();
-        Some(Box::new(InPlace { perm, nulls }))
+        Some(Box::new(InPlace::Nulls { perm, nulls }))
     }
 }
 
-/// `project_moving` of a projection with `InPlace` outputs: in place where the row has every
-/// spare column and its storage isn't much wider than the result (as there), else by
-/// `project_moving`, whose `moves` leave the NULLs evaluated.
+/// Reuse the input when it has every required column and its storage isn't
+/// much wider than the result. Otherwise evaluate against the original row.
 #[inline(never)]
 fn project_inplace(exprs: &[Expr], moves: &[u32], ip: &InPlace, kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
-    let p = &ip.perm[..];
-    if r.capacity() <= p.len().saturating_mul(3) && p.iter().all(|&m| (m as usize) < r.len()) {
-        permute(&mut r, p);
-        for &i in &ip.nulls {
-            r[i as usize] = Value::Null;
+    if r.capacity() <= exprs.len().saturating_mul(3) {
+        match ip {
+            InPlace::Casts(casts) if r.len() >= exprs.len() => {
+                for &i in casts {
+                    let Expr::Cast(_, from, to, explicit) = &exprs[i] else { unreachable!() };
+                    let v = std::mem::replace(&mut r[i], Value::Null);
+                    if !v.is_null() {
+                        r[i] = crate::stack::guard(|| crate::types::cast::cast_value(v, from, to, ctx.fmt(), *explicit))
+                            .map_err(|e| ctx.cast_error(e, from, to))?;
+                    }
+                }
+                r.truncate(exprs.len());
+                return Ok(r);
+            }
+            InPlace::Nulls { perm, nulls } if perm.iter().all(|&m| (m as usize) < r.len()) => {
+                permute(&mut r, perm);
+                for &i in nulls {
+                    r[i as usize] = Value::Null;
+                }
+                return Ok(r);
+            }
+            _ => {}
         }
-        return Ok(r);
     }
     project_moving(exprs, moves, kernels, r, ctx)
 }
@@ -3132,6 +3154,43 @@ mod projection_tests {
     }
 
     fn col(i: usize) -> Expr { Expr::Col(i, DataType::Text) }
+
+    #[test]
+    fn cast_projection_reuses_slots_and_keeps_error_order() {
+        with_ctx(|ctx| {
+            let cast = |i, ty, explicit| Expr::Cast(Box::new(col(i)), DataType::Text, ty, explicit);
+            let check = |exprs: Vec<Expr>, row: Row, reuse| {
+                let want = eval_all(&exprs, &row, ctx);
+                let ptr = row.as_ptr();
+                let mut p = ProjectNode {
+                    input: Box::new(VecNode::new(vec![row])), exprs, moves: None, inplace: None,
+                    computed: None, tried: false, topk: None, piped: false, passed: false,
+                    plain: None, whole: false, run: None, kernels: None, stored: None,
+                };
+                match (p.next(ctx), want) {
+                    (Ok(Some(got)), Ok(values)) => {
+                        assert_eq!(got, values);
+                        assert_eq!(got.as_ptr() == ptr, reuse);
+                    }
+                    (Err(got), Err(e)) => assert_eq!((got.code, &got.message), (e.code, &e.message)),
+                    _ => panic!("cast projection differs from evaluation"),
+                }
+            };
+            let row = || vec![Value::text("123"), Value::Null, Value::text("keep"), Value::text("discard")];
+            let int = cast(0, DataType::Int4, true);
+            let short = cast(1, DataType::Varchar(5), false);
+            check(vec![int.clone(), short.clone(), col(2)], row(), true);
+            check(vec![cast(0, DataType::Varchar(5), true), short.clone()], row(), true);
+            check(vec![int.clone(), col(0)], row(), false);
+            check(vec![short.clone(), int.clone()], row(), false);
+            let mut wide = row();
+            wide.resize(32, Value::Null);
+            check(vec![int.clone(), short.clone()], wide, false);
+            check(vec![int.clone(), short.clone()], vec![Value::text("123")], false);
+            // Both casts fail. The integer input error comes before the length error.
+            check(vec![int, short], vec![Value::text("bad"), Value::text("long")], false);
+        });
+    }
 
     #[test]
     fn ordered_subsets_reuse_input_and_drop_unselected_values() {
@@ -3414,7 +3473,11 @@ impl ProjectNode {
     /// `moves` and `inplace` of `exprs`.
     fn set_moves(&mut self) {
         self.moves = project_moves(&self.exprs);
-        self.inplace = self.moves.as_deref().and_then(|m| InPlace::of(&self.exprs, m));
+        self.inplace = InPlace::of(&self.exprs, self.moves.as_deref());
+        // A projection consisting entirely of casts has no plain column to move.
+        if self.inplace.is_some() && self.moves.is_none() {
+            self.moves = Some(vec![NOT_MOVED; self.exprs.len()].into_boxed_slice());
+        }
     }
 
     /// Hand pgvector distances, or a bounded sort's whole numeric column projection, to
@@ -4142,6 +4205,7 @@ impl Node for FunctionScanNode {
                 }
             }
         }
+        let single = self.iters.len() == 1 && !self.ordinality;
         let mut any = false;
         let mut row = Vec::new();
         for (((it, n), one), doms) in self.iters.iter_mut().zip(&self.ncols).zip(&self.one_field).zip(&self.domains) {
@@ -4150,6 +4214,9 @@ impl Node for FunctionScanNode {
                     any = true;
                     let r = srf_columns(r?, *n, *one);
                     check_domains(&r, doms, ctx)?;
+                    if single && r.capacity() == r.len() {
+                        return Ok(Some(r));
+                    }
                     row.extend(r);
                 }
                 None => {
@@ -5188,6 +5255,36 @@ fn sort_counted(
         instr.update(key, |s| s.sort = Some((method, kb)));
     }
     Ok(Box::new(SortedNode { out, held: if fits { held.map(|c| (c, width)) } else { None } }))
+}
+
+/// Sort a single integer column for aggregates that read just this
+/// column. A scan returning stored batches supplies missing attributes
+/// (rows written before ADD COLUMN) before we pick the column.
+#[inline(never)]
+pub(super) fn sort_stored_column(
+    input: &mut BoxNode,
+    col: usize,
+    key: &SortKey,
+    ctx: &ExecCtx,
+) -> Result<Option<BoxNode>> {
+    let ty = key.expr.ty();
+    let key = SortKey { expr: Expr::Col(0, ty.clone()), ..key.clone() };
+    let mut sort = super::extsort::ExtSort::new(&[key], vec![ty], None, None, false, ctx);
+    if !sort.begin_stored_datums() || !input.stored_rows_picked(ctx)? {
+        return Ok(None);
+    }
+    let (mut starts, mut row) = (Vec::new(), Vec::new());
+    while let Some(b) = input.next_stored_batch(ctx)? {
+        for data in b.rows() {
+            row.clear();
+            super::storedrow::pick(data, &[col as u32], col, &mut starts, &mut row)
+                .ok_or_else(|| crate::error::internal("a stored row short of the column a sort reads"))?;
+            if !sort.put_stored_datum(&row, true, ctx)? {
+                sort.put_made_datum(crate::storage::row::decode_row(&row)?, ctx)?;
+            }
+        }
+    }
+    Ok(Some(Box::new(SortedNode { out: sort.finish(ctx)?.0, held: None })))
 }
 
 /// The rows read before, then the rest of `input`'s.
@@ -10756,6 +10853,22 @@ impl RightSemiNode {
                 }
             }
             let built = super::pipe::Built::new(rows, by_key, table, false);
+            // With a single batch the probes need no partition hash. Every
+            // left row in a matching range goes out together, in chain order.
+            if !self.anti && !hj.batched() && self.cond.is_none()
+                && let [Expr::Col(col, _)] = self.rkeys.as_slice()
+                && matches!(rnorm.as_slice(), [super::pipe::Norm::Int])
+                && built.int_span(0).is_some()
+                && let Some(matches) = right.semi_matches(*col, &built, ctx)?
+            {
+                for span in matches {
+                    ctx.check()?;
+                    for i in 0..span.1 {
+                        out.push(built.rows[built.cand(span, i)].clone());
+                    }
+                }
+                return Ok(out);
+            }
             if let Some(instr) = ctx.instr.borrow().clone() {
                 let s = hj.stats();
                 instr.update(Arc::as_ptr(&self.left) as usize, |x| x.hashjoin = Some(super::HashStats::accum(x.hashjoin, s)));

@@ -71,7 +71,7 @@ fn max_limit() -> u32 {
     max_versions().min(u32::MAX as usize) as u32
 }
 
-fn max_versions() -> usize {
+pub(crate) fn max_versions() -> usize {
     match MAX_VERSIONS_HERE.with(|m| m.get()) {
         0 => default_max_versions(),
         n => n,
@@ -239,6 +239,8 @@ pub struct RelFiles {
     /// What the store holds of their estimates (`estkeep`), and tables whose records go.
     est_saved: HashMap<u32, estkeep::Saved>,
     est_gone: Vec<u32>,
+    /// Estimates of replacement heaps, private until the rewriting transaction commits.
+    est_replacing: FastSet<u32>,
     /// Bulk loads (COPY) in progress, by (table, transaction).
     bulk: FastMap<(u32, u64), Bulk>,
     /// Hash indexes: the heap's estimated tuples when each was built (its initial
@@ -430,6 +432,8 @@ type BulkOf<'a> = (&'a mut FastMap<(u32, u64), Bulk>, (u32, u64));
 enum Put<'a> {
     Row(Option<&'a [u8]>),
     Update(&'a [u8]),
+    /// An UPDATE that already tried the old page and the free space map.
+    Moved,
 }
 
 /// Whether the rows of a table too big to model are stored in its heap order
@@ -514,7 +518,10 @@ impl EstHeap {
         // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
         self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
-        if self.reusable >= need {
+        // The space measured by packing live rows afresh can be split
+        // over many pages. Once the actual page search failed, place the
+        // version at the end instead of losing every row's known TID.
+        if self.reusable >= need && (self.order == EstOrder::Unplaced || !matches!(put, Put::Moved)) {
             self.reusable -= need;
             self.order = EstOrder::Unplaced;
             return None;
@@ -970,6 +977,7 @@ impl Ext {
 #[derive(Default)]
 struct Toast {
     next_id: u64,
+    ids: FastMap<u32, ToastSource>,
     rows: FastMap<Vec<u8>, Vec<Ext>>,
 }
 
@@ -1164,7 +1172,7 @@ thread_local! {
 }
 
 /// Table `t` of database `db` may store values compressed or out of line from now on.
-fn mark_tracked(db: u64, t: u32) {
+pub(crate) fn mark_tracked(db: u64, t: u32) {
     if let Ok(mut s) = TRACKED.lock()
         && s.insert((db, t))
     {
@@ -3073,12 +3081,12 @@ fn untracked_write(
         match upd {
             Some((k, h, stored, xid, horizon, hot_ok)) => {
                 let mut rec = db.relfiles.pages.lock();
-                // (The page of the old version: the record's for a row updated before, else
-                // where the estimate put it, else its stored TID's.)
-                let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.flatten().or_else(|| e.rowid_tid(k)).map(|t| t.0));
-                match page {
-                    Some(page) => {
-                        let (at, n) = rec.update_on(e, t.oid, page, h, len, ff, xid, horizon, hot_ok);
+                // Only a known offset can be reused. The row cache
+                // alone says which page to try, never which slot to free.
+                let at = e.moved.get(&h).copied().or(stored.flatten()).or_else(|| e.rowid_tid(k));
+                match at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
+                    Some((page, off)) => {
+                        let (at, n) = rec.update_on(e, t.oid, (page, off), h, len, ff, xid, horizon, hot_ok, db.xids());
                         reclaimed = n;
                         match at {
                             Some(at) => {
@@ -3089,7 +3097,7 @@ fn untracked_write(
                             None => {
                                 tid = match rec.fsm_page(e, t.oid, len, ff, page) {
                                     Some(at) => Some(at),
-                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Row(None)),
+                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Moved),
                                 };
                                 e.in_place = false;
                                 stats.newpage = true;
@@ -3949,9 +3957,9 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
     let (mut run, mut slot) = (0, 0);
     for (key, len, stored) in rows {
         let h = key_hash(key);
-        let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.or_else(|| e.run_tid(key, &mut run)).map(|t| t.0));
-        if let Some(page) = page {
-            rec.deleted_on(t.oid, page, len, xid, &mut slot, e.page_left(page));
+        let at = e.moved.get(&h).copied().or(stored).or_else(|| e.run_tid(key, &mut run));
+        if let Some(at) = at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
+            rec.deleted_on(t.oid, at, len, xid, &mut slot, e.page_left(at.0));
         }
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);
@@ -4903,46 +4911,114 @@ pub fn trigger_unpin(table: u32, pins: &[u32], ctx: &ExecCtx) {
     }
 }
 
-/// pg_column_toast_chunk_id: the chunk_id of `v`'s out-of-line copy, when it is a datum
-/// read from a table that stores it in its TOAST table.
-pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Option<u32> {
-    let (t, col, (_, key)) = read_from(v)?;
-    let key = key?;
-    let rf = ctx.sess.db.relfiles.of(t).read();
-    let ext = rf.toast.get(&t)?.rows.get(&key[..])?.iter().find(|e| e.col == col)?;
-    Some(ext.id as u32)
+/// A stored value's identity beyond the model. The pointer survives an
+/// update of a different column. A rewrite creates a new pointer. A value
+/// PostgreSQL would externalize can also be inline here (two medium values).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastSource {
+    Pointer(crate::storage::toast::ValueId),
+    Inline(u64, usize, u64),
+}
+
+/// Only for a query requesting chunk ids or the chunks themselves. The
+/// PostgreSQL layout decides what went out of line, independently of where
+/// the LSM stores the bytes. Both SQL interfaces use the same ids.
+fn estimated_exts(t: &Table, key: &[u8], row: &[Value], ctx: &ExecCtx) -> Result<Vec<Ext>> {
+    let (_, exts) = layout(t, row, ctx, &HashSet::new());
+    if exts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(raw) = ctx.txn.borrow().get_raw(key)? else { return Ok(Vec::new()) };
+    let pointers = crate::storage::toast::pointers(&raw)?;
+    let node = ctx.catalog().relfilenode(t.oid).unwrap_or(t.oid);
+    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
+    let ids = &mut rf.toast.entry(t.oid).or_default().ids;
+    let mut out = Vec::with_capacity(exts.len());
+    for e in exts {
+        let (source, hash) = match pointers.iter().find(|(i, _)| *i == e.col) {
+            Some((_, p)) => {
+                // A pointer's sequence number is unique within its writing
+                // process. After a restart a different xid can use it again.
+                let bits = (u128::from(p.xid) << 64) | u128::from(p.seq);
+                (ToastSource::Pointer(*p), key_hash(&bits.to_le_bytes()))
+            }
+            None => {
+                let h = key_hash(key) ^ u64::from(node);
+                (ToastSource::Inline(h, e.col, e.sig), h ^ e.sig ^ e.col as u64)
+            }
+        };
+        // PostgreSQL exposes only 32 bits. Resolve collisions in this
+        // table's namespace, keeping an unchanged value's id.
+        let mut id = hash as u32;
+        let step = (hash >> 32) as u32 | 1;
+        while id == 0 || ids.get(&id).is_some_and(|p| *p != source) {
+            id = id.wrapping_add(step);
+        }
+        ids.insert(id, source);
+        out.push(Ext { id: u64::from(id), col: e.col, bytes: e.bytes, sig: e.sig });
+    }
+    Ok(out)
+}
+
+/// pg_column_toast_chunk_id: the chunk_id of the out-of-line copy, when
+/// the datum came from a table that stores it in its TOAST table.
+pub fn toast_chunk_id(v: &Value, ctx: &ExecCtx) -> Result<Option<u32>> {
+    let Some((oid, col, (xmin, Some(key)))) = read_from(v) else { return Ok(None) };
+    {
+        let rf = ctx.sess.db.relfiles.of(oid).read();
+        if !rf.untracked.contains(&oid) {
+            let ext = rf.toast.get(&oid)
+                .and_then(|tt| tt.rows.get(&key[..]))
+                .and_then(|es| es.iter().find(|e| e.col == col));
+            return Ok(ext.map(|e| e.id as u32));
+        }
+    }
+    let cat = ctx.catalog();
+    let Some(t) = cat.table(oid) else { return Ok(None) };
+    let Some(bytes) = ctx.txn.borrow().get(&key)? else { return Ok(None) };
+    if super::scan::row_xmin(&bytes)? != xmin {
+        return Ok(None);
+    }
+    let row = decode_table_row(t, &bytes)?;
+    let exts = estimated_exts(t, &key, &row, ctx)?;
+    Ok(exts.iter().find(|e| e.col == col).map(|e| e.id as u32))
 }
 
 /// The rows of table `t`'s TOAST table (chunk_id, chunk_seq, chunk_data), in chunk order:
 /// each out-of-line value of its rows cut into TOAST_MAX_CHUNK_SIZE pieces.
 pub fn toast_chunks(t: &Table, ctx: &ExecCtx) -> Result<Vec<(u32, i32, Vec<u8>)>> {
     let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
-    if !ensure(t, &indexes, ctx)? {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<(Vec<u8>, Vec<Ext>)> = {
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
-        rf.toast.get(&t.oid).map_or_else(Vec::new, |tt| {
-            tt.rows.iter().map(|(k, e)| (k.clone(), e.clone())).collect()
-        })
-    };
     let mut out = Vec::new();
-    for (key, exts) in rows {
-        let latest = ctx.txn.borrow().get(&key)?;
-        let Some(bytes) = latest else {
-            continue;
-        };
-        let row = decode_table_row(t, &bytes)?;
+    let mut append = |row: &[Value], exts: Vec<Ext>| {
         for e in exts {
             let ty = t.columns.get(e.col).map_or(DataType::Text, |c| c.ty.clone());
-            let mut data = row
-                .get(e.col)
-                .and_then(|v| raw_bytes(v, &ty))
-                .unwrap_or_default();
+            let mut data = row.get(e.col).and_then(|v| raw_bytes(v, &ty)).unwrap_or_default();
             data.resize(e.bytes, 0);
             for (seq, chunk) in data.chunks(TOAST_CHUNK).enumerate() {
                 out.push((e.id as u32, seq as i32, chunk.to_vec()));
             }
+        }
+    };
+    if ensure(t, &indexes, ctx)? {
+        let rows: Vec<_> = {
+            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            rf.toast.get(&t.oid).map_or_else(Vec::new, |tt| {
+                tt.rows.iter().map(|(k, e)| (k.clone(), e.clone())).collect()
+            })
+        };
+        for (key, exts) in rows {
+            if let Some(bytes) = ctx.txn.borrow().get(&key)? {
+                append(&decode_table_row(t, &bytes)?, exts);
+            }
+        }
+    } else {
+        let start = index_prefix(t.oid, 0);
+        let scan = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        for r in scan {
+            ctx.check()?;
+            let (key, bytes) = r?;
+            let row = decode_table_row(t, &bytes)?;
+            append(&row, estimated_exts(t, &key, &row, ctx)?);
         }
     }
     out.sort_by_key(|c| (c.0, c.1));
@@ -5896,6 +5972,7 @@ pub struct Loading<'t> {
     t: &'t Table,
     frozen: bool,
     in_order: bool,
+    fillfactor: usize,
     /// The rows not placed yet: (key, tuple length, values going out of line).
     /// Keep a hidden row-id key inline (8 bytes of prefix and 9 of integer).
     buf: Vec<(smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
@@ -5915,6 +5992,7 @@ impl<'t> Loading<'t> {
             t,
             frozen,
             in_order,
+            fillfactor: heap_fillfactor(t),
             buf: Vec::new(),
             est: None,
             #[cfg(debug_assertions)]
@@ -5925,16 +6003,15 @@ impl<'t> Loading<'t> {
     /// A row of values under `key`: its compression noted, its layout taken. The TIDs placed
     /// now are appended to `tids`, all waiting rows before this one.
     pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx, tids: &mut Vec<Tid>) {
-        note_compression(self.t, row, Some(key), ctx);
-        let (len, exts) = layout(self.t, row, ctx, &HashSet::new());
+        let (len, exts) = self.measure(key, row, ctx);
         self.add(key, len, exts, ctx, tids)
     }
 
-    /// A row stored as it was (no value out of line, its tuple of `len` bytes, at most
-    /// `TOAST_THRESHOLD`: nothing compressed or noted, as `inserted_stored` takes it).
-    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
-        debug_assert!(len <= TOAST_THRESHOLD);
-        self.add(key, len, Vec::new(), ctx, tids)
+    /// Take a decoded row's layout as it arrives, even if the caller is
+    /// buffering the rows itself while waiting for the model decision.
+    pub(crate) fn measure(&self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> (usize, Vec<NewExt>) {
+        note_compression(self.t, row, Some(key), ctx);
+        layout(self.t, row, ctx, &HashSet::new())
     }
 
     fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
@@ -5959,20 +6036,29 @@ impl<'t> Loading<'t> {
         tids.push(self.place(key, len));
     }
 
-    fn place(&mut self, key: &[u8], len: usize) -> Tid {
+    pub(crate) fn place(&mut self, key: &[u8], len: usize) -> Tid {
         let (est, bulk, txn) = self.est.as_mut().expect("loading into an estimate");
-        let tid = est.add_in(len, heap_fillfactor(self.t), Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)));
         est.writes += 1;
-        tid.expect("a fresh heap places every row")
+        // A fresh load has only one writer, no free space to reuse and
+        // no updates. Only a page change needs add_in's bulk state and key.
+        let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
+        let reserve = heapsim::BLCKSZ * (100 - self.fillfactor.min(100)) / 100;
+        if need + reserve <= est.room && (est.items as usize) < relsize::MAX_HEAP_TUPLES {
+            est.room -= need;
+            est.items += 1;
+            return (est.fill, est.items);
+        }
+        est.add_in(len, self.fillfactor, Some((bulk, (self.t.oid, *txn))), Put::Row(Some(key)))
+            .expect("a fresh heap places every row")
     }
 
-    fn begin_estimate(&mut self, ctx: &ExecCtx) {
+    pub(crate) fn begin_estimate(&mut self, ctx: &ExecCtx) {
         // Too big to model: each row's TID as the estimate places it, for the caller to
         // store with it (as a modelled heap's), so its ctid and heap order are PostgreSQL's
         // whatever the table's key. Rows in key order are as stored.
         // (A bulk insert skipping the free space map, as the modelled heap's: its
         // extensions' pages past the last row stay new.)
-        let ff = heap_fillfactor(self.t);
+        let ff = self.fillfactor;
         let est = EstHeap {
             order: if self.in_order { EstOrder::InOrder } else { EstOrder::Placed },
             ..EstHeap::default()
@@ -5993,8 +6079,19 @@ impl<'t> Loading<'t> {
             untrack(&ctx.sess.db, t, Some(est));
             return Vec::new();
         }
-        let rows = self.buf;
-        let xid = if rows.is_empty() {
+        Self::model(t, self.frozen, self.buf.into_iter(), ctx)
+    }
+
+    /// The small case, also used when CREATE TABLE AS holds the batch
+    /// itself. Make each waiting row's key only when the heap needs it.
+    pub(crate) fn model(
+        t: &Table,
+        frozen: bool,
+        rows: impl ExactSizeIterator<Item = (smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
+        ctx: &ExecCtx,
+    ) -> Vec<Tid> {
+        debug_assert!(rows.len() <= max_versions());
+        let xid = if rows.len() == 0 {
             0
         } else {
             ctx.txn.borrow_mut().cur_xid()
@@ -6015,7 +6112,7 @@ impl<'t> Loading<'t> {
         } = &mut *rf;
         let mut h = Heap::new(heap_fillfactor(t));
         let mut mode = InsertMode::bulk().with_fillfactor(heap_fillfactor(t));
-        mode.frozen = self.frozen;
+        mode.frozen = frozen;
         let tt = toast.entry(t.oid).or_default();
         let mut tids = Vec::with_capacity(rows.len());
         for (k, len, exts) in rows {
@@ -6868,7 +6965,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
-        ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon);
+        ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
         // (Every page it counts all-visible, as its relallvisible: the map known again.)
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);

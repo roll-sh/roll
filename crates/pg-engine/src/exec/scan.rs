@@ -5708,6 +5708,12 @@ impl ScanNode {
     /// `rb` emptied and filled with the ranges' next rows (false: none left): a batch of the
     /// store's rows by reference, or the next row of a skip scan or a backward one.
     fn refill(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        self.refill_rows(ctx, false)
+    }
+
+    /// Stored rows for a plain scan need their keys only for external values.
+    /// fill_values keeps those keys, along with any needed by the merge.
+    fn refill_rows(&mut self, ctx: &ExecCtx, values: bool) -> Result<bool> {
         self.rb.clear();
         loop {
             if self.iter.is_none() && !self.open_range(ctx)? {
@@ -5715,7 +5721,11 @@ impl ScanNode {
             }
             match &mut self.iter {
                 Some(StoreIter::Fwd(it)) if self.skip.as_ref().is_none_or(|s| s.plain) => {
-                    it.fill_batch(&mut self.rb, self.rb_max as usize)?;
+                    if values {
+                        it.fill_values(&mut self.rb, self.rb_max as usize)?;
+                    } else {
+                        it.fill_batch(&mut self.rb, self.rb_max as usize)?;
+                    }
                     self.rb_max = (self.rb_max * 2).min(RB_MAX as u32);
                 }
                 _ => {
@@ -7500,7 +7510,17 @@ impl ScanNode {
             // (An inline scan's chunks bound the rows it holds at a time. A table's rows by
             // row id: keys of one length.)
             let fixed = (p.table.has_rowid() && lo.len() == hi.len()).then_some(lo.len());
-            let n = if inline { INLINE_CHUNKS } else { ParScan::chunks(workers) };
+            let n = if inline {
+                INLINE_CHUNKS
+            } else if fixed.is_some() && displaced.is_none() && stages.is_empty() && p.filter.is_none()
+                && let Some(c) = spec.as_ref().and_then(|s| s.ordered_group_column())
+                && let Some(st) = crate::sql::costs::col_stats(&ctx.catalog(), p.table.oid, c)
+                && let (Some(a), Some(b)) = (crate::storage::keys::rowid_of(&lo), crate::storage::keys::rowid_of(&hi))
+            {
+                ParScan::grouped_chunks(workers, a.abs_diff(b).saturating_add(1), st.distinct)
+            } else {
+                ParScan::chunks(workers)
+            };
             let cuts = keyed_cuts(&txn, split_keys(&lo, &hi, n), &start, &end, &snap, fixed)?;
             if cuts.is_empty() && !inline {
                 return Ok(None);
@@ -8002,7 +8022,85 @@ impl ScanNode {
     }
 }
 
+/// Sequential scans that supplied a right semi join's first matches.
+pub static SEMI_MATCHES: crate::counter::Counter = crate::counter::Counter::new();
+
 impl Node for ScanNode {
+    /// The order of a right semi join is the order of the first matching
+    /// probe for each key. On a stamped heap, keep that TID per key instead
+    /// of putting every probe row in heap order before testing it.
+    fn semi_matches(&mut self, col: usize, built: &super::pipe::Built, ctx: &ExecCtx) -> Result<Option<Vec<(u32, u32)>>> {
+        use crate::types::DataType;
+        let p = &self.plan;
+        if !self.tid_order || !self.seq_plan() || self.secondary || self.am.is_some() || self.keys.is_some()
+            || self.only.is_some() || self.sample.is_some() || self.kills.is_some() || self.par_tried
+            || self.range_count() > 1 || self.cur_range != 0 || self.iter.is_some()
+            || self.emitted != 0 || p.limit.is_some() || p.mark.is_some() || p.with_key || p.sys
+            || ctx.instrumented() || ctx.snapshot().is_none() || predicate_locked(&p.table, ctx)
+            || !matches!(self.stat, StatTarget::Off | StatTarget::Seq(_))
+            || !p.table.columns.get(col).is_some_and(|c| !c.dropped && matches!(c.ty, DataType::Int2 | DataType::Int4 | DataType::Int8))
+            || super::sizing::tracked(p.table.oid) || p.table.columns.iter().any(|c| c.virtual_gen)
+            || !super::sizing::heap_modelled(&p.table, ctx) || super::sizing::heap_unstamped(&p.table, ctx)
+        {
+            return Ok(None);
+        }
+        // Only comparisons that cannot raise an error may be skipped on a miss.
+        let filter = match &p.filter {
+            None => None,
+            Some(f) => match super::kernel::compile_bound(f, ctx).as_ref().and_then(super::kernel::StoredCmps::of) {
+                Some(c) if c.exact() => Some(c),
+                _ => return Ok(None),
+            },
+        };
+        let mut first = vec![u64::MAX; built.rows.len()];
+        let mut matches = Vec::new();
+        let mut probe = |bytes: &[u8]| {
+            if bytes.first() != Some(&ROW_HEADER_TID) {
+                return None;
+            }
+            let data = row_data_fast(bytes)?;
+            let mut pos = 0;
+            if crate::storage::sst::get_varint(data, &mut pos).ok()? as usize <= col {
+                return None;
+            }
+            crate::storage::cols::skip_cols(data, &mut pos, col).ok()?;
+            let Some(x) = super::kernel::stored_int(data, pos)? else { return Some(()) };
+            let span = built.int_span(x)?;
+            if span.1 == 0 {
+                return Some(());
+            }
+            if let Some(c) = &filter && !c.passes(data)? {
+                return Some(());
+            }
+            let tid = super::heaporder::tid_rank(stored_tid(bytes)?);
+            let slot = &mut first[span.0 as usize];
+            if *slot == u64::MAX {
+                matches.push(span);
+            }
+            *slot = (*slot).min(tid);
+            Some(())
+        };
+        let mut read = 0;
+        self.heap_mode(ctx);
+        while self.refill_rows(ctx, true)? {
+            ctx.check()?;
+            read += self.rb.len() as i64;
+            for i in 0..self.rb.len() {
+                if probe(self.rb.value_in(i).0).is_none() {
+                    // A missing column, external value or unexpected encoding:
+                    // restart at the same snapshot. No counts or matches escaped.
+                    self.restart();
+                    return Ok(None);
+                }
+            }
+        }
+        self.count_read(read, ctx);
+        self.prune_to(self.nblocks, ctx);
+        matches.sort_unstable_by_key(|s| first[s.0 as usize]);
+        SEMI_MATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(matches))
+    }
+
     /// count(*) over a plain sequential scan: its rows counted as `next` would return them
     /// (pruned, counted in the statistics, filtered as `LazyScan` filters them), none made.
     fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
@@ -8147,25 +8245,29 @@ impl Node for ScanNode {
         self.par_tried = true;
         loop {
             ctx.check()?;
-            if !self.next_raw_ref(ctx)? {
+            // Once heap_mode chose to stream, next_raw_ref would take the
+            // next row of rb as is. No filter, system columns or tracked
+            // values require its key, even if the caller needs it decoded.
+            if self.streamed && self.held && self.one.is_none() {
+                self.rb.advance();
+                if self.rb.remaining() == 0 && !self.refill_rows(ctx, true)? {
+                    self.held = false;
+                    return Ok(Some(()));
+                }
+            } else if !self.next_raw_ref(ctx)? {
                 return Ok(Some(()));
             }
-            // (The row borrowed from the batch while `f` reads it, as `next` makes its rows.)
-            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
-            let (key, bytes) = match &one {
+            let (key, bytes) = match &self.one {
                 Some((k, v)) => (&k[..], &v[..]),
-                None => rb.peek().expect("a row handed out"),
+                None => self.rb.peek().expect("a row handed out"),
             };
             if let StatTarget::Seq(t) = self.stat {
                 super::pgstat::count_returned(ctx, t, 1);
             }
-            let r = match f(super::Stored::Bytes(bytes)) {
-                Ok(true) => Ok(true),
-                Ok(false) => self.full_row(key, bytes, ctx).and_then(|row| f(super::Stored::Row(row))),
-                Err(e) => Err(e),
-            };
-            self.rb = rb;
-            r?;
+            if !f(super::Stored::Bytes(bytes))? {
+                let row = self.full_row(key, bytes, ctx)?;
+                f(super::Stored::Row(row))?;
+            }
             self.emitted += 1;
         }
     }

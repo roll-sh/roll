@@ -80,8 +80,14 @@ pub(crate) struct FreshRun {
 }
 
 impl FreshRun {
+    /// A new table with one entry per hidden row id.
+    pub(crate) fn dense_heap(mut self) -> Self {
+        self.w.as_mut().expect("a new run").dense_heap_run();
+        self
+    }
+
     /// A streaming heap load may be much larger than the transaction
-    /// buffer. Bound both the file and the hashes held for its bloom filter.
+    /// buffer. Bound the file by both entry count and encoded size.
     pub fn heap_full(&self, limit: u64) -> bool {
         let w = self.w.as_ref().expect("not added yet");
         w.entries() >= (limit / 8).max(1) || w.approx_size() >= limit
@@ -115,6 +121,7 @@ impl FreshRun {
     pub fn push_row(&mut self, k: &[u8], value: &[u8]) -> Result<()> {
         debug_assert!(self.key.is_empty());
         debug_assert!(self.first.as_ref().is_none_or(|first| first[..8] == k[..8]));
+        debug_assert!(!self.by_writer || self.last_user_key().as_slice() < k);
         self.by_writer = true;
         if self.first.is_none() {
             self.first = Some(k.to_vec());
@@ -216,6 +223,35 @@ impl Runs {
             return Ok(());
         };
         self.add_file(f, linkable)
+    }
+
+    /// The last fresh writes at commit (`Txn::link_fresh_buffer`). If they straddle a
+    /// linkable run without writing inside it, keep that gap between files so the run
+    /// can go straight to L1 (`Store::alone_at_bottom`). Don't cause a tier merge just
+    /// to make the cuts.
+    pub(super) fn write_fresh_buffer(&mut self, entries: Vec<(Vec<u8>, Ent)>) -> Result<()> {
+        let mut cuts = Vec::new();
+        for (f, _, linkable) in &self.files {
+            if !linkable {
+                continue;
+            }
+            let lo = user_key(&f.meta.first_key);
+            let at = entries.partition_point(|(k, _)| k.as_slice() < lo);
+            if at > 0 && at < entries.len() && entries[at].0.as_slice() > user_key(&f.meta.last_key) {
+                cuts.push(at);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let tail = self.files.iter().rev().take_while(|f| f.1 == 0 && f.2).count();
+        cuts.truncate(LINKED_MERGE_FAN.saturating_sub(tail + 2));
+        let mut items = entries.into_iter();
+        let mut start = 0;
+        for end in cuts {
+            self.write(&mut items.by_ref().take(end - start), true)?;
+            start = end;
+        }
+        self.write(&mut items, true)
     }
 
     /// `write` of fresh writes (`Txn::put_fresh`) given as slices in key order, each key

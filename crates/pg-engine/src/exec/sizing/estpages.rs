@@ -2,8 +2,8 @@
 //! on-access prune (heap_page_prune_opt) decide there: whether an update's new version stays
 //! on its old one's page (a HOT update, unless an indexed column changed), goes to another
 //! (n_tup_newpage_upd), and how many dead tuples a prune reclaims (n_dead_tup). One record for
-//! every table of a database, of fixed size (`PAGE_SLOTS` pages, `ROW_SLOTS` rows, in sets of
-//! `WAYS`): a page that isn't in it is taken as loaded (rows of the new version's size
+//! every table of a database, keeping `PAGE_SLOTS` pages and `ROW_SLOTS` rows in sets of
+//! `WAYS`: a page that isn't in it is taken as loaded (rows of the new version's size
 //! up to the fillfactor), a row that isn't by where its estimate or its stored TID puts it.
 //! Agent 331. Kept across a clean close with the kept models (`encode`, `decode`,
 //! `kept::persist` / `kept::open`): after a crash it starts empty.
@@ -11,8 +11,9 @@
 use super::{EstHeap, Tid};
 use crate::catalog::{heapsim, relsize};
 use crate::exec::fasthash::HashMap as FastMap;
+use crate::txn::xids::Xids;
 
-/// Pages the record keeps, for all tables (48 bytes each: 768 KiB).
+/// Pages the record keeps, for all tables (line pointer details allocated on demand).
 const PAGE_SLOTS: usize = 1 << 14;
 
 /// Updated rows whose newest version's page the record keeps (8 bytes each: 256 KiB).
@@ -24,7 +25,9 @@ const WAYS: usize = 4;
 
 /// `Record::encode`'s form (its first byte). (1: no `spill`, its pages entered from a guess
 /// of rows like the new version, refused.)
-const RECORD_VERSION: u8 = 2;
+const RECORD_VERSION: u8 = 3;
+/// Version 2 kept counts of holes, insufficient to identify any particular free slot.
+const COUNTS_ONLY: u8 = 2;
 
 /// A page slot's bytes in `Record::encode`'s form.
 const PAGE_BYTES: usize = 8 + 8 + 2 * 14;
@@ -66,19 +69,81 @@ fn fnv(b: &[u8]) -> u64 {
 /// PD_PAGE_FULL, in `Page::lps`' top bit (a page has at most `MAX_HEAP_TUPLES` line pointers).
 const FULL: u16 = 1 << 15;
 
+/// A change to a line pointer, queued until the old version can be pruned.
+/// A HOT update transfers the chain's root to its successor. A zero successor
+/// ends the chain (a delete, a move, or a change to an indexed column).
+#[derive(Clone, Copy)]
+struct Change {
+    xid: u64,
+    old: u16,
+    hot: u16,
+    confirmed: bool,
+}
+
+impl Change {
+    fn committed(&self, xids: &Xids) -> bool {
+        self.confirmed || xids.known_committed(self.xid)
+    }
+}
+
+/// One-based line pointers on a kept page. A HOT member holds its root's
+/// offset. Zero denotes an ordinary or unknown slot. Only UNUSED can be
+/// allocated again. Losing the page loses holes, never the high water mark.
+const DEAD: u16 = u16::MAX;
+const UNUSED: u16 = u16::MAX - 1;
+const SLOTS: usize = relsize::MAX_HEAP_TUPLES + 1;
+
+#[derive(Clone)]
+struct Lines {
+    state: [u16; SLOTS],
+    first: usize,
+    pending: Vec<Change>,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self { state: [0; SLOTS], first: SLOTS, pending: Vec::new() }
+    }
+}
+
+impl Lines {
+    fn prune(&mut self, horizon: u64, xids: &Xids) {
+        // Replay in heap order even when writers acquired xids out of order.
+        let n = self.pending.iter().position(|c| c.xid >= horizon).unwrap_or(self.pending.len());
+        for c in self.pending.drain(..n) {
+            if !c.committed(xids) {
+                continue;
+            }
+            let old = &mut self.state[c.old as usize];
+            let root = match *old {
+                DEAD | UNUSED => continue,
+                0 => c.old,
+                root => {
+                    *old = UNUSED;
+                    self.first = self.first.min(c.old as usize);
+                    root
+                }
+            };
+            if c.hot == 0 {
+                self.state[root as usize] = DEAD;
+            } else {
+                self.state[c.hot as usize] = root;
+            }
+        }
+    }
+}
+
 /// A page an update changed.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Page {
     /// Its table (0: the slot is empty) and block.
     table: u32,
     page: u32,
     /// pd_upper - pd_lower.
     free: u16,
-    /// Its line pointers (and PD_PAGE_FULL: `FULL`), the unused ones among them, and the
-    /// LP_DEAD ones a prune left (a VACUUM frees them).
+    /// High water mark and PD_PAGE_FULL. Reusing an offset never changes the mark.
     lps: u16,
-    unused: u16,
-    lp_dead: u16,
+    lines: Option<Box<Lines>>,
     /// The versions updates left dead here before the last one, not pruned yet (`Dead`), and
     /// the last one's (a prune removes each group once its updaters are past every snapshot).
     older: Dead,
@@ -121,8 +186,46 @@ impl Page {
         self.lps & FULL != 0
     }
 
+    fn retire(&mut self, xid: u64, old: u16, hot: u16) {
+        if old == 0 || old > self.items() || old as usize >= SLOTS {
+            return;
+        }
+        let lines = self.lines.get_or_insert_with(Default::default);
+        // Even repeated aborted writes must not grow the page without bound.
+        if lines.pending.len() < relsize::MAX_HEAP_TUPLES {
+            lines.pending.push(Change { xid, old, hot, confirmed: false });
+        }
+    }
+
+    /// PageAddItemExtended takes the first unused slot before extending
+    /// the line pointer array. A hole costs no additional ItemId.
+    fn place(&mut self, size: usize) -> Option<Tid> {
+        let need = size + heapsim::ITEM_ID;
+        if need > self.free as usize {
+            return None;
+        }
+        if let Some(lines) = &mut self.lines
+            && lines.first < SLOTS
+        {
+            let at = lines.first;
+            lines.state[at] = 0;
+            lines.first = (at + 1..SLOTS).find(|&i| lines.state[i] == UNUSED).unwrap_or(SLOTS);
+            self.free -= size as u16;
+            return Some((self.page, at as u16));
+        }
+        if self.items() as usize >= relsize::MAX_HEAP_TUPLES {
+            return None;
+        }
+        self.free -= need as u16;
+        self.lps += 1;
+        Some((self.page, self.items()))
+    }
+
     /// The dead versions a prune at `horizon` removes, taken out of the page.
-    fn prunable(&mut self, horizon: u64) -> Dead {
+    fn prunable(&mut self, horizon: u64, xids: &Xids) -> Dead {
+        if let Some(lines) = &mut self.lines {
+            lines.prune(horizon, xids);
+        }
         let mut out = Dead::default();
         for d in [&mut self.older, &mut self.last] {
             if d.any() && d.newest < horizon {
@@ -281,10 +384,9 @@ impl Record {
     /// prune reclaimed.) The page being filled and the tail keep their room and line pointers
     /// in `e`, the rest here.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn update_on(&mut self, e: &mut EstHeap, table: u32, page: u32, row: u64, len: usize, fillfactor: usize, xid: u64, horizon: u64, hot: bool) -> (Option<Tid>, u64) {
+    pub(super) fn update_on(&mut self, e: &mut EstHeap, table: u32, (page, off): Tid, row: u64, len: usize, fillfactor: usize, xid: u64, horizon: u64, hot: bool, xids: &Xids) -> (Option<Tid>, u64) {
         self.alloc();
         let size = heapsim::maxalign(len);
-        let need = size + heapsim::ITEM_ID;
         let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
         let minfree = reserve.max(heapsim::BLCKSZ / 10);
         let fill = e.pages > 0 && page == e.fill;
@@ -293,27 +395,29 @@ impl Record {
         let (i, kept) = self.page_slot(table, page);
         self.enter(i, kept, table, page, e.page_left(page));
         let p = &mut self.pages[i];
-        let (mut free, mut lps) = if fill {
-            (e.room, e.items)
+        // The fill and tail can have grown since the last update.
+        if fill {
+            p.lps = e.items | (p.lps & FULL);
+            p.free = e.room as u16;
         } else if let Some(t) = e.tail.as_ref().filter(|_| tail) {
-            (t.room, t.items)
-        } else {
-            (p.free as usize, p.items())
-        };
+            p.lps = t.items | (p.lps & FULL);
+            p.free = t.room as u16;
+        }
         let mut reclaimed = 0;
-        let mut full = p.full();
-        if full || free.saturating_sub(heapsim::ITEM_ID) < minfree {
-            let d = p.prunable(horizon);
+        if p.full() || (p.free as usize).saturating_sub(heapsim::ITEM_ID) < minfree {
+            let d = p.prunable(horizon, xids);
             if d.any() {
-                free += d.bytes as usize;
+                p.free = p.free.saturating_add(d.bytes);
                 reclaimed = u64::from(d.redirect) + u64::from(d.only);
-                p.unused += u16::from(d.only) + u16::from(d.chain);
-                p.lp_dead += u16::from(d.dead) + u16::from(d.chain);
-                full = false;
+                p.lps &= !FULL;
             }
         }
-        let fits = need <= free && (p.unused > 0 || (lps as usize) < relsize::MAX_HEAP_TUPLES);
-        let stays = fits && hot;
+        let tid = p.place(size);
+        if tid.is_none() {
+            p.lps |= FULL;
+        }
+        let stays = tid.is_some() && hot;
+        p.retire(xid, off, tid.filter(|_| hot).map_or(0, |t| t.1));
         let kind = match (only, stays) {
             (true, true) => Pruned::Unused,
             (true, false) => Pruned::Chain,
@@ -330,26 +434,11 @@ impl Record {
             bytes: size as u16,
             newest: xid,
         };
-        let tid = if fits {
-            if p.unused > 0 {
-                p.unused -= 1;
-                free -= size;
-            } else {
-                free -= need;
-                lps += 1;
-            }
-            Some((page, lps))
-        } else {
-            full = true;
-            None
-        };
         if fill {
-            (e.room, e.items) = (free, lps);
+            (e.room, e.items) = (p.free as usize, p.items());
         } else if let Some(t) = e.tail.as_mut().filter(|_| tail) {
-            (t.room, t.items) = (free, lps);
+            (t.room, t.items) = (p.free as usize, p.items());
         }
-        p.free = free.min(u16::MAX as usize) as u16;
-        p.lps = lps | if full { FULL } else { 0 };
         (tid, reclaimed)
     }
 
@@ -361,7 +450,7 @@ impl Record {
     /// the same page); left at this one's.
     /// `left`: the page's line pointers and free bytes as the page being filled left it
     /// (`EstHeap::page_left`), for one entering the record (`enter`).
-    pub(super) fn deleted_on(&mut self, table: u32, page: u32, len: usize, xid: u64, slot: &mut usize, left: Option<(u16, u16)>) {
+    pub(super) fn deleted_on(&mut self, table: u32, (page, off): Tid, len: usize, xid: u64, slot: &mut usize, left: Option<(u16, u16)>) {
         self.alloc();
         let size = heapsim::maxalign(len);
         let (i, kept) = match self.pages.get(*slot) {
@@ -371,6 +460,7 @@ impl Record {
         *slot = i;
         self.enter(i, kept, table, page, left);
         let p = &mut self.pages[i];
+        p.retire(xid, off, 0);
         p.older.add(&Dead { dead: 1, bytes: size.min(u16::MAX as usize) as u16, newest: xid, ..Default::default() });
     }
 
@@ -393,16 +483,9 @@ impl Record {
                 && (page != e.fill || e.pages == 0)
                 && e.tail.as_ref().is_none_or(|t| t.page != page)
                 && need + reserve <= p.free as usize
-                && (p.unused > 0 || (p.items() as usize) < relsize::MAX_HEAP_TUPLES)
+                && let Some(tid) = p.place(size)
             {
-                if p.unused > 0 {
-                    p.unused -= 1;
-                    p.free -= size as u16;
-                } else {
-                    p.free -= need as u16;
-                    p.lps += 1;
-                }
-                return Some((page, p.items()));
+                return Some(tid);
             }
             *at += 1;
         }
@@ -412,16 +495,22 @@ impl Record {
     /// A lazy VACUUM of `table`: the dead versions and line pointers it removes on its kept
     /// pages (versions of xids below `horizon`; their line pointers unused, a HOT chain root's
     /// left a redirect, their room free), and those pages with room as its free space map.
-    pub(super) fn vacuumed(&mut self, table: u32, horizon: u64) {
+    pub(super) fn vacuumed(&mut self, table: u32, horizon: u64, xids: &Xids) {
         if self.pages.is_empty() {
             return;
         }
         let mut fsm = Vec::new();
         for p in self.pages.iter_mut().filter(|p| p.table == table) {
-            let d = p.prunable(horizon);
-            p.free += d.bytes;
-            p.unused += u16::from(d.only) + u16::from(d.dead) + 2 * u16::from(d.chain);
-            p.unused += std::mem::take(&mut p.lp_dead);
+            let d = p.prunable(horizon, xids);
+            p.free = p.free.saturating_add(d.bytes);
+            if let Some(lines) = &mut p.lines {
+                for (i, state) in lines.state.iter_mut().enumerate() {
+                    if *state == DEAD {
+                        *state = UNUSED;
+                        lines.first = lines.first.min(i);
+                    }
+                }
+            }
             p.lps &= !FULL;
             if p.free as usize > heapsim::ITEM_ID {
                 fsm.push(p.page);
@@ -439,7 +528,7 @@ impl Record {
     /// Its occupied page and row slots by position (a slot's set is by its hash), the free
     /// space maps, then an FNV-1a hash of what came before (a record that fails it isn't
     /// used); zstd-compressed.
-    pub(super) fn encode(&self) -> Option<Vec<u8>> {
+    pub(super) fn encode(&self, xids: &Xids) -> Option<Vec<u8>> {
         if self.pages.is_empty() {
             return None;
         }
@@ -460,13 +549,26 @@ impl Record {
             for v in [p.table, p.page] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
-            for v in [p.free, p.lps, p.unused, p.lp_dead] {
+            // A clean reopen has no abort history. Keep pending offsets
+            // only with positive commit evidence, still subject to the horizon.
+            let state = p.lines.iter().flat_map(|l| l.state.iter().enumerate()).filter(|(_, s)| **s != 0);
+            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids)).collect();
+            for v in [p.free, p.lps, state.clone().count() as u16, pending.len() as u16] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
             for d in [&p.older, &p.last] {
                 b.extend_from_slice(&[d.redirect, d.only, d.dead, d.chain]);
                 b.extend_from_slice(&d.bytes.to_le_bytes());
                 b.extend_from_slice(&d.newest.to_le_bytes());
+            }
+            for (off, value) in state {
+                b.extend_from_slice(&(off as u16).to_le_bytes());
+                b.extend_from_slice(&value.to_le_bytes());
+            }
+            for c in pending {
+                b.extend_from_slice(&c.old.to_le_bytes());
+                b.extend_from_slice(&c.hot.to_le_bytes());
+                put(&mut b, c.xid);
             }
         }
         let rows: Vec<(usize, u64)> = self.rows.iter().copied().enumerate().filter(|(_, r)| *r != 0).collect();
@@ -515,7 +617,7 @@ impl Record {
         }
         let b = zstd::bulk::decompress(&bytes[8..], raw).ok()?;
         let (body, h) = b.split_at(b.len().checked_sub(8)?);
-        if fnv(body) != u64::from_le_bytes(h.try_into().ok()?) || body.first() != Some(&RECORD_VERSION) {
+        if fnv(body) != u64::from_le_bytes(h.try_into().ok()?) || !matches!(*body.first()?, RECORD_VERSION | COUNTS_ONLY) {
             return None;
         }
         let mut r = Reader { b: body, at: 1 };
@@ -524,7 +626,7 @@ impl Record {
         let mut slot = 0usize;
         for _ in 0..r.varint()? {
             slot = slot.checked_add(r.varint()? as usize)?;
-            // (Table and page, 4 bytes each; free, lps, unused, lp_dead, 2 each; two `Dead`s of 14.)
+            // (Table and page, 4 bytes each; free, lps, state and pending counts, 2 each; two `Dead`s of 14.)
             let f = r.take(PAGE_BYTES)?;
             let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
             let u16_at = |i: usize| u16::from_le_bytes(f[i..i + 2].try_into().unwrap());
@@ -536,18 +638,45 @@ impl Record {
                 bytes: u16_at(i + 4),
                 newest: u64::from_le_bytes(f[i + 6..i + 14].try_into().unwrap()),
             };
-            let p = Page {
+            let mut p = Page {
                 table: u32_at(0),
                 page: u32_at(4),
                 free: u16_at(8),
                 lps: u16_at(10),
-                unused: u16_at(12),
-                lp_dead: u16_at(14),
+                lines: None,
                 older: dead_at(16),
                 last: dead_at(30),
             };
-            if p.table == 0 {
+            let items = p.items();
+            if p.table == 0 || items as usize >= SLOTS {
                 return None;
+            }
+            // Older caches still give a safe high water mark. Never
+            // infer the position of a hole from their counts.
+            let (states, pending) = (u16_at(12), u16_at(14));
+            if body[0] == RECORD_VERSION && (states != 0 || pending != 0) {
+                if states > items || pending as usize >= SLOTS {
+                    return None;
+                }
+                let lines = p.lines.get_or_insert_with(Default::default);
+                let read = |r: &mut Reader<'_>| Some(u16::from_le_bytes(r.take(2)?.try_into().ok()?));
+                for _ in 0..states {
+                    let (off, value) = (read(&mut r)?, read(&mut r)?);
+                    if off == 0 || off > items || (value > items && !matches!(value, DEAD | UNUSED)) {
+                        return None;
+                    }
+                    lines.state[off as usize] = value;
+                    if value == UNUSED {
+                        lines.first = lines.first.min(off as usize);
+                    }
+                }
+                for _ in 0..pending {
+                    let (old, hot) = (read(&mut r)?, read(&mut r)?);
+                    if old == 0 || old > items || hot > items {
+                        return None;
+                    }
+                    lines.pending.push(Change { old, hot, xid: r.varint()?, confirmed: true });
+                }
             }
             *rec.pages.get_mut(slot)? = p;
         }
@@ -598,9 +727,84 @@ impl Record {
     }
 }
 
+/// Page state held by a rewrite. Save just this table's entries: the
+/// shared slots may be reused by other tables before rollback.
+#[derive(Default)]
+pub(super) struct SavedPages {
+    pages: Vec<Page>,
+    rows: Vec<(u64, (u32, bool))>,
+    fsm: Option<(Vec<u32>, usize)>,
+    spill: Vec<(u32, (u16, u16))>,
+}
+
+impl Record {
+    pub(super) fn take_table(&mut self, table: u32, heap: &EstHeap) -> SavedPages {
+        let mut old = SavedPages { fsm: self.fsm.remove(&table), ..Default::default() };
+        for p in self.pages.iter_mut().filter(|p| p.table == table) {
+            old.pages.push(std::mem::take(p));
+        }
+        self.spill.retain(|&(t, pg), v| {
+            if t == table {
+                old.spill.push((pg, *v));
+            }
+            t != table
+        });
+        // Row slots don't carry table ids. Look up the hashes of this
+        // heap's updated keys. Where the estimate lost its places, fall
+        // back to forget's invalidation of the row cache.
+        if heap.order == super::EstOrder::Unplaced {
+            if !old.pages.is_empty() {
+                self.rows.fill(0);
+            }
+        } else if !self.rows.is_empty() {
+            for &h in heap.moved.keys() {
+                if let Some(at) = self.row(h) {
+                    old.rows.push((h, at));
+                    self.set_row(h, None);
+                }
+            }
+        }
+        old
+    }
+
+    pub(super) fn restore_table(&mut self, table: u32, old: SavedPages) {
+        self.forget(table);
+        for p in old.pages {
+            let (i, _) = self.page_slot(table, p.page);
+            self.pages[i] = p;
+        }
+        self.spill.extend(old.spill.into_iter().map(|(pg, v)| ((table, pg), v)));
+        if let Some(fsm) = old.fsm {
+            self.fsm.insert(table, fsm);
+        }
+        for (row, at) in old.rows {
+            self.set_row(row, Some(at));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A redirect survives on-access pruning. Its dead heap-only successor
+    /// can be reused as soon as the last snapshot releases it.
+    #[test]
+    fn pruning_a_hot_chain_observes_the_horizon() {
+        let xids = Xids::new(10, |_| {});
+        let mut p = Page { table: 16_384, page: 0, lps: 4, free: 500, ..Default::default() };
+        let xid = xids.assign();
+        p.retire(xid, 1, 3);
+        xids.finish(xid, true);
+        let xid = xids.assign();
+        p.retire(xid, 3, 4);
+        xids.finish(xid, true);
+        p.prunable(xid, &xids);
+        assert_eq!(p.place(32), Some((0, 5)));
+        p.prunable(xids.horizon(), &xids);
+        assert_eq!(p.place(32), Some((0, 3)));
+        assert_eq!(p.place(32), Some((0, 6)));
+    }
 
     /// A kept record reads back as it was; a byte changed, the end cut off or another version
     /// gives none, so a torn or stale write starts the record empty.
@@ -610,15 +814,16 @@ mod tests {
         r.alloc();
         // (In their sets, as `page_slot` puts them: `page_at` looks there.)
         let (i, _) = r.page_slot(16_384, 307);
-        r.pages[i] = Page { table: 16_384, page: 307, free: 120, lps: 66 | FULL, unused: 1, lp_dead: 2, older: Dead { dead: 1, bytes: 112, newest: 9, ..Default::default() }, last: Dead { redirect: 1, bytes: 112, newest: 12, ..Default::default() } };
+        r.pages[i] = Page { table: 16_384, page: 307, free: 120, lps: 66 | FULL, lines: None, older: Dead { dead: 1, bytes: 112, newest: 9, ..Default::default() }, last: Dead { redirect: 1, bytes: 112, newest: 12, ..Default::default() } };
         let (i, _) = r.page_slot(16_384, 1);
         r.pages[i] = Page { table: 16_384, page: 1, free: 8, lps: 65, ..Default::default() };
         r.rows[3] = row_tag(0xdead_beef_0000_0003) | 307;
         r.fsm.insert(16_384, (vec![1, 2, 307], 1));
         r.spill.insert((16_384, 9), (150, 40));
-        let b = r.encode().unwrap();
+        let xids = Xids::new(10, |_| {});
+        let b = r.encode(&xids).unwrap();
         let back = Record::decode(&b).unwrap();
-        assert_eq!(back.encode().unwrap(), b);
+        assert_eq!(back.encode(&xids).unwrap(), b);
         assert_eq!(back.row(0xdead_beef_0000_0003), Some((307, false)));
         assert_eq!(back.fsm.get(&16_384), Some(&(vec![1, 2, 307], 1)));
         assert_eq!(back.spill.get(&(16_384, 9)), Some(&(150, 40)));
@@ -632,7 +837,7 @@ mod tests {
         }
         assert!(Record::decode(&b[..b.len() - 3]).is_none());
         assert!(Record::decode(&[]).is_none());
-        assert!(Record::default().encode().is_none());
+        assert!(Record::default().encode(&xids).is_none());
     }
 
     /// A page entering the record starts from its line pointers as the page being filled left
@@ -643,7 +848,7 @@ mod tests {
     fn a_page_enters_from_what_was_known_of_it() {
         let mut r = Record::default();
         r.alloc();
-        let at = |r: &Record, page| r.pages[r.page_at(16_384, page).unwrap()];
+        let at = |r: &Record, page| r.pages[r.page_at(16_384, page).unwrap()].clone();
         // (Left by the fill with 152 line pointers and 30 bytes.)
         let (i, kept) = r.page_slot(16_384, 6);
         r.enter(i, kept, 16_384, 6, Some((152, 30)));

@@ -55,14 +55,10 @@ fn tenth(f: fn()) {
     })
 }
 
-/// A `TENTH` fixture's load went to the store as the 420,000 rows' did: its transactions
-/// spilled as often, `n` times since `before` (`txn::TXN_SPILLS`). The one size that decides
-/// a table's layout in the last level: a spilled transaction's run stays in row blocks
-/// there, and rows that came through the memtable are rewritten by a compaction, into column
-/// blocks where those are on (agent 356's review). An INSERT … SELECT into unique indexes
-/// empty as it starts writes through the sink past its first rows (`dml::FreshUnique`,
-/// cand/a356-30), at both sizes: its runs are linked into the last level in row blocks as a
-/// spilled run's are, and a sink's flush isn't a spill, so such a load counts fewer.
+/// Check the load's write-buffer spills. Spills and sink runs both reach the last level
+/// in row blocks, but only spills count here. At both 42,000 and 420,000 rows the scan
+/// and join fixtures' chr() projections keep them on the buffered path, with one spill.
+/// The bitmap fixture lowers the limit further to exercise multiple sink runs as well.
 fn spilled(before: usize, n: usize) {
     assert_eq!(pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed) - before, n, "the load's spills");
 }
@@ -304,7 +300,7 @@ fn parallel_scans_match_serial_inner() {
     s.query("CREATE COLLATION und_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
     s.query("UPDATE big SET s = 'abc' WHERE id % 101 = 0").unwrap();
     s.query("DELETE FROM big WHERE id % 103 = 0").unwrap();
-    spilled(spills, 0);
+    spilled(spills, 1);
     let stat_before = seq_read(&mut s);
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -458,7 +454,7 @@ fn parallel_joins_match_serial_inner() {
          ANALYZE big; ANALYZE dim; ANALYZE multi",
     )
     .unwrap();
-    spilled(spills, 0);
+    spilled(spills, 1);
     let run = |s: &mut Session| -> Vec<Vec<String>> { JOIN_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_plans: Vec<&str> = JOIN_QUERIES.iter().map(|q| grouping(&mut s, q)).collect();
@@ -1864,11 +1860,16 @@ fn bitmap_quals_on_entries() {
 }
 
 fn bitmap_quals_on_entries_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
-    let engine = open_tenth(dir.path());
+    // At the usual scaled limit the sink takes the whole INSERT from row one,
+    // writing just one run each for the heap and primary key. Force two flushes
+    // and a spill of the remaining writes in this transaction.
+    let engine = pg_engine::storage::with_txn_spill_bytes(3 << 20, || open_tenth(dir.path()));
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(TENTH).unwrap();
-    let spills = pg_engine::txn::TXN_SPILLS.load(std::sync::atomic::Ordering::Relaxed);
+    let spills = pg_engine::txn::TXN_SPILLS.load(Relaxed);
+    let runs = pg_engine::txn::SINK_RUNS.load(Relaxed);
     s.query(
         "CREATE TABLE big4 (id int PRIMARY KEY, v int, d date, s text); \
          INSERT INTO big4 SELECT i, i % 1000, date '2020-01-01' + i % 3000, md5(i::text) FROM generate_series(1, 42000) i; \
@@ -1876,7 +1877,8 @@ fn bitmap_quals_on_entries_inner() {
          DELETE FROM big4 WHERE id % 7 = 0",
     )
     .unwrap();
-    // (big4's INSERT … SELECT writes through the sink: `spilled`.)
+    let written = pg_engine::txn::SINK_RUNS.load(Relaxed) - runs;
+    assert!(written >= 4, "expected multiple heap and primary-key runs, got {written} runs");
     spilled(spills, 1);
     s.query("VACUUM ANALYZE big4").unwrap();
     let queries = [
@@ -1974,6 +1976,40 @@ const VECTOR_QUERIES: &[&str] = &[
 fn vector_batches_match_rows() {
     // (Past the heap model's limit: read in storage order, a fill at a time.)
     on_session_thread(vector_batches_match_rows_inner);
+}
+
+/// A key that repeats across batches. Compare a worker scan with short chunks and
+/// a row-at-a-time scan. The float sum sees the addition order, and a group's extrema
+/// can change even after many batches with losing strings, ties or NULLs.
+#[test]
+fn repeated_groups_keep_float_order_and_text_extrema() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::{RUN_ROWS, started_here, with_chunks_per_worker, without_serial_inline};
+        use std::sync::atomic::Ordering::Relaxed;
+        pg_engine::exec::sizing::with_max_versions(100, || {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = open(dir.path());
+            let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            s.query("CREATE TABLE a (g int, x float8, n numeric(9,2), t text)").unwrap();
+            s.query(
+                "INSERT INTO a SELECT i % 313, CASE (i / 313) % 4 WHEN 0 THEN 1e17 WHEN 2 THEN -1e17 ELSE 1 END, i / 13.0, \
+                 CASE WHEN i % 313 = 0 OR i % 13 = 0 THEN NULL WHEN i % 3 = 0 THEN '' ELSE 'é' || (i * 197 % 101) END \
+                 FROM generate_series(1, 32000) i",
+            )
+            .unwrap();
+            s.query("ANALYZE a").unwrap();
+            last_level_only(&s);
+            let q = "SELECT g, count(*), sum(x), avg(n), min(t), max(t) FROM a GROUP BY g ORDER BY g";
+            s.query("SET min_parallel_table_scan_size = 0; SET max_parallel_workers_per_gather = 2").unwrap();
+            let (started, before) = (started_here(), RUN_ROWS.load(Relaxed));
+            let got = out(&mut s, q);
+            assert_eq!(got.len(), 313);
+            assert!(started_here() > started && RUN_ROWS.load(Relaxed) > before);
+            assert_eq!(got, with_chunks_per_worker(64, || out(&mut s, q)));
+            s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+            assert_eq!(got, without_serial_inline(|| out(&mut s, q)));
+        });
+    });
 }
 
 /// min / max over a text or varchar column goes through column batches (`partial::best_rows`

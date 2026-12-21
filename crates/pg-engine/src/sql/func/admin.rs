@@ -627,7 +627,7 @@ fn pg_show_all_settings(_: &[Value], c: &FnCtx) -> Result<SrfIter> {
 /// pg_column_toast_chunk_id(value): the chunk_id of the value's out-of-line copy, when it
 /// was read from a table storing it in its TOAST table.
 fn pg_column_toast_chunk_id(a: &[Value], c: &FnCtx) -> Result<Value> {
-    Ok(crate::exec::sizing::toast_chunk_id(&a[0], c.exec).map_or(Value::Null, Value::Oid))
+    Ok(crate::exec::sizing::toast_chunk_id(&a[0], c.exec)?.map_or(Value::Null, Value::Oid))
 }
 
 /// The rows of a TOAST table (`pg_toast.pg_toast_<table>`, read directly): its table's

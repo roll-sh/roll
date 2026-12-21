@@ -1144,17 +1144,6 @@ impl LikePattern {
         like_tokens_match(&self.0, chars.len(), |i| chars[i])
     }
 
-    /// The nonempty literal in a prefix test such as `ab%`, after
-    /// processing escapes. Any later literal or single-character wildcard
-    /// needs the full matcher.
-    pub(crate) fn literal_prefix(&self) -> Option<&[u8]> {
-        let segs = self.1.as_ref()?;
-        if !segs.mid.is_empty() || segs.tail.is_some() {
-            return None;
-        }
-        Some(segs.head.as_deref()?.as_bytes())
-    }
-
     /// Whether the pattern is of literals and `%` only: matched by bytes (`matches_bytes`).
     pub fn by_bytes(&self) -> bool {
         self.1.is_some()

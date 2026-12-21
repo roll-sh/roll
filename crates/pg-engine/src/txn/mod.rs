@@ -610,6 +610,7 @@ impl Database {
             publish: false,
             async_commit: None,
             new_storage: HashMap::new(),
+            est_undo: Vec::new(),
             si_locks: Vec::new(),
             sxact: false,
             deferrable: false,
@@ -983,6 +984,7 @@ struct Savepoint {
     /// Ids of subtransactions released into this one (they end as it does).
     committed: Vec<u64>,
     seq_undo_len: usize,
+    est_undo_len: usize,
     seq_drops_len: usize,
     /// The change stream's next record number when it was made (`repl::log::rolled_back_to`).
     log_seq: u32,
@@ -1094,6 +1096,15 @@ impl std::ops::DerefMut for Txn {
     fn deref_mut(&mut self) -> &mut TxnState {
         &mut self.0
     }
+}
+
+#[derive(Default)]
+struct StorageChanges {
+    /// Each enclosing replacement still needs cleanup on an outer abort.
+    depths: smallvec::SmallVec<[usize; 1]>,
+    /// rd_newRelfilelocatorSubid names the last depth until that change
+    /// aborts. PostgreSQL then clears it even if an older depth survives.
+    newest_valid: bool,
 }
 
 pub struct TxnState {
@@ -1232,9 +1243,9 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
-    /// Relations given new storage (TRUNCATE, a rewrite) in this transaction, by the
-    /// subtransaction depth that gave it (rd_newRelfilelocatorSubid).
-    new_storage: HashMap<u32, usize>,
+    /// Storage replacements (TRUNCATE, rewrite) by relation.
+    new_storage: HashMap<u32, StorageChanges>,
+    pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
 
@@ -2653,6 +2664,9 @@ impl TxnState {
         self.subxid_overflowed = false;
         self.report_subxacts();
         let undo = std::mem::take(&mut self.seq_undo);
+        if !self.est_undo.is_empty() {
+            crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, 0, committed);
+        }
         let renewed = std::mem::take(&mut self.new_storage);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
@@ -2761,6 +2775,13 @@ impl TxnState {
     /// entries (which end with it). A run of such writes alone is linked into the store at
     /// commit instead of being written again (`spill::Runs::take_linkable`).
     pub fn put_fresh(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        // A nested EXCEPTION block can start after its caller opened a
+        // sink. Journal these writes so ROLLBACK TO can undo them, keeping
+        // them out of the outer load's held rows and measurement as well.
+        if !self.savepoints.is_empty() && self.sink.is_some() {
+            self.loading = None;
+            return self.put(key, value);
+        }
         if self.read_only && !self.temp_key(&key) {
             bail!(
                 READ_ONLY_SQL_TRANSACTION,
@@ -2807,6 +2828,7 @@ impl TxnState {
     /// key or value made for it), unless the load holds or measures its rows.
     pub fn put_fresh_parts(&mut self, key: &[u8], head: &[u8], rest: &[u8]) -> Result<()> {
         if !self.read_only
+            && self.savepoints.is_empty()
             && self.held.is_none()
             && self.loading.is_none()
             && let Some(s) = &mut self.sink
@@ -2869,7 +2891,7 @@ impl TxnState {
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false).map(Some)
+        runs.fresh_run(self.write_cid, ts, false).map(|r| Some(r.dense_heap()))
     }
 
     /// The new heap, once for each row in key order. Subsequent
@@ -2975,7 +2997,7 @@ impl TxnState {
     }
 
     /// At the commit of a transaction that spilled: the buffer's writes in tables and indexes
-    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to a linkable run of
+    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to linkable runs of
     /// their own, so the runs of a load into a table with indexes link (the buffer's last
     /// entries are in every run's index range) and these aren't merged into the commit's
     /// file either. (Journal places mean nothing past the commit.)
@@ -2995,7 +3017,7 @@ impl TxnState {
             }
         }
         self.writes = rest.into_iter().collect();
-        runs.write(&mut linkable.into_iter(), true)
+        runs.write_fresh_buffer(linkable)
     }
 
     /// The sink's writes go in (`open_sink`): sorted, as linkable runs of the spilled writes
@@ -4801,6 +4823,7 @@ impl TxnState {
             xid: 0,
             committed: Vec::new(),
             seq_undo_len: self.seq_undo.len(),
+            est_undo_len: self.est_undo.len(),
             seq_drops_len: self.seq_drops.len(),
             log_seq: self.log.as_ref().map_or(0, |l| l.seq),
         });
@@ -4893,6 +4916,7 @@ impl TxnState {
         }
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
+        self.rollback_rewrites(i + 1, self.savepoints[i].est_undo_len);
         self.release_locks_above(i, journal_len);
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.retain(|a| a.3 <= i);
@@ -4925,16 +4949,6 @@ impl TxnState {
         self.savepoints[i].lock_id = self.db.next_txn.fetch_add(1, Ordering::Relaxed);
         self.savepoints[i].lock_ids.clear();
         self.savepoints.truncate(i + 1);
-        let renewed: Vec<u32> = self
-            .new_storage
-            .iter()
-            .filter(|(_, d)| **d > i)
-            .map(|(r, _)| *r)
-            .collect();
-        self.new_storage.retain(|_, d| *d <= i);
-        for rel in renewed {
-            crate::exec::sizing::storage_rolled_back(rel, &self.db);
-        }
         // Large-object descriptors opened in the rolled back subtransaction close.
         for d in &mut self.lo_descs {
             if d.as_ref().is_some_and(|d| d.subid > i) {
@@ -4980,8 +4994,12 @@ impl TxnState {
         for d in self.lo_descs.iter_mut().flatten() {
             d.subid = d.subid.min(i);
         }
-        for d in self.new_storage.values_mut() {
-            *d = (*d).min(i);
+        for changes in self.new_storage.values_mut() {
+            let depths = &mut changes.depths;
+            if depths.last().is_some_and(|&d| d > i) {
+                depths.retain(|d| *d < i);
+                depths.push(i);
+            }
         }
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.iter_mut().for_each(|a| a.3 = a.3.min(i));
@@ -4997,13 +5015,18 @@ impl TxnState {
 
     /// Relation `rel` got new storage (a new relfilenode) in the current subtransaction.
     pub fn mark_new_storage(&mut self, rel: u32) {
-        self.new_storage.insert(rel, self.savepoints.len());
+        let depth = self.savepoints.len();
+        let changes = self.new_storage.entry(rel).or_default();
+        if changes.depths.last() != Some(&depth) {
+            changes.depths.push(depth);
+        }
+        changes.newest_valid = true;
     }
 
     /// Whether `rel` was created, or given new storage, in the current subtransaction
     /// (rd_createSubid / rd_newRelfilelocatorSubid), so TRUNCATE can empty it in place.
     pub fn storage_new_here(&self, rel: u32) -> bool {
-        if self.new_storage.get(&rel) == Some(&self.savepoints.len()) {
+        if self.new_storage.get(&rel).is_some_and(|s| s.newest_valid && s.depths.last() == Some(&self.savepoints.len())) {
             return true;
         }
         let base = match self.savepoints.last() {
@@ -5192,6 +5215,7 @@ impl TxnState {
         if repl.is_some() {
             writes.push((placeholder.clone(), None));
         }
+        let est_undo = &self.est_undo;
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
             // Other DDL committed since this transaction's began: its catalog changes are
             // carried onto the current catalog (the commit lock is held, so it stays current).
@@ -5244,6 +5268,9 @@ impl TxnState {
             }
             // (Estimates of tables too big to model that changed: durable with it, in commit
             // order, `sizing::estkeep`.)
+            if !est_undo.is_empty() && let Some(cat) = catalog.borrow().as_deref() {
+                crate::exec::sizing::estkeep::take_rewrites(db, cat, est_undo, writes);
+            }
             crate::exec::sizing::estkeep::take(db, catalog.borrow().as_deref(), writes);
             Ok(())
         };
@@ -5416,9 +5443,25 @@ impl TxnState {
         self.xact_locks.retain(|h| !holders.contains(h));
     }
 
+    /// Undo storage replacements at and below the aborted nesting level
+    /// before releasing the table locks. Keep each parent's depth so an
+    /// eventual outer abort also discards its replacement heap.
+    fn rollback_rewrites(&mut self, depth: usize, keep: usize) {
+        crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, keep, false);
+        self.new_storage.retain(|&rel, changes| {
+            if changes.depths.last().is_some_and(|&d| d >= depth) {
+                changes.depths.retain(|d| *d < depth);
+                changes.newest_valid = false;
+                crate::exec::sizing::storage_rolled_back(rel, &self.db);
+            }
+            !changes.depths.is_empty()
+        });
+    }
+
     /// An error aborted the running (sub)transaction (AbortTransaction /
     /// AbortSubTransaction): its locks go now, not when the block is rolled back.
     pub fn release_aborted_locks(&mut self) {
+        self.rollback_rewrites(self.savepoints.len(), self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
             Some(i) => {
                 let sp = &self.savepoints[i];

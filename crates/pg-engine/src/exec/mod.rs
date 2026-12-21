@@ -468,6 +468,13 @@ pub trait Node {
     fn pipeline_projected(&mut self, _spec: Arc<partial::Spec>, _ctx: &ExecCtx) -> Result<Option<u8>> {
         Ok(None)
     }
+
+    /// A right semi join on one integer column, with no residual condition.
+    /// Return each matching candidate range once, in first-probe order.
+    /// None leaves the input ready for the join's ordinary row loop.
+    fn semi_matches(&mut self, _col: usize, _built: &pipe::Built, _ctx: &ExecCtx) -> Result<Option<Vec<(u32, u32)>>> {
+        Ok(None)
+    }
 }
 
 pub type BoxNode = Box<dyn Node>;
