@@ -46883,6 +46883,19 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Preserve estimated heap positions across prepared ALTER** (cand/a364-11, 2026-12-21).
+A completed rewrite used to replace the old layout before commit. Other
+commits and shutdown could then store that layout under the old relfilenode.
+On c69f77b2ca, ROLLBACK PREPARED after reopen returned (1605158517,48479)
+for row 165. PostgreSQL 18.6 preserved (0,165), xmin and the integer value.
+Move the prior estimate and btree summaries to transaction undo before the
+swap. Only the writer can flush its replacement, as part of COMMIT or into
+PREPARE's existing write set. Restore on abort before releasing table locks.
+No format change. Covers ALTER rewrites of estimated heaps only.
+Disabling the guard for unrelated commits reproduced the same wrong ctid.
+All targets, 67 big_tables and 5 twophase in verify and verify-checked,
+and all 3 plain golden tests passed. No performance claim.
+
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep
 their keys. Reuse short tuple lengths only after checking tags, text lengths

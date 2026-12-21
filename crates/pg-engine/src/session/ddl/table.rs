@@ -4142,6 +4142,7 @@ impl Ddl<'_, '_> {
             for (_, row) in &mut rows {
                 *row = checked(std::mem::take(row))?;
             }
+            crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
             crate::exec::sizing::rekey_rewrite(old, new, None, self.ctx);
             let (tids, live) = crate::exec::sizing::loaded_rewrite(new, &rows, self.ctx);
             crate::exec::toast::replace_heap(new, &rows, &tids, run, self.ctx)?;
@@ -4151,6 +4152,9 @@ impl Ddl<'_, '_> {
         }
         // With new row ids the heap and all its index entries are fresh.
         let entries = self.rewrite_rows(new, &mut rows, &checked, &bixs, written.as_mut())?;
+        if fresh {
+            crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
+        }
         crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
@@ -4824,6 +4828,7 @@ impl Ddl<'_, '_> {
     fn rewrite_heap_rows(&self, t: &Table) -> Result<()> {
         let mut rows = self.table_rows(t)?;
         crate::exec::sizing::in_heap_order(t, &mut rows, self.ctx);
+        crate::exec::sizing::estkeep::before_rewrite(t, self.ctx);
         let tids = crate::exec::sizing::loaded(t, &rows, false, self.ctx);
         let keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
         crate::exec::sizing::stamp_tids(&keys, &tids, self.ctx)
