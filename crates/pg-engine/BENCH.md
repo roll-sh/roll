@@ -13165,6 +13165,58 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H integer right semi joins (agent 365, 2026-12-21)
+
+| SF 0.05 | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new median ms | Δ % | PostgreSQL 18.6 M instructions |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | q04 | 1483.47 → 174.91 | -88.21 | 670.68 → 117.43 | -82.49 | 169.75 → 29.90 | -82.39 | 406.56 |
+| plain dist | q09 | 847.77 → 848.22 | +0.05 | 731.53 → 708.20 | -3.19 | 177.25 → 175.05 | -1.24 | 517.43 |
+| plain dist | q18 | 1545.59 → 1545.62 | +0.00 | 808.67 → 778.39 | -3.74 | 191.60 → 187.15 | -2.32 | 891.79 |
+| plain dist | q06 | 556.23 → 556.27 | +0.01 | 394.92 → 395.38 | +0.12 | 105.80 → 102.50 | -3.12 | 96.63 |
+| merged PGO | q04 | 1210.55 → 155.29 | -87.17 | 528.74 → 95.54 | -81.93 | 130.00 → 23.95 | -81.58 | 406.56 |
+| merged PGO | q09 | 732.40 → 732.30 | -0.01 | 539.03 → 526.55 | -2.31 | 132.20 → 125.90 | -4.77 | 517.43 |
+| merged PGO | q18 | 1256.51 → 1256.49 | -0.00 | 585.86 → 586.64 | +0.13 | 134.10 → 132.05 | -1.53 | 891.79 |
+| merged PGO | q06 | 474.29 → 474.29 | +0.00 | 308.75 → 308.78 | +0.01 | 79.30 → 77.75 | -1.95 | 96.63 |
+
+| SF1, 22 queries | Base → new G user instructions | Δ % | Base → new G cycles | Δ % | Base → new total ms | Δ % | Peak anon + shmem MiB, B/N/N/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | 63.33312 → 63.33703 | +0.01 | 56.62080 → 58.19975 | +2.79 | 5952.55 → 6239.55 | +4.82 | 1620.1 / 1613.2 / 1619.8 / 1617.2 |
+| merged PGO | 58.65499 → 58.66178 | +0.01 | 49.98587 → 49.64952 | -0.67 | 5256.95 → 5169.80 | -1.66 | 1618.8 / 1620.3 / 1620.6 / 1617.6 |
+
+| Conditions | Reading |
+|---|---|
+| Build and data | `36e64681ac` → `8cebc94186`, format 4, 2 GiB cache, workers 2 per Gather / 8 maximum |
+| Lane C | Fresh server and snapshot per arm, warm then five runs per query at SF 0.05 and one at SF1, B/N/N/B, server cgroup perf and client wall time |
+| PostgreSQL 18.6 | Separate warm five-run SF 0.05 comparison, 0.07 foreign cores, q04 44.6 ms |
+| plain dist foreign cores | SF 0.05 0.29 / 0.24, SF1 0.15 / 0.09 |
+| merged PGO foreign cores | SF 0.05 0.03 / 0.01, SF1 0.00 / 0.00 |
+| Merged profile | Both trained once, both using f33b21c998a2, 1 of 300 layout sizes changed (next_raw_ref −448 bytes) |
+| Results | All 22 SF1 counts and hashes match. Both scales match 18.6 rows for the four queries. COSTS OFF plans agree except SF1 q18 (serial on roll). |
+
+| SF1 plain dist vs PostgreSQL 18.6, three warm runs, 0.02 foreign cores | PG → base M instructions | Base / PG | PG → base M cycles | PG → base median ms |
+|---|---:|---:|---:|---:|
+| q04 | 1002.45 → 895.97 | 0.8938 | 1110.73 → 1013.41 | 143.60 → 95.00 |
+| q09 | 13187.54 → 6037.25 | 0.4578 | 13486.45 → 8287.70 | 1380.00 → 709.50 |
+| q18 | 40896.68 → 13923.99 | 0.3405 | 31072.13 → 11064.71 | 3128.90 → 764.70 |
+| q06 | 4760.51 → 2694.75 | 0.5661 | 4197.43 → 1899.88 | 471.60 → 223.60 |
+
+| SF1 merged PGO | Sweep cycles Δ | Sweep ms Δ | Five runs cycles Δ | Five runs median ms Δ | Profile cycles Δ | Profile median ms Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q12 | +0.73% | +1.00% | +0.458% | +0.523% | — | — |
+| q13 | +5.19% | +4.24% | -3.193% | -2.246% | — | — |
+| q14 | +1.12% | +3.79% | +1.427% | +1.738% | -0.178% | -1.505% |
+| q15 | +3.75% | +7.38% | +0.193% | -0.907% | — | — |
+| q17 | -0.03% | +1.87% | -0.252% | -2.107% | — | — |
+| q20 | +4.62% | +2.34% | +1.834% | +4.899% | -1.185% | -2.573% |
+| q21 | +2.04% | +0.26% | -0.244% | +0.919% | — | — |
+| q22 | +0.54% | +1.29% | +0.707% | -0.676% | — | — |
+
+| Focused SF1 checks | Conditions |
+|---|---|
+| Five runs | Eight queries at or above 1% in cycles or time, B/N/N/B, foreign cores 0.00 / 0.00 |
+| Profile | Remaining two, 24 runs of q14 and 32 of q20 per arm, B/N/N/B, foreign cores 0.08 / 0.00, cycles:u period 4000003 |
+| Scope | Median elapsed per arm, cycles per execution, both orders combined. Neither profile sampled semi_matches. |
+
 ## Planning sorted lookups once per block (cand/a365-5, 2026-12-21)
 
 | SF1 format 4, lane C, plain dist | ac5d0d12e4 G user instructions | n5 G user instructions | B/N % | N/B % | both % | cycles % | wall ms B | wall ms N | wall % |

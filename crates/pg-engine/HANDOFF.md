@@ -41457,6 +41457,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
+
+SF1 q04, q09, q18 and q06 already beat 18.6 on 36e64681ac. The scoreboard used SF 0.05.
+There q04's hash semi join spent 82% of instructions scanning the probes in heap order.
+For one integer key and one batch, keep the first passing TID per matching range, sort
+only those ranges, then emit each build chain once. A missing value restarts at the
+same snapshot. Require a stamped modelled heap, no residual and only nonthrowing filters.
+BENCH "TPC-H integer right semi joins" has both builds. Small q04 now takes 0.43× PG's
+instructions on plain dist. All 22 SF1 hashes and counts match. Plain SF1 cycles rose
+2.79%, merged PGO cycles fell 0.67%. Watch q13–15 and q20, slower in the PGO sweep
+but within noise or faster in focused checks. No plan changes. SF1 q18 still lacks
+PG's Gather Merge. Next small gap by instructions is q18, then q06 and q09.
+Parked q20 LIKE (earlier PGO sweep slower) and scoped q11 (q22 elapsed rose twice).
+Neither is a proven lower bound. See agent 365's plan.md for profiles and patches.
+
 ## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
 
 PointReader records each L1 block's first key once. Prefetch and plan by block, then
