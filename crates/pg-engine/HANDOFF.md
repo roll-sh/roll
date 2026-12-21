@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
+
+An indexless heap can take 256 short generate_series rows at a time through
+StoredInsert. Only pure built-in projections run ahead of placement. Flush the
+pending rows on error so the preceding insert attempts still count. Long rows
+and callbacks keep their usual path. Reuse single-function result vectors and
+evaluate checked integer division in kernels. A strictly larger btree key that
+fits the rightmost leaf needs no search or duplicate handling. Tests compare
+CTIDs and counts against ordinary insertion and btree images against full descents.
+Plain dist used 23.4% fewer instructions for pgbench init, 8.2% fewer for OLTP
+and 8.0% fewer for analytic load. Analytic peak RSS rose 0.4% with mixed orders.
+The gaps to 18.6 are 0.23, 0.57 and 1.13 G instructions. Numeric division
+and casts in the analytic projections are the next target.
+
 ## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
 
 A large plain INSERT SELECT opens the sink after first-row defaults and checks.
@@ -46914,6 +46928,21 @@ No format change. Covers ALTER rewrites of estimated heaps only.
 Disabling the guard for unrelated commits reproduced the same wrong ctid.
 All targets, 67 big_tables and 5 twophase in verify and verify-checked,
 and all 3 plain golden tests passed. No performance claim.
+
+**Write dense CREATE TABLE AS runs without a Bloom filter** (cand/a364-10, 2026-12-21).
+CTAS queues row ids, tuple lengths and stored sizes once until the model
+decision. The estimated heap places subsequent rows directly. Dense fresh
+runs use the existing all-pass filter encoding. A short value whose hidden
+row id changes in the last byte only can use a four-byte entry between
+restarts. The 900k-row heap's blocks and block index matched byte for byte.
+The filter cost 1,125,000 bytes. No change to recovery, sync or compression.
+Plain dist, lane B at 0.96 / 1.54 foreign cores, 3.57334 to 3.13453 G user
+instructions (−12.28%), just under 18.6's 3.16 G. VmHWM 143.2 to 116.2 MiB.
+Indexed hits took 0.47% fewer instructions, 0.60% fewer with the reader
+held fixed. Throughput varied with load. No wall time claim.
+All targets, lib and big_tables in both verify profiles and golden passed.
+Wrong key bytes and wrong buffered lengths both failed tests. No codec change.
+All four maintenance cells are under their earlier 18.6 instruction counts.
 
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep

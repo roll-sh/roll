@@ -73,6 +73,9 @@ pub enum K {
     /// `substring(text FROM start FOR count)` of constants, the count not negative
     /// (`string::substr_chars`; TPC-H q22's country codes).
     Substr(Box<K>, i64, i64),
+    /// An integer divided by a constant ±10^scale in numeric, then cast
+    /// to numeric(p,s) or float8 (no typmod). See `scaled_integer`.
+    ScaledInt { arg: Box<K>, scale: u32, negative: bool, typmod: Option<i32> },
 }
 
 /// A numeric operator a kernel computes without allocating (`K::Num`).
@@ -1051,6 +1054,31 @@ pub fn compile_bound(e: &Expr, ctx: &super::ExecCtx) -> Option<K> {
     compile(&bound)
 }
 
+/// A cast that discards numeric division's display scale. Neither the
+/// numerator's cast to numeric nor the division may itself apply a typmod.
+pub(super) fn scaled_integer(e: &Expr) -> Option<K> {
+    use DataType as T;
+    let Expr::Cast(call, T::Numeric(-1), to, _) = e else { return None };
+    let typmod = match to {
+        T::Float8 => None,
+        T::Numeric(m) if *m >= 4 => Some(*m),
+        _ => return None,
+    };
+    let Expr::Call(def, args, T::Numeric(-1)) = call.as_ref() else { return None };
+    if !def.strict || def.spread || def.coll.is_some() || !crate::sql::func::ops::is_numeric_division(def.imp) {
+        return None;
+    }
+    let [Expr::Cast(x, T::Int2 | T::Int4 | T::Int8, T::Numeric(-1), _),
+         Expr::Const(Value::Numeric(d), T::Numeric(_))] = args.as_slice() else { return None };
+    let crate::types::Numeric::Finite { int, scale } = d.as_ref() else { return None };
+    let zeros = int.trailing_zero_digits();
+    let scale = (zeros as u32).checked_sub(*scale)?;
+    if scale > 22 || int.num_digits() != zeros + 1 || int.digit(zeros) != 1 {
+        return None;
+    }
+    Some(K::ScaledInt { arg: Box::new(compile(x)?), scale, negative: int.is_negative(), typmod })
+}
+
 fn compile_node(e: &Expr) -> Option<K> {
     Some(match e {
         Expr::Col(i, _) => K::Col(*i),
@@ -1576,6 +1604,24 @@ impl K {
                     _ => return None,
                 }
             }
+            K::ScaledInt { arg, scale, negative, typmod } => {
+                let Some(x) = arg.int(row)? else { return Some(Value::Null) };
+                // |x| <= 2^53 < 10^16. For x != 0 the quotient's base-10000
+                // weight is at most floor((15 - scale)/4). select_div_scale
+                // uses that weight or less, hence retains at least scale digits.
+                if x.unsigned_abs() > 1 << 53 {
+                    return None;
+                }
+                let x = if *negative { -x } else { x };
+                if let Some(m) = typmod {
+                    let n = crate::types::Numeric::from_parts(x.into(), *scale);
+                    Value::numeric(n.apply_typmod(*m).ok()?)
+                } else {
+                    // Both operands are exact in binary64 through 10^22.
+                    // Negate the integer first so numeric zero stays +0.
+                    Value::Float8(x as f64 / POW10[*scale as usize] as f64)
+                }
+            }
             K::Cast(a, types, explicit) => {
                 let v = a.run(row)?;
                 if v.is_null() {
@@ -1601,6 +1647,47 @@ impl K {
 #[cfg(test)]
 mod tests {
     use super::{NumOp, num_op};
+
+    /// Compare the projection with full numeric division followed by the
+    /// original cast, including the result's display scale and sign of zero.
+    #[test]
+    fn scaled_integer_casts_match_numeric_division() {
+        use crate::sql::{expr::Expr, func};
+        use crate::types::{DataType as T, Numeric, Value};
+        let div = func::registry().binops["/"].iter().find(|f| func::ops::is_numeric_division(f.imp)).unwrap();
+        let cast = |d: &str, to: T| {
+            let x = Expr::Cast(Box::new(Expr::Col(0, T::Int8)), T::Int8, T::NUMERIC, false);
+            let y = Expr::Const(Value::numeric(Numeric::parse_pg(d).unwrap()), T::NUMERIC);
+            let q = Expr::Call(div.clone(), vec![x, y], T::NUMERIC);
+            Expr::Cast(Box::new(q), T::NUMERIC, to, false)
+        };
+        let decimal = |p, s: i32| T::Numeric(4 + (p << 16) + (s & 0x7ff));
+        for d in ["1.0", "10.000", "-100.00", "1000", "1e4", "-1e17", "1e22"] {
+            for to in [T::Float8, decimal(12, 2), decimal(20, 6), decimal(16, -1), decimal(30, 25)] {
+                let e = cast(d, to);
+                let ks = crate::exec::nodes::arith_kernels([&e].into_iter()).unwrap();
+                let fast = ks[0].as_ref().unwrap();
+                assert!(matches!(fast, super::K::ScaledInt { .. }));
+                let full = super::compile(&e).unwrap();
+                for x in [0, 5, 125, 9999, 10000, 10001, 99999999999999, (1i64 << 53) - 1, 1 << 53] {
+                    for v in [Value::Int8(x), Value::Int8(-x), Value::Null] {
+                        let r = &[v][..];
+                        let (a, b) = (fast.run(r), full.run(r));
+                        match (&a, &b) {
+                            (Some(Value::Float8(x)), Some(Value::Float8(y))) => assert_eq!(x.to_bits(), y.to_bits()),
+                            (Some(Value::Numeric(x)), Some(Value::Numeric(y))) => assert_eq!(x.to_string(), y.to_string()),
+                            _ => assert_eq!(a, b, "{r:?} / {d}"),
+                        }
+                    }
+                }
+                assert!(fast.run(&[Value::Int8((1 << 53) + 1)][..]).is_none());
+            }
+        }
+        for d in ["0", "8", "10.01", "0.1", "1e23", "NaN", "Infinity"] {
+            assert!(super::scaled_integer(&cast(d, T::Float8)).is_none());
+        }
+        assert!(super::scaled_integer(&cast("100", T::NUMERIC)).is_none());
+    }
 
     /// `cols::skip_cols` steps over n values to where `skip_value` n times does, for every
     /// kind of value a row holds, and fails where it fails (a row cut short).

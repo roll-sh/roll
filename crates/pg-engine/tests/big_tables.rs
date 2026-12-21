@@ -1202,6 +1202,15 @@ fn generated_load_expressions() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
         (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
         WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
+    // Both assignment casts discard the division's display scale. Compare
+    // with an unbounded quotient sent through text, including halfway cases.
+    run(&mut s, "INSERT INTO gen (i,x,y) SELECT i, i / -100.00, i / 1000.0 FROM generate_series(-125,125) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE h IS NULL
+        AND x = (i / -100.00)::text::float8 AND y::text = ((i / 1000.0)::text::numeric(12,2))::text"), ["[Int8(251)]"]);
+    for sql in ["SELECT ((i + 1) / 100.0)::float8 FROM generate_series(2147483646,2147483647) i",
+                "SELECT (i / 100.0)::numeric(3,1) FROM generate_series(9994,9995) i"] {
+        assert_eq!(s.query(sql).unwrap_err().code, "22003");
+    }
     let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
     assert_eq!(err.code, "22012");
     let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
@@ -2939,6 +2948,18 @@ fn create_table_as_streams_its_rows() {
         for (row, want) in actual.iter().zip(&expected) {
             assert_eq!(row, want);
         }
+        // A later index probes the new heap by hidden row id. Look up
+        // rows on both sides of key-byte boundaries and across runs.
+        run(&mut s, "CREATE UNIQUE INDEX fast_id ON fast(id);
+            SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let probe = "SELECT a, b, c FROM fast WHERE id = 284";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {probe}")).join(" ").contains("Index Scan"));
+        for id in [1, 284, 285, 286, 512, 1003, 1501, 2001, 2002] {
+            let lookup = |t| format!("SELECT a, b, c FROM {t} WHERE id = {id}");
+            assert_eq!(rows(&mut s, &lookup("fast")), rows(&mut s, &lookup("slow")));
+        }
+        run(&mut s, "RESET enable_seqscan;\nRESET enable_bitmapscan");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2951,6 +2972,8 @@ fn create_table_as_streams_its_rows() {
     drop(eng);
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+    assert_eq!(rows(&mut s, "SELECT a, b, c FROM fast WHERE id = 2002"), rows(&mut s, "SELECT a, b, c FROM slow WHERE id = 2002"));
     assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
                rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
 }
