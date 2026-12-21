@@ -71,7 +71,7 @@ fn max_limit() -> u32 {
     max_versions().min(u32::MAX as usize) as u32
 }
 
-pub(crate) fn max_versions() -> usize {
+fn max_versions() -> usize {
     match MAX_VERSIONS_HERE.with(|m| m.get()) {
         0 => default_max_versions(),
         n => n,
@@ -5998,15 +5998,16 @@ impl<'t> Loading<'t> {
     /// A row of values under `key`: its compression noted, its layout taken. The TIDs placed
     /// now are appended to `tids`, all waiting rows before this one.
     pub fn add_row(&mut self, key: &[u8], row: &[Value], ctx: &ExecCtx, tids: &mut Vec<Tid>) {
-        let (len, exts) = self.measure(key, row, ctx);
+        note_compression(self.t, row, Some(key), ctx);
+        let (len, exts) = layout(self.t, row, ctx, &HashSet::new());
         self.add(key, len, exts, ctx, tids)
     }
 
-    /// Take a decoded row's layout as it arrives, even if the caller is
-    /// buffering the rows itself while waiting for the model decision.
-    pub(crate) fn measure(&self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> (usize, Vec<NewExt>) {
-        note_compression(self.t, row, Some(key), ctx);
-        layout(self.t, row, ctx, &HashSet::new())
+    /// A row stored as it was (no value out of line, its tuple of `len` bytes, at most
+    /// `TOAST_THRESHOLD`: nothing compressed or noted, as `inserted_stored` takes it).
+    pub fn add_stored(&mut self, key: &[u8], len: usize, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
+        debug_assert!(len <= TOAST_THRESHOLD);
+        self.add(key, len, Vec::new(), ctx, tids)
     }
 
     fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
@@ -6031,7 +6032,7 @@ impl<'t> Loading<'t> {
         tids.push(self.place(key, len));
     }
 
-    pub(crate) fn place(&mut self, key: &[u8], len: usize) -> Tid {
+    fn place(&mut self, key: &[u8], len: usize) -> Tid {
         let (est, bulk, txn) = self.est.as_mut().expect("loading into an estimate");
         est.writes += 1;
         // A fresh load has only one writer, no free space to reuse and
@@ -6047,7 +6048,7 @@ impl<'t> Loading<'t> {
             .expect("a fresh heap places every row")
     }
 
-    pub(crate) fn begin_estimate(&mut self, ctx: &ExecCtx) {
+    fn begin_estimate(&mut self, ctx: &ExecCtx) {
         // Too big to model: each row's TID as the estimate places it, for the caller to
         // store with it (as a modelled heap's), so its ctid and heap order are PostgreSQL's
         // whatever the table's key. Rows in key order are as stored.
@@ -6074,19 +6075,8 @@ impl<'t> Loading<'t> {
             untrack(&ctx.sess.db, t, Some(est));
             return Vec::new();
         }
-        Self::model(t, self.frozen, self.buf.into_iter(), ctx)
-    }
-
-    /// The small case, also used when CREATE TABLE AS holds the batch
-    /// itself. Make each waiting row's key only when the heap needs it.
-    pub(crate) fn model(
-        t: &Table,
-        frozen: bool,
-        rows: impl ExactSizeIterator<Item = (smallvec::SmallVec<[u8; 17]>, usize, Vec<NewExt>)>,
-        ctx: &ExecCtx,
-    ) -> Vec<Tid> {
-        debug_assert!(rows.len() <= max_versions());
-        let xid = if rows.len() == 0 {
+        let rows = self.buf;
+        let xid = if rows.is_empty() {
             0
         } else {
             ctx.txn.borrow_mut().cur_xid()
@@ -6107,7 +6097,7 @@ impl<'t> Loading<'t> {
         } = &mut *rf;
         let mut h = Heap::new(heap_fillfactor(t));
         let mut mode = InsertMode::bulk().with_fillfactor(heap_fillfactor(t));
-        mode.frozen = frozen;
+        mode.frozen = self.frozen;
         let tt = toast.entry(t.oid).or_default();
         let mut tids = Vec::with_capacity(rows.len());
         for (k, len, exts) in rows {

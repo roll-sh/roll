@@ -13903,6 +13903,25 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
+
+A large plain INSERT SELECT opens the sink after first-row defaults and checks.
+The sink hides writes until it closes. In 5b an index or CHECK function could
+insert duplicate keys or miss earlier rows through a STABLE wrapper. In 5c an
+internal alias could disguise a callback as md5. Check registered names and
+OIDs before deferring, using FreshUnique or opening a sink. Sequence and time
+defaults, scalar casts and IN comparisons qualify. Retain rows for AFTER and
+transition events after close. Journal nested savepoint writes. Split buffered
+fresh writes around disjoint runs at commit. Keeping all blocks cached added
+5 MiB at init and 10 MiB overall. After a measured reload, unindexed ANALYZE
+and primary builds on modelled heaps reuse warm blocks and leave cold ones to queries.
+On 5d, analytic cycles rose 3.2% in plain dist and fell 2.4% with merged PGO.
+PGO pgbench and OLTP instructions fell 10% and 13%. COPY wall was flat.
+5e tests both scan paths across CTAS, ALTER and savepoint rollback. In 5f the parallel
+scan and join fixtures expect one spill each. A 3 MiB limit in the bitmap fixture
+keeps multiple heap and primary-key runs plus a spill after the sink opens earlier.
+Next investigate heap placement, expression evaluation and btree inserts.
+
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
 
 Analytic load spent CPU formatting each digest byte separately and evaluating
@@ -46895,21 +46914,6 @@ No format change. Covers ALTER rewrites of estimated heaps only.
 Disabling the guard for unrelated commits reproduced the same wrong ctid.
 All targets, 67 big_tables and 5 twophase in verify and verify-checked,
 and all 3 plain golden tests passed. No performance claim.
-
-**Write dense CREATE TABLE AS runs without a Bloom filter** (cand/a364-10, 2026-12-21).
-CTAS queues row ids, tuple lengths and stored sizes once until the model
-decision. The estimated heap places subsequent rows directly. Dense fresh
-runs use the existing all-pass filter encoding. A short value whose hidden
-row id changes in the last byte only can use a four-byte entry between
-restarts. The 900k-row heap's blocks and block index matched byte for byte.
-The filter cost 1,125,000 bytes. No change to recovery, sync or compression.
-Plain dist, lane B at 0.96 / 1.54 foreign cores, 3.57334 to 3.13453 G user
-instructions (−12.28%), just under 18.6's 3.16 G. VmHWM 143.2 to 116.2 MiB.
-Indexed hits took 0.47% fewer instructions, 0.60% fewer with the reader
-held fixed. Throughput varied with load. No wall time claim.
-All targets, lib and big_tables in both verify profiles and golden passed.
-Wrong key bytes and wrong buffered lengths both failed tests. No codec change.
-All four maintenance cells are under their earlier 18.6 instruction counts.
 
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep

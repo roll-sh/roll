@@ -277,6 +277,87 @@ fn prepared_rewrite_keeps_heap_positions() {
     });
 }
 
+fn updated_heap(s: &mut Session) {
+    run(s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
+        INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
+        CREATE UNIQUE INDEX t_i ON t(id);
+        UPDATE t SET v=v+1 WHERE id%7=0");
+}
+
+/// SET UNLOGGED can rewrite the rows after the ALTER has already drained
+/// its rewrite list, to materialize a default or include a concurrent commit.
+#[test]
+fn rollback_after_rekey() {
+    with_max_versions(10, || {
+        for concurrent in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            updated_heap(&mut s);
+            let probe = "SELECT ctid, xmin, v FROM t WHERE id=165";
+            let initial = rows(&mut s, probe);
+            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id=165"), ["[Tid(0, 165)]"]);
+            if concurrent {
+                run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+                let mut other = eng.connect(2, "postgres", "postgres", "w").unwrap();
+                run(&mut other, "UPDATE t SET v=99 WHERE id=1");
+            } else {
+                run(&mut s, "ALTER TABLE t ADD COLUMN m int DEFAULT 7;\nBEGIN");
+            }
+            run(&mut s, "ALTER TABLE t SET UNLOGGED;\nROLLBACK");
+            assert_eq!(rows(&mut s, probe), initial, "concurrent {concurrent}");
+            if concurrent {
+                assert_eq!(rows(&mut s, "SELECT v FROM t WHERE id=1"), ["[Int4(99)]"]);
+            } else {
+                assert_eq!(rows(&mut s, "SELECT m FROM t WHERE id=165"), ["[Int4(7)]"]);
+            }
+        }
+    });
+}
+
+/// Rolling back an ALTER restores the page's prunable versions too.
+/// The next UPDATE must fit where it would without the ALTER.
+#[test]
+fn rollback_alter_keeps_page_space() {
+    with_max_versions(10, || {
+        let next = |alter: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            updated_heap(&mut s);
+            run(&mut s, alter);
+            run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3)");
+            rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id")
+        };
+        let plain = next("");
+        assert_eq!(plain, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
+        assert_eq!(next("BEGIN; ALTER TABLE t ALTER COLUMN v TYPE bigint; ROLLBACK"), plain);
+        assert_eq!(next("BEGIN; SAVEPOINT p; ALTER TABLE t ADD COLUMN d float8 DEFAULT random(); ROLLBACK TO p; COMMIT"), plain);
+    });
+}
+
+/// A scan after rollback to a savepoint sees the outer rewrite's heap.
+/// Rolling that back too brings back the old, out-of-key-order heap.
+#[test]
+fn rollback_alter_modelled_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    updated_heap(&mut s);
+    let scan = "SELECT id, ctid FROM t";
+    let before = rows(&mut s, scan);
+    run(&mut s, "BEGIN;
+        ALTER TABLE t ALTER COLUMN v TYPE bigint;
+        SAVEPOINT p;
+        ALTER TABLE t ALTER COLUMN v TYPE int;
+        ROLLBACK TO p");
+    let totals = "SELECT count(*), sum(v::bigint)::bigint FROM t";
+    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
+    run(&mut s, "ROLLBACK");
+    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
+    assert_eq!(rows(&mut s, scan), before);
+}
+
 /// An error late in USING must leave the old heap in place. Beyond the
 /// model some rows have their ctid only in the estimate.
 #[test]
@@ -973,6 +1054,215 @@ fn integer_key_builds_read_stored_rows() {
         assert_eq!(stats[0], stats[1]);
         assert_eq!(stats[0], stats[2]);
     });
+}
+
+/// An outer sink can already be open when a nested operation starts a
+/// subtransaction. Both fresh-write entry points must honor its rollback,
+/// including across a spill. A released subtransaction keeps its writes.
+#[test]
+fn sink_savepoint_rollback() {
+    use pg_engine::txn::Isolation;
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let db = &s.state.db;
+    let mut txn = db.begin(Isolation::ReadCommitted, false, std::sync::Arc::new(AtomicBool::new(false)));
+    txn.begin_statement(true).unwrap();
+    assert!(txn.open_sink());
+    txn.sink_runs_ok();
+    txn.put_fresh(b"zzzzzzzz0".to_vec(), b"before".to_vec()).unwrap();
+    txn.savepoint("sub");
+    txn.put_fresh(b"zzzzzzzz1".to_vec(), b"discard".to_vec()).unwrap();
+    txn.put_fresh_parts(b"zzzzzzzz2", b"di", b"scard").unwrap();
+    txn.put_fresh(b"zzzzzzzz3".to_vec(), vec![1; 128 << 10]).unwrap();
+    txn.rollback_to("sub").unwrap();
+    txn.put_fresh_parts(b"zzzzzzzz4", b"ke", b"pt").unwrap();
+    txn.release_savepoint("sub").unwrap();
+    txn.put_fresh(b"zzzzzzzz5".to_vec(), b"after".to_vec()).unwrap();
+    txn.close_sink().unwrap();
+    let ts = txn.commit().unwrap();
+    for k in [b"zzzzzzzz1", b"zzzzzzzz2", b"zzzzzzzz3"] {
+        assert!(db.store.get(k, ts).unwrap().is_none(), "committed rolled-back key {k:?}");
+    }
+    for (k, v) in [(b"zzzzzzzz0", "before"), (b"zzzzzzzz4", "kept"), (b"zzzzzzzz5", "after")] {
+        assert_eq!(db.store.get(k, ts).unwrap().as_deref(), Some(v.as_bytes()));
+    }
+}
+
+/// An IMMUTABLE index function can call a volatile helper. Its second
+/// INSERT must find the first one's primary key even during a bulk load.
+#[test]
+fn generated_load_index_callback_checks_unique_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(i int PRIMARY KEY);
+        CREATE TABLE r(i int, pad text);
+        CREATE FUNCTION audit_key(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x IN (1,2) THEN INSERT INTO audit VALUES (7); END IF; RETURN x; END $$;
+        CREATE FUNCTION k(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN audit_key(x); END $$");
+    let insert = "INSERT INTO r SELECT i, repeat('x',100) FROM generate_series(1,10000) i";
+    for (setup, sql) in [
+        ("CREATE INDEX r_i ON r (k(i))", insert),
+        ("DROP INDEX r_i;\nCREATE INDEX r_i ON r(i) WHERE k(i) > 0", insert),
+        ("ALTER FUNCTION k(int) VOLATILE", insert),
+        // A collision after the original delayed opening and several spills.
+        ("DROP INDEX r_i;\nALTER FUNCTION k(int) IMMUTABLE;\nCREATE INDEX r_i ON r(k(i-10000))",
+            "INSERT INTO r SELECT i, repeat('x',100) FROM generate_series(1,11000) i"),
+        // The first source row runs before the sink would open. Make
+        // the second and third source rows collide.
+        ("DROP INDEX r_i",
+            "INSERT INTO r SELECT k(i-1), 'x' FROM generate_series(1,10000) i"),
+        ("ALTER TABLE r ADD CHECK (k(i-1) >= 0)", insert),
+    ] {
+        run(&mut s, setup);
+        let err = s.query(sql).unwrap_err();
+        assert_eq!(err.code, "23505", "{setup}");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
+    }
+    let err = s.query_copy("COPY r(i) FROM STDIN", b"1\n2\n3\n").unwrap_err();
+    assert_eq!(err.code, "23505");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
+}
+
+/// Check that safe defaults, casts, IN comparisons and AFTER events can
+/// still use the sink. Both triggers must see even the last buffered row.
+#[test]
+fn generated_load_safe_after_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(n int);
+        CREATE TABLE t(id serial PRIMARY KEY, ts timestamptz DEFAULT now(), v int CHECK (v % 3 IN (0,1,2)));
+        CREATE FUNCTION last_row() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO audit SELECT max(id) FROM t; RETURN NULL; END $$;
+        CREATE TRIGGER first AFTER INSERT ON t FOR EACH ROW WHEN (NEW.v = 1) EXECUTE FUNCTION last_row();
+        CREATE FUNCTION batch() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO audit SELECT count(*) FROM added; RETURN NULL; END $$;
+        CREATE TRIGGER batch AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION batch()");
+    let data: String = (1..=3000).map(|i| format!("{i}\n")).collect();
+    let sunk = pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed);
+    s.query_copy("COPY t(v) FROM STDIN", data.as_bytes()).unwrap();
+    assert!(pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed) > sunk, "COPY runs from the sink");
+    assert_eq!(rows(&mut s, "SELECT count(DISTINCT ts), count(*) FROM t WHERE id = v"), ["[Int8(1), Int8(3000)]"]);
+    assert_eq!(rows(&mut s, "SELECT n FROM audit"), ["[Int4(3000)]", "[Int4(3000)]"]);
+    run(&mut s, "TRUNCATE t, audit;
+        ALTER TABLE t ADD COLUMN u uuid;
+        ALTER TABLE t ADD COLUMN j jsonb");
+    let sunk = pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed);
+    run(&mut s, "INSERT INTO t(v, ts, u, j) SELECT i, current_timestamp::text::timestamptz,
+        md5(i::text)::uuid, i::text::jsonb FROM generate_series(1,10000) i");
+    assert!(pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed) > sunk, "INSERT runs from the sink");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE id = v + 3000 AND u = md5(v::text)::uuid AND j = v::text::jsonb"), ["[Int8(10000)]"]);
+    assert_eq!(rows(&mut s, "SELECT n FROM audit ORDER BY 1"), ["[Int4(10000)]", "[Int4(13000)]"]);
+}
+
+/// LANGUAGE internal can expose a built-in under another built-in's
+/// name. Both of these aliases invoke a writer while evaluating a CHECK.
+#[test]
+fn generated_load_internal_alias() {
+    for setup in [
+        "CREATE DOMAIN dpos AS int CHECK (w(VALUE) > 0);
+         CREATE FUNCTION md5(text, text) RETURNS boolean LANGUAGE internal STABLE PARALLEL SAFE AS 'pg_input_is_valid';
+         CREATE TABLE t(i int CHECK (md5(i::text, 'dpos')))",
+        "CREATE FUNCTION md5(text, boolean, boolean, text) RETURNS xml LANGUAGE internal STABLE PARALLEL SAFE AS 'query_to_xml';
+         CREATE TABLE t(i int CHECK (md5('SELECT ins(' || i || ')', false, false, '') IS NOT NULL))",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE audit(k int PRIMARY KEY);
+            CREATE FUNCTION ins(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+                BEGIN INSERT INTO audit VALUES (CASE WHEN x IN (5000,6000,9998) THEN -1 ELSE x END); RETURN 1; END $$;
+            CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql STABLE AS 'SELECT ins(x)'");
+        run(&mut s, setup);
+        let err = s.query("INSERT INTO t SELECT g FROM generate_series(1,10000) g").unwrap_err();
+        assert_eq!(err.code, "23505", "{setup}");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+    }
+}
+
+/// A SQL wrapper's STABLE declaration says nothing about the volatile
+/// helper it calls. Duplicate keys must abort both tables' writes.
+#[test]
+fn generated_load_stable_wrapper_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(k int PRIMARY KEY);
+        CREATE FUNCTION ins(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN INSERT INTO audit VALUES (CASE WHEN x IN (5000,6000,9998) THEN -1 ELSE x END); RETURN 1; END $$;
+        CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql STABLE AS 'SELECT ins(x)';
+        CREATE TABLE t(i int CHECK (w(i) > 0))");
+    let err = s.query("INSERT INTO t SELECT g FROM generate_series(1,10000) g").unwrap_err();
+    assert_eq!(err.code, "23505");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+}
+
+/// A volatile helper called through a STABLE PL/pgSQL wrapper sees
+/// previous rows of the statement, including before the first spill.
+#[test]
+fn generated_load_stable_wrapper_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE FUNCTION f(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x = 2 THEN RETURN EXISTS (SELECT 1 FROM t WHERE i = 1); END IF; RETURN true; END $$;
+        CREATE FUNCTION sw(x int) RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN f(x); END $$;
+        CREATE TABLE t(i int);
+        ALTER TABLE t ADD CHECK (sw(i));
+        INSERT INTO t SELECT g FROM generate_series(1,10000) g");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(10000)]"]);
+}
+
+/// A domain function's EXCEPTION block rolls its own INSERT back, including
+/// when the outer statement is large enough to use the bulk sink.
+#[test]
+fn generated_load_domain_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(i int PRIMARY KEY);
+        CREATE FUNCTION f(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x = 2 THEN BEGIN INSERT INTO audit VALUES (x); RAISE EXCEPTION 'discard'; EXCEPTION WHEN raise_exception THEN NULL; END; END IF; RETURN true; END $$;
+        CREATE DOMAIN checked AS int CHECK(f(VALUE));
+        CREATE TABLE r(i checked);
+        INSERT INTO r SELECT i FROM generate_series(1,10000) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(10000)]"]);
+}
+
+#[test]
+fn generated_load_domain_sees_previous_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE FUNCTION f(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN IF x = 2 THEN RETURN EXISTS (SELECT 1 FROM r WHERE i = 1); END IF; RETURN true; END $$;
+        CREATE DOMAIN checked AS int CHECK(f(VALUE));
+        CREATE TABLE r(i checked);
+        INSERT INTO r SELECT i FROM generate_series(1,10000) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(10000)]"]);
+}
+
+/// PostgreSQL assigns the transaction ID on the first write, after evaluating
+/// the first row's default and constraints.
+#[test]
+fn generated_load_first_row_xid() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE r(i int, missing boolean DEFAULT (pg_current_xact_id_if_assigned() IS NULL));
+        INSERT INTO r(i) SELECT i FROM generate_series(1,10000) i");
+    assert_eq!(rows(&mut s, "SELECT i FROM r WHERE missing"), ["[Int4(1)]"]);
+    run(&mut s, "CREATE TABLE c(i int CHECK(i <> 1 OR pg_current_xact_id_if_assigned() IS NULL));
+        INSERT INTO c SELECT i FROM generate_series(1,10000) i");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM c"), ["[Int8(10000)]"]);
 }
 
 /// Compare generated numeric values with the numeric_out / float8in path,
@@ -2599,6 +2889,9 @@ fn a_split_spgist_root_is_counted_once() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM sr"), ["[Int8(346)]"]);
 }
 
+// The streaming test checks exact deltas of the process-wide CTAS_STORED_ROWS.
+static CTAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// CREATE TABLE AS writes its rows as its query returns them (`stream_new_rows`, its heap
 /// places from `sizing::Loading`): the same ctids and size as the same rows loaded at once (a
 /// materialized view's, `sizing::loaded`), modelled and past the model, as stored bytes from a
@@ -2608,6 +2901,7 @@ fn a_split_spgist_root_is_counted_once() {
 /// same CTAS then goes in.
 #[test]
 fn create_table_as_streams_its_rows() {
+    let _guard = CTAS_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     // Cross several sorted runs before updating and reopening the copy.
     let eng = with_txn_spill_bytes(1 << 13, || open(dir.path()));
@@ -2672,18 +2966,6 @@ fn create_table_as_streams_its_rows() {
         for (row, want) in actual.iter().zip(&expected) {
             assert_eq!(row, want);
         }
-        // A later index probes the new heap by hidden row id. Look up
-        // rows on both sides of key-byte boundaries and across runs.
-        run(&mut s, "CREATE UNIQUE INDEX fast_id ON fast(id);
-            SET enable_seqscan = off;
-            SET enable_bitmapscan = off");
-        let probe = "SELECT a, b, c FROM fast WHERE id = 284";
-        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {probe}")).join(" ").contains("Index Scan"));
-        for id in [1, 284, 285, 286, 512, 1003, 1501, 2001, 2002] {
-            let lookup = |t| format!("SELECT a, b, c FROM {t} WHERE id = {id}");
-            assert_eq!(rows(&mut s, &lookup("fast")), rows(&mut s, &lookup("slow")));
-        }
-        run(&mut s, "RESET enable_seqscan;\nRESET enable_bitmapscan");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2696,10 +2978,99 @@ fn create_table_as_streams_its_rows() {
     drop(eng);
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
-    assert_eq!(rows(&mut s, "SELECT a, b, c FROM fast WHERE id = 2002"), rows(&mut s, "SELECT a, b, c FROM slow WHERE id = 2002"));
     assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
                rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
+}
+
+/// Run past the heap model and spill several runs. Verify every key and its
+/// payload through both access paths in the writing transaction, after
+/// commit and on reopening. Only id is indexed, so the index must fetch v.
+fn check_bulk_rewrite(sql: &str, tables: &[&str], n: i32, scale: i64) {
+    use pg_engine::types::Value;
+    let check = |s: &mut Session| {
+        run(s, "SET enable_bitmapscan = off;\nSET enable_indexonlyscan = off;\nSET max_parallel_workers_per_gather = 0");
+        for &table in tables {
+            let q = format!("SELECT id, v::bigint FROM {table} WHERE id >= 0 ORDER BY id");
+            for (settings, scan) in [
+                ("SET enable_seqscan = on;\nSET enable_indexscan = off", "Seq Scan"),
+                ("SET enable_seqscan = off;\nSET enable_indexscan = on", "Index Scan"),
+            ] {
+                run(s, settings);
+                let plan = rows(s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                assert!(plan.contains(scan), "{q}: {plan}");
+                let result = s.query(&q).unwrap();
+                let data = &result[0].rows;
+                assert_eq!(data.len(), n as usize, "{table} via {scan}");
+                for (id, row) in (1..=n).zip(data) {
+                    assert_eq!(row.as_slice(), [Value::Int4(id), Value::Int8(i64::from(id) * scale)], "{table} via {scan} at {id}");
+                }
+            }
+        }
+    };
+    with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, sql);
+        check(&mut s);
+        run(&mut s, "COMMIT");
+        check(&mut s);
+        drop(s);
+        eng.shutdown();
+        drop(eng);
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s);
+    });
+}
+
+#[test]
+fn bulk_insert_after_ctas() {
+    let _guard = CTAS_LOCK.lock().unwrap();
+    check_bulk_rewrite("CREATE TABLE src (id int, v int);
+        INSERT INTO src SELECT i, i FROM generate_series(1, 10000) i;
+        BEGIN;
+        CREATE TABLE t AS SELECT * FROM src;
+        CREATE INDEX t_id ON t (id);
+        INSERT INTO t SELECT i, i FROM generate_series(10001, 20000) i", &["t"], 20000, 1);
+}
+
+#[test]
+fn bulk_insert_before_alter() {
+    // Prior writes force the full rewrite. As the first write of a new
+    // transaction ALTER can replace just the heap and keep the index.
+    for boundary in ["", "COMMIT;\nBEGIN;\n"] {
+        check_bulk_rewrite(&format!("CREATE TABLE t (id int, v int);
+            CREATE INDEX t_id ON t (id);
+            BEGIN;
+            INSERT INTO t SELECT i, i FROM generate_series(1, 10000) i;
+            {boundary}ALTER TABLE t ALTER COLUMN v TYPE bigint USING v::bigint * 2"), &["t"], 10000, 2);
+    }
+}
+
+#[test]
+fn bulk_insert_after_alter_and_rollback() {
+    check_bulk_rewrite("CREATE TABLE t (id int, v int);
+        CREATE INDEX t_id ON t (id);
+        INSERT INTO t SELECT i, i FROM generate_series(1, 10000) i;
+        BEGIN;
+        ALTER TABLE t ALTER COLUMN v TYPE bigint USING v::bigint * 2;
+        SAVEPOINT sp;
+        INSERT INTO t SELECT i, -i FROM generate_series(10001, 20000) i;
+        ROLLBACK TO sp;
+        RELEASE sp;
+        INSERT INTO t SELECT i, i * 2 FROM generate_series(10001, 20000) i", &["t"], 20000, 2);
+}
+
+#[test]
+fn bulk_insert_before_ctas() {
+    let _guard = CTAS_LOCK.lock().unwrap();
+    check_bulk_rewrite("CREATE TABLE src (id int, v int);
+        CREATE INDEX src_id ON src (id);
+        BEGIN;
+        INSERT INTO src SELECT i, i FROM generate_series(1, 10000) i;
+        CREATE TABLE t AS SELECT * FROM src;
+        CREATE INDEX t_id ON t (id)", &["src", "t"], 10000, 1);
 }
 
 /// CTAS as a transaction's first write also emits each insert for logical decoding.
@@ -2718,6 +3089,67 @@ fn create_table_as_decoding() {
         let changes = rows(&mut s, "SELECT data FROM pg_logical_slot_get_changes('td', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1')");
         assert_eq!(changes.iter().filter(|r| r.contains("table public.dst: INSERT:")).count(), 100, "{changes:?}");
     });
+}
+
+/// A whole-table reload followed by statistics and a primary key build.
+/// Maintenance leaves cold blocks for the first query to cache.
+#[test]
+fn reload_maintenance_keeps_the_heap_out_of_cache() {
+    use pg_engine::storage::{keys, take_reads};
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE r (id int NOT NULL, pad text) WITH (autovacuum_enabled = off);
+        BEGIN;
+        TRUNCATE r;
+        INSERT INTO r SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i;
+        COMMIT;
+        VACUUM ANALYZE r;
+        ALTER TABLE r ADD PRIMARY KEY (id)");
+    let oid = table_oid(&mut s, "r");
+    let store = &s.state.db.store;
+    let start = keys::index_prefix(oid, 0);
+    let read = || {
+        take_reads();
+        let scan = store.scan(&start, &keys::prefix_end(&start), store.visible_ts());
+        for row in scan { row.unwrap(); }
+        take_reads().iter().any(|&(t, ix, _, _)| t == oid && ix == 0)
+    };
+    assert!(read(), "cold after maintenance");
+    assert!(!read(), "cached after the first scan");
+    assert_eq!(rows(&mut s, "SELECT length(pad) FROM r WHERE id = 10000"), ["[Int4(100)]"]);
+}
+
+/// A generated load and small inserts in both neighbouring tables in one transaction.
+/// The rows and primary index are each linked whole, with no overlapping buffer file
+/// to make compaction rewrite them. A cursor sees the pre-load snapshot.
+#[test]
+fn generated_load_between_small_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(8 << 20, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE a (n int);\nCREATE TABLE b (n int PRIMARY KEY, pad text);\nCREATE TABLE c (n int)");
+    let store = s.state.db.store.clone();
+    store.flush_memtables().unwrap();
+    store.compact().unwrap();
+    run(&mut s, "BEGIN;\nINSERT INTO a VALUES (1);\nINSERT INTO c VALUES (3);\nDECLARE old_b CURSOR FOR SELECT count(*) FROM b");
+    run(&mut s, "INSERT INTO b SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i");
+    assert_eq!(rows(&mut s, "FETCH old_b"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT sum(n) FROM b"), ["[Int8(72006000)]"]);
+    run(&mut s, "COMMIT");
+    store.flush_all().unwrap();
+    store.place_linked().unwrap();
+    store.compact().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir().join("MANIFEST")).unwrap()).unwrap();
+    let linked = manifest["l1"].as_array().unwrap().iter().filter(|f| f["entries"] == 12000 && f["commit_ts"].is_number()).count();
+    assert_eq!(linked, 2, "{manifest}");
+    drop(store);
+    drop(s);
+    eng.shutdown();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT a.n, b.n, c.n FROM a, b, c WHERE b.n = 12000"), ["[Int4(1), Int4(12000), Int4(3)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
 }
 
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
