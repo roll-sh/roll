@@ -284,6 +284,66 @@ fn updated_heap(s: &mut Session) {
         UPDATE t SET v=v+1 WHERE id%7=0");
 }
 
+/// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
+/// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
+#[test]
+fn update_reuses_distinct_heap_slots_after_vacuum() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        updated_heap(&mut s);
+        run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3);
+            UPDATE t SET v=v+1 WHERE id%5=0;
+            VACUUM t;
+            UPDATE t SET v=v+1 WHERE id IN (4,6,8)");
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (4,6,8) ORDER BY id"),
+            ["[Int4(4), Tid(0, 35)]", "[Int4(6), Tid(0, 70)]", "[Int4(8), Tid(0, 105)]"]);
+        assert_eq!(rows(&mut s, "SELECT id FROM t WHERE ctid='(0,70)'::tid"), ["[Int4(6)]"]);
+        let unique = "SELECT count(*), count(DISTINCT ctid) FROM t";
+        assert_eq!(rows(&mut s, unique), ["[Int8(200), Int8(200)]"]);
+        run(&mut s, "UPDATE t SET v=v+1 WHERE id IN (1,2,3,11,22,165)");
+        assert_eq!(rows(&mut s, unique), ["[Int8(200), Int8(200)]"]);
+    });
+}
+
+/// A full page's UPDATE can reuse a line pointer on another page via the
+/// free space map. The DELETE of row 1 was rolled back, so its slot stays
+/// occupied, including across a clean restart before or after VACUUM.
+#[test]
+fn free_space_map_skips_rolled_back_deletes() {
+    with_max_versions(10, || {
+        for vacuum_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let eng = open(dir.path());
+                let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
+                    INSERT INTO t SELECT i,i FROM generate_series(1,500) i;
+                    CREATE UNIQUE INDEX t_i ON t(id);
+                    BEGIN;
+                    DELETE FROM t WHERE id=1;
+                    ROLLBACK;
+                    DELETE FROM t WHERE id BETWEEN 2 AND 21");
+                if vacuum_first {
+                    run(&mut s, "VACUUM t");
+                }
+                drop(s);
+                eng.shutdown();
+            }
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            if !vacuum_first {
+                run(&mut s, "VACUUM t");
+            }
+            run(&mut s, "UPDATE t SET v=v+1 WHERE id IN (350,352,354)");
+            assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,350,352,354) ORDER BY id"),
+                ["[Int4(1), Tid(0, 1)]", "[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
+            assert_eq!(rows(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM t"), ["[Int8(480), Int8(480)]"]);
+        }
+    });
+}
+
 /// SET UNLOGGED can rewrite the rows after the ALTER has already drained
 /// its rewrite list, to materialize a default or include a concurrent commit.
 #[test]
