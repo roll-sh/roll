@@ -4018,8 +4018,8 @@ const NO_ROW: u32 = u32::MAX;
 /// An index entry's key columns' part of its key (the entry key is the key columns, then the
 /// data key's suffix: its value).
 fn entry_prefix(erb: &crate::storage::batch::RowBatch, i: usize) -> &[u8] {
-    let (k, d) = erb.get(i);
-    &k[..k.len().saturating_sub(d.len().saturating_sub(8))]
+    let k = erb.key(i);
+    &k[..k.len().saturating_sub(erb.value_len(i).saturating_sub(8))]
 }
 
 /// `fetch_dense`'s keys (`n` of them, `key(i)`): ascending keys of one integer key column
@@ -8404,6 +8404,38 @@ impl Node for ScanNode {
                 }
             }
         }
+    }
+
+    /// Use the same ordered index fetches and accounting as each_picked.
+    /// The projection belongs to this read only. A scan that declines,
+    /// or one rescanned later, still returns the original row shape.
+    fn each_column(&mut self, col: usize, f: &mut dyn FnMut(&Value) -> Result<()>, ctx: &ExecCtx) -> Result<Option<()>> {
+        use super::Stored;
+        if !self.secondary || self.proj.is_some() || self.point || self.ios_cols.is_some()
+            || col >= self.plan.table.columns.len() || !self.project_columns(&[col as u32], ctx)
+        {
+            return Ok(None);
+        }
+        let mut buf = Vec::with_capacity(1);
+        let result = self.each_picked(&mut |r| {
+            match r {
+                Stored::Cols(data, cols) => {
+                    buf.clear();
+                    crate::storage::row::decode_cols(data, cols, &mut buf)?;
+                    // A missing value from ADD COLUMN needs projected_row's default.
+                    let Some(v) = buf.first() else { return Ok(false) };
+                    f(v)?;
+                }
+                Stored::Row(row) => {
+                    let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
+                    f(v)?;
+                }
+                Stored::Bytes(_) => return Ok(false),
+            }
+            Ok(true)
+        }, ctx);
+        self.proj = None;
+        result
     }
 
     /// A plain index scan's rows (`picks`) as `next` returns them, each offered as its stored

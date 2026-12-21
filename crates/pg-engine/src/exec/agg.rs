@@ -3670,6 +3670,27 @@ impl AggNode {
             Ok(())
         };
         let mut states: Option<Vec<AggState>> = None;
+        // A single transition over one column of an index range.
+        // Consume values in index order, including for a floating sum.
+        if narrow.is_none()
+            && presorted_agg.is_none()
+            && let [a] = &self.aggs[..]
+            && let [crate::sql::expr::Expr::Col(col, _)] = &a.args[..]
+            && a.user.is_none() && a.direct.is_empty() && !a.def.kind.is_ordered()
+            && a.filter.is_none() && !a.distinct && a.order_by.is_empty()
+            && input.each_column(*col, &mut |v| {
+                ctx.check()?;
+                if states.is_none() {
+                    states = Some(begin()?);
+                }
+                if !a.def.skip_nulls || !v.is_null() {
+                    states.as_mut().expect("the group")[0].acc.add(std::slice::from_ref(v), ctx)?;
+                }
+                Ok(())
+            }, ctx)?.is_some()
+        {
+            return Ok(states);
+        }
         match narrow {
             // (A scan's batches of the columns read.)
             Some((n, true)) => {

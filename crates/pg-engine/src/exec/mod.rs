@@ -241,6 +241,12 @@ pub trait Node {
         Ok(None)
     }
 
+    /// One column of every row in the same order as `next`, for a
+    /// reader that needs only that column. None means nothing was read.
+    fn each_column(&mut self, _col: usize, _f: &mut dyn FnMut(&Value) -> Result<()>, _ctx: &ExecCtx) -> Result<Option<()>> {
+        Ok(None)
+    }
+
     /// ExecReScan: read again from the start, under the enclosing rows the caller pushed
     /// now (`ExecCtx::with_outer`), whose values a parameterized scan's conditions read.
     /// False: this node can't, and nothing changed (the caller opens the plan again).
