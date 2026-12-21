@@ -225,6 +225,49 @@ fn hash_join_batches_clean_up_after_completion_limit_and_error() {
     eng.shutdown();
 }
 
+/// PostgreSQL 18.6 Hash Right Semi Join. The first passing probe in heap
+/// order emits the entire chain once. Updating the first stored row moves
+/// it past the other probes in heap order but leaves its storage key unchanged.
+#[test]
+fn right_semi_first_passing_probe() {
+    use pg_engine::exec::scan::SEMI_MATCHES;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+    for sql in [
+        "set max_parallel_workers_per_gather=0",
+        "set enable_mergejoin=off",
+        "set enable_nestloop=off",
+        "create table owners(k bigint, label int)",
+        "insert into owners values (3,30),(1,10),(2,20),(1,11),(4,40),(null,50)",
+        "create table probes(id int primary key, k int, a int, b int)",
+        "insert into probes values (90,3,7,1),(80,2,1,2),(70,null,1,2),(60,1,3,4),
+            (50,3,0,9),(40,2,4,5),(30,1,7,8),(20,4,2,2)",
+        "insert into probes select g, g, g, g+1 from generate_series(100,1099) g",
+        "update probes set k=2, a=0 where id=90",
+        "analyze owners",
+        "analyze probes",
+    ] {
+        q(&mut s, sql).unwrap();
+    }
+    let before = SEMI_MATCHES.load(Relaxed);
+    let sql = "select label from owners where exists (select from probes where probes.k=owners.k and a<b)";
+    let expected = [20, 11, 10, 30].map(|i| vec![Value::Int4(i)]);
+    assert_eq!(q(&mut s, sql).unwrap(), expected);
+    assert!(SEMI_MATCHES.load(Relaxed) > before);
+
+    // Old rows lack the new column. Restarting must neither lose nor repeat a match.
+    q(&mut s, "alter table probes add column flag int default 1").unwrap();
+    assert_eq!(q(&mut s, &sql.replace("a<b", "a<b and flag=1")).unwrap(), expected);
+    // A NULL comparison after the earlier matches.
+    q(&mut s, "update probes set a=null where id=20").unwrap();
+    assert_eq!(q(&mut s, sql).unwrap(), expected);
+    drop(s);
+    eng.shutdown();
+}
+
 /// A hash join past work_mem whose batches have few outer rows: a reloaded batch keeps the
 /// inner rows no outer row can match as stored, never decoded (`hashjoin::KEPT_STORED`).
 /// Inner, semi, anti, left and right joins give the rows (and, in each, the row order) they
@@ -1223,4 +1266,48 @@ fn a_unions_ordered_arms_are_merged() {
     assert_eq!(UNIONS_MERGED.load(Relaxed), before, "no index order, nothing merged");
     drop(s);
     eng.shutdown();
+}
+
+/// A LIMIT and OFFSET larger than the entire SortTuple array. Compare
+/// PostgreSQL 18.6's order within a tie and its run sizes. A short input
+/// still quicksorts in memory before reaching the bound.
+#[test]
+fn full_sort_with_a_large_offset() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "postgres").unwrap();
+        for sql in [
+            "SET max_parallel_workers_per_gather=0",
+            "SET work_mem='64kB'",
+            "CREATE TABLE s(id int, k int, t text) WITH (autovacuum_enabled=off)",
+            "INSERT INTO s SELECT i, CASE WHEN i%11=0 THEN NULL ELSE i%19 END, md5(i::text) FROM generate_series(1,8192) i",
+        ] {
+            q(&mut s, sql).unwrap();
+        }
+        let ties = "SELECT id, k FROM s ORDER BY k NULLS FIRST OFFSET 4993 LIMIT 7";
+        let result = q(&mut s, ties).unwrap();
+        let expected = [2119, 2784, 2594, 2689, 2100, 2613, 2765].map(|i| vec![Value::Int4(i), Value::Int4(10)]);
+        assert_eq!(result, expected);
+        let text = "SELECT t FROM s ORDER BY t OFFSET 4993 LIMIT 7";
+        let expected = [
+            "9aa42b31882ec039965f3c4923ce901b",
+            "9ab0d88431732957a618d4a469a0d4c3",
+            "9ab8a8a9349eb1dd73ce155ce64c80fa",
+            "9abe36658bff8131d5a0923ebc196d0e",
+            "9ac1382fd8fc4b631594aa135d16ad75",
+            "9ac403da7947a183884c18a67d3aa8de",
+            "9ac5a6d86e8924182271bd820acbce0e",
+        ].map(|s| vec![Value::text(s)]);
+        assert_eq!(q(&mut s, text).unwrap(), expected);
+        for (sql, sort) in [
+            (ties, "external merge  Disk: 176kB"),
+            (text, "external merge  Disk: 320kB"),
+            ("SELECT id, k FROM s WHERE id<700 ORDER BY k DESC NULLS LAST LIMIT 3000", "quicksort  Memory: 52kB"),
+        ] {
+            let plan = q(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {sql}")).unwrap();
+            assert!(format!("{plan:?}").contains(sort), "{sql}: {plan:?}");
+            assert_no_spill_files(dir.path());
+        }
+    }).unwrap().join().unwrap();
 }

@@ -291,7 +291,31 @@ pub struct Packer {
     numeric: bool,
 }
 
+/// A non-NULL integer with its marker byte, as in `Packer::key`.
+#[inline]
+fn integer_key(x: i64, w: u32, desc: bool) -> u128 {
+    let mask = if w == 8 { u64::MAX } else { (1u64 << (8 * w)) - 1 };
+    let bits = (x as u64).wrapping_add(1 << (8 * w - 1)) & mask;
+    (1u128 << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128
+}
+
 impl Packer {
+    /// An integer datum at the start of `data`. Return its key and the
+    /// number of bytes to keep, including its tag. Other columns may follow.
+    #[inline]
+    pub(super) fn stored_integer(&self, data: &[u8]) -> Option<(u128, usize)> {
+        use crate::storage::row::tag;
+        let [(0, Class::Int, w, desc, nulls_first)] = self.fields[..] else { return None };
+        let (x, len) = match *data.first()? {
+            tag::NULL => return Some(((if nulls_first { 0u128 } else { 2 }) << (8 * w), 1)),
+            tag::INT2 => (i16::from_le_bytes(data.get(1..3)?.try_into().ok()?) as i64, 3),
+            tag::INT4 if w >= 4 => (i32::from_le_bytes(data.get(1..5)?.try_into().ok()?) as i64, 5),
+            tag::INT8 if w == 8 => (i64::from_le_bytes(data.get(1..9)?.try_into().ok()?), 9),
+            _ => return None,
+        };
+        Some((integer_key(x, w, desc), len))
+    }
+
     pub fn of(keys: &[SortKey]) -> Option<Packer> {
         use crate::types::DataType as T;
         let mut total = 0;
@@ -342,9 +366,7 @@ impl Packer {
                 _ => None,
             };
             if let Some(x) = x {
-                let mask = if w == 8 { u64::MAX } else { (1u64 << (8 * w)) - 1 };
-                let bits = (x as u64).wrapping_add(1 << (8 * w - 1)) & mask;
-                return Some((1u128 << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128);
+                return Some(integer_key(x, w, desc));
             }
         }
         let mut acc: u128 = 0;
@@ -469,7 +491,21 @@ impl Packer {
 /// gives it: sorted, items of one key in PostgreSQL's sort's order where they differ
 /// (`same`: two items are the same in every way).
 pub(super) fn order_keys(k: Vec<u128>, same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
-    order_packed(k, same, None)
+    // A stored int4 and its NULL marker use at most 40 bits. Put
+    // the position in the low bits so the sort moves one word per
+    // item and orders equal keys just as sorting (key, position) does.
+    const SLOTS: usize = 1 << 24;
+    if k.len() > SLOTS || k.iter().any(|&x| x >= 1 << 40) {
+        return order_packed(k, same, None);
+    }
+    let mut pairs: Vec<u64> = k.iter().enumerate().map(|(i, &x)| ((x as u64) << 24) | i as u64).collect();
+    pairs.sort_unstable();
+    let pos = |p: u64| (p as usize) & (SLOTS - 1);
+    if pairs.windows(2).any(|p| p[0] >> 24 == p[1] >> 24 && !same(pos(p[0]), pos(p[1]))) {
+        drop(pairs);
+        return order_ties(&k, None);
+    }
+    pairs.into_iter().map(pos).collect()
 }
 
 /// `order_with`'s sort and tie check over items' packed keys `k` (numbers ordering as the
@@ -501,8 +537,13 @@ fn order_packed<K: Ord + Copy>(k: Vec<K>, same: impl Fn(usize, usize) -> bool, b
         return pairs.into_iter().map(|p| p.1 as usize).collect();
     }
     drop(pairs);
-    // Rows with equal keys that differ: Postgres's sort, from the rows' order, comparing
-    // their packed keys (the same outcomes as comparing the values).
+    order_ties(&k, bound)
+}
+
+/// Rows with equal keys that differ. Run PostgreSQL's sort from the
+/// original row order, comparing packed keys as the values compare.
+fn order_ties<K: Ord>(k: &[K], bound: Option<usize>) -> Vec<usize> {
+    let n = k.len();
     let mut f = |a: &u32, b: &u32| Ok(k[*a as usize].cmp(&k[*b as usize]));
     let mut cmp = super::pgsort::Cmp::new(&mut f);
     let sorted = super::pgsort::tuplesort((0..n as u32).collect(), bound, &mut cmp);
@@ -547,6 +588,46 @@ pub fn order<'a>(
     bound: Option<usize>,
 ) -> Option<Vec<usize>> {
     order_with(n, keys, key, |a, b| same_row(row(a), row(b)), bound)
+}
+
+/// The bytes of a single text column are the entire row, so ties
+/// cannot be seen. Sort by an eight-byte prefix and compare the full
+/// text only on a collision. Keep NULLs separate from empty strings.
+#[inline(never)]
+pub(super) fn text_datums<'a>(
+    n: usize,
+    desc: bool,
+    nulls_first: bool,
+    text: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Vec<usize> {
+    let mut keys = Vec::with_capacity(n);
+    let mut nulls = Vec::new();
+    for i in 0..n {
+        let Some(s) = text(i) else {
+            nulls.push(i);
+            continue;
+        };
+        let prefix = match s.first_chunk::<8>() {
+            Some(p) => *p,
+            None => {
+                let mut p = [0; 8];
+                p[..s.len()].copy_from_slice(s);
+                p
+            }
+        };
+        keys.push((u64::from_be_bytes(prefix), i));
+    }
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| text(a.1).cmp(&text(b.1))));
+    if desc {
+        keys.reverse();
+    }
+    let mut order = Vec::with_capacity(n);
+    if nulls_first {
+        order.append(&mut nulls);
+    }
+    order.extend(keys.into_iter().map(|(_, i)| i));
+    order.append(&mut nulls);
+    order
 }
 
 /// `order`, with `same(i, j)` telling whether items i and j are the same in every way (so
@@ -713,6 +794,23 @@ mod tests {
             _ => {
                 let o = a.cmp_total(b);
                 if desc { o.reverse() } else { o }
+            }
+        }
+    }
+
+    #[test]
+    fn text_prefixes_break_ties_with_the_full_value() {
+        let rows: Vec<Row> = ["12345678b", "é", "12345678", "12345678a", "", "12345678b", "1234567", "1234567é"]
+            .into_iter().map(|s| vec![Value::text(s)]).chain([vec![Value::Null]]).collect();
+        for desc in [false, true] {
+            for nulls_first in [false, true] {
+                let order = text_datums(rows.len(), desc, nulls_first, |i| match &rows[i][0] {
+                    Value::Text(s) => Some(s.as_bytes()),
+                    _ => None,
+                });
+                let mut expected = rows.clone();
+                expected.sort_by(|x, y| compare(&x[0], &y[0], desc, nulls_first));
+                assert_eq!(permute(rows.clone(), &order), expected);
             }
         }
     }
@@ -918,6 +1016,17 @@ mod tests {
         // (Not an integer value of the column's width or less: left to the values' comparison.)
         assert!(Packer::of(&[col(T::Int2, false, false)]).unwrap().key(&[Value::Int4(1)]).is_none());
         assert!(p.key(&[Value::Float8(1.0)]).is_none());
+    }
+
+    #[test]
+    fn stored_positions_preserve_wide_keys_and_visible_ties() {
+        for high in [(1u128 << 40) - 1, 1 << 40, u128::MAX] {
+            let keys: Vec<u128> = (0..4096).map(|i| if i % 11 == 0 { high } else { i % 17 }).collect();
+            for identical in [true, false] {
+                let got = order_keys(keys.clone(), |_, _| identical);
+                assert_eq!(got, order_packed(keys.clone(), |_, _| identical, None));
+            }
+        }
     }
 
     #[test]

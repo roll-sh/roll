@@ -744,13 +744,13 @@ pub fn index_values(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Opt
     // (An index of columns, the usual one: their values as `eval` gives them, without its
     // stack check and dispatch a column.)
     let vals = if ix.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..))) {
-        ix.keys
-            .iter()
-            .map(|k| {
-                let crate::sql::expr::Expr::Col(i, _) = k else { unreachable!() };
-                row.get(*i).cloned().ok_or_else(|| crate::error::internal(format!("column #{i} out of range")))
-            })
-            .collect::<Result<Vec<Value>>>()?
+        let mut vals = Vec::with_capacity(ix.keys.len());
+        for k in &ix.keys {
+            let crate::sql::expr::Expr::Col(i, _) = k else { unreachable!() };
+            let v = row.get(*i).ok_or_else(|| crate::error::internal(format!("column #{i} out of range")))?;
+            vals.push(v.clone());
+        }
+        vals
     } else {
         eval_all(&ix.keys, row, ctx)?
     };
@@ -3459,7 +3459,10 @@ fn new_row_checked(
     let all = src.len() == t.columns.len()
         && target.len() == src.len()
         && target.iter().enumerate().all(|(i, c)| i == *c);
-    if all || given == Given::Later || rules.domain_checks.iter().all(Option::is_none) {
+    if all {
+        return Ok((src, false));
+    }
+    if given == Given::Later || rules.domain_checks.iter().all(Option::is_none) {
         return Ok((new_row(rules, target, src, ctx)?, false));
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];

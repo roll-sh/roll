@@ -241,6 +241,12 @@ pub trait Node {
         Ok(None)
     }
 
+    /// One column of every row in the same order as `next`, for a
+    /// reader that needs only that column. None means nothing was read.
+    fn each_column(&mut self, _col: usize, _f: &mut dyn FnMut(&Value) -> Result<()>, _ctx: &ExecCtx) -> Result<Option<()>> {
+        Ok(None)
+    }
+
     /// ExecReScan: read again from the start, under the enclosing rows the caller pushed
     /// now (`ExecCtx::with_outer`), whose values a parameterized scan's conditions read.
     /// False: this node can't, and nothing changed (the caller opens the plan again).
@@ -466,6 +472,13 @@ pub trait Node {
     /// put in for its columns): the rows the workers leave to the serial path come out
     /// projected, the parts as they are.
     fn pipeline_projected(&mut self, _spec: Arc<partial::Spec>, _ctx: &ExecCtx) -> Result<Option<u8>> {
+        Ok(None)
+    }
+
+    /// A right semi join on one integer column, with no residual condition.
+    /// Return each matching candidate range once, in first-probe order.
+    /// None leaves the input ready for the join's ordinary row loop.
+    fn semi_matches(&mut self, _col: usize, _built: &pipe::Built, _ctx: &ExecCtx) -> Result<Option<Vec<(u32, u32)>>> {
         Ok(None)
     }
 }

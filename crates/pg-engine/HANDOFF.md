@@ -13909,13 +13909,13 @@ StoredInsert sizes a generated tuple while checking its projected values.
 This avoids parsing the encoded row again, twice for rows with numerics.
 Checked builds verify the result against the stored bytes. The differential
 test covers 4,096 NULL masks and text, numeric and tuple size boundaries.
-Plain dist instructions fell 1.9% for pgbench init and 2.2% for analytic.
-The init wall increase disappeared in isolation. OLTP instructions held
-steady but cycles rose 3.1%, then 2.2% in isolation. Its primary key rules
-out StoredInsert. All 19 inspected helpers had identical normalized assembly.
-Undelivered micro-op slots rose 5.8%, suggesting a layout cost. The earlier
-merged PGO check in BENCH covers a367-6 through a367-8 only.
-Gaps to 18.6 are 0.20 G for init, 0.57 G for OLTP and 0.35 G for analytic.
+The first version cost OLTP 4.4% wall even with merged PGO. Its primary
+key excludes stored insertion, but the compiler inlined staging into the
+shared dispatcher. Now only eligible inserts call the separate staging loop.
+On merged PGO, mean OLTP cycles and wall changed +0.03% and +0.88%.
+Analytic saved 2.5% of instructions and 2.2% wall. Init saved 2.9% of
+instructions, with wall +2.7% in the sequence and −2.0% in isolation.
+No init timing win claimed. See BENCH for both orders and the earlier build.
 Next investigate OLTP projection and indexed insertion costs.
 
 ## Reusing projected rows for casts (cand/a367-8, 2026-12-21)
@@ -41472,6 +41472,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
+
+SF1 q04, q09, q18 and q06 already beat 18.6 on 36e64681ac. The scoreboard used SF 0.05.
+There q04's hash semi join spent 82% of instructions scanning the probes in heap order.
+For one integer key and one batch, keep the first passing TID per matching range, sort
+only those ranges, then emit each build chain once. A missing value restarts at the
+same snapshot. Require a stamped modelled heap, no residual and only nonthrowing filters.
+BENCH "TPC-H integer right semi joins" has both builds. Small q04 now takes 0.43× PG's
+instructions on plain dist. All 22 SF1 hashes and counts match. Plain SF1 cycles rose
+2.79%, merged PGO cycles fell 0.67%. Watch q13–15 and q20, slower in the PGO sweep
+but within noise or faster in focused checks. No plan changes. SF1 q18 still lacks
+PG's Gather Merge. Next small gap by instructions is q18, then q06 and q09.
+Parked q20 LIKE (earlier PGO sweep slower) and scoped q11 (q22 elapsed rose twice).
+Neither is a proven lower bound. See agent 365's plan.md for profiles and patches.
+
 ## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
 
 PointReader records each L1 block's first key once. Prefetch and plan by block, then
@@ -47000,6 +47015,62 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Parallel numeric Top-N** (cand/a364-21, 2026-12-21).
+Each worker sees a subsequence in input order. Reuse its first-key cutoff
+across chunks for fixed-width numeric columns within the slot budget.
+Send the row that triggers heap formation and all multikey first-key ties.
+Distance and variable-width numeric heaps still restart at each chunk.
+At 200k rows, LIMIT 100 fell from 0.3797 to 0.1625 G user instructions
+(18.6 took 0.2327). See BENCH for the controls. Plain and checked unit
+and parallel_scan tests passed, plus all plain goldens. Resetting the
+heap per chunk failed the tiny-chunk test. No change dropped.
+Next is the index range scan. At a bound of 8200 the worker heaps
+used 1.6 MiB more at peak, saving 25% in instructions.
+Open from the sort review, all pre-existing. At 2M rows, equal-key order
+can differ from PostgreSQL. Forced-parallel EXPLAIN ANALYZE repeats the
+whole sort's figures for each worker. The engine accepts
+`SELECT DISTINCT s FROM t ORDER BY s COLLATE "C"` where PostgreSQL rejects it.
+
+**Large OFFSET sorts** (cand/a364-20, 2026-12-21).
+When the SortTuple array alone cannot fit LIMIT + OFFSET, a plain scan
+can feed the full sort from its first row. Keep the bounded tuple charges.
+Placed updates on estimated heaps retain serial heap order for ties.
+A single bytewise text or varchar column can stay encoded. Compare the
+first eight bytes, then the whole string on collisions. No change to
+temp records or merging. Mutants broke prefix ties and run boundaries.
+Plain and checked unit, parallel_scan and query_spill tests passed,
+as did all three plain goldens. See BENCH for the plain dist pair.
+At 200k rows, text fell from 1.1599 to 0.4991 G instructions and float
+from 0.8426 to 0.5104 G (18.6 took 0.8677 and 0.5969). Unbounded integer
+sort rose 1.71% in instructions with cycles and wall time slightly lower.
+No change dropped. Next are top-N and the index range scan.
+
+**Single-column aggregates over index ranges** (cand/a364-22, 2026-12-21).
+A lone built-in aggregate over a plain column can consume each_picked's
+ordered values through a temporary projection. Keep the scan's fetch and
+prune accounting. Missing columns use projected_row for ADD COLUMN defaults.
+For entry prefix comparisons read the key and value length alone.
+Plain dist, lane B, sum(x) over 49,001 rows fell from 0.1326 to 0.0881 G
+user instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, plain and checked unit and parallel_scan tests and all plain
+goldens passed. Skipping missing defaults failed the new regression.
+No change dropped. Next try reducing dense key matching, borrowing the
+batch in each_picked and decoding one datum directly. Keep matching each
+visible entry to its row, including when updates leave gaps or ties.
+
+**Compact stored sort keys and integer datums** (cand/a364-19, 2026-12-21).
+Sort a 40-bit key and 24-bit row position together in one word. Wider
+keys and longer runs keep the general sort. Equal keys with different
+rows still use PostgreSQL's tie order from the original input. For an
+integer DISTINCT presort, read the tagged column once and charge 4 tape
+bytes for NULL or 12 for a value. Run boundaries and encoding stay intact.
+Plain dist, 200k rows on lane B, count(DISTINCT k) took 0.3414 G user
+instructions, down from 0.4904 G (18.6 took 0.3796). Peak anon + shmem
+fell from 78.4 to 70.3 MiB. See BENCH. Tests caught both a truncated
+41-bit key and an int2 spill charged at its physical width. Plain and
+checked unit tests, query_spill and goldens passed. No change dropped.
+Next are large OFFSET sorts on text and float keys.
 
 **Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
 Compare a presorted bare column directly with the previous value when

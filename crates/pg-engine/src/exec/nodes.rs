@@ -2958,7 +2958,8 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
 
 /// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × / % and
 /// numeric + − × computed as numbers, numeric division by its pure call or
-/// as a scaled integer for a constant power of ten),
+/// as a scaled integer for a constant power of ten, date offsets and text
+/// concatenated with integers),
 /// for a node that evaluates its expressions a row at a
 /// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
 /// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
@@ -2969,6 +2970,15 @@ pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option
     let arithmetic = |k: &K| matches!(k, K::Int { .. } | K::Num { .. } | K::Call { ret: crate::types::DataType::Numeric(_), .. });
     let ks: Box<[Option<K>]> = exprs
         .map(|e| match e {
+            Expr::Call(def, args, ret @ (crate::types::DataType::Date | crate::types::DataType::Text))
+                if def.strict && !def.spread && def.coll.is_none() && let [x, y] = args.as_slice() =>
+            {
+                let f = crate::sql::func::ops::projection_op(def.imp, &x.ty(), &y.ty(), ret)?;
+                Some(K::Call {
+                    f, args: Box::new([super::kernel::compile(x)?, super::kernel::compile(y)?]),
+                    strict: true, ret: ret.clone(),
+                })
+            }
             Expr::Call(..) => super::kernel::scaled_integer(e).or_else(|| super::kernel::compile(e).filter(arithmetic)),
             // An assignment cast around an arithmetic result, e.g. INSERT ... SELECT.
             Expr::Cast(a, ..) if matches!(a.as_ref(), Expr::Call(..)) => super::kernel::compile(e)
@@ -3154,6 +3164,42 @@ mod projection_tests {
     }
 
     fn col(i: usize) -> Expr { Expr::Col(i, DataType::Text) }
+
+    #[test]
+    fn integer_projections_match_expression_evaluation() {
+        use DataType as T;
+        with_ctx(|ctx| {
+            let call = |op, l, r| {
+                let f = crate::sql::func::resolve_binop(op, &l, &r).unwrap();
+                Expr::Call(f.def, vec![Expr::Col(0, l), Expr::Col(1, r)], f.ret)
+            };
+            let check = |e: Expr, row: Row| {
+                let ks = arith_kernels([&e].into_iter()).unwrap();
+                let k = ks[0].as_ref().unwrap();
+                match eval(&e, &row, ctx) {
+                    Ok(v) => assert_eq!(k.run(&row), Some(v)),
+                    Err(err) => {
+                        assert!(k.run(&row).is_none());
+                        let got = eval_with(Some(k), &e, &row, ctx).unwrap_err();
+                        assert_eq!((got.code, &got.message), (err.code, &err.message));
+                    }
+                }
+            };
+            for (ty, v) in [(T::Int2, Value::Int2(-7)), (T::Int4, Value::Int4(0)), (T::Int8, Value::Int8(i64::MIN)), (T::Int8, Value::Null)] {
+                check(call("||", T::Text, ty.clone()), vec![Value::text("é "), v.clone()]);
+                check(call("||", ty, T::Text), vec![v, Value::text(" 日")]);
+            }
+            for d in [Value::Null, Value::Date(0), Value::Date(i32::MIN), Value::Date(i32::MAX)] {
+                for n in [Value::Null, Value::Int4(12), Value::Int4(i32::MIN), Value::Int4(i32::MAX)] {
+                    check(call("+", T::Date, T::Int4), vec![d.clone(), n.clone()]);
+                    check(call("-", T::Date, T::Int4), vec![d.clone(), n.clone()]);
+                    check(call("+", T::Int4, T::Date), vec![n, d.clone()]);
+                }
+            }
+            // A date's text depends on DateStyle.
+            assert!(arith_kernels([&call("||", T::Text, T::Date)].into_iter()).is_none());
+        });
+    }
 
     #[test]
     fn cast_projection_reuses_slots_and_keeps_error_order() {
@@ -5273,15 +5319,9 @@ pub(super) fn sort_stored_column(
     if !sort.begin_stored_datums() || !input.stored_rows_picked(ctx)? {
         return Ok(None);
     }
-    let (mut starts, mut row) = (Vec::new(), Vec::new());
     while let Some(b) = input.next_stored_batch(ctx)? {
         for data in b.rows() {
-            row.clear();
-            super::storedrow::pick(data, &[col as u32], col, &mut starts, &mut row)
-                .ok_or_else(|| crate::error::internal("a stored row short of the column a sort reads"))?;
-            if !sort.put_stored_datum(&row, true, ctx)? {
-                sort.put_made_datum(crate::storage::row::decode_row(&row)?, ctx)?;
-            }
+            sort.put_integer_column(data, col, ctx)?;
         }
     }
     Ok(Some(Box::new(SortedNode { out: sort.finish(ctx)?.0, held: None })))
@@ -5506,6 +5546,9 @@ impl SortNode {
         if !s.begin_stored() || !input.stored_rows(ctx)? {
             return Ok(None);
         }
+        if self.bound.is_some_and(|b| b > 0) {
+            s = s.bounded();
+        }
         STORED_SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while let Some(b) = input.next_stored_batch(ctx)? {
             for data in b.rows() {
@@ -5531,7 +5574,6 @@ impl SortNode {
         if self.types.len() != 1
             || self.target.is_some()
             || self.mask.as_ref().is_some_and(|m| m.first() != Some(&true))
-            || super::fastsort::Packer::of(&self.keys).is_none()
         {
             return Ok(None);
         }
@@ -5553,6 +5595,34 @@ impl SortNode {
 }
 
 impl SortNode {
+    /// If even the SortTuple array cannot fit the bound, the sort
+    /// either finishes in memory or goes to tape before it can build a
+    /// heap. Feed the full sort from the start for plain scan columns.
+    /// Keep expressions, row locks and other access paths on their
+    /// original input and evaluation schedule.
+    fn full_sort_under_limit(&self, bound: usize, ctx: &ExecCtx) -> bool {
+        use crate::sql::plan::Access;
+        if !super::workmem::bound_cannot_fit(super::workmem::work_mem(ctx), bound)
+            || self.target.is_some()
+            || !self.keys.iter().all(|k| matches!(k.expr, Expr::Col(..)) && k.using.is_none())
+        {
+            return false;
+        }
+        let Some(input) = self.below.as_deref() else { return false };
+        let scan = match input {
+            Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, Expr::Col(..))) => &**input,
+            _ => input,
+        };
+        matches!(scan, Plan::Scan(s) if s.index.is_none()
+            && matches!(s.access, Access::Seq | Access::Unplanned)
+            && s.mark.is_none() && !s.with_key && s.sample.is_none()
+            && s.filter.is_none() && s.limit.is_none()
+            // A whole scan above the parallel threshold can stream by
+            // key. A serial bounded sort sees placed updates in heap
+            // order, which can decide ties between different rows.
+            && !matches!(super::sizing::estimated_order(&s.table, ctx), Some((super::sizing::EstOrder::Placed, _))))
+    }
+
     /// `next` of a Sort that hasn't read its input: the input read and sorted, then the
     /// first row.
     /// (Out of `next`, which every row handed up goes through: with the whole sort in it
@@ -5579,8 +5649,9 @@ impl SortNode {
             if let Some(e) = self.keys.iter().find_map(|k| missing_sort_support(&k.expr.ty(), ctx)) {
                 return Err(e);
             }
+            let full = self.bound.is_some_and(|b| b > 0 && self.full_sort_under_limit(b, ctx));
             self.out = super::extsort::Sorted::Mem({
-                match self.bound.filter(|&b| b > 0) {
+                match self.bound.filter(|&b| b > 0 && !full) {
                     Some(b) => {
                         // A numeric multikey sort can prune by its first key only when
                         // ties still reach the full sort for the remaining comparisons.
@@ -5647,14 +5718,15 @@ impl SortNode {
                                     Some(s) => s,
                                     None => {
                                         self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                        let s = sort.insert(super::extsort::ExtSort::new(
+                                        let s = super::extsort::ExtSort::new(
                                             &self.keys,
                                             self.types.clone(),
                                             self.mask.clone(),
                                             self.narrow.as_ref(),
                                             false,
                                             ctx,
-                                        ));
+                                        );
+                                        let s = sort.insert(if full { s.bounded() } else { s });
                                         if let Some(t) = &self.target {
                                             s.layout(t);
                                         }
@@ -10853,6 +10925,22 @@ impl RightSemiNode {
                 }
             }
             let built = super::pipe::Built::new(rows, by_key, table, false);
+            // With a single batch the probes need no partition hash. Every
+            // left row in a matching range goes out together, in chain order.
+            if !self.anti && !hj.batched() && self.cond.is_none()
+                && let [Expr::Col(col, _)] = self.rkeys.as_slice()
+                && matches!(rnorm.as_slice(), [super::pipe::Norm::Int])
+                && built.int_span(0).is_some()
+                && let Some(matches) = right.semi_matches(*col, &built, ctx)?
+            {
+                for span in matches {
+                    ctx.check()?;
+                    for i in 0..span.1 {
+                        out.push(built.rows[built.cand(span, i)].clone());
+                    }
+                }
+                return Ok(out);
+            }
             if let Some(instr) = ctx.instr.borrow().clone() {
                 let s = hj.stats();
                 instr.update(Arc::as_ptr(&self.left) as usize, |x| x.hashjoin = Some(super::HashStats::accum(x.hashjoin, s)));

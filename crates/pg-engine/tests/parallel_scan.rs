@@ -774,6 +774,7 @@ fn dense_fetches_match_a_scan_inner() {
                 let (a, b) = (a + off, b + off);
                 qs.push((format!("SELECT abalance FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
                 qs.push((format!("SELECT aid, abalance FROM acc WHERE {c} BETWEEN {a} AND {b} ORDER BY {c}"), ix));
+                qs.push((format!("SELECT sum(abalance) FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
             }
         }
         for (a, b) in [(5, 6), (13, 13), (36, 36)] {
@@ -806,6 +807,22 @@ fn dense_fetches_match_a_scan_inner() {
         let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
         assert!(d > 12_000, "entries matched to rows of column blocks: {d}");
     }
+    // Values absent from the stored row use the added column default.
+    // The replacement version has an explicit NULL.
+    s.query("ALTER TABLE acc ADD COLUMN f float8 DEFAULT 1.5; UPDATE acc SET f = NULL WHERE aid = 5001").unwrap();
+    let sum = "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5100";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {sum}")).join(" ").contains("Index Scan using acc_pkey "));
+    let fetches = |s: &mut Session| {
+        out(s, "SELECT pg_stat_force_next_flush()");
+        let r = s.query("SELECT idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'acc_pkey'").unwrap();
+        r[0].rows[0][0].as_i64().unwrap()
+    };
+    let before = fetches(&mut s);
+    assert_eq!(out(&mut s, sum), ["[Float8(133.5)]"]);
+    assert_eq!(fetches(&mut s) - before, 90, "one heap fetch per row, including the NULL");
+    // Install these out of order. The sum must follow the index order.
+    s.query("UPDATE acc SET f = 1 WHERE aid = 5004; UPDATE acc SET f = 1e30 WHERE aid = 5002; UPDATE acc SET f = -1e30 WHERE aid = 5003").unwrap();
+    assert_eq!(out(&mut s, "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5004"), ["[Float8(1.0)]"]);
     // A prepared statement executed again after the table's values may be compressed
     // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
     // block, are put back, not sent as stored.
@@ -1612,6 +1629,13 @@ fn numeric_topk_matches_serial_inner() {
             assert_eq!(pg_engine::exec::parscan::topk_skipped(), skipped, "first-key ties survived: {q}");
         }
     }
+
+    // Each chunk has at most 10 rows. With a bound of 10 the
+    // worker must see earlier chunks to prune any of these rows.
+    let skipped = pg_engine::exec::parscan::topk_skipped();
+    let got = pg_engine::exec::parscan::with_chunks_per_worker(1200, || out(&mut s, queries[0].0));
+    assert_eq!(got, serial[0]);
+    assert!(pg_engine::exec::parscan::topk_skipped() > skipped);
 
     // A filter kernel leaves an error to the executor even after enough early rows
     // have filled the heap. The first key cannot hide the late failing row.
@@ -2786,7 +2810,7 @@ fn is_distinct_body() {
 /// column holds its datums so (`ExtSort::put_stored_datum`): the same rows in the same order
 /// as the sort of rows made one at a time, in memory and through runs; numerics of several
 /// scales that compare equal, NULLs, a column twice, columns in another order, a key the
-/// list leaves out, a numeric whose key doesn't pack. A filter, a computed column, a bound
+/// list leaves out, a numeric whose key doesn't pack. A filter, a computed column, a small bound
 /// and keys that don't pack keep the sort of values.
 #[test]
 fn a_sort_holds_a_projections_columns_as_stored() {
@@ -2819,6 +2843,7 @@ fn stored_pick_body() {
         "SELECT id FROM sp ORDER BY 1 DESC",
         "SELECT k FROM sp ORDER BY 1",
         "SELECT b FROM sp ORDER BY 1",
+        "SELECT t FROM sp ORDER BY 1",
         "SELECT id, m FROM sp ORDER BY id",
         "SELECT m, id FROM sp ORDER BY 2 DESC",
         "SELECT k, t, id FROM sp ORDER BY 1, 3",
@@ -2840,20 +2865,44 @@ fn stored_pick_body() {
             assert_eq!(stored, made, "{q} at {mem}");
         }
     }
-    // (Not held so: a filter, a computed column, a key that doesn't pack (a string; a numeric
-    // beside an int4, seventeen bytes with their markers), a bound.)
+    // A LIMIT too large for the tuple array still uses a full sort.
+    s.query("SET work_mem = '64kB'").unwrap();
+    for q in [
+        "SELECT t FROM sp ORDER BY t DESC NULLS LAST OFFSET 29000 LIMIT 10",
+        "SELECT k, id FROM sp ORDER BY k, id OFFSET 29000 LIMIT 10",
+    ] {
+        let before = STORED_SORTS.load(Relaxed);
+        let stored = out(&mut s, q);
+        assert_eq!(STORED_SORTS.load(Relaxed), before + 1, "{q}");
+        assert_eq!(stored, without_serial_inline(|| out(&mut s, q)), "{q}");
+    }
+    // A filter, a computed column, text with a payload, a numeric and
+    // int4 together (17 key bytes), or a small LIMIT still uses values.
     let before = STORED_SORTS.load(Relaxed);
     for q in [
         "SELECT id, m FROM sp WHERE id % 7 <> 0 ORDER BY id",
         "SELECT id, m + 1 FROM sp ORDER BY id",
         "SELECT m + 1 FROM sp ORDER BY 1",
-        "SELECT t FROM sp ORDER BY 1",
+        "SELECT t, id FROM sp ORDER BY 1",
         "SELECT id, m FROM sp ORDER BY m, id",
         "SELECT id, m FROM sp ORDER BY id LIMIT 10",
     ] {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     }
     assert_eq!(STORED_SORTS.load(Relaxed), before, "sorts that hold rows as values");
+
+    // A placed UPDATE moves the first tuple away from its key position.
+    // Even above the parallel threshold, ties must see serial heap order.
+    pg_engine::exec::sizing::with_max_versions(10, || {
+        s.query("CREATE TABLE moved(id int, k int) WITH (autovacuum_enabled=off)").unwrap();
+        s.query("INSERT INTO moved SELECT i, 1 FROM generate_series(1,8192) i").unwrap();
+        s.query("UPDATE moved SET k = 1 WHERE id = 1").unwrap();
+        s.query("SET min_parallel_table_scan_size = 0").unwrap();
+        let q = "SELECT id, k FROM moved ORDER BY k OFFSET 3000 LIMIT 4000";
+        let serial = without_serial_inline(|| out(&mut s, q));
+        assert_eq!(serial.len(), 4000);
+        assert_eq!(out(&mut s, q), serial);
+    });
 }
 
 /// A full sort over a sequential scan holds the scan's rows as they are stored

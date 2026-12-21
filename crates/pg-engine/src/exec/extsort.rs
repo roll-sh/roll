@@ -451,7 +451,7 @@ impl ExtSort {
             bytes: Vec::new(),
             ends: Vec::new(),
             keys: Vec::new(),
-            packer,
+            key: StoredKey::Packed(packer),
             cols: Vec::new(),
             text: super::storedrow::text_cols(&self.types),
         }));
@@ -460,7 +460,8 @@ impl ExtSort {
 
     /// `begin_stored` of a sort of one column's datums whose rows are that column alone
     /// (`put_stored_datum` then, not `put_stored`). A numeric key packs here, from its
-    /// stored bytes (`Packer::key_stored_numeric`).
+    /// stored bytes (`Packer::key_stored_numeric`). A single text datum can
+    /// also be ordered in place when its comparison is bytewise.
     /// (Functions of their own, this and the two below: `begin_stored`, `put_stored` and
     /// `put_made` have one caller, `SortNode::sort_stored`, which has them inlined; a second
     /// caller left them out of line and its loop read 17 to 20 instructions a row more, a
@@ -478,14 +479,14 @@ impl ExtSort {
             && !self.bounded
             && self.rows.is_empty()
             && self.tapes.is_none();
-        let Some(packer) = fits.then(|| super::fastsort::Packer::of(&self.keys)).flatten() else {
+        let Some(key) = fits.then(|| StoredKey::datum(&self.keys, &self.types[0])).flatten() else {
             return false;
         };
         self.stored = Some(Box::new(Stored {
             bytes: Vec::new(),
             ends: Vec::new(),
             keys: Vec::new(),
-            packer,
+            key,
             cols: Vec::new(),
             text: super::storedrow::text_cols(&self.types),
         }));
@@ -514,14 +515,15 @@ impl ExtSort {
         let Some(len) = super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) else {
             return Ok(false);
         };
-        let Some(key) = st.packer.key_stored(data, &st.cols) else {
+        let Some(key) = st.key.stored(data, &st.cols) else {
             return Ok(false);
         };
-        // (`sizes`' numbers of an unbounded sort's heap tuple.)
+        // A full sort under a large LIMIT still charges bounded chunks.
         let tape = len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4;
         st.push(tape as u32, key, |b| b.extend_from_slice(data));
         self.run_pg += tape;
-        if self.mem.put(workmem::maxalign(len)) {
+        let mem = if self.bounded { workmem::aset_chunk(len) } else { workmem::maxalign(len) };
+        if self.mem.put(mem) {
             self.dump_held(ctx)?;
         }
         Ok(true)
@@ -539,11 +541,7 @@ impl ExtSort {
         let Some(len) = super::storedrow::measure(data, &self.types, &st.text, None, ctx, &mut st.cols) else {
             return Ok(false);
         };
-        let key = match st.packer.numeric() {
-            true => st.packer.key_stored_numeric(data, &st.cols),
-            false => st.packer.key_stored(data, &st.cols),
-        };
-        let Some(key) = key else {
+        let Some(key) = st.key.stored(data, &st.cols) else {
             return Ok(false);
         };
         // (`measure`'s tuple of one value: its header, 16 bytes, then the datum from offset 0.)
@@ -568,6 +566,37 @@ impl ExtSort {
         Ok(true)
     }
 
+    /// Pick one integer straight from a stored row for a DISTINCT sort.
+    /// Its single-column encoding is a count of one and the tagged datum.
+    /// A by-value datum adds eight tape bytes unless NULL, and no tuple
+    /// memory. Keep the same run boundaries as `put_stored_datum`.
+    #[inline]
+    pub(super) fn put_integer_column(&mut self, data: &[u8], col: usize, ctx: &ExecCtx) -> Result<()> {
+        let mut pos = 0;
+        if crate::storage::sst::get_varint(data, &mut pos)? <= col as u64 {
+            return Err(crate::error::internal("a stored row short of the column a sort reads"));
+        }
+        for _ in 0..col {
+            crate::storage::row::skip_value_fast(data, &mut pos)?;
+        }
+        if let Some(st) = &mut self.stored
+            && let StoredKey::Packed(packer) = &st.key
+            && let Some((key, len)) = packer.stored_integer(&data[pos..])
+        {
+            let tape = if len == 1 { 4 } else { 12 };
+            st.push(tape, key, |b| {
+                b.push(1);
+                b.extend_from_slice(&data[pos..pos + len]);
+            });
+            self.run_pg += i64::from(tape);
+            if self.mem.put(0) {
+                self.dump_held(ctx)?;
+            }
+            return Ok(());
+        }
+        self.put_made_datum(vec![crate::storage::row::decode_value(data, &mut pos)?], ctx)
+    }
+
     /// `put` of a datum `put_stored_datum` didn't take, made by the caller: the datums held
     /// so far are made values and the sort goes on as it does without them (`unstore`).
     #[inline(never)]
@@ -589,7 +618,7 @@ impl ExtSort {
             st.push(tape as u32, 0, |b| crate::storage::row::encode_row_into(b, &row));
             let data = &st.bytes[at + 8..];
             let key = match super::storedrow::measure(data, &self.types, &st.text, self.mask.as_deref(), ctx, &mut st.cols) {
-                Some(_) => st.packer.key_stored(data, &st.cols),
+                Some(_) => st.key.stored(data, &st.cols),
                 None => None,
             };
             match key {
@@ -1268,10 +1297,53 @@ struct Stored {
     bytes: Vec<u8>,
     ends: Vec<usize>,
     keys: Vec<u128>,
-    packer: super::fastsort::Packer,
+    key: StoredKey,
     /// `storedrow::measure`'s columns of the row being put, and the columns counted as text.
     cols: Vec<super::storedrow::Col>,
     text: Vec<bool>,
+}
+
+/// Text is eligible only when one bytewise datum is the whole
+/// row. In this case keys hold lengths (plus one, zero for NULL) so
+/// even long common prefixes can be resolved from the original bytes.
+enum StoredKey {
+    Packed(super::fastsort::Packer),
+    Text { desc: bool, nulls_first: bool },
+}
+
+impl StoredKey {
+    fn datum(keys: &[SortKey], ty: &DataType) -> Option<Self> {
+        if matches!(ty, DataType::Text | DataType::Varchar(_))
+            && let [k] = keys
+            && k.using.is_none()
+            && matches!(k.expr, Expr::Col(0, DataType::Text | DataType::Varchar(_)))
+        {
+            return Some(Self::Text { desc: k.desc, nulls_first: k.nulls_first });
+        }
+        super::fastsort::Packer::of(keys).map(Self::Packed)
+    }
+
+    #[inline]
+    fn stored(&self, data: &[u8], cols: &[super::storedrow::Col]) -> Option<u128> {
+        match self {
+            Self::Packed(p) if p.numeric() => p.key_stored_numeric(data, cols),
+            Self::Packed(p) => p.key_stored(data, cols),
+            Self::Text { .. } => {
+                use crate::storage::row::tag;
+                match cols[0].tag {
+                    tag::NULL => Some(0),
+                    tag::TEXT => {
+                        let s = &data[cols[0].at as usize..];
+                        if !s.is_ascii() && std::str::from_utf8(s).is_err() {
+                            return None;
+                        }
+                        Some(s.len() as u128 + 1)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
 }
 
 impl Stored {
@@ -1314,7 +1386,14 @@ impl Stored {
     /// order; never two different rows as the same.)
     fn order(&mut self) -> Vec<usize> {
         let keys = std::mem::take(&mut self.keys);
-        super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b))
+        match self.key {
+            StoredKey::Packed(_) => super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b)),
+            StoredKey::Text { desc, nulls_first } => super::fastsort::text_datums(keys.len(), desc, nulls_first, |i| {
+                let len = (keys[i] as usize).checked_sub(1)?;
+                let end = self.ends[i];
+                Some(&self.bytes[end - len..end])
+            }),
+        }
     }
 }
 
