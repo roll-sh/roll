@@ -3686,6 +3686,11 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// Remove an index's entries (before it is built again).
+    pub(super) fn clear_index_entries(&mut self, t: &Table, ix: &Index) -> Result<()> {
+        self.delete_index_storage(t, ix, false)
+    }
+
     /// validate_index (a concurrent build's third transaction): every row the transaction's
     /// snapshot sees gets its entry in index `ix` where it lacks one, a unique index checking
     /// its key as an insertion does (`dml::validate_entry`). Those are the rows the build's
@@ -4317,7 +4322,8 @@ impl Ddl<'_, '_> {
         // (A snapshot missing changes to the rows read: none it sees stays, not just those
         // read now.)
         if self.adopt_latest(new)? {
-            crate::exec::dml::delete_table_entries(old, self.ctx)?;
+            let end = crate::exec::toast::table_end(new.oid);
+            self.ctx.txn.borrow_mut().delete_range(start.clone(), end)?;
         }
         let keys: Vec<Vec<u8>> = self
             .ctx
@@ -6829,7 +6835,7 @@ impl Ddl<'_, '_> {
     }
 
     fn delete_index_entries(&self, t: &Table, ix: &Index) -> Result<()> {
-        self.delete_index_storage(t, ix)
+        self.delete_index_storage(t, ix, true)
     }
 
     pub(super) fn alter_column_type(
@@ -8545,17 +8551,6 @@ impl Ddl<'_, '_> {
                     self.cat.truncate_files(t);
                     let xmin = self.recent_xmin();
                     self.set_frozen_xid(t, xmin);
-                } else {
-                    // In-place TRUNCATE has no file change to trigger the
-                    // native rebuild at statement end. Empty its pages now.
-                    drop(txn);
-                    for oid in &t.indexes {
-                        if let Some(ix) = self.cat.indexes.get(oid).cloned()
-                            && crate::ext::index_am::is_native(&self.cat, &ix.method)
-                        {
-                            self.build_index(t, &ix)?;
-                        }
-                    }
                 }
             }
         }
@@ -10298,13 +10293,8 @@ impl Ddl<'_, '_> {
                     }
                     // (`build_index` lays its size model out afresh and takes its statistics,
                     // as index_build's index_update_stats.)
-                    // A native method writes outside the transaction. Build
-                    // it once, after assigning its new file below, so that
-                    // rollback still finds the original graph or pages.
-                    if !crate::ext::index_am::is_native(&self.cat, &ix.method) {
-                        self.delete_index_storage(&t, &ix)?;
-                        self.build_index(&t, &ix)?;
-                    }
+                    self.clear_index_entries(&t, &ix)?;
+                    self.build_index(&t, &ix)?;
                     let oid = ix.oid;
                     self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
                     if !was_valid {
@@ -10333,13 +10323,7 @@ impl Ddl<'_, '_> {
                 }
             }
             for ix in indexes {
-                let old = self.cat.index(ix)
-                    .filter(|i| crate::ext::index_am::is_native(&self.cat, &i.method))
-                    .map(|i| (i.id, self.cat.relfilenode(ix).unwrap_or(ix)));
                 self.cat.new_filenode(ix);
-                if let Some(old) = old {
-                    self.rebuild_am_index(ix, old)?;
-                }
                 if verbose && let Some(x) = self.cat.indexes.get(&ix) {
                     info(self, format!("index \"{}\" was reindexed", x.name));
                 }

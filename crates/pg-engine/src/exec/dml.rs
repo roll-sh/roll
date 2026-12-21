@@ -7643,51 +7643,12 @@ pub fn truncate(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
 /// Delete the stored rows and entries. ALTER defers resetting the heap
 /// layout until all row conversions and index keys have succeeded.
 pub(crate) fn truncate_rows(t: &Table, ctx: &ExecCtx) -> Result<()> {
-    delete_table_entries(t, ctx)?;
-    reset_heap(t, ctx)
-}
-
-/// DROP can cover every index file, including abandoned native builds.
-pub(crate) fn drop_storage(t: &Arc<Table>, ctx: &ExecCtx) -> Result<()> {
+    // (Rows, index entries and out-of-line values.)
     let start = crate::storage::keys::index_prefix(t.oid, 0);
-    ctx.txn.borrow_mut().delete_range(start, super::toast::table_end(t.oid))?;
-    reset_heap(t, ctx)?;
-    super::sizing::truncated(t, &ctx.sess.db);
-    super::sizing::indexes_emptied(t, ctx);
-    Ok(())
-}
-
-/// A table that survives a TRUNCATE or rewrite can get new native indexes
-/// before commit. Their store writes precede the commit's range deletions.
-/// Cover only the heap, TOAST and existing built-in indexes. Native methods
-/// retire their old files when given new ones (`Ddl::rebuild_am_index`).
-pub(crate) fn delete_table_entries(t: &Table, ctx: &ExecCtx) -> Result<()> {
-    use crate::storage::keys::{index_prefix, prefix_end};
-    let cat = ctx.catalog();
-    let mut txn = ctx.txn.borrow_mut();
-    let start = index_prefix(t.oid, 0);
-    let end = index_prefix(t.oid, 1);
-    // Older engines emitted a whole-table marker at the heap's start.
-    // Recovery keeps only the newest marker per start. Until the wider
-    // one is retired, don't narrow it and expose previously deleted keys.
-    let marker = crate::storage::rdel::marker_key(&start);
-    if txn.get_latest_raw(&marker)?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {
-        for entry in txn.scan_latest(&start, &end).raw() {
-            txn.delete(entry?.0)?;
-        }
-    } else {
-        txn.delete_range(start, end)?;
-    }
-    txn.delete_range(crate::storage::toast::prefix(t.oid), super::toast::table_end(t.oid))?;
-    for oid in t.indexes.iter().chain(&t.pkey_index) {
-        if let Some(ix) = cat.index(*oid)
-            && ix.id != 0 && !crate::ext::index_am::is_native(&cat, &ix.method)
-        {
-            let start = index_prefix(t.oid, ix.id);
-            txn.delete_range(start.clone(), prefix_end(&start))?;
-        }
-    }
-    Ok(())
+    let end = super::toast::table_end(t.oid);
+    // (One range deletion, however many rows, entries and values: `storage::rdel`.)
+    ctx.txn.borrow_mut().delete_range(start, end)?;
+    reset_heap(t, ctx)
 }
 
 /// Delete the heap's version locks and evict cached index entries.
