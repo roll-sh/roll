@@ -47,7 +47,8 @@ pub(crate) struct Runs {
     cache: Arc<BlockCache>,
     /// Oldest first, each with its tier and whether it can be linked into the store as it
     /// is at commit (`take_linkable`): every key in it written once in the whole
-    /// transaction, by a write of a key nothing held before (`Txn::put_fresh`).
+    /// transaction. A fresh key, a bulk deletion or a row replaced under
+    /// AccessExclusiveLock (`Txn::begin_heap_replacement`).
     files: Vec<(Arc<SstReader>, u32, bool)>,
     /// The files newest first, as the store reads its sources.
     view: Arc<View>,
