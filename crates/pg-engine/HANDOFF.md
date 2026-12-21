@@ -46883,6 +46883,20 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
+**Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
+Plain streamed scans borrow values directly. Merge and TOAST paths keep
+their keys. Reuse short tuple lengths only after checking tags, text lengths
+and ASCII. Place rows that fit on a fresh bulk writer's current page directly.
+PostgreSQL 18.6 confirmed 1,802 matching values and ctids at fillfactor 75.
+The width-only mutant misplaced row 115. All targets, 66 big_tables tests
+in verify and verify-checked, and the three golden tests passed. The separate
+unoptimised insert_select_from_stored_rows stack overflow still reproduces.
+Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
+(−12.8%). VmHWM 143.1 to 143.0 MiB, 200 ms sampled peak 97.3 to 102.5 MiB.
+Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
+1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
+Next try skipping filters for dense row ids and reducing per-row encoding.
+
 **Stream large CREATE TABLE AS heaps in row-id order** (cand/a364-7, 2026-12-21).
 Keep row ids and stored bytes together while the sizing model delays TIDs.
 Reuse the output key, header and TID buffer. Once a plain scan supplies
