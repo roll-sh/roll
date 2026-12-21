@@ -1349,6 +1349,60 @@ fn analyze_after_load_counts_indexes_without_cleanup() {
     }
 }
 
+/// Generated rows can cross the model limit or fall back between batches. A
+/// reordered target always takes the ordinary insertion path as a reference.
+#[test]
+fn generated_heap_runs() {
+    use pg_engine::exec::dml::stored_inserts;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE gen (i int, q int NOT NULL, v numeric(8,2), s text) WITH (fillfactor=75, autovacuum_enabled=off);
+            CREATE TABLE slow (LIKE gen INCLUDING ALL) WITH (fillfactor=75, autovacuum_enabled=off)");
+        let tail = "CASE WHEN i % 11 <> 0 THEN i / 8.0 END, CASE WHEN i = 29 THEN repeat('x', 500) ELSE 'ok' END FROM generate_series(-400, 400) i";
+        let before = stored_inserts();
+        run(&mut s, &format!("INSERT INTO gen SELECT i, i / 3, {tail}"));
+        assert_eq!(stored_inserts() - before, 800);
+        run(&mut s, &format!("INSERT INTO slow(q,i,v,s) SELECT i / 3, i, {tail}"));
+        let read = |s: &mut Session, t| rows(s, &format!("SELECT ctid, i, q, v, s FROM {t} ORDER BY i"));
+        assert_eq!(read(&mut s, "gen"), read(&mut s, "slow"));
+        assert_eq!(rows(&mut s, "SELECT q FROM gen WHERE i = -4"), ["[Int4(-1)]"]);
+        for (expr, code) in [("1 / (i - 277)", "22012"), ("CASE WHEN i <> 277 THEN i END", "23502")] {
+            for sql in [format!("INSERT INTO gen SELECT i, {expr}, NULL, ''"),
+                        format!("INSERT INTO slow(q,i,v,s) SELECT {expr}, i, NULL, ''")] {
+                let err = s.query(&format!("{sql} FROM generate_series(1, 300) i")).unwrap_err();
+                assert_eq!(err.code, code);
+            }
+            run(&mut s, "SELECT pg_stat_force_next_flush()");
+            assert_eq!(rows(&mut s, "SELECT pg_relation_size('gen') = pg_relation_size('slow'),
+                (SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'gen') =
+                (SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'slow')"), ["[Bool(true), Bool(true)]"]);
+        }
+        run(&mut s, "CREATE TABLE xid_rows(i int, missing boolean);
+            INSERT INTO xid_rows SELECT i, pg_current_xact_id_if_assigned() IS NULL FROM generate_series(1, 300) i");
+        assert_eq!(rows(&mut s, "SELECT i FROM xid_rows WHERE missing"), ["[Int4(1)]"]);
+        // A declared immutable wrapper can still consult the target.
+        run(&mut s, "CREATE TABLE wrapped(i int, seen boolean);
+            CREATE FUNCTION seen(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+                BEGIN IF x=2 THEN RETURN EXISTS (SELECT 1 FROM wrapped WHERE i = 1); END IF; RETURN false; END $$;
+            CREATE FUNCTION iseen(x int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN seen(x); END $$;
+            INSERT INTO wrapped SELECT i, iseen(i) FROM generate_series(1,300) i");
+        assert_eq!(rows(&mut s, "SELECT i FROM wrapped WHERE seen"), ["[Int4(2)]"]);
+        // Even a built-in name with an internal implementation can call
+        // a domain CHECK that expects to see the preceding row.
+        run(&mut s, "CREATE TABLE aliased(i int, valid boolean);
+            CREATE FUNCTION earlier(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+                BEGIN IF x=2 THEN RETURN EXISTS (SELECT 1 FROM aliased WHERE i=1); END IF; RETURN true; END $$;
+            CREATE DOMAIN checked AS int CHECK (earlier(VALUE));
+            CREATE FUNCTION md5(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'pg_input_is_valid';
+            INSERT INTO aliased SELECT i, md5(i::text, 'checked') FROM generate_series(1,10000) i");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM aliased WHERE valid"), ["[Int8(10000)]"]);
+        let err = s.query("SELECT i / (-1) FROM generate_series('-9223372036854775808'::bigint, '-9223372036854775807'::bigint) i").unwrap_err();
+        assert_eq!(err.code, "22003");
+    });
+}
+
 /// A savepoint forces the row-at-a-time build. Compare its entire btree image
 /// (prefix sizes, postings and TIDs included) with both sorted-run builds.
 #[test]
@@ -2475,7 +2529,7 @@ fn hash_gin_brin_sizes_past_the_model() {
 /// added) go in decoded, and a NULL for a NOT NULL column fails as it does.
 #[test]
 fn insert_select_from_stored_rows() {
-    use pg_engine::exec::dml::STORED_INSERTS;
+    use pg_engine::exec::dml::stored_inserts;
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
     with_max_versions(500, || {
@@ -2494,9 +2548,9 @@ CREATE TABLE dst2 (LIKE src);
 CREATE TABLE dnn (LIKE src);
 ALTER TABLE dnn ALTER COLUMN a SET NOT NULL",
         );
-        let before = STORED_INSERTS.load(Ordering::Relaxed);
+        let before = stored_inserts();
         run(&mut s, "BEGIN;\nINSERT INTO dst SELECT * FROM src");
-        let copied = STORED_INSERTS.load(Ordering::Relaxed) - before;
+        let copied = stored_inserts() - before;
         assert!(copied > 2900 && copied < 3000, "{copied} rows copied as stored");
         assert_eq!(rows(&mut s, "SELECT n_tup_ins FROM pg_stat_xact_user_tables WHERE relname = 'dst'"), ["[Int8(3000)]"]);
         run(&mut s, "COMMIT;\nINSERT INTO dst2 SELECT * FROM src WHERE id > 0");

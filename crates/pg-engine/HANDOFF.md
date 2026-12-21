@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
+
+An indexless heap can take 256 short generate_series rows at a time through
+StoredInsert. Only pure built-in projections run ahead of placement. Flush the
+pending rows on error so the preceding insert attempts still count. Long rows
+and callbacks keep their usual path. Reuse single-function result vectors and
+evaluate checked integer division in kernels. A strictly larger btree key that
+fits the rightmost leaf needs no search or duplicate handling. Tests compare
+CTIDs and counts against ordinary insertion and btree images against full descents.
+Plain dist used 23.4% fewer instructions for pgbench init, 8.2% fewer for OLTP
+and 8.0% fewer for analytic load. Analytic peak RSS rose 0.4% with mixed orders.
+The gaps to 18.6 are 0.23, 0.57 and 1.13 G instructions. Numeric division
+and casts in the analytic projections are the next target.
+
 ## Keeping generated loads out of compaction (cand/a367-5f, 2026-12-21)
 
 A large plain INSERT SELECT opens the sink after first-row defaults and checks.
