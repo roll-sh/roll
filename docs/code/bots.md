@@ -2490,7 +2490,7 @@ bot's turn gets `full_access` only on a daemon that named it, and such a daemon 
 `auto_edit` (`feature::AGENT_CEILING`), whoever's thread it reaches, steered, queued or
 delegated. Two users only where roll's control plane made the sandbox for them with an image known
 to do it (`ROLL_AGENT_LAYOUT`, which no tenant can set), on a home whose marker no single user
-could have made; a boot as one user ends that for good. The container's env (the owner's keys, copied secrets) reaches only what agents
+could have made; a boot that can't switch users there doesn't start, its data kept. The container's env (the owner's keys, copied secrets) reaches only what agents
 run, through a static entrypoint, never names that make programs load code.
 
 The rollout order of servers and the sandbox image doesn't matter on roll's machines or Fargate

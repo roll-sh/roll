@@ -71,9 +71,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     -- Digest requested while pending. Retained on fallback until a successful boot or retry.
     image_target TEXT,
     -- 1: its backend may still hold names an older roll let into its env that make programs load
-    -- code (agent_proto::SANDBOX_ENV_INJECTION): its next start takes them out, then it's 0.
-    -- Sandboxes from before are 1; one made since starts 0 (its env was refused them).
-    env_scrub INTEGER NOT NULL DEFAULT 1
+    -- code (agent_proto::SANDBOX_ENV_INJECTION): its next start takes them out, then it's 0. Set
+    -- once for sandboxes whose copied secrets named one (db.rs, `agent_sandboxes_env_scrub`).
+    env_scrub INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -338,9 +338,18 @@ pub struct NewSandbox<'a> {
     pub project: Option<&'a str>,
 }
 
-/// Its backend took out the names that make programs load code ([`SandboxRow::env_scrub`]).
+/// Its backend took out the names that make programs load code ([`SandboxRow::env_scrub`]): and
+/// they're no longer among its copied variables, so no later start unsets them again (each such
+/// start drops a sleeping machine's memory checkpoint).
 pub fn env_scrubbed(db: &code_sql::Db, id: &str) -> code_sql::Result<()> {
-    db.write(|c| c.execute("UPDATE agent_sandboxes SET env_scrub = 0 WHERE id = ?", [id]).map(drop))
+    db.write(|c| {
+        let from: Option<String> = c.query_row("SELECT secrets_from FROM agent_sandboxes WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+        let kept = from.and_then(|j| serde_json::from_str::<SecretsFrom>(&j).ok()).map(|mut f| {
+            f.keys.retain(|k| !agent_proto::sandbox_env_injects(k));
+            serde_json::to_string(&f).unwrap_or_default()
+        });
+        c.execute("UPDATE agent_sandboxes SET env_scrub = 0, secrets_from = COALESCE(?, secrets_from) WHERE id = ?", params![kept, id]).map(drop)
+    })
 }
 
 /// A sandbox and its machine, at once.

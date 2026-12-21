@@ -778,7 +778,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "plan_limit", "TEXT"),
     ("agent_sandboxes", "image", "TEXT"),
     ("agent_sandboxes", "image_target", "TEXT"),
-    ("agent_sandboxes", "env_scrub", "INTEGER NOT NULL DEFAULT 1"),
+    ("agent_sandboxes", "env_scrub", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -992,6 +992,19 @@ impl Db {
                 if c.has_column(table, "monthly_cents")? && !c.has_column(table, "hourly_cents")? {
                     c.execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN monthly_cents TO hourly_cents"))?;
                     c.execute(&format!("UPDATE {table} SET hourly_cents = (hourly_cents + 729) / 730"), ())?;
+                }
+            }
+            Ok(())
+        })?;
+        // Sandboxes whose kept env names something that makes programs load code (copied from roll
+        // secrets before roll refused them) take it out at their next start (`env_scrub`); only
+        // those, as that start drops a sleeping machine's memory checkpoint.
+        sql.migrate("agent_sandboxes_env_scrub", |c| {
+            let rows = c.query("SELECT id, secrets_from FROM agent_sandboxes WHERE secrets_from IS NOT NULL AND deleted_at IS NULL", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (id, from) in rows {
+                let keys: Vec<String> = serde_json::from_str::<serde_json::Value>(&from).ok().and_then(|v| serde_json::from_value(v["keys"].clone()).ok()).unwrap_or_default();
+                if keys.iter().any(|k| agent_proto::sandbox_env_injects(k)) {
+                    c.execute("UPDATE agent_sandboxes SET env_scrub = 1 WHERE id = ?", [id.as_str()])?;
                 }
             }
             Ok(())

@@ -237,7 +237,7 @@ pub fn enter() -> anyhow::Result<()> {
     if std::env::var_os(ONE_USER).is_some() {
         // SAFETY: before any other thread exists (`roll`'s main calls this first).
         unsafe { std::env::remove_var(ONE_USER) };
-        linux::one_user()?;
+        linux::refuse_if_two_users()?;
     }
     let Some(name) = std::env::var(RUN_AS).ok().filter(|n| !n.trim().is_empty()) else {
         return Ok(());
@@ -466,8 +466,8 @@ mod linux {
                 cmd.env(k, v);
             }
             if agent.is_none() {
-                // One user: the start again doesn't try (or say it) a second time, and takes the
-                // home's two-user marker out ([`one_user`]).
+                // One user: the start again doesn't try (or say it) a second time, and doesn't
+                // start on a home laid out for two users ([`refuse_if_two_users`]).
                 cmd.env_remove(super::RUN_AS).env(super::ONE_USER, "1");
             }
             cmd.env("PATH", super::DAEMON_PATH)
@@ -676,7 +676,7 @@ mod linux {
                 std::env::set_var("LOGNAME", &d.name);
                 std::env::set_var("SHELL", &d.shell);
             }
-            one_user()?;
+            refuse_if_two_users()?;
         }
         ensure!(capget()? == (0, 0, 0), "capabilities left");
         for cap in 0..64 {
@@ -686,14 +686,20 @@ mod linux {
         Ok(())
     }
 
-    /// A home laid out for two users that runs one user now (what agents run could change the
-    /// daemon's data this time) is never two users again: its marker goes.
-    pub(super) fn one_user() -> anyhow::Result<()> {
+    /// About to run as one user: refused on a home laid out for two users (what agents ran this
+    /// time could change the daemon's data, and its logins and worktrees are the agent user's).
+    /// It doesn't start; its marker and data stay, and a boot that can switch users goes on as
+    /// two. Only a home with no data yet (a fresh one's first boot) or one never laid out for two
+    /// runs as one user. A marker another user owns is the sign (no single `roll` can make one).
+    pub(super) fn refuse_if_two_users() -> anyhow::Result<()> {
         let data = crate::config::default_home()?;
-        match std::fs::remove_file(data.join(super::LAYOUT_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("taking {}'s two-user marker out: {e}", data.display()),
-            _ => Ok(()),
-        }
+        let marker = data.join(super::LAYOUT_FILE);
+        // SAFETY: a plain getter.
+        let me = unsafe { libc::getuid() };
+        let marked = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.uid() != me && m.uid() != 0)
+            && std::fs::read_to_string(&marker).is_ok_and(|text| text == super::LAYOUT);
+        ensure!(!marked, "{} is laid out for two users and this boot can't switch users, so the daemon doesn't start (its data stays; the next boot that can goes on)", data.display());
+        Ok(())
     }
 
     /// Every capability out of this thread's effective, permitted, inheritable and ambient sets.

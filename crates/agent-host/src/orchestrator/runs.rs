@@ -316,18 +316,19 @@ impl Host {
     pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>, agent: bool) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
         let i = Self::queued_at(&rt, message)?;
+        if let Some(files) = &attachments {
+            attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
+        }
+        if text.trim().is_empty() && attachments.as_ref().unwrap_or(&rt.thread.queued[i].attachments).is_empty() {
+            return Err(Fail::Invalid("the message is empty; remove it from the queue instead".into()));
+        }
+        // Valid: only now held to `auto_edit` and marked as an agent's.
         if agent {
             self.hold_for_agent(&mut rt)?;
             rt.private.agent_queued.insert(message.to_string());
             self.save_private(&rt)?;
         }
-        if let Some(files) = &attachments {
-            attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
-        }
         let queued = &mut rt.thread.queued[i];
-        if text.trim().is_empty() && attachments.as_ref().unwrap_or(&queued.attachments).is_empty() {
-            return Err(Fail::Invalid("the message is empty; remove it from the queue instead".into()));
-        }
         queued.text = text;
         if let Some(attachments) = attachments {
             queued.attachments = attachments;

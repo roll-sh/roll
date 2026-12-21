@@ -2010,8 +2010,10 @@ injected command therefore can't read or change what the daemon keeps:
   the daemon lays out itself, with a marker in it (`layout`) that no single user could have made:
   a file owned by the agent user, made as that user (after the daemon checked it can act as it)
   and moved into the daemon's own 0700 directory, where the agent user can't reach it. A boot that
-  runs as one user on such a home takes the marker out for good: what agents ran that time could
-  have changed the daemon's data. Any other home stays exactly as it is: nothing in it moves or
+  can't switch users on such a home doesn't start (non-zero, said once; the backend starts it
+  again): one user there would let what agents run change the daemon's data, and its logins and
+  worktrees are the agent user's. Its marker and data stay, and the next boot that can goes on as
+  two users. Only a fresh home's first boot (no data yet) may fall back to one user. Any other home stays exactly as it is: nothing in it moves or
   changes owner, the daemon runs as `roll` with no capability, and its `hello` doesn't name the
   `isolated` feature. People's sandboxes become two-user when they're
   made again; a bot gets a fresh sandbox of its own when full access is turned on (#3086).
@@ -2065,8 +2067,10 @@ injected command therefore can't read or change what the daemon keeps:
   when a sandbox is made, leaves them out when its copied secrets are read again, takes them out of
   a docker sandbox's env whenever its container is made again, never keeps or uploads them on
   Fargate, and, on roll's machines (whose env it can't read), unsets the known ones
-  (`SANDBOX_ENV_INJECTION_KNOWN`) at the first start of a new image and at the next start of every
-  sandbox made before (`env_scrub`, cleared only once a start took them out).
+  (`SANDBOX_ENV_INJECTION_KNOWN`) at the first start of a new image, and at the next start of a
+  sandbox whose copied secrets named one (`env_scrub`, set once by a migration for those alone, as
+  that start drops a sleeping machine's memory checkpoint; cleared, and the names dropped from its
+  copied variables, only once a start took them out).
 - **The privilege.** The container starts as root only for `roll agent up` to drop to `roll` first
   thing (before its runtime's threads exist). On a fresh home it keeps CAP_SETUID, CAP_SETGID and
   CAP_KILL across one exec (ambient), then only in its own permitted and effective sets, never
@@ -2080,7 +2084,7 @@ injected command therefore can't read or change what the daemon keeps:
   older home, a step that fails after the uid changed) ends as `roll` with every capability out
   of every set it can clear, its own group only, no new privileges, `roll`'s own `HOME` and data
   directory, and the memfd it made closed, all checked, or the daemon doesn't start (root that
-  can't drop to `roll`): never root. It says why once on stderr, and its `hello` doesn't name `isolated`. The
+  can't drop to `roll`, or a home laid out for two users, above): never root. It says why once on stderr, and its `hello` doesn't name `isolated`. The
   relay lets a bot's turn run in `full_access` only on a daemon that named it
   (`agents::policy::full_access`), and such a daemon turns a `bot.start` asking for
   `full_access` into `auto_edit` whatever it's sent.

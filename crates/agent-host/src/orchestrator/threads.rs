@@ -289,6 +289,16 @@ impl Host {
             check_options(o).map_err(Fail::Invalid)?;
         }
         let mut rt = self.lock(thread).await?;
+        // Checked before anything changes: all of it or none.
+        // An agent's words wait to run here (a steering restart, a queued message): they run at
+        // `auto_edit` (agent_proto `feature::AGENT_CEILING`), so the mode isn't raised first.
+        if let Some(mode) = runtime_mode {
+            let queued = rt.thread.queued.iter().any(|m| rt.private.agent_queued.contains(&m.id));
+            let pending = rt.active.as_ref().is_some_and(|a| a.restart_agent) || queued;
+            if pending && super::runs::above(mode, rt.thread.runtime_mode) {
+                return Err(Fail::Conflict("an agent's message is waiting to run in this thread at auto_edit: raise its mode once that's run".into()));
+            }
+        }
         if let Some(title) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
             rt.thread.title = title;
             rt.private.auto_title = false;
@@ -325,13 +335,6 @@ impl Host {
             rt.thread.options = options;
         }
         if let Some(mode) = runtime_mode {
-            // An agent's words wait to run here (a steering restart, a queued message): they run
-            // at `auto_edit` (agent_proto `feature::AGENT_CEILING`), so the mode isn't raised first.
-            let queued = rt.thread.queued.iter().any(|m| rt.private.agent_queued.contains(&m.id));
-            let pending = rt.active.as_ref().is_some_and(|a| a.restart_agent) || queued;
-            if pending && super::runs::above(mode, rt.thread.runtime_mode) {
-                return Err(Fail::Conflict("an agent's message is waiting to run in this thread at auto_edit: raise its mode once that's run".into()));
-            }
             rt.thread.runtime_mode = mode;
         }
         if let Some(mode) = interaction_mode {
