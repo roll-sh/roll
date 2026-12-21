@@ -2220,6 +2220,38 @@ fn create_table_as_streams_its_rows() {
     });
 }
 
+/// A generated load and small inserts in both neighbouring tables in one transaction.
+/// The rows and primary index are each linked whole, with no overlapping buffer file
+/// to make compaction rewrite them. A cursor sees the pre-load snapshot.
+#[test]
+fn generated_load_between_small_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(8 << 20, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE a (n int);\nCREATE TABLE b (n int PRIMARY KEY, pad text);\nCREATE TABLE c (n int)");
+    let store = s.state.db.store.clone();
+    store.flush_memtables().unwrap();
+    store.compact().unwrap();
+    run(&mut s, "BEGIN;\nINSERT INTO a VALUES (1);\nINSERT INTO c VALUES (3);\nDECLARE old_b CURSOR FOR SELECT count(*) FROM b");
+    run(&mut s, "INSERT INTO b SELECT i, repeat('x', 100) FROM generate_series(1, 12000) i");
+    assert_eq!(rows(&mut s, "FETCH old_b"), ["[Int8(0)]"]);
+    assert_eq!(rows(&mut s, "SELECT sum(n) FROM b"), ["[Int8(72006000)]"]);
+    run(&mut s, "COMMIT");
+    store.flush_all().unwrap();
+    store.place_linked().unwrap();
+    store.compact().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(store.dir().join("MANIFEST")).unwrap()).unwrap();
+    let linked = manifest["l1"].as_array().unwrap().iter().filter(|f| f["entries"] == 12000 && f["commit_ts"].is_number()).count();
+    assert_eq!(linked, 2, "{manifest}");
+    drop(store);
+    drop(s);
+    eng.shutdown();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT a.n, b.n, c.n FROM a, b, c WHERE b.n = 12000"), ["[Int4(1), Int4(12000), Int4(3)]"]);
+    assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
+}
+
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
 /// checks (`dml::FreshUnique`, `SELECT_FRESH`) and its sink: a duplicate among its own rows
 /// fails with the key and leaves no row; it waits for another transaction writing one of its
