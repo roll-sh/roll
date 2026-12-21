@@ -45,7 +45,7 @@ pub enum K {
         f: PureFn,
         args: Box<[K; 2]>,
     },
-    /// integer + − × % (`IntOp`) of integer types: computed exactly where both operands are
+    /// integer + − × / % (`IntOp`) of integer types: computed exactly where both operands are
     /// numbers (`num`: a column read in place is never made a value), the result in its
     /// type's range; `f` otherwise (NULL, a zero divisor, an overflow: `eval` reports it).
     Int {
@@ -89,6 +89,7 @@ pub enum IntOp {
     Add,
     Sub,
     Mul,
+    Div,
     Mod,
 }
 
@@ -106,6 +107,7 @@ impl IntOp {
             IntOp::Add => x.checked_add(y)?,
             IntOp::Sub => x.checked_sub(y)?,
             IntOp::Mul => x.checked_mul(y)?,
+            IntOp::Div => x.checked_div(y)?,
             IntOp::Mod => {
                 let (x, y) = (i64::try_from(x).ok()?, i64::try_from(y).ok()?);
                 if y == 0 {
@@ -131,6 +133,7 @@ impl IntOp {
             IntOp::Add => x.checked_add(y)?,
             IntOp::Sub => x.checked_sub(y)?,
             IntOp::Mul => x.checked_mul(y)?,
+            IntOp::Div => x.checked_div(y)?,
             IntOp::Mod => {
                 if y == 0 {
                     return None;
@@ -502,6 +505,7 @@ impl IntCmp {
                 IntOp::Add => a.checked_add(b)?,
                 IntOp::Sub => a.checked_sub(b)?,
                 IntOp::Mul => a.checked_mul(b)?,
+                IntOp::Div => a.checked_div(b)?,
                 IntOp::Mod if b == 0 => return None,
                 IntOp::Mod => a.wrapping_rem(b),
             };
@@ -1692,7 +1696,7 @@ mod tests {
             i32::MAX as i64, i32::MIN as i64, i32::MAX as i64 + 1, i32::MIN as i64 - 1, 3_037_000_500, -3_037_000_500,
             i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1,
         ];
-        for op in [IntOp::Add, IntOp::Sub, IntOp::Mul, IntOp::Mod] {
+        for op in [IntOp::Add, IntOp::Sub, IntOp::Mul, IntOp::Div, IntOp::Mod] {
             for ret in [DataType::Int2, DataType::Int4, DataType::Int8, DataType::Text] {
                 for &x in &vals {
                     for &y in &vals {
