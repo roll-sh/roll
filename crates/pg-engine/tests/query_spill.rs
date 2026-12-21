@@ -774,6 +774,36 @@ fn distinct_aggregates() {
         let f1 = int(&mut s, "SELECT temp_files FROM pg_stat_database WHERE datname = current_database()");
         assert_eq!(f1 - f0, files, "{sql}: the aggregates' sorts' files");
     }
+    // One column held for the presort. Half the rows predate the column,
+    // a later batch has duplicate NULLs. PostgreSQL 18.6 uses one file
+    // both for count alone and when the other transitions share the sort.
+    q(&mut s, "SET enable_hashagg = on").unwrap();
+    q(&mut s, "ALTER TABLE cd ADD COLUMN k int DEFAULT 7").unwrap();
+    q(&mut s, "INSERT INTO cd SELECT g % 7000, md5(g::text), CASE WHEN g%7=0 THEN NULL ELSE g % 91 END FROM generate_series(1,20000) g").unwrap();
+    q(&mut s, "ANALYZE cd").unwrap();
+    s.state.db.store.flush_memtables().unwrap();
+    for (sql, expected) in [
+        ("SELECT count(DISTINCT k) FROM cd", vec![Value::Int8(79)]),
+        (
+            "SELECT count(DISTINCT k), sum(DISTINCT k), (array_agg(DISTINCT k) FILTER (WHERE k IS NULL OR k < 10))::text FROM cd",
+            vec![Value::Int8(79), Value::Int8(3556), Value::text("{1,2,3,4,5,6,7,8,9,NULL}")],
+        ),
+    ] {
+        q(&mut s, "SELECT pg_stat_force_next_flush()").unwrap();
+        let files = "SELECT temp_files FROM pg_stat_database WHERE datname=current_database()";
+        let before = int(&mut s, files);
+        use pg_engine::exec::parscan::STORED_ROWS;
+        use std::sync::atomic::Ordering::Relaxed;
+        let stored = STORED_ROWS.load(Relaxed);
+        let single = expected.len() == 1;
+        assert_eq!(q(&mut s, sql).unwrap(), [expected], "{sql}");
+        if single {
+            assert!(STORED_ROWS.load(Relaxed) >= stored + 40_000);
+        }
+        q(&mut s, "SELECT pg_stat_force_next_flush()").unwrap();
+        assert_eq!(int(&mut s, files) - before, 1, "{sql}");
+        assert_no_spill_files(dir.path());
+    }
     drop(s);
     eng.shutdown();
 }

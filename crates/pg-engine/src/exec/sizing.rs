@@ -432,8 +432,6 @@ type BulkOf<'a> = (&'a mut FastMap<(u32, u64), Bulk>, (u32, u64));
 enum Put<'a> {
     Row(Option<&'a [u8]>),
     Update(&'a [u8]),
-    /// An UPDATE that already tried the old page and the free space map.
-    Moved,
 }
 
 /// Whether the rows of a table too big to model are stored in its heap order
@@ -518,10 +516,7 @@ impl EstHeap {
         // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
         self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
-        // The space measured by packing live rows afresh can be split
-        // over many pages. Once the actual page search failed, place the
-        // version at the end instead of losing every row's known TID.
-        if self.reusable >= need && (self.order == EstOrder::Unplaced || !matches!(put, Put::Moved)) {
+        if self.reusable >= need {
             self.reusable -= need;
             self.order = EstOrder::Unplaced;
             return None;
@@ -3097,7 +3092,7 @@ fn untracked_write(
                             None => {
                                 tid = match rec.fsm_page(e, t.oid, len, ff, page) {
                                     Some(at) => Some(at),
-                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Moved),
+                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Row(None)),
                                 };
                                 e.in_place = false;
                                 stats.newpage = true;
