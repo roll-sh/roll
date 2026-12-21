@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn a_sort_of_stored_datums_is_the_sort_of_their_values() {
         with_ctx(|ctx| {
-            for (ty, wide) in [(T::Int4, false), (T::NUMERIC, false), (T::NUMERIC, true), (T::Date, false), (T::Int8, false)] {
+            for (ty, wide) in [(T::Int4, false), (T::NUMERIC, false), (T::NUMERIC, true), (T::Date, false), (T::Int8, false), (T::Text, false)] {
                 let ts = vec![ty.clone()];
                 for desc in [false, true] {
                     let keys = vec![SortKey { expr: Expr::Col(0, ty.clone()), desc, nulls_first: desc, using: None }];

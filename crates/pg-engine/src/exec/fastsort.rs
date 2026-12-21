@@ -590,6 +590,46 @@ pub fn order<'a>(
     order_with(n, keys, key, |a, b| same_row(row(a), row(b)), bound)
 }
 
+/// The bytes of a single text column are the entire row, so ties
+/// cannot be seen. Sort by an eight-byte prefix and compare the full
+/// text only on a collision. Keep NULLs separate from empty strings.
+#[inline(never)]
+pub(super) fn text_datums<'a>(
+    n: usize,
+    desc: bool,
+    nulls_first: bool,
+    text: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Vec<usize> {
+    let mut keys = Vec::with_capacity(n);
+    let mut nulls = Vec::new();
+    for i in 0..n {
+        let Some(s) = text(i) else {
+            nulls.push(i);
+            continue;
+        };
+        let prefix = match s.first_chunk::<8>() {
+            Some(p) => *p,
+            None => {
+                let mut p = [0; 8];
+                p[..s.len()].copy_from_slice(s);
+                p
+            }
+        };
+        keys.push((u64::from_be_bytes(prefix), i));
+    }
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| text(a.1).cmp(&text(b.1))));
+    if desc {
+        keys.reverse();
+    }
+    let mut order = Vec::with_capacity(n);
+    if nulls_first {
+        order.append(&mut nulls);
+    }
+    order.extend(keys.into_iter().map(|(_, i)| i));
+    order.append(&mut nulls);
+    order
+}
+
 /// `order`, with `same(i, j)` telling whether items i and j are the same in every way (so
 /// their order can't be seen); it may say no for items that are.
 pub fn order_with<'a>(
@@ -754,6 +794,23 @@ mod tests {
             _ => {
                 let o = a.cmp_total(b);
                 if desc { o.reverse() } else { o }
+            }
+        }
+    }
+
+    #[test]
+    fn text_prefixes_break_ties_with_the_full_value() {
+        let rows: Vec<Row> = ["12345678b", "é", "12345678", "12345678a", "", "12345678b", "1234567", "1234567é"]
+            .into_iter().map(|s| vec![Value::text(s)]).chain([vec![Value::Null]]).collect();
+        for desc in [false, true] {
+            for nulls_first in [false, true] {
+                let order = text_datums(rows.len(), desc, nulls_first, |i| match &rows[i][0] {
+                    Value::Text(s) => Some(s.as_bytes()),
+                    _ => None,
+                });
+                let mut expected = rows.clone();
+                expected.sort_by(|x, y| compare(&x[0], &y[0], desc, nulls_first));
+                assert_eq!(permute(rows.clone(), &order), expected);
             }
         }
     }
