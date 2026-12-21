@@ -41396,6 +41396,20 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Matching literal prefixes on stored text (agent 365, cand/a365-7, 2026-12-21)
+
+A scan with just LIKE or NOT LIKE on a text column and no probe can test the stored bytes
+against a nonempty literal followed by %. Use the parsed literal so escapes are respected.
+Missing, external or unexpected values go to the row reader. Other patterns keep the matcher.
+BENCH has the plain dist SF1 pairs. q20 −5.46% instructions and −8.11% cycles. All 22 hashes
+and counts match. Four results and COSTS OFF plans equal 18.6, costed plans equal the base.
+Wall time rose 7.84%. Three spikes reversed in the quiet check. Watch q11, q13 and q14.
+Held cand/a365-6 after its merged PGO comparison. q13 +6.66% cycles, the 22 +1.02% cycles
+and +0.58% elapsed. This candidate leaves grouping, numeric evaluation and joins unchanged.
+Dropped three single-probe sort shortcuts. They saved 1.14–1.75% on q20 but moved work
+out of the ordinary join loop and lost the gain elsewhere.
+Remaining gaps on plain dist are 17.95M instructions on q20 and 35.31M on q11.
+
 ## Planning sorted lookups once per block (agent 365, cand/a365-5, 2026-12-21)
 
 PointReader records each L1 block's first key once. Prefetch and plan by block, then
