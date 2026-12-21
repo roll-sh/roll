@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Packed B-tree appends and inline insert entries (cand/a367-11, 2026-12-21)
+
+A live single-TID append of the same encoded width keeps a plain leaf
+packed. Splits on append copy each span directly and charge the tuple
+sizes already computed for the split. The image test compares against
+expanding the leaves before every insert. One B-tree entry fits inline
+in a buffered row, and insertion consumes entries without a second list.
+Plain dist OLTP saved 4.6% of instructions, 3.8% of cycles and 8.9% wall.
+Analytic saved 1.6% of instructions. Pgbench init wall rose 9.4% in the
+pair but fell 0.8% across ten isolated runs per arm, mixed by order.
+No init win claimed. Mean peak RSS fell 0.2–1.2% across loads.
+Instruction gaps to 18.6 remain 0.25 G OLTP, 0.21 G init and 0.10 G
+analytic. Next examine row sizing and compression checks on short rows.
+
 ## Indexed loads and integer projections (cand/a367-10, 2026-12-21)
 
 The B-tree model borrows the key values already formed for index checks.
@@ -47029,6 +47043,21 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Repeated text groups in a hash join** (cand/a364-25, 2026-12-21).
+On the first batch match, number short inner text keys including NULL
+for a single integer probe with counts and outer float aggregates.
+Each part resolves a number through its ordinary group index on first
+use, in probe order. Keep the row path for other shapes and high cardinality.
+The group numbers reset with the part. Float inputs still replay in order.
+Plain dist, lane B, 200k hash_join fell from 0.6726 to 0.5067 G user
+instructions. PostgreSQL 18.6 took 0.7000 G. See BENCH for CPU and the
+two-round analytic scoreboard on 8ae2192bec before this change.
+Both profiles passed unit and parallel_scan tests. Plain goldens passed.
+Collapsing labels changed the empty label's count from 4,330 to 164
+in the new test. No change dropped.
+Next try direct probes for consecutive integer keys (12% of cycles), then
+avoid per-slot sums for single-row groups in mixed aggregate batches.
 
 **Singleton index entries in a fetched batch** (cand/a364-24, 2026-12-21).
 Consume adjacent singleton entries from the dense batch. Stop before ties,

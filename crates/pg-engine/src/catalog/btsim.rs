@@ -1317,7 +1317,7 @@ impl Btree {
         let items = std::mem::take(&mut self.page(blk).items);
         let p = self.pages[blk as usize].as_ref().expect("btree page");
         let rightmost = p.right.is_none();
-        let (firstright, newonleft) = {
+        let ((firstright, newonleft), sizes) = {
             let items = &items;
             let at = |v: V| -> &KeyBytes {
                 match v {
@@ -1359,18 +1359,22 @@ impl Btree {
                     None
                 }
             };
+            let (sizes, posting) = items.iter().map(|it| {
+                let size = it.size();
+                (size, size - it.key.size())
+            }).unzip();
             let input = SplitInput {
                 is_leaf: true,
                 is_rightmost: rightmost,
                 hk: p.high.as_ref().map(|h| h.size),
-                sizes: items.iter().map(|i| i.size()).collect(),
-                posting: items.iter().map(|i| i.size() - i.key.size()).collect(),
+                sizes,
+                posting,
                 newitemoff: pos,
                 newitemsz: new.size(),
                 fillfactor,
                 nkey,
             };
-            find_split(&input, &keep, &afternew, || {
+            let split = find_split(&input, &keep, &afternew, || {
                 // High key vs new item for the single value strategy.
                 p.high
                     .as_ref()
@@ -1382,7 +1386,8 @@ impl Btree {
                             k.keep_natts(&new.key, nkey)
                         }
                     })
-            })
+            });
+            (split, input.sizes)
         };
         // Position of firstright in the combined list (the page's items with the new one at
         // `pos`).
@@ -1427,13 +1432,26 @@ impl Btree {
             }
         };
         let half = |range: std::ops::Range<usize>| -> (Leaf, usize) {
+            // On append each half's old items are contiguous. Equal encoded
+            // lengths need not mean equal tuple sizes on the PostgreSQL page.
+            if pos == items.len() {
+                let old = range.start..range.end.min(pos);
+                if let Some(mut l) = items.plain_range(old.clone()) {
+                    let mut used = sizes[old].iter().sum::<usize>();
+                    if range.end > pos {
+                        l.push(&new);
+                        used += new.size();
+                    }
+                    return (l, used);
+                }
+            }
             let mut l = Leaf::with_capacity(items.packed_len() / 2 + 64, range.len());
             let mut used = 0;
             for c in range {
                 match orig(c) {
                     Some(i) => {
                         l.push_from(&items, i);
-                        used += items.get(i).size();
+                        used += sizes[i];
                     }
                     None => {
                         l.push(&new);
@@ -3056,6 +3074,32 @@ mod tests {
         cached.write_image(&mut a);
         reference.write_image(&mut b);
         assert!(a == b, "rightmost insertion changed the tree");
+    }
+
+    /// Appends and splits must leave the same tuples and page sizes as expanding
+    /// each leaf first, including across a change in the width of an INCLUDE value.
+    #[test]
+    fn plain_appends_match_expanded_leaves() {
+        let opts = BtreeOpts { nkey: 1, unique: true, nulls_not_distinct: false, dedup: false, fillfactor: 70 };
+        let (mut tree, mut expanded) = (Btree::new(opts.clone()), Btree::new(opts));
+        let hint = InsertHint { unchanged: false, dead: &|_| false };
+        for i in 0..4000u32 {
+            let width = if i < 2250 { 4 } else { 9 };
+            let key = Key::new(&[i.to_be_bytes().to_vec(), vec![7; width]], &[16, 24 + 8 * (i as usize % 3)]);
+            let tid = (i / 200, (i % 200 + 1) as u16);
+            tree.insert(key.clone(), tid, &hint);
+            for p in expanded.pages.iter_mut().flatten() {
+                p.items.unplain();
+            }
+            expanded.insert(key, tid, &hint);
+        }
+        for p in tree.pages.iter().flatten() {
+            assert_eq!(p.items.live(), p.items.len());
+        }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        tree.write_image(&mut a);
+        expanded.write_image(&mut b);
+        assert!(a == b, "plain insertion changed the tree");
     }
 
     /// A size watch holds until the index gains a page, and fails for good once the model goes.
