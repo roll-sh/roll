@@ -74,7 +74,7 @@ pub(crate) struct FreshRun {
     /// first key (its last is the one in `key`).
     segs: Vec<(Vec<u8>, Vec<u8>)>,
     first: Option<Vec<u8>>,
-    /// The writes came through `push_index`: the last key is the writer's, `key` is unused.
+    /// The writes came through `push_index` or `push_row`: the last key is the writer's, `key` is unused.
     by_writer: bool,
 }
 
@@ -103,6 +103,17 @@ impl FreshRun {
 }
 
 impl FreshRun {
+    /// One heap's sorted rows, all at the same journal place.
+    pub fn push_row(&mut self, k: &[u8], value: &[u8]) -> Result<()> {
+        debug_assert!(self.key.is_empty());
+        debug_assert!(self.first.as_ref().is_none_or(|first| first[..8] == k[..8]));
+        self.by_writer = true;
+        if self.first.is_none() {
+            self.first = Some(k.to_vec());
+        }
+        self.w.as_mut().expect("not added yet").add_row(k, &self.version, value)
+    }
+
     /// `push` of a secondary index's entry whose value is `table` (the table's 8-byte prefix)
     /// and the key's last `tail` bytes (`SstWriter::add_index_entry`: neither the key with
     /// its version nor the value is made). For a run given all its writes this way: the last
