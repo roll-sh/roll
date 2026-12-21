@@ -1754,6 +1754,39 @@ async fn a_full_access_ceiling_is_ignored_where_agents_run_as_the_daemon() {
     let sent = w.host.run_framed("ceil-2".into(), "agent:rev".into(), send, None, full).await;
     assert!(!matches!(sent, Reply::Error(_)), "{sent:?}");
     assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+    // Nor a thread it makes, or one it sets to full_access (a frame sent again after a reconnect
+    // can reach a daemon like this one).
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: Some("btn_1".into()),
+    };
+    let Reply::Created { id } = w.host.run_framed("ceil-3".into(), "agent:rev".into(), create, None, full).await else { panic!("thread.create") };
+    assert_eq!(w.state().await.thread(&ThreadId(id)).unwrap().runtime_mode, RuntimeMode::AutoEdit);
+    let configure = Command::ThreadConfigure {
+        thread: thread.clone(),
+        title: None,
+        provider: None,
+        model: None,
+        effort: None,
+        options: None,
+        runtime_mode: full,
+        interaction_mode: None,
+        bot_turn: Some("btn_1".into()),
+    };
+    let set = w.host.run_framed("ceil-4".into(), "agent:rev".into(), configure, None, full).await;
+    assert!(!matches!(set, Reply::Error(_)), "{set:?}");
+    assert_eq!(w.state().await.thread(&thread).unwrap().runtime_mode, RuntimeMode::AutoEdit);
 }
 
 /// An agent's steering of a person's `full_access` run never reaches the session running at

@@ -69,7 +69,13 @@ pub async fn uv(uv: &Path, agent: &str, pkg: &Package, root: &Path) -> anyhow::R
             // A Python uv downloads goes in the folder too (never the agent's own, which it
             // could change), so the environment's interpreter is published with it.
             let (bin, python) = (s.path().join("bin"), s.path().join(".python"));
-            let env = [("UV_TOOL_DIR", s.path().as_os_str()), ("UV_TOOL_BIN_DIR", bin.as_os_str()), ("UV_PYTHON_INSTALL_DIR", python.as_os_str())];
+            // A Python of its own there, so the environment links to nothing outside it.
+            let env = [
+                ("UV_TOOL_DIR", s.path().as_os_str()),
+                ("UV_TOOL_BIN_DIR", bin.as_os_str()),
+                ("UV_PYTHON_INSTALL_DIR", python.as_os_str()),
+                ("UV_PYTHON_PREFERENCE", "only-managed".as_ref()),
+            ];
             run(uv, &["tool", "install", "--force", &pkg.spec], &env, staging.as_ref()).await?;
             s.publish(root).await?;
         }
