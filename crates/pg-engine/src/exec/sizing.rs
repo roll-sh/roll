@@ -2577,10 +2577,6 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
         .or_else(|| rf.heaps.get(&t.oid).map(EstHeap::from_heap))
         .unwrap_or_default();
     estlocks::loaded(db, t.oid, &mut est);
-    install_estimate(db, t, &mut rf, est)
-}
-
-fn install_estimate(db: &Database, t: &Table, rf: &mut RelFiles, est: EstHeap) -> u32 {
     db.relfiles.note_untracked(t.oid);
     rf.untracked.insert(t.oid);
     // (Its btrees' shapes go on as estimates: `btest`.)
@@ -2590,11 +2586,11 @@ fn install_estimate(db: &Database, t: &Table, rf: &mut RelFiles, est: EstHeap) -
             rf.est_btrees.insert(*i, e);
         }
     }
-    forget(rf, t);
+    forget(&mut rf, t);
     db.relfiles.pages.lock().forget(t.oid);
     let pages = est.pages;
     rf.estimated.insert(t.oid, EstHeap { limit: max_limit(), ..est });
-    full_next(db, rf, t.oid);
+    full_next(db, &mut rf, t.oid);
     pages
 }
 
@@ -4858,11 +4854,6 @@ pub fn storage_rolled_back(rel: u32, db: &Database) {
     let cat = db.catalog();
     let owner = cat.toast_owner(rel).map_or(rel, |(t, _)| t.oid);
     let mut rf = db.relfiles.of(owner).write();
-    // An estimate survives forget(). The replacement started without
-    // locks, but the old heap's xmax records still belong to its rows.
-    if let Some(est) = rf.estimated.get_mut(&rel) {
-        estlocks::loaded(db, rel, est);
-    }
     match cat.tables.get(&rel) {
         Some(t) => forget(&mut rf, t),
         None => {
@@ -5996,10 +5987,7 @@ impl<'t> Loading<'t> {
         let t = self.t;
         if let Some((mut est, _, _)) = self.est {
             est.skip_fsm = true;
-            // A new heap starts without row locks. Until commit the store
-            // still has the old heap's xmax records, even for reused keys.
-            let db = &ctx.sess.db;
-            install_estimate(db, t, &mut db.relfiles.of(t.oid).write(), est);
+            untrack(&ctx.sess.db, t, Some(est));
             return Vec::new();
         }
         let rows = self.buf;
@@ -6479,6 +6467,21 @@ impl Detached {
     /// Only a modelled heap uses the old-to-new key map in `reattach`.
     pub(crate) fn needs_rekey(&self) -> bool {
         self.heap.is_some()
+    }
+
+    /// Locks outlive rollback. A modelled heap records a lock by key and
+    /// TID without xmin, so neither the original nor the replacement may
+    /// be modelled. Check both the estimate and the committed records,
+    /// including those from before the heap outgrew its model. A cold
+    /// table may have no estimate yet. The transaction checks pending locks.
+    pub(crate) fn can_reuse_rowids(&self, oid: u32, rows: usize, db: &Database) -> bool {
+        if self.heap.is_some() || rows <= max_versions()
+            || db.relfiles.of(oid).read().estimated.get(&oid).is_some_and(|e| !e.locks.is_empty())
+        {
+            return false;
+        }
+        let (a, b) = crate::txn::multixact::xmax_range(oid);
+        db.store.scan(&a, &b, db.store.visible_ts()).next().is_none()
     }
 }
 

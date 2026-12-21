@@ -331,26 +331,35 @@ fn alter_unindexed_column() {
     assert_eq!(rewritten(false), rewritten(true));
 }
 
-/// A lock taken while the heap is modelled survives the switch to an
-/// estimate, but belongs to the old tuple even if ALTER reuses its key.
+const ALTER_TYPE: &str = "ALTER TABLE t ALTER COLUMN v TYPE bigint";
+const ALTER_ADD: &str = "ALTER TABLE t ADD COLUMN d float8 DEFAULT random()";
+const LOCKED_IDS: &str = "SELECT id FROM t WHERE xmax <> '0'::xid";
+const UPDATE_LOCKED: &str = "UPDATE t SET v = 99 WHERE xmax <> '0'::xid RETURNING id";
+
+/// Lock while the heap is modelled, then grow it beyond the model.
+fn locked_table(eng: &Engine) -> Session {
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
+        INSERT INTO t VALUES (1, 1);
+        SELECT * FROM t FOR UPDATE;
+        INSERT INTO t SELECT i, i FROM generate_series(2, 100) i;
+        CREATE UNIQUE INDEX t_i ON t (id)");
+    assert_eq!(rows(&mut s, LOCKED_IDS), ["[Int4(1)]"]);
+    s
+}
+
+/// The old heap's lock must not match rows in the new heap.
 #[test]
 fn alter_rewrite_clears_old_xmax() {
     let rewritten = |alter, pending| with_max_versions(10, || {
         let dir = tempfile::tempdir().unwrap();
         let eng = open(dir.path());
-        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-        run(&mut s, "CREATE TABLE t (id int, v int) WITH (autovacuum_enabled=off);
-            INSERT INTO t VALUES (1, 1);
-            SELECT * FROM t FOR UPDATE;
-            INSERT INTO t SELECT i, i FROM generate_series(2, 100) i;
-            CREATE UNIQUE INDEX t_i ON t (id)");
-        let locked = "SELECT id FROM t WHERE xmax <> '0'::xid";
-        assert_eq!(rows(&mut s, locked), ["[Int4(1)]"]);
+        let mut s = locked_table(&eng);
         if pending {
             run(&mut s, "BEGIN");
             run(&mut s, alter);
             run(&mut s, "ROLLBACK");
-            assert_eq!(rows(&mut s, locked), ["[Int4(1)]"], "after rollback of {alter}");
+            assert_eq!(rows(&mut s, LOCKED_IDS), ["[Int4(1)]"], "after rollback of {alter}");
             run(&mut s, "BEGIN;
                 SELECT * FROM t WHERE id = 1 FOR UPDATE");
         } else {
@@ -358,7 +367,7 @@ fn alter_rewrite_clears_old_xmax() {
         }
         run(&mut s, alter);
         run(&mut s, "COMMIT");
-        let stale = rows(&mut s, locked);
+        let stale = rows(&mut s, LOCKED_IDS);
         // A pending lock is written at commit. Check the persisted state too.
         if pending {
             drop(s);
@@ -366,14 +375,80 @@ fn alter_rewrite_clears_old_xmax() {
             let reopened = open(dir.path());
             s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
         }
-        let updated = rows(&mut s, "UPDATE t SET v = 99 WHERE xmax <> '0'::xid RETURNING id");
+        let updated = rows(&mut s, UPDATE_LOCKED);
         (stale, updated)
     });
     for pending in [false, true] {
-        let change = rewritten("ALTER TABLE t ALTER COLUMN v TYPE bigint", pending);
-        let add = rewritten("ALTER TABLE t ADD COLUMN d float8 DEFAULT random()", pending);
+        let change = rewritten(ALTER_TYPE, pending);
+        let add = rewritten(ALTER_ADD, pending);
         assert_eq!([change, add], [(vec![], vec![]), (vec![], vec![])]);
     }
+}
+
+/// A savepoint rollback keeps the first rewrite, which has no old locks.
+#[test]
+fn alter_lock_savepoint() {
+    with_max_versions(10, || {
+        for (first, second) in [(ALTER_TYPE, ALTER_ADD), (ALTER_ADD, ALTER_TYPE), (ALTER_TYPE, "TRUNCATE t")] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = locked_table(&eng);
+            run(&mut s, "BEGIN");
+            run(&mut s, first);
+            run(&mut s, "SAVEPOINT p");
+            run(&mut s, second);
+            run(&mut s, "ROLLBACK TO p");
+            assert!(rows(&mut s, UPDATE_LOCKED).is_empty(), "{first}, {second}");
+            run(&mut s, "COMMIT");
+            assert!(rows(&mut s, LOCKED_IDS).is_empty());
+        }
+    });
+}
+
+/// An error in a later subcommand or trigger leaves the old heap with its lock.
+#[test]
+fn alter_lock_failed_command() {
+    with_max_versions(10, || {
+        for trigger in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = locked_table(&eng);
+            let (sql, code) = if trigger {
+                run(&mut s, "CREATE FUNCTION stop_rewrite() RETURNS event_trigger LANGUAGE plpgsql
+                    AS $$ BEGIN RAISE EXCEPTION 'stop rewrite'; END $$;
+                    CREATE EVENT TRIGGER stop_rewrite ON table_rewrite EXECUTE FUNCTION stop_rewrite()");
+                (ALTER_TYPE, "P0001")
+            } else {
+                ("ALTER TABLE t ALTER COLUMN v TYPE bigint, DROP COLUMN nonexistent", "42703")
+            };
+            run(&mut s, "BEGIN");
+            assert_eq!(s.query(sql).unwrap_err().code, code);
+            run(&mut s, "ROLLBACK");
+            assert_eq!(rows(&mut s, UPDATE_LOCKED), ["[Int4(1)]"]);
+        }
+    });
+}
+
+/// A lock written against the discarded heap cannot supersede the
+/// original version's committed lock record on disk.
+#[test]
+fn alter_lock_rollback_reopen() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = locked_table(&eng);
+        let q = "SELECT xmax FROM t WHERE id = 1";
+        let before = rows(&mut s, q);
+        run(&mut s, "BEGIN");
+        run(&mut s, ALTER_TYPE);
+        run(&mut s, "SELECT * FROM t WHERE id = 1 FOR UPDATE;
+            ROLLBACK");
+        drop(s);
+        eng.shutdown();
+        let reopened = open(dir.path());
+        let mut s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, q), before);
+    });
 }
 
 /// A rewrite followed by TRUNCATE must recover the empty heap and index.

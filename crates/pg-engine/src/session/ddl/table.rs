@@ -4087,9 +4087,10 @@ impl Ddl<'_, '_> {
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
         let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
-        let replacement = if fresh && !saved.needs_rekey()
+        let replacement = if fresh
             && change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
-            && !rows.is_empty() && rows.is_sorted_by(|a, b| a.0 < b.0)
+            && saved.can_reuse_rowids(old.oid, rows.len(), &self.ctx.sess.db)
+            && rows.is_sorted_by(|a, b| a.0 < b.0)
         {
             self.ctx.txn.borrow_mut().begin_heap_replacement(old.oid)?
         } else {
