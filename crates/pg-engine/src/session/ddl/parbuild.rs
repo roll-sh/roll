@@ -1297,6 +1297,8 @@ impl Ddl<'_, '_> {
         let chunks = Mutex::new(chunks);
         let stop = AtomicBool::new(false);
         let done = AtomicU64::new(0);
+        let db = &self.ctx.sess.db;
+        let read_once = model && ix.primary && db.unchanged.bulk_loaded(&db.store, t.oid);
         let gathered: Vec<Result<Gathered>> = std::thread::scope(|s| {
             let (plan, chunks, stop, report) = (&plan, &chunks, &stop, (progress, &done));
             let handles: Vec<_> = (0..got)
@@ -1304,7 +1306,8 @@ impl Ddl<'_, '_> {
                     std::thread::Builder::new()
                         .name(format!("roll-build-{i}"))
                         .spawn_scoped(s, move || {
-                            let r = plan.run(chunks, stop, &|| Ok(()), report);
+                            let scan = || plan.run(chunks, stop, &|| Ok(()), report);
+                            let r = if read_once { crate::storage::read_once(scan) } else { scan() };
                             if r.is_err() {
                                 stop.store(true, Ordering::Relaxed);
                             }
@@ -1313,7 +1316,8 @@ impl Ddl<'_, '_> {
                         .ok()
                 })
                 .collect();
-            let lead = plan.run(chunks, stop, &|| self.ctx.check(), report);
+            let scan = || plan.run(chunks, stop, &|| self.ctx.check(), report);
+            let lead = if read_once { crate::storage::read_once(scan) } else { scan() };
             if lead.is_err() {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -1410,7 +1414,7 @@ impl Ddl<'_, '_> {
                 if !may_toast && self.ctx.txn.borrow().writes_in(&start, &crate::storage::keys::prefix_end(&start))?.is_empty() {
                     let db = &self.ctx.sess.db;
                     let xmin = crate::txn::unchanged::XMINS_UNKNOWN;
-                    let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, layout, rows, live, xmin, may_toast };
+                    let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, from_load: false, layout, rows, live, xmin, may_toast };
                     db.unchanged.keep(&db.store, t.oid, m);
                 }
                 live

@@ -299,6 +299,9 @@ impl Ddl<'_, '_> {
             } else {
                 // (A batch at a time: the rows by reference, as a scan node reads them, not a
                 // copy of each row's key and value.)
+                let db = &self.ctx.sess.db;
+                let read_once = !estimated && t.indexes.is_empty() && t.pkey_index.is_none()
+                    && db.unchanged.bulk_loaded(&db.store, t.oid);
                 let mut scan = self.ctx.txn.borrow().scan(&start, &end);
                 let mut batch = crate::storage::batch::RowBatch::default();
                 let (mut lz, cols) = (crate::storage::batch::LazyRows::default(), scan.has_cols());
@@ -306,7 +309,8 @@ impl Ddl<'_, '_> {
                 loop {
                     if batch.pos() >= batch.len() {
                         batch.clear();
-                        fill_sample(&mut scan, &mut batch, &mut lz, cols)?;
+                        let mut fill = || fill_sample(&mut scan, &mut batch, &mut lz, cols);
+                        if read_once { crate::storage::read_once(fill) } else { fill() }?;
                         if batch.is_empty() {
                             break;
                         }
