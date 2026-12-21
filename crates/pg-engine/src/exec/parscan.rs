@@ -187,9 +187,9 @@ pub struct Decode {
     /// NULL in a row the filter passed where it was read (`Lazy::into_row_passed`), not
     /// decoded (a comment a LIKE reads, then a string made per row only to be dropped).
     pub late: Option<Arc<[bool]>>,
-    /// A bounded sort's wish over computed value `topk.t.col` (`Node::topk_below`): each
-    /// chunk's rows its own bounded heap discards are dropped (`Top`), once the sort's
-    /// heap is in use (`TopWish::heap`).
+    /// A bounded sort's wish over computed value `topk.t.col` (`Node::topk_below`).
+    /// Workers can discard rows using their own heaps (`Top`) once the sort
+    /// above can use its bounded heap (`TopWish::heap`).
     pub topk: Option<super::TopWish>,
     /// The rows come as stored (`TxnScan::raw`): the out-of-line values of the columns
     /// read come from here, read by each worker for the rows it keeps (`LazyBuf::reader`).
@@ -344,17 +344,16 @@ pub fn late_cols(need: Option<&[bool]>, above: Option<&[bool]>, types: &[crate::
     late.contains(&true).then(|| Arc::from(late))
 }
 
-/// A chunk's bounded heap of a bounded sort's keys (`Decode::topk`). A row its heap
-/// discards, once the chunk has had more than twice the bound of the scan's rows, the
-/// sort's own heap would discard too: the chunk's rows before it are rows of the sort's input
-/// before it, so the sort's heap holds keys no greater than this one's then. So it needn't
-/// be sent, once the sort uses its heap at all, which the sort says (`on`: it may still go
-/// to tape instead, its bound not fitting work_mem, or quicksort every row).
+/// A worker's heap of the first sort keys (`Decode::topk`). Jobs are
+/// handed out in input order from one FIFO, so each worker sees a
+/// subsequence of the sort's input even across chunk boundaries. If
+/// it already saw k better keys, so did the sort. Drop such rows only
+/// after twice the bound and when the sort can use its bounded heap.
 struct Top {
     t: super::TopK,
     /// `TopWish::heap` (None: a heap in use from the start, for tests).
     on: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// The scan's rows (filtered) of the chunk so far.
+    /// The scan's rows (filtered) on this worker so far.
     seen: usize,
     /// The bound's smallest keys so far, the greatest first.
     heap: std::collections::BinaryHeap<TopKey>,
@@ -404,23 +403,22 @@ impl Top {
         }
     }
 
-    /// Whether the scan's row with key `key` can be dropped (else it is kept in the heap).
+    /// Update the local cutoff and decide whether the sort needs this row.
     fn drops(&mut self, key: &Value) -> bool {
         self.seen += 1;
-        if self.seen > self.t.k.saturating_mul(2)
-            && self.heap.len() == self.t.k
-            && self.heap.peek().is_some_and(|top| match self.t.cmp(key, &top.0) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => !self.t.keep_ties,
-                std::cmp::Ordering::Less => false,
-            })
-            && self.heap_in_use()
-        {
-            return true;
+        if self.heap.len() < self.t.k {
+            self.heap.push(TopKey(key.clone(), self.t));
+            return false;
         }
-        self.heap.push(TopKey(key.clone(), self.t));
-        if self.heap.len() > self.t.k {
-            self.heap.pop();
+        let Some(mut top) = self.heap.peek_mut() else { return false };
+        match self.t.cmp(key, &top.0) {
+            std::cmp::Ordering::Less => top.0 = key.clone(),
+            std::cmp::Ordering::Equal if self.t.keep_ties => {}
+            _ => {
+                drop(top);
+                // Send the tuple that triggers make_bounded_heap too.
+                return self.seen - 1 > self.t.k.saturating_mul(2) && self.heap_in_use();
+            }
         }
         false
     }
@@ -2894,7 +2892,7 @@ impl Decode {
             return Ok(self.missing.get(col).cloned().flatten().unwrap_or(Value::Null));
         }
         for _ in 0..col {
-            crate::storage::row::skip_value(data, &mut pos)?;
+            crate::storage::row::skip_value_fast(data, &mut pos)?;
         }
         crate::storage::row::decode_value(data, &mut pos)
     }
@@ -3049,6 +3047,8 @@ pub(super) struct LazyBuf {
     col_scratch: std::cell::RefCell<Vec<u8>>,
     /// `Decode::ios_row`'s values, its room kept from row to row while the part takes them.
     ios_vals: Vec<(usize, Value)>,
+    /// A numeric column sort's heap across this worker's chunks.
+    top: Option<Top>,
 }
 
 impl LazyBuf {
@@ -3070,6 +3070,7 @@ impl LazyBuf {
             strings: Strings::default(),
             col_scratch: Default::default(),
             ios_vals: Vec::new(),
+            top: None,
         }
     }
 
@@ -4102,7 +4103,9 @@ fn run_rows_in<'d, const C: bool>(
         let mut read = 0u32;
         let mut n = 0u32;
         let mut err = None;
-        let mut top = d.topk.as_ref().map(|w| Top { t: w.t, on: Some(w.heap.clone()), seen: 0, heap: std::collections::BinaryHeap::new() });
+        let mut top = lazy.top.take().or_else(|| {
+            d.topk.as_ref().map(|w| Top { t: w.t, on: Some(w.heap.clone()), seen: 0, heap: std::collections::BinaryHeap::new() })
+        });
         let mut skipped = 0u32;
         // (A row's length before its computed values.)
         let base = d.missing.len() + usize::from(d.with_key);
@@ -4288,7 +4291,7 @@ fn run_rows_in<'d, const C: bool>(
                 }
             };
             // (A row the filter is done with is the sort's: counted, and with its key, kept
-            // in the chunk's heap or dropped.)
+            // in the worker's heap or dropped.)
             if done && !top_checked && let Some(t) = &mut top {
                 match row.get(base + t.t.col) {
                     Some(key) if t.drops(key) => {
@@ -4322,6 +4325,16 @@ fn run_rows_in<'d, const C: bool>(
         }
         scan.credit_all();
         read += dropped + fill_passed.take() as u32;
+        // topk_slots_fit bounds the slots of numeric column heaps.
+        // Leave variable-sized numeric values and distance heaps
+        // bounded by the current chunk as before.
+        use crate::types::DataType::{Float4, Float8, Int2, Int4, Int8};
+        if let Some(t) = &top
+            && let Some(K::Col(i)) = d.extra.get(t.t.col)
+            && matches!(d.types.get(*i), Some(Int2 | Int4 | Int8 | Float4 | Float8))
+        {
+            lazy.top = top;
+        }
         // (The chunk's lookups counted before its end is.)
         scratch.flush(&d.stages);
         let _ = out.send(match err {
@@ -5576,8 +5589,9 @@ mod tests {
                             let want = tuplesort(items.clone(), Some(bound), &mut Cmp::new(&mut f));
                             let mut sort = Bounded::new(bound);
                             let mut cmp = Cmp::new(&mut f);
-                            for part in items.chunks(chunk) {
-                                let mut top = Top { t, on: None, seen: 0, heap: std::collections::BinaryHeap::new() };
+                            let mut heaps = [(); 3].map(|()| Top { t, on: None, seen: 0, heap: std::collections::BinaryHeap::new() });
+                            for (i, part) in items.chunks(chunk).enumerate() {
+                                let top = &mut heaps[i % 3];
                                 for row in part {
                                     if top.drops(&row.0) {
                                         skipped += 1;
