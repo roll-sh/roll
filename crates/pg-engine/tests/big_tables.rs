@@ -2210,6 +2210,23 @@ fn create_table_as_streams_its_rows() {
             assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t}_c")), [format!("[Int8({n})]")]);
             assert_eq!(rows(&mut s, &format!("SELECT * FROM {t}_c ORDER BY id")), rows(&mut s, &format!("SELECT * FROM {t} ORDER BY id")), "{t}");
         }
+        // A decoded row at the model limit, one on the first batch's flush,
+        // then both paths again. The new heap must preserve values and TIDs.
+        let s0 = stored();
+        run(&mut s, "CREATE TABLE mix (id int, v text);
+            INSERT INTO mix SELECT i, CASE WHEN i IN (999, 1000, 1001, 1200) THEN repeat('x', 200) ELSE repeat('b', i % 99) END || i FROM generate_series(1, 1400) i;
+            BEGIN;
+            CREATE TABLE copied AS SELECT * FROM mix;
+            ROLLBACK;
+            BEGIN;
+            CREATE TABLE copied AS SELECT * FROM mix;
+            SAVEPOINT sp;
+            UPDATE copied SET v = 'gone' WHERE id = 1001;
+            ROLLBACK TO sp;
+            CREATE TABLE decoded AS SELECT id, v || '' AS v FROM mix");
+        assert_eq!(stored() - s0, 2 * (1400 - 4));
+        assert_eq!(rows(&mut s, "SELECT id, ctid, v FROM copied ORDER BY id"), rows(&mut s, "SELECT id, ctid, v FROM decoded ORDER BY id"));
+        run(&mut s, "UPDATE copied SET v = 'changed' WHERE id = 1200;\nCOMMIT");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2217,6 +2234,30 @@ fn create_table_as_streams_its_rows() {
         assert_eq!(rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')"), before);
         run(&mut s, "CREATE TABLE f AS SELECT * FROM src1500");
         assert_eq!(rows(&mut s, "SELECT pg_relation_size('f') = pg_relation_size('m1500'), count(*) FROM f"), ["[Bool(true), Int8(1500)]"]);
+    });
+    eng.shutdown();
+    drop(eng);
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
+               rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
+}
+
+/// CTAS as a transaction's first write also emits each insert for logical decoding.
+#[test]
+fn create_table_as_decoding() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Engine::open(EngineOptions { settings: vec![("wal_level".into(), "logical".into())], ..options(dir.path()) }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE src (id int);
+            INSERT INTO src SELECT i FROM generate_series(1, 100) i;
+            SELECT 'init' FROM pg_create_logical_replication_slot('td', 'test_decoding');
+            BEGIN;
+            CREATE TABLE dst AS SELECT * FROM src;
+            COMMIT");
+        let changes = rows(&mut s, "SELECT data FROM pg_logical_slot_get_changes('td', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1')");
+        assert_eq!(changes.iter().filter(|r| r.contains("table public.dst: INSERT:")).count(), 100, "{changes:?}");
     });
 }
 
