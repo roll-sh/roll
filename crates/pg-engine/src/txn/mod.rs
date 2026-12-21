@@ -610,6 +610,7 @@ impl Database {
             publish: false,
             async_commit: None,
             new_storage: HashMap::new(),
+            est_undo: Vec::new(),
             si_locks: Vec::new(),
             sxact: false,
             deferrable: false,
@@ -983,6 +984,7 @@ struct Savepoint {
     /// Ids of subtransactions released into this one (they end as it does).
     committed: Vec<u64>,
     seq_undo_len: usize,
+    est_undo_len: usize,
     seq_drops_len: usize,
     /// The change stream's next record number when it was made (`repl::log::rolled_back_to`).
     log_seq: u32,
@@ -1235,6 +1237,7 @@ pub struct TxnState {
     /// Relations given new storage (TRUNCATE, a rewrite) in this transaction, by the
     /// subtransaction depth that gave it (rd_newRelfilelocatorSubid).
     new_storage: HashMap<u32, usize>,
+    pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
 
@@ -2653,6 +2656,9 @@ impl TxnState {
         self.subxid_overflowed = false;
         self.report_subxacts();
         let undo = std::mem::take(&mut self.seq_undo);
+        if !self.est_undo.is_empty() {
+            crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, 0, committed);
+        }
         let renewed = std::mem::take(&mut self.new_storage);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
@@ -2869,7 +2875,7 @@ impl TxnState {
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false).map(|r| Some(r.dense_heap()))
+        runs.fresh_run(self.write_cid, ts, false).map(Some)
     }
 
     /// The new heap, once for each row in key order. Subsequent
@@ -4801,6 +4807,7 @@ impl TxnState {
             xid: 0,
             committed: Vec::new(),
             seq_undo_len: self.seq_undo.len(),
+            est_undo_len: self.est_undo.len(),
             seq_drops_len: self.seq_drops.len(),
             log_seq: self.log.as_ref().map_or(0, |l| l.seq),
         });
@@ -4893,6 +4900,7 @@ impl TxnState {
         }
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
+        self.rollback_estimates(self.savepoints[i].est_undo_len);
         self.release_locks_above(i, journal_len);
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.retain(|a| a.3 <= i);
@@ -5192,6 +5200,7 @@ impl TxnState {
         if repl.is_some() {
             writes.push((placeholder.clone(), None));
         }
+        let est_undo = &self.est_undo;
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
             // Other DDL committed since this transaction's began: its catalog changes are
             // carried onto the current catalog (the commit lock is held, so it stays current).
@@ -5244,6 +5253,9 @@ impl TxnState {
             }
             // (Estimates of tables too big to model that changed: durable with it, in commit
             // order, `sizing::estkeep`.)
+            if !est_undo.is_empty() && let Some(cat) = catalog.borrow().as_deref() {
+                crate::exec::sizing::estkeep::take_rewrites(db, cat, est_undo, writes);
+            }
             crate::exec::sizing::estkeep::take(db, catalog.borrow().as_deref(), writes);
             Ok(())
         };
@@ -5416,9 +5428,14 @@ impl TxnState {
         self.xact_locks.retain(|h| !holders.contains(h));
     }
 
+    fn rollback_estimates(&mut self, keep: usize) {
+        crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, keep, false);
+    }
+
     /// An error aborted the running (sub)transaction (AbortTransaction /
     /// AbortSubTransaction): its locks go now, not when the block is rolled back.
     pub fn release_aborted_locks(&mut self) {
+        self.rollback_estimates(self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
             Some(i) => {
                 let sp = &self.savepoints[i];

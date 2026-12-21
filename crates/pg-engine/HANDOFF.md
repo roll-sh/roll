@@ -46883,21 +46883,6 @@ from (0,12) to (1605171957,5072). PostgreSQL 18.6 keeps (0,12). The test
 checks ctid, xmin, xmax and value on estimated and modelled heaps.
 This addresses failures during conversion. No performance claim.
 
-**Write dense CREATE TABLE AS runs without a Bloom filter** (cand/a364-10, 2026-12-21).
-CTAS queues row ids, tuple lengths and stored sizes once until the model
-decision. The estimated heap places subsequent rows directly. Dense fresh
-runs use the existing all-pass filter encoding. A short value whose hidden
-row id changes in the last byte only can use a four-byte entry between
-restarts. The 900k-row heap's blocks and block index matched byte for byte.
-The filter cost 1,125,000 bytes. No change to recovery, sync or compression.
-Plain dist, lane B at 0.96 / 1.54 foreign cores, 3.57334 to 3.13453 G user
-instructions (−12.28%), just under 18.6's 3.16 G. VmHWM 143.2 to 116.2 MiB.
-Indexed hits took 0.47% fewer instructions, 0.60% fewer with the reader
-held fixed. Throughput varied with load. No wall time claim.
-All targets, lib and big_tables in both verify profiles and golden passed.
-Wrong key bytes and wrong buffered lengths both failed tests. No codec change.
-All four maintenance cells are under their earlier 18.6 instruction counts.
-
 **Skip unused keys and reuse short tuple sizes in CREATE TABLE AS** (cand/a364-9, 2026-12-21).
 Plain streamed scans borrow values directly. Merge and TOAST paths keep
 their keys. Reuse short tuple lengths only after checking tags, text lengths
