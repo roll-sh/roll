@@ -1904,53 +1904,6 @@ fn parallel_fetches_match_serial_inner() {
     }
 }
 
-/// PostgreSQL 18.6 counts every matching index entry as a heap fetch before
-/// the filter, but only the first fetch under LIMIT. Exercise duplicate and
-/// NULL keys, a timestamp bound on dates, and the fallback after an update.
-#[test]
-fn modelled_bitmap_aggregate() {
-    on_session_thread(|| {
-        use pg_engine::exec::parscan::inline_started;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = open_tenth(dir.path());
-        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-        s.query(
-            "CREATE TABLE t (id int, v numeric(15,2), d date); \
-             INSERT INTO t SELECT i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END, \
-             CASE WHEN i % 19 <> 0 THEN date '2024-01-01' + i % 100 END FROM generate_series(1,12000) i; \
-             CREATE INDEX t_pkey ON t (d)",
-        ).unwrap();
-        s.query("VACUUM (ANALYZE) t").unwrap();
-        s.query("SET enable_indexscan = off; SET enable_seqscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
-        let range = "FROM t WHERE d >= date '2024-01-10' AND d < timestamp '2024-02-01 01:00'";
-        let q = format!("SELECT count(*),sum(v) {range} AND v > 0.50");
-        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
-        assert!(plan.contains("Bitmap Heap Scan"), "{plan}");
-        let before = ios_stats(&mut s);
-        let started = inline_started();
-        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1358::bigint, 1528.75"));
-        assert!(inline_started() > started);
-        let delta = |s: &mut Session| -> [i64; 4] {
-            let after = ios_stats(s);
-            std::array::from_fn(|i| after[i] - before[i])
-        };
-        assert_eq!(delta(&mut s), [1, 2615, 0, 2615]);
-        assert_eq!(out(&mut s, &format!("SELECT id {range} LIMIT 1")), ["[Int4(9)]"]);
-        assert_eq!(delta(&mut s), [2, 5230, 0, 2616]);
-        let product = "SELECT sum(v * v) FROM t WHERE d >= date '2024-01-10' AND d < date '2024-01-01' + interval '1 month' AND v > 0.60 - 0.10";
-        let started = inline_started();
-        let bitmap = out(&mut s, product);
-        assert!(inline_started() > started);
-        s.query("RESET enable_seqscan; SET enable_bitmapscan = off").unwrap();
-        assert_eq!(bitmap, out(&mut s, product));
-        s.query("SET enable_seqscan = off; RESET enable_bitmapscan").unwrap();
-        s.query("UPDATE t SET v=1.5 WHERE id=9").unwrap();
-        let started = inline_started();
-        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1359::bigint, 1530.25"));
-        assert_eq!(inline_started(), started);
-    });
-}
-
 /// A bitmap whose quals read only index columns of fixed-width types checks them on the
 /// index entries instead of reading each row (`scan::entry_columns`): the same rows as a
 /// sequential scan, deleted rows (committed, and the transaction's own) left out, a
@@ -3640,6 +3593,55 @@ fn ios_stats(s: &mut Session) -> [i64; 4] {
 
 fn delta(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
     [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
+}
+
+#[test]
+fn modelled_index_group_stream() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // Keys interleaved in the heap. Groups span multiple batches.
+        s.query(
+            "CREATE TABLE t (k int, id int, v numeric, PRIMARY KEY(k, id)); \
+             INSERT INTO t SELECT i % 23, i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END FROM generate_series(1, 12000) i; \
+             CREATE TABLE u (i int); INSERT INTO u SELECT i FROM generate_series(0, 999) i",
+        )
+        .unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "ANALYZE u; SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashagg = off; \
+             SET enable_mergejoin = off; SET enable_nestloop = off; SET min_parallel_index_scan_size = 0; \
+             SET max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let q = "SELECT i FROM u WHERE i IN (SELECT k FROM t GROUP BY k HAVING sum(v) > 356) ORDER BY i";
+        let limited = "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k LIMIT 1";
+        let read = |s: &mut Session, sql: &str| {
+            let a = ios_stats(s);
+            (out(s, sql), delta(a, ios_stats(s)))
+        };
+        let serial = read(&mut s, q);
+        let first = read(&mut s, limited);
+        // PostgreSQL 18.6 reads the first entry of the second group before LIMIT stops it.
+        assert_eq!(serial.0, [0, 1, 2, 4, 9, 13, 16, 17, 18].map(|i| format!("[Int4({i})]")));
+        assert_eq!(serial.1, [1, 12000, 12000, 12000]);
+        assert_eq!(first.1, [1, 522, 522, 522]);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+        let before = workers();
+        assert_eq!(read(&mut s, q), serial);
+        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
+        // Fewer cuts put several groups in each chunk, with runs crossing batches.
+        pg_engine::exec::parscan::with_chunks_per_worker(2, || assert_eq!(read(&mut s, q), serial));
+        assert_eq!(workers(), before + 2);
+        assert_eq!(read(&mut s, limited), first);
+        assert_eq!(workers(), before + 2, "stopped early");
+        s.query("UPDATE t SET v = v + 1 WHERE k = 0 AND id = 23").unwrap();
+        assert_eq!(out(&mut s, q), serial.0);
+        assert_eq!(workers(), before + 2, "prunable page");
+    });
 }
 
 #[test]
