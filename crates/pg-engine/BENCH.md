@@ -35231,6 +35231,27 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## CREATE TABLE AS skips unused keys and reuses short tuple sizes (cand/a364-9, 2026-12-21)
+
+| Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
+|---|---:|---|---|---|
+| `CREATE TABLE m3 AS SELECT * FROM m` | 1 | 4.0980 / 3.5733 / 3.5733 / 4.0980 | 94.2 / 102.1 / 102.8 / 100.3 | 143.1 / 143.0 / 142.9 / 143.0 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, previous measured base `015f8a2b4d`, new `123d7564a3` (same delta as `e46ce61b52`) |
+| Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
+| Lane B foreign cores | 0.40, instruction comparison only |
+| Earlier PostgreSQL 18.6 references | CREATE TABLE AS 3.16 G (`maint.sh`, CTAS setup) |
+| Diagnostic | Same CTAS and build with store compression disabled for raw writes, unchanged sync, 900k rows and sum(id) 450000700000 checked after each run |
+| Raw profile | 290 LBR samples at period 4,000,003, about 78% coverage. Input file layouts and checksum work differ, so deltas estimate net codec cost |
+
+| Diagnostic only, plain dist | G user instructions | New SST bytes | Lane B foreign cores |
+|---|---|---|---:|
+| Normal input and output | 3.5733 / 3.5734 | 15,725,642 | 0.89 |
+| Same compressed input, raw output | 2.0813 / 2.0813 | 49,233,707 | 0.89 |
+| Raw input and output, one profiled run | 1.4794 | 49,233,706 | 0.20 |
+
 ## CREATE TABLE AS streams the heap into sorted runs (cand/a364-7, 2026-12-21)
 
 | Plain dist, format 4 | Pair | G user instructions B/N/N/B | Peak anon + shmem MiB B/N/N/B | VmHWM MiB B/N/N/B |
