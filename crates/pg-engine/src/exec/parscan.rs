@@ -1870,13 +1870,41 @@ impl<'a> Pre<'a> {
         }
     }
 
+    /// Test a literal prefix directly on the stored string. A missing
+    /// default, external value or unexpected tag still needs the row path.
+    #[inline(never)]
+    fn mark_prefix(b: &RowBatch, rows: std::ops::Range<usize>, col: usize, prefix: &[u8], neg: bool, skip: &mut Vec<u8>) {
+        use crate::storage::{cols::{skip_cols, values_at}, row::peek_text};
+        let mark = |i| {
+            let bytes = b.value_in(i).0;
+            let data = &bytes[values_at(bytes)?..];
+            let n = *data.first()?;
+            if n >= 128 || n as usize <= col {
+                return None;
+            }
+            let mut pos = 1;
+            skip_cols(data, &mut pos, col).ok()?;
+            let Some(text) = peek_text(data, pos)? else { return Some(DROP) };
+            Some(if text.starts_with(prefix) != neg { PASSED } else { DROP })
+        };
+        skip.clear();
+        skip.extend(rows.map(|i| mark(i).unwrap_or(ROW)));
+    }
+
     /// What each row of `rows` comes to (`fate`), into `skip` (`Reader::next_row_with`).
     fn mark(&mut self, b: &RowBatch, lazy: Option<&LazyRows>, rows: std::ops::Range<usize>, skip: &mut Vec<u8>) {
-        match lazy {
-            Some(l) if !l.is_empty() => self.decode_lazy(b, l, rows.clone()),
-            _ => self.decode(b, rows.clone()),
+        if self.probe.is_none() && lazy.is_none_or(|l| l.is_empty())
+            && let Some(super::vector::VB::Like { col, pat, neg }) = &self.plan.filter
+            && let Some(prefix) = pat.literal_prefix()
+        {
+            Self::mark_prefix(b, rows.clone(), *col, prefix, *neg, skip);
+        } else {
+            match lazy {
+                Some(l) if !l.is_empty() => self.decode_lazy(b, l, rows.clone()),
+                _ => self.decode(b, rows.clone()),
+            }
+            self.fates(skip);
         }
-        self.fates(skip);
         let n = skip.iter().filter(|s| **s == DROP).count();
         self.off = !self.worth(rows.len(), n as u64);
     }
@@ -5437,6 +5465,39 @@ impl crate::storage::batch::WantKeys for KeyWant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_marks_respect_escapes_nulls_and_missing_columns() {
+        use crate::storage::row::{ROW_HEADER, ROW_HEADER_EXT, encode_row};
+        use crate::sql::func::string::LikePattern;
+        let pat = LikePattern::new("é!%%", Some('!')).unwrap();
+        let prefix = pat.literal_prefix().unwrap();
+        assert_eq!(prefix, "é%".as_bytes());
+        for other in ["é", "é%a", "é%a%", "%é", "é_%", "%"] {
+            assert_eq!(LikePattern::new(other, None).unwrap().literal_prefix(), None);
+        }
+        let mut batch = RowBatch::default();
+        for (h, text) in [
+            (ROW_HEADER, Some(Value::text("é"))),
+            (ROW_HEADER, Some(Value::Null)),
+            (ROW_HEADER, Some(Value::text("é%clair"))),
+            (ROW_HEADER, Some(Value::text("xé%"))),
+            (ROW_HEADER, Some(Value::Int4(19))),
+            (ROW_HEADER, None),
+            (ROW_HEADER_EXT, Some(Value::text("é%"))),
+        ] {
+            let mut values = vec![Value::Int4(-1)];
+            values.extend(text);
+            let mut data = vec![h, 42];
+            data.extend_from_slice(&encode_row(&values));
+            batch.push_copy(b"k", &data);
+        }
+        let mut skip = vec![99];
+        Pre::mark_prefix(&batch, 1..7, 1, prefix, false, &mut skip);
+        assert_eq!(skip, [DROP, PASSED, DROP, ROW, ROW, ROW]);
+        Pre::mark_prefix(&batch, 0..4, 1, prefix, true, &mut skip);
+        assert_eq!(skip, [PASSED, DROP, DROP, PASSED]);
+    }
 
     /// `stored_row` hands a row on with its out-of-line values put back: the bytes a reader
     /// of stored rows holds decode to the row's values, the value asked for by its key
