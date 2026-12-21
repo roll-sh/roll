@@ -4832,9 +4832,9 @@ impl Ddl<'_, '_> {
     /// Insert rows into a table with no indexes (fresh CTAS / matview storage); `logged`:
     /// into the change stream too (CREATE TABLE AS).
     /// CREATE TABLE AS's rows written as its query returns them (`exec::run_each_stored`), not
-    /// collected first: through the transaction's sink, their heap places taken as they come
-    /// (`sizing::Loading`: `loaded`'s decisions, a row waiting for its TID only while the load
-    /// may still be modelled). A row of a source table laid out as the new one is, byte for byte
+    /// collected first: through the transaction's sink, buffering row ids and lengths until
+    /// the row count decides between a model and an estimate (`sizing::Loading`).
+    /// A row of a source table laid out as the new one is, byte for byte
     /// (a scan's stored rows: the same columns, types and typmods in the same order, none dropped,
     /// virtual or generated), whose values are all in line and short (`TOAST_THRESHOLD`, each
     /// under 128 bytes: as `dml::StoredInsert` takes one), goes in as its stored values under a
@@ -4857,18 +4857,17 @@ impl Ddl<'_, '_> {
             Decoded(Row),
             Stored(&'a [u8]),
         }
-        enum Pend {
-            Row(Row),
-            /// End of this stored row in the waiting batch's bytes.
-            Data(usize),
-        }
         let mut shape = crate::storage::row::ShortTuple::default();
-        let mut pending = Vec::<(i64, Pend)>::new();
+        // Keep only one queue of (row id, tuple length, stored byte count).
+        // Zero bytes marks a decoded row: even an empty stored tuple starts
+        // with its column count. Only decoded rows can have TOAST metadata.
+        let mut pending = Vec::<(i64, usize, usize)>::new();
+        let mut decoded = VecDeque::new();
+        let model_limit = crate::exec::sizing::max_versions();
         let mut bytes = Vec::new();
         let mut ids = VecDeque::new();
         let mut n = 0u64;
         let mut load = crate::exec::sizing::Loading::start(t, false, true);
-        let mut tids = Vec::new();
         let xid = ctx.txn.borrow_mut().cur_xid();
         let mut key = crate::storage::keys::index_prefix(t.oid, 0);
         let set_key = |key: &mut Vec<u8>, id| {
@@ -4919,51 +4918,81 @@ impl Ddl<'_, '_> {
         };
         with_bulk_sink(ctx, true, |sink| {
             let mut run = None;
-            let mut stored = false;
-            // Loading gives out all waiting TIDs together. After that batch,
-            // each row can be written immediately, borrowing its stored bytes.
-            let mut put = |input: Option<(i64, Input<'_>)>, tids: &mut Vec<Tid>, key: &mut Vec<u8>| -> Result<()> {
-                if let Some((id, row)) = input {
-                    if let [tid] = tids.as_slice() {
-                        debug_assert!(pending.is_empty());
-                        write(key, row, *tid, &mut run)?;
-                        tids.clear();
-                        return Ok(());
+            // Keep the first batch until its row count decides between
+            // modelling and estimating. Once past that batch, place each
+            // new row immediately. None finishes a load that stayed small.
+            let mut put = |input: Option<(i64, Input<'_>, usize)>| -> Result<()> {
+                let tids;
+                if let Some((id, row, len)) = input {
+                    let (len, exts) = match &row {
+                        Input::Decoded(r) => {
+                            set_key(&mut key, id);
+                            load.measure(&key, r, ctx)
+                        }
+                        Input::Stored(_) => (len, Vec::new()),
+                    };
+                    let placing = n > model_limit as u64;
+                    n += 1;
+                    if placing {
+                        if matches!(row, Input::Stored(_)) {
+                            set_key(&mut key, id);
+                        }
+                        let tid = load.place(&key, len);
+                        return write(&key, row, tid, &mut run);
                     }
-                    let p = match row {
-                        Input::Decoded(r) => Pend::Row(r),
+                    let size = match row {
+                        Input::Decoded(r) => {
+                            decoded.push_back((r, exts));
+                            0
+                        }
                         Input::Stored(data) => {
-                            stored = true;
                             bytes.extend_from_slice(data);
-                            Pend::Data(bytes.len())
+                            data.len()
                         }
                     };
-                    pending.push((id, p));
-                    if tids.is_empty() {
+                    pending.push((id, len, size));
+                    if pending.len() <= model_limit {
                         return Ok(());
                     }
-                    // A plain scan (ScanNode::each_stored) past the model
-                    // limit: write sorted runs directly as the rows arrive.
-                    if stored && sink {
+                    if sink && !bytes.is_empty() {
                         run = ctx.txn.borrow_mut().load_heap_run()?;
                     }
+                    load.begin_estimate(ctx);
+                    tids = Vec::new();
+                } else {
+                    if n > model_limit as u64 {
+                        return Ok(());
+                    }
+                    // Only the small case needs the model's full keys and
+                    // external values. It hands back all TIDs at once.
+                    let mut rows = decoded.iter_mut();
+                    let layouts = pending.iter().map(|&(id, len, size)| {
+                        set_key(&mut key, id);
+                        let exts = if size == 0 {
+                            std::mem::take(&mut rows.next().expect("a decoded row").1)
+                        } else {
+                            Vec::new()
+                        };
+                        (smallvec::SmallVec::from_slice(&key), len, exts)
+                    });
+                    tids = crate::exec::sizing::Loading::model(t, false, layouts, ctx);
                 }
-                debug_assert_eq!(pending.len(), tids.len());
-                let mut start = 0;
-                for ((id, p), tid) in std::mem::take(&mut pending).into_iter().zip(tids.drain(..)) {
-                    set_key(key, id);
-                    let row = match p {
-                        Pend::Row(r) => Input::Decoded(r),
-                        Pend::Data(end) => {
-                            let data = &bytes[start..end];
-                            start = end;
-                            Input::Stored(data)
-                        }
+                let mut data = &bytes[..];
+                for (i, (id, len, size)) in std::mem::take(&mut pending).into_iter().enumerate() {
+                    set_key(&mut key, id);
+                    let tid = if tids.is_empty() { load.place(&key, len) } else { tids[i] };
+                    let row = if size == 0 {
+                        Input::Decoded(decoded.pop_front().expect("a decoded row").0)
+                    } else {
+                        let (row, rest) = data.split_at(size);
+                        data = rest;
+                        Input::Stored(row)
                     };
-                    write(key, row, tid, &mut run)?;
+                    write(&key, row, tid, &mut run)?;
                 }
-                debug_assert_eq!(start, bytes.len());
+                debug_assert!(data.is_empty() && decoded.is_empty());
                 bytes = Vec::new();
+                decoded = VecDeque::new();
                 Ok(())
             };
             crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
@@ -4990,27 +5019,21 @@ impl Ddl<'_, '_> {
                             let vals = crate::storage::row::decode_row(data)?;
                             debug_assert_eq!(crate::exec::sizing::layout(t, &vals, ctx, &Default::default()).0, len, "a stored row's length");
                         }
-                        let id = next()?;
-                        set_key(&mut key, id);
-                        load.add_stored(&key, len, ctx, &mut tids);
-                        put(Some((id, Input::Stored(data))), &mut tids, &mut key)?;
+                        put(Some((next()?, Input::Stored(data), len)))?;
                         crate::exec::dml::CTAS_STORED_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        n += 1;
                         Ok(true)
                     }
                     Stored::Bytes(_) | Stored::Cols(..) => Ok(false),
                     Stored::Row(r) => {
-                        let id = next()?;
-                        set_key(&mut key, id);
-                        load.add_row(&key, &r, ctx, &mut tids);
-                        put(Some((id, Input::Decoded(r))), &mut tids, &mut key)?;
-                        n += 1;
+                        put(Some((next()?, Input::Decoded(r), 0)))?;
                         Ok(true)
                     }
                 }
             })?;
-            let mut last = std::mem::replace(&mut load, crate::exec::sizing::Loading::start(t, false, true)).finish(ctx);
-            put(None, &mut last, &mut key)?;
+            put(None)?;
+            if n > model_limit as u64 {
+                load.finish(ctx);
+            }
             if let Some(run) = run {
                 ctx.txn.borrow_mut().finish_heap_run(run)?;
             }

@@ -80,8 +80,14 @@ pub(crate) struct FreshRun {
 }
 
 impl FreshRun {
+    /// A new table with one entry per hidden row id.
+    pub(crate) fn dense_heap(mut self) -> Self {
+        self.w.as_mut().expect("a new run").dense_heap_run();
+        self
+    }
+
     /// A streaming heap load may be much larger than the transaction
-    /// buffer. Bound both the file and the hashes held for its bloom filter.
+    /// buffer. Bound the file by both entry count and encoded size.
     pub fn heap_full(&self, limit: u64) -> bool {
         let w = self.w.as_ref().expect("not added yet");
         w.entries() >= (limit / 8).max(1) || w.approx_size() >= limit
@@ -115,6 +121,7 @@ impl FreshRun {
     pub fn push_row(&mut self, k: &[u8], value: &[u8]) -> Result<()> {
         debug_assert!(self.key.is_empty());
         debug_assert!(self.first.as_ref().is_none_or(|first| first[..8] == k[..8]));
+        debug_assert!(!self.by_writer || self.last_user_key().as_slice() < k);
         self.by_writer = true;
         if self.first.is_none() {
             self.first = Some(k.to_vec());
