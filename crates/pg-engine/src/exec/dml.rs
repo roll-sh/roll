@@ -4237,15 +4237,19 @@ pub struct InsertNode {
     shape: Option<bool>,
 }
 
-/// Rows INSERT … SELECT copied as stored (`StoredInsert::flush`), for tests.
-#[doc(hidden)]
-pub static STORED_INSERTS: crate::counter::Counter = crate::counter::Counter::new();
-
 thread_local! {
+    /// Rows placed by StoredInsert on this thread. Other sessions can be loading
+    /// generated rows while a test measures the rows of its own INSERT.
+    static STORED_INSERTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A plain COPY's rows that went in as stored (`InsertNode::insert_stored_copy`), on the
     /// thread running the statement: a test reads its own session's, not those of the tests
     /// running beside it (`stored_copy_rows`).
     static STORED_COPY_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn stored_inserts() -> u64 {
+    STORED_INSERTS.with(std::cell::Cell::get)
 }
 
 /// `STORED_COPY_ROWS` of this thread, for tests.
@@ -4413,6 +4417,29 @@ impl StoredInsert {
         Ok(true)
     }
 
+    /// A projected row already has the target types. Bound the scratch space before
+    /// encoding it, and leave copied compression methods to `plain_row`. As for rows
+    /// read from a table, `stored_len` checks NOT NULL, inline storage and heap size.
+    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+        if row.len() != self.types.len() || !row.iter().all(|v| match v {
+            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_)
+            | Value::Float4(_) | Value::Float8(_) | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
+            Value::Text(s) => s.len() < 128 && super::sizing::read_compression(v).is_none(),
+            Value::Numeric(n) => !matches!(n.as_ref(), crate::types::Numeric::Finite { int, .. } if int.to_i128().is_none()),
+            _ => false,
+        }) {
+            return Ok(false);
+        }
+        let start = staged.data.len();
+        crate::storage::row::encode_row_into(&mut staged.data, row);
+        let Some(len) = self.stored_len(&staged.data[start..])? else {
+            staged.data.truncate(start);
+            return Ok(false);
+        };
+        staged.rows.push((staged.data.len() as u32, len as u32));
+        Ok(true)
+    }
+
     /// The staged rows in, in their order, as `insert` puts each in: their row ids taken
     /// together, placed in the model as a run (`sizing::inserted_stored_run`) while the
     /// table is modelled, then in its estimate as a run (`inserted_stored_past`), each stored
@@ -4511,7 +4538,7 @@ impl StoredInsert {
         }
         drop(txn);
         plain_counts.set(plain_counts.get() + tids.len() as i64);
-        STORED_INSERTS.fetch_add(tids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        STORED_INSERTS.with(|n| n.set(n.get() + tids.len() as u64));
         if let Some(from) = rest {
             return self.flush_rest(plan, data, rows, from, plain_counts, ctx);
         }
@@ -4525,7 +4552,7 @@ impl StoredInsert {
         for i in from..rows.len() {
             let v = &data[if i == 0 { 0 } else { rows[i - 1].0 as usize }..rows[i].0 as usize];
             if self.insert_data(plan, v, plain_counts, ctx)? {
-                STORED_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STORED_INSERTS.with(|n| n.set(n.get() + 1));
             } else {
                 InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, None, ctx)?;
             }
@@ -4545,6 +4572,43 @@ struct Staged {
     ids: Vec<i64>,
     keys: Vec<u8>,
     tids: Vec<Option<crate::catalog::heapsim::Tid>>,
+}
+
+/// After `deferrable_shape` has checked the registered OIDs (including
+/// generate_series) and ruled out callbacks, can a projection run ahead
+/// of heap placement? Even a stable built-in can see the XID assigned by
+/// the previous row. Leave sequence operations and such reads in order.
+fn can_stage_generated(mut source: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan;
+    fn pure(e: &Expr) -> bool {
+        use DataType::*;
+        let scalar = |t: &DataType| matches!(t,
+            Bool | Int2 | Int4 | Int8 | Numeric(_) | Float4 | Float8 | Date | Text | Bpchar(_) | Varchar(_) | Unknown);
+        let mut safe = true;
+        e.walk(&mut |x| {
+            safe &= match x {
+                Expr::Const(..) | Expr::Col(..) | Expr::Param(..) | Expr::Relabel(..)
+                | Expr::And(_) | Expr::Or(_) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..)
+                | Expr::Case { .. } | Expr::CaseTest(_) | Expr::Coalesce(..) => true,
+                Expr::Cast(_, from, to, _) => scalar(from) && scalar(to),
+                // Even an immutable built-in can execute user SQL through
+                // a support function. Stick to pure operators and strings.
+                Expr::Call(f, ..) => f.volatility == 'i'
+                    && f.coll.as_deref().is_none_or(|c| crate::catalog::partition::comparator_fn(c).is_none())
+                    && (crate::sql::func::ops::pure(f.imp).is_some() || matches!(f.name, "md5" | "repeat")),
+                _ => false,
+            };
+        });
+        safe
+    }
+    while let Plan::Project { input, exprs } = source {
+        if !exprs.iter().all(pure) {
+            return false;
+        }
+        source = input;
+    }
+    matches!(source, Plan::FunctionScan { calls, .. } if calls.iter().all(|c|
+        c.func.volatility == 'i' && c.args.iter().all(pure)))
 }
 
 /// Rows an INSERT … SELECT stages before it puts them in (`Staged`).
@@ -4996,6 +5060,7 @@ impl InsertNode {
         let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
         let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
+        let generated = self.shape == Some(true) && can_stage_generated(&plan.source);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
@@ -5011,20 +5076,31 @@ impl InsertNode {
                     if !si.stage(b, &mut staged)? {
                         return Ok(false);
                     }
-                    if staged.rows.len() >= STAGED_ROWS {
-                        si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    }
                 }
+                super::Stored::Row(ref r) if generated && si.stage_values(r, &mut staged)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
                     Self::plain_row(plan, plain_counts, None, r, None, ctx)?;
                 }
             }
+            if staged.rows.len() >= STAGED_ROWS {
+                si.flush(plan, &mut staged, plain_counts, ctx)?;
+            }
             ctx.processed.set(ctx.processed.get() + 1);
             Ok(true)
         };
-        let done = source.each_stored(&mut each, ctx);
+        let done = if generated {
+            // Keep the pending prefix even when evaluation of the next row fails.
+            // Its dead tuples and pg_stat counts must survive the statement error.
+            (|| loop {
+                ctx.check()?;
+                let Some(row) = source.next(ctx)? else { return Ok(Some(())) };
+                each(super::Stored::Row(row))?;
+            })()
+        } else {
+            source.each_stored(&mut each, ctx)
+        };
         drop(each);
         let flushed = si.flush(plan, &mut staged, plain_counts, ctx);
         *source_done = done?.is_some();
