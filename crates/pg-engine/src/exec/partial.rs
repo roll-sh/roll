@@ -1877,6 +1877,13 @@ impl<'a> Partials<'a> {
             let nk = 1 + l.keys.len();
             // (The row before's key and group: a sorted input's rows come a group at a time.)
             let mut prev: (Vec<u64>, u32) = (Vec::new(), u32::MAX);
+            // Ordered runs bypass wtable. A batch that falls back to hashing
+            // can still continue the last group in this part.
+            if self.spec.whole_stream && base != 0 {
+                let at = (base - 1) as usize * l.stride;
+                prev.0.extend_from_slice(&self.words[at..at + nk]);
+                prev.1 = base - 1;
+            }
             for &r in live {
                 let r = r as usize;
                 self.wkey.clear();
@@ -2365,6 +2372,36 @@ impl<'a> Partials<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An odd slot outside the live rows sends the second batch through the
+    /// hash path. Its leading rows still belong to the preceding ordered run.
+    #[test]
+    fn ordered_group_continues_in_odd_batch() {
+        use crate::exec::vector::{AggPlan, Lanes};
+        use crate::storage::cols::{Col, ColBatch, ColData};
+        use crate::types::DataType;
+        let types = [DataType::Int4];
+        let mut spec = Spec::new(vec![K::Col(0)], vec![false], vec![(None, false, Partial::Count(0))], false, false, &types);
+        spec.whole_stream = true;
+        let plan = AggPlan::compile(&types, None, false, Some(&spec), None).unwrap();
+        let lanes = Lanes::new(&plan.args);
+        let mut parts = Partials::new(&spec);
+        for (keys, odd) in [(vec![1, 2, 2], vec![]), (vec![2, 2, 3, 0], vec![(3, Value::Int4(4))])] {
+            let mut batch = ColBatch::default();
+            let len = keys.len();
+            batch.cols.push(Some(Col { data: ColData::I32(keys), nulls: vec![false; len], odd }));
+            batch.len = len;
+            assert!(parts.batch_run(&plan, &batch, &[0, 1, 2], &lanes));
+        }
+        let mut groups = parts.take().unwrap().groups.into_groups();
+        let (mut key, mut states) = (Vec::new(), Vec::new());
+        for (k, n) in [(1, 1), (2, 4), (3, 1)] {
+            assert!(groups.next(&mut key, &mut states));
+            assert_eq!(key, [Value::Int4(k)]);
+            assert!(matches!(states.as_slice(), [Partial::Count(c)] if *c == n), "key {k} expected {n}, got {states:?}");
+        }
+        assert!(!groups.next(&mut key, &mut states));
+    }
 
     /// `Best::changed_by` says of a string what `replaces` says of its value, except for one
     /// the same as the best byte for byte.

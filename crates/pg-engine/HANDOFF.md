@@ -41528,7 +41528,7 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
-## Grouped index scans on modelled heaps (agent 365, cand/a365-10, 2026-12-21)
+## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
 
 SF 0.05 q18 spent 78% of instructions in the grouping below HAVING. When the caller
 reads every group, fetch unique entries in index order through snapshot chunks on
@@ -41541,7 +41541,7 @@ At SF1 the 22 used 3.73% fewer cycles and took 2.64% less time with PGO. All has
 matched. The existing SF1 q18 plan runs a serial merge join instead of PG's Gather
 Merge. All 63 rows match PG byte for byte in order. At SF 0.05 uncosted plans match.
 Watch SF1 q21. Its wall time rose 7.74% under cycle sampling but fell 2.26% with counters alone.
-Next instruction gaps at SF 0.05 are q06's bitmap heap scan and q09's nested loops.
+An odd batch now continues the last ordered group. The test split a count of 4 into two 2s before the fix.
 
 ## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
 
