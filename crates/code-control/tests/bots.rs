@@ -1708,6 +1708,55 @@ async fn outside_text_handed_in_with_a_message_holds_the_turn_for_good() {
     assert_eq!(mode_of(&home.nth("bot.start", 3).await), None, "the chat holds what it read");
 }
 
+/// A person's own bot's full-access turn on its own sandbox keeps what it learns about their setup
+/// and reads their profile without being lowered: those answers are roll's words, its own text and
+/// their own profile (`bots::lower::SERVES_ROLLS_OWN`). It stays in full access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_access_turn_keeps_and_reads_its_persons_profile_and_stays_full_access() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use std::time::Duration;
+
+    let instances = Arc::new(Instances::default());
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(String::from);
+        c.bots_full_access = true;
+        c.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(instances.clone())));
+        c.sandboxes.reconcile_every = Duration::from_millis(100);
+    })).await;
+    w.a.code.start_sandboxes();
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "sandbox" } });
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
+    assert_eq!((s, v["personal"].as_bool()), (StatusCode::CREATED, Some(true)), "{v}");
+    let (s, t) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "acme/web is my backend", "key": "f1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let turn = t["id"].as_str().unwrap().to_string();
+    let env = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((_, env, _)) = instances.0.lock().values().next() {
+                break env.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let home = Home::link(&w, &url, "ana", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
+    let start = home.nth("bot.start", 1).await;
+    let Command::BotStart { runtime_mode: Some(RuntimeMode::FullAccess), mcp, project, .. } = &start.1 else { panic!("{:?}", start.1) };
+    let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap().to_string();
+    let project = project.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+    let (s, v) = w.a.req("POST", "/v1/code/agents/ana/bots/helper/profile", Some(json!({ "kind": "fact", "text": "acme/web is Ana's backend repo" })), Some(&token)).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::CREATED, Some("learned")), "{v}");
+    let (_, read) = turn_tool(&w.a, &token, "read_my_profile", json!({ "owner": "ana", "bot": "helper" })).await;
+    assert!(read.to_string().contains("acme/web is Ana's backend repo"), "{read}");
+    let (lowered, untrusted): (Option<i64>, i64) = w.a.code.db.sql().query_row("SELECT lowered_at, COALESCE(untrusted, 0) FROM bot_turns WHERE id = ?", [turn.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((lowered, untrusted), (None, 0), "not lowered, nothing outside held");
+    assert!(home.sent("bot.lower").is_empty());
+    let create = json!({ "id": "own-1", "command": { "type": "thread.create", "project": project, "provider": "claude", "runtime_mode": "full_access" } });
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/ana/machines/{}/commands", home.machine), Some(create), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "still full access: {v}");
+}
+
 /// Full access only on a provider whose own web tools its daemon turns off (Claude, Codex): a bot
 /// on another's trusted turn asks before commands on its own sandbox, and asks for no thread of such
 /// a provider in full access; one of Claude's it may.

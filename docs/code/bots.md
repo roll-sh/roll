@@ -2608,9 +2608,11 @@ it's off. What follows is what holds when it's on:
   too: one reader, `code_control::credential`), rolld's gate for a turn's grant
   (`roll_access::turns::SERVES_ROLLS_OWN`: roll's MCP server's own route) plus roll's MCP server
   for its methods past the handshake and the tools' list, and roll code's routes for a turn's
-  token (`bots::lower::SERVES_ROLLS_OWN`: its report, and the agents' command route for
+  token (`bots::lower::SERVES_ROLLS_OWN`: its report; the agents' command route for
   `thread.create`, `thread.fork`, `thread.configure`, `message.send` and `run.interrupt`, answered
-  with an id or Ok; a failure in roll's words, never the daemon's or a provider's), with the
+  with an id or Ok, a failure in roll's words, never the daemon's or a provider's; and a personal
+  bot's own profile of its person, saving to it, reading it and forgetting an entry, whose answers
+  are roll's words, its own text and the person's own profile, under their own rules, §7.9), with the
   tools whose answers are only roll's own words: making, changing, sizing, starting, stopping and
   removing a turn's Redis and Postgres (`roll_access::catalog::TURN_TOOLS`, by name; roll code's
   `mcp::ROLLS_OWN_TOOLS`), each answer's every field checked to be an id, a state, a number, a

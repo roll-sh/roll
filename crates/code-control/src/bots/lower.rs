@@ -250,13 +250,19 @@ pub(crate) fn note(c: &Conn<'_>, turn: &str, kind: &str, text: &str) -> code_sql
 }
 
 /// The routes a bot's turn's token reaches before its turn is lowered: those whose answer is only
-/// roll's own words. Its report (an empty 204), and the agents' command route for
-/// [`TURN_COMMANDS`] (answered with an id or Ok; its handler lowers first for any other command).
-/// Every other route waits for the lowering ([`before_serving`]), by route, never by what an answer
-/// holds.
+/// roll's own words. Its report (an empty 204), the agents' command route for [`TURN_COMMANDS`]
+/// (answered with an id or Ok; its handler lowers first for any other command), and a personal
+/// bot's own profile of its person (`bots/profile.rs`: saving to it, reading it, forgetting an
+/// entry; their answers are roll's words, the bot's own text and the person's own profile, and their
+/// own rules hold: only the person's own bot, in their own chat, writing only from a trusted turn,
+/// a secret only as a card). Every other route waits for the lowering ([`before_serving`]), by
+/// route, never by what an answer holds.
 pub(crate) const SERVES_ROLLS_OWN: &[(&str, &str)] = &[
     ("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
     ("POST", "/v1/code/agents/{owner}/machines/{machine}/commands"),
+    ("GET", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile"),
+    ("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}"),
 ];
 
 /// The commands a turn sends before it's lowered (their replies are an id or Ok).
