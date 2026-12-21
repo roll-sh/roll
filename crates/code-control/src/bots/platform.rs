@@ -254,12 +254,14 @@ impl Code {
     /// crossing, so a yes from anywhere (the chat's card, the approvals page) never takes a bot
     /// where its space's rules keep it out.
     pub fn turn_may_work_in(&self, bot_id: &str, grant: &str, namespace: &str) -> bool {
-        let Some((_, _, bot, _)) = turn_of(self, grant) else { return false };
+        let Some((turn, _, bot, _)) = turn_of(self, grant) else { return false };
         if bot != bot_id {
             return false;
         }
-        let (Some(p), Ok(Some(b))) = (self.platform.get(), super::bot_by_id(self.db.sql(), &bot)) else { return false };
-        p.owner_of_namespace(namespace).is_some_and(|owner| super::place::may_work_in(self, &b, &owner).is_ok())
+        let (Some(p), Ok(Some(b)), Ok(Some(t))) = (self.platform.get(), super::bot_by_id(self.db.sql(), &bot), super::turn::turn_by_id(self.db.sql(), &turn)) else { return false };
+        // The whole placement rule (`place::may_place`): an org's bot never makes things in another
+        // org, and the space's own rules; a failure to look refuses.
+        p.owner_of_namespace(namespace).is_some_and(|owner| super::place::may_place(self, &b, &t.principal, &owner).is_ok())
     }
 }
 

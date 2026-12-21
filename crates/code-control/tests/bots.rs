@@ -5277,6 +5277,11 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let rev = w.a.code.db.sql().query_row("SELECT id FROM bots WHERE handle = 'rev'", (), |r| r.get::<_, String>(0)).unwrap();
     assert!(w.a.code.turn_reads_repo(&rev, &grant, "acme/web"), "its selection: acme/web");
     assert!(!w.a.code.turn_reads_repo("bot_other", &grant, "acme/web"), "only its own bot");
+    // Where it may cross at all, whoever says yes (the chat's card, the approvals page): its own
+    // org, never another org (§4.5).
+    let globex = w.a.code.create_org_owner("globex", "Globex", false).unwrap();
+    assert!(w.a.code.turn_may_work_in(&rev, &grant, "org_acme"), "acme's bot in acme");
+    assert!(!w.a.code.turn_may_work_in(&rev, &grant, &format!("usr_{globex}")), "never another org's space");
     let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([{ "repo": "acme/infra", "level": "read" }])), A).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(!w.a.code.turn_reads_repo(&rev, &grant, "acme/web") && w.a.code.turn_reads_repo(&rev, &grant, "acme/infra"), "read again: its selection now");

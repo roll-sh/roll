@@ -2378,7 +2378,10 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// operator holds no grant: neither is marked. Refusals mark nothing.
 async fn mark_flow(ctx: &Ctx, name: &str, args: &Value, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
-    if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
+    // A refusal marks nothing, except a data tool's that said what its data says (`refused`'s
+    // `outside`): outside text as much as its answer.
+    let said_outside = result["isError"] == true && result["structuredContent"]["outside"] == true && tools::answers_data(name);
+    if g.kind == roll_auth::GrantKind::Session || (result["isError"] == true && !said_outside) || result["structuredContent"]["status"] == "approval_pending" {
         return;
     }
     let s = &result["structuredContent"];
@@ -3107,6 +3110,13 @@ fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
         StatusCode::NOT_FOUND => format!("not found: {msg}"),
         _ => msg,
     };
+    // A tool that answers what customers or code authors wrote (`tools::DATA`) can say it in a
+    // refusal too (an import's file it can't read): fenced and marked as its answer would be
+    // (`mark_flow`). The gate's own refusals (401, 403) are roll's words.
+    if tools::answers_data(tool) && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        data["outside"] = json!(true);
+        return tool_error(lockdown::fence(tool, &text), data);
+    }
     tool_error(text, data)
 }
 

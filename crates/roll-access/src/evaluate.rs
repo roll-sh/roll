@@ -1438,8 +1438,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // asks its person (roll code shows the card as the placement card); reading isn't limited here.
     // Asked for an ask too, so its card is the placement card and the space's own rules decide
     // first; a failure to look holds the request, never lets it through as "no crossing".
+    // Classified by the request's own actions (any change in it), never by an action a lend or the
+    // asking grant put in their place: a write that lends a read still crosses.
+    let changes = needs.iter().any(|a| !matches!(a, Action::Read | Action::Scan));
     let mut crossing: Option<String> = None;
-    if matches!(outcome, Outcome::Allow | Outcome::Ask) && crate::turns::is_turn(&ctx.grant.created_by) && !matches!(action, Action::Read | Action::Scan) {
+    if matches!(outcome, Outcome::Allow | Outcome::Ask) && crate::turns::is_turn(&ctx.grant.created_by) && changes {
         let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
         let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
         // A new project in an org it names is that org's, not its person's own.
@@ -1463,7 +1466,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 outcome = Outcome::Ask;
             }
             Ok(None) => {}
-            Err(_) => outcome = Outcome::Ask,
+            // Unknown where it lands: held as unavailable, never an ask an earlier approval with
+            // no destination could answer.
+            Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "roll couldn't tell which space this lands in; try again".into(), json!({})),
         }
     }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it

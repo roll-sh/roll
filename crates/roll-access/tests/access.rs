@@ -220,6 +220,7 @@ fn postgres() -> Router {
         .route("/v1/redis/databases", post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "rds_new", "password": "fresh", "redis_url": "redis://default:fresh@rds-new:6379" }))) }))
         .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
+        .route("/v1/apps/projects/{project}/services", post(|| async { axum::Json(json!({ "id": "svc_in" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
@@ -322,7 +323,7 @@ impl Daemon {
         let mut resolvers = Resolvers::default();
         resolvers.by_kind.insert("endpoint", Arc::new(Endpoints));
         // roll code's answer for a bot's turn: bot_rev reads acme/web, nothing else.
-        resolvers.turn_reach_fn("code", |bot: &str, _grant: &str, repo: &str, _| bot == "bot_rev" && repo == "acme/web");
+        resolvers.turn_reach_fn("code", |bot: &str, _grant: &str, repo: &str, _| matches!(bot, "bot_rev" | "bot_shut") && repo == "acme/web");
         // roll code's answer for a turn's crossing: bot_shut works in no org (its `personal_bots` is off).
         resolvers.turn_space = Some(Arc::new(|bot: &str, _grant: &str, namespace: &str| !(bot == "bot_shut" && namespace.starts_with("org_"))));
         resolvers.by_kind.insert("default-branch", Arc::new(DefaultBranch));
@@ -7093,6 +7094,20 @@ async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
     let ws = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
     let (_, shut) = d.access.mint_turn(roll_access::store::NewGrant { name: "bot @shut · btn_s".into(), rules: ws, ..Default::default() }, until, Some("usr_ana"), "bot_shut", Some("usr_ana"), None).await.unwrap();
     let (s, out) = tool_call(&d, &shut, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
+    // A write that lends a read is classified by the write: the asking token's ask on the read
+    // (a weaker outcome about a read) never turns the crossing off.
+    let org = d.workspace.orgs(roll_workspace::Scope::All).unwrap().into_iter().find(|o| o.name == "initech").unwrap();
+    let site = d.workspace.create(&org.id, "site", "", None).unwrap();
+    let deploys = serde_json::from_value::<roll_auth::scope::Scope>(json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        { "product": "code", "resources": "*", "actions": { "read": "ask" } },
+    ])).unwrap();
+    let (asking, _) = d.access.store.create(&roll_access::store::NewGrant { name: "asks for code".into(), rules: deploys.clone(), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @shut · btn_w".into(), rules: deploys, ..Default::default() };
+    let (_, shut) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_shut", Some("usr_ana"), Some(&asking.id)).await.unwrap();
+    let body = json!({ "name": "web", "source": { "kind": "repo", "repo": "acme/web" } });
+    let (s, out) = tool_call(&d, &shut, Method::POST, &format!("/v1/apps/projects/{}/services", site.id), Some(body), &[]).await;
     assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
 }
 
