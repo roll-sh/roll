@@ -4011,19 +4011,28 @@ impl AggNode {
             macro_rules! turn {
                 ($row:expr, $exprs:expr, $kernels:expr, $aggs:expr, $cols:expr) => {{
                     ctx.check()?;
-                    key.clear();
-                    match $kernels {
-                        None => {
-                            for g in $exprs {
-                                key.push(eval(g, $row, ctx)?);
+                    // A plain column is already the whole key. Borrow it
+                    // for lookup and copy it only when inserting a group.
+                    let key: &[Value] = if let [crate::sql::expr::Expr::Col(i, _)] = ($exprs).as_slice()
+                        && let Some(v) = ($row).get(*i)
+                    {
+                        std::slice::from_ref(v)
+                    } else {
+                        key.clear();
+                        match $kernels {
+                            None => {
+                                for g in $exprs {
+                                    key.push(eval(g, $row, ctx)?);
+                                }
+                            }
+                            Some(ks) => {
+                                for (g, k) in $exprs.iter().zip(ks.iter()) {
+                                    key.push(super::nodes::eval_with(k.as_ref(), g, $row, ctx)?);
+                                }
                             }
                         }
-                        Some(ks) => {
-                            for (g, k) in $exprs.iter().zip(ks.iter()) {
-                                key.push(super::nodes::eval_with(k.as_ref(), g, $row, ctx)?);
-                            }
-                        }
-                    }
+                        &key
+                    };
                     let again = match last_on {
                         true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
                         false => None,
@@ -4035,17 +4044,17 @@ impl AggNode {
                             last_on = last_hit >= LAST_TRIED / 8;
                         }
                     }
-                    let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
-                    let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
+                    let hkey = if nondet && again.is_none() { Some(group_key(key, &colls)) } else { None };
+                    let h = if again.is_none() { index.hash(hkey.as_deref().unwrap_or(key)) } else { 0 };
                     let found = match again {
                         Some(g) => Some(g),
-                        None => find_group!(h, hkey.as_ref().unwrap_or(&key)),
+                        None => find_group!(h, hkey.as_deref().unwrap_or(key)),
                     };
                     let gi = match found {
                         Some(i) => i,
                         None if spill.as_ref().is_some_and(|s| s.spilling) => {
                             // Spill mode: the row goes to its partition.
-                            let hk = hkey.as_ref().unwrap_or(&key);
+                            let hk = hkey.as_deref().unwrap_or(key);
                             let pg = if red.iter().any(|r| *r) {
                                 let hk: Vec<Value> = hk.iter().zip(&red).filter(|(_, r)| !**r).map(|(v, _)| v.clone()).collect();
                                 hashed.hash(&hk)
@@ -4056,7 +4065,7 @@ impl AggNode {
                             continue;
                         }
                         None => {
-                            let key = key.clone();
+                            let key = key.to_vec();
                             let hkey = hkey.unwrap_or_default();
                             new_group!(h, key, hkey)
                         }
