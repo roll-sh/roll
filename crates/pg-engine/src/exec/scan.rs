@@ -33,6 +33,32 @@ fn split_header_tid(bytes: &[u8]) -> Result<(u64, Option<(u32, u16)>, &[u8])> {
     Ok((xid, tid, &bytes[pos..]))
 }
 
+/// The tuple location and data for an index fetch. Most heap headers
+/// have one or two bytes per field. Leave longer fields and any errors
+/// to the full decoder. The fetch still visits the same heap page.
+#[inline]
+fn picked_header(bytes: &[u8]) -> Result<(Option<crate::catalog::heapsim::Tid>, &[u8])> {
+    let mut pos = 1;
+    let mut short = || -> Option<u16> {
+        let lo = *bytes.get(pos)?;
+        pos += 1;
+        if lo < 128 {
+            return Some(lo as u16);
+        }
+        let hi = *bytes.get(pos)?;
+        pos += 1;
+        (hi < 128).then_some((lo & 127) as u16 | ((hi as u16) << 7))
+    };
+    if bytes.first() == Some(&ROW_HEADER_TID)
+        && short().is_some()
+        && let Some(block) = short()
+        && let Some(off) = short()
+    {
+        return Ok((Some((block as u32, off)), &bytes[pos..]));
+    }
+    split_header_tid(bytes).map(|(_, tid, data)| (tid, data))
+}
+
 /// A stored row's encoded values (after its header).
 pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
     split_header(bytes).map(|(_, d)| d)
@@ -8432,7 +8458,16 @@ impl Node for ScanNode {
                         return Ok(false);
                     }
                     crate::storage::cols::skip_cols(data, &mut pos, *col as usize)?;
-                    f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?;
+                    use crate::storage::row::tag;
+                    match data.get(pos..) {
+                        Some([tag::FLOAT8, rest @ ..]) if rest.len() >= 8 => {
+                            f(&Value::Float8(f64::from_le_bytes(rest[..8].try_into().unwrap())))?;
+                        }
+                        Some([tag::FLOAT4, rest @ ..]) if rest.len() >= 4 => {
+                            f(&Value::Float4(f32::from_le_bytes(rest[..4].try_into().unwrap())))?;
+                        }
+                        _ => f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?,
+                    }
                 }
                 Stored::Row(row) => {
                     let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
@@ -8493,6 +8528,30 @@ impl Node for ScanNode {
             }
             let one = self.one.take();
             self.pick_or_batch(one.as_ref().map(|(k, v)| (&k[..], &v[..])), &cols, f, ctx)?;
+            // A dense batch often has many entries with no equal key.
+            // Stop before any tie, missing row or possible continuation
+            // in the following batch. next_secondary_ref handles those.
+            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() {
+                let distinct = self.distinct && ctx.snapshot().is_some();
+                while self.epos + 1 < self.erow.len() {
+                    let i = self.epos;
+                    let row = self.erow[i];
+                    if row == NO_ROW || self.erow[i + 1] == NO_ROW {
+                        break;
+                    }
+                    let prefix = entry_prefix(&self.erb, i);
+                    if !distinct && prefix == entry_prefix(&self.erb, i + 1) {
+                        break;
+                    }
+                    ctx.check()?;
+                    self.epos += 1;
+                    self.rb.set_pos(row as usize);
+                    if let Some(k) = &mut self.kills {
+                        k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
+                    }
+                    self.pick_or_batch(None, &cols, f, ctx)?;
+                }
+            }
         }
     }
 
@@ -9538,7 +9597,7 @@ impl ScanNode {
             return Ok(());
         }
         self.count_row(ctx);
-        let (_, tid, data) = split_header_tid(bytes)?;
+        let (tid, data) = picked_header(bytes)?;
         // picks requires an index and excludes a scan of one given row.
         Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds, not one
