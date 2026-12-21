@@ -657,6 +657,12 @@ impl Xids {
             .retain(|_, e| !(e.db == db && e.owner == owner));
     }
 
+    /// Positive commit evidence for reuse of an estimated heap slot.
+    /// Unlike pg_xact_status, never assume a forgotten abort committed.
+    pub(crate) fn known_committed(&self, xid: u64) -> bool {
+        self.recent.as_ref().and_then(|r| r.get(xid)) == Some("committed")
+    }
+
     /// pg_xact_status(): in progress, committed or aborted.
     pub fn status(&self, xid: u64) -> Result<&'static str> {
         if let Some(st) = self.recent.as_ref().and_then(|r| r.get(xid)) {

@@ -399,7 +399,7 @@ fn persist_inner(db: &Database) -> Result<()> {
         }
     }
     // (The pages updates past the model changed, as they are now.)
-    let pages = db.relfiles.pages.lock().encode();
+    let pages = db.relfiles.pages.lock().encode(xids);
     if let Some(p) = &pages {
         tracing::info!(db = db.oid, bytes = p.len(), "kept the pages updates past the model changed");
     }
