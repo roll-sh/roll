@@ -5135,14 +5135,14 @@ impl ScanNode {
         let (n, mut i) = (self.erow.len(), self.epos);
         // (Entries known to be of distinct keys at the snapshot: none compared.)
         let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
-        let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
+        let prefix = entry_prefix(&self.erb, j);
         let mut more = Vec::new();
         if !distinct {
             loop {
                 while i < n && self.erow[i] == NO_ROW {
                     i += 1;
                 }
-                if i == n || !same(self, i, j) {
+                if i == n || (!self.one_run && entry_prefix(&self.erb, i) != prefix) {
                     break;
                 }
                 more.push(i);
@@ -5153,11 +5153,11 @@ impl ScanNode {
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
-                k.passed_own(entry_prefix(&self.erb, j), || ctx.txn.borrow().xid_if_assigned());
+                k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
             }
             return Ok(true);
         }
-        let prefix = entry_prefix(&self.erb, j).to_vec();
+        let prefix = prefix.to_vec();
         let owned = |s: &Self, i: usize| (s.erb.get(i).1.to_vec(), s.rb.value_bytes(s.erow[i] as usize));
         let mut run: Vec<(Vec<u8>, bytes::Bytes)> = std::iter::once(j).chain(more).map(|i| owned(self, i)).collect();
         self.epos = i;
@@ -5226,28 +5226,32 @@ impl ScanNode {
         }
         let (ents, rb, erow) = (&self.erb, &mut self.rb, &mut self.erow);
         let n = ents.len();
-        let key = |i: usize| ents.get(i).1;
-        // (`dense_keys`' test in one pass, each key's value read once as a number: every key
-        // one integer after the first's 8-byte prefix, ascending, mostly the rows between.)
+        let key = |i: usize| ents.value_in(i).0;
+        // Check every entry, including the ones between the endpoints.
+        // Only a strictly increasing sequence spanning n integers is gapless.
         use crate::storage::keys::int_key_tail;
         if n < 4 {
             return Ok(false);
         }
-        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).ok();
+        let Some(start) = int_key_tail(key(0)) else { return Ok(false) };
+        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).expect("checked: an integer key");
         let p0 = head(key(0));
-        let tail = |i: usize| int_key_tail(key(i)).expect("checked: an integer key");
-        let mut last = None;
-        for i in 0..n {
+        let mut last = start;
+        for i in 1..n {
             let k = key(i);
             let Some(v) = int_key_tail(k) else { return Ok(false) };
-            if head(k) != p0 || last.is_some_and(|l| l >= v) {
+            if head(k) != p0 || last >= v {
                 return Ok(false);
             }
-            last = Some(v);
+            last = v;
         }
-        if last.unwrap_or(0) - tail(0) >= 2 * n as u64 {
+        if last - start >= 2 * n as u64 {
             return Ok(false);
         }
+        let contiguous = last - start == (n - 1) as u64;
+        let tail = |i: usize| {
+            if contiguous { start + i as u64 } else { int_key_tail(key(i)).expect("checked: an integer key") }
+        };
         let (first, end) = (key(0), prefix_end(key(n - 1)));
         rb.reserve(n, n * 16, 0);
         let txn = ctx.txn.borrow();
@@ -5261,7 +5265,7 @@ impl ScanNode {
         }
         let mut external = false;
         // (The rows matched to the keys by their values: the next key's, `want`.)
-        let mut want = tail(0);
+        let mut want = start;
         'fill: while erow.len() < n {
             let had = rb.len();
             it.fill_batch(rb, n - erow.len())?;
@@ -8494,15 +8498,19 @@ impl Node for ScanNode {
         {
             return Ok(None);
         }
-        let mut buf = Vec::with_capacity(1);
         let result = self.each_picked(&mut |r| {
             match r {
                 Stored::Cols(data, cols) => {
-                    buf.clear();
-                    crate::storage::row::decode_cols(data, cols, &mut buf)?;
-                    // A missing value from ADD COLUMN needs projected_row's default.
-                    let Some(v) = buf.first() else { return Ok(false) };
-                    f(v)?;
+                    // Column blocks can offer a packed row with a different
+                    // column number. Use the one offered by the scan.
+                    let [col] = cols else { return Ok(false) };
+                    let mut pos = 0;
+                    if crate::storage::sst::get_varint(data, &mut pos)? <= *col as u64 {
+                        // projected_row supplies ADD COLUMN's missing value.
+                        return Ok(false);
+                    }
+                    crate::storage::cols::skip_cols(data, &mut pos, *col as usize)?;
+                    f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?;
                 }
                 Stored::Row(row) => {
                     let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
@@ -8561,15 +8569,8 @@ impl Node for ScanNode {
                 self.count_kill_reads(ctx);
                 return Ok(Some(()));
             }
-            // (The row borrowed from the batch while it is offered, as `next` makes its rows.)
-            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
-            let (key, bytes) = match &one {
-                Some((k, v)) => (&k[..], &v[..]),
-                None => rb.peek().expect("a row handed out"),
-            };
-            let r = self.pick(key, bytes, &cols, f, ctx);
-            self.rb = rb;
-            r?;
+            let one = self.one.take();
+            self.pick_or_batch(one.as_ref().map(|(k, v)| (&k[..], &v[..])), &cols, f, ctx)?;
         }
     }
 
@@ -9331,12 +9332,21 @@ impl ScanNode {
     /// an index scan's or a scan by keys'.
     fn note_fetch(&mut self, key: &[u8], tid: Option<crate::catalog::heapsim::Tid>, ctx: &ExecCtx) {
         if (self.plan.index.is_some() || self.keys.is_some()) && self.only.is_none() {
-            // None also clears the cached block when all-visible pages need no fetch.
-            let t = self.plan.table.oid;
-            if let Some(f) = self.fetcher.get_or_insert_with(|| super::sizing::Fetcher::new(t, ctx)) {
-                f.fetched_at(key, tid);
-                super::pgstat::count_reclaimed(ctx, t, f.take_reclaimed());
-            }
+            Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
+        }
+    }
+
+    /// Borrow just the fetch state so the key and row can stay in the batch.
+    fn note_heap_fetch(
+        fetcher: &mut Option<Option<super::sizing::Fetcher>>,
+        t: u32,
+        key: &[u8],
+        tid: Option<crate::catalog::heapsim::Tid>,
+        ctx: &ExecCtx,
+    ) {
+        if let Some(f) = fetcher.get_or_insert_with(|| super::sizing::Fetcher::new(t, ctx)) {
+            f.fetched_at(key, tid);
+            super::pgstat::count_reclaimed(ctx, t, f.take_reclaimed());
         }
     }
 
@@ -9575,15 +9585,40 @@ impl ScanNode {
     /// with the columns `proj` (`Stored::Cols`), else decoded as `emit` makes it.
     #[inline(always)]
     fn pick(&mut self, key: &[u8], bytes: &[u8], cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
+        self.pick_or_batch(Some((key, bytes)), cols, f, ctx)
+    }
+
+    /// With no separate row, use the dense reader's current row in place.
+    /// Only emit needs the entire scan mutably and thus the batch moved out.
+    #[inline(always)]
+    fn pick_or_batch(
+        &mut self,
+        row: Option<(&[u8], &[u8])>,
+        cols: &[u32],
+        f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>,
+        ctx: &ExecCtx,
+    ) -> Result<()> {
+        let (key, bytes) = row.unwrap_or_else(|| self.rb.get(self.rb.pos()));
         if (self.toast.is_some() && crate::storage::toast::has_external(bytes)) || super::sizing::tracked(self.plan.table.oid) {
-            if let Some(row) = self.emit(key, bytes, ctx)? {
-                f(super::Stored::Row(row))?;
+            let made = match row {
+                Some((k, v)) => self.emit(k, v, ctx)?,
+                None => {
+                    let rb = std::mem::take(&mut self.rb);
+                    let (k, v) = rb.peek().expect("a row handed out");
+                    let result = self.emit(k, v, ctx);
+                    self.rb = rb;
+                    result?
+                }
+            };
+            if let Some(r) = made {
+                f(super::Stored::Row(r))?;
             }
             return Ok(());
         }
         self.count_row(ctx);
         let (_, tid, data) = split_header_tid(bytes)?;
-        self.note_fetch(key, tid, ctx);
+        // picks requires an index and excludes a scan of one given row.
+        Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds, not one
         // that runs something (`key_runs`: a domain's CHECK calling a function would run again
         // a row; a debug check must have no effect of its own).)

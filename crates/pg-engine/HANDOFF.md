@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Indexed loads and integer projections (cand/a367-10, 2026-12-21)
+
+The B-tree model borrows the key values already formed for index checks.
+Column keys allocate for the known width. Complete input rows skip a
+second target-order check. Projections run date offsets and text joined
+with integers through the existing call kernel. Session-dependent text
+conversion stays with the evaluator, as do errors the kernel encounters.
+Plain dist OLTP 100k saved 8.0% of instructions, 9.3% of cycles and 9.4%
+wall. Analytic saved 2.2%, 2.6% and 4.4%. Pgbench init instructions held
+steady but wall rose 8.8%. In isolation init cycles fell 1.8% and wall
+rose 1.5% with opposite signs by order. No timing win claimed for init.
+The plain instruction gaps to 18.6 are 0.36 G OLTP and 0.20 G each for
+analytic and init. Next examine repeated key encoding and tuple sizing.
+
 ## Sizing generated rows before encoding (cand/a367-9, 2026-12-21)
 
 StoredInsert sizes a generated tuple while checking its projected values.
@@ -47015,6 +47029,19 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Dense index key matching and projected values** (cand/a364-23, 2026-12-21).
+After checking every integer key is strictly increasing with one prefix,
+derive expected keys by position only if the span has no gaps. Still
+match each heap row to its entry. Reuse key prefixes for ties and marks.
+Borrow the row batch in place and decode a single projected datum directly.
+Plain dist, lane B, sum(x) over 49,001 entries fell from 0.0881 to 0.0748 G
+user instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, plain and checked unit, parallel_scan and heap_order_scan tests
+and all plain goldens passed. Allowing one gap fetched row 50 with a NULL
+index key, caught by the regression. No change dropped.
+Next try consuming adjacent singletons in the current batch, preserving
+the ordered path for ties, missing rows and batch boundaries.
 
 **Parallel numeric Top-N** (cand/a364-21, 2026-12-21).
 Each worker sees a subsequence in input order. Reuse its first-key cutoff
