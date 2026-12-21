@@ -47058,6 +47058,21 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Repeated text groups in a hash join** (cand/a364-25, 2026-12-21).
+On the first batch match, number short inner text keys including NULL
+for a single integer probe with counts and outer float aggregates.
+Each part resolves a number through its ordinary group index on first
+use, in probe order. Keep the row path for other shapes and high cardinality.
+The group numbers reset with the part. Float inputs still replay in order.
+Plain dist, lane B, 200k hash_join fell from 0.6726 to 0.5067 G user
+instructions. PostgreSQL 18.6 took 0.7000 G. See BENCH for CPU and the
+two-round analytic scoreboard on 8ae2192bec before this change.
+Both profiles passed unit and parallel_scan tests. Plain goldens passed.
+Collapsing labels changed the empty label's count from 4,330 to 164
+in the new test. No change dropped.
+Next try direct probes for consecutive integer keys (12% of cycles), then
+avoid per-slot sums for single-row groups in mixed aggregate batches.
+
 **Singleton index entries in a fetched batch** (cand/a364-24, 2026-12-21).
 Consume adjacent singleton entries from the dense batch. Stop before ties,
 missing rows and the batch boundary for the ordered reader. Keep per-row
