@@ -4152,7 +4152,10 @@ impl Ddl<'_, '_> {
         }
         // With new row ids the heap and all its index entries are fresh.
         let entries = self.rewrite_rows(new, &mut rows, &checked, &bixs, written.as_mut())?;
-        if fresh {
+        // ATRewriteTables has drained the pending rewrites by the time it
+        // materializes missing values or adopts a newer snapshot. It already
+        // marked the new storage, but the old estimate is still here.
+        if fresh || self.ctx.txn.borrow().storage_new_here(old.oid) {
             crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
         }
         crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
