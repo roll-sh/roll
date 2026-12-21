@@ -397,6 +397,13 @@ pub fn bounded_heap_sure(allowed: i64, bound: usize, max_len: i64) -> bool {
         .is_some_and(|total| total <= allowed / 2)
 }
 
+/// The tuple array fills at or before this bound even when the tuples
+/// themselves cost nothing. put_bounded therefore gives put's answer
+/// until the first run goes to tape (or the input ends in memory).
+pub fn bound_cannot_fit(allowed: i64, bound: usize) -> bool {
+    bound >= (allowed / SORT_TUPLE) as usize
+}
+
 /// tuplesort's memory accounting (USEMEM / LACKMEM, grow_memtuples) as tuples arrive:
 /// when the tuples so far must go to tape as a run.
 #[derive(Clone, Debug)]
@@ -1186,6 +1193,25 @@ mod sort_mem_tests {
         let (mut a, mut b) = (SortMem::new(64 * 1024), SortMem::new(64 * 1024));
         for _ in 0..5000 {
             assert_eq!(Some(a.put(40)), b.put_bounded(40, usize::MAX));
+        }
+    }
+
+    #[test]
+    fn large_bound_never_makes_a_heap() {
+        for allowed in [64 << 10, 256 << 10, 4 << 20] {
+            let bound = (allowed / SORT_TUPLE) as usize;
+            assert!(bound_cannot_fit(allowed, bound));
+            for chunk in [0, 40, 1040] {
+                let (mut a, mut b) = (SortMem::new(allowed), SortMem::new(allowed));
+                for _ in 0..bound {
+                    let tape = a.put(chunk);
+                    assert_eq!(b.put_bounded(chunk, bound), Some(tape));
+                    if tape {
+                        break;
+                    }
+                }
+                assert!(a.tapes.is_some());
+            }
         }
     }
 
