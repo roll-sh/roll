@@ -7510,7 +7510,17 @@ impl ScanNode {
             // (An inline scan's chunks bound the rows it holds at a time. A table's rows by
             // row id: keys of one length.)
             let fixed = (p.table.has_rowid() && lo.len() == hi.len()).then_some(lo.len());
-            let n = if inline { INLINE_CHUNKS } else { ParScan::chunks(workers) };
+            let n = if inline {
+                INLINE_CHUNKS
+            } else if fixed.is_some() && displaced.is_none() && stages.is_empty() && p.filter.is_none()
+                && let Some(c) = spec.as_ref().and_then(|s| s.ordered_group_column())
+                && let Some(st) = crate::sql::costs::col_stats(&ctx.catalog(), p.table.oid, c)
+                && let (Some(a), Some(b)) = (crate::storage::keys::rowid_of(&lo), crate::storage::keys::rowid_of(&hi))
+            {
+                ParScan::grouped_chunks(workers, a.abs_diff(b).saturating_add(1), st.distinct)
+            } else {
+                ParScan::chunks(workers)
+            };
             let cuts = keyed_cuts(&txn, split_keys(&lo, &hi, n), &start, &end, &snap, fixed)?;
             if cuts.is_empty() && !inline {
                 return Ok(None);
