@@ -46986,6 +46986,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Compact stored sort keys and integer datums** (cand/a364-19, 2026-12-21).
+Sort a 40-bit key and 24-bit row position together in one word. Wider
+keys and longer runs keep the general sort. Equal keys with different
+rows still use PostgreSQL's tie order from the original input. For an
+integer DISTINCT presort, read the tagged column once and charge 4 tape
+bytes for NULL or 12 for a value. Run boundaries and encoding stay intact.
+Plain dist, 200k rows on lane B, count(DISTINCT k) took 0.3414 G user
+instructions, down from 0.4904 G (18.6 took 0.3796). Peak anon + shmem
+fell from 78.4 to 70.3 MiB. See BENCH. Tests caught both a truncated
+41-bit key and an int2 spill charged at its physical width. Plain and
+checked unit tests, query_spill and goldens passed. No change dropped.
+Next are large OFFSET sorts on text and float keys.
+
 **Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
 Compare a presorted bare column directly with the previous value when
 no key normalization applies. For unfiltered DISTINCT calls on the same
