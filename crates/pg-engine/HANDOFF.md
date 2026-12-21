@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Packed B-tree appends and inline insert entries (cand/a367-11, 2026-12-21)
+
+A live single-TID append of the same encoded width keeps a plain leaf
+packed. Splits on append copy each span directly and charge the tuple
+sizes already computed for the split. The image test compares against
+expanding the leaves before every insert. One B-tree entry fits inline
+in a buffered row, and insertion consumes entries without a second list.
+Plain dist OLTP saved 4.6% of instructions, 3.8% of cycles and 8.9% wall.
+Analytic saved 1.6% of instructions. Pgbench init wall rose 9.4% in the
+pair but fell 0.8% across ten isolated runs per arm, mixed by order.
+No init win claimed. Mean peak RSS fell 0.2–1.2% across loads.
+Instruction gaps to 18.6 remain 0.25 G OLTP, 0.21 G init and 0.10 G
+analytic. Next examine row sizing and compression checks on short rows.
+
 ## Indexed loads and integer projections (cand/a367-10, 2026-12-21)
 
 The B-tree model borrows the key values already formed for index checks.
