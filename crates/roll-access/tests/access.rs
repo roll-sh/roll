@@ -323,6 +323,8 @@ impl Daemon {
         resolvers.by_kind.insert("endpoint", Arc::new(Endpoints));
         // roll code's answer for a bot's turn: bot_rev reads acme/web, nothing else.
         resolvers.turn_reach_fn("code", |bot: &str, _grant: &str, repo: &str, _| bot == "bot_rev" && repo == "acme/web");
+        // roll code's answer for a turn's crossing: bot_shut works in no org (its `personal_bots` is off).
+        resolvers.turn_space = Some(Arc::new(|bot: &str, _grant: &str, namespace: &str| !(bot == "bot_shut" && namespace.starts_with("org_"))));
         resolvers.by_kind.insert("default-branch", Arc::new(DefaultBranch));
         resolvers.by_kind.insert("postgres-project", Arc::new(PostgresProjects));
         resolvers.workspace = Some(Arc::new(WorkspaceResolver(workspace.clone())));
@@ -7067,6 +7069,51 @@ async fn a_turns_lent_repo_is_the_bots_now_and_its_askers() {
     assert_eq!(plan(turn(Some(reads.id.clone())).await, "acme/web").await, StatusCode::OK);
     let (no_code, _) = d.access.store.create(&roll_access::store::NewGrant { name: "apps only".into(), rules: apps.clone(), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
     assert_eq!(plan(turn(Some(no_code.id.clone())).await, "acme/web").await, StatusCode::FORBIDDEN, "the token that asked reads no code");
+    // The token that asked, as the gate takes it now: suspended, the turn's lend is refused.
+    let within = turn(Some(reads.id.clone())).await;
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{}/suspend", reads.id), None).await.0, StatusCode::OK);
+    assert_eq!(plan(within, "acme/web").await, StatusCode::FORBIDDEN, "the token that asked is suspended");
+    // The guardrails hold a lent repo as any other: a `never` on it refuses it, whatever roll code says.
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/web" }], "actions": ["read"] }] }))).await.0, StatusCode::OK);
+    let (s, refused) = tool_call(&d, &turn(None).await, Method::POST, "/v1/apps/plan", Some(json!({ "repo": "acme/web" })), &[]).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{refused}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [] }))).await.0, StatusCode::OK);
+    // A Git URL its caller chose is data going out, whatever the route's action: held once the turn
+    // read outside text and something private; a roll repo isn't.
+    let (g, t) = d.access.mint_turn(roll_access::store::NewGrant { name: "bot @rev · btn_g".into(), rules: apps.clone(), ..Default::default() }, until, Some("usr_ana"), "bot_rev", None, None).await.unwrap();
+    d.access.mark(&g.id, roll_access::flow::Mark::Untrusted, "apps_plan, text by the code's authors").await;
+    d.access.mark(&g.id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query, the shop's rows").await;
+    let (s, held) = tool_call(&d, &t, Method::POST, "/v1/apps/plan", Some(json!({ "git": "https://example.com/acme/app.git" })), &[]).await;
+    assert_eq!((s, held["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{held}");
+    assert!(held["flow"].as_str().is_some_and(|f| f.contains("fetches a URL its caller chose")), "the flow guard holds it: {held}");
+    assert_eq!(plan(t, "acme/web").await, StatusCode::OK, "a roll repo sends nothing out");
+    // A crossing into a space whose rules keep the bot out is refused at the gate, whoever approves.
+    let ana = roll_workspace::Actor { id: "usr_ana".into(), user: Some("usr_ana".into()), ..Default::default() };
+    d.workspace.create_org(&ana, Some("usr_ana"), "initech", None).unwrap();
+    let ws = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).unwrap();
+    let (_, shut) = d.access.mint_turn(roll_access::store::NewGrant { name: "bot @shut · btn_s".into(), rules: ws, ..Default::default() }, until, Some("usr_ana"), "bot_shut", Some("usr_ana"), None).await.unwrap();
+    let (s, out) = tool_call(&d, &shut, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "site", "org": "initech" })), &[]).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_space")), "{out}");
+}
+
+/// docs/code/bots.md §5.14: a service made from the bot's repo, its production deploy approved by
+/// its person, runs when sent again: decided again as the gate decides it, the repo is still roll
+/// code's answer for the bot.
+#[tokio::test]
+async fn an_approved_service_from_the_bots_repo_runs() {
+    let d = Daemon::new(200);
+    d.people.add("usr_ana", "ana");
+    d.people.set_admin("usr_ana", true);
+    let rules = serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "ask" } }])).unwrap();
+    let new = roll_access::store::NewGrant { name: "bot @rev · btn_d".into(), rules, ..Default::default() };
+    let (_, t) = d.access.mint_turn(new, code_sql::now_ms() + 60_000, Some("usr_ana"), "bot_rev", None, None).await.unwrap();
+    let body = json!({ "name": "shop", "source": { "kind": "repo", "repo": "acme/web" } });
+    let (s, pending) = tool_call(&d, &t, Method::POST, "/v1/apps/services", Some(body.clone()), &[]).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "its production deploy asks: {pending}");
+    let apr = pending["approval"].as_str().unwrap().to_string();
+    d.access.decide(&apr, true, "usr_ana", None, None).unwrap();
+    let (s, made) = tool_call(&d, &t, Method::POST, "/v1/apps/services", Some(body), &[("x-roll-approval", &apr)]).await;
+    assert!(s.is_success(), "made on her yes: {s} {made}");
 }
 
 /// docs/code/bots.md §5.12 with a bot's turn's grant, which the flow guard holds at every change

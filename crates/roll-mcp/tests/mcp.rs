@@ -1033,7 +1033,6 @@ async fn a_plan_of_code_is_text_from_outside() {
     assert_eq!(out["isError"], false, "{out}");
     let taint = d.access.store.get(&g.id).unwrap().taint;
     assert!(taint.untrusted.is_some_and(|(_, what)| what.starts_with("apps_plan")), "the plan's text narrows it");
-    assert!(roll_mcp::tools::fetches_url("apps_import", &json!({ "git": "https://example.com/a.git" })) && !roll_mcp::tools::fetches_url("apps_plan", &json!({ "repo": "acme/web" })), "a caller's URL is data going out");
 }
 
 /// A 2026-07-28 request to `/v1/mcp` declaring `caps`, with its headers (and `extra` ones).

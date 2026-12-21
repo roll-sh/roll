@@ -29,6 +29,10 @@ describe("an admin's owner", () => {
     act(() => chooseOwner("bea"));
     await waitFor(() => expect(result.current.conn.client?.owner).toBe("bea"));
     await waitFor(() => expect(result.current.shown?.owner).toBe("bea"));
+    // Kept in memory only, and gone when the credential changes.
+    expect(Object.keys(localStorage).filter((k) => k.startsWith("roll:agents:owner"))).toEqual([]);
+    act(() => notifyTokenChanged());
+    await waitFor(() => expect(result.current.conn.need).toBe("pick"));
   });
 
   it("is their own for a signed-in admin, and a pick is that account's alone", async () => {

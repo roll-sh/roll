@@ -468,7 +468,10 @@ impl Access {
                 (outcome, action, rule) = (copied, Action::Reveal, r);
             }
             let session_of = held.user.as_deref().filter(|_| session);
-            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, session_of, Some(&guard), None).await
+            // A bot's turn's grant: what it lends of roll code is the product's answer for the bot,
+            // as on the request's first decision (an approved repo-backed service decided again).
+            let turn = held.named.as_ref().and_then(|(g, _)| g.created_by.strip_prefix(crate::turns::CREATED_BY).filter(|_| crate::turns::is_turn(&g.created_by)).map(|b| (b.to_string(), g.id.clone())));
+            if let Some(l) = crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &scope, held.person, session_of, Some(&guard), turn.as_ref().map(|(b, g)| (b.as_str(), g.as_str()))).await
                 && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
             {
                 (outcome, action, rule) = (l.outcome, l.action, l.rule);

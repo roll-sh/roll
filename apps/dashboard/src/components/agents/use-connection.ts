@@ -13,6 +13,10 @@ const picked = (who: string) => `${PICKED}:${who}`;
 /** Who picks here: the signed-in account's handle, read as the owner is resolved; null when the
  *  dashboard can't tell who it is (an operator's pasted token, an open server). */
 let identity: string | null = null;
+/** An unidentified viewer's pick: in memory only, gone when the credential changes, never left in
+ *  the browser for whoever opens it next. */
+let anonymousPick: string | null = null;
+const pickOf = (who: string | null) => (who ? localStorage.getItem(picked(who)) : anonymousPick);
 
 /**
  * The demo's in-memory owner, shared by its client and its services (loaded only when asked for).
@@ -53,7 +57,7 @@ async function resolveOwner(): Promise<Resolved> {
   if (!owners.length) return { need: "owner", admin };
   identity = await signedInHandle().catch(() => null);
   const known = (name: string | null) => (name && owners.some((o) => o.name === name) ? name : null);
-  const owner = known(localStorage.getItem(picked(identity ?? "anonymous"))) ?? known(identity);
+  const owner = known(pickOf(identity)) ?? known(identity);
   return owner ? { owner, admin } : { need: "pick", admin };
 }
 
@@ -63,9 +67,10 @@ let resolving: { key: string; p: Promise<Resolved> } | null = null;
 subscribeToken(() => {
   resolving = null;
   identity = null;
+  anonymousPick = null;
 });
 function resolved(): Promise<Resolved> {
-  const key = `${getToken() ?? ""}|${localStorage.getItem(picked(identity ?? "anonymous")) ?? ""}`;
+  const key = `${getToken() ?? ""}|${pickOf(identity) ?? ""}`;
   if (resolving?.key !== key) {
     const p = resolveOwner();
     resolving = { key, p };
@@ -87,7 +92,8 @@ const CHOSEN = "roll:agents:owner-chosen";
 
 /** Show `owner` from now on (an admin's pick, a new owner): the agents and the header follow. */
 export function chooseOwner(owner: string) {
-  localStorage.setItem(picked(identity ?? "anonymous"), owner);
+  if (identity) localStorage.setItem(picked(identity), owner);
+  else anonymousPick = owner;
   resolving = null;
   window.dispatchEvent(new Event(CHOSEN));
 }

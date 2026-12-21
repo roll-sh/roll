@@ -1646,9 +1646,13 @@ import of it, even behind a route any grant may call) is roll code's answer for 
 request (roll-access's `Resolvers::turn_reach`, `Code::turn_reads_repo`: its access now, within its
 person and asker, an org's `personal_bots`), never a list kept on the grant; and the token that
 asked the turn must reach the repo too (2026-12-20: "this token can't read code ada/shop" refused
-every service a bot made from its own repo). A new project in an org is in that org's space: from a
-turn in any other, the person's card. `apps_plan` and `apps_import` answer what the code's authors
-wrote (outside text), and one naming a Git URL is data going out. A turn's grant never gets a URL
+every service a bot made from its own repo); an approved request is decided again the same way. A
+new project in an org is in that org's space: from a turn in any other, the person's card. Whether
+the bot may work in a space at all (an org's `personal_bots`, an owner's `personal_work`) is decided
+at the gate at every crossing (`Resolvers::turn_space`, `Code::turn_may_work_in`), whoever approved
+it and wherever; a failure to look holds the request. `apps_plan` and `apps_import` answer what the
+code's authors wrote (outside text), and one naming a Git URL is data going out (its catalogue row's
+`fetches`). A turn's grant never gets a URL
 elicitation for an approval, whatever its CLI declares (roll-mcp): it gets `approval_pending`, and
 its person answers the card in the chat. In an org's repo, a person's masked bot pushes to
 `bot/<its id>/…`, never a branch with its handle.

@@ -492,6 +492,10 @@ pub struct Resolvers {
     /// (its own access within its person and asker, read on every request). A turn's grant holds no
     /// rule for such a product: what it lends there (the repo a service builds from) is this.
     pub turn_reach: HashMap<&'static str, TurnReachFn>,
+    /// Whether a bot's turn (the bot's id and its grant) may work in space `namespace` (a person's
+    /// `usr_…`, an org's `org_…`) at all: the org's `personal_bots`, the owner's `personal_work`,
+    /// as roll code decides them now. Asked at every crossing, approved or not.
+    pub turn_space: Option<TurnSpaceFn>,
 }
 
 /// An answer for `kind` that may need another node ([`Resolvers::checks`]).
@@ -500,6 +504,8 @@ pub type CheckFn = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Opt
 /// Whether person `p` may `action` resource `id` themselves, as its product decides it
 /// ([`Resolvers::person_reach`]). Blocking; never cached.
 pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool + Send + Sync>;
+/// Whether bot `bot`'s turn (its grant `grant`) may work in space `namespace` ([`Resolvers::turn_space`]).
+pub type TurnSpaceFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 /// Whether bot `bot`'s turn (its grant `grant`) may `action` resource `id` now ([`Resolvers::turn_reach`]).
 pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Sync>;
 

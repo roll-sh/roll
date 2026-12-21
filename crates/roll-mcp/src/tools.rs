@@ -2272,13 +2272,6 @@ const PKG_OWNER: P = req("owner", "The package's owner: a person's handle or an 
 const PKG_NAME: P = req("name", "The package's name after its owner (`shop/web` for acme/shop/web); slashes are fine");
 const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 
-/// A call that fetches a URL its caller chose (a public Git repository a plan or an import reads):
-/// what's in the URL reaches whoever serves it, so the flow guard weighs it as data going out
-/// (`egress`), as it does any tool that reaches outside roll. A call naming a roll repo doesn't.
-pub fn fetches_url(name: &str, args: &Value) -> bool {
-    matches!(name, "apps_plan" | "apps_import") && args.get("git").is_some_and(|g| !g.is_null())
-}
-
 /// Read-only tools whose answer is what customers stored or what their code and visitors wrote
 /// (rows, values, objects, documents, messages and payloads, logs and error samples, pages, mail and
 /// pictures of pages, visitors and what they sent or searched, source): a metadata-only connection

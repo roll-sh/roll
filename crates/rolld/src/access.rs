@@ -122,6 +122,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // from it): what roll code lets the bot read now, never a list on the grant.
         let c = code.clone();
         r.turn_reach_fn("code", move |bot, grant, repo, action| action == roll_auth::scope::Action::Read && c.turn_reads_repo(bot, grant, repo));
+        // Whether a bot's turn may cross into a space at all (an org's `personal_bots`): roll code's.
+        let c = code.clone();
+        r.turn_space = Some(Arc::new(move |bot: &str, grant: &str, namespace: &str| c.turn_may_work_in(bot, grant, namespace)));
     }
     // The flow guard's (roll_access::flow): a write to a bucket anyone outside its own storage
     // account reads sends data out, and so does a policy that would let them. Only the

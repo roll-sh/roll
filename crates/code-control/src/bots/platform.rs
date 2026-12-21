@@ -248,6 +248,19 @@ impl Code {
         let (Ok(Some(b)), Ok(r)) = (super::bot_by_id(self.db.sql(), &bot), self.find_repo(owner, name)) else { return false };
         self.bot_caller_with(b, Some(turn), None).is_ok_and(|me| me.permission_on(&r).is_some())
     }
+
+    /// Whether the bot of turn grant `grant` may work in space `namespace` at all (`place::may_work_in`:
+    /// an org's `personal_bots`, its owner's `personal_work`), read now: the gate asks it at every
+    /// crossing, so a yes from anywhere (the chat's card, the approvals page) never takes a bot
+    /// where its space's rules keep it out.
+    pub fn turn_may_work_in(&self, bot_id: &str, grant: &str, namespace: &str) -> bool {
+        let Some((_, _, bot, _)) = turn_of(self, grant) else { return false };
+        if bot != bot_id {
+            return false;
+        }
+        let (Some(p), Ok(Some(b))) = (self.platform.get(), super::bot_by_id(self.db.sql(), &bot)) else { return false };
+        p.owner_of_namespace(namespace).is_some_and(|owner| super::place::may_work_in(self, &b, &owner).is_ok())
+    }
 }
 
 /// What a turn's platform will be, decided before its prompt is written: the person it acts as,

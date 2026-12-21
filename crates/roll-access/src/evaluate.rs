@@ -1388,21 +1388,32 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut asked_allows = true;
     if crate::turns::is_turn(&ctx.grant.created_by) && (!matches!(row.target, Tgt::AnyGrant) || row.lends.is_some()) {
         let (a, g) = (access.clone(), ctx.grant.id.clone());
-        match blocking(move || a.store.asked_within(&g)).await {
+        // That grant as the gate would take it now (decide.rs's checks): honoured (not revoked,
+        // expired, suspended…), its lineage still covering it, and its effective rules.
+        let policy = access.policy_now();
+        let asking = blocking(move || {
+            let Some(asked) = a.store.asked_within(&g)? else { return Ok(None) };
+            let now = code_sql::now_ms();
+            let lineage = a.store.lineage_holds_with(&asked, now, None)?;
+            let honoured = matches!(a.standing(&asked, now), crate::Standing::Honoured) && lineage;
+            Ok(Some(honoured.then(|| (asked.effective(now, |r| policy.asks_again(r)).0, asked.user.is_some()))))
+        })
+        .await;
+        match asking {
             Ok(None) => {}
-            Ok(Some(asked)) if !asked.live(code_sql::now_ms()) => {
+            Ok(Some(None)) => {
                 ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
-                return deny(StatusCode::FORBIDDEN, "insufficient_scope", "the token that asked this bot's turn has ended: ask again with a token that works".into(), json!({}));
+                return deny(StatusCode::FORBIDDEN, "insufficient_scope", "the token that asked this bot's turn has ended or isn't honoured now: ask again with a token that works".into(), json!({}));
             }
-            Ok(Some(asked)) => {
+            Ok(Some(Some((rules, asked_person)))) => {
                 if !matches!(row.target, Tgt::AnyGrant) {
-                    let (o, a, _) = weakest(&needs, &asked.rules, &target);
+                    let (o, a, _) = weakest(&needs, &rules, &target);
                     asked_allows = o == Outcome::Allow;
                     if rank(o) < rank(outcome) {
                         (outcome, action) = (o, a);
                     }
                 }
-                if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &asked.rules, asked.user.is_some(), None, None, None).await {
+                if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &rules, asked_person, None, None, None).await {
                     asked_allows &= l.outcome == Outcome::Allow;
                     if rank(l.outcome) < rank(outcome) {
                         (outcome, action) = (l.outcome, l.action);
@@ -1425,15 +1436,34 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // A bot's turn works in its space (docs/code/bots.md §4.5, §5.14): a change it'd make in another
     // asks its person (roll code shows the card as the placement card); reading isn't limited here.
+    // Asked for an ask too, so its card is the placement card and the space's own rules decide
+    // first; a failure to look holds the request, never lets it through as "no crossing".
     let mut crossing: Option<String> = None;
-    if outcome == Outcome::Allow && crate::turns::is_turn(&ctx.grant.created_by) && !matches!(action, Action::Read | Action::Scan) {
+    if matches!(outcome, Outcome::Allow | Outcome::Ask) && crate::turns::is_turn(&ctx.grant.created_by) && !matches!(action, Action::Read | Action::Scan) {
         let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
         let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
         // A new project in an org it names is that org's, not its person's own.
         let org = own_create.then(|| json_body.as_ref().and_then(|b| b["org"].as_str()).map(str::to_string)).flatten();
-        crossing = blocking(move || Ok(a.turn_crossing(&g, &t, user.as_deref(), own_create, org.as_deref()))).await.ok().flatten();
-        if crossing.is_some() {
-            outcome = Outcome::Ask;
+        match blocking(move || a.turn_crossing(&g, &t, user.as_deref(), own_create, org.as_deref())).await {
+            Ok(Some(dest)) => {
+                // Whether the bot may work there at all (an org's `personal_bots`, an owner's
+                // `personal_work`), as roll code says now: decided here, wherever its approval
+                // came from (the chat's card, the approvals page).
+                let bot = ctx.grant.created_by.strip_prefix(crate::turns::CREATED_BY).unwrap_or_default().to_string();
+                let (a, g, d) = (access.clone(), ctx.grant.id.clone(), dest.clone());
+                let may = match a.resolvers.turn_space.clone() {
+                    Some(f) => tokio::task::spawn_blocking(move || f(&bot, &g, &d)).await.unwrap_or(false),
+                    None => true,
+                };
+                if !may {
+                    ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::FORBIDDEN);
+                    return deny(StatusCode::FORBIDDEN, "not_its_space", format!("this bot doesn't work in that space ({dest}): its owner's or the org's settings keep it out"), json!({}));
+                }
+                crossing = Some(dest);
+                outcome = Outcome::Ask;
+            }
+            Ok(None) => {}
+            Err(_) => outcome = Outcome::Ask,
         }
     }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
@@ -2307,9 +2337,14 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
             None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
             // A bot's turn: what the product says the bot may do now (its access, its person's and
             // asker's rights, read on every request), never a list kept on its grant.
-            Some((product, _)) if let (Some((bot, grant)), Some(f)) = (turn, access.resolvers.turn_reach.get(product).cloned()) => {
-                let (bot, grant, id, action) = (bot.to_string(), grant.to_string(), l.r#ref.clone(), l.action);
-                let may = tokio::task::spawn_blocking(move || f(&bot, &grant, &id, action)).await.unwrap_or(false);
+            Some((product, rkind)) if let (Some((bot, grant)), Some(f)) = (turn, access.resolvers.turn_reach.get(product).cloned()) => {
+                let (a, bot, grant, id, action) = (access.clone(), bot.to_string(), grant.to_string(), l.r#ref.clone(), l.action);
+                let found = tokio::task::spawn_blocking(move || (f(&bot, &grant, &id, action), a.resource_as(person, product, rkind, &id))).await;
+                let Ok((may, res)) = found else { return Some(Lending { outcome: Outcome::Deny, product, action: l.action, id: l.r#ref, all, folder: None, key: None, grants: Vec::new(), reads: Vec::new(), rule: None }) };
+                // The guardrails hold it as they hold any lent resource (an agents-only `never`).
+                if let Some(g) = guard {
+                    g.check(&Target::One(res), l.action);
+                }
                 ((if may { Outcome::Allow } else { Outcome::Deny }, product, l.action, l.r#ref.clone()), None)
             }
             Some((product, _)) if let Some(user) = session_of.filter(|_| !roll_auth::roles::MEMBER_PRODUCTS.contains(&product)) => {
@@ -2757,6 +2792,13 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
         && let Some(place) = lands_public(access, lands, params, body).await
     {
         return Some(roll_auth::mcp::lands_public_call(&m.tool, &place));
+    }
+    // A URL its caller chose that the route fetches (a plan's public Git repository): what's in it
+    // reaches whoever serves it, whatever the route's action.
+    if let Some(field) = row.fetches
+        && body.and_then(|b| b.get(field)).is_some_and(|v| !v.is_null())
+    {
+        return Some(format!("{}, which fetches a URL its caller chose{on}", m.tool));
     }
     // The request that sends, not a lookup the tool makes first (a fronted tool resolving a name):
     // its approval is for what goes out, and the card shows that.
