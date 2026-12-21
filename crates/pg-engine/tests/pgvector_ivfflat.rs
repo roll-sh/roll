@@ -254,6 +254,7 @@ fn truncate_reindex_and_rollback_body() {
     assert_eq!(knn(&mut s, "t", "<->", &q, 1000, true).len(), 600);
     // REINDEX builds it again over the rows.
     exec(&mut s, "REINDEX INDEX t_v");
+    pg_engine::ext::index_am::evict(s.state.db.instance, &[]);
     assert_eq!(knn(&mut s, "t", "<->", &q, 1000, true).len(), 600);
     assert_exact(&mut s, "t", "<->", &q, 600);
     // A committed TRUNCATE empties it; later rows go in.
