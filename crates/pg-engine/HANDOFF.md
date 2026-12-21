@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Keeping generated loads out of compaction (cand/a367-5, 2026-12-21)
+
+A plain, eligible INSERT SELECT estimated at 10,000 rows or more can open its
+sink on the first row. Other sources retain the old threshold. At commit,
+split fresh buffered writes around disjoint runs while below the merge fan.
+This avoids rewriting a large heap between two small tables or alongside its
+own index. Flush samples fell from 45 to 0 for pgbench and 72 to 0 for OLTP.
+Keeping every block cached raised peak RSS by 5 MiB at init and 10 MiB overall.
+After a measured reload, unindexed ANALYZE and primary builds on modelled heaps
+now reuse warm blocks and leave cold ones to queries. Both orders peaked lower.
+Plain dist instructions fell 11% for pgbench, 12% for OLTP and 0.7% for analytic.
+BENCH has the timing outlier and the comparison with 18.6. Next investigate
+heap placement, expression evaluation and btree inserts during generation.
+
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
 
 Analytic load spent CPU formatting each digest byte separately and evaluating
