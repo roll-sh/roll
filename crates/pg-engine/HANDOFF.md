@@ -47000,6 +47000,19 @@ from 0.8426 to 0.5104 G (18.6 took 0.8677 and 0.5969). Unbounded integer
 sort rose 1.71% in instructions with cycles and wall time slightly lower.
 No change dropped. Next are top-N and the index range scan.
 
+**Single-column aggregates over index ranges** (cand/a364-22, 2026-12-21).
+A lone built-in aggregate over a plain column can consume each_picked's
+ordered values through a temporary projection. Keep the scan's fetch and
+prune accounting. Missing columns use projected_row for ADD COLUMN defaults.
+For entry prefix comparisons read the key and value length alone.
+Plain dist, lane B, sum(x) over 49,001 rows fell from 0.1326 to 0.0881 G
+user instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, plain and checked unit and parallel_scan tests and all plain
+goldens passed. Skipping missing defaults failed the new regression.
+No change dropped. Next try reducing dense key matching, borrowing the
+batch in each_picked and decoding one datum directly. Keep matching each
+visible entry to its row, including when updates leave gaps or ties.
+
 **Compact stored sort keys and integer datums** (cand/a364-19, 2026-12-21).
 Sort a 40-bit key and 24-bit row position together in one word. Wider
 keys and longer runs keep the general sort. Equal keys with different
