@@ -830,6 +830,18 @@ fn dense_fetches_match_a_scan_inner() {
     // Install these out of order. The sum must follow the index order.
     s.query("UPDATE acc SET f = 1 WHERE aid = 5004; UPDATE acc SET f = 1e30 WHERE aid = 5002; UPDATE acc SET f = -1e30 WHERE aid = 5003").unwrap();
     assert_eq!(out(&mut s, "SELECT sum(f) FROM acc WHERE aid BETWEEN 5001 AND 5004"), ["[Float8(1.0)]"]);
+    // A run of equal keys crosses a batch boundary. Its TIDs run
+    // in a different order after the indexed update. The sum sees it.
+    s.query(
+        "CREATE TABLE ties(id int PRIMARY KEY, k int, x float8); \
+         INSERT INTO ties SELECT i, CASE WHEN i = 127 THEN -1 WHEN i BETWEEN 128 AND 129 THEN 127 ELSE i END, \
+             CASE i WHEN 127 THEN 1 WHEN 128 THEN 1e30 WHEN 129 THEN -1e30 ELSE 0 END \
+             FROM generate_series(1,300) i; \
+         CREATE INDEX ties_k ON ties(k); UPDATE ties SET k=127 WHERE id=127; ANALYZE ties",
+    ).unwrap();
+    let tied = "SELECT sum(x) FROM ties WHERE k BETWEEN 1 AND 300";
+    assert!(out(&mut s, &format!("EXPLAIN (COSTS OFF) {tied}")).join(" ").contains("Index Scan using ties_k "));
+    assert_eq!(out(&mut s, tied), ["[Float8(1.0)]"], "ties across batches");
     // A prepared statement executed again after the table's values may be compressed
     // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
     // block, are put back, not sent as stored.
