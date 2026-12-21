@@ -704,6 +704,64 @@ fn generated_load_index_callback_checks_unique_keys() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM r"), ["[Int8(0)]"]);
 }
 
+/// Check that safe defaults, casts, IN comparisons and AFTER events can
+/// still use the sink. Both triggers must see even the last buffered row.
+#[test]
+fn generated_load_safe_after_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE audit(n int);
+        CREATE TABLE t(id serial PRIMARY KEY, ts timestamptz DEFAULT now(), v int CHECK (v % 3 IN (0,1,2)));
+        CREATE FUNCTION last_row() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO audit SELECT max(id) FROM t; RETURN NULL; END $$;
+        CREATE TRIGGER first AFTER INSERT ON t FOR EACH ROW WHEN (NEW.v = 1) EXECUTE FUNCTION last_row();
+        CREATE FUNCTION batch() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO audit SELECT count(*) FROM added; RETURN NULL; END $$;
+        CREATE TRIGGER batch AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION batch()");
+    let data: String = (1..=3000).map(|i| format!("{i}\n")).collect();
+    let sunk = pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed);
+    s.query_copy("COPY t(v) FROM STDIN", data.as_bytes()).unwrap();
+    assert!(pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed) > sunk, "COPY runs from the sink");
+    assert_eq!(rows(&mut s, "SELECT count(DISTINCT ts), count(*) FROM t WHERE id = v"), ["[Int8(1), Int8(3000)]"]);
+    assert_eq!(rows(&mut s, "SELECT n FROM audit"), ["[Int4(3000)]", "[Int4(3000)]"]);
+    run(&mut s, "TRUNCATE t, audit;
+        ALTER TABLE t ADD COLUMN u uuid;
+        ALTER TABLE t ADD COLUMN j jsonb");
+    let sunk = pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed);
+    run(&mut s, "INSERT INTO t(v, ts, u, j) SELECT i, current_timestamp::text::timestamptz,
+        md5(i::text)::uuid, i::text::jsonb FROM generate_series(1,10000) i");
+    assert!(pg_engine::txn::SINK_RUNS.load(Ordering::Relaxed) > sunk, "INSERT runs from the sink");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE id = v + 3000 AND u = md5(v::text)::uuid AND j = v::text::jsonb"), ["[Int8(10000)]"]);
+    assert_eq!(rows(&mut s, "SELECT n FROM audit ORDER BY 1"), ["[Int4(10000)]", "[Int4(13000)]"]);
+}
+
+/// LANGUAGE internal can expose a built-in under another built-in's
+/// name. Both of these aliases invoke a writer while evaluating a CHECK.
+#[test]
+fn generated_load_internal_alias() {
+    for setup in [
+        "CREATE DOMAIN dpos AS int CHECK (w(VALUE) > 0);
+         CREATE FUNCTION md5(text, text) RETURNS boolean LANGUAGE internal STABLE PARALLEL SAFE AS 'pg_input_is_valid';
+         CREATE TABLE t(i int CHECK (md5(i::text, 'dpos')))",
+        "CREATE FUNCTION md5(text, boolean, boolean, text) RETURNS xml LANGUAGE internal STABLE PARALLEL SAFE AS 'query_to_xml';
+         CREATE TABLE t(i int CHECK (md5('SELECT ins(' || i || ')', false, false, '') IS NOT NULL))",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE audit(k int PRIMARY KEY);
+            CREATE FUNCTION ins(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+                BEGIN INSERT INTO audit VALUES (CASE WHEN x IN (5000,6000,9998) THEN -1 ELSE x END); RETURN 1; END $$;
+            CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql STABLE AS 'SELECT ins(x)'");
+        run(&mut s, setup);
+        let err = s.query("INSERT INTO t SELECT g FROM generate_series(1,10000) g").unwrap_err();
+        assert_eq!(err.code, "23505", "{setup}");
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM audit"), ["[Int8(0)]"]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), ["[Int8(0)]"]);
+    }
+}
+
 /// A SQL wrapper's STABLE declaration says nothing about the volatile
 /// helper it calls. Duplicate keys must abort both tables' writes.
 #[test]
