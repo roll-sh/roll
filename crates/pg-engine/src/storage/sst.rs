@@ -578,6 +578,8 @@ pub struct SstWriter {
     deletes: u64,
     /// One index's entries (`index_run`): not hashed, and no filter made.
     index_run: bool,
+    /// Fresh row ids in order. A filter cannot reject a row within the file.
+    dense_heap: bool,
     /// Compress its blocks with a zstd dictionary of about `.0` bytes trained from its first
     /// `.1` bytes of blocks (`set_dict`): the blocks before it are held back (`held`: body,
     /// last key, entries) until it is made.
@@ -758,6 +760,14 @@ impl SstWriter {
         self.index_run = true;
     }
 
+    /// CREATE TABLE AS writes consecutive hidden row ids, one version
+    /// each. The file bounds already exclude every absent row id. As for
+    /// an index run, an empty filter passes every key (even across gaps).
+    pub(crate) fn dense_heap_run(&mut self) {
+        debug_assert!(self.entries == 0 && !self.index_run && self.bloom.is_none());
+        self.dense_heap = true;
+    }
+
     /// Size the bloom filter for about `n` user keys now (a big ingested commit's: 8 bytes
     /// a key less to hold until the end).
     pub fn expect_keys(&mut self, n: usize) {
@@ -814,6 +824,7 @@ impl SstWriter {
             tagged: false,
             deletes: 0,
             index_run: false,
+            dense_heap: false,
             dict: (v2 && codec == Codec::Zstd).then_some((DICT_BYTES, DICT_SAMPLE)),
             held: Vec::new(),
             held_bytes: 0,
@@ -846,6 +857,7 @@ impl SstWriter {
                     && self.index.is_empty()
                     && self.zdict.is_none()
                     && !self.index_run
+                    && !self.dense_heap
                     && self.bloom.is_none()
                     && match self.codec {
                         Codec::Zstd => f.ddict.is_some(),
@@ -1159,6 +1171,28 @@ impl SstWriter {
         }
         // (`put2`'s entry: its version the block's, `F_TS`; no derived value.)
         let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        // Consecutive heap row ids often differ only in the last byte.
+        // Then all three entry varints and the key suffix fit in four
+        // bytes. The preceding row already supplied the block's version.
+        if self.dense_heap
+            && !restart
+            && ul == 17
+            && value.len() < 127
+            && self.prev_key[..16] == ukey[..16]
+            && self.prev_key[16] < ukey[16]
+        {
+            self.block.extend_from_slice(&[16, (1 << 2 | F_TS) as u8, value.len() as u8 + 1, ukey[16]]);
+            self.b2.vals.extend_from_slice(value);
+            self.prev_key[16] = ukey[16];
+            self.block_entries += 1;
+            self.entries += 1;
+            // Format 1 counts the version's eight bytes as well.
+            self.raw1 += 4 + 8 + value.len();
+            if self.raw1 >= self.target(false) << self.stretched as u32 {
+                self.finish_block()?;
+            }
+            return Ok(());
+        }
         let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
         debug_assert!(common < ul, "rows in key order, each key once");
         let vl = value.len() + 1;
@@ -1565,7 +1599,7 @@ impl SstWriter {
             // (Index entries are scanned, not read by key: no filter, so no time building one
             // and no memory holding it. An empty filter passes every key, in builds before
             // this one too.)
-            _ if !self.rows || self.index_run => Vec::new(),
+            _ if !self.rows || self.index_run || self.dense_heap => Vec::new(),
             Some((b, _)) => b,
             None if !self.copied.is_empty() => self.copied_bloom()?,
             None => {
@@ -6584,6 +6618,39 @@ mod tests {
             let (a, b) = (write(2 * case as u64 + 1, false), write(2 * case as u64 + 2, true));
             assert!(a == b, "case {case}: index {index}, keys of {len} bytes");
         }
+    }
+
+    /// A CREATE TABLE AS run with consecutive row ids. Across restarts,
+    /// page and id byte boundaries, everything up through the block index
+    /// should be identical to adding the entries one by one.
+    #[test]
+    fn dense_heap_run_matches_rows_without_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |id, dense| {
+            let mut w = SstWriter::create_run(dir.path(), id, true).unwrap();
+            if dense {
+                w.dense_heap_run();
+            }
+            let version = (!5u64).to_be_bytes();
+            for i in 64_000..68_000 {
+                let mut k = crate::storage::keys::index_prefix(16385, 0);
+                crate::storage::keys::encode_index_int(&mut k, i, false);
+                let value = vec![i as u8; (i % 131 + 1) as usize];
+                if dense {
+                    w.add_row(&k, &version, &value).unwrap();
+                } else {
+                    k.extend_from_slice(&version);
+                    w.add(&k, Some(&value)).unwrap();
+                }
+            }
+            let r = SstReader::open(dir.path(), w.finish().unwrap(), BlockCache::new(1 << 20)).unwrap();
+            assert_eq!(r.bloom.is_empty(), dense);
+            assert_eq!(r.meta.entries, 4000);
+            let mut data = std::fs::read(sst_path(dir.path(), id)).unwrap();
+            data.truncate(data.len() - FOOTER2_LEN - r.bloom.len());
+            data
+        };
+        assert!(write(1, false) == write(2, true));
     }
 
     /// `SstWriter::add_row` writes what `add` of the whole key and its value writes.

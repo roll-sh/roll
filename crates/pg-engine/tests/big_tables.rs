@@ -2562,6 +2562,18 @@ fn create_table_as_streams_its_rows() {
         for (row, want) in actual.iter().zip(&expected) {
             assert_eq!(row, want);
         }
+        // A later index probes the new heap by hidden row id. Look up
+        // rows on both sides of key-byte boundaries and across runs.
+        run(&mut s, "CREATE UNIQUE INDEX fast_id ON fast(id);
+            SET enable_seqscan = off;
+            SET enable_bitmapscan = off");
+        let probe = "SELECT a, b, c FROM fast WHERE id = 284";
+        assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {probe}")).join(" ").contains("Index Scan"));
+        for id in [1, 284, 285, 286, 512, 1003, 1501, 2001, 2002] {
+            let lookup = |t| format!("SELECT a, b, c FROM {t} WHERE id = {id}");
+            assert_eq!(rows(&mut s, &lookup("fast")), rows(&mut s, &lookup("slow")));
+        }
+        run(&mut s, "RESET enable_seqscan;\nRESET enable_bitmapscan");
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
@@ -2574,6 +2586,8 @@ fn create_table_as_streams_its_rows() {
     drop(eng);
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+    assert_eq!(rows(&mut s, "SELECT a, b, c FROM fast WHERE id = 2002"), rows(&mut s, "SELECT a, b, c FROM slow WHERE id = 2002"));
     assert_eq!(rows(&mut s, "SELECT id, v FROM copied ORDER BY id"),
                rows(&mut s, "SELECT id, CASE WHEN id = 1200 THEN 'changed' ELSE v END FROM mix ORDER BY id"));
 }
