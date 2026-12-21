@@ -4008,13 +4008,13 @@ impl AggNode {
             // (A row's turn: its key, its group found or made or the row spilled, the
             // aggregates fed. `$row` with the keys `$exprs`, their kernels and the aggregates
             // `$aggs` over rows of its shape; `$cols`: the columns it holds, when not all.)
-            // Only a projected lookup run can supply a borrowed grouping
-            // column. The scan, partial and spill loops build their own key.
             macro_rules! turn {
-                ($row:expr, $exprs:expr, $kernels:expr, $aggs:expr, $cols:expr, $direct:expr) => {{
+                ($row:expr, $exprs:expr, $kernels:expr, $aggs:expr, $cols:expr) => {{
                     ctx.check()?;
-                    let key: &[Value] = if let Some(i) = $direct
-                        && let Some(v) = ($row).get(i)
+                    // A plain column is already the whole key. Borrow it
+                    // for lookup and copy it only when inserting a group.
+                    let key: &[Value] = if let [crate::sql::expr::Expr::Col(i, _)] = ($exprs).as_slice()
+                        && let Some(v) = ($row).get(*i)
                     {
                         std::slice::from_ref(v)
                     } else {
@@ -4128,13 +4128,9 @@ impl AggNode {
                             None => break,
                         }
                     };
-                    turn!(row, &n.groups, &n.kernels, &n.aggs, Some(&n.cols[..]), None::<usize>);
+                    turn!(row, &n.groups, &n.kernels, &n.aggs, Some(&n.cols[..]));
                 }
             } else if !parts && batch.is_none() && self.lookup_runs() {
-                let direct = match &self.groups[..] {
-                    [crate::sql::expr::Expr::Col(i, _)] => Some(*i),
-                    _ => None,
-                };
                 while let Some(mut row) = input.next(ctx)? {
                     let mut tail = input.projected_tail();
                     let mut first = true;
@@ -4144,7 +4140,7 @@ impl AggNode {
                         Some(t) => t.advance(&mut row, ctx)?,
                         None => false,
                     } {
-                        turn!(&row, &self.groups, key_kernels, &self.aggs, None, direct);
+                        turn!(&row, &self.groups, key_kernels, &self.aggs, None);
                     }
                 }
             } else {
@@ -4225,7 +4221,7 @@ impl AggNode {
                         },
                     },
                 };
-                turn!(&row, &self.groups, key_kernels, &self.aggs, None, None::<usize>);
+                turn!(&row, &self.groups, key_kernels, &self.aggs, None);
             }
             }
             for (i, n) in std::mem::take(&mut counts).into_iter().enumerate() {

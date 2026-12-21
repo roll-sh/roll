@@ -4045,8 +4045,8 @@ impl Ddl<'_, '_> {
         }
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
-        let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
-        crate::exec::dml::truncate(&Arc::new(old.clone()), self.ctx)?;
+        let rekey = crate::exec::sizing::needs_rekey(old, &self.ctx.sess.db);
+        crate::exec::dml::truncate_rows(old, self.ctx)?;
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
@@ -4055,7 +4055,7 @@ impl Ddl<'_, '_> {
         b.cat = Arc::new(cat2);
         let nt = Arc::new(new.clone());
         let bixs = b.bound_indexes(&nt)?;
-        let mut written = saved.needs_rekey().then(|| Vec::with_capacity(rows.len()));
+        let mut written = rekey.then(|| Vec::with_capacity(rows.len()));
         // A NOT VALID not-null isn't checked by a rewrite.
         let invalid_nn: Vec<usize> = new
             .constraints
@@ -4069,7 +4069,7 @@ impl Ddl<'_, '_> {
         // (With new row ids every key written is new, a row's and its entries': through the
         // sink, `with_bulk_sink`.)
         let entries = self.rewrite_rows(new, &mut rows, &f, &bixs, &invalid_nn, written.as_mut())?;
-        crate::exec::sizing::reattach(new, saved, written.as_deref().unwrap_or_default(), &self.ctx.sess.db);
+        crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
         let keep = fresh && new.has_rowid();
