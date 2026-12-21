@@ -4223,9 +4223,6 @@ pub struct InsertNode {
     /// A multi-insert COPY on the general path: its rows not counted yet, per table
     /// (`pgstat::count_stored`, `flush_plain_counts`).
     held_counts: std::cell::RefCell<Vec<(u32, i64)>>,
-    /// A plain INSERT … SELECT copying a table's stored rows (`StoredInsert`), once decided;
-    /// Some(None): not this one.
-    stored: Option<Option<StoredInsert>>,
     /// A plain COPY's `StoredInsert` for its stored rows (`CopyRow::Stored`), once decided;
     /// Some(None): not this one.
     copy_stored: Option<Option<StoredInsert>>,
@@ -4810,7 +4807,6 @@ impl InsertNode {
             plain,
             plain_counts: Default::default(),
             held_counts: Default::default(),
-            stored: None,
             copy_stored: None,
             source_done: false,
             fresh,
@@ -5141,9 +5137,10 @@ impl InsertNode {
     /// A plain INSERT … SELECT's rows from its source as stored (`StoredInsert`), each one
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
-    fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
-        let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
+    // Keep staging and projected tuple sizing out of the indexed INSERT loop in `next`.
+    #[inline(never)]
+    fn insert_each_stored(&mut self, si: &StoredInsert, ctx: &ExecCtx) -> Result<()> {
+        let InsertNode { plan, source, plain_counts, sink, sink_after, source_done, .. } = self;
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
         let generated = self.shape == Some(true) && can_stage_generated(&plan.source);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
@@ -5537,10 +5534,9 @@ impl Node for InsertNode {
         }
         if self.queue_mark.is_none() {
             self.queue_mark = Some(ctx.after_queue.borrow().len());
-        }
-        if self.plain && self.stored.is_none() {
-            self.stored = Some(StoredInsert::of(&self.plan, ctx));
-            self.insert_each_stored(ctx).inspect_err(|_| self.counts_on_error(ctx))?;
+            if self.plain && let Some(si) = StoredInsert::of(&self.plan, ctx) {
+                self.insert_each_stored(&si, ctx).inspect_err(|_| self.counts_on_error(ctx))?;
+            }
         }
         loop {
             // (Pending counts go in before anything leaves: the next batch, the end; an
