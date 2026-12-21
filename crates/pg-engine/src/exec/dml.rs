@@ -3990,9 +3990,21 @@ impl FreshUnique {
     }
 }
 
-/// Rows a bulk load (a held COPY, an INSERT … SELECT) stores through the write buffer before
-/// it opens the sink, whose room is the buffer's size: a small load isn't worth that.
+/// Open the sink after this many rows unless the source already looks large. Starting
+/// with the first row keeps a buffered prefix from spanning the table and all its indexes
+/// in one file at commit, which would force the store to compact the sink's runs.
 const SINK_AFTER: u64 = 10_000;
+
+fn large_insert_source(p: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan as P;
+    match p {
+        P::Project { input, .. } => large_insert_source(input),
+        P::Values { rows, .. } => rows.len() >= SINK_AFTER as usize,
+        P::Scan(s) => s.est.1 >= SINK_AFTER as f64 && s.limit.is_none_or(|n| n >= SINK_AFTER as usize),
+        P::FunctionScan { calls, .. } => calls.iter().any(|c| crate::sql::costs::call_rows(&c.func, &c.args) >= SINK_AFTER as f64),
+        _ => false,
+    }
+}
 
 /// Write an inserted row and its index entries; its AFTER ROW event queued.
 fn store_inserted(
@@ -4067,6 +4079,25 @@ fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx, shape: &mut Option<bool>) 
     *shape.get_or_insert_with(|| deferrable_shape(plan)) && !trigger::any(&plan.rules.triggers, true, true, tt::INSERT, ctx)
 }
 
+/// A domain CHECK can call back into SQL, including through an array's
+/// element type or a composite field. Expr::walk visits the value being
+/// coerced, but the checks themselves live on the coercion.
+fn volatile_domain(d: &crate::sql::expr::DomainCoerce) -> bool {
+    d.checks.iter().any(|(_, e)| volatile_check(e))
+        || d.base.as_deref().is_some_and(volatile_domain)
+        || d.fields.iter().any(|(_, field)| volatile_domain(field))
+}
+
+fn volatile_check(e: &Expr) -> bool {
+    let mut volatile = e.is_volatile();
+    e.walk(&mut |x| {
+        if let Expr::CoerceToDomain(_, d) = x {
+            volatile |= volatile_domain(d);
+        }
+    });
+    volatile
+}
+
 /// `model_deferrable`'s conditions but the BEFORE ROW triggers that fire (which the
 /// session's settings decide): those of the plan alone.
 fn deferrable_shape(plan: &InsertPlan) -> bool {
@@ -4079,7 +4110,8 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         || plan.on_conflict.is_some()
         || !plan.returning.is_empty()
         || !rules.rls_checks.is_empty()
-        || rules.checks.iter().any(|(_, e)| e.is_volatile())
+        || rules.checks.iter().any(|(_, e)| volatile_check(e))
+        || rules.domain_checks.iter().flatten().any(|d| volatile_domain(d))
     {
         return false;
     }
@@ -4088,6 +4120,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         d.walk(&mut |e| match e {
             crate::sql::expr::Expr::Call(f, ..) if f.volatility == 'v' && f.name != "nextval" => v = true,
             crate::sql::expr::Expr::Subquery(_) => v = true,
+            Expr::CoerceToDomain(_, d) if volatile_domain(d) => v = true,
             _ => {}
         });
         v
@@ -4116,10 +4149,11 @@ fn reads_only_others(p: &crate::sql::plan::Plan, t: &crate::catalog::Table) -> b
     let ok = match p {
         P::Scan(s) => s.table.oid != t.oid && !t.inherits.contains(&s.table.oid),
         P::With { ctes, .. } => ctes.iter().all(|(_, c)| reads_only_others(c, t)),
+        // Column definition lists hold only domain OIDs until execution.
+        P::FunctionScan { calls, .. } => calls.iter().all(|c| c.domains.iter().all(Option::is_none)),
         P::One
         | P::Empty { .. }
         | P::Values { .. }
-        | P::FunctionScan { .. }
         | P::Barrier { .. }
         | P::Context { .. }
         | P::Filter { .. }
@@ -4146,8 +4180,10 @@ fn reads_only_others(p: &crate::sql::plan::Plan, t: &crate::catalog::Table) -> b
     let mut fine = true;
     for e in es {
         e.walk(&mut |x| {
-            if let crate::sql::expr::Expr::Subquery(s) = x {
-                fine &= reads_only_others(&s.plan, t);
+            match x {
+                Expr::Subquery(s) => fine &= reads_only_others(&s.plan, t),
+                Expr::CoerceToDomain(_, d) => fine &= !volatile_domain(d),
+                _ => {}
             }
         });
     }
@@ -4178,9 +4214,11 @@ pub struct InsertNode {
     copy_err: Option<Error>,
     /// COPY FROM's bulk insert into the table's modelled heap.
     copy_load: Option<super::sizing::CopyLoad>,
-    /// COPY's fresh writes through the transaction's sink (`Txn::open_sink`): None, not
+    /// Fresh writes through the transaction's sink (`Txn::open_sink`): None, not
     /// for this load; Some(false) once it may, Some(true) while open.
     sink: Option<bool>,
+    /// INSERT … SELECT opens the sink on the first actual row at or past this count.
+    sink_after: u64,
     /// The last row went to a partition laid out as the root: RETURNING reads it from the
     /// routing's own (virtual) slot, which has no transaction system columns.
     virtual_slot: bool,
@@ -4502,7 +4540,7 @@ impl StoredInsert {
             if self.insert_data(plan, v, plain_counts, ctx)? {
                 STORED_INSERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
-                InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, ctx)?;
+                InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, None, ctx)?;
             }
         }
         Ok(())
@@ -4633,6 +4671,7 @@ impl InsertNode {
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
             ctx.txn.borrow_mut().start_load(t.oid, types, virt);
         }
+        let sink_after = if select_bulk && plain && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
             plan,
             source,
@@ -4647,6 +4686,7 @@ impl InsertNode {
             copy_err: None,
             copy_load,
             sink,
+            sink_after,
             virtual_slot: false,
             queue_mark: None,
             retry: None,
@@ -4954,9 +4994,18 @@ impl InsertNode {
         r
     }
 
+    fn open_select_sink(sink: &mut Option<bool>, ctx: &ExecCtx) {
+        let mut txn = ctx.txn.borrow_mut();
+        *sink = txn.open_sink().then_some(true);
+        if sink.is_some() {
+            txn.sink_runs_ok();
+        }
+    }
+
     /// `plain_row` of this insert's row.
     fn insert_plain(&mut self, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
-        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_ref(), src, ctx)
+        let open = self.sink == Some(false) && self.plan.copy.is_none() && ctx.processed.get() >= self.sink_after;
+        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_ref(), src, open.then_some(&mut self.sink), ctx)
     }
 
     /// A plain COPY's stored row (`CopyRow::Stored`): whether the COPY's `StoredInsert` took
@@ -4976,20 +5025,18 @@ impl InsertNode {
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
     fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, source_done, .. } = self;
+        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
         let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
-            if *sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
+            if *sink == Some(false) && ctx.processed.get() >= *sink_after {
                 si.flush(plan, &mut staged, plain_counts, ctx)?;
-                let mut txn = ctx.txn.borrow_mut();
-                *sink = txn.open_sink().then_some(true);
-                if sink.is_some() {
-                    txn.sink_runs_ok();
-                }
+                // StoredInsert accepts only complete rows without defaults
+                // to evaluate, CHECK constraints or domains.
+                Self::open_select_sink(sink, ctx);
             }
             match s {
                 super::Stored::Bytes(b) => {
@@ -5003,7 +5050,7 @@ impl InsertNode {
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    Self::plain_row(plan, plain_counts, None, r, ctx)?;
+                    Self::plain_row(plan, plain_counts, None, r, None, ctx)?;
                 }
             }
             ctx.processed.set(ctx.processed.get() + 1);
@@ -5025,13 +5072,25 @@ impl InsertNode {
     /// flushed (CopyMultiInsertBufferFlush's heap_multi_insert): a row failing its
     /// constraints drops the buffer's rows before it uncounted. (A temporary table's I/O
     /// counts follow its model row by row.)
-    fn plain_row(plan: &InsertPlan, plain_counts: &std::cell::Cell<i64>, fresh: Option<&FreshUnique>, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
+    fn plain_row(
+        plan: &InsertPlan,
+        plain_counts: &std::cell::Cell<i64>,
+        fresh: Option<&FreshUnique>,
+        src: Row,
+        open: Option<&mut Option<bool>>,
+        ctx: &ExecCtx,
+    ) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
         let rules = &plan.rules;
         let t = &rules.table;
         // (A COPY row's defaults and constraints fail it before it is buffered, as
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
         check_row_except(rules, &[], &row, if checked { &plan.target } else { &[] }, ctx)?;
+        // Opening the sink assigns the XID. Defaults and CHECKs on the
+        // first row can still see an unassigned XID until the write.
+        if let Some(sink) = open {
+            Self::open_select_sink(sink, ctx);
+        }
         let rowid = if t.has_rowid() {
             Some(ctx.sess.db.nextval_by_one(t.oid, || crate::session::ddl::rowid_sequence(t))?)
         } else {
@@ -5463,12 +5522,8 @@ impl Node for InsertNode {
                 (None, Copied::Values(src)) => {
                     // (Its rows are stored as they go, final: the sink takes them once there
                     // are enough to be worth its room.)
-                    if self.sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
-                        let mut txn = ctx.txn.borrow_mut();
-                        self.sink = txn.open_sink().then_some(true);
-                        if self.sink.is_some() {
-                            txn.sink_runs_ok();
-                        }
+                    if !self.plain && self.sink == Some(false) && ctx.processed.get() >= self.sink_after {
+                        Self::open_select_sink(&mut self.sink, ctx);
                     }
                     let r = if self.plain { self.insert_plain(src, ctx) } else { self.insert(src, ctx) };
                     r.inspect_err(|_| self.flush_plain_counts(ctx))?
