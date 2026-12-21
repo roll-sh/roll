@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Packed B-tree appends and inline insert entries (cand/a367-11, 2026-12-21)
+
+A live single-TID append of the same encoded width keeps a plain leaf
+packed. Splits on append copy each span directly and charge the tuple
+sizes already computed for the split. The image test compares against
+expanding the leaves before every insert. One B-tree entry fits inline
+in a buffered row, and insertion consumes entries without a second list.
+Plain dist OLTP saved 4.6% of instructions, 3.8% of cycles and 8.9% wall.
+Analytic saved 1.6% of instructions. Pgbench init wall rose 9.4% in the
+pair but fell 0.8% across ten isolated runs per arm, mixed by order.
+No init win claimed. Mean peak RSS fell 0.2–1.2% across loads.
+Instruction gaps to 18.6 remain 0.25 G OLTP, 0.21 G init and 0.10 G
+analytic. Next examine row sizing and compression checks on short rows.
+
 ## Indexed loads and integer projections (cand/a367-10, 2026-12-21)
 
 The B-tree model borrows the key values already formed for index checks.
@@ -47029,6 +47043,19 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Singleton index entries in a fetched batch** (cand/a364-24, 2026-12-21).
+Consume adjacent singleton entries from the dense batch. Stop before ties,
+missing rows and the batch boundary for the ordered reader. Keep per-row
+cancellation, kill marks, heap fetches and statistics. Decode short tuple
+headers and projected floats in place, falling back for longer or invalid data.
+Plain dist, lane B, 49,001-row range sum fell from 0.0749 to 0.0609 G user
+instructions. PostgreSQL 18.6 took 0.0612 G. See BENCH for controls.
+All targets, both profiles of unit, parallel_scan and heap_order_scan tests
+and plain goldens passed. Ignoring a tie across two batches changed the sum
+from 1 to 0 in the new test. No change dropped.
+Wall time averaged 10.8 ms against 9.4 ms in the earlier PostgreSQL run.
+Next compare the full analytic workload on origin once this lands.
 
 **Dense index key matching and projected values** (cand/a364-23, 2026-12-21).
 After checking every integer key is strictly increasing with one prefix,

@@ -91,6 +91,10 @@ fn native_index_drops_keep_rebuilt_records() {
         s.query("REINDEX INDEX u_bl").unwrap();
         assert_eq!(count(&mut s, 7), "[[Int8(1)]]", "{rebuild}");
         s.query("COMMIT").unwrap();
+        pg_engine::ext::index_am::evict(s.state.db.instance, &[]);
+        // A bitmap recheck can still find the row if only the metapage
+        // remains. Check that the rebuilt data pages survived too.
+        assert_eq!(one(&mut s, "SELECT pg_relation_size('u_bl') > 8192"), "[[Bool(true)]]");
         assert_eq!(count(&mut s, 7), "[[Int8(1)]]", "{rebuild}");
         assert_eq!(count(&mut s, 299), "[[Int8(1)]]", "{rebuild}");
         assert_eq!(count(&mut s, 301), "[[Int8(0)]]", "{rebuild}");
