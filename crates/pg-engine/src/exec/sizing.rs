@@ -432,6 +432,8 @@ type BulkOf<'a> = (&'a mut FastMap<(u32, u64), Bulk>, (u32, u64));
 enum Put<'a> {
     Row(Option<&'a [u8]>),
     Update(&'a [u8]),
+    /// An UPDATE that already tried the old page and the free space map.
+    Moved,
 }
 
 /// Whether the rows of a table too big to model are stored in its heap order
@@ -516,7 +518,10 @@ impl EstHeap {
         // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
         self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
-        if self.reusable >= need {
+        // The space measured by packing live rows afresh can be split
+        // over many pages. Once the actual page search failed, place the
+        // version at the end instead of losing every row's known TID.
+        if self.reusable >= need && (self.order == EstOrder::Unplaced || !matches!(put, Put::Moved)) {
             self.reusable -= need;
             self.order = EstOrder::Unplaced;
             return None;
@@ -2032,7 +2037,7 @@ pub fn toast_index_rebuilt(t: &Table, ctx: &ExecCtx) {
 fn index_key(
     t: &Table,
     bix: &BoundIndex,
-    vals: Vec<Value>,
+    vals: &[Value],
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Key {
@@ -2047,7 +2052,7 @@ pub fn index_key_of(
     index: &crate::catalog::Index,
     key_ty: &dyn Fn(usize) -> Option<DataType>,
     colls: &[Option<crate::storage::keys::KeyColl>],
-    vals: Vec<Value>,
+    vals: &[Value],
     row: &[Value],
     fmt: &crate::types::text::FormatCtx,
 ) -> Key {
@@ -2113,7 +2118,7 @@ pub fn btree_from_build(t: &Table, bix: &BoundIndex, keys: Vec<(Key, Vec<u8>)>, 
 /// `row`'s key in btree index `bix` as the model holds it (`index_key`), for measuring an
 /// index the model doesn't hold (`btree_build_blocks`).
 pub fn btree_key(t: &Table, bix: &BoundIndex, vals: Vec<Value>, row: &[Value], ctx: &ExecCtx) -> Key {
-    index_key(t, bix, vals, row, ctx)
+    index_key(t, bix, &vals, row, ctx)
 }
 
 /// The pages a sorted build (CREATE INDEX, REINDEX) of btree index `bix` over these keys
@@ -2168,9 +2173,15 @@ fn entries_with(
         if bix.index.method != "btree" {
             continue;
         }
+        // An INSERT already formed these values for its constraint checks.
+        // A short prefix on error contains only the entries made before the clash.
+        let computed;
         let vals = match known {
-            Some(k) => k.get(i).cloned().flatten(),
-            None => index_values(bix, row, ctx)?,
+            Some(k) => k.get(i).and_then(Option::as_deref),
+            None => {
+                computed = index_values(bix, row, ctx)?;
+                computed.as_deref()
+            }
         };
         if let Some(vals) = vals {
             out.push((bix.index.oid, index_key(t, bix, vals, row, ctx)));
@@ -2372,7 +2383,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
             let r = decode_table_row(t, &v)?;
             for (bix, (_, _, ents)) in missing.iter().zip(&mut built) {
                 if let Some(vals) = index_values(bix, &r, ctx)? {
-                    ents.push((index_key(t, bix, vals, &r, ctx), i));
+                    ents.push((index_key(t, bix, &vals, &r, ctx), i));
                 }
             }
             // (Measured only for a missing heap: one modelled already has its rows' sizes.)
@@ -3092,7 +3103,7 @@ fn untracked_write(
                             None => {
                                 tid = match rec.fsm_page(e, t.oid, len, ff, page) {
                                     Some(at) => Some(at),
-                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Row(None)),
+                                    None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Moved),
                                 };
                                 e.in_place = false;
                                 stats.newpage = true;
@@ -3712,7 +3723,7 @@ pub fn updated(
             // (Columns unchanged: values unchanged, without computing the old ones.)
             let unchanged = columns_unchanged(bix, old, new)
                 || index_values(bix, old, ctx)?.is_some_and(|ov| same_vals(&ov, &nv));
-            ents.push((bix.index.oid, index_key(t, bix, nv, new, ctx), unchanged));
+            ents.push((bix.index.oid, index_key(t, bix, &nv, new, ctx), unchanged));
         }
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;
         let mut rf = db.relfiles.of(t.oid).write();
