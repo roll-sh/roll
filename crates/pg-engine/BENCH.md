@@ -35364,6 +35364,31 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Ordered partial aggregation over recurring keys (cand/a364-17, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Mixed aggregate | 1.2166 / 0.4071 / 0.4072 / 1.2153 | 1.2160 | 0.4071 | -66.52% |
+| Grouped float sum | 0.7555 / 0.2187 / 0.2188 / 0.7540 | 0.7548 | 0.2188 | -71.02% |
+| Grouped text min and max | 0.9969 / 0.3129 / 0.3129 / 0.9955 | 0.9962 | 0.3129 | -68.59% |
+| Ungrouped text min and max | 0.1244 / 0.1236 / 0.1236 / 0.1244 | 0.1244 | 0.1236 | -0.59% |
+| 100k groups | 0.9086 / 0.9058 / 0.9058 / 0.9109 | 0.9097 | 0.9058 | -0.43% |
+
+| Mixed aggregate | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 1.2160 | 0.9793 | 262.7 | 79.9 | 65.8 | 101.6 |
+| Candidate | 0.4071 | 0.2680 | 88.8 | 30.9 | 61.7 | 97.5 |
+| Earlier PostgreSQL 18.6 | 0.4601 | 0.1999 | 68.0 | 35.9 | 145.5 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `bc9a7093e5` and `29d34547a2` (identical patch in `b1082ba105`) |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup, 200 ms memory sampling, maximum peak by arm |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.36, earlier PostgreSQL 0.33 |
+| Results | PostgreSQL 18.6 serial text for all 1,000 groups. Its parallel float sums vary with input order. |
+| 100k groups control | Peak anon + shmem rose from 75.8 to 76.1 MiB and VmHWM from 113.8 to 115.1 MiB. |
+
 ## Dense CREATE TABLE AS runs omit redundant Bloom filters (cand/a364-10, 2026-12-21)
 
 | Plain dist, format 4 | B / N / N / B | B mean | N mean | Change |
