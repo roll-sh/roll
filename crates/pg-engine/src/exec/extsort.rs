@@ -568,6 +568,36 @@ impl ExtSort {
         Ok(true)
     }
 
+    /// Pick one integer straight from a stored row for a DISTINCT sort.
+    /// Its single-column encoding is a count of one and the tagged datum.
+    /// A by-value datum adds eight tape bytes unless NULL, and no tuple
+    /// memory. Keep the same run boundaries as `put_stored_datum`.
+    #[inline]
+    pub(super) fn put_integer_column(&mut self, data: &[u8], col: usize, ctx: &ExecCtx) -> Result<()> {
+        let mut pos = 0;
+        if crate::storage::sst::get_varint(data, &mut pos)? <= col as u64 {
+            return Err(crate::error::internal("a stored row short of the column a sort reads"));
+        }
+        for _ in 0..col {
+            crate::storage::row::skip_value_fast(data, &mut pos)?;
+        }
+        if let Some(st) = &mut self.stored
+            && let Some((key, len)) = st.packer.stored_integer(&data[pos..])
+        {
+            let tape = if len == 1 { 4 } else { 12 };
+            st.push(tape, key, |b| {
+                b.push(1);
+                b.extend_from_slice(&data[pos..pos + len]);
+            });
+            self.run_pg += i64::from(tape);
+            if self.mem.put(0) {
+                self.dump_held(ctx)?;
+            }
+            return Ok(());
+        }
+        self.put_made_datum(vec![crate::storage::row::decode_value(data, &mut pos)?], ctx)
+    }
+
     /// `put` of a datum `put_stored_datum` didn't take, made by the caller: the datums held
     /// so far are made values and the sort goes on as it does without them (`unstore`).
     #[inline(never)]
