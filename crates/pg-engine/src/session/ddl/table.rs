@@ -4862,6 +4862,7 @@ impl Ddl<'_, '_> {
             /// End of this stored row in the waiting batch's bytes.
             Data(usize),
         }
+        let mut shape = crate::storage::row::ShortTuple::default();
         let mut pending = Vec::<(i64, Pend)>::new();
         let mut bytes = Vec::new();
         let mut ids = VecDeque::new();
@@ -4968,13 +4969,17 @@ impl Ddl<'_, '_> {
             crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
                 match st {
                     Stored::Bytes(b) if stored_ok && !crate::storage::toast::has_external(b) => {
-                        let data = crate::exec::scan::row_data(b)?;
+                        // Skip the old xmin and TID. Longer headers go through
+                        // the full parser so it still reports varint overflow.
+                        let data = match crate::exec::scan::row_data_fast(b) {
+                            Some(data) if b.len() - data.len() <= 11 => data,
+                            _ => crate::exec::scan::row_data(b)?,
+                        };
                         let mut pos = 0;
                         if crate::storage::sst::get_varint(data, &mut pos)? as usize != types.len() {
                             return Ok(false);
                         }
-                        let fits = |_: usize, _: u8, bytes: usize| bytes < 128;
-                        let Some(len) = crate::storage::row::stored_tuple_len_with(data, &types, &none, fits) else {
+                        let Some(len) = shape.size(data, pos, &types, &none) else {
                             return Ok(false);
                         };
                         if len > crate::exec::sizing::TOAST_THRESHOLD {

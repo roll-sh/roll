@@ -2544,6 +2544,24 @@ fn create_table_as_streams_its_rows() {
         assert_eq!(stored() - s0, 2 * (1400 - 4));
         assert_eq!(rows(&mut s, "SELECT id, ctid, v FROM copied ORDER BY id"), rows(&mut s, "SELECT id, ctid, v FROM decoded ORDER BY id"));
         run(&mut s, "UPDATE copied SET v = 'changed' WHERE id = 1200;\nCOMMIT");
+        // Same encoded width, different padding before the bigint. Cross
+        // blocks and the model limit, with deletions and decoded rows.
+        run(&mut s, "CREATE TABLE widths (id int, a text, b bigint, c text);
+            INSERT INTO widths SELECT i, repeat('a', i % 2 * 7), i, repeat('c', 7 - i % 2 * 7) FROM generate_series(1, 2000) i;
+            DELETE FROM widths WHERE id % 10 = 3;
+            INSERT INTO widths VALUES (2001, NULL, 1, 'last'), (2002, 'ü', NULL, 'done');
+            CHECKPOINT;
+            BEGIN;
+            CREATE TABLE fast WITH (fillfactor=75) AS SELECT * FROM widths;
+            CREATE TABLE slow WITH (fillfactor=75) AS SELECT id, a || '' AS a, b, c FROM widths;
+            COMMIT");
+        let expected = rows(&mut s, "SELECT ctid, * FROM slow ORDER BY id");
+        let actual = rows(&mut s, "SELECT ctid, * FROM fast ORDER BY id");
+        assert_eq!(expected.len(), 1802);
+        assert_eq!(actual.len(), expected.len());
+        for (row, want) in actual.iter().zip(&expected) {
+            assert_eq!(row, want);
+        }
         // (A CTAS failing past the model: nothing of it in the size model.)
         let before = rows(&mut s, "SELECT pg_relation_size('src800'), pg_relation_size('c1500')");
         let e = s.query("CREATE TABLE f AS SELECT g, 1 / (g - 1200) AS x FROM generate_series(1, 1500) g").map(|_| ()).map_err(|e| format!("{e:?}")).unwrap_err();
