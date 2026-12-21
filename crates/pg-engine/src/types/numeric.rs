@@ -403,31 +403,15 @@ impl Numeric {
     }
 
     fn select_div_scale(a: &DecInt, sa: u32, b: &DecInt, sb: u32) -> u32 {
-        Self::quotient_scale(Self::weight_and_first(a, sa), Self::weight_and_first(b, sb), sa.max(sb))
-    }
-
-    fn quotient_scale((w1, f1): (i64, i64), (w2, f2): (i64, i64), min_scale: u32) -> u32 {
+        let (w1, f1) = Self::weight_and_first(a, sa);
+        let (w2, f2) = Self::weight_and_first(b, sb);
         let mut qweight = w1 - w2;
         if f1 <= f2 {
             qweight -= 1;
         }
         let mut rscale = MIN_SIG_DIGITS - qweight * 4;
-        rscale = rscale.max(min_scale as i64).max(MIN_DISPLAY_SCALE);
+        rscale = rscale.max(sa as i64).max(sb as i64).max(MIN_DISPLAY_SCALE);
         rscale.min(MAX_DISPLAY_SCALE) as u32
-    }
-
-    /// `x::numeric / 10^power` with the divisor written at display scale
-    /// `dscale`. Use the same leading base-10000 digits as select_div_scale.
-    /// The unscaled quotient is just a shift when no rounding is needed.
-    pub(crate) fn div_power_of_ten(x: i64, power: u32, dscale: u32) -> Option<Numeric> {
-        let n = x.unsigned_abs();
-        let weight = n.checked_ilog10().unwrap_or(0) / 4;
-        let first = n / 10000u64.pow(weight);
-        let divisor = ((power / 4) as i64, 10i64.pow(power % 4));
-        let scale = Self::quotient_scale((weight as i64, first as i64), divisor, dscale);
-        let shift = scale.checked_sub(power)?;
-        let int = (x as i128).checked_mul(pow10_i128(shift)?)?;
-        Some(Numeric::from_parts(int.into(), scale))
     }
 
     /// Divide to an explicit result scale, rounding.

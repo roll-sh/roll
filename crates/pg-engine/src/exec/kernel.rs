@@ -73,9 +73,6 @@ pub enum K {
     /// `substring(text FROM start FOR count)` of constants, the count not negative
     /// (`string::substr_chars`; TPC-H q22's country codes).
     Substr(Box<K>, i64, i64),
-    /// Integer divided in numeric by ±10^power, preserving the divisor's
-    /// display scale when selecting the quotient scale.
-    ScaledInt { arg: Box<K>, power: u32, negative: bool, dscale: u32 },
 }
 
 /// A numeric operator a kernel computes without allocating (`K::Num`).
@@ -1054,25 +1051,6 @@ pub fn compile_bound(e: &Expr, ctx: &super::ExecCtx) -> Option<K> {
     compile(&bound)
 }
 
-/// A row projection of an integer divided in numeric by a constant power
-/// of ten. Keep any assignment cast in its own projection, after this one.
-pub(super) fn scaled_integer(e: &Expr) -> Option<K> {
-    use DataType as T;
-    let Expr::Call(def, args, T::Numeric(-1)) = e else { return None };
-    if !def.strict || def.spread || def.coll.is_some() || !crate::sql::func::ops::is_numeric_division(def.imp) {
-        return None;
-    }
-    let [Expr::Cast(x, T::Int2 | T::Int4 | T::Int8, T::Numeric(-1), _),
-         Expr::Const(Value::Numeric(d), T::Numeric(_))] = args.as_slice() else { return None };
-    let crate::types::Numeric::Finite { int, scale } = d.as_ref() else { return None };
-    let zeros = int.trailing_zero_digits();
-    let power = (zeros as u32).checked_sub(*scale)?;
-    if power > 38 || int.num_digits() != zeros + 1 || int.digit(zeros) != 1 {
-        return None;
-    }
-    Some(K::ScaledInt { arg: Box::new(compile(x)?), power, negative: int.is_negative(), dscale: *scale })
-}
-
 fn compile_node(e: &Expr) -> Option<K> {
     Some(match e {
         Expr::Col(i, _) => K::Col(*i),
@@ -1598,11 +1576,6 @@ impl K {
                     _ => return None,
                 }
             }
-            K::ScaledInt { arg, power, negative, dscale } => {
-                let Some(x) = arg.int(row)? else { return Some(Value::Null) };
-                let x = if *negative { x.checked_neg()? } else { x };
-                Value::numeric(crate::types::Numeric::div_power_of_ten(x, *power, *dscale)?)
-            }
             K::Cast(a, types, explicit) => {
                 let v = a.run(row)?;
                 if v.is_null() {
@@ -1628,45 +1601,6 @@ impl K {
 #[cfg(test)]
 mod tests {
     use super::{NumOp, num_op};
-
-    /// Numeric equality ignores trailing zeros. Compare the display scale too,
-    /// including zero, ties in the first base-10000 digit and very large integers.
-    #[test]
-    fn scaled_integer_matches_numeric_division() {
-        use crate::sql::{expr::Expr, func};
-        use crate::types::{DataType as T, Numeric, Value};
-        let div = func::registry().binops["/"].iter().find(|f| func::ops::is_numeric_division(f.imp)).unwrap();
-        let quotient = |d: &str| {
-            let x = Expr::Cast(Box::new(Expr::Col(0, T::Int8)), T::Int8, T::NUMERIC, false);
-            let y = Expr::Const(Value::numeric(Numeric::parse_pg(d).unwrap()), T::NUMERIC);
-            Expr::Call(div.clone(), vec![x, y], T::NUMERIC)
-        };
-        for d in ["1.0", "10.000", "-100.00", "1000", "1e4", "-1e17", "1e22", "1.0000000000000000000000"] {
-            let e = quotient(d);
-            let ks = crate::exec::nodes::arith_kernels([&e].into_iter()).unwrap();
-            let fast = ks[0].as_ref().unwrap();
-            assert!(matches!(fast, super::K::ScaledInt { .. }));
-            let full = super::compile(&e).unwrap();
-            assert_eq!(fast.run(&[Value::Null][..]), Some(Value::Null));
-            if d.starts_with('-') {
-                assert!(fast.run(&[Value::Int8(i64::MIN)][..]).is_none());
-            }
-            for x in [0, 1, 5, 125, 9999, 10000, 10001, 19999, 20000, 99999999999999, 1 << 53, i64::MAX] {
-                for v in [x, -x] {
-                    let r = &[Value::Int8(v)][..];
-                    let Some(Value::Numeric(y)) = full.run(r) else { panic!("ordinary division") };
-                    match fast.run(r) {
-                        Some(Value::Numeric(a)) => assert_eq!(a.to_string(), y.to_string(), "{v} / {d}"),
-                        None => assert!(v.unsigned_abs() > 1 << 53, "unexpected fallback for {v} / {d}"),
-                        _ => panic!("missing quotient for {v} / {d}"),
-                    }
-                }
-            }
-        }
-        for d in ["0", "8", "11", "10.01", "0.1", "1e39", "NaN", "Infinity"] {
-            assert!(super::scaled_integer(&quotient(d)).is_none());
-        }
-    }
 
     /// `cols::skip_cols` steps over n values to where `skip_value` n times does, for every
     /// kind of value a row holds, and fails where it fails (a row cut short).

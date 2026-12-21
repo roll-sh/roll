@@ -1525,10 +1525,6 @@ pub fn dt_cmp(f: PureFn) -> Option<fn(Ordering) -> bool> {
     table.iter().find(|(p, _)| std::ptr::fn_addr_eq(*p, f)).map(|(_, t)| *t)
 }
 
-pub(crate) fn is_numeric_division(imp: super::FnImpl) -> bool {
-    std::ptr::fn_addr_eq(imp, num_div as super::FnImpl)
-}
-
 /// numeric's +, − and × (the operators `exec::kernel` computes in an i128).
 pub fn num_op(imp: super::FnImpl) -> Option<crate::exec::kernel::NumOp> {
     use crate::exec::kernel::NumOp;

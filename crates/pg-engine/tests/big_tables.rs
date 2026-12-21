@@ -277,6 +277,130 @@ fn prepared_rewrite_keeps_heap_positions() {
     });
 }
 
+fn updated_heap(s: &mut Session) {
+    run(s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
+        INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
+        CREATE UNIQUE INDEX t_i ON t(id);
+        UPDATE t SET v=v+1 WHERE id%7=0");
+}
+
+/// SET UNLOGGED can rewrite the rows after the ALTER has already drained
+/// its rewrite list, to materialize a default or include a concurrent commit.
+#[test]
+fn rollback_after_rekey() {
+    with_max_versions(10, || {
+        for concurrent in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            updated_heap(&mut s);
+            let probe = "SELECT ctid, xmin, v FROM t WHERE id=165";
+            let initial = rows(&mut s, probe);
+            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id=165"), ["[Tid(0, 165)]"]);
+            if concurrent {
+                run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+                let mut other = eng.connect(2, "postgres", "postgres", "w").unwrap();
+                run(&mut other, "UPDATE t SET v=99 WHERE id=1");
+            } else {
+                run(&mut s, "ALTER TABLE t ADD COLUMN m int DEFAULT 7;\nBEGIN");
+            }
+            run(&mut s, "ALTER TABLE t SET UNLOGGED;\nROLLBACK");
+            assert_eq!(rows(&mut s, probe), initial, "concurrent {concurrent}");
+            if concurrent {
+                assert_eq!(rows(&mut s, "SELECT v FROM t WHERE id=1"), ["[Int4(99)]"]);
+            } else {
+                assert_eq!(rows(&mut s, "SELECT m FROM t WHERE id=165"), ["[Int4(7)]"]);
+            }
+        }
+    });
+}
+
+/// Rolling back an ALTER restores the page's prunable versions too.
+/// The next UPDATE must fit where it would without the ALTER.
+#[test]
+fn rollback_alter_keeps_page_space() {
+    with_max_versions(10, || {
+        let next = |alter: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            updated_heap(&mut s);
+            run(&mut s, alter);
+            run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3)");
+            rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id")
+        };
+        let plain = next("");
+        assert_eq!(plain, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
+        assert_eq!(next("BEGIN; ALTER TABLE t ALTER COLUMN v TYPE bigint; ROLLBACK"), plain);
+        assert_eq!(next("BEGIN; SAVEPOINT p; ALTER TABLE t ADD COLUMN d float8 DEFAULT random(); ROLLBACK TO p; COMMIT"), plain);
+    });
+}
+
+/// A scan after rollback to a savepoint sees the outer rewrite's heap.
+/// Rolling that back too brings back the old, out-of-key-order heap.
+#[test]
+fn rollback_alter_modelled_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    updated_heap(&mut s);
+    let scan = "SELECT id, ctid FROM t";
+    let before = rows(&mut s, scan);
+    run(&mut s, "BEGIN;
+        ALTER TABLE t ALTER COLUMN v TYPE bigint;
+        SAVEPOINT p;
+        ALTER TABLE t ALTER COLUMN v TYPE int;
+        ROLLBACK TO p");
+    let totals = "SELECT count(*), sum(v::bigint)::bigint FROM t";
+    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
+    run(&mut s, "ROLLBACK");
+    assert_eq!(rows(&mut s, totals), ["[Int8(200), Int8(20128)]"]);
+    assert_eq!(rows(&mut s, scan), before);
+}
+
+/// Aborting the most recent TRUNCATE clears COPY FREEZE eligibility, even
+/// when the parent truncated the table too. Releasing a truncation promotes
+/// it, and aborting an unrelated savepoint leaves it alone.
+#[test]
+fn copy_freeze_after_nested_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let copy = "COPY t FROM STDIN (FREEZE)";
+    let nested = "BEGIN;
+        TRUNCATE t;
+        SAVEPOINT s;
+        TRUNCATE t;
+        ROLLBACK TO s;
+        RELEASE s";
+    run(&mut s, "CREATE TABLE t (i int)");
+    run(&mut s, nested);
+    let err = s.query_copy(copy, b"1\n").unwrap_err();
+    assert_eq!(err.code, "55000");
+    assert_eq!(err.message, "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction");
+    run(&mut s, "ROLLBACK;
+        BEGIN;
+        SAVEPOINT s;
+        TRUNCATE t;
+        RELEASE s;
+        SAVEPOINT u;
+        ROLLBACK TO u;
+        RELEASE u");
+    s.query_copy(copy, b"2\n").unwrap();
+    run(&mut s, "COMMIT");
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), ["[Int4(2)]"]);
+
+    // Replacing storage again at the original depth sets the marker anew.
+    run(&mut s, nested);
+    let file = "SELECT pg_relation_filenode('t')";
+    let before = rows(&mut s, file);
+    run(&mut s, "TRUNCATE t");
+    assert_ne!(rows(&mut s, file), before);
+    s.query_copy(copy, b"3\n").unwrap();
+    run(&mut s, "COMMIT");
+    assert_eq!(rows(&mut s, "SELECT i FROM t"), ["[Int4(3)]"]);
+}
+
 /// An error late in USING must leave the old heap in place. Beyond the
 /// model some rows have their ctid only in the estimate.
 #[test]
@@ -1202,15 +1326,6 @@ fn generated_load_expressions() {
     assert_eq!(rows(&mut s, "SELECT count(*) FROM (VALUES (900719925474099.3), (-900719925474099.2),
         (0.00000000000000000000001), (0.0000000000000000000001), (12.12500000000000000000)) v(n)
         WHERE n::float8 = n::text::float8"), ["[Int8(5)]"]);
-    // Both assignment casts discard the division's display scale. Compare
-    // with an unbounded quotient sent through text, including halfway cases.
-    run(&mut s, "INSERT INTO gen (i,x,y) SELECT i, i / -100.00, i / 1000.0 FROM generate_series(-125,125) i");
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM gen WHERE h IS NULL
-        AND x = (i / -100.00)::text::float8 AND y::text = ((i / 1000.0)::text::numeric(12,2))::text"), ["[Int8(251)]"]);
-    for sql in ["SELECT ((i + 1) / 100.0)::float8 FROM generate_series(2147483646,2147483647) i",
-                "SELECT (i / 100.0)::numeric(3,1) FROM generate_series(9994,9995) i"] {
-        assert_eq!(s.query(sql).unwrap_err().code, "22003");
-    }
     let err = s.query("INSERT INTO gen (x) SELECT 3.0 / i FROM generate_series(-2, 1) i").unwrap_err();
     assert_eq!(err.code, "22012");
     let err = s.query("SELECT (i + 1)::bigint * 2 FROM generate_series(2147483646,2147483647) i").unwrap_err();
