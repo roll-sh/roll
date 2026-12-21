@@ -2040,8 +2040,9 @@ injected command therefore can't read or change what the daemon keeps:
   registry package's install (`npm`, `uv`) is confined too, in a staging folder under the agent's
   home, and the daemon publishes what came out into its tools folder after checking every entry
   (`registry/publish.rs`; docs/code/bots.md §7.3). The pool's management key goes only over a
-  connection the kernel says the daemon's own user accepted (`pool::check_listener`): the agent
-  shares the proxy's loopback. Credentials an agent legitimately needs reach it as before: its provider login in
+  connection the kernel says the proxy process it started accepted (`pool::check_listener`): the
+  agent shares the proxy's loopback. Acting as the agent's file system identity (`user::as_agent`)
+  also drops the daemon's supplementary groups on that thread. Credentials an agent legitimately needs reach it as before: its provider login in
   its home, an endpoint key in its provider's environment, the turn's MCP tokens in its MCP config
   (Claude Code's in a 0600 file in a 0700 directory, both the agent's, written as it), and a code
   grant (`rlg_`) only in the environment of the one git process that uses it.
@@ -2125,7 +2126,8 @@ Tests: `agent-host/tests/users.rs` (as root, in a container, `pnpm test:agents` 
 agent's terminal can't read `agent.db` or `config.toml`, doesn't see `ROLL_AGENT_TOKEN`, and
 commits in its worktree; a checkpoint and a saved file work there; a bot turn's fork and message
 at the relay's `full_access` ceiling; a registry install as the agent, published by the daemon;
-the pool's key withheld from a listener of the agent's; the drop with no agent user,
+the pool's key withheld from a listener of the agent's or one the proxy doesn't hold; a file only
+the daemon's group reads stays closed to `as_agent`; the drop with no agent user,
 root that can't drop, one that fails after the uid changed, a home roll didn't make for two
 users, a fresh home and an older one), `user::linux::tests::a_home_is_fresh_two_users_or_one`,
 `user::tests::the_entrypoint_leaves_out_the_same_names`, `fs::tests::the_walk_without_openat2_follows_no_link`,

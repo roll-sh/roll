@@ -8,9 +8,10 @@
 //! - **Who gets the key.** Where agents run as a user of their own (docs/code/agents.md, "Two
 //!   users"), they share the proxy's loopback and could listen on its port while it's down. The
 //!   proxy can't listen on a Unix socket, so the daemon checks every connection before it sends
-//!   the management key over it: the kernel's own record of the socket that accepted it
-//!   (`/proc/net/tcp`, `tcp6`) must belong to the daemon's user, as only the proxy the daemon
-//!   started is. Anything else gets nothing, and the call fails.
+//!   the management key over it, from the kernel's own records (`/proc/net/tcp`, `tcp6`): the
+//!   socket that accepted it belongs to the daemon's user, and every socket listening where it
+//!   connected is one the proxy process it started holds (`/proc/<pid>/fd`). Anything else, or
+//!   no proxy of its own running, gets nothing, and the call fails.
 //! - **The management client** ([`Management`]) can make exactly the calls in [`Call`], each one of
 //!   the proxy's endpoints. There is no call for downloading or uploading a credential, the
 //!   proxy's request tool, its logs or any other part of its config: no code path reaches them.
@@ -178,14 +179,17 @@ impl Call<'_> {
 pub struct Management {
     port: u16,
     key: Zeroizing<String>,
+    /// The proxy process the daemon started (its pid), the only listener the key goes to where
+    /// agents run as their own user.
+    proxy: Option<u32>,
 }
 
 /// How long a management call may take, connecting included.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl Management {
-    pub fn new(port: u16, key: Zeroizing<String>) -> anyhow::Result<Management> {
-        Ok(Management { port, key })
+    pub fn new(port: u16, key: Zeroizing<String>, proxy: Option<u32>) -> anyhow::Result<Management> {
+        Ok(Management { port, key, proxy })
     }
 
     /// Makes `call`, and reads its answer (at most [`MAX_ANSWER`] bytes) as `T`. An error says the
@@ -215,7 +219,7 @@ impl Management {
             None => url.path().to_string(),
         };
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
-        check_listener(&stream).await?;
+        check_listener(&stream, self.proxy).await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.map_err(|_| anyhow::anyhow!("the pool's proxy doesn't answer ({method} {path})"))?;
         let conn = tokio::spawn(conn);
         let mut req = hyper::Request::builder()
@@ -251,28 +255,39 @@ impl Management {
 
 /// Where agents run as a user of their own: the socket that accepted `stream` on the proxy's side
 /// is the daemon's user's, or nothing is sent over it (the module's "Who gets the key").
-async fn check_listener(stream: &tokio::net::TcpStream) -> anyhow::Result<()> {
+async fn check_listener(stream: &tokio::net::TcpStream, proxy: Option<u32>) -> anyhow::Result<()> {
     if crate::user::agent().is_none() {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
         let (ours, theirs) = (stream.local_addr()?, stream.peer_addr()?);
+        let refused = || anyhow::anyhow!("something other than the pool's proxy listens on its port {}: roll didn't send it the management key", theirs.port());
+        let proxy = proxy.ok_or_else(refused)?;
         // SAFETY: a plain getter.
         let me = unsafe { libc::geteuid() };
         // The proxy's side may still be finishing the handshake: it shows up within moments.
+        let mut accepted = false;
         for _ in 0..50 {
             match sockets::owner(ours, theirs) {
-                Some(uid) if uid == me => return Ok(()),
-                Some(_) => break,
+                Some(uid) => {
+                    accepted = uid == me;
+                    break;
+                }
                 None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             }
         }
-        bail!("something other than the pool's proxy listens on its port {}: roll didn't send it the management key", theirs.port())
+        // Every listener that could have taken the connection is the proxy's own.
+        let listening = sockets::listening(theirs);
+        let held = sockets::of_process(proxy);
+        if !accepted || listening.is_empty() || !listening.iter().all(|i| held.contains(i)) {
+            return Err(refused());
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = stream;
+        let _ = (stream, proxy);
         bail!("the pool's proxy can't be told apart from another listener here")
     }
 }
@@ -286,6 +301,35 @@ pub(crate) mod sockets {
     /// that accepted it), if the kernel lists it.
     pub(crate) fn owner(client: SocketAddr, server: SocketAddr) -> Option<u32> {
         ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().find_map(|f| std::fs::read_to_string(f).ok().and_then(|t| find(&t, server, client)))
+    }
+
+    /// The inodes of the sockets listening where `server` is: on its address or every address,
+    /// its port.
+    pub(crate) fn listening(server: SocketAddr) -> Vec<u64> {
+        ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().filter_map(|f| std::fs::read_to_string(f).ok()).flat_map(|t| listeners(&t, server)).collect()
+    }
+
+    /// In one table's text: the inodes of the listening rows (`0A`) [`listening`] means.
+    pub(crate) fn listeners(table: &str, server: SocketAddr) -> Vec<u64> {
+        table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let local = parse(cols.get(1)?)?;
+                let on = local.port() == server.port() && (local.ip().is_unspecified() || same(local, server));
+                (on && *cols.get(3)? == "0A").then(|| cols.get(9)?.parse().ok()).flatten()
+            })
+            .collect()
+    }
+
+    /// The inodes of the sockets process `pid` holds open (`/proc/<pid>/fd`, `socket:[N]`).
+    pub(crate) fn of_process(pid: u32) -> std::collections::HashSet<u64> {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Default::default() };
+        fds.flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter_map(|l| l.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+            .collect()
     }
 
     /// In one table's text: the uid of the row for `local` ↔ `remote`.
@@ -473,5 +517,15 @@ mod tests {
 ";
         assert_eq!(sockets::find(tcp6, server, client), Some(1001), "a dual-stack listener's IPv4 connection");
         assert_eq!(sockets::find(tcp6, server, "127.0.0.1:1".parse().unwrap()), None);
+        // Listening where the server is: its address or every address, its port; not another
+        // address's listener on the same port.
+        let listen = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 11 1 0 20 4 30 10 -1
+   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 12 1 0 20 4 30 10 -1
+   2: 0500000A:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 13 1 0 20 4 30 10 -1
+   3: 0100007F:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 14 1 0 20 4 30 10 -1
+   4: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1001        0 15 1 0 20 4 30 10 -1
+";
+        assert_eq!(sockets::listeners(listen, server), [11, 12]);
     }
 }

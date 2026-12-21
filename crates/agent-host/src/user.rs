@@ -769,10 +769,39 @@ mod linux {
         }
     }
 
-    /// This thread's file system uid and gid switched to the agent's until dropped.
+    /// This thread's file system uid and gid switched to the agent's, and its supplementary groups
+    /// emptied (the daemon's own, such as the agent's group or its own, would otherwise still
+    /// open what they own), until dropped.
     pub(super) struct FsIdentity {
         uid: u32,
         gid: u32,
+        groups: Vec<libc::gid_t>,
+    }
+
+    /// This thread's supplementary groups: `setgroups(2)` as the raw call, which changes only the
+    /// calling thread (glibc's changes every thread of the process).
+    fn set_thread_groups(groups: &[libc::gid_t]) -> std::io::Result<()> {
+        // SAFETY: the pointer and length describe `groups`, which outlives the call.
+        if unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn thread_groups() -> std::io::Result<Vec<libc::gid_t>> {
+        // SAFETY: getgroups(2) with no buffer answers the count; then fills one of that size.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut groups = vec![0; n as usize];
+        // SAFETY: as above, into a buffer of `n` entries.
+        let got = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+        if got < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        groups.truncate(got as usize);
+        Ok(groups)
     }
 
     fn setfsuid(uid: u32) -> u32 {
@@ -787,9 +816,13 @@ mod linux {
 
     impl FsIdentity {
         pub(super) fn switch(uid: u32, gid: u32) -> std::io::Result<FsIdentity> {
+            let groups = thread_groups()?;
+            if !groups.is_empty() {
+                set_thread_groups(&[]).map_err(|e| std::io::Error::new(e.kind(), format!("can't act as the agent user (dropping groups: {e})")))?;
+            }
             let old_gid = setfsgid(gid);
             let old_uid = setfsuid(uid);
-            let back = FsIdentity { uid: old_uid, gid: old_gid };
+            let back = FsIdentity { uid: old_uid, gid: old_gid, groups };
             // setfsuid reports no error: read the ids back (an invalid id changes nothing).
             if setfsgid(u32::MAX) != gid || setfsuid(u32::MAX) != uid {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "can't act as the agent user (no CAP_SETUID)"));
@@ -802,6 +835,12 @@ mod linux {
         fn drop(&mut self) {
             setfsuid(self.uid);
             setfsgid(self.gid);
+            if !self.groups.is_empty()
+                && let Err(e) = set_thread_groups(&self.groups)
+            {
+                // The thread keeps fewer rights, never more.
+                tracing::warn!("giving a thread its groups back: {e}");
+            }
         }
     }
 

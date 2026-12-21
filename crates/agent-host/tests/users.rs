@@ -114,6 +114,26 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
     let git_dir = dot_git.trim().strip_prefix("gitdir: ").unwrap();
     let leftovers: Vec<_> = std::fs::read_dir(git_dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("roll-index-")).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Acting as the agent leaves the daemon's own supplementary groups behind: a file only one of
+    // them may read stays closed. This thread gets one (the raw call changes this thread alone).
+    const GROUP: libc::gid_t = 61_077;
+    let set = |groups: &[libc::gid_t]| {
+        // SAFETY: the pointer and length describe `groups`.
+        assert_eq!(unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) }, 0, "{}", std::io::Error::last_os_error());
+    };
+    set(&[GROUP]);
+    let file = base.path().join("group-only");
+    std::fs::write(&file, "the daemon's group's").unwrap();
+    std::os::unix::fs::chown(&file, Some(0), Some(GROUP)).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o040)).unwrap();
+    let read = user::as_agent(|| std::fs::read(&file));
+    assert!(read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied), "{read:?}");
+    let mut back = [0 as libc::gid_t; 4];
+    // SAFETY: a buffer of 4 entries.
+    assert_eq!(unsafe { libc::getgroups(4, back.as_mut_ptr()) }, 1, "its groups are back after");
+    assert_eq!(back[0], GROUP);
+    set(&[]);
+
     // A file saved from the canvas is the agent's too.
     agent_host::fs::write(&worktree, "notes/plan.md", "# plan\n").await.unwrap();
     assert_eq!(std::fs::metadata(worktree.join("notes/plan.md")).unwrap().uid(), AGENT);
@@ -150,6 +170,26 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
     assert_eq!(mode(&kept).await, RuntimeMode::FullAccess);
     let Reply::Created { id: held } = host.run_framed("fork-2".into(), "agent:rev".into(), fork(turn.clone()), None, None).await else { panic!("fork") };
     assert_eq!(mode(&held).await, RuntimeMode::AutoEdit);
+    // A thread it makes: full_access with the ceiling, auto_edit without.
+    let create = |bot_turn: Option<String>| Command::ThreadCreate {
+        project: project.clone(),
+        provider: ProviderId("codex".into()),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn,
+    };
+    let Reply::Created { id: made } = host.run_framed("make-1".into(), "agent:rev".into(), create(turn.clone()), None, full).await else { panic!("create") };
+    assert_eq!(mode(&made).await, RuntimeMode::FullAccess);
+    let Reply::Created { id: made } = host.run_framed("make-2".into(), "agent:rev".into(), create(turn.clone()), None, None).await else { panic!("create") };
+    assert_eq!(mode(&made).await, RuntimeMode::AutoEdit);
     let send = Command::MessageSend { thread: own.clone(), text: "go on".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: turn };
     assert!(!matches!(host.run_framed("send-1".into(), "agent:rev".into(), send, None, full).await, Reply::Error(_)));
     assert_eq!(mode(own.as_str()).await, RuntimeMode::FullAccess);
@@ -235,16 +275,34 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
     let mut line = String::new();
     std::io::BufRead::read_line(&mut out, &mut line).unwrap();
     let port: u16 = line.trim().parse().unwrap();
-    let called = agent_host::pool::Management::new(port, key.clone()).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    // This process plays the proxy the daemon started.
+    let me = Some(std::process::id());
+    let called = agent_host::pool::Management::new(port, key.clone(), me).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
     assert!(called.as_ref().is_err_and(|e| e.to_string().contains("something other than the pool's proxy")), "{:?}", called.map(|_| ()));
     let mut heard = String::new();
     std::io::BufRead::read_line(&mut out, &mut heard).unwrap();
     assert_eq!(heard.trim(), "b''", "the agent's listener heard nothing");
     child.wait().unwrap();
+    // The daemon's own user, but not the proxy process: nothing either.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let heard = serve(other);
+    let mut sleeper = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let called = agent_host::pool::Management::new(port, key.clone(), Some(sleeper.id())).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.as_ref().is_err_and(|e| e.to_string().contains("something other than the pool's proxy")), "{:?}", called.map(|_| ()));
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert_eq!(heard.await.unwrap(), "", "a listener the proxy doesn't hold heard nothing");
+    // No proxy running: nothing.
+    let none = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = none.local_addr().unwrap().port();
+    let called = agent_host::pool::Management::new(port, key.clone(), None).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.is_err());
+    drop(none);
     let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = own.local_addr().unwrap().port();
     let heard = serve(own);
-    let called = agent_host::pool::Management::new(port, key).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    let called = agent_host::pool::Management::new(port, key, me).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
     assert!(called.is_ok(), "{:?}", called.map(|_| ()));
     assert!(heard.await.unwrap().contains("Bearer rmk_secret"));
 }

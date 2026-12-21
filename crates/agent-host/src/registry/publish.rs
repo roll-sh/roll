@@ -11,8 +11,11 @@
 //! - A link stays inside the tree: a relative one, or an absolute one into the staging folder
 //!   (pointed at the same place in the copy), that the kernel resolves to something in the copy
 //!   once it's all there (a dangling one is refused too). The one link out a package may have is
-//!   a Python environment's to its system interpreter: a file root owns, in folders only root can
-//!   change.
+//!   a Python environment's to its system interpreter (`bin/python3 -> python -> /usr/bin/python3`):
+//!   it must end at a `python…` executable in `/usr/bin` or `/usr/local/bin` that root owns, and
+//!   every step outside the copy must be in folders only root can change. uv is told to use a
+//!   Python of its own in the staging folder (`UV_PYTHON_PREFERENCE=only-managed`), so the usual
+//!   environment has no link out at all.
 //! - What names the staging folder is pointed at the copy: a script's first lines (its `#!`, and
 //!   uv's `exec` line for a long path) and a Python environment's `pyvenv.cfg`.
 //! - At most [`MAX_ENTRIES`] entries, [`MAX_BYTES`] bytes and [`MAX_DEPTH`] folders deep.
@@ -111,7 +114,7 @@ fn copy_checked(from: &Path, dest: &Path) -> anyhow::Result<()> {
     let inside = std::fs::canonicalize(dest)?;
     for (rel, target) in links {
         let to = std::fs::canonicalize(dest.join(&rel)).map_err(|_| anyhow::anyhow!("{} links to nothing in the package ({})", rel.display(), target.display()))?;
-        if !to.starts_with(&inside) && !(target.is_absolute() && system_file(&target)) {
+        if !to.starts_with(&inside) && !reaches_interpreter(&dest.join(&rel), &inside) {
             bail!("{} links outside the package ({})", rel.display(), target.display());
         }
     }
@@ -125,14 +128,23 @@ fn copy_dir(root: &Path, dest_root: &Path, dir: &Path, dest: &Path, depth: usize
     if depth >= MAX_DEPTH {
         bail!("the package's folders go deeper than {MAX_DEPTH}");
     }
-    let mut names: Vec<std::ffi::OsString> =
-        crate::user::as_agent(|| std::fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name())).collect()).with_context(|| format!("listing {}", dir.display()))?;
-    names.sort();
-    for name in names {
-        used.entries += 1;
-        if used.entries > MAX_ENTRIES {
-            bail!("the package has more than {MAX_ENTRIES} files");
+    // Counted as they're read: a folder of millions stops at the limit.
+    let room = MAX_ENTRIES - used.entries;
+    let names = crate::user::as_agent(|| {
+        let mut names = Vec::new();
+        for e in std::fs::read_dir(dir)? {
+            names.push(e?.file_name());
+            if names.len() > room {
+                return Ok(None);
+            }
         }
+        Ok(Some(names))
+    })
+    .with_context(|| format!("listing {}", dir.display()))?;
+    let Some(mut names) = names else { bail!("the package has more than {MAX_ENTRIES} files") };
+    names.sort();
+    used.entries += names.len();
+    for name in names {
         let (src, out) = (dir.join(&name), dest.join(&name));
         let rel = src.strip_prefix(root).expect("under the root").to_path_buf();
         let meta = crate::user::as_agent(|| std::fs::symlink_metadata(&src)).with_context(|| format!("reading {}", rel.display()))?;
@@ -169,13 +181,15 @@ fn copy_file(root: &Path, dest_root: &Path, src: &Path, out: &Path, rel: &Path, 
     }
     let exec = meta.permissions().mode() & 0o100 != 0;
     let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).mode(if exec { 0o755 } else { 0o644 }).open(out).with_context(|| format!("making {}", rel.display()))?;
+    // Within what it said its size was, like the rest.
     let mut head = Vec::new();
-    (&mut file).take(HEADER as u64).read_to_end(&mut head)?;
+    (&mut file).take((HEADER as u64).min(meta.len())).read_to_end(&mut head)?;
+    let read = head.len() as u64;
     let rewrite = head.starts_with(b"#!") || rel.file_name().is_some_and(|n| n == "pyvenv.cfg");
     let head = if rewrite { relocate_head(&head, root, dest_root, rel.file_name().is_some_and(|n| n == "pyvenv.cfg")) } else { head };
     dest.write_all(&head)?;
     // At most what it said its size was (it can't grow the copy past the limit meanwhile).
-    let rest = meta.len().saturating_sub(HEADER as u64);
+    let rest = meta.len().saturating_sub(read);
     std::io::copy(&mut (&mut file).take(rest), &mut dest)?;
     // The mode as said, whatever the umask took away.
     dest.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
@@ -213,7 +227,9 @@ fn link_target(root: &Path, dest_root: &Path, rel: &Path, target: &Path) -> anyh
             }
             return Ok(dest_root.join(inside));
         }
-        if system_file(target) {
+        // Out of the tree: only toward a system Python, which the check after the copy makes sure
+        // of step by step (`reaches_interpreter`).
+        if std::fs::canonicalize(target).is_ok_and(|real| interpreter_shaped(&real)) {
             return Ok(target.to_path_buf());
         }
         return Err(out_of_tree());
@@ -238,28 +254,47 @@ fn lexically_inside(base: &Path, path: &Path) -> Option<PathBuf> {
     Some(at.iter().collect())
 }
 
-/// A file only root can change: it, everything its links go through, and every folder above
-/// them, root's and writable by no one else (a system Python a virtual environment links to).
-fn system_file(path: &Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(path) else { return false };
-    let only_root = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| {
-        use std::os::unix::fs::MetadataExt;
-        m.uid() == 0 && m.mode() & 0o022 == 0
-    });
-    // Each link on the way is root's too (a link's own mode is 0777: its folder decides).
-    let mut hop = path.to_path_buf();
-    for _ in 0..16 {
+/// Root's and writable by no one else.
+fn only_root(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// A folder and every folder above it only root can change.
+fn root_folders(p: &Path) -> bool {
+    p.ancestors().all(|a| a.as_os_str().is_empty() || only_root(a))
+}
+
+/// A Python a virtual environment may link to: `python…` right in `/usr/bin` or `/usr/local/bin`.
+fn interpreter_shaped(real: &Path) -> bool {
+    matches!(real.parent().and_then(Path::to_str), Some("/usr/bin" | "/usr/local/bin")) && real.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("python"))
+}
+
+/// Whether `link` (in the copy, whose real path is `inside`) gets, link by link, to a system
+/// Python: each step that leaves the copy is in folders only root can change, and it ends at an
+/// [`interpreter_shaped`] file root owns and no one else can write.
+fn reaches_interpreter(link: &Path, inside: &Path) -> bool {
+    let mut hop = link.to_path_buf();
+    for _ in 0..40 {
         let Ok(meta) = std::fs::symlink_metadata(&hop) else { return false };
         if !meta.file_type().is_symlink() {
             break;
         }
-        if hop.ancestors().skip(1).any(|a| !a.as_os_str().is_empty() && !only_root(a)) {
+        let Ok(next) = std::fs::read_link(&hop) else { return false };
+        let joined = if next.is_absolute() { next } else { hop.parent().unwrap_or(Path::new("/")).join(next) };
+        // The folder the next step is in, resolved: the copy's, or root's alone.
+        let (Some(parent), Some(name)) = (joined.parent().and_then(|p| std::fs::canonicalize(p).ok()), joined.file_name()) else { return false };
+        if !parent.starts_with(inside) && !root_folders(&parent) {
             return false;
         }
-        let Ok(next) = std::fs::read_link(&hop) else { return false };
-        hop = hop.parent().unwrap_or(Path::new("/")).join(next);
+        hop = parent.join(name);
     }
-    real.is_file() && real.ancestors().all(|a| a.as_os_str().is_empty() || only_root(a))
+    let Ok(real) = std::fs::canonicalize(link) else { return false };
+    let file = std::fs::metadata(&real).is_ok_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0
+    });
+    file && real.parent().is_some_and(root_folders) && interpreter_shaped(&real)
 }
 
 #[cfg(test)]
@@ -272,7 +307,7 @@ mod tests {
         let ok = |rel: &str, t: &str| link_target(root, dest, Path::new(rel), Path::new(t));
         assert_eq!(ok("bin/cline", "../lib/node_modules/cline/bin/cline.js").unwrap(), Path::new("../lib/node_modules/cline/bin/cline.js"));
         assert_eq!(ok("tools/a/bin/python", "/stage/abc/py/cpython/bin/python3").unwrap(), Path::new("/tools/x/npm/py/cpython/bin/python3"));
-        for (rel, t) in [("bin/x", "../../etc/passwd"), ("x", ".."), ("bin/x", "/stage/abc/../other"), ("bin/x", "/home/roll/.local/share/roll/agent/agent.db"), ("bin/x", "/stage/abcd/y")] {
+        for (rel, t) in [("bin/x", "../../etc/passwd"), ("x", ".."), ("bin/x", "/stage/abc/../other"), ("bin/x", "/home/roll/.local/share/roll/agent/agent.db"), ("bin/x", "/stage/abcd/y"), ("bin/x", "/usr/bin/env")] {
             assert!(ok(rel, t).is_err(), "{rel} -> {t}");
         }
     }
@@ -328,5 +363,42 @@ mod tests {
         std::os::unix::fs::symlink("gone", stage.join("deep/x/l")).unwrap();
         let err = copy_tree(&stage, &dest).unwrap_err();
         assert!(err.to_string().contains("links to nothing"), "{err:#}");
+    }
+
+    /// A uv environment on a system Python: `python3 -> python -> /usr/bin/python3` is published,
+    /// and a step through a folder someone else can change, or a link to another system program,
+    /// isn't.
+    #[test]
+    fn a_virtual_environment_may_link_to_the_system_python_only() {
+        let system = Path::new("/usr/bin/python3");
+        if !std::fs::canonicalize(system).is_ok_and(|r| interpreter_shaped(&r)) {
+            eprintln!("skipped: no system /usr/bin/python3 here");
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let stage = base.path().join("stage");
+        let venv = stage.join("tool/bin");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::create_dir_all(stage.join("tool/lib")).unwrap();
+        std::os::unix::fs::symlink("lib", stage.join("tool/lib64")).unwrap();
+        std::os::unix::fs::symlink(system, venv.join("python")).unwrap();
+        std::os::unix::fs::symlink("python", venv.join("python3")).unwrap();
+        std::fs::write(stage.join("tool/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let dest = base.path().join("python");
+        copy_tree(&stage, &dest).unwrap();
+        assert_eq!(std::fs::read_link(dest.join("tool/bin/python3")).unwrap(), Path::new("python"));
+        std::fs::remove_dir_all(&dest).unwrap();
+
+        // Through a folder that isn't root's: someone could point it elsewhere later.
+        std::os::unix::fs::symlink(system, base.path().join("hop")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("hop"), venv.join("py")).unwrap();
+        let err = copy_tree(&stage, &dest).unwrap_err();
+        assert!(err.to_string().contains("tool/bin/py links outside the package"), "{err:#}");
+        std::fs::remove_file(venv.join("py")).unwrap();
+        // Another system program.
+        std::os::unix::fs::symlink("/usr/bin/env", venv.join("env")).unwrap();
+        let err = copy_tree(&stage, &dest).unwrap_err();
+        assert!(err.to_string().contains("tool/bin/env links outside the package"), "{err:#}");
+        assert!(!dest.exists());
     }
 }
