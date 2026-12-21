@@ -2052,8 +2052,9 @@ injected command therefore can't read or change what the daemon keeps:
 - **The container's env is the tenant's.** The owner's provider keys and copied secrets come in
   the container's env, which nothing dynamically linked ever runs with as root: the image's
   entrypoint is `deploy/agent/entry.c`, linked statically against musl (no loader, and musl reads
-  none of those names), on every backend (Fargate's task runs it too, which reads and removes the
-  env `fetch` writes, `ROLL_AGENT_ENV_FILE`). It hands everything but roll's `ROLL_*` variables
+  none of those names), on every backend (Fargate's task command starts it first thing when the
+  image has it, and it reads and removes the env `fetch` writes, `ROLL_AGENT_ENV_FILE`; the task's
+  own env holds nothing of the tenant's). It hands everything but roll's `ROLL_*` variables
   and who and where the process is to the daemon in a sealed memfd (`ROLL_AGENT_TENANT_FD`; no
   write, grow or shrink), drops names that make a loader or a
   runtime load code (`LD_*`, `DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `NODE_OPTIONS`, …:
@@ -2094,6 +2095,14 @@ injected command therefore can't read or change what the daemon keeps:
   thread below `full_access`, the child is held to `auto_edit` too. The relay sends none of those
   commands to a daemon that doesn't name the feature, and a bot's turn brings its home up to it
   first (`home_update`).
+- **Rolling out.** Neither half waits for the other. An image from before two users under the
+  new servers: no `ROLL_AGENT_LAYOUT` (its pin, label or task says nothing of two users), and
+  Fargate's task command falls back to sourcing `/roll/env` as before. A new image under older
+  servers: no `ROLL_AGENT_LAYOUT` either, so one user; on roll's machines and Fargate the container's
+  root has its default capabilities to drop to `roll` with. The one order that matters is the
+  docker backend's, self-hosted: its containers get CAP_SETUID, CAP_SETGID and CAP_KILL from this
+  server on, and the new image under an older server (every capability dropped) refuses to start
+  rather than run as root, so update the server before `ROLL_SANDBOX_IMAGE`.
 - **Off the image** (a person's own `roll agent up`): `ROLL_AGENT_RUN_AS` is unset and nothing
   changes. One user, as before: the person already trusts their own processes.
 

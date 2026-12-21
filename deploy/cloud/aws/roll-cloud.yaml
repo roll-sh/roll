@@ -1707,9 +1707,13 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: { awslogs-group: !Ref RunnerLogs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: preview }
-  # An agent sandbox: the image's own entrypoint (deploy/agent/entry.c, static: nothing dynamic
-  # runs as root with the tenant's env) reads the env `fetch` writes to /roll/env, removes it, and
-  # starts `roll agent up` with its machine token (docs/code/agents.md, "Two users").
+  # An agent sandbox: `roll agent up` with its machine token, from the env `fetch` writes to
+  # /roll/env (the tenant's env is only there: the task's own env is ROLL_AGENT_ENV_FILE and the
+  # image's ENV, and a start overrides only `fetch`'s command). An image with the static entrypoint
+  # (deploy/agent/entry.c) runs it first thing, before anything reads /roll/env: it reads and
+  # removes the file itself, so nothing dynamic runs as root with the tenant's env (docs/code/
+  # agents.md, "Two users"). An older image has none and goes the way it always did. Either image
+  # works under this definition, so the stack and the image pin move in any order.
   SandboxTask:
     Condition: HasSandboxes
     Type: AWS::ECS::TaskDefinition
@@ -1736,6 +1740,8 @@ Resources:
           Image: !Ref SandboxImage
           Essential: true
           Environment: [{ Name: ROLL_AGENT_ENV_FILE, Value: /roll/env }]
+          EntryPoint: [sh, -c]
+          Command: ["[ -x /usr/local/lib/roll/entry ] && exec /usr/local/lib/roll/entry /usr/bin/tini -s -- roll agent up; . /roll/env && rm -f /roll/env && exec roll agent up"]
           DependsOn: [{ ContainerName: fetch, Condition: SUCCESS }]
           MountPoints: [{ SourceVolume: roll, ContainerPath: /roll }]
           # `roll agent up` stops cleanly within 5 s, then the link drains (docs/code/agents.md).

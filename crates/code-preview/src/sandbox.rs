@@ -10,7 +10,8 @@
 //! task the way checks get theirs: in a bundle behind a presigned URL, never in the `RunTask`
 //! request. `fetch` writes it to `/roll/env`, which the image's static entrypoint
 //! (deploy/agent/entry.c, `ROLL_AGENT_ENV_FILE`) reads and removes before anything dynamic runs,
-//! so the tenant's env reaches only what agents run. Names that make programs load code are never
+//! so the tenant's env reaches only what agents run (the template's command starts that entrypoint
+//! when the image has it, else sources the file as an older image always did). Names that make programs load code are never
 //! kept or handed over (`without_injection`).
 //!
 //! After a deployment-key rotation roll code's reseal (`code_control::reseal`, the cluster

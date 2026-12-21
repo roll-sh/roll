@@ -2493,6 +2493,10 @@ to do it (`ROLL_AGENT_LAYOUT`, which no tenant can set), on a home whose marker 
 could have made; a boot as one user ends that for good. The container's env (the owner's keys, copied secrets) reaches only what agents
 run, through a static entrypoint, never names that make programs load code.
 
+The rollout order of servers and the sandbox image doesn't matter on roll's machines or Fargate
+(docs/code/agents.md, "Two users", "Rolling out"): each half works with the other's older one, as
+one user until both are new. Self-hosted docker updates the server first.
+
 Accepted for now:
 - an `rlg_` grant is in the environment of the git process that uses it, which runs as `agent`
   (it works in the agent's repository), so another of the agent's processes can read it there
