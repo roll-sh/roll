@@ -46986,6 +46986,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Ordered partial aggregates over recurring keys** (cand/a364-17, 2026-12-21).
+On plain unfiltered row-id scans with one grouping column and 1–2,048
+estimated groups, widen worker ranges to rebuild groups less often.
+Target 16 rows per group up to a span of 16,384, keeping four ranges per
+worker. The 200k mixed aggregate uses 13 ranges in place of 192. Explicit
+chunk counts, PART_ROWS and the input order for float sums stay unchanged.
+Compare batch text extrema as borrowed bytes before allocating winners.
+Best::changed_by applies the existing tie rule. Reversing the check fails
+the new parallel_scan test. All 1,000 groups match serial PostgreSQL 18.6.
+Plain dist lane B, 1.2160 to 0.4071 G user instructions (18.6 took 0.4601).
+CPU fell from 262.7 to 88.8 ms, still above 18.6 at 68.0 ms. See BENCH.
+Next tackle count(DISTINCT) and the large OFFSET sorts.
+
 **Estimated heap ctids after an unclean close and VACUUM** (cand/a364-16, 2026-12-21).
 On restore reserve offsets through the highest moved row on each old page.
 Treat unknown free space as zero when updating that count. No format change.
