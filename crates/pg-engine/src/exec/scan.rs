@@ -33,6 +33,32 @@ fn split_header_tid(bytes: &[u8]) -> Result<(u64, Option<(u32, u16)>, &[u8])> {
     Ok((xid, tid, &bytes[pos..]))
 }
 
+/// The tuple location and data for an index fetch. Most heap headers
+/// have one or two bytes per field. Leave longer fields and any errors
+/// to the full decoder. The fetch still visits the same heap page.
+#[inline]
+fn picked_header(bytes: &[u8]) -> Result<(Option<crate::catalog::heapsim::Tid>, &[u8])> {
+    let mut pos = 1;
+    let mut short = || -> Option<u16> {
+        let lo = *bytes.get(pos)?;
+        pos += 1;
+        if lo < 128 {
+            return Some(lo as u16);
+        }
+        let hi = *bytes.get(pos)?;
+        pos += 1;
+        (hi < 128).then_some((lo & 127) as u16 | ((hi as u16) << 7))
+    };
+    if bytes.first() == Some(&ROW_HEADER_TID)
+        && short().is_some()
+        && let Some(block) = short()
+        && let Some(off) = short()
+    {
+        return Ok((Some((block as u32, off)), &bytes[pos..]));
+    }
+    split_header_tid(bytes).map(|(_, tid, data)| (tid, data))
+}
+
 /// A stored row's encoded values (after its header).
 pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
     split_header(bytes).map(|(_, d)| d)
@@ -8026,85 +8052,7 @@ impl ScanNode {
     }
 }
 
-/// Sequential scans that supplied a right semi join's first matches.
-pub static SEMI_MATCHES: crate::counter::Counter = crate::counter::Counter::new();
-
 impl Node for ScanNode {
-    /// The order of a right semi join is the order of the first matching
-    /// probe for each key. On a stamped heap, keep that TID per key instead
-    /// of putting every probe row in heap order before testing it.
-    fn semi_matches(&mut self, col: usize, built: &super::pipe::Built, ctx: &ExecCtx) -> Result<Option<Vec<(u32, u32)>>> {
-        use crate::types::DataType;
-        let p = &self.plan;
-        if !self.tid_order || !self.seq_plan() || self.secondary || self.am.is_some() || self.keys.is_some()
-            || self.only.is_some() || self.sample.is_some() || self.kills.is_some() || self.par_tried
-            || self.range_count() > 1 || self.cur_range != 0 || self.iter.is_some()
-            || self.emitted != 0 || p.limit.is_some() || p.mark.is_some() || p.with_key || p.sys
-            || ctx.instrumented() || ctx.snapshot().is_none() || predicate_locked(&p.table, ctx)
-            || !matches!(self.stat, StatTarget::Off | StatTarget::Seq(_))
-            || !p.table.columns.get(col).is_some_and(|c| !c.dropped && matches!(c.ty, DataType::Int2 | DataType::Int4 | DataType::Int8))
-            || super::sizing::tracked(p.table.oid) || p.table.columns.iter().any(|c| c.virtual_gen)
-            || !super::sizing::heap_modelled(&p.table, ctx) || super::sizing::heap_unstamped(&p.table, ctx)
-        {
-            return Ok(None);
-        }
-        // Only comparisons that cannot raise an error may be skipped on a miss.
-        let filter = match &p.filter {
-            None => None,
-            Some(f) => match super::kernel::compile_bound(f, ctx).as_ref().and_then(super::kernel::StoredCmps::of) {
-                Some(c) if c.exact() => Some(c),
-                _ => return Ok(None),
-            },
-        };
-        let mut first = vec![u64::MAX; built.rows.len()];
-        let mut matches = Vec::new();
-        let mut probe = |bytes: &[u8]| {
-            if bytes.first() != Some(&ROW_HEADER_TID) {
-                return None;
-            }
-            let data = row_data_fast(bytes)?;
-            let mut pos = 0;
-            if crate::storage::sst::get_varint(data, &mut pos).ok()? as usize <= col {
-                return None;
-            }
-            crate::storage::cols::skip_cols(data, &mut pos, col).ok()?;
-            let Some(x) = super::kernel::stored_int(data, pos)? else { return Some(()) };
-            let span = built.int_span(x)?;
-            if span.1 == 0 {
-                return Some(());
-            }
-            if let Some(c) = &filter && !c.passes(data)? {
-                return Some(());
-            }
-            let tid = super::heaporder::tid_rank(stored_tid(bytes)?);
-            let slot = &mut first[span.0 as usize];
-            if *slot == u64::MAX {
-                matches.push(span);
-            }
-            *slot = (*slot).min(tid);
-            Some(())
-        };
-        let mut read = 0;
-        self.heap_mode(ctx);
-        while self.refill_rows(ctx, true)? {
-            ctx.check()?;
-            read += self.rb.len() as i64;
-            for i in 0..self.rb.len() {
-                if probe(self.rb.value_in(i).0).is_none() {
-                    // A missing column, external value or unexpected encoding:
-                    // restart at the same snapshot. No counts or matches escaped.
-                    self.restart();
-                    return Ok(None);
-                }
-            }
-        }
-        self.count_read(read, ctx);
-        self.prune_to(self.nblocks, ctx);
-        matches.sort_unstable_by_key(|s| first[s.0 as usize]);
-        SEMI_MATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(matches))
-    }
-
     /// count(*) over a plain sequential scan: its rows counted as `next` would return them
     /// (pruned, counted in the statistics, filtered as `LazyScan` filters them), none made.
     fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
@@ -8510,7 +8458,16 @@ impl Node for ScanNode {
                         return Ok(false);
                     }
                     crate::storage::cols::skip_cols(data, &mut pos, *col as usize)?;
-                    f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?;
+                    use crate::storage::row::tag;
+                    match data.get(pos..) {
+                        Some([tag::FLOAT8, rest @ ..]) if rest.len() >= 8 => {
+                            f(&Value::Float8(f64::from_le_bytes(rest[..8].try_into().unwrap())))?;
+                        }
+                        Some([tag::FLOAT4, rest @ ..]) if rest.len() >= 4 => {
+                            f(&Value::Float4(f32::from_le_bytes(rest[..4].try_into().unwrap())))?;
+                        }
+                        _ => f(&crate::storage::cols::decode_value_fast(data, &mut pos)?)?,
+                    }
                 }
                 Stored::Row(row) => {
                     let [v] = row.as_slice() else { return Err(crate::error::internal("expected one projected index column")) };
@@ -8571,6 +8528,30 @@ impl Node for ScanNode {
             }
             let one = self.one.take();
             self.pick_or_batch(one.as_ref().map(|(k, v)| (&k[..], &v[..])), &cols, f, ctx)?;
+            // A dense batch often has many entries with no equal key.
+            // Stop before any tie, missing row or possible continuation
+            // in the following batch. next_secondary_ref handles those.
+            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() {
+                let distinct = self.distinct && ctx.snapshot().is_some();
+                while self.epos + 1 < self.erow.len() {
+                    let i = self.epos;
+                    let row = self.erow[i];
+                    if row == NO_ROW || self.erow[i + 1] == NO_ROW {
+                        break;
+                    }
+                    let prefix = entry_prefix(&self.erb, i);
+                    if !distinct && prefix == entry_prefix(&self.erb, i + 1) {
+                        break;
+                    }
+                    ctx.check()?;
+                    self.epos += 1;
+                    self.rb.set_pos(row as usize);
+                    if let Some(k) = &mut self.kills {
+                        k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
+                    }
+                    self.pick_or_batch(None, &cols, f, ctx)?;
+                }
+            }
         }
     }
 
@@ -9616,7 +9597,7 @@ impl ScanNode {
             return Ok(());
         }
         self.count_row(ctx);
-        let (_, tid, data) = split_header_tid(bytes)?;
+        let (tid, data) = picked_header(bytes)?;
         // picks requires an index and excludes a scan of one given row.
         Self::note_heap_fetch(&mut self.fetcher, self.plan.table.oid, key, tid, ctx);
         // (A filter the key range applies exactly holds: checked again in debug builds, not one
