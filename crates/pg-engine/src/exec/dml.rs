@@ -3990,9 +3990,21 @@ impl FreshUnique {
     }
 }
 
-/// Rows a bulk load (a held COPY, an INSERT … SELECT) stores through the write buffer before
-/// it opens the sink, whose room is the buffer's size: a small load isn't worth that.
+/// Open the sink after this many rows unless the source already looks large. Starting
+/// with the first row keeps a buffered prefix from spanning the table and all its indexes
+/// in one file at commit, which would force the store to compact the sink's runs.
 const SINK_AFTER: u64 = 10_000;
+
+fn large_insert_source(p: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan as P;
+    match p {
+        P::Project { input, .. } => large_insert_source(input),
+        P::Values { rows, .. } => rows.len() >= SINK_AFTER as usize,
+        P::Scan(s) => s.est.1 >= SINK_AFTER as f64 && s.limit.is_none_or(|n| n >= SINK_AFTER as usize),
+        P::FunctionScan { calls, .. } => calls.iter().any(|c| crate::sql::costs::call_rows(&c.func, &c.args) >= SINK_AFTER as f64),
+        _ => false,
+    }
+}
 
 /// Write an inserted row and its index entries; its AFTER ROW event queued.
 fn store_inserted(
@@ -4178,9 +4190,11 @@ pub struct InsertNode {
     copy_err: Option<Error>,
     /// COPY FROM's bulk insert into the table's modelled heap.
     copy_load: Option<super::sizing::CopyLoad>,
-    /// COPY's fresh writes through the transaction's sink (`Txn::open_sink`): None, not
+    /// Fresh writes through the transaction's sink (`Txn::open_sink`): None, not
     /// for this load; Some(false) once it may, Some(true) while open.
     sink: Option<bool>,
+    /// INSERT … SELECT opens the sink on the first actual row at or past this count.
+    sink_after: u64,
     /// The last row went to a partition laid out as the root: RETURNING reads it from the
     /// routing's own (virtual) slot, which has no transaction system columns.
     virtual_slot: bool,
@@ -4633,6 +4647,7 @@ impl InsertNode {
             let virt = t.columns.iter().map(|c| c.virtual_gen).collect();
             ctx.txn.borrow_mut().start_load(t.oid, types, virt);
         }
+        let sink_after = if select_bulk && plain && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
             plan,
             source,
@@ -4647,6 +4662,7 @@ impl InsertNode {
             copy_err: None,
             copy_load,
             sink,
+            sink_after,
             virtual_slot: false,
             queue_mark: None,
             retry: None,
@@ -4976,14 +4992,14 @@ impl InsertNode {
     /// that can't go in as stored inserted decoded (`plain_row`), as the rows `next` reads
     /// one by one would go in: the source is then done (`source_done`).
     fn insert_each_stored(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let InsertNode { plan, source, stored, plain_counts, sink, source_done, .. } = self;
+        let InsertNode { plan, source, stored, plain_counts, sink, sink_after, source_done, .. } = self;
         let Some(Some(si)) = stored.as_ref() else { return Ok(()) };
         let (plan, plain_counts): (&InsertPlan, &std::cell::Cell<i64>) = (plan, plain_counts);
         // (Rows staged go in before anything else does: a decoded row, the sink opening, the
         // source's end or error.)
         let mut staged = Staged::default();
         let mut each = |s: super::Stored<'_>| -> Result<bool> {
-            if *sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
+            if *sink == Some(false) && ctx.processed.get() >= *sink_after {
                 si.flush(plan, &mut staged, plain_counts, ctx)?;
                 let mut txn = ctx.txn.borrow_mut();
                 *sink = txn.open_sink().then_some(true);
@@ -5463,7 +5479,7 @@ impl Node for InsertNode {
                 (None, Copied::Values(src)) => {
                     // (Its rows are stored as they go, final: the sink takes them once there
                     // are enough to be worth its room.)
-                    if self.sink == Some(false) && ctx.processed.get() >= SINK_AFTER {
+                    if self.sink == Some(false) && ctx.processed.get() >= self.sink_after {
                         let mut txn = ctx.txn.borrow_mut();
                         self.sink = txn.open_sink().then_some(true);
                         if self.sink.is_some() {
