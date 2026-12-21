@@ -1460,6 +1460,61 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
+/// Equal keys in a nonunique index are in heap order, even after inserts
+/// reuse space near the start of the heap. Compare the full join with the
+/// same snapshot through the serial path and check PostgreSQL's scan counts.
+#[test]
+fn modelled_lookup_ties() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t (k int, b int, v int, pad text); \
+             INSERT INTO t SELECT i % 307, i % 3, i, repeat('a',100) FROM generate_series(1,12000) i; \
+             CREATE INDEX t_pkey ON t(k,b); DELETE FROM t WHERE v <= 5000",
+        ).unwrap();
+        s.query("VACUUM t").unwrap();
+        s.query("INSERT INTO t SELECT i % 307, i % 3, i, repeat('a',100) FROM generate_series(12001,14000) i").unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0",
+        ).unwrap();
+        let join = "FROM (VALUES (7,1),(6,2),(7,1),(500,1)) q(a,c) LEFT JOIN t ON t.k=q.a AND t.b=q.c";
+        let q = format!("SELECT array_agg(v) {join}");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Index Scan using t_pkey"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, &q);
+        s.query("ROLLBACK").unwrap();
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::serial_started();
+        assert_eq!(out(&mut s, &q), serial);
+        assert!(pg_engine::exec::lookup::serial_started() > started);
+        let now = ios_stats(&mut s);
+        assert_eq!([now[0] - before[0], now[1] - before[1], now[2] - before[2]], [4, 30, 30]);
+        assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(12901)]"]);
+        let end = ios_stats(&mut s);
+        assert_eq!([end[0] - now[0], end[1] - now[1], end[2] - now[2]], [1, 1, 1]);
+
+        // The same lookup in a scan pipeline. The leading scan's heap has
+        // enough pages for chunks, with only three probe rows surviving.
+        s.query(
+            "CREATE TABLE probe AS SELECT i, CASE WHEN i = 2 THEN 6 ELSE 7 END a, \
+             CASE WHEN i = 2 THEN 2 ELSE 1 END c FROM generate_series(1,12000) i; \
+             ANALYZE probe; SET max_parallel_workers_per_gather = 2",
+        ).unwrap();
+        let q = "SELECT array_agg(v) FROM probe LEFT JOIN t ON t.k = probe.a AND t.b = probe.c WHERE i <= 3";
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        let started = pg_engine::exec::lookup::started();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(pg_engine::exec::lookup::started() > started, "{:?}", out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")));
+    });
+}
+
 /// A unique index's lookups in the workers (`Lookup::unique`: its one visible entry probed)
 /// after updates that moved rows to other keys and back: the entries of the old versions
 /// are still there, the rows are those the serial scans find.
@@ -1902,6 +1957,53 @@ fn parallel_fetches_match_serial_inner() {
         out(&mut s, q);
         assert_eq!(pg_engine::exec::parscan::started_here() > started, workers, "{q}");
     }
+}
+
+/// PostgreSQL 18.6 counts every matching index entry as a heap fetch before
+/// the filter, but only the first fetch under LIMIT. Exercise duplicate and
+/// NULL keys, a timestamp bound on dates, and the fallback after an update.
+#[test]
+fn modelled_bitmap_aggregate() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::inline_started;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (id int, v numeric(15,2), d date); \
+             INSERT INTO t SELECT i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END, \
+             CASE WHEN i % 19 <> 0 THEN date '2024-01-01' + i % 100 END FROM generate_series(1,12000) i; \
+             CREATE INDEX t_pkey ON t (d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("SET enable_indexscan = off; SET enable_seqscan = off; SET max_parallel_workers_per_gather = 0").unwrap();
+        let range = "FROM t WHERE d >= date '2024-01-10' AND d < timestamp '2024-02-01 01:00'";
+        let q = format!("SELECT count(*),sum(v) {range} AND v > 0.50");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan"), "{plan}");
+        let before = ios_stats(&mut s);
+        let started = inline_started();
+        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1358::bigint, 1528.75"));
+        assert!(inline_started() > started);
+        let delta = |s: &mut Session| -> [i64; 4] {
+            let after = ios_stats(s);
+            std::array::from_fn(|i| after[i] - before[i])
+        };
+        assert_eq!(delta(&mut s), [1, 2615, 0, 2615]);
+        assert_eq!(out(&mut s, &format!("SELECT id {range} LIMIT 1")), ["[Int4(9)]"]);
+        assert_eq!(delta(&mut s), [2, 5230, 0, 2616]);
+        let product = "SELECT sum(v * v) FROM t WHERE d >= date '2024-01-10' AND d < date '2024-01-01' + interval '1 month' AND v > 0.60 - 0.10";
+        let started = inline_started();
+        let bitmap = out(&mut s, product);
+        assert!(inline_started() > started);
+        s.query("RESET enable_seqscan; SET enable_bitmapscan = off").unwrap();
+        assert_eq!(bitmap, out(&mut s, product));
+        s.query("SET enable_seqscan = off; RESET enable_bitmapscan").unwrap();
+        s.query("UPDATE t SET v=1.5 WHERE id=9").unwrap();
+        let started = inline_started();
+        assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1359::bigint, 1530.25"));
+        assert_eq!(inline_started(), started);
+    });
 }
 
 /// A bitmap whose quals read only index columns of fixed-width types checks them on the
