@@ -2866,6 +2866,19 @@ fn stored_pick_body() {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     }
     assert_eq!(STORED_SORTS.load(Relaxed), before, "sorts that hold rows as values");
+
+    // A placed UPDATE moves the first tuple away from its key position.
+    // Even above the parallel threshold, ties must see serial heap order.
+    pg_engine::exec::sizing::with_max_versions(10, || {
+        s.query("CREATE TABLE moved(id int, k int) WITH (autovacuum_enabled=off)").unwrap();
+        s.query("INSERT INTO moved SELECT i, 1 FROM generate_series(1,8192) i").unwrap();
+        s.query("UPDATE moved SET k = 1 WHERE id = 1").unwrap();
+        s.query("SET min_parallel_table_scan_size = 0").unwrap();
+        let q = "SELECT id, k FROM moved ORDER BY k OFFSET 3000 LIMIT 4000";
+        let serial = without_serial_inline(|| out(&mut s, q));
+        assert_eq!(serial.len(), 4000);
+        assert_eq!(out(&mut s, q), serial);
+    });
 }
 
 /// A full sort over a sequential scan holds the scan's rows as they are stored
