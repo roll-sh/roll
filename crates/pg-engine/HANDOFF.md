@@ -13903,19 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
-## Keeping generated loads out of compaction (cand/a367-5c, 2026-12-21)
+## Keeping generated loads out of compaction (cand/a367-5d, 2026-12-21)
 
 A large plain INSERT SELECT opens the sink after first-row defaults and checks.
 The sink hides writes until it closes. In 5b an index or CHECK function could
-insert duplicate primary keys or miss earlier rows through a STABLE wrapper.
-COPY and later collisions past 10k rows also failed on 63a40615ae.
-Heap deferral, FreshUnique and the sink now require plain sources and targets
-with known built-in operations. Other loads use ordinary writes. Savepoints
-journal nested writes. At commit split buffered fresh writes around disjoint runs.
-Keeping all blocks cached added 5 MiB at init and 10 MiB overall. After a
-measured reload, unindexed ANALYZE and primary builds on modelled heaps reuse
-warm blocks and leave cold ones to queries. Peak RSS fell in both orders.
-Plain dist instructions fell 10.2% at pgbench init, 12.0% for OLTP and 0.6% for analytic.
+insert duplicate keys or miss earlier rows through a STABLE wrapper. In 5c an
+internal alias could disguise a callback as md5. Check registered names and
+OIDs before deferring, using FreshUnique or opening a sink. Sequence and time
+defaults, scalar casts and IN comparisons qualify. Retain rows for AFTER and
+transition events after close. Journal nested savepoint writes. Split buffered
+fresh writes around disjoint runs at commit. Keeping all blocks cached added
+5 MiB at init and 10 MiB overall. After a measured reload, unindexed ANALYZE
+and primary builds on modelled heaps reuse warm blocks and leave cold ones to queries.
+Plain dist pgbench and OLTP instructions fell 10% and 12%. Analytic cycles rose 3.2%.
+Serial COPY alone used similar CPU. Peak RSS rose in one order (BENCH).
 Next investigate heap placement, expression evaluation and btree inserts.
 
 ## Generated loads and index statistics (cand/a367-4, 2026-12-21)
