@@ -2409,10 +2409,10 @@ impl TxnState {
         if self.log.is_some() {
             return Ok(None);
         }
-        // Use TRUNCATE's exact marker key. A later TRUNCATE supersedes
-        // this deletion, and no marker is a prefix of another when SSTs
-        // append the inverted version. Recovery keeps only the latest
-        // marker per start, so never narrow a previous table deletion.
+        // Use the ordinary TRUNCATE marker so a later TRUNCATE supersedes
+        // this deletion. Recovery keeps only the latest marker per start.
+        // Leave legacy whole-table markers to TRUNCATE, which can add a
+        // separate heap marker starting at the prefix plus a zero byte.
         let start = index_prefix(oid, 0);
         let end = index_prefix(oid, 1);
         if self.get_raw(&crate::storage::rdel::marker_key(&start))?.is_some_and(|prev| prev.as_ref() > end.as_slice()) {

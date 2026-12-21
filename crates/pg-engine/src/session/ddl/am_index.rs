@@ -62,7 +62,7 @@ impl Ddl<'_, '_> {
             .then(|| (ix.oid, (ix.id, self.cat.relfilenode(ix.oid).unwrap_or(ix.oid))))
     }
 
-    /// Old native files to retire after CLUSTER or REFRESH assigns new ones.
+    /// Old native files to retire after a heap swap assigns new ones.
     pub(super) fn native_files(&self, t: &Table) -> Vec<(u32, (u32, u32))> {
         if self.cat.access_methods.is_empty() {
             return Vec::new();
@@ -71,7 +71,7 @@ impl Ddl<'_, '_> {
     }
 
     /// After a statement: the indexes of native methods it gave new storage (TRUNCATE, a
-    /// table rewrite, VACUUM FULL) are built again there, as
+    /// table rewrite) are built again there, as
     /// PostgreSQL rebuilds an index in its new relfilenode.
     pub(super) fn rebuild_renewed_am_indexes(&mut self, before: &[(u32, (u32, u32))]) -> Result<()> {
         if before.is_empty() {

@@ -200,3 +200,33 @@ fn refresh_keeps_the_previous_native_index_until_commit() {
         }
     }
 }
+
+#[test]
+fn vacuum_full_evaluates_each_index_once_as_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "d");
+    s.query(
+        "CREATE EXTENSION bloom;
+         CREATE ROLE alice;
+         CREATE ROLE bob;
+         CREATE TABLE t(i int);
+         INSERT INTO t VALUES (1), (2), (3);
+         CREATE FUNCTION mark(i int, tag text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
+         BEGIN
+           RAISE NOTICE '% % % %', tag, i, current_user, current_setting('search_path');
+           RETURN i;
+         END $$;
+         CREATE INDEX t_bloom ON t USING bloom (mark(i, 'native')) WHERE i > 1;
+         CREATE INDEX t_tree ON t (mark(i, 'tree'));
+         ALTER TABLE t OWNER TO alice;
+         GRANT MAINTAIN ON t TO bob;
+         SET ROLE bob;",
+    )
+    .unwrap();
+    s.notices.clear();
+    s.query("VACUUM FULL t").unwrap();
+    let actual: Vec<_> = s.notices.iter().map(|n| n.message.as_str()).collect();
+    let expected = ["native 2", "native 3", "tree 1", "tree 2", "tree 3"]
+        .map(|tag| format!("{tag} alice pg_catalog, pg_temp"));
+    assert_eq!(actual, expected);
+}
