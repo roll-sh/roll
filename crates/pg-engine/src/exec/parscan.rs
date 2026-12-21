@@ -5101,6 +5101,19 @@ impl ParScan {
         workers * chunks_per_worker()
     }
 
+    /// Each ordered part rebuilds its groups at every cut. With recurring
+    /// keys, aim for sixteen rows per group while keeping enough ranges
+    /// for the workers to balance. The row id span bounds read-ahead
+    /// independently of ANALYZE. Tests can still specify a chunk count.
+    pub(super) fn grouped_chunks(workers: usize, span: u64, distinct: f32) -> usize {
+        let n = Self::chunks(workers);
+        if CHUNKS_HERE.with(|c| c.get() != 0) || !(1.0..=2048.0).contains(&distinct) {
+            return n;
+        }
+        let target = (distinct as u64 * 16).min(16_384);
+        n.min(span.div_ceil(target).max(workers as u64 * 4) as usize)
+    }
+
     fn hand_out(&mut self) {
         // (An inline scan runs its chunks as they are reached: `next_piece`.)
         if self.inline.is_some() {
