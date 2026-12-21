@@ -277,30 +277,41 @@ fn prepared_rewrite_keeps_heap_positions() {
     });
 }
 
-/// SET UNLOGGED materializes a missing value after the ALTER has already
-/// drained its rewrite list. Aborting must restore the pre-ALTER positions.
+fn updated_heap(s: &mut Session) {
+    run(s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
+        INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
+        CREATE UNIQUE INDEX t_i ON t(id);
+        UPDATE t SET v=v+1 WHERE id%7=0");
+}
+
+/// SET UNLOGGED can rewrite the rows after the ALTER has already drained
+/// its rewrite list, to materialize a default or include a concurrent commit.
 #[test]
-fn rollback_after_materializing_a_missing_value() {
+fn rollback_after_rekey() {
     with_max_versions(10, || {
-        let dir = tempfile::tempdir().unwrap();
-        let eng = open(dir.path());
-        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-        run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
-            INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
-            CREATE UNIQUE INDEX t_i ON t(id);
-            UPDATE t SET v=v+1 WHERE id%7=0;
-            ALTER TABLE t ADD COLUMN m int DEFAULT 7");
-        let probe = "SELECT ctid, xmin, v, m FROM t WHERE id=165";
-        let initial = rows(&mut s, probe);
-        assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id=165"), ["[Tid(0, 165)]"]);
-        run(&mut s, "BEGIN; ALTER TABLE t SET UNLOGGED; ROLLBACK");
-        assert_eq!(rows(&mut s, probe), initial);
-        let mut other = eng.connect(2, "postgres", "postgres", "w").unwrap();
-        run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
-        run(&mut other, "UPDATE t SET v=99 WHERE id=1");
-        run(&mut s, "ALTER TABLE t SET UNLOGGED; ROLLBACK");
-        assert_eq!(rows(&mut s, probe), initial);
-        assert_eq!(rows(&mut s, "SELECT v FROM t WHERE id=1"), ["[Int4(99)]"]);
+        for concurrent in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            updated_heap(&mut s);
+            let probe = "SELECT ctid, xmin, v FROM t WHERE id=165";
+            let initial = rows(&mut s, probe);
+            assert_eq!(rows(&mut s, "SELECT ctid FROM t WHERE id=165"), ["[Tid(0, 165)]"]);
+            if concurrent {
+                run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+                let mut other = eng.connect(2, "postgres", "postgres", "w").unwrap();
+                run(&mut other, "UPDATE t SET v=99 WHERE id=1");
+            } else {
+                run(&mut s, "ALTER TABLE t ADD COLUMN m int DEFAULT 7;\nBEGIN");
+            }
+            run(&mut s, "ALTER TABLE t SET UNLOGGED;\nROLLBACK");
+            assert_eq!(rows(&mut s, probe), initial, "concurrent {concurrent}");
+            if concurrent {
+                assert_eq!(rows(&mut s, "SELECT v FROM t WHERE id=1"), ["[Int4(99)]"]);
+            } else {
+                assert_eq!(rows(&mut s, "SELECT m FROM t WHERE id=165"), ["[Int4(7)]"]);
+            }
+        }
     });
 }
 
@@ -313,12 +324,10 @@ fn rollback_alter_keeps_page_space() {
             let dir = tempfile::tempdir().unwrap();
             let eng = open(dir.path());
             let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
-                INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
-                CREATE UNIQUE INDEX t_i ON t(id);
-                UPDATE t SET v=v+1 WHERE id%7=0");
+            updated_heap(&mut s);
             run(&mut s, alter);
-            rows(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3) RETURNING id, ctid")
+            run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3)");
+            rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id")
         };
         let plain = next("");
         assert_eq!(plain, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
@@ -334,10 +343,7 @@ fn rollback_alter_modelled_savepoint() {
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    run(&mut s, "CREATE TABLE t(id int, v int) WITH (autovacuum_enabled=off);
-        INSERT INTO t SELECT i,i FROM generate_series(1,200) i;
-        CREATE UNIQUE INDEX t_i ON t(id);
-        UPDATE t SET v=v+1 WHERE id%7=0");
+    updated_heap(&mut s);
     let scan = "SELECT id, ctid FROM t";
     let before = rows(&mut s, scan);
     run(&mut s, "BEGIN;
@@ -1252,6 +1258,64 @@ fn measured_sizes_from_stored_rows() {
         }
         let pages = rows(&mut s, "SELECT relpages > 0, reltuples FROM pg_class WHERE relname = 'm2'");
         assert_eq!(pages, ["[Bool(true), Float4(1500.0)]"]);
+    });
+}
+
+/// External text and bytea values have a chunk id matching the chunks
+/// readable through pg_toast. Compressed inline values and expressions don't.
+#[test]
+fn toast_chunk_ids_past_the_model() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE c(id int, v text, other bytea, n int) WITH (autovacuum_enabled=off);
+            INSERT INTO c SELECT i, 'tiny', NULL, 0 FROM generate_series(1,11) i;
+            INSERT INTO c SELECT 12, string_agg(md5(i::text),'' ORDER BY i),
+                decode(string_agg(md5(i::text),'' ORDER BY i),'hex'), 0 FROM generate_series(1,400) i;
+            INSERT INTO c SELECT 13, repeat('x', 12800), NULL, 0");
+        s.query("CREATE FUNCTION c_chunks(OUT chunk_id oid, OUT chunk_seq int, OUT len int)
+            RETURNS SETOF record LANGUAGE plpgsql AS $$
+            BEGIN
+              RETURN QUERY EXECUTE format('SELECT chunk_id, chunk_seq, length(chunk_data) FROM %s ORDER BY 2',
+                (SELECT reltoastrelid::regclass FROM pg_class WHERE relname = 'c'));
+            END $$").unwrap();
+        let check = |s: &mut Session, phase: &str| {
+            assert_eq!(rows(s, "SELECT id, pg_column_toast_chunk_id(v) IS NOT NULL,
+                pg_column_toast_chunk_id(other) IS NOT NULL, pg_column_toast_chunk_id(v || '') IS NULL
+                FROM c WHERE id >= 11 ORDER BY id"), [
+                "[Int4(11), Bool(false), Bool(false), Bool(true)]",
+                "[Int4(12), Bool(true), Bool(true), Bool(true)]",
+                "[Int4(13), Bool(false), Bool(false), Bool(true)]"
+            ], "{phase}");
+            assert_eq!(rows(s, "SELECT sum(len), count(*) FROM c_chunks() GROUP BY chunk_id ORDER BY 1"),
+                ["[Int8(6400), Int8(4)]", "[Int8(12800), Int8(7)]"], "{phase}");
+            assert_eq!(rows(s, "SELECT pg_column_toast_chunk_id(v) IN (SELECT chunk_id FROM c_chunks())
+                FROM c WHERE id=12"), ["[Bool(true)]"], "{phase}");
+        };
+        check(&mut s, "original");
+        let id = "SELECT pg_column_toast_chunk_id(v) FROM c WHERE id=12";
+        let saved = rows(&mut s, id);
+        run(&mut s, "UPDATE c SET n=123 WHERE id=12");
+        assert_eq!(rows(&mut s, id), saved);
+        run(&mut s, "ALTER TABLE c ALTER COLUMN n TYPE bigint");
+        check(&mut s, "rewritten");
+        let rewritten = rows(&mut s, id);
+        assert_ne!(rewritten, saved);
+        drop(s);
+        eng.shutdown();
+        let reopened = open(dir.path());
+        let mut s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s, "reopened");
+        assert_eq!(rows(&mut s, id), rewritten);
+
+        // Both values fit inline separately. PostgreSQL moves the larger
+        // one out, with a different id on each row even for equal bytes.
+        run(&mut s, "CREATE TABLE c2(id int, v text STORAGE EXTERNAL, other text STORAGE EXTERNAL);
+            INSERT INTO c2 SELECT i, 'tiny', NULL FROM generate_series(1,11) i;
+            INSERT INTO c2 SELECT i, repeat('x',1500), repeat('y',1400) FROM generate_series(12,13) i");
+        assert_eq!(rows(&mut s, "SELECT count(DISTINCT pg_column_toast_chunk_id(v)),
+            count(pg_column_toast_chunk_id(other)) FROM c2"), ["[Int8(2), Int8(0)]"]);
     });
 }
 
