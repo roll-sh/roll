@@ -840,7 +840,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             // (An error deciding (a bound's, a read's, a cancel) is the scan's at its first read,
             // `FailOnRead`, as the bitmap's index scans would raise it as it begins: not run again.)
             // (Not when a key runs something: its index scans evaluate it as they begin.)
-            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, ctx) } {
+            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, false, ctx) } {
                 Ok(Some(node)) => return Ok(node),
                 Ok(None) => {}
                 Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
@@ -2388,7 +2388,7 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
             let dense = secondary && tuples > 0.0 && super::sizing::is_estimated(t.oid, &ctx.sess.db);
             // (Quals reading only index columns whose entries give their values back are
             // checked on the entries: the rows aren't read here and again by the heap scan.)
-            let ecols = entry_columns(t, index, bounds, quals, ctx);
+            let ecols = super::sizing::is_estimated(t.oid, &ctx.sess.db).then(|| entry_columns(t, index, bounds, quals, ctx)).flatten();
             let mut sorted_keys: Vec<Vec<u8>> = Vec::new();
             // An index not read by its entries (GIN, GiST, SP-GiST, BRIN): the rows its
             // search structure places near the conditions, else every row.
@@ -2797,9 +2797,10 @@ thread_local! {
 /// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
 pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A bitmap heap scan selecting many rows of a table too big to model, run as a
-/// sequential scan of the table checking the bitmap's conditions and the filter: the same
-/// rows in the same (heap) order, read in the table's order (and in parallel) rather than
+/// A bitmap heap scan selecting many rows of a table too big to model, or a single
+/// exact bitmap under an aggregate on a modelled heap (`aggregate_bitmap`), run as a
+/// sequential scan checking the bitmap and the filter. With an exact, unordered
+/// aggregate the keys suffice. Otherwise check the conditions in heap order rather than
 /// looked up one by one. Not under EXPLAIN ANALYZE (its counters are the bitmap's) or
 /// predicate locking (which locks what the scan reads); the cumulative statistics are
 /// counted as the bitmap scan counts them.
@@ -2807,8 +2808,9 @@ fn dense_bitmap_scan(
     s: &ScanPlan,
     q: &BitmapQual,
     need: Option<&[bool]>,
+    exact: bool,
     ctx: &ExecCtx,
-) -> Result<Option<BoxNode>> {
+) -> Result<Option<Box<ScanNode>>> {
     if ctx.instrumented()
         || s.mark.is_some()
         || s.sample.is_some()
@@ -2816,7 +2818,7 @@ fn dense_bitmap_scan(
         || s.index.is_some()
         || s.table.pk_clustered()
         || predicate_locked(&s.table, ctx)
-        || !super::sizing::is_estimated(s.table.oid, &ctx.sess.db)
+        || (!exact && !super::sizing::is_estimated(s.table.oid, &ctx.sess.db))
     {
         return Ok(None);
     }
@@ -2830,6 +2832,7 @@ fn dense_bitmap_scan(
         t: &Arc<Table>,
         q: &BitmapQual,
         ctx: &ExecCtx,
+        exact: bool,
         counted: &mut Vec<(u32, i64, bool)>,
         keys: &mut Option<Option<super::parscan::KeySet>>,
     ) -> Result<Option<(f64, crate::sql::expr::Expr)>> {
@@ -2850,6 +2853,9 @@ fn dense_bitmap_scan(
                 // checked by a kernel over one row the entries' values are put in; what it
                 // leaves to `eval` is evaluated.)
                 let ecols = entry_columns(t, index, bounds, quals, ctx);
+                if exact && ecols.is_none() {
+                    return Ok(None);
+                }
                 let kernel = ecols.as_ref().and_then(|_| super::kernel::compile(&Expr::And(quals.iter().map(|q| q.orig.clone()).collect())));
                 let mut row = vec![Value::Null; t.columns.len()];
                 // (The entries' keys a batch at a time. An entry's values are fixed-width
@@ -2899,10 +2905,11 @@ fn dense_bitmap_scan(
                                     None => false,
                                 }
                             });
-                            let pass = !decoded
-                                || kernel.as_ref().and_then(|f| f.passes(&row[..])).unwrap_or_else(|| {
-                                    quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true))
-                                });
+                            let pass = match kernel.as_ref().filter(|_| decoded).and_then(|f| f.passes(&row[..])) {
+                                Some(pass) => pass,
+                                None if exact => return Ok(None),
+                                None => !decoded || quals.iter().all(|c| eval_bool(&c.orig, &row, ctx).unwrap_or(true)),
+                            };
                             last = decoded.then(|| (k[8..pos].to_vec(), pass));
                             n += i64::from(pass);
                             if pass {
@@ -2921,7 +2928,7 @@ fn dense_bitmap_scan(
                 // (The keys of one index's entries only.)
                 *keys = None;
                 for x in list {
-                    let Some((n, e)) = entries(t, x, ctx, counted, keys)? else { return Ok(None) };
+                    let Some((n, e)) = entries(t, x, ctx, exact, counted, keys)? else { return Ok(None) };
                     ns.push(n);
                     es.push(e);
                 }
@@ -2951,7 +2958,7 @@ fn dense_bitmap_scan(
     }
     let mut counted = Vec::new();
     let mut keys = Some(None);
-    let Some((n, cond)) = entries(&s.table, q, ctx, &mut counted, &mut keys)? else {
+    let Some((n, cond)) = entries(&s.table, q, ctx, exact, &mut counted, &mut keys)? else {
         return Ok(None);
     };
     if n * 32.0 < tuples {
@@ -2960,19 +2967,27 @@ fn dense_bitmap_scan(
     // (Rows the bitmap doesn't select are passed over by their keys before they're decoded,
     // by the workers' chunks: `KeyedFill`.)
     let keyset = keys.flatten().map(|k| Arc::new(k.ready()));
+    if exact && keyset.as_ref().is_none_or(|k| k.len() != n as usize) {
+        return Ok(None);
+    }
     DENSE_BITMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (Counted as it begins, at its first read: `ScanNode::begin`.)
     let stat = if super::pgstat::scan_counts(ctx) {
-        StatTarget::Dense(Box::new(DenseCounts { indexes: counted, table: s.table.oid, fetched: n.min(tuples) as i64 }))
+        let fetched = if exact { n } else { n.min(tuples) };
+        StatTarget::Dense(Box::new(DenseCounts { indexes: counted, table: s.table.oid, fetched: fetched as i64 }))
     } else {
         StatTarget::Off
     };
     let mut plan = s.clone();
     plan.access = Access::Seq;
-    plan.filter = Some(match s.filter.clone() {
-        Some(f) => crate::sql::expr::Expr::And(vec![cond, f]),
-        None => cond,
-    });
+    plan.filter = if exact {
+        s.filter.as_ref().and_then(|f| bitmap_filter(f, q, &[]))
+    } else {
+        Some(match s.filter.clone() {
+            Some(f) => Expr::And(vec![cond, f]),
+            None => cond,
+        })
+    };
     let need = scan_need(&plan, need, ctx);
     let p = index_prefix(s.table.oid, 0);
     Ok(Some(Box::new(ScanNode {
@@ -3229,6 +3244,22 @@ fn bitmap_checked<'a>(q: &'a BitmapQual, unchecked: &[usize], out: &mut Vec<&'a 
     }
 }
 
+/// What the heap must check after the bitmap's exact index checks.
+fn bitmap_filter(f: &Expr, q: &BitmapQual, unchecked: &[usize]) -> Option<Expr> {
+    let mut checked = Vec::new();
+    bitmap_checked(q, unchecked, &mut checked);
+    let conj: Vec<&Expr> = match f {
+        Expr::And(a) => a.iter().collect(),
+        e => vec![e],
+    };
+    let rest: Vec<Expr> = conj.into_iter().filter(|c| !checked.iter().any(|x| x.same_as(c))).cloned().collect();
+    match rest.len() {
+        0 => None,
+        1 => rest.into_iter().next(),
+        _ => Some(Expr::And(rest)),
+    }
+}
+
 /// A bitmap heap scan's rows: the bitmap's keys in heap order (TID order when the heap
 /// is modelled), the pages they are on counted; with their rows when the bitmap
 /// index scans read each of them (`KeptRows`; only under a snapshot, which the rows read
@@ -3405,6 +3436,19 @@ struct DenseCounts {
     indexes: Vec<(u32, i64, bool)>,
     table: u32,
     fetched: i64,
+}
+
+impl DenseCounts {
+    fn count(&self, ctx: &ExecCtx) {
+        for &(ix, rows, scan) in &self.indexes {
+            if scan {
+                super::pgstat::count_index_scan(ctx, ix);
+            }
+            super::pgstat::count_returned(ctx, ix, rows);
+            super::pgstat::count_blocks(ctx, ix, 1);
+        }
+        super::pgstat::count_fetched(ctx, self.table, self.fetched);
+    }
 }
 
 /// Entries a skip scan reads past what it wants before it seeks instead: a few distinct
@@ -3841,7 +3885,6 @@ fn entry_columns(
         || ix.method != "btree"
         || !ix.include.is_empty()
         || b.colls.iter().any(Option::is_some)
-        || !super::sizing::is_estimated(t.oid, &ctx.sess.db)
         || super::sizing::tracked(t.oid)
         || predicate_locked(t, ctx)
     {
@@ -4428,18 +4471,7 @@ impl ScanNode {
             && s.mark.is_none()
             && let super::planref::PlanRef::Own(plan) = &mut self.plan
         {
-            let mut checked = Vec::new();
-            bitmap_checked(q, &notes.unchecked, &mut checked);
-            let conj: Vec<&Expr> = match f {
-                Expr::And(a) => a.iter().collect(),
-                e => vec![e],
-            };
-            let rest: Vec<Expr> = conj.into_iter().filter(|c| !checked.iter().any(|x| x.same_as(c))).cloned().collect();
-            plan.filter = match rest.len() {
-                0 => None,
-                1 => rest.into_iter().next(),
-                _ => Some(Expr::And(rest)),
-            };
+            plan.filter = bitmap_filter(f, q, &notes.unchecked);
             // (The columns decoded: those it decoded for the whole filter less those only the
             // checked conditions read; a narrowing since open, `project_columns`, kept.)
             if let (Some(had), Some(now)) = (&self.need, scan_need(plan, run.above.as_deref(), ctx)) {
@@ -4529,14 +4561,7 @@ impl ScanNode {
             if let StatTarget::Dense(_) = self.stat
                 && let StatTarget::Dense(c) = std::mem::replace(&mut self.stat, StatTarget::Off)
             {
-                for &(ix, rows, scan) in &c.indexes {
-                    if scan {
-                        super::pgstat::count_index_scan(ctx, ix);
-                    }
-                    super::pgstat::count_returned(ctx, ix, rows);
-                    super::pgstat::count_blocks(ctx, ix, 1);
-                }
-                super::pgstat::count_fetched(ctx, c.table, c.fetched);
+                c.count(ctx);
             }
             if begin.ios
                 && let Some((ix, _)) = &self.plan.index
@@ -7861,6 +7886,60 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
+    /// An exact aggregate without groups consumes the entire bitmap. The keyed
+    /// chunks can read it in storage order even on a modelled heap, when nothing
+    /// is prunable and neither the answer nor an error can depend on that order.
+    fn aggregate_bitmap(&mut self, spec: &Arc<super::partial::Spec>, ctx: &ExecCtx) -> Result<Option<super::parscan::ParScan>> {
+        use super::kernel::{K, StoredCmps};
+        use super::partial::Partial;
+        let Some(Keys::Pending(run)) = &self.keys else { return Ok(None) };
+        let Run::Bitmap(b) = &**run else { return Ok(None) };
+        let s = &*b.src;
+        let Access::Bitmap(q, _) = &s.access else { return Ok(None) };
+        let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
+        if !spec.keys.is_empty() || !spec.unordered || self.bound.is_some() || self.proj.is_some()
+            || s.sys || s.with_key || ctx.instrumented() || index.method != "btree" || index.predicate.is_some()
+            || bounds.any.is_some() || bitmap_runs(q) || !ctx.outer.borrow().is_empty()
+            || s.table.columns.iter().any(|c| c.virtual_gen)
+            || !super::sizing::heap_unprunable(&s.table, ctx)
+            || ctx.snapshot().is_none_or(|snap| ctx.txn.borrow().store_reader(&snap).is_none())
+        {
+            return Ok(None);
+        }
+        // Plain arguments or a single arithmetic operation on two bounded
+        // numerics. Leave checked integer sums and fallible expressions serial.
+        let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
+            Some(crate::types::DataType::Numeric(m)) if *m >= 0));
+        if !spec.aggs.iter().all(|(arg, _, state)| match arg {
+            None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
+            Some(K::Num { args, .. }) => args.iter().all(bounded),
+            _ => false,
+        }) {
+            return Ok(None);
+        }
+        let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, ctx)? else { return Ok(None) };
+        if let Some(f) = &dense.plan.filter
+            && !super::kernel::compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact())
+        {
+            return Ok(None);
+        }
+        // Keep the pending bitmap and its counts intact until the chunks have
+        // started. any_order keeps every chunk on KeyedFill, even for inserts
+        // that went into an earlier page's free space.
+        let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
+        let computed = super::Computed { any_order: true, ..Default::default() };
+        let Some(par) = dense.start_parallel(Some(spec.clone()), Vec::new(), computed, ctx)? else {
+            return Ok(None);
+        };
+        if let StatTarget::Dense(c) = counts {
+            c.count(ctx);
+        }
+        self.stat = StatTarget::Off;
+        self.keys = Some(Keys::List(Vec::new().into_iter()));
+        std::mem::swap(&mut self.plan, &mut dense.plan);
+        Ok(Some(par))
+    }
+
     /// A bitmap heap scan of a big table (its row keys collected, `bitmap_rows`) whose rows
     /// worker threads fetch, decode and filter: the keys cut into runs taken in order, so the
     /// rows come as the serial scan's (a table not modelled: no page a fetch could prune).
@@ -7877,6 +7956,9 @@ impl ScanNode {
             0 => MIN_KEYS,
             n => n,
         };
+        if stages.is_empty() && let Some(s) = &spec && let Some(par) = self.aggregate_bitmap(s, ctx)? {
+            return Ok(Some(par));
+        }
         let begun = self.begin(ctx)?;
         let p = &self.plan;
         if self.keys.as_ref().is_none_or(|k| k.len() < min_keys)
