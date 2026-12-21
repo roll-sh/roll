@@ -2577,6 +2577,10 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
         .or_else(|| rf.heaps.get(&t.oid).map(EstHeap::from_heap))
         .unwrap_or_default();
     estlocks::loaded(db, t.oid, &mut est);
+    install_estimate(db, t, &mut rf, est)
+}
+
+fn install_estimate(db: &Database, t: &Table, rf: &mut RelFiles, est: EstHeap) -> u32 {
     db.relfiles.note_untracked(t.oid);
     rf.untracked.insert(t.oid);
     // (Its btrees' shapes go on as estimates: `btest`.)
@@ -2586,11 +2590,11 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
             rf.est_btrees.insert(*i, e);
         }
     }
-    forget(&mut rf, t);
+    forget(rf, t);
     db.relfiles.pages.lock().forget(t.oid);
     let pages = est.pages;
     rf.estimated.insert(t.oid, EstHeap { limit: max_limit(), ..est });
-    full_next(db, &mut rf, t.oid);
+    full_next(db, rf, t.oid);
     pages
 }
 
@@ -5987,7 +5991,10 @@ impl<'t> Loading<'t> {
         let t = self.t;
         if let Some((mut est, _, _)) = self.est {
             est.skip_fsm = true;
-            untrack(&ctx.sess.db, t, Some(est));
+            // A new heap starts without row locks. Until commit the store
+            // still has the old heap's xmax records, even for reused keys.
+            let db = &ctx.sess.db;
+            install_estimate(db, t, &mut db.relfiles.of(t.oid).write(), est);
             return Vec::new();
         }
         let rows = self.buf;
