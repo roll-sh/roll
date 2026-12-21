@@ -3424,6 +3424,40 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Exact numeric division by powers of ten (cand/a367-7, 2026-12-21)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 1.282 | 1.282 | 1.282 | 1.282 | 0.0% |
+| OLTP 100k, G instructions | 2.048 | 2.615 | 2.615 | 2.615 | 2.615 | 0.0% |
+| Analytic 200k, G instructions | 6.397 | 7.529 | 7.049 | 7.050 | 7.530 | −6.4% |
+| pgbench init s1, G cycles | 0.537 | 0.512 | 0.509 | 0.502 | 0.515 | −1.6% |
+| OLTP 100k, G cycles | 0.954 | 1.171 | 1.147 | 1.151 | 1.175 | −2.0% |
+| Analytic 200k, G cycles | 3.147 | 3.345 | 2.990 | 3.080 | 3.356 | −9.4% |
+| pgbench init s1, client ms | 215.5 | 194.9 | 184.1 | 237.1 | 198.3 | +7.1% |
+| OLTP 100k, client ms | 329.3 | 363.2 | 356.6 | 342.8 | 356.5 | −2.8% |
+| Analytic 200k, client ms | 941.9 | 918.1 | 824.9 | 885.1 | 883.6 | −5.1% |
+| Peak RSS through init, MiB | — | 86.6 | 86.2 | 86.8 | 86.5 | −0.1% |
+| Peak RSS through OLTP, MiB | — | 102.1 | 101.6 | 97.1 | 102.0 | −2.7% |
+| Peak RSS through analytic, MiB | — | 133.5 | 134.4 | 132.9 | 132.6 | +0.5% |
+| Peak anon + shmem during analytic, MiB | — | 96.0 | 97.1 | 93.6 | 93.9 | +0.4% |
+
+| Isolated pgbench init, ten fresh databases per build | Base | Candidate | Change |
+|---|---:|---:|---:|
+| Mean G instructions | 1.275 | 1.274 | −0.04% |
+| Mean G cycles | 0.500 | 0.504 | +0.8% |
+| Median client ms | 189.9 | 191.3 | +0.7% |
+| Mean client ms | 189.4 | 194.3 | +2.6% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh` on `396cd6e929` and `1889f564e8` before clean replay onto `281208d542`. Reused the stock PostgreSQL 18.6 Alpine reference from a367-6. |
+| Lane A | Foreign cores 0.25 for PostgreSQL, 0.45 for base then candidate, 0.34 in reverse. Isolated init 0.36 and 0.26. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server cgroup user counters through CHECKPOINT, client wall excluding CHECKPOINT. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Init variability | The 237 ms run spent 50 ms more in generation and vacuum. Five isolated runs per arm averaged 192.0 vs 188.4 ms in base-first order and 186.9 vs 200.2 ms in candidate-first order. |
+| Results | All four ordered digests and 19 page and tuple counts matched 18.6 in every full run. At 64 KiB spill, float bits and decimal text matched on 20,010 boundary rows and 20,001 analytic rows. Errors matched for both overflows and division by zero. |
+
 ## Batching generated rows and appending ascending keys (cand/a367-6, 2026-12-21)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
