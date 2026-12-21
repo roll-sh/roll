@@ -8,7 +8,7 @@
 //! take the items out as owned `Item`s and put them back (`take`, `put`).
 //! A page whose items each have one TID, no LP_DEAD mark and a key of one length (a unique
 //! index's, most of a primary key's pages) is kept plain: each item its TID and key, back to
-//! back, no flags, count or place (`Leaf::stride`); a change lays it out again first.
+//! back, no flags, count or place (`Leaf::stride`). Appending more such items preserves it.
 
 use super::{Item, KeyBytes, Tid, maxalign};
 
@@ -119,6 +119,20 @@ impl Leaf {
         *self = Leaf { buf, at: Vec::new(), garbage: 0, live: self.live, stride: n as u32 };
     }
 
+    /// A split can copy a plain page's items as one span.
+    pub(super) fn plain_range(&self, range: std::ops::Range<usize>) -> Option<Leaf> {
+        let n = self.stride as usize;
+        if n == 0 {
+            return None;
+        }
+        Some(Leaf {
+            buf: self.buf[range.start * n..range.end * n].to_vec(),
+            live: range.len() as u32,
+            stride: self.stride,
+            ..Leaf::default()
+        })
+    }
+
     /// Laid out item by item again, for a change.
     pub(super) fn unplain(&mut self) {
         let n = self.stride as usize;
@@ -225,19 +239,23 @@ impl Leaf {
         self.buf[a] |= 1;
     }
 
-    /// Append an item's bytes, compacting when garbage outweighs the live bytes.
-    fn encode(&mut self, dead: bool, tids: &[Tid], k: &[u8]) -> u32 {
-        self.unplain();
-        let need = HEAD + 6 * tids.len() + k.len();
-        if self.garbage > self.buf.len() / 2 {
-            self.compact();
-        }
+    fn reserve(&mut self, need: usize) {
         let a = self.buf.len();
         assert!(a + need <= u32::MAX as usize, "leaf page bytes");
         if self.buf.capacity() < a + need {
             // (Grow by an eighth, not double: a model holds a buffer per leaf page.)
             self.buf.reserve_exact(need.max(a / 8).max(64));
         }
+    }
+
+    /// Append an item's bytes, compacting when garbage outweighs the live bytes.
+    fn encode(&mut self, dead: bool, tids: &[Tid], k: &[u8]) -> u32 {
+        self.unplain();
+        if self.garbage > self.buf.len() / 2 {
+            self.compact();
+        }
+        self.reserve(HEAD + 6 * tids.len() + k.len());
+        let a = self.buf.len();
         self.buf.push(dead as u8);
         self.buf.extend_from_slice(&(tids.len() as u16).to_le_bytes());
         let t = self.buf.len();
@@ -292,13 +310,24 @@ impl Leaf {
     }
 
     pub fn insert(&mut self, i: usize, it: &Item) {
+        if self.stride != 0 && i == self.len() {
+            return self.push(it);
+        }
         let a = self.encode(it.dead, &it.tids, it.key.as_bytes());
         self.at.insert(i, a);
     }
 
     pub fn push(&mut self, it: &Item) {
-        let a = self.encode(it.dead, &it.tids, it.key.as_bytes());
-        self.at.push(a);
+        let key = it.key.as_bytes();
+        if self.stride as usize == 6 + key.len() && !it.dead && let &[(block, off)] = &*it.tids {
+            self.reserve(self.stride as usize);
+            self.buf.extend_from_slice(&block.to_le_bytes());
+            self.buf.extend_from_slice(&off.to_le_bytes());
+            self.buf.extend_from_slice(key);
+            self.live += 1;
+        } else {
+            self.push_parts(it.dead, &it.tids, key);
+        }
     }
 
     pub fn pop(&mut self) -> Option<Item> {

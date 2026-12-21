@@ -939,12 +939,15 @@ fn with_batch<R>(key: BatchKey, f: impl FnOnce(&mut Batch) -> R) -> Option<R> {
     BATCHES.with(|b| b.borrow_mut().iter_mut().find(|(k, _)| *k == key).map(|(_, b)| f(b)))
 }
 
+// Keep the single primary key of a typical inserted row inline, even in a COPY batch.
+type InsertEntries = smallvec::SmallVec<[(u32, Key); 1]>;
+
 /// A buffered row: its heap tuple's length, its out-of-line values and its btree entries.
 struct Pending {
     key: Vec<u8>,
     len: usize,
     exts: Vec<NewExt>,
-    entries: Vec<(u32, Key)>,
+    entries: InsertEntries,
     /// Its GiST indexes' entries (`gist_entries`).
     gist: Vec<(u32, Option<crate::catalog::gistsim::Key>)>,
 }
@@ -1939,7 +1942,7 @@ fn save_toast(
                 btrees,
                 heap,
                 v,
-                vec![(toast_oid + 1, toast_index_key(x.id, seq), false)],
+                [(toast_oid + 1, toast_index_key(x.id, seq), false)],
                 tid,
                 None,
                 // (A TOAST table's fillfactor is the default: its options have none.)
@@ -2155,7 +2158,7 @@ fn entries(
     indexes: &[BoundIndex],
     row: &[Value],
     ctx: &ExecCtx,
-) -> Result<Vec<(u32, Key)>> {
+) -> Result<InsertEntries> {
     entries_with(t, indexes, row, None, ctx)
 }
 
@@ -2167,8 +2170,8 @@ fn entries_with(
     row: &[Value],
     known: Option<&[Option<Vec<Value>>]>,
     ctx: &ExecCtx,
-) -> Result<Vec<(u32, Key)>> {
-    let mut out = Vec::new();
+) -> Result<InsertEntries> {
+    let mut out = InsertEntries::new();
     for (i, bix) in indexes.iter().enumerate() {
         if bix.index.method != "btree" {
             continue;
@@ -2692,7 +2695,7 @@ fn index_insert(
     btrees: &mut FastMap<u32, Btree>,
     heap: &mut Heap,
     v: &Vis,
-    entries: Vec<(u32, Key, bool)>,
+    entries: impl IntoIterator<Item = (u32, Key, bool)>,
     tid: Tid,
     pinned: Option<u32>,
     ff: usize,
@@ -2805,7 +2808,7 @@ pub fn inserted_stored_modelled(t: &Table, key: &[u8], len: usize, ctx: &ExecCtx
     let db = &ctx.sess.db;
     // (A COPY's multi-insert buffer on this thread for the table: the row waits in it.)
     if with_batch((db.instance, t.oid, txn), |b| {
-        b.rows.push(Pending { key: key.to_vec(), len, exts: Vec::new(), entries: Vec::new(), gist: Vec::new() });
+        b.rows.push(Pending { key: key.to_vec(), len, exts: Vec::new(), entries: InsertEntries::new(), gist: Vec::new() });
     })
     .is_some()
     {
@@ -2834,7 +2837,7 @@ pub fn inserted_stored_modelled(t: &Table, key: &[u8], len: usize, ctx: &ExecCtx
                 key: key.to_vec(),
                 len,
                 exts: Vec::new(),
-                entries: Vec::new(),
+                entries: InsertEntries::new(),
                 gist: Vec::new(),
             });
             d.rows += 1;
@@ -3496,7 +3499,7 @@ pub fn inserted_with(
         };
         let tid = heap.insert(key, len, xid, cid, mode);
         heap.settle_left(&v);
-        let entries = entries.into_iter().map(|(o, k)| (o, k, false)).collect();
+        let entries = entries.into_iter().map(|(o, k)| (o, k, false));
         let reclaimed = index_insert(btrees, heap, &v, entries, tid, None, heap_fillfactor(t));
         super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         gist_log(gist_logs, &gist, tid);
@@ -8003,7 +8006,7 @@ impl CopyLoad {
                         w[at].push(tids[i], k);
                     }
                 } else {
-                    let entries = p.entries.into_iter().map(|(o, k)| (o, k, false)).collect();
+                    let entries = p.entries.into_iter().map(|(o, k)| (o, k, false));
                     let reclaimed = index_insert(btrees, heap, &v, entries, tids[i], None, self.ff);
                     if let Some(ctx) = ctx {
                         super::pgstat::count_reclaimed(ctx, table, reclaimed);
