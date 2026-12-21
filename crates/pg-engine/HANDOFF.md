@@ -47101,6 +47101,21 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Single-row integer groups in a batch** (cand/a364-26, 2026-12-21).
+For one int4 key, check for distinct, non-NULL slots before touching
+any state. Each group's single row supplies its sums and extrema.
+Cache group numbers by slot with a full key check across batches,
+resolving misses through the same group index as the row path.
+Keep the general path for collisions, repeated keys and integer sums
+needing overflow checks. Preserve float order and numeric scales.
+Plain dist, lane B, 200k hash_agg fell from 0.4071 to 0.2998 G user
+instructions. PostgreSQL 18.6 took 0.4597 G. See BENCH.
+Ignoring the full key merged groups 2,048 apart in the new test.
+Both profiles passed unit and parallel_scan tests. Plain goldens passed.
+CPU fell from 88.9 to 73.9 ms, still above 18.6 at 67.1. No change dropped.
+Next target min/max text comparisons and allocations (41% inclusive).
+100k groups spilled outside this path and took more CPU. See BENCH.
+
 **Repeated text groups in a hash join** (cand/a364-25, 2026-12-21).
 On the first batch match, number short inner text keys including NULL
 for a single integer probe with counts and outer float aggregates.
