@@ -46986,6 +46986,60 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Compact stored sort keys and integer datums** (cand/a364-19, 2026-12-21).
+Sort a 40-bit key and 24-bit row position together in one word. Wider
+keys and longer runs keep the general sort. Equal keys with different
+rows still use PostgreSQL's tie order from the original input. For an
+integer DISTINCT presort, read the tagged column once and charge 4 tape
+bytes for NULL or 12 for a value. Run boundaries and encoding stay intact.
+Plain dist, 200k rows on lane B, count(DISTINCT k) took 0.3414 G user
+instructions, down from 0.4904 G (18.6 took 0.3796). Peak anon + shmem
+fell from 78.4 to 70.3 MiB. See BENCH. Tests caught both a truncated
+41-bit key and an int2 spill charged at its physical width. Plain and
+checked unit tests, query_spill and goldens passed. No change dropped.
+Next are large OFFSET sorts on text and float keys.
+
+**Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
+Compare a presorted bare column directly with the previous value when
+no key normalization applies. For unfiltered DISTINCT calls on the same
+integer column without GROUP BY, pick the stored datum and keep a single
+column through the existing tuplesort and transitions. EXPLAIN ANALYZE
+still uses the instrumented path. No spill format or accounting changes.
+Picking the wrong column gave 7,000 instead of PostgreSQL 18.6's 79.
+Both builds passed query_spill, and the plain golden suite passed.
+Plain dist, 200k count(DISTINCT k), two busy lane B pairs, 0.7855 to
+0.4904 G instructions (−37.6%, 18.6 took 0.3796). Peak anon + shmem
+72.6 to 78.0 MiB. See BENCH. Stored::order sorts 32-byte pairs of u128
+keys and u32 positions even when both fit in one u64. Try packing them
+and skipping generic tuple measurement for fixed-width datums next.
+
+**Ordered partial aggregates over recurring keys** (cand/a364-17, 2026-12-21).
+On plain unfiltered row-id scans with one grouping column and 1–2,048
+estimated groups, widen worker ranges to rebuild groups less often.
+Target 16 rows per group up to a span of 16,384, keeping four ranges per
+worker. The 200k mixed aggregate uses 13 ranges in place of 192. Explicit
+chunk counts, PART_ROWS and the input order for float sums stay unchanged.
+Compare batch text extrema as borrowed bytes before allocating winners.
+Best::changed_by applies the existing tie rule. Reversing the check fails
+the new parallel_scan test. All 1,000 groups match serial PostgreSQL 18.6.
+Plain dist lane B, 1.2160 to 0.4071 G user instructions (18.6 took 0.4601).
+CPU fell from 262.7 to 88.8 ms, still above 18.6 at 68.0 ms. See BENCH.
+Next tackle count(DISTINCT) and the large OFFSET sorts.
+
+**Estimated heap ctids after an unclean close and VACUUM** (cand/a364-16, 2026-12-21).
+On restore reserve offsets through the highest moved row on each old page.
+Treat unknown free space as zero when updating that count. No format change.
+When an UPDATE finds no room in the free space map, append its version.
+Treating scattered space as one hole had discarded all known positions.
+The unclean reopen case now gives 600 distinct ctids (597 on 60cb03ad1a).
+All 14 restart traces passed. A wide UPDATE kept row 36 at (0,36) as in
+PostgreSQL 18.6. On 12,000 updates with VACUUM at 6,000 the HOT, new-page
+and page counts went from 11,438 / 312 / 44 to 11,850 / 150 / 39 as in 18.6.
+Still open are synthetic ctids after other losses of placement (including
+INSERT after VACUUM), pruning on every update of a page and lost slot reuse
+past 4096 recent XIDs. Consider compacting the ~600 bytes of line pointer
+state per tracked page with updates. No speed claim.
+
 **Distinct live ctids after VACUUM on estimated heaps** (cand/a364-15, 2026-12-21).
 Both UPDATE paths consumed a count of free slots and returned the high water
 mark, giving ids 4, 6 and 8 the same (0,254) on 281208d542. Track offsets
