@@ -399,11 +399,7 @@ fn int_mul(a: &[Value], c: &FnCtx) -> Result<Value> {
     p_int_mul(&a[0], &a[1], c.ret)
 }
 fn int_div(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let d = i(&a[1]);
-    if d == 0 {
-        return Err(int_op_error(err!(DIVISION_BY_ZERO, "division by zero"), 3, &a[0], &a[1]));
-    }
-    int_result(i(&a[0]) / d, c.ret).map_err(|e| int_op_error(e, 3, &a[0], &a[1]))
+    p_int_div(&a[0], &a[1], c.ret)
 }
 fn int_mod(a: &[Value], c: &FnCtx) -> Result<Value> {
     p_int_mod(&a[0], &a[1], c.ret)
@@ -1436,6 +1432,13 @@ fn p_int_sub(x: &Value, y: &Value, r: &T) -> Result<Value> {
 fn p_int_mul(x: &Value, y: &Value, r: &T) -> Result<Value> {
     int_result(i(x) * i(y), r).map_err(|e| int_op_error(e, 2, x, y))
 }
+fn p_int_div(x: &Value, y: &Value, r: &T) -> Result<Value> {
+    let d = i(y);
+    if d == 0 {
+        return Err(int_op_error(err!(DIVISION_BY_ZERO, "division by zero"), 3, x, y));
+    }
+    int_result(i(x) / d, r).map_err(|e| int_op_error(e, 3, x, y))
+}
 fn p_int_mod(x: &Value, y: &Value, r: &T) -> Result<Value> {
     let d = i(y);
     if d == 0 {
@@ -1531,10 +1534,10 @@ pub fn num_op(imp: super::FnImpl) -> Option<crate::exec::kernel::NumOp> {
         .map(|(_, o)| o)
 }
 
-/// The integer operator `imp` is (+, −, ×, %), for `exec::kernel::K::Int`.
+/// The integer operator `imp` is (+, −, ×, /, %), for `exec::kernel::K::Int`.
 pub fn int_op(imp: super::FnImpl) -> Option<crate::exec::kernel::IntOp> {
     use crate::exec::kernel::IntOp;
-    [(int_add as super::FnImpl, IntOp::Add), (int_sub, IntOp::Sub), (int_mul, IntOp::Mul), (int_mod, IntOp::Mod)]
+    [(int_add as super::FnImpl, IntOp::Add), (int_sub, IntOp::Sub), (int_mul, IntOp::Mul), (int_div, IntOp::Div), (int_mod, IntOp::Mod)]
         .into_iter()
         .find(|(f, _)| std::ptr::fn_addr_eq(*f, imp))
         .map(|(_, o)| o)
@@ -1583,7 +1586,7 @@ pub fn str_eq_op(imp: super::FnImpl) -> bool {
 
 /// The pure implementation of built-in `imp`, when it has one.
 pub fn pure(imp: super::FnImpl) -> Option<PureFn> {
-    let table: [(super::FnImpl, PureFn); 29] = [
+    let table: [(super::FnImpl, PureFn); 30] = [
         (dt_eq, p_dt_eq),
         (dt_ne, p_dt_ne),
         (dt_lt, p_dt_lt),
@@ -1605,6 +1608,7 @@ pub fn pure(imp: super::FnImpl) -> Option<PureFn> {
         (int_add, p_int_add),
         (int_sub, p_int_sub),
         (int_mul, p_int_mul),
+        (int_div, p_int_div),
         (int_mod, p_int_mod),
         (fl_add, p_fl_add),
         (fl_sub, p_fl_sub),
