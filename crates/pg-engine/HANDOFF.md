@@ -46986,6 +46986,20 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Presorted DISTINCT aggregates** (cand/a364-18, 2026-12-21).
+Compare a presorted bare column directly with the previous value when
+no key normalization applies. For unfiltered DISTINCT calls on the same
+integer column without GROUP BY, pick the stored datum and keep a single
+column through the existing tuplesort and transitions. EXPLAIN ANALYZE
+still uses the instrumented path. No spill format or accounting changes.
+Picking the wrong column gave 7,000 instead of PostgreSQL 18.6's 79.
+Both builds passed query_spill, and the plain golden suite passed.
+Plain dist, 200k count(DISTINCT k), two busy lane B pairs, 0.7855 to
+0.4904 G instructions (−37.6%, 18.6 took 0.3796). Peak anon + shmem
+72.6 to 78.0 MiB. See BENCH. Stored::order sorts 32-byte pairs of u128
+keys and u32 positions even when both fit in one u64. Try packing them
+and skipping generic tuple measurement for fixed-width datums next.
+
 **Ordered partial aggregates over recurring keys** (cand/a364-17, 2026-12-21).
 On plain unfiltered row-id scans with one grouping column and 1–2,048
 estimated groups, widen worker ranges to rebuild groups less often.

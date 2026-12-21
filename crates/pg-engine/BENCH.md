@@ -35364,6 +35364,31 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Presorted DISTINCT aggregates (cand/a364-18, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| count(DISTINCT k) | 0.7852 / 0.4904 / 0.4904 / 0.7852 <br> 0.7865 / 0.4904 / 0.4904 / 0.7852 | 0.7855 | 0.4904 | -37.57% |
+| count and sum(DISTINCT k) | 1.0130 / 0.5293 / 0.5293 / 1.0130 <br> 1.0138 / 0.5293 / 0.5293 / 1.0130 | 1.0132 | 0.5293 | -47.76% |
+| count(DISTINCT k) FILTER | 0.7061 / 0.6968 / 0.6968 / 0.7061 <br> 0.7061 / 0.6968 / 0.6963 / 0.7061 | 0.7061 | 0.6967 | -1.32% |
+| count(DISTINCT s) | 1.2180 / 1.0101 / 1.0101 / 1.2180 <br> 1.2179 / 1.0101 / 1.0101 / 1.2180 | 1.2180 | 1.0101 | -17.07% |
+| sum(x ORDER BY k) | 0.8141 / 0.7685 / 0.7685 / 0.8141 <br> 0.8141 / 0.7685 / 0.7685 / 0.8141 | 0.8141 | 0.7685 | -5.60% |
+
+| count(DISTINCT k), busy lane | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 0.7855 | 0.5129 | 155.1 | 158.0 | 72.6 | 111.0 |
+| Candidate | 0.4904 | 0.2291 | 71.9 | 71.6 | 78.0 | 112.8 |
+| Earlier PostgreSQL 18.6 | 0.3796 | 0.1794 | 52.6 | 50.5 | 146.2 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `29d34547a2` and `1a048f27ea` (same patch as `18266385df`) |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup, 200 ms memory sampling, maximum peak by arm |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 2.68 / 1.52, earlier PostgreSQL 0.33. Use instructions only for the comparison. |
+| Results | 100,000 distinct keys as in PostgreSQL 18.6. Controls matched base. |
+| Separate profile | Candidate at 0.16 foreign cores, 0.4904 G instructions, 0.1929 G cycles, 54.6 ms CPU, 54.5 ms wall. |
+
 ## Ordered partial aggregation over recurring keys (cand/a364-17, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
