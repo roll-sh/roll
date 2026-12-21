@@ -5082,13 +5082,16 @@ impl Binder<'_, '_> {
         // this datum came from even on the first scan, before an INSERT
         // or UPDATE has had a chance to register the table.
         if !self.deparse && def.oid == 6316 && let [Expr::Col(i, _)] = args.as_slice() {
+            let db = self.ctx.sess.db.instance;
             for r in &self.level().scope.rels {
                 if let Some(t) = &r.table && t.toast != 0
                     && r.cols.iter().any(|c| c.table == t.oid && c.attnum > 0 && matches!(c.expr, Expr::Col(j, _) if j == *i))
                 {
-                    crate::exec::sizing::mark_tracked(self.ctx.sess.db.instance, t.oid);
+                    crate::exec::sizing::mark_tracked(db, t.oid);
+                    break;
                 }
             }
+            return e;
         }
         if self.deparse
             || args.len() != 1

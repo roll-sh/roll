@@ -272,6 +272,14 @@ fn toast_chunk_ids_past_the_model() {
         let mut s = reopened.connect(1, "postgres", "postgres", "t").unwrap();
         check(&mut s, "reopened");
         assert_eq!(rows(&mut s, id), rewritten);
+
+        // Both values fit inline separately. PostgreSQL moves the larger
+        // one out, with a different id on each row even for equal bytes.
+        run(&mut s, "CREATE TABLE c2(id int, v text STORAGE EXTERNAL, other text STORAGE EXTERNAL);
+            INSERT INTO c2 SELECT i, 'tiny', NULL FROM generate_series(1,11) i;
+            INSERT INTO c2 SELECT i, repeat('x',1500), repeat('y',1400) FROM generate_series(12,13) i");
+        assert_eq!(rows(&mut s, "SELECT count(DISTINCT pg_column_toast_chunk_id(v)),
+            count(pg_column_toast_chunk_id(other)) FROM c2"), ["[Int8(2), Int8(0)]"]);
     });
 }
 
