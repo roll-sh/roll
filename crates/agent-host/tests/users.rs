@@ -199,6 +199,54 @@ async fn agents_cant_read_the_daemons_data_and_still_work_in_their_worktree() {
         assert!(tokio::time::Instant::now() < deadline, "the staging folder stayed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    // The pool's management key goes only to a listener of the daemon's own user: something the
+    // agent listens with on the proxy's port gets nothing (#3115).
+    let serve = |listener: std::net::TcpListener| {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            if !got.is_empty() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"files\":[]}").await;
+            }
+            String::from_utf8_lossy(&got).into_owned()
+        })
+    };
+    let key = zeroize::Zeroizing::new("rmk_secret".to_string());
+    // A process of the agent's listening on the port: it says its port, then what it heard.
+    let squatter = "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\nprint(s.getsockname()[1], flush=True)\n\
+                    c, _ = s.accept()\nc.settimeout(2)\ngot = b''\ntry:\n    while b'\\r\\n\\r\\n' not in got:\n        d = c.recv(4096)\n        if not d: break\n        got += d\n\
+                    except OSError: pass\nprint(repr(got), flush=True)\n";
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(squatter).stdout(std::process::Stdio::piped());
+    user::confine(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    let called = agent_host::pool::Management::new(port, key.clone()).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.as_ref().is_err_and(|e| e.to_string().contains("something other than the pool's proxy")), "{:?}", called.map(|_| ()));
+    let mut heard = String::new();
+    std::io::BufRead::read_line(&mut out, &mut heard).unwrap();
+    assert_eq!(heard.trim(), "b''", "the agent's listener heard nothing");
+    child.wait().unwrap();
+    let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = own.local_addr().unwrap().port();
+    let heard = serve(own);
+    let called = agent_host::pool::Management::new(port, key).unwrap().call::<agent_host::pool::Credentials>(agent_host::pool::Call::Credentials).await;
+    assert!(called.is_ok(), "{:?}", called.map(|_| ()));
+    assert!(heard.await.unwrap().contains("Bearer rmk_secret"));
 }
 
 /// `user::enter` in a process of its own: this binary again, running only [`enter_child`], which

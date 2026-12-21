@@ -956,12 +956,10 @@ async fn command(
     // The most an agent's command may run a turn at, on the frame for its daemon to hold it to
     // (agent_proto `RelayFrame::Command`'s `ceiling`): `full_access` only for a bot's trusted turn
     // on its own sandbox, in its own threads, while nothing has lowered it; the link checks the
-    // daemon's hello again as it goes out. A person's command carries none.
+    // daemon's hello again as it goes out. Any other command carries none, which a daemon reads as
+    // `auto_edit` for an agent (so nothing changes on the wire while full access is off).
     let ceiling = match &turn {
-        Some(t) if caller.agent().is_some() => {
-            Some(super::policy::default_runtime(lowering && full_access && crate::bots::lower::may_raise(&code, t)?))
-        }
-        _ if caller.agent().is_some() => Some(agent_proto::RuntimeMode::AutoEdit),
+        Some(t) if caller.agent().is_some() && lowering && full_access && crate::bots::lower::may_raise(&code, t)? => Some(agent_proto::RuntimeMode::FullAccess),
         _ => None,
     };
     let reply = code.machine_command_capped(&m, req.id, sender(&caller), req.command.clone(), grant, ceiling).await;

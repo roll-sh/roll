@@ -2036,8 +2036,12 @@ injected command therefore can't read or change what the daemon keeps:
   the agent's uid and gid, no supplementary groups, no capabilities, no new privileges, `HOME`,
   `USER` and `SHELL` the agent's, the container's env and no `ROLL_*` variable the caller didn't
   set. A test (`user::tests::every_child_is_confined_or_named`) fails on a `Command::new` that is
-  neither confined nor named as the daemon's own (1Password's `op`, the pool's proxy, registry
-  installs). Credentials an agent legitimately needs reach it as before: its provider login in
+  neither confined nor named as the daemon's own (1Password's `op`, the pool's proxy). A
+  registry package's install (`npm`, `uv`) is confined too, in a staging folder under the agent's
+  home, and the daemon publishes what came out into its tools folder after checking every entry
+  (`registry/publish.rs`; docs/code/bots.md §7.3). The pool's management key goes only over a
+  connection the kernel says the daemon's own user accepted (`pool::check_listener`): the agent
+  shares the proxy's loopback. Credentials an agent legitimately needs reach it as before: its provider login in
   its home, an endpoint key in its provider's environment, the turn's MCP tokens in its MCP config
   (Claude Code's in a 0600 file in a 0700 directory, both the agent's, written as it), and a code
   grant (`rlg_`) only in the environment of the one git process that uses it.
@@ -2092,7 +2096,10 @@ injected command therefore can't read or change what the daemon keeps:
   relay lets a bot's turn run in `full_access` only on a daemon that named it
   (`agents::policy::full_access`), and such a daemon turns a `bot.start` asking for
   `full_access` into `auto_edit` whatever it's sent.
-- **An agent's command never runs above `auto_edit`** (`feature::AGENT_CEILING`): the daemon
+- **An agent's command never runs above `auto_edit`** (`feature::AGENT_CEILING`), unless the
+  relay's ceiling on its frame (`RelayFrame::Command`'s `ceiling`) is `full_access`, this daemon
+  is `isolated`, and the command is a bot turn's in its own threads (`agent_capped`;
+  docs/code/bots.md §7.3): the daemon
   gives a fork an agent asked for of a `full_access` thread `auto_edit`, and lowers a
   `full_access` thread, under its lock, before an agent's message or edit in it. A session
   running above the thread's mode is never steered: the steering restart goes on in a session at
@@ -2116,11 +2123,15 @@ injected command therefore can't read or change what the daemon keeps:
 
 Tests: `agent-host/tests/users.rs` (as root, in a container, `pnpm test:agents` runs it there: an
 agent's terminal can't read `agent.db` or `config.toml`, doesn't see `ROLL_AGENT_TOKEN`, and
-commits in its worktree; a checkpoint and a saved file work there; the drop with no agent user,
+commits in its worktree; a checkpoint and a saved file work there; a bot turn's fork and message
+at the relay's `full_access` ceiling; a registry install as the agent, published by the daemon;
+the pool's key withheld from a listener of the agent's; the drop with no agent user,
 root that can't drop, one that fails after the uid changed, a home roll didn't make for two
 users, a fresh home and an older one), `user::linux::tests::a_home_is_fresh_two_users_or_one`,
 `user::tests::the_entrypoint_leaves_out_the_same_names`, `fs::tests::the_walk_without_openat2_follows_no_link`,
-`agent-host/tests/threads.rs::{an_agents_fork_or_message_runs_at_auto_edit_at_most,an_agents_steer_restarts_a_full_access_session_at_auto_edit}`, and
+`agent-host/tests/threads.rs::{an_agents_fork_or_message_runs_at_auto_edit_at_most,an_agents_steer_restarts_a_full_access_session_at_auto_edit,a_full_access_ceiling_is_ignored_where_agents_run_as_the_daemon}`,
+`agent-host/src/registry/publish.rs` (the copy's checks), `agent-host/src/pool.rs::tests::the_kernels_socket_table_is_read_by_both_ends`,
+`code-control/src/agents/link.rs::tests::full_access_goes_out_only_to_an_isolated_hello`, and
 `roll-cli/tests/agent.rs` (the daemon's command line never holds its token: `/proc` isn't
 `hidepid`, so agents can read it).
 
