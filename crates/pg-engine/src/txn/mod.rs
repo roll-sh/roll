@@ -2767,6 +2767,13 @@ impl TxnState {
     /// entries (which end with it). A run of such writes alone is linked into the store at
     /// commit instead of being written again (`spill::Runs::take_linkable`).
     pub fn put_fresh(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        // A nested EXCEPTION block can start after its caller opened a
+        // sink. Journal these writes so ROLLBACK TO can undo them, keeping
+        // them out of the outer load's held rows and measurement as well.
+        if !self.savepoints.is_empty() && self.sink.is_some() {
+            self.loading = None;
+            return self.put(key, value);
+        }
         if self.read_only && !self.temp_key(&key) {
             bail!(
                 READ_ONLY_SQL_TRANSACTION,
@@ -2813,6 +2820,7 @@ impl TxnState {
     /// key or value made for it), unless the load holds or measures its rows.
     pub fn put_fresh_parts(&mut self, key: &[u8], head: &[u8], rest: &[u8]) -> Result<()> {
         if !self.read_only
+            && self.savepoints.is_empty()
             && self.held.is_none()
             && self.loading.is_none()
             && let Some(s) = &mut self.sink
@@ -2981,7 +2989,7 @@ impl TxnState {
     }
 
     /// At the commit of a transaction that spilled: the buffer's writes in tables and indexes
-    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to a linkable run of
+    /// it wrote only fresh keys of since the last spill (`stale_segs`) go to linkable runs of
     /// their own, so the runs of a load into a table with indexes link (the buffer's last
     /// entries are in every run's index range) and these aren't merged into the commit's
     /// file either. (Journal places mean nothing past the commit.)
@@ -3001,7 +3009,7 @@ impl TxnState {
             }
         }
         self.writes = rest.into_iter().collect();
-        runs.write(&mut linkable.into_iter(), true)
+        runs.write_fresh_buffer(linkable)
     }
 
     /// The sink's writes go in (`open_sink`): sorted, as linkable runs of the spilled writes
