@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Native indexes across CLUSTER and REFRESH (cand/a367-13, 2026-12-21)
+
+CLUSTER and non-concurrent REFRESH built native indexes in their old files
+before assigning new ones. Those writes survived rollback. On c712885d12 a
+kill before commit or after rollback left HNSW and IVFFlat returning 0 rows
+instead of 10 and 600. Committed swaps and VACUUM FULL passed on this base.
+Build native indexes once after the swap, still as the relation owner. Reject
+a non-advancing replacement file number before deleting or rebuilding.
+A legacy whole-table marker now gets a separate heap marker at the first
+possible key suffix. This avoids 40001 from individual deletes under REPEATABLE
+READ while preserving the original marker on restart.
+Checked eviction, restart and SIGKILL probes passed, including Bloom pages.
+REINDEX previously damaged indexes after upgrading.
+
 ## Native index records after REINDEX and TRUNCATE (cand/a367-12, 2026-12-21)
 
 Native builds write directly to the store. A later DDL commit hid those writes with
@@ -47057,6 +47071,21 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Repeated text groups in a hash join** (cand/a364-25, 2026-12-21).
+On the first batch match, number short inner text keys including NULL
+for a single integer probe with counts and outer float aggregates.
+Each part resolves a number through its ordinary group index on first
+use, in probe order. Keep the row path for other shapes and high cardinality.
+The group numbers reset with the part. Float inputs still replay in order.
+Plain dist, lane B, 200k hash_join fell from 0.6726 to 0.5067 G user
+instructions. PostgreSQL 18.6 took 0.7000 G. See BENCH for CPU and the
+two-round analytic scoreboard on 8ae2192bec before this change.
+Both profiles passed unit and parallel_scan tests. Plain goldens passed.
+Collapsing labels changed the empty label's count from 4,330 to 164
+in the new test. No change dropped.
+Next try direct probes for consecutive integer keys (12% of cycles), then
+avoid per-slot sums for single-row groups in mixed aggregate batches.
 
 **Singleton index entries in a fetched batch** (cand/a364-24, 2026-12-21).
 Consume adjacent singleton entries from the dense batch. Stop before ties,

@@ -295,6 +295,8 @@ pub fn keyed_fits(d: &Decode) -> bool {
 /// the probe passed: the chunks decode those columns too once most rows pass.
 pub struct VPlan {
     plan: Arc<super::vector::AggPlan>,
+    /// Repeated inner keys of this scan's single probe, shared across chunks.
+    inner_groups: std::sync::OnceLock<Option<super::partial::InnerGroups>>,
     /// `plan` with the joined columns (`AggPlan::joined`) past its last column decoded.
     wide: Option<Arc<super::vector::AggPlan>>,
     /// Rows decoded and, of them, the ones the probe passed (counted where `wide` is).
@@ -1420,6 +1422,7 @@ impl<'a> Pre<'a> {
         }
         Some(VPlan {
             plan: Arc::new(plan),
+            inner_groups: Default::default(),
             wide,
             seen: Default::default(),
             passed: Default::default(),
@@ -1491,6 +1494,9 @@ impl<'a> Pre<'a> {
             let j = t.cand(span, i);
             if let Some(m) = &p.matched {
                 m[j].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if serial.is_empty() && self.plan.filter.is_none() && pa.joined(&self.vp.inner_groups, t, j, row) {
+                continue;
             }
             joined_to(pa, serial, 1, super::pipe::Joined::Pair { l: &row[..], r: t.inner(j), keep: p.keep.as_deref() }, 1);
         }
