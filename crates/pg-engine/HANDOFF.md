@@ -47001,6 +47001,22 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Parallel numeric Top-N** (cand/a364-21, 2026-12-21).
+Each worker sees a subsequence in input order. Reuse its first-key cutoff
+across chunks for fixed-width numeric columns within the slot budget.
+Send the row that triggers heap formation and all multikey first-key ties.
+Distance and variable-width numeric heaps still restart at each chunk.
+At 200k rows, LIMIT 100 fell from 0.3797 to 0.1625 G user instructions
+(18.6 took 0.2327). See BENCH for the controls. Plain and checked unit
+and parallel_scan tests passed, plus all plain goldens. Resetting the
+heap per chunk failed the tiny-chunk test. No change dropped.
+Next is the index range scan. At a bound of 8200 the worker heaps
+used 1.6 MiB more at peak, saving 25% in instructions.
+Open from the sort review, all pre-existing. At 2M rows, equal-key order
+can differ from PostgreSQL. Forced-parallel EXPLAIN ANALYZE repeats the
+whole sort's figures for each worker. The engine accepts
+`SELECT DISTINCT s FROM t ORDER BY s COLLATE "C"` where PostgreSQL rejects it.
+
 **Large OFFSET sorts** (cand/a364-20, 2026-12-21).
 When the SortTuple array alone cannot fit LIMIT + OFFSET, a plain scan
 can feed the full sort from its first row. Keep the bounded tuple charges.

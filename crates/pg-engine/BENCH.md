@@ -35416,6 +35416,35 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Parallel numeric Top-N (cand/a364-21, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Top 100 | 0.3797 / 0.1625 / 0.1625 / 0.3797 | 0.3797 | 0.1625 | -57.21% |
+| Ties with secondary winners | 0.3393 / 0.1609 / 0.1609 / 0.3392 | 0.3393 | 0.1609 | -52.57% |
+| Filtered with OFFSET | 0.4503 / 0.2894 / 0.2894 / 0.4502 | 0.4503 | 0.2894 | -35.73% |
+| Single key with ties | 0.3314 / 0.1591 / 0.1591 / 0.3315 | 0.3315 | 0.1591 | -52.01% |
+| Bound of 8200 | 0.7733 / 0.5775 / 0.5772 / 0.7733 | 0.7733 | 0.5773 | -25.34% |
+| Index range | 0.1326 / 0.1326 / 0.1326 / 0.1326 | 0.1326 | 0.1326 | +0.00% |
+| Float, OFFSET 199990 | 0.5104 / 0.5104 / 0.5104 / 0.5104 | 0.5104 | 0.5104 | +0.00% |
+
+| ORDER BY x DESC, id LIMIT 100 | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Top-N base | 0.3797 | 0.2635 | 84.0 | 23.9 | 54.3 | 89.1 |
+| Top-N candidate | 0.1625 | 0.0825 | 37.9 | 12.9 | 52.3 | 87.7 |
+| Top-N earlier PostgreSQL 18.6 | 0.2327 | 0.0993 | 40.6 | 21.8 | 140.6 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `667c962fd3` and `08904c5c7f` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling (earlier PostgreSQL 200 ms). Top-N ran first. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.32, earlier PostgreSQL 0.33 |
+| Results | Top-N, index range and large OFFSET matched PostgreSQL 18.6. Controls matched base. |
+| Bound of 8200 | Peak anon + shmem 60.7 to 62.3 MiB. VmHWM 95.4 to 97.9 MiB. Wall time 66.5 to 45.2 ms. |
+| Additional checks | Identical on both builds, including 31 kB Top-N heapsort, 64 kB work_mem spill and SQLSTATE 22012 from a late filter error. |
+
 ## Large OFFSET sorts (cand/a364-20, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
