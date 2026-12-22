@@ -15,6 +15,8 @@ use super::powerloss as pl;
 /// A file written through here.
 pub struct DFile {
     file: File,
+    #[cfg(test)]
+    pub(super) fail_next_sync_data: std::sync::atomic::AtomicBool,
     #[cfg(feature = "powerloss")]
     id: Option<u64>,
 }
@@ -33,12 +35,16 @@ impl DFile {
     fn open(path: &Path, truncate: bool) -> io::Result<DFile> {
         let open = || OpenOptions::new().write(true).create(true).truncate(truncate).open(path);
         #[cfg(feature = "powerloss")]
-        {
-            let (file, id) = pl::open(path, truncate, open)?;
-            Ok(DFile { file, id })
-        }
+        let (file, id) = pl::open(path, truncate, open)?;
         #[cfg(not(feature = "powerloss"))]
-        Ok(DFile { file: open()? })
+        let file = open()?;
+        Ok(DFile {
+            file,
+            #[cfg(feature = "powerloss")]
+            id,
+            #[cfg(test)]
+            fail_next_sync_data: Default::default(),
+        })
     }
 
     pub fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
@@ -61,6 +67,10 @@ impl DFile {
 
     /// fdatasync: the data, and the metadata needed to read it back (the length).
     pub fn sync_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_next_sync_data.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         self.sync(|| self.file.sync_data())
     }
 
@@ -162,7 +172,7 @@ pub fn create_dir_all_synced(path: &Path) -> io::Result<()> {
 /// Replace `path` with `data` durably: written to `<path>.tmp`, fsynced, renamed over it,
 /// and the directory fsynced. (Without `sync`, the same steps less the fsyncs.)
 pub fn replace(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
-    replace_with(path, data, sync, sync)
+    replace_with(path, data, |f| if sync { f.sync_all() } else { Ok(()) }, sync)
 }
 
 /// Replace `path` with `data` atomically but not yet durably: `<path>.tmp` is fsynced before it
@@ -170,20 +180,20 @@ pub fn replace(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
 /// one, whole. (A rename over a file whose bytes no fsync covered can reach the disk before
 /// them once anything else fsyncs the directory, and leave an empty file: the case this is for.)
 pub fn replace_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, data, true, false)
+    replace_with(path, data, DFile::sync_all, false)
 }
 
-fn replace_with(path: &Path, data: &[u8], sync_file: bool, sync_parent: bool) -> io::Result<()> {
+/// Let the manifest writer distinguish a sync failure from a failed create or write.
+pub(super) fn replace_with(
+    path: &Path, data: &[u8], sync_file: impl FnOnce(&DFile) -> io::Result<()>, sync_parent: bool,
+) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = Path::new(&tmp);
     let write = || {
         let mut f = DFile::create(tmp)?;
         f.write_all(data)?;
-        if sync_file {
-            f.sync_all()?;
-        }
-        Ok(())
+        sync_file(&f)
     };
     // (What a write that failed got in, a full disk's, goes again: it stayed until the file
     // was next replaced.)
