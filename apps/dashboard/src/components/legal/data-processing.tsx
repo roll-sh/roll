@@ -20,7 +20,6 @@ const SECTIONS: Section[] = [
     title: "2. What we process",
     body: (
       <Facts
-        head={["", ""]}
         rows={[
           ["What for", "Running the roll products you use"],
           ["What we do with it", "Store, copy, send, show, back up and delete it, and run your code on it, as you tell us to through roll"],

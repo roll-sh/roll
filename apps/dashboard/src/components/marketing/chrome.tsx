@@ -3,14 +3,14 @@ import { useLocation } from "@tanstack/react-router";
 import { ArrowUpRight, ChevronDown } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { COMPANY, COMPANY_LINE } from "@/lib/company";
+import { COMPANY_LINE } from "@/lib/company";
 import { api } from "@/lib/roll-api";
 import { GROUPS, PRODUCTS, productHref } from "@/lib/marketing";
 import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { FOOTER, PINNED } from "./nav";
+import { FOOTER, LEGAL_LINKS, PINNED } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
 
 export { InstallCommand };
@@ -351,13 +351,23 @@ export function MarketingFooter() {
         </div>
       </div>
       <div className="border-t border-line">
-        <div className={`${WRAP} flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-6 text-[12.5px] text-subtle`}>
-          <span>
-            © {new Date().getFullYear()} {COMPANY.name}
-          </span>
-          <Deployed />
-          <span className="font-mono text-[11px] tracking-wide">keep the code rolling</span>
-          <p className="w-full text-[12px] leading-relaxed">roll is a service of {COMPANY_LINE}</p>
+        <div className={`${WRAP} space-y-4 py-6 text-[12.5px] text-subtle`}>
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <nav aria-label="Legal" className="flex flex-wrap gap-x-5 gap-y-2">
+              {LEGAL_LINKS.map((l) => (
+                <Link key={l.href} href={l.href} className={FOOT_LINK}>
+                  {l.title}
+                </Link>
+              ))}
+            </nav>
+            <span className="font-mono text-[11px] tracking-wide">keep the code rolling</span>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+            <p className="leading-relaxed">
+              © {new Date().getFullYear()} {COMPANY_LINE}
+            </p>
+            <Deployed />
+          </div>
         </div>
       </div>
     </footer>

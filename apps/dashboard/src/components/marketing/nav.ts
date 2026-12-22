@@ -48,12 +48,14 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
   },
 ];
 
-/** The footer's last columns: the same links, dealt by what they're for, and the legal pages. */
+/** The footer's last two columns: the same links, dealt by what they're for. */
 export const FOOTER: { name: string; links: { title: string; href: string; external?: boolean }[] }[] = [
   { name: "Developers", links: [...DEVELOPERS[0].links, ...DEVELOPERS[2].links] },
   { name: "Resources", links: [{ title: "All products", href: "/products" }, ...DEVELOPERS[1].links, ...DEVELOPERS[3].links] },
-  { name: "Legal", links: [...LEGAL.map((l) => ({ title: l.short, href: legalHref(l.slug) })), { title: "Company", href: "/legal" }, { title: "Report something", href: "/legal#report" }] },
 ];
+
+/** The footer's bottom line: the legal pages, and where to report something or complain. */
+export const LEGAL_LINKS = [...LEGAL.map((l) => ({ title: l.short, href: legalHref(l.slug) })), { title: "Company", href: "/legal" }, { title: "Report something", href: "/legal#report" }];
 
 /** The product the Products menu shows until another is pointed at, and whether it's marked new. */
 export const FEATURED = { slug: "previews", fresh: true };

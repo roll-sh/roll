@@ -7,7 +7,6 @@ const SECTIONS: Section[] = [
     title: "The company",
     body: (
       <Facts
-        head={["", ""]}
         rows={[
           ["Name", COMPANY.name],
           ["Kind", "Private limited company"],

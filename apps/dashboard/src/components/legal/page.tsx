@@ -47,19 +47,21 @@ export function List({ items }: { items: (ReactNode | [string, ReactNode])[] }) 
   );
 }
 
-/** Rows of facts under headings; on a phone each row stacks under its first cell. */
-export function Facts({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
+/** Rows of facts, under headings where a row has more than a name and a value; on a phone each row stacks under its first cell. */
+export function Facts({ head, rows }: { head?: string[]; rows: ReactNode[][] }) {
   return (
     <table className="block w-full text-left text-[13.5px] leading-relaxed sm:table">
-      <thead className="sr-only sm:not-sr-only sm:table-header-group">
-        <tr className="border-b border-line-2">
-          {head.map((h) => (
-            <th key={h} scope="col" className="py-2.5 pr-6 text-[12.5px] font-medium text-subtle">
-              {h}
-            </th>
-          ))}
-        </tr>
-      </thead>
+      {head && (
+        <thead className="sr-only sm:not-sr-only sm:table-header-group">
+          <tr className="border-b border-line-2">
+            {head.map((h) => (
+              <th key={h} scope="col" className="py-2.5 pr-6 text-[12.5px] font-medium text-subtle">
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+      )}
       <tbody className="block sm:table-row-group">
         {rows.map((row, i) => (
           <tr key={i} className="block border-b border-line py-3 sm:table-row sm:py-0">
@@ -88,7 +90,7 @@ export function LegalPage({ slug, title, lede, updated, sections }: { slug?: str
                 <Link
                   key={l.href}
                   href={l.href}
-                  aria-current={l.slug === slug ? "page" : undefined}
+                  activeOptions={{ exact: true }}
                   className={`rounded-sm py-1 text-subtle transition-colors duration-150 hover:text-fg aria-[current=page]:text-fg ${FOCUS}`}
                 >
                   {l.short}
