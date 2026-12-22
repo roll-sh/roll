@@ -7959,7 +7959,7 @@ impl ScanNode {
                 return Ok(None);
             }
         } else if !stages.iter().any(|st| matches!(&**st, super::pipe::Stage::Lookup(l) if l.distinct_prefix))
-            || !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db, false)
+            || !super::sizing::bitmap_in_heap_order(s.table.oid, &ctx.sess.db)
         {
             return Ok(None);
         }

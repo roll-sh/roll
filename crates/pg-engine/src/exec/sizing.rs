@@ -4262,6 +4262,11 @@ pub fn fetches_change_nothing(table: u32, db: &Database, allow_empty_tail: bool)
     rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks() || (allow_empty_tail && h.lookup_pages_visible()))
 }
 
+/// Can an ordered bitmap scan take its chunks in physical heap order?
+pub(super) fn bitmap_in_heap_order(table: u32, db: &Database) -> bool {
+    db.relfiles.of(table).read().heaps.get(&table).is_some_and(|h| h.bitmap_in_heap_order())
+}
+
 /// Restore a forward btree scan's order within one equal key. On an
 /// all-visible heap the current TID identifies the visible version. As in
 /// `row_roots`, HOT updates keep the index entry at its chain's root.

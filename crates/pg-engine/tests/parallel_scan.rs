@@ -1472,7 +1472,7 @@ fn modelled_bitmap_prefix_lookup() {
         s.query(
             "CREATE TABLE marker (i int); CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
              INSERT INTO t SELECT i % 2000, i / 2000, i FROM generate_series(5999,0,-1) i; \
-             CREATE TABLE probe (i int,k int,d int,pad text); \
+             CREATE TABLE probe (i int,k int,d int,pad text) WITH (fillfactor=70); \
              INSERT INTO probe SELECT i, i%2000, i%100, CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
              FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
         ).unwrap();
@@ -1499,6 +1499,31 @@ fn modelled_bitmap_prefix_lookup() {
         assert_eq!(delta(before, after), [1800, 5400, 5400, 5400]);
         assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(10)]"]);
         assert_eq!(delta(after, ios_stats(&mut s)), [1, 1, 1, 1]);
+
+        // A failing aggregate stops inside the bitmap. PostgreSQL 18.6
+        // fetched 212 outer rows, stopping at the last tie of probe 212.
+        let fetched = |s: &mut Session| {
+            let r = out(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let join = "FROM probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let err = format!("SELECT sum((CASE WHEN v=5824 THEN 'bad' ELSE '1' END)::int) {join}");
+        let mut counts = Vec::new();
+        for workers in [2, 0] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            let before = ios_stats(&mut s);
+            let outer = fetched(&mut s);
+            assert_eq!(s.query(&err).unwrap_err().code, "22P02");
+            counts.push((delta(before, ios_stats(&mut s)), fetched(&mut s) - outer));
+        }
+
+        // VACUUM leaves a redirect. The bitmap visits the HOT chain at
+        // its original line pointer, before the next physical tuple.
+        s.query("SET max_parallel_workers_per_gather=2; UPDATE probe SET pad=pad||'' WHERE i=10").unwrap();
+        s.query("VACUUM probe").unwrap();
+        let hot = out(&mut s, &format!("SELECT array_position(array_agg(probe.i),10),count(*) {join}"));
+        assert_eq!(hot, ["[Int4(1), Int8(5400)]"], "counts {counts:?}");
+        assert_eq!(counts, [([212, 636, 636, 636], 212); 2]);
 
         // A prefix can produce multiple rows even on a unique index.
         s.query("SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();

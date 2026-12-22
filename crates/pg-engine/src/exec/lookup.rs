@@ -635,6 +635,14 @@ impl Lookup {
         }))
     }
 
+    /// A bitmap batch may charge its outer fetches before this lookup
+    /// runs. Leave fallible keys and quals to the demand-driven scan.
+    pub(super) fn accepts_bitmap_batch(&self) -> bool {
+        self.keys.iter().all(|(k, ..)| matches!(k, K::Col(_) | K::Const(_)))
+            && self.cond.is_none()
+            && (self.filter.is_none() || self.stored.as_ref().is_some_and(|(c, all)| *all && c.exact()))
+    }
+
     /// A modelled scan that can return many matches for one probe. Its serial
     /// caller counts them as consumed, even when a parent stops on an error.
     pub(super) fn tie_index(&self) -> Option<u32> {
