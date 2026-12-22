@@ -3561,7 +3561,7 @@ static ROWS: &[Row] = &[
     // bot's own turn reaches it (a grant's caller is a person, refused by the route); writes are
     // write.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")).flow_holds("changes what a person's bots follow"),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "agents", W, one(&["owner"], "owner")).flow_holds("changes what a person's bots follow (kind note doesn't: it asks them with a card, so save it as one)"),
     row("DELETE", "/v1/code/agents/{owner}/bots/{handle}/profile/{id}", "agents", W, one(&["owner"], "owner")),
     // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
     // as the route decides, in their signed-in session.
