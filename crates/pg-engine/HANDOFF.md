@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
+
+Size the row, detect NULLs and check for potentially copied compression
+together. The aligned header can be added last. Decoded bulk rows reuse
+the length and short unpinned tuples need no TOAST setup. Plain dist OLTP
+saved 1.2% of instructions and 3.2% of cycles. Analytic wall rose 1.1%.
+Cumulative merged PGO from 0b95490301 saved 12.4% of OLTP instructions
+and 3.8% on analytic. Init timing was mixed. A separate probe found both
+plain builds report a compressed copy in a short row as uncompressed.
+Check stored_datum's early return and the row's actual placement next.
+VACUUM FULL now runs native builds in index order after the swap, without
+a separate expression scan. Two Bloom indexes on 21 rows gave 42 notices
+as on 18.6, down from 84. Clarified the legacy TRUNCATE marker comment.
+
 ## Native indexes across CLUSTER and REFRESH (cand/a367-13, 2026-12-21)
 
 CLUSTER and non-concurrent REFRESH built native indexes in their old files

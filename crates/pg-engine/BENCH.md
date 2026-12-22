@@ -3424,6 +3424,56 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Heap sizing and copied compression in one pass (cand/a367-14, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 1.260 | 1.260 | 1.260 | 1.259 | 0.0% |
+| OLTP 100k, G instructions | 2.048 | 2.294 | 2.267 | 2.267 | 2.294 | −1.2% |
+| Analytic 200k, G instructions | 6.397 | 6.493 | 6.464 | 6.464 | 6.493 | −0.4% |
+| pgbench init s1, G cycles | 0.537 | 0.529 | 0.499 | 0.521 | 0.494 | −0.3% |
+| OLTP 100k, G cycles | 0.954 | 1.024 | 0.981 | 0.954 | 0.976 | −3.2% |
+| Analytic 200k, G cycles | 3.147 | 2.783 | 2.755 | 2.777 | 2.727 | +0.4% |
+| pgbench init s1, client ms | 215.5 | 182.8 | 174.5 | 200.5 | 206.3 | −3.6% |
+| OLTP 100k, client ms | 329.3 | 304.0 | 318.4 | 290.0 | 313.0 | −1.4% |
+| Analytic 200k, client ms | 941.9 | 735.7 | 746.7 | 752.9 | 747.0 | +1.1% |
+| Peak RSS through pgbench init s1, MiB | — | 86.1 | 86.4 | 85.2 | 86.6 | −0.7% |
+| Peak RSS through OLTP 100k, MiB | — | 103.3 | 101.7 | 102.7 | 102.7 | −0.7% |
+| Peak RSS through Analytic 200k, MiB | — | 133.4 | 133.8 | 133.2 | 133.2 | +0.1% |
+| Peak anon + shmem through pgbench init s1, MiB | — | 48.9 | 49.8 | 48.0 | 49.3 | −0.4% |
+| Peak anon + shmem through OLTP 100k, MiB | — | 66.1 | 64.7 | 64.5 | 63.5 | −0.3% |
+| Peak anon + shmem through Analytic 200k, MiB | — | 95.6 | 96.6 | 95.5 | 95.0 | +0.7% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh` on `e70cf4e3d8` and `b76b29f7ac` before replay onto `feb3f7d472` and the VACUUM FULL fix. Reused the stock PostgreSQL 18.6 Alpine reference from a367-6. |
+| Lane A | Foreign cores 0.25 for PostgreSQL, 0.19 for base then candidate, 0.26 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server cgroup user counters through CHECKPOINT, client wall excluding CHECKPOINT. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and all 19 relation page and tuple counts matched PostgreSQL 18.6. A separate 64 KiB spill probe matched base on 41 lines and PostgreSQL on 40. Both roll builds reported 0 of 300 copied values as compressed in short rows, PostgreSQL 300. |
+
+| Cumulative merged PGO | Base | Candidate | Candidate | Base | Base mean | Candidate mean | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Analytic 200k G instructions | 5.8326 | 5.6080 | 5.6116 | 5.8309 | 5.8318 | 5.6098 | -3.81% |
+| Analytic 200k G cycles | 2.4345 | 2.3401 | 2.3662 | 2.3999 | 2.4172 | 2.3531 | -2.65% |
+| Analytic 200k client ms | 674.74 | 636.65 | 665.92 | 676.76 | 675.75 | 651.29 | -3.62% |
+| OLTP 100k G instructions | 2.1637 | 1.8929 | 1.8934 | 2.1606 | 2.1622 | 1.8931 | -12.44% |
+| OLTP 100k G cycles | 0.9126 | 0.7977 | 0.8003 | 0.9004 | 0.9065 | 0.7990 | -11.85% |
+| OLTP 100k client ms | 294.50 | 258.64 | 265.53 | 299.63 | 297.07 | 262.08 | -11.78% |
+| pgbench init s1 G instructions | 1.1430 | 1.1417 | 1.1240 | 1.1434 | 1.1432 | 1.1328 | -0.90% |
+| pgbench init s1 G cycles | 0.4494 | 0.4438 | 0.4410 | 0.4500 | 0.4497 | 0.4424 | -1.63% |
+| pgbench init s1 client ms | 186.84 | 188.09 | 180.23 | 189.69 | 188.26 | 184.16 | -2.18% |
+| Peak RSS through pgbench init s1, MiB | 234.86 | 235.08 | 233.82 | 233.72 | 234.29 | 234.45 | +0.07% |
+| Peak RSS through OLTP 100k, MiB | 248.51 | 247.70 | 247.49 | 246.29 | 247.40 | 247.60 | +0.08% |
+| Peak RSS through Analytic 200k, MiB | 285.44 | 289.01 | 284.93 | 285.43 | 285.44 | 286.97 | +0.54% |
+
+| Conditions | Reading |
+|---|---|
+| Shipped build | `0b95490301` vs `3b375d0ef4`, one training each, identical merged profile `c1338ecf2ef4`. Layout diff shows 29 of 300 functions differ, 6.10% of the counts. |
+| Lane A | Five fresh databases per arm in each order, 0.19 and 0.24 foreign cores. Same counters and timing boundaries as plain dist. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched PostgreSQL 18.6 in all 20 runs. |
+| Timing and memory | Pgbench init median wall rose from 185.11 to 191.49 ms while the mean fell. Peak RSS is the mean of the process high-water marks through each load over the five databases, so it includes retained memory from earlier loads. |
+
 ## Packed B-tree appends and inline insert entries (cand/a367-11, 2026-12-21)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
