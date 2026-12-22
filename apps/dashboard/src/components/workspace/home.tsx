@@ -7,29 +7,27 @@ import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, u
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
-import type { WorkspaceProject } from "@/lib/workspace-api";
 import type { ResourceView } from "@/lib/workspace-resources";
-import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
-import { inContext, scopedOrg, useOrgs } from "@/lib/org-scope";
+import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
 import { useContextBilling } from "@/lib/billing-summary";
 import { AppShell } from "../app-shell";
-import { Loaded, LoadFailed, SkeletonCards } from "../loading";
+import { Loaded, LoadFailed } from "../loading";
 import { AgentRow, threadsOf, useAgentsState } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
+import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, PROJECT_GRID, ProjectCard, ProjectCardsSkeleton } from "./home-panels";
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { inOwnView, useShortcuts } from "@/lib/shortcuts";
+import { useProjectList } from "@/lib/project-list";
 import { takeReturn } from "@/lib/return-to";
 
 /**
- * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
- * the month); on the left what you act on (a goal for the agents, the
- * projects with their canvases small, what's left to set up, the agents at work); on the right
- * what you read (the month's spend and where it goes, every resource by product, what's in no
- * project yet). Everything is from the workspace store and the agents' mirror: figures that
- * didn't load are a dash, never "$0.00".
+ * `/dashboard`: what wants the viewer, a prompt to hand something to a bot or the agents, then
+ * their projects in the sidebar's order (every one they reach in their own view, an org's in the
+ * org's). What there's to read (agents at work, the month's spend, resources by product, what's in
+ * no project) comes under them, each only when there's something in it: never a row of zeros. The
+ * page lays itself out by its own width, which a bot's panel beside it narrows.
  */
 export function Home() {
   // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
@@ -40,24 +38,22 @@ export function Home() {
   }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
-  // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
-  const { projects, inventory, loose, branches, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
-  const inOrg = scopedOrg(orgs);
-  // The orgs' projects the person shows in their own view: what they want is said here too.
-  const kept = useShortcuts([ws.projects, orgs.orgs]);
-  const shown = orgs.scope === "personal" ? ws.projects.filter((p) => p.owner?.startsWith("org_") && inOwnView(p, kept.list)) : [];
-  const showsHere = (project: string) => shows(project) || shown.some((p) => p.id === project);
+  const personal = orgs.scope === "personal";
+  // The switcher's context (lib/org-scope.ts): an org's Home reads the org's alone. What a person
+  // pays for is still their own projects', not their orgs'.
+  const context = inContext(ws.projects, ws.inventory, orgs.scope);
+  const listed = useProjectList().projects.filter((r) => personal || projectInScope(r.project, orgs.scope));
+  const projects = listed.map((r) => r.project);
+  const inventory = personal ? ws.inventory : context.inventory;
   const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
-  const personal = orgs.scope === "personal";
-  const ready = ws.status !== "loading";
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();
-  const waitingOn = known ? [...projects, ...shown].flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
+  const waitingOn = known ? projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
   // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
-  const wants = known ? [...attention([...projects, ...shown], shown.length ? ws.inventory : inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
+  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
@@ -65,88 +61,80 @@ export function Home() {
   const emptiest = projects.find((p) => !p.resources.length) ?? projects[0];
 
   return (
-    <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={personal} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
+    <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
       <h1 className="sr-only">Home</h1>
-      {(wants.length > 0 || waiting > 0) && (
-        <ul className="arrive mb-3 flex flex-wrap gap-1.5">
-          {waiting > 0 && (
-            <li>
-              <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
-                <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
-                {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
-              </button>
-            </li>
+      <div className="@container flex flex-col gap-6">
+        <div>
+          {(wants.length > 0 || waiting > 0) && (
+            <ul className="arrive mb-3 flex flex-wrap gap-1.5">
+              {waiting > 0 && (
+                <li>
+                  <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
+                    <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
+                    {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
+                  </button>
+                </li>
+              )}
+              {wants.map((w) => (
+                <li key={w.key}>
+                  <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
+                    <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
+                    {w.text}
+                  </Link>
+                </li>
+              ))}
+            </ul>
           )}
-          {wants.map((w) => (
-            <li key={w.key}>
-              <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
-                <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
-                {w.text}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <div className="grid items-start gap-3 lg:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
           <HomePrompt agents={agents} problem={problem} ideas={ideas(inventory)} />
+        </div>
 
-          <section>
-            <div className="flex h-9 items-center gap-2 px-0.5">
-              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">{inOrg ? `${inOrg.display_name || inOrg.name}'s projects` : "Projects"}</h2>
-              {known && <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>}
-            </div>
-            {ws.status === "error" ? (
-              <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
-            ) : (
-              <Loaded ready={ready} skeleton={<SkeletonCards count={2} className="lg:grid-cols-2" />}>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {projects.map((p) => (
-                    <ProjectCard key={p.id} project={p} ws={ws} />
-                  ))}
-                  {/* The row's free place (the header's button makes one too): never a card alone on a row. */}
-                  {projects.length % 2 === (projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
-                </div>
-              </Loaded>
-            )}
-          </section>
+        <section aria-label="Projects">
+          <h2 className="mb-2.5 px-0.5 text-[13px] font-semibold tracking-[-0.015em]">Projects</h2>
+          {ws.status === "error" ? (
+            <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
+          ) : (
+            <Loaded ready={ws.status !== "loading"} skeleton={<ProjectCardsSkeleton />}>
+              <div className={PROJECT_GRID}>
+                {listed.map((r) => (
+                  <ProjectCard key={r.project.id} {...r} waits={needs.get(r.project.id) ?? NOTHING} ws={ws} />
+                ))}
+                <NewProjectCard first={!ws.projects.length} />
+              </div>
+            </Loaded>
+          )}
+        </section>
 
-          {shown.length > 0 && <FromOrgs projects={shown} />}
+        {known && steps.some((s) => !s.done) && (
+          <NextSteps
+            steps={steps}
+            act={{
+              project: { label: "New project", run: openNewProject },
+              resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
+              repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
+              agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+            }}
+          />
+        )}
 
+        <div className="grid items-start gap-2.5 empty:hidden @3xl:grid-cols-2">
           {threads.length > 0 && (
             <Panel title="Agents" aside={threads.length}>
-              <div className="grid gap-px border-t border-line p-1.5 sm:grid-cols-2">
+              <div className="border-t border-line p-1.5">
                 {threads.slice(0, 6).map((t) => (
                   <AgentRow key={t.id} thread={t} />
                 ))}
               </div>
             </Panel>
           )}
-
-          {known && steps.some((s) => !s.done) && (
-            <NextSteps
-              steps={steps}
-              act={{
-                project: { label: "New project", run: openNewProject },
-                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
-                agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
-              }}
-            />
-          )}
-        </div>
-
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
-          <MonthPanel ws={ws} projects={projects} billing={billing} known={known} ready={ready} />
-          {known && <FleetPanel ws={ws} inventory={inventory} branches={branches} />}
-          {known && loose.length > 0 && <LoosePanel loose={loose} />}
+          <MonthPanel ws={ws} projects={context.projects} billing={billing} known={known} />
+          {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
+          {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
         </div>
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix shows={showsHere} />
-      <RecentlyDeleted shows={shows} />
+      <SecretsToFix shows={(project) => personal || context.shows(project)} />
+      <RecentlyDeleted shows={context.shows} />
     </AppShell>
   );
 }
@@ -269,28 +257,6 @@ function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
               {busy === deletedKey(p) ? "Restoring…" : "Restore"}
             </button>
           </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/**
- * In the person's own Home: the projects of their orgs they show there (docs/workspace.md,
- * "Shortcuts"), each with the org it lives in.
- */
-function FromOrgs({ projects }: { projects: WorkspaceProject[] }) {
-  const ws = useWorkspace();
-  const { orgs } = useOrgs();
-  return (
-    <section aria-label="From your organisations">
-      <div className="flex h-9 items-center gap-2 px-0.5">
-        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
-        <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {projects.map((p) => (
-          <ProjectCard key={p.id} project={p} ws={ws} lives={orgs.find((o) => o.id === p.owner)} />
         ))}
       </div>
     </section>

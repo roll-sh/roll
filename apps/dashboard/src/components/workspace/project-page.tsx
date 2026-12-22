@@ -36,7 +36,7 @@ import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
 import { useOrgs } from "@/lib/org-scope";
-import { LivesIn, PinButton } from "./shortcuts";
+import { LivesIn } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -500,7 +500,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             <span className="max-md:hidden">Agents</span>
             <AgentsWorking repos={repos} />
           </button>
-          {memberOf && <PinButton kind="project" refId={project.id} compact />}
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>
@@ -909,7 +908,7 @@ function Pop({ open, at, width = MENU_W, onClose, children }: { open: boolean; a
       aria-hidden={!open}
       inert={!open}
       style={spot ? { left, top, width } : { width }}
-      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
+      className={`z-30 overflow-hidden rounded-xl border border-pop bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
         open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}
       onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}

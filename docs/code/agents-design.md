@@ -36,7 +36,7 @@ because Base UI popups portal to `<body>`.
 | conversation | `--conversation` | `#090909` | `#ffffff` | conversation panel |
 | 3 card | `--panel` = `--raised` | `#141518` | `#ffffff` | canvas cards and path cards |
 | 4 fill | `--panel-2` | `#1a1b1e` | `#f2f2f4` | inputs, fills inside cards, icon tiles |
-| 4 popover | `--popover` (`glass`) | `#1a1b1e` at 88% plus blur | `#ffffff` | menus, selects, the palette, the card toolbar |
+| floating | `--popover` (`pop`, `glass`), edge `--pop-line` | `#101114`, edge white 14% | `#ffffff`, edge 13% | menus, selects, hover cards, the palette, the card toolbar: near black, read by its firm edge and shadow, not by a greyer fill |
 | 5 pressed | `--panel-3` | `#222327` | `#e8e8eb` | pressed and active controls |
 | message | `--message` | `#1d1e22` | `#eeeef0` | the user's turn |
 
@@ -370,7 +370,7 @@ state, or draw a project's logo inline (only in an `<img>`).
 - **Threads sidebar:** flush on the base with no rule. Rows are 30px; titles are 13px in
   `text-soft`, weight 510 when open. Hover is `fg/4%`; selected is `fg/7%` plus the highlight.
   Meta is 10.5–11px tabular.
-- **Popovers and menus:** `glass` with `border-outline`, `shadow-pop` and the highlight. Rows are
+- **Popovers and menus:** `glass` with `border-pop`, `shadow-pop` and the highlight. Rows are
   28px at 13px, the highlighted row is `bg-fg/[0.07]`, and icons are muted 14px at stroke 1.75.
   `ui/cn.ts`'s `glass` is the one definition for Base UI popups.
 - **Dialogs and the palette:** a `--scrim` (black 60%, 2–3px blur), then a sheet that is
@@ -401,31 +401,34 @@ state, or draw a project's logo inline (only in an `<img>`).
   subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
 - **The sidebar** (`components/workspace/sidebar.tsx`, 240px) is as little as it can be: the logo,
-  the org and a search icon (⌘K); Home, Inbox and Agents (32px, 13px, 16px icons); the bots; one
-  "Projects" row, shut until the viewer opens it (kept per browser, `roll.sidebar.projects`), with a
-  dot while a project has an alert or a preview waiting, and under it, even shut, the project the
-  viewer is in: where they are is always marked. The account on one line. Every name starts
-  on the same line: icons sit in a 26px slot, a bot's face width. The bots and projects share one
-  scroller that fades out over its last 20px. The month's spend is on Home and in the account's
-  menu; here, one danger line only when a payment failed or the usage ran out. Before adding a row,
-  a count or a second line here, find where else it belongs.
-- **Projects, open:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium,
-  and at the end only what's up (alerts, agents at work, previews, staged changes). The list is every
-  project the viewer reaches: the context's first (and, in their own, what they show there from
-  their orgs: an org whole, or one project), five of them past seven, then "N more" with the pictures of whose the rest are. One that
-  isn't the context's own says whose it is (`whoseProject`, `lib/org-scope.ts`): the owner's picture,
-  13px, on the icon's corner, and their name under the project's at 10.5px in faint text. Someone
-  invited to one project of an org sees that org there too. Opening one never moves the viewer to
-  another context: the row, and the crumb over the page, say where it lives. The one they're in and
-  any with an alert or a waiting preview always show. Its hover card is the canvas small, whose it
-  is, what runs and the month's spend; its "…" (and a right-click) has Settings, a pin (the
-  project, or all of its org), Move to top. All open in their own view, the button beside "Show fewer"
-  picks what shows there (`own-view-menu.tsx`).
-- **Putting rows in order** (`components/workspace/reorder.tsx`, `lib/arrange.ts`), projects and bots
-  alike: press and drag (5px makes it a drag, not a click); the held row lifts onto a `panel-2`
-  surface with a soft shadow, the others slide out of its way (180ms), it settles where it's let go
-  (180ms), Escape puts it back, and the list scrolls at its edges. ⌥↑/⌥↓ move the focused row, said
-  to a screen reader. Each context keeps its own order of projects, per browser. A finger scrolls.
+  the org and a search icon (⌘K); Home, Inbox and Agents (32px, 13px, 16px icons); then two
+  sections, Bots and Projects, each an 11px subtle heading with a +
+  (`components/workspace/side-section.tsx`). Everything the viewer has is in them: no "N more", no
+  picker of what shows. A heading's click folds its section (kept per browser), and folded it still
+  shows the row the viewer is in and a dot when something in it needs them. The account on one line.
+  Every name starts on the same line: icons sit in a 26px slot, a bot's face width. The sections
+  share one scroller that fades out over its last 20px. The month's spend is on Home and in the
+  account's menu; here, one danger line only when a payment failed or the usage ran out. Before
+  adding a row, a count or a second line here, find where else it belongs.
+- **Projects:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium, and at
+  the end only what's up (alerts, agents at work, previews, staged changes). Every project the
+  viewer reaches, the context's first. One that isn't the context's own says whose it is
+  (`whoseProject`, `lib/org-scope.ts`): the owner's picture, 13px, on the icon's corner, and their
+  name under the project's at 10.5px in faint text. Someone invited to one project of an org sees
+  that org there too. Opening one never moves the viewer to another context: the row, and the crumb
+  over the page, say where it lives. Its hover card is the canvas small, whose it is, what runs and
+  the month's spend; its "…" (and a right-click) has Settings and Move to top.
+- **Putting things in order** (`components/workspace/reorder.tsx`, `lib/arrange.ts`): projects, bots
+  and the two sections themselves (by their headings) alike. Press and drag (5px makes it a drag,
+  not a click); what's held lifts onto a `panel-2` surface with a soft shadow, the others slide out
+  of its way (180ms), it settles where it's let go (180ms), Escape puts it back, and the list scrolls
+  at its edges. ⌥↑/⌥↓ move the focused one, said to a screen reader. Each context keeps its own order
+  of projects, per browser. A finger scrolls.
+- **Home** (`components/workspace/home.tsx`): the prompt, then the projects, then only what has
+  something to say. The prompt has the viewer's first five bots by their living faces, the first
+  picked, and "Agents"; sending says it in that bot's chat, which opens beside the page. A project's
+  card is 112px, its canvas faint on the right. Spend, machines and secrets show only when there's
+  spend, a machine or a secret to fix: never a zero, an empty panel or a list of what isn't there.
 - **The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`; docs/code/bots.md §10.2): an
   11px subtle "Bots" header with a + , then 36px rows: the head at 26px, the name at 13px/medium
   (600 with something for the viewer), and at the end an accent pill with the number, or "working"
@@ -441,8 +444,14 @@ state, or draw a project's logo inline (only in an `<img>`).
   face follows the pointer at rest. Its eyes and head show the current activity while it works.
   Faces are borderless. Only a blocked or failed bot has a status dot. Next to the name and
   state are the model when it fits, More, Open full view and Close. Profile and Work slide
-  over the chat. The … menu is `pop`. At `/dashboard/bots/…` the chat fills the window and
+  over the chat. The … menu is `pop`. At `/dashboard/bots/…` it fills the window and
   Shrink returns to the saved width.
+- **A bot's full page** has two sides from 1160px (`components/bots/split.tsx`): the chat (500px,
+  the line between drags, 380px at least each side, kept per browser) and the canvas of what the bot
+  is doing (`components/bots/bot-canvas.tsx`, on the agents' own canvas and thread cards). Narrower,
+  the chat alone. The bot's card is its face at 38px on a 6% wash of its colour, and lines are drawn in
+  the bot's colour; only work that's going pulses. An agent opens in the canvas's place, with Back.
+  Idle, the bot stands alone over one subtle sentence.
 - **New bot** (`components/bots/new-bot.tsx`): a `pop` dialog (440px, radius 16, grows from its
   trigger), the face at 112px looking at the pointer, the name as a 22px/600 centred input with
   `@handle` in 12px mono under it, then Face (seven 30px faces in 12px-radius tiles, a shuffle), Colour

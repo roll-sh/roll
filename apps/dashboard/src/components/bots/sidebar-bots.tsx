@@ -2,16 +2,16 @@ import { ChevronDown, MoreHorizontal, Plus, Square } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { onDemand } from "@/components/on-demand";
-import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, openTeammate, panelViewOf, useTeammatePanel, type PanelView } from "@/lib/bots-panel";
-import { putTeamChat, putTeamSession, rosterLine, teamRows, useTeam, type TeamRow } from "@/lib/bots-team";
+import { BOTS, useRoster } from "@/lib/bots-roster";
+import { putTeamChat, putTeamSession, rosterLine, useTeam, type TeamRow } from "@/lib/bots-team";
 import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
-import { rosterOrder } from "@/lib/bot-together";
 import { useViewer } from "@/lib/viewer";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
-import { arrange, inOrder, placedAfter, useArranged } from "@/lib/arrange";
+import { arrange } from "@/lib/arrange";
 import { useReorder } from "../workspace/reorder";
+import { Grip, SectionHead, useFolded } from "../workspace/side-section";
 import { SideCard, useSideCard } from "../workspace/side-card";
 import { openNewBot } from "./new-bot-open";
 import { colorVars, useBotColor } from "@/lib/bot-color";
@@ -19,32 +19,17 @@ import { colorVars, useBotColor } from "@/lib/bot-color";
 /** A row's menu, with its code (Base UI's) loaded the first time one opens. */
 const RowMenu = onDemand(() => import("./bot-row-menu").then((m) => m.RowMenu));
 
-/** The list's name in what the viewer arranged (lib/arrange.ts). */
-const BOTS = "bots";
-/** How many bots show before "N more"; one over, and they all do. */
-const FIRST = 6;
 // Only fetch the shapes and motion when the roster has a head to show.
 const BotAvatar = onDemand(() => import("./bot-avatar").then((m) => m.BotAvatar));
 const HEAD = 26;
 
-function RosterHead({ row, size = HEAD }: { row: TeamRow; size?: number }) {
+export function RosterHead({ row, size = HEAD }: { row: TeamRow; size?: number }) {
   const { owner, handle, avatar } = row.bot;
   return (
     <Suspense fallback={<span aria-hidden className="shrink-0" style={{ width: size, height: size }} />}>
       <BotAvatar owner={owner} handle={handle} avatar={avatar} size={size} state={row.state} activity={row.activity} asleep={row.asleep} />
     </Suspense>
   );
-}
-
-/**
- * When each bot was last talked with, as of when this set of bots first showed here: the order is
- * settled then, so a message or a bot starting work never moves a row out from under the pointer.
- */
-let settled = { key: "", talked: new Map<string, number>() };
-function settledTalk(rows: readonly TeamRow[]): ReadonlyMap<string, number> {
-  const key = rows.map((r) => `${r.bot.id}:${r.bot.reports_to ?? ""}`).sort().join();
-  if (key !== settled.key) settled = { key, talked: new Map(rows.map((r) => [r.bot.id, r.chat?.last?.at ?? 0])) };
-  return settled.talked;
 }
 
 /** What a bot has for the viewer: its question, and its replies they haven't read. The one number a row shows. */
@@ -59,8 +44,7 @@ let rosterSeeded = false;
  * else unless it's for the viewer. A number is what the bot has for them (its question, its unread
  * replies); "working" is a bot at work. They arrange themselves (`rosterOrder`) until the viewer
  * drags one, and only the viewer ever moves a row.
- * Six show, with any other that has something for the viewer or whose chat is open; the rest wait
- * behind "N more". What a bot is doing or last said is in its hover card and its chat, which opens
+ * All of them show, until the viewer folds the section. What a bot is doing or last said is in its hover card and its chat, which opens
  * in the teammate panel beside the page; a right-click or its "…" has the rest. Nothing where this
  * roll has no bots or nobody's signed in.
  */
@@ -68,20 +52,11 @@ export function SidebarBots() {
   const viewer = useViewer();
   const operator = useOperatorToken();
   const team = useTeam();
-  const inbox = useInbox(viewer.status === "signed_in");
   const panel = useTeammatePanel();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const [all, setAll] = useState(false);
-  const placed = useArranged(BOTS);
-  // What was on screen when something was moved stays on screen: a row put last doesn't slip behind "N more".
-  const [held, setHeld] = useState<readonly string[]>([]);
-  const everyone = useRef<string[]>([]);
-  const place = (ids: string[]) => {
-    setHeld(ids);
-    arrange(BOTS, placedAfter(ids, everyone.current, () => true));
-  };
-  const reorder = useReorder(place);
-  const now = Math.floor(Date.now() / 1000);
+  const [open, toggle] = useFolded("bots");
+  const { bots, placed } = useRoster();
+  const reorder = useReorder((ids) => arrange(BOTS, ids));
   // Grown in (its height, then there) the first time the team is read; on later pages it's simply there.
   const ready = team.status === "ready";
   useEffect(() => {
@@ -91,27 +66,21 @@ export function SidebarBots() {
   });
   if (viewer.status === "signed_in" && !viewer.user && operator) return <NotAPerson />;
   if (viewer.status !== "signed_in" || team.status === "absent") return null;
-  const rows = teamRows(team, inbox.items, now, undefined, inbox.status === "ready" ? viewer.handle : null);
-  const talked = settledTalk(rows);
-  const bots = inOrder(rosterOrder(rows, (r) => ({ ...r.bot, talked: talked.get(r.bot.id) ?? 0 })), placed, (r) => r.bot.id);
-  everyone.current = bots.map((r) => r.bot.id);
   // The bot whose chat is open: beside the page, or as the page itself.
   const current = panelViewOf(pathname) ?? (panel.open ? panel.view : null);
-  const folds = bots.length > FIRST + 1;
-  const shown = all || !folds ? bots : bots.filter((r, i) => i < FIRST || wants(r) > 0 || isOpen(current, r) || held.includes(r.bot.id));
-  const hidden = bots.length - shown.length;
+  // Folded, the one whose chat is open still shows.
+  const shown = open ? bots : bots.filter((r) => isOpen(current, r));
   // The first roster this tab draws is simply there; a bot made later slides in.
   const fresh = rosterSeeded ? bots.filter((r) => !shownBots.has(r.bot.id)).map((r) => r.bot.id) : [];
   return (
     <section aria-label="Bots" className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${ready ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}>
-      <div className="min-h-0 overflow-hidden">
-        <div className="flex items-center justify-between px-2 pb-1.5 text-[11px] font-medium text-subtle">
-          Bots
-          <button type="button" onClick={() => openNewBot()} aria-label="New bot" title="New bot" className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60">
+      <div className={`min-h-0 ${ready ? "" : "overflow-hidden"}`}>
+        <SectionHead title="Bots" open={open} onToggle={toggle} mark={bots.some((r) => wants(r) > 0) && <i role="img" aria-label="A bot has something for you" className="size-1.5 rounded-full bg-accent" />}>
+          <button type="button" onClick={() => openNewBot()} aria-label="New bot" title="New bot" className="mr-2 grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60">
             <Plus className="size-3.5" />
           </button>
-        </div>
-        {ready && !bots.length && (
+        </SectionHead>
+        {ready && open && !bots.length && (
           <button type="button" onClick={() => openNewBot()} className="block w-full rounded-lg border border-dashed border-line-2 px-2.5 py-2.5 text-left text-[12.5px] font-medium text-fg/90 transition-colors hover:border-line-3 hover:text-fg">
             Make your first bot
             <span className="mt-0.5 block text-[11px] font-normal text-subtle">Tell it what you need. It does the work.</span>
@@ -120,29 +89,17 @@ export function SidebarBots() {
         <ul {...reorder.list} className="flex flex-col gap-0.5">
           {shown.map((r) => (
             <li key={r.bot.id} data-row={r.bot.id} className={`group/row relative ${fresh.includes(r.bot.id) ? "bot-row-in" : ""}`}>
+              <Grip className="inset-y-0 group-hover/row:opacity-100" />
               <BotItem
                 row={r}
                 current={isOpen(current, r)}
-                onTop={bots[0] === r ? undefined : () => place([r.bot.id, ...shown.filter((x) => x !== r).map((x) => x.bot.id)])}
-                onReset={placed.length ? () => arrange(BOTS, null) : undefined}
+                onTop={bots[0] === r ? undefined : () => arrange(BOTS, [r.bot.id, ...bots.filter((x) => x !== r).map((x) => x.bot.id)])}
+                onReset={placed ? () => arrange(BOTS, null) : undefined}
               />
             </li>
           ))}
         </ul>
         {reorder.status}
-        {folds && (hidden > 0 || all) && (
-          <button
-            type="button"
-            onClick={() => setAll((a) => !a)}
-            aria-expanded={all}
-            className="mt-0.5 flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-subtle outline-none transition-colors hover:text-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
-          >
-            <span className="grid w-[26px] place-items-center">
-              <ChevronDown className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${all ? "rotate-180" : ""}`} />
-            </span>
-            {all ? "Show fewer" : `${hidden} more`}
-          </button>
-        )}
       </div>
     </section>
   );

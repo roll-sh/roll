@@ -46,11 +46,13 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
   const onPointerDown = (e: PointerEvent) => {
     const target = e.target as HTMLElement;
     const row = target.closest<HTMLElement>("[data-row]");
-    if (e.button !== 0 || e.ctrlKey || e.pointerType === "touch" || !row || row.parentElement !== ref.current || target.closest("button")) return;
+    if (e.button !== 0 || e.ctrlKey || e.pointerType === "touch" || !row || row.parentElement !== ref.current) return;
+    // A button in a row is pressed, not dragged, unless it's what the row is held by.
+    if (target.closest("button:not([data-grip])")) return;
     stop.current?.();
     const list = ref.current!;
     const scroller = list.closest<HTMLElement>("[data-scroll]");
-    const all = rows();
+    const all = rows().filter((r) => r.offsetHeight > 0);
     const from = all.indexOf(row);
     const startY = e.clientY;
     let y = startY;
@@ -66,8 +68,10 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
 
     const place = () => {
       const dy = offset();
-      const mid = box[from].top + dy + box[from].h / 2;
-      to = box.filter((b, i) => i !== from && b.top + b.h / 2 < mid).length;
+      // Its leading edge passes the middle of another: rows of any height make way for each other.
+      const top = box[from].top + dy;
+      const bottom = top + box[from].h;
+      to = from + box.filter((b, i) => i > from && b.top + b.h / 2 < bottom).length - box.filter((b, i) => i < from && b.top + b.h / 2 > top).length;
       all.forEach((r, i) => {
         if (i === from) r.style.transform = `translateY(${dy}px)`;
         else {

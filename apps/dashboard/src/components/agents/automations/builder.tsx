@@ -344,7 +344,7 @@ function AddStepMenu({ catalog, onPick, trigger, label = "Add a step" }: { catal
             initialFocus={(type) => (type === "touch" ? true : search.current)}
             className={cn("rounded-lg text-fg outline-none", popupMotion)}
           >
-            <div className="flex max-h-[min(28rem,var(--available-height))] w-80 max-w-(--available-width) flex-col rounded-lg border border-outline bg-popover shadow-pop inset-shadow-highlight">
+            <div className="flex max-h-[min(28rem,var(--available-height))] w-80 max-w-(--available-width) flex-col rounded-lg border border-pop bg-popover shadow-pop inset-shadow-highlight">
               <Combobox<string>
                 inline
                 open

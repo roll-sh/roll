@@ -1,7 +1,7 @@
 import { openGatewayPopup } from "@/components/agents/gateway/popup-state";
 import { useNavigate } from "@tanstack/react-router";
 import { BookMarked, ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useKept } from "@/components/agents/ui/kept";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
@@ -25,6 +25,12 @@ import { Clock, Countdown, useNow } from "./clock";
 import { useOwnerContext, predict, type OwnerContext } from "./owner-context";
 import { StateGlyph } from "./state-glyph";
 import { useChat } from "./use-chat";
+import { OpenAgent } from "./chat-together";
+import { onDemand } from "@/components/on-demand";
+import { Split, useRoomy } from "./split";
+
+/** The agents' canvas is heavy: loaded only where there's room to show it. */
+const BotCanvas = onDemand(() => import("./bot-canvas").then((m) => m.BotCanvas));
 
 const icon = "grid size-8 place-items-center rounded-lg text-muted transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] data-popup-open:text-fg";
 
@@ -54,9 +60,9 @@ const groupOf = (g: string | undefined): SettingsGroup | null => (g && (SETTINGS
  * messenger's. A slim header (its living head, its name and the "bot" chip, one line of what it's
  * doing or what it does, its model, "…"), a quiet line of the work it has open on issues and pull
  * requests, the conversation in one readable column, and the composer at its foot. Its profile
- * and its work list slide in from the right as a sheet (over the chat in the panel; beside it on
- * a wide expanded page). Two forms: `dock`, the panel beside any page, and `page`, the panel
- * expanded to the window.
+ * and its work list slide in from the right as a sheet. Two forms: `dock`, the panel beside any
+ * page, and `page`, the panel expanded to the window, where the chat has a canvas of the bot's
+ * work and agents beside it (`BotCanvas`).
  */
 export function TeammateBot(p: TeammateProps) {
   const { owner, handle } = p;
@@ -94,15 +100,36 @@ function Messenger({ bot: b, ctx, viewer, props: p, onChanged }: { bot: BotRow; 
   const chat = useChat(b, viewer);
   const pane = p.pane === "profile" && p.group === "access" ? "access" : p.pane;
   const sheet = useKept<keyof typeof sheetTitles>(pane === "chat" ? null : pane);
+  const page = p.form === "page";
+  // The full page with room for it has two sides: the chat, and a canvas of what the bot and its agents are doing.
+  const beside = useRoomy() && page;
+  const [agent, setAgent] = useState<string | null>(null);
+  const talk = (
+    <>
+      <WorkLine bot={b} />
+      <Conversation bot={b} ctx={ctx} c={chat} form={p.form} landing={p.turn} onAccess={() => p.onPane("profile", "access")} />
+    </>
+  );
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       <div className="flex min-w-0 flex-1 flex-col">
         <Header bot={b} ctx={ctx} viewer={viewer} props={p} onChanged={onChanged} onFresh={() => void chat.fresh().catch(() => null)} />
-        <WorkLine bot={b} />
-        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} landing={p.turn} onAccess={() => p.onPane("profile", "access")} />
+        {beside ? (
+          <Split
+            label="Resize the chat"
+            left={<OpenAgent.Provider value={setAgent}>{talk}</OpenAgent.Provider>}
+            right={
+              <Suspense fallback={null}>
+                <BotCanvas bot={b} chat={chat.chat} open={agent} onOpen={setAgent} />
+              </Suspense>
+            }
+          />
+        ) : (
+          talk
+        )}
       </div>
       {sheet.value && (
-        <Sheet open={sheet.open} push={p.form === "page"} title={sheetTitles[sheet.value]} onClose={() => p.onPane("chat")}>
+        <Sheet open={sheet.open} page={page} title={sheetTitles[sheet.value]} onClose={() => p.onPane("chat")}>
           {sheet.value === "work" && <WorkList bot={b} visible={sheet.open} />}
           {sheet.value === "access" && <RepositoryAccess bot={b} visible={sheet.open} />}
           {sheet.value === "profile" && <ProfileBody bot={b} ctx={ctx} viewer={viewer} onChanged={onChanged} open={groupOf(p.group)} visible={sheet.open} />}
@@ -117,21 +144,18 @@ function Note({ children }: { children: ReactNode }) {
 }
 
 /**
- * The sheet that slides in from the right (240 ms, the drawer curve) and back out: over the chat,
- * or, on a wide expanded page (`push`, from 1280 px), beside it, the conversation making room. It
+ * The sheet that slides in from the right (240 ms, the drawer curve) and back out: over the whole
+ * panel, or on the full page (`page`) over its right side. It
  * mounts on first opening and stays, so going back and forth keeps where it was; still, inert and
  * hidden while shut. Escape closes it.
  */
-function Sheet({ open, push, title, onClose, children }: { open: boolean; push: boolean; title: string; onClose: () => void; children: ReactNode }) {
+function Sheet({ open, page, title, onClose, children }: { open: boolean; page: boolean; title: string; onClose: () => void; children: ReactNode }) {
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (open) close.current?.focus({ preventScroll: true });
   }, [open]);
-  const wrap = push
-    ? `absolute inset-y-0 right-0 z-30 w-full max-w-[420px] min-[1280px]:relative min-[1280px]:inset-auto min-[1280px]:z-auto min-[1280px]:max-w-none min-[1280px]:shrink-0 min-[1280px]:overflow-hidden min-[1280px]:transition-[width] min-[1280px]:duration-[240ms] min-[1280px]:ease-drawer motion-reduce:transition-none ${open ? "min-[1280px]:w-[400px]" : "min-[1280px]:w-0"}`
-    : "absolute inset-0 z-30";
   return (
-    <div className={`${wrap} ${open ? "" : "pointer-events-none"}`}>
+    <div className={`absolute inset-y-0 right-0 z-30 w-full ${page ? "max-w-[420px]" : ""} ${open ? "" : "pointer-events-none"}`}>
       <aside
         inert={!open}
         aria-hidden={!open}
@@ -143,7 +167,7 @@ function Sheet({ open, push, title, onClose, children }: { open: boolean; push: 
             onClose();
           }
         }}
-        className={`absolute inset-y-0 right-0 flex w-full flex-col bg-sheet transition-[translate,opacity] duration-[240ms] ease-drawer motion-reduce:transition-none ${push ? "border-l border-line-2 shadow-sheet min-[1280px]:w-[400px] min-[1280px]:shadow-none" : ""} ${open ? "translate-x-0 opacity-100" : "translate-x-6 opacity-0"}`}
+        className={`absolute inset-y-0 right-0 flex w-full flex-col bg-sheet transition-[translate,opacity] duration-[240ms] ease-drawer motion-reduce:transition-none ${page ? "border-l border-line-2 shadow-sheet" : ""} ${open ? "translate-x-0 opacity-100" : "translate-x-6 opacity-0"}`}
       >
         <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4">
           <h2 className="flex-1 text-[14px] font-semibold tracking-[-0.02em]">{title}</h2>

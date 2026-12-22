@@ -1185,7 +1185,7 @@ export const AgentsCanvas = memo(forwardRef<
       {wireGhost && <WireGhost {...wireGhost} />}
       <Minimap ref={minimap} positions={positions} sizeOf={shownSize} nodes={graph.nodes} engine={engine} framed={following} />
       {/* At the top while a phone's waiting request sits at the bottom (`data-waiting` above), so both can be reached. */}
-      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-line-2 p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
         {tools && (
           <>
             {tools}
@@ -1305,7 +1305,7 @@ function LaunchGhost({ source, from, to, over }: { source: string; from: Point; 
       </svg>
       <div
         role="status"
-        className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-subtle" : "text-fg"}`}
+        className={`pointer-events-none absolute z-20 rounded-md border border-pop px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-subtle" : "text-fg"}`}
         style={{ left: to.x + 14, top: to.y + 12 }}
       >
         {label}
@@ -1331,7 +1331,7 @@ function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: str
         <path d={`M ${from.x} ${from.y} C ${from.x - d} ${from.y}, ${to.x + d} ${to.y}, ${to.x} ${to.y}`} fill="none" stroke="var(--accent)" strokeOpacity={over ? 0.9 : 0.6} strokeWidth={1.5} strokeDasharray={over ? undefined : "4 4"} strokeLinecap="round" />
         <circle cx={to.x} cy={to.y} r={4} fill="var(--accent)" fillOpacity={over ? 0.9 : 0.5} />
       </svg>
-      <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
+      <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-pop px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
         {over ? `Connect to ${name ?? "this"}` : "Drop on a model access card"}
       </div>
     </>
@@ -1347,7 +1347,7 @@ function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at:
     <div
       data-link-tools
       data-nodrag
-      className="fade-in absolute top-0 left-0 z-30 flex origin-top-left items-center gap-1 rounded-lg border border-line-2 p-0.5 text-[12px] whitespace-nowrap text-fg shadow-pop inset-shadow-highlight glass"
+      className="fade-in absolute top-0 left-0 z-30 flex origin-top-left items-center gap-1 rounded-lg border border-pop p-0.5 text-[12px] whitespace-nowrap text-fg shadow-pop inset-shadow-highlight glass"
       style={{ transform: `translate(${at.x}px, ${at.y}px) scale(${1 / k}) translate(-50%, calc(-100% - 10px))` }}
     >
       {asking ? (

@@ -1,13 +1,11 @@
-import { Pin, PinOff } from "lucide-react";
-import { useState } from "react";
+import { PinOff } from "lucide-react";
 import { Link } from "@/components/link";
 import { useOrgs } from "@/lib/org-scope";
-import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
+import { unpin, useShortcuts } from "@/lib/shortcuts";
 import type { ResourceKind, Shortcut, WorkspaceProject } from "@/lib/workspace-api";
 import { KIND_LABEL } from "@/lib/workspace-resources";
 import { resourceKey } from "@/lib/resource-key";
 import { useWorkspace } from "@/lib/workspace-store";
-import { useSession } from "@/lib/accounts-session";
 import { noticeFailed } from "@/lib/notice";
 import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
@@ -23,52 +21,8 @@ export function LivesIn({ org, className = "" }: { org: { name: string; display_
 }
 
 /**
- * Pin something of an org's to the person's own view, or take it out again: a signed-in person's
- * own (a token has no view). `compact` is the icon alone, for a page's top bar.
- */
-export function PinButton({ kind, refId, compact = false }: { kind: Shortcut["kind"]; refId: string; compact?: boolean }) {
-  const session = useSession();
-  const s = useShortcuts();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  if (session.status !== "signed_in" || s.status === "none") return null;
-  const on = isPinned(s, kind, refId);
-  const label = on ? `Unpin from ${session.user.handle}` : `Pin to ${session.user.handle}`;
-  const toggle = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await (on ? unpin(kind, refId) : pin(kind, refId));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      noticeFailed(on ? "Couldn't unpin it" : "Couldn't pin it", e);
-    }
-    setBusy(false);
-  };
-  const Icon = on ? PinOff : Pin;
-  return (
-    <button
-      type="button"
-      disabled={busy}
-      onClick={() => void toggle()}
-      aria-pressed={on}
-      aria-label={label}
-      title={error ?? `${label}: a shortcut in your own view. It stays the organisation's.`}
-      className={
-        compact
-          ? `grid size-7 place-items-center rounded-md transition-colors disabled:opacity-50 ${on ? "text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg"} ${error ? "text-danger" : ""}`
-          : `flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2 text-[12px] transition-colors hover:border-line-3 disabled:opacity-50 ${on ? "text-fg" : "text-muted hover:text-fg"}`
-      }
-    >
-      <Icon className="size-3.5" strokeWidth={1.5} />
-      {!compact && (on ? "Pinned" : "Pin to your view")}
-    </button>
-  );
-}
-
-/**
  * In the person's own view: the resources they pinned from their orgs, each with the org it lives
- * in (the projects and orgs they show there are rows above). Only those they still reach come back (the API
+ * in (every project they reach is a row above). Only those they still reach come back (the API
  * asks on every read).
  */
 export function SidebarShortcuts({ pathname }: { pathname: string }) {

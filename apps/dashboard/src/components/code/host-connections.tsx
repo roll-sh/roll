@@ -309,7 +309,7 @@ function RowMenu({ connection: c, onRemove, onReplace }: { connection: HostConne
         <Ellipsis className="size-3.5" strokeWidth={1.5} />
       </button>
       {open && (
-        <div role="menu" className="rise absolute top-full right-0 z-30 mt-1 w-60 rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight">
+        <div role="menu" className="rise absolute top-full right-0 z-30 mt-1 w-60 rounded-xl border border-pop bg-popover p-1 shadow-pop inset-shadow-highlight">
           <button type="button" role="menuitem" className={item} onClick={() => copy(c.id, c.id)}>
             {copied === c.id ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5 text-muted" strokeWidth={1.5} />}
             <span className="min-w-0 flex-1 leading-tight">

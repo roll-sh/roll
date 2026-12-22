@@ -4,7 +4,6 @@ import { Link } from "@/components/link";
 import { onDemand } from "@/components/on-demand";
 import type { Waiting } from "@/lib/home-waiting";
 import type { Whose } from "@/lib/org-scope";
-import type { Org } from "@/lib/orgs-api";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { threadsOf, useAgents } from "./agents";
@@ -32,7 +31,7 @@ export function resourceAt(pathname: string, stream?: string): { kind: ResourceK
  * it. One that isn't the context's own wears its owner's picture on the icon's corner, with who
  * that is faintly under the name.
  */
-export function ProjectItem({ project: p, base, inside, current, waits, whose, org, onTop, onReset }: { project: WorkspaceProject; base: string; inside: boolean; current: boolean; waits: Waiting; whose: Whose | null; org?: Org; onTop?: () => void; onReset?: () => void }) {
+export function ProjectItem({ project: p, base, inside, current, waits, whose, onTop, onReset }: { project: WorkspaceProject; base: string; inside: boolean; current: boolean; waits: Waiting; whose: Whose | null; onTop?: () => void; onReset?: () => void }) {
   const ws = useWorkspace();
   const ref = useRef<HTMLAnchorElement>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -81,7 +80,7 @@ export function ProjectItem({ project: p, base, inside, current, waits, whose, o
       </button>
       {menu && (
         <Suspense fallback={null}>
-          <ProjectRowMenu project={p} at={menu === "button" ? more.current : menu} org={org} onTop={onTop} onReset={onReset} onClose={() => setMenu(null)} />
+          <ProjectRowMenu project={p} at={menu === "button" ? more.current : menu} onTop={onTop} onReset={onReset} onClose={() => setMenu(null)} />
         </Suspense>
       )}
       {card.open && !menu && ref.current && (
@@ -96,12 +95,12 @@ export function ProjectItem({ project: p, base, inside, current, waits, whose, o
 }
 
 /**
- * What a project's row says at its end, only when there's something: its open alerts nobody
+ * What a project's row (and its card on Home) says at its end, only when there's something: its open alerts nobody
  * acknowledged, else how many of its agents work, else the previews that need someone, else what's
  * staged. Its own component: the agents' state changes with every event they send, and only this
  * shows it, not the whole list.
  */
-function ProjectState({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
+export function ProjectState({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
   const agents = useAgents();
   const n = waits.alerts.length;
   if (n)

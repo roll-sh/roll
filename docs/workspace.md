@@ -115,16 +115,16 @@ of it they reach, new ones too), a project, or a resource on one of an org's pro
 - **The person's own.** Only a signed-in person's session reads or changes them, never a token
   (403), as with their invites. At most 100 a person (409 `limit`).
 
-The personal sidebar lists every project the person reaches in one list, each org's with its picture
-and name (docs/code/agents-design.md, "Projects, open"). What they show there leads it with their
-own: an org whole, and the projects pinned one by one; the rest wait behind "N more". Pinned
-resources are under "From your organisations". What shows is picked in the list once it's all open
-(`components/workspace/own-view-menu.tsx`) or in a project's "…" menu; an org is also shown or
-hidden from the context switcher while it's the context, a project is pinned from its top bar, a
-resource from its sheet's More menu (`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`).
-Opening an org's project keeps the person where they are. Home has the projects they show too, and
-says what in them is failing, waits on the person or has a secret to fix; `/dashboard/code` lists
-the repositories of orgs shown whole. The month's spend stays each context's own.
+The sidebar lists every project the person reaches, wherever they are: the context's first, then the
+rest, each with its org's picture and name, in the order the person drags them into
+(`lib/project-list.ts`; docs/code/agents-design.md, "Projects"). Nothing is hidden and nothing is
+picked in a menu. Resources pinned from an org's canvas are under "From your organisations"
+(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`), pinned from a resource's "…" menu or its
+sheet's More. The API's `org` and `project` shortcuts have no control in the dashboard: everything
+they would show already shows. Opening an org's project keeps the person where they are. Their own
+Home has every one of these projects and says what in them is failing, waits on the person or has a
+secret to fix; an org's Home has the org's alone. `/dashboard/code` lists every repository they
+reach. The month's spend stays each context's own.
 
 ## Tables
 

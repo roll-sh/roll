@@ -4018,8 +4018,9 @@ right under the nav; the phone's drawer has it too)
   when that set of bots first shows, so no message and no work ever moves a row. A person can: they
   drag a row (⌥↑/⌥↓ on it, or "Move to top" in its menu), and from then on the bots stand as they
   put them, a new one after them, until "Back to roll's order" (`lib/arrange.ts`, kept per browser).
-- The first six show (all of seven), with any other that has something for the viewer or whose chat
-  is open, in its own place; **N more** opens the rest. **+** opens New bot (screen 3).
+- Every bot shows. A click on the heading folds the section, which then keeps the open bot and an
+  accent dot when one has something for the viewer; dragging the heading puts Bots under Projects or
+  back. **+** opens New bot (screen 3).
 - Right-click or the row's hover **…** opens a `pop` menu: Open, Profile, Start fresh, and Pause
   or Resume for whoever may.
 - The row model is `teamRow` (`lib/bots-team.ts`, pure): asking the viewer, working, on hold, idle
@@ -4205,9 +4206,16 @@ over Home)
 
 **4. A bot, expanded** (`/dashboard/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
 a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
-- The panel filling the window, a messenger edge to edge: the slim header, the transcript and
-  the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
-  the header and "Bots" as the crumb (the header names the bot).
+- Two sides under the slim header (the user's request): the chat, and beside it from 1160px a live
+  canvas of what the bot is doing (`components/bots/bot-canvas.tsx`; the graph is `lib/bot-canvas.ts`,
+  pure). Narrower, the chat alone. The line between them drags. The profile slides over the right.
+  **Shrink** in the header and "Bots" as the crumb (the header names the bot).
+- The canvas has the bot, what it's on (the viewer's chat by what they asked, its pull requests and
+  issues with their step and plan) and every agent each started, going or over (the newest 8 of
+  those over, back to the last Start fresh); a manager's team stands under it, each with theirs. An
+  agent is its thread's own card from the owner's mirror (`thread` ids of `live.agents` and
+  `Turn.agents`), or its name and state when the viewer can't read the thread. Clicking one, there or
+  in the chat, opens its conversation in the canvas's place; a teammate opens its own page.
 - **Instructions** (in the profile): an editor and revisions; each revision opens as a diff.
 - **What it remembers**: a list of entries with a "private" tag where it applies, provenance
   ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.

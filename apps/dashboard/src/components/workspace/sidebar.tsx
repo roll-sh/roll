@@ -1,19 +1,15 @@
-import { Bot, ChevronDown, ChevronRight, House, Inbox, Plus, Search, SlidersHorizontal } from "lucide-react";
+import { Bot, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { Suspense, useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Link } from "@/components/link";
-import { onDemand } from "@/components/on-demand";
-import { useSession } from "@/lib/accounts-session";
-import { arrange, inOrder, placedAfter, useArranged } from "@/lib/arrange";
+import { arrange, inOrder, useArranged } from "@/lib/arrange";
 import { requestSignIn } from "@/lib/code-token";
 import { agentsHref, viewFromPath } from "@/lib/agents-surface";
 import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
-import type { WorkspaceProject } from "@/lib/workspace-api";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { NOTHING, useNeedsYou } from "@/lib/home-waiting";
-import { projectInScope, useOrgs, whoseProject, type Whose } from "@/lib/org-scope";
-import { inOwnView, useShortcuts } from "@/lib/shortcuts";
+import { useProjectList } from "@/lib/project-list";
 import { useContextBilling } from "@/lib/billing-summary";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
@@ -22,19 +18,23 @@ import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
-import { OwnerMark } from "./owner-mark";
 import { ProjectItem, resourceAt } from "./project-row";
 import { SidebarBots } from "../bots/sidebar-bots";
 import { useReorder } from "./reorder";
 import { SidebarShortcuts } from "./shortcuts";
+import { Grip, SectionHead, useFolded } from "./side-section";
+
+const SECTIONS = ["bots", "projects"] as const;
 
 /**
  * The dashboard's sidebar, as little as it can be: three places to go, the bots by name, the
- * projects behind one row, and who's signed in. Search is the icon at the top (⌘K); the month's
+ * projects, and who's signed in. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const pathname = useLocation({ select: (l) => l.pathname });
+  const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
+  const reorder = useReorder((ids) => arrange("sections", ids));
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
       {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
@@ -66,11 +66,15 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <AgentsLink open={viewFromPath(pathname) !== null} />
       </nav>
 
-      {/* One scroller for everything that grows. It fades out over its last 20 px, which its padding clears at the end of the list. */}
-      <div data-scroll className="mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
-        <SidebarBots />
-        <Projects pathname={pathname} />
+      {/* One scroller for everything that grows, its two sections in the order the viewer drags them into. It fades out over its last 20 px, which its padding clears at the end of the list. */}
+      <div data-scroll {...reorder.list} className="-mx-2.5 mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2.5 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
+        {sections.map((id) => (
+          <div key={id} data-row={id} className="empty:hidden">
+            {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
+          </div>
+        ))}
       </div>
+      {reorder.status}
 
       <BillingTrouble />
       <ElevationOfferNote />
@@ -151,50 +155,29 @@ function AgentsLink({ open }: { open: boolean }) {
   );
 }
 
-/** How many projects show before "N more"; one or two over, and they all do. */
-const FIRST = 5;
-/** Whether the viewer keeps the projects open, in this browser. */
-const OPEN = "roll.sidebar.projects";
-
-/** What shows in the person's own view, with its code loaded the first time it opens. */
-const OwnViewMenu = onDemand(() => import("./own-view-menu").then((m) => m.OwnViewMenu));
-
 /**
- * The projects behind one row, shut until the viewer opens it (Home lists them all): shut, a dot
- * says one of them has an alert or a preview waiting, and only the project they're in shows, so the
- * sidebar always says where they are.
+ * The projects, all of them, under a heading that folds them away: folded, a dot says one of them
+ * has an alert or a preview waiting, and the project they're in still shows, so the sidebar always
+ * says where they are.
  */
 function Projects({ pathname }: { pathname: string }) {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    try {
-      setOpen(localStorage.getItem(OPEN) === "1");
-    } catch {}
-  }, []);
+  const [open, toggle] = useFolded("projects");
   const ws = useWorkspace();
   const needs = useNeedsYou();
   const waits = ws.projects.map((p) => needs.get(p.id) ?? NOTHING);
   const alerts = waits.some((w) => w.alerts.length > 0);
-  const toggle = () => {
-    setOpen(!open);
-    try {
-      localStorage.setItem(OPEN, open ? "0" : "1");
-    } catch {}
-  };
   return (
     <section aria-label="Projects">
-      <div className="flex items-center gap-1">
-        <button type="button" onClick={toggle} aria-expanded={open} className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-[11px] font-medium text-subtle transition-colors hover:text-fg">
-          Projects
-          <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
-          {!open && (alerts || waits.some((w) => w.previews > 0)) && <i role="img" aria-label={alerts ? "An alert is open" : "A preview needs you"} className={`size-1.5 rounded-full ${alerts ? "bg-danger" : "bg-accent"}`} />}
+      <SectionHead
+        title="Projects"
+        open={open}
+        onToggle={toggle}
+        mark={(alerts || waits.some((w) => w.previews > 0)) && <i role="img" aria-label={alerts ? "An alert is open" : "A preview needs you"} className={`size-1.5 rounded-full ${alerts ? "bg-danger" : "bg-accent"}`} />}
+      >
+        <button onClick={openNewProject} aria-label="New project" title="New project" className="mr-2 grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+          <Plus className="size-3.5" />
         </button>
-        {open && (
-          <button onClick={openNewProject} aria-label="New project" title="New project" className="mr-2 grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
-            <Plus className="size-3.5" />
-          </button>
-        )}
-      </div>
+      </SectionHead>
       <div className="flex flex-col gap-4">
         <ProjectRows pathname={pathname} open={open} />
         {open && <SidebarShortcuts pathname={pathname} />}
@@ -203,31 +186,14 @@ function Projects({ pathname }: { pathname: string }) {
   );
 }
 
-/**
- * Every project the viewer reaches, in one list: the context's first (and what they show in their
- * own), then the rest behind "N more", each saying whose it is. They drag any of them where they
- * want it (`useReorder`), each context keeping its own order.
- */
+/** Every project the viewer reaches (`useProjectList`), each dragged where they want it (`useReorder`). */
 function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
   const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
   const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
   const needs = useNeedsYou();
-  const orgs = useOrgs();
-  const session = useSession();
-  const me = session.status === "signed_in" ? session.user : null;
-  const kept = useShortcuts([ws.projects, orgs.orgs]);
-  const [picking, setPicking] = useState<Element | null>(null);
-  const [all, setAll] = useState(false);
-  const list = `projects:${orgs.scope}`;
-  const placed = useArranged(list);
-  // What was on screen when something was moved stays on screen: a row put last doesn't slip behind "N more".
-  const [held, setHeld] = useState<{ list: string; ids: readonly string[] }>({ list, ids: [] });
-
-  /** One of the context's own, or shown there (its whole org, or the project itself): the list leads with these. */
-  const leads = (p: WorkspaceProject) => projectInScope(p, orgs.scope) || (orgs.scope === "personal" && inOwnView(p, kept.list));
-  const natural = [...ws.projects.filter((p) => projectInScope(p, orgs.scope)), ...ws.projects.filter((p) => !projectInScope(p, orgs.scope) && leads(p)), ...ws.projects.filter((p) => !leads(p))];
-  const rows = inOrder(natural, placed, (p) => p.id).map((p) => {
+  const { list, placed, projects } = useProjectList();
+  const rows = projects.map(({ project: p, whose }) => {
     const base = `/dashboard/projects/${p.id}`;
     return {
       project: p,
@@ -235,22 +201,11 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
       // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
       inside: pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref)),
       waits: needs.get(p.id) ?? NOTHING,
-      whose: whoseProject(p, orgs, me),
-      main: leads(p) || placed.includes(p.id),
+      whose,
     };
   });
-  const main = rows.filter((r) => r.main);
-  const first = new Set(main.slice(0, main.length > FIRST + 2 ? FIRST : main.length));
-  // The one the viewer is in and any with an alert or a preview waiting always show, in their own places.
-  const shown = rows.filter((r) => (open ? all || first.has(r) || r.waits.alerts.length > 0 || r.waits.previews > 0 || (held.list === list && held.ids.includes(r.project.id)) : false) || r.inside);
-  const hidden = rows.filter((r) => !shown.includes(r));
-
-  const place = (ids: string[], id: string) => {
-    setHeld({ list, ids });
-    const keep = new Set([id, ...rows.filter((r) => r.main).map((r) => r.project.id)]);
-    arrange(list, placedAfter(ids, rows.map((r) => r.project.id), (x) => keep.has(x)));
-  };
-  const reorder = useReorder(place);
+  const shown = open ? rows : rows.filter((r) => r.inside);
+  const reorder = useReorder((ids) => arrange(list, ids));
 
   if (!open && !shown.length) return null;
   return (
@@ -279,75 +234,29 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
             </button>
           </p>
         )}
-        {open && ws.status === "ready" && !main.length && (
+        {open && ws.status === "ready" && !rows.length && (
           <button
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"
           >
-            {ws.projects.length ? "No projects here yet. Make one" : "Make your first project"}
+            Make your first project
           </button>
         )}
         <ul {...reorder.list} className="flex flex-col gap-0.5">
           {shown.map((r) => (
             <li key={r.project.id} data-row={r.project.id} className={`group/row relative ${ws.fresh?.has(r.project.id) ? "rise" : ""}`}>
+              <Grip className="inset-y-0 group-hover/row:opacity-100" />
               <ProjectItem
                 {...r}
                 current={pathname === r.base}
-                org={orgs.orgs.find((o) => o.id === r.project.owner)}
-                onTop={rows[0] === r ? undefined : () => place([r.project.id, ...shown.filter((x) => x !== r).map((x) => x.project.id)], r.project.id)}
-                onReset={placed.length ? () => arrange(list, null) : undefined}
+                onTop={rows[0] === r ? undefined : () => arrange(list, [r.project.id, ...rows.filter((x) => x !== r).map((x) => x.project.id)])}
+                onReset={placed ? () => arrange(list, null) : undefined}
               />
             </li>
           ))}
         </ul>
         {reorder.status}
-        {open && (hidden.length > 0 || (all && rows.length > first.size)) && (
-          <div className="flex items-center">
-          <button
-            type="button"
-            onClick={() => setAll((a) => !a)}
-            aria-expanded={all}
-            className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-subtle transition-colors hover:text-fg"
-          >
-            <Slot>
-              <ChevronDown className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${all ? "rotate-180" : ""}`} />
-            </Slot>
-            {all ? "Show fewer" : `${hidden.length} more`}
-            <Owners of={hidden.flatMap((r) => r.whose ?? [])} />
-          </button>
-          {all && orgs.scope === "personal" && kept.status === "ready" && orgs.orgs.length > 0 && (
-            <button
-              type="button"
-              onClick={(e) => setPicking(e.currentTarget)}
-              aria-label="Choose what shows here"
-              aria-haspopup="menu"
-              title="Choose what shows here"
-              className="mr-2 grid size-5 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
-            >
-              <SlidersHorizontal className="size-3.5" />
-            </button>
-          )}
-          </div>
-        )}
-        {picking && (
-          <Suspense fallback={null}>
-            <OwnViewMenu at={picking} orgs={orgs.orgs} projects={ws.projects} list={kept.list} onClose={() => setPicking(null)} />
-          </Suspense>
-        )}
       </div>
-  );
-}
-
-/** Whose projects wait behind "N more", as their pictures: three at most, each once. */
-function Owners({ of }: { of: Whose[] }) {
-  const each = [...new Map(of.map((w) => [`${w.kind}:${w.name}`, w])).values()].slice(0, 3);
-  if (!each.length) return null;
-  return (
-    <span className="ml-auto flex gap-1" title={each.map((w) => w.label).join(", ")}>
-      {each.map((w) => (
-        <OwnerMark key={`${w.kind}:${w.name}`} whose={w} size={14} />
-      ))}
-    </span>
   );
 }
 

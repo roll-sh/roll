@@ -1,6 +1,6 @@
 /**
  * The order a person puts the sidebar's lists in (docs/code/agents-design.md, "The sidebar"): its
- * bots, and each context's projects. A list keeps the order it makes for itself until someone
+ * sections, its bots, and each context's projects. A list keeps the order it makes for itself until someone
  * drags a row; from then on what they placed stays where they put it, and whatever comes later
  * follows after. Kept per browser: where a row stands, never what anyone may do.
  */
@@ -68,15 +68,4 @@ export function inOrder<T>(rows: readonly T[], placed: readonly string[], id: (r
   const at = new Map(placed.map((x, i) => [x, i]));
   const rank = (r: T) => at.get(id(r)) ?? placed.length;
   return rows.map((r, i) => ({ r, i })).sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i).map((x) => x.r);
-}
-
-/**
- * What to keep once the rows on screen stand as `shown` (one of them just moved): those, then the
- * rest of `all` behind them. It ends at the last row that has a place (`placed`, one the list
- * always leads with, or the one moved), so a row that only came out for now isn't pinned there.
- */
-export function placedAfter(shown: readonly string[], all: readonly string[], has: (id: string) => boolean): string[] {
-  const seen = new Set(shown);
-  const next = [...shown, ...all.filter((x) => !seen.has(x))];
-  return next.slice(0, next.findLastIndex(has) + 1);
 }

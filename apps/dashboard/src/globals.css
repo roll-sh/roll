@@ -98,6 +98,7 @@
   --color-sheet: var(--sheet);
   --color-soft: var(--soft);
   --color-popover: var(--popover);
+  --color-pop: var(--pop-line);
   --color-faint: var(--faint);
   --shadow-float: var(--float-shadow);
   --shadow-pop: var(--pop-shadow);
@@ -122,13 +123,17 @@
  * Base UI popups portal to <body>.
  *
  *   bg (base: header, sidebar) < canvas < sheet (side panel, dialogs) < panel = raised (cards,
- *   composer) < panel-2 = popover (fills, inputs, menus) < panel-3 (pressed, selected)
+ *   composer) < panel-2 (fills, inputs) < panel-3 (pressed, selected)
+ *
+ * What floats isn't on it: `popover` is near the page's own black, set apart by `pop-line` (the
+ * firmest hairline there is) and its shadow. A grey one read as a washed-out patch.
  */
 :root {
   --canvas: #0d0e10;
   --sheet: #111214;
   --raised: #141518;
-  --popover: #1a1b1e;
+  --popover: #101114;
+  --pop-line: rgb(255 255 255 / 14%);
   --launcher: #101010;
   --launcher-popup: #151515;
   --conversation: #090909;
@@ -179,6 +184,7 @@
     --sheet: #ffffff;
     --raised: #ffffff;
     --popover: #ffffff;
+    --pop-line: rgb(16 17 20 / 13%);
     --launcher: #fff;
     --launcher-popup: #fff;
     --conversation: #fff;
@@ -1217,13 +1223,12 @@ body {
   }
 }
 
-/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own, a
-   step up from the panels under it, with a hairline, a top highlight and a deep soft shadow, so it
-   never reads as part of what it covers. AGENTS.md, "Aesthetics". */
+/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own,
+   near black with a firm hairline, a top highlight and a deep soft shadow, so it never reads as
+   part of what it covers. AGENTS.md, "Aesthetics". */
 .pop {
-  background: var(--panel-2);
-  background: light-dark(var(--panel), var(--panel-2));
-  border: 1px solid var(--line-2);
+  background: var(--popover);
+  border: 1px solid var(--pop-line);
   box-shadow: var(--highlight), var(--pop-shadow);
 }
 

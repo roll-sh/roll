@@ -1,5 +1,5 @@
 import { Bot as BotIcon, Box, CalendarClock, Check, ChevronDown, FolderGit2, GitBranchPlus, Palette, Pause, Pencil, Play, ShieldAlert, Square, Target, UserRound, Workflow, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { madeLine, type MadeLine } from "@/lib/bot-platform";
@@ -273,28 +273,40 @@ const AGENT_TONE: Record<LiveAgent["state"], { word: string; glyph: ReactNode }>
   stopped: { word: "Stopped", glyph: <Square aria-hidden className="size-3.5 text-subtle" /> },
 };
 
+/** An agent's state as its mark (a running one breathes in the accent), and in a word. */
+export const AgentGlyph = ({ state }: { state: LiveAgent["state"] }) => <>{AGENT_TONE[state].glyph}</>;
+export const agentWord = (state: LiveAgent["state"]) => AGENT_TONE[state].word;
+
+/** Where an agent in the chat opens: the canvas beside the chat on a bot's full page (`BotCanvas`), else the agents page. */
+export const OpenAgent = createContext<((thread: string) => void) | null>(null);
+const onAgentsPage = (thread: string) => showAgents({ kind: "thread", thread });
+
 /**
  * The agents a working turn started (§5.13), a compact strip under its plan: one row each, its
  * title and state (a running one breathes in the accent), each opening its thread on the agents
  * canvas.
  */
 export function AgentsStrip({ agents }: { agents: LiveAgent[] }) {
+  const beside = useContext(OpenAgent);
+  const open = beside ?? onAgentsPage;
   if (!agents.length) return null;
   return (
     <div className="bot-arrive rounded-xl border border-line px-3 py-2">
       <div className="flex items-center gap-2 pb-1 text-[11.5px] text-subtle">
         <Workflow aria-hidden className="size-3.5" />
         <span className="flex-1">{agents.length === 1 ? "An agent" : `${agents.length} agents`}</span>
-        <button type="button" onClick={() => showAgents({ kind: "thread", thread: agents[0].thread })} className="text-muted transition-colors hover:text-fg">
-          Open on the canvas
-        </button>
+        {!beside && (
+          <button type="button" onClick={() => open(agents[0].thread)} className="text-muted transition-colors hover:text-fg">
+            Open on the canvas
+          </button>
+        )}
       </div>
       <ul>
         {agents.map((a) => {
           const t = AGENT_TONE[a.state];
           return (
             <li key={a.thread}>
-              <button type="button" onClick={() => showAgents({ kind: "thread", thread: a.thread })} className="flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-1 text-left text-[12.5px] transition-colors outline-none hover:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60">
+              <button type="button" onClick={() => open(a.thread)} className="flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-1 text-left text-[12.5px] transition-colors outline-none hover:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60">
                 <span className="grid size-3.5 shrink-0 place-items-center" title={t.word}>
                   {t.glyph}
                 </span>
@@ -311,9 +323,10 @@ export function AgentsStrip({ agents }: { agents: LiveAgent[] }) {
 
 /** When the turn is over: "2 agents ran", opening the first on the canvas. */
 export function AgentsRan({ threads }: { threads: string[] }) {
+  const open = useContext(OpenAgent) ?? onAgentsPage;
   if (!threads.length) return null;
   return (
-    <button type="button" onClick={() => showAgents({ kind: "thread", thread: threads[0] })} className="inline-flex items-center gap-1.5 text-[12px] text-subtle transition-colors hover:text-fg">
+    <button type="button" onClick={() => open(threads[0])} className="inline-flex items-center gap-1.5 text-[12px] text-subtle transition-colors hover:text-fg">
       <Workflow aria-hidden className="size-3.5" />
       {threads.length === 1 ? "An agent ran" : `${threads.length} agents ran`}
     </button>

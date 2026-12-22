@@ -125,20 +125,19 @@ describe("the sidebar's bots", () => {
     expect(order()).toEqual(["Fixer", "Rev", "Docs", "Lead", "Scribe"]);
   });
 
-  it("shows managers and the first few, keeps the rest behind N more, and brings out one with something for the viewer in its own place", async () => {
-    const team = [bot("lead", { can_lead: true, team: ["fixer", "scribe"] } as Partial<BotRow>), bot("fixer", { reports_to: "lead" } as Partial<BotRow>), bot("scribe", { reports_to: "lead" } as Partial<BotRow>)];
+  it("shows every bot, managers first, and folded says one has something for the viewer", async () => {
+    const team = [bot("lead", { can_lead: true, team: ["fixer"] } as Partial<BotRow>), bot("fixer", { reports_to: "lead" } as Partial<BotRow>)];
     resetTeam({ status: "ready", owners: ["acme"], bots: [...["ann", "ben", "cat", "dan", "eve", "fay"].map((h) => bot(h)), ...team], sessions: {} });
     render(<SidebarBots />);
-    await waitFor(() => expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve"]));
+    await waitFor(() => expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve", "Fay", "Fixer"]));
 
+    await userEvent.click(screen.getByRole("button", { name: "Bots" }));
+    expect(screen.queryAllByRole("listitem")).toEqual([]);
+    expect(screen.queryByRole("img", { name: "A bot has something for you" })).toBeNull();
     const chat = { id: "bss_c", display: "done" as const, updated_at: T0 + 1, last: { text: "Docs are up.", at: T0 + 1, from: "bot" as const, by: null }, unread: 1 };
-    act(() => applyTeamEvent({ type: "bot", bot: bot("scribe", { reports_to: "lead", updated_at: T0 + 1, chat }) }));
-    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve", "Scribe"]);
-    act(() => markChatRead("bot_scribe"));
-    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve"]);
-
-    await userEvent.click(screen.getByRole("button", { name: "3 more" }));
-    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve", "Fay", "Fixer", "Scribe"]);
+    act(() => applyTeamEvent({ type: "bot", bot: bot("fixer", { reports_to: "lead", updated_at: T0 + 1, chat }) }));
+    expect(screen.getByRole("img", { name: "A bot has something for you" })).toBeInTheDocument();
+    localStorage.clear();
   });
 
   it("drops a request answered in the panel's chat from its bot's row at once", async () => {

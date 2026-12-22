@@ -6,7 +6,7 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
-import { workspaceApi, type Shortcut, type WorkspaceProject } from "./workspace-api";
+import { workspaceApi, type Shortcut } from "./workspace-api";
 
 export interface ShortcutsState {
   status: "loading" | "ready" | "none";
@@ -64,14 +64,6 @@ export function useShortcuts(deps: unknown[] = []): ShortcutsState {
 
 export function isPinned(s: Pick<ShortcutsState, "list">, kind: Shortcut["kind"], ref: string): boolean {
   return s.list.some((x) => key(x.kind, x.ref) === key(kind, ref));
-}
-
-/** The orgs the person shows whole in their own view, by id. */
-export const shownOrgs = (list: Shortcut[]): ReadonlySet<string> => new Set(list.flatMap((x) => (x.kind === "org" ? [x.ref] : [])));
-
-/** Whether an org's project is in the person's own view: its whole org is, or it's pinned itself. */
-export function inOwnView(p: Pick<WorkspaceProject, "id" | "owner">, list: Shortcut[]): boolean {
-  return list.some((x) => (x.kind === "org" && x.ref === p.owner) || (x.kind === "project" && x.ref === p.id));
 }
 
 /** Pin it to the person's own view; the answer (with where it lives) replaces any older one. */

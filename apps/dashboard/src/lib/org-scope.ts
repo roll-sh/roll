@@ -151,13 +151,9 @@ export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: Pick
   return s.scope === "personal" ? null : { kind: "me", name: me.handle, label: me.handle };
 }
 
-/**
- * Whether a repository is in the context: under the org's name, or (personal) under none of the
- * person's orgs but those they show in their own view (`shown`, `lib/shortcuts.ts`).
- */
-export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[], shown: ReadonlySet<string> = new Set()): boolean {
-  if (scope === "personal") return !orgs.some((o) => o.name === r.owner && !shown.has(o.id));
-  return orgs.find((o) => o.id === scope)?.name === r.owner;
+/** Whether a repository is in the context: under the org's name, or anyone's in the person's own. */
+export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[]): boolean {
+  return scope === "personal" || orgs.find((o) => o.id === scope)?.name === r.owner;
 }
 
 /**

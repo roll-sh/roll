@@ -45,10 +45,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
 - Icons are `lucide-react` at 14–16px with a 1.5 stroke.
 - Spacing is generous. Panels are flat (`bg-panel`, 1px border, radius 8–12) with no drop shadows.
 - **Exception: what floats** (at the user's request). A menu, a picker, a hover card or a tooltip
-  anywhere is `pop` (globals.css): a surface a step up from the panels under it, a hairline, a top
-  highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
+  anywhere is `pop` (globals.css): near black (`--popover`), told from the panels under it by a firm
+  edge (`--pop-line`, `border-pop`), a top highlight and a soft deep shadow, never by a greyer fill, arriving from its trigger with `pop-in`. Never a floating panel
   in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
-  with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
+  with `bg-fg/[0.06]`, not `bg-panel-2`.
 - **Exception: the agents surface and the dashboard's frame** (`/dashboard/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
@@ -265,7 +265,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
-    `/dashboard/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
+    `/dashboard/bots/…` are the panel expanded (the chat, and beside it a live canvas of the bot's agents:
+    `components/bots/bot-canvas.tsx`), the addresses links from outside use. No picker of what the
+    sidebar shows and nothing hidden in it (the user's request): everything is there and drags into order. Keep it simple (the
     user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
     or history; Start fresh is a marker), the sidebar's rows are a face and a name (a number only
     when it has something for the viewer; keep the whole sidebar that bare), and everything else is behind the header's "…" and the profile
