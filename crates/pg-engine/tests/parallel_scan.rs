@@ -1460,6 +1460,58 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
+/// A bitmap probe with displaced inserts, joined on the first column
+/// of a composite primary key. The outer rows keep heap order and each
+/// probe returns its matches in the second column's order.
+#[test]
+fn modelled_bitmap_prefix_lookup() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT i % 2000, i / 2000, i FROM generate_series(5999,0,-1) i; \
+             CREATE TABLE probe (i int,k int,d int,pad text); \
+             INSERT INTO probe SELECT i, i%2000, i%100, CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0",
+        ).unwrap();
+        let join = "FROM probe LEFT JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let q = format!("SELECT array_agg(v) {join}");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on probe") && plan.contains("Index Scan using t_pkey"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, &q);
+        s.query("ROLLBACK; SET max_parallel_workers_per_gather=2").unwrap();
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::started();
+        let bitmap = pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(out(&mut s, &q) == serial, "prefix join order changed");
+        assert!(pg_engine::exec::lookup::started() > started, "no lookup");
+        assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed) > bitmap, "no bitmap");
+        let after = ios_stats(&mut s);
+        assert_eq!(delta(before, after), [1800, 5400, 5400, 5400]);
+        assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(10)]"]);
+        assert_eq!(delta(after, ios_stats(&mut s)), [1, 1, 1, 1]);
+
+        // A prefix can produce multiple rows even on a unique index.
+        s.query("SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+        let q = "SELECT sum((CASE WHEN v = 2010 THEN 'bad' ELSE '1' END)::int) \
+                 FROM (VALUES (10),(11)) q(i) JOIN t ON t.k=q.i";
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::serial_started();
+        assert_eq!(s.query(q).unwrap_err().code, "22P02");
+        assert!(pg_engine::exec::lookup::serial_started() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 2, 2, 2]);
+    });
+}
+
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.

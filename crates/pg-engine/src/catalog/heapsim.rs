@@ -1275,6 +1275,14 @@ impl Heap {
         self.visible_pages.n
     }
 
+    /// Can an index lookup reach only all-visible pages? A bulk extension
+    /// can leave an empty tail without visibility bits, even after VACUUM.
+    /// Account for every missing bit in that tail. A set bit there could
+    /// otherwise mask a non-visible page earlier in the heap.
+    pub(crate) fn lookup_pages_visible(&self) -> bool {
+        self.pages[self.all_visible_pages() as usize..].iter().all(|p| !p.all_visible && p.lps.is_empty())
+    }
+
     /// The pages' prune hints, and whether the TIDs stored with rows are the model's (a
     /// reader can then name a row's page by its stored TID).
     pub fn prune_hints(&self) -> (std::sync::Arc<PruneHints>, bool) {
@@ -3734,10 +3742,16 @@ mod tests {
         assert_eq!(h.nblocks(), 6);
         assert!(h.pages[4].new);
         assert_visible_count(&h, 0);
+        h.seed_all_visible(3);
+        assert!(!h.lookup_pages_visible());
+        h.seed_all_visible(4);
+        assert!(h.lookup_pages_visible());
         h.seed_all_visible(u32::MAX);
         assert_visible_count(&h, 6);
         h.insert_unkeyed(MAX_HEAP_TUPLE_SIZE, 2, &mut mode);
         assert!(!h.pages[4].new);
+        // A visible empty last page cannot make up for the inserted row.
+        assert!(!h.lookup_pages_visible());
         assert_visible_count(&h, 5);
     }
 

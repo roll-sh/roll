@@ -2802,7 +2802,7 @@ thread_local! {
 pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A bitmap heap scan selecting many rows of a table too big to model, or a single
-/// exact bitmap under an aggregate on a modelled heap (`aggregate_bitmap`), run as a
+/// exact bitmap on a modelled heap (`pipeline_bitmap`), run as a
 /// sequential scan checking the bitmap and the filter. With an exact, unordered
 /// aggregate the keys suffice. Other scans recheck the conditions in heap order.
 /// EXPLAIN ANALYZE and predicate locking need the original bitmap scan. Both
@@ -3362,7 +3362,7 @@ fn tid_keys(s: &ScanPlan, quals: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Re
 /// (`next_secondary_ref`): a valid btree index that a non-deferrable constraint (or none) keeps
 /// unique, on NOT NULL columns, not under a row mark. (Each entry is a row's value at the
 /// snapshot, and those are unique: `unique_point`'s reason.)
-fn distinct_entries(s: &ScanPlan) -> bool {
+pub(super) fn distinct_entries(s: &ScanPlan) -> bool {
     use crate::catalog::{ConstraintKind, IndexKey};
     let (Some((ix, _)), Access::Index { only: false, .. }) = (&s.index, &s.access) else {
         return false;
@@ -7563,7 +7563,7 @@ impl ScanNode {
             None
         };
         let listed = reordered && displaced.is_none();
-        if listed && (inline || filtering) {
+        if listed && (inline || filtering || self.keyset.is_some()) {
             return Ok(None);
         }
         let txn = ctx.txn.borrow();
@@ -7642,7 +7642,10 @@ impl ScanNode {
                             fills[c].put.push((at, anchor, k, v));
                         }
                     }
-                    fills.into_iter().map(|f| super::parscan::fill_source(f.ready(), bulk)).collect()
+                    fills.into_iter().map(|f| match &self.keyset {
+                        Some(k) => super::parscan::fill_source(f.keyed(k.clone()).ready(), bulk),
+                        None => super::parscan::fill_source(f.ready(), bulk),
+                    }).collect()
                 }
                 None => bounds
                     .windows(2)
@@ -7935,10 +7938,14 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
-    /// An exact aggregate without groups consumes the entire bitmap. The keyed
-    /// chunks can read it in storage order even on a modelled heap, when nothing
-    /// is prunable and neither the answer nor an error can depend on that order.
-    fn aggregate_bitmap(&mut self, spec: &Arc<super::partial::Spec>, ctx: &ExecCtx) -> Result<Option<super::parscan::ParScan>> {
+    /// Both a whole prefix join and an exact aggregate can consume
+    /// an exact bitmap in chunks. Only the aggregate can ignore heap order.
+    fn pipeline_bitmap(
+        &mut self,
+        spec: Option<&Arc<super::partial::Spec>>,
+        stages: &[Arc<super::pipe::Stage>],
+        ctx: &ExecCtx,
+    ) -> Result<Option<super::parscan::ParScan>> {
         use super::kernel::{K, StoredCmps};
         use super::partial::Partial;
         let Some(Keys::Pending(run)) = &self.keys else { return Ok(None) };
@@ -7946,7 +7953,17 @@ impl ScanNode {
         let s = &*b.src;
         let Access::Bitmap(q, _) = &s.access else { return Ok(None) };
         let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
-        if !spec.keys.is_empty() || !spec.unordered || self.bound.is_some() || self.proj.is_some()
+        let aggregate = stages.is_empty();
+        if aggregate {
+            if spec.is_none_or(|a| !a.keys.is_empty() || !a.unordered) {
+                return Ok(None);
+            }
+        } else if !stages.iter().any(|st| matches!(&**st, super::pipe::Stage::Lookup(l) if l.distinct_prefix))
+            || !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db, false)
+        {
+            return Ok(None);
+        }
+        if self.bound.is_some() || self.proj.is_some()
             || s.sys || s.with_key || ctx.instrumented() || index.method != "btree" || index.predicate.is_some()
             || bounds.any.is_some() || bitmap_runs(q) || !ctx.outer.borrow().is_empty()
             || s.table.columns.iter().any(|c| c.virtual_gen)
@@ -7959,7 +7976,7 @@ impl ScanNode {
         // numerics. Leave checked integer sums and fallible expressions serial.
         let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
             Some(crate::types::DataType::Numeric(m)) if *m >= 0));
-        if !spec.aggs.iter().all(|(arg, _, state)| match arg {
+        if aggregate && let Some(spec) = spec && !spec.aggs.iter().all(|(arg, _, state)| match arg {
             None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
             Some(K::Num { args, .. }) => args.iter().all(bounded),
             _ => false,
@@ -7973,11 +7990,10 @@ impl ScanNode {
             return Ok(None);
         }
         // Keep the pending bitmap and its counts intact until the chunks have
-        // started. any_order keeps every chunk on KeyedFill, even for inserts
-        // that went into an earlier page's free space.
+        // started. A join keeps heap order even for displaced inserts.
         let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
-        let computed = super::Computed { any_order: true, ..Default::default() };
-        let Some(par) = dense.start_parallel(Some(spec.clone()), Vec::new(), computed, ctx)? else {
+        let computed = super::Computed { any_order: aggregate, ..Default::default() };
+        let Some(par) = dense.start_parallel(spec.cloned(), stages.to_vec(), computed, ctx)? else {
             return Ok(None);
         };
         if let StatTarget::Dense(c) = counts {
@@ -8005,7 +8021,7 @@ impl ScanNode {
             0 => MIN_KEYS,
             n => n,
         };
-        if stages.is_empty() && let Some(s) = &spec && let Some(par) = self.aggregate_bitmap(s, ctx)? {
+        if let Some(par) = self.pipeline_bitmap(spec.as_ref(), &stages, ctx)? {
             return Ok(Some(par));
         }
         let begun = self.begin(ctx)?;

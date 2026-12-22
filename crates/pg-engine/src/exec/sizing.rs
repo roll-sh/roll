@@ -4255,10 +4255,11 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
 
 /// Whether index scans fetching rows of `table` can't change the models
 /// (`fetched`'s pruning, `index_scanned`'s LP_DEAD marks): neither is modelled, or every
-/// page of the heap is all-visible (nothing to prune, no dead tuple an entry points at).
-pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
+/// page the scan can reach is all-visible. A batched heap lookup can also
+/// skip a tail of empty pages. Keep the stricter check for other scans.
+pub fn fetches_change_nothing(table: u32, db: &Database, allow_empty_tail: bool) -> bool {
     let rf = db.relfiles.of(table).read();
-    rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks())
+    rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks() || (allow_empty_tail && h.lookup_pages_visible()))
 }
 
 /// Restore a forward btree scan's order within one equal key. On an
@@ -4268,7 +4269,7 @@ pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
 pub(super) fn order_lookup(db: &Database, table: u32, keys: &[u8], spans: &mut [(u32, u32)]) -> bool {
     let rf = db.relfiles.of(table).read();
     let Some(h) = rf.heaps.get(&table) else { return false };
-    if h.all_visible_pages() < h.nblocks() {
+    if !h.lookup_pages_visible() {
         return false;
     }
     let mut placed = true;
