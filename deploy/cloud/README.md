@@ -512,7 +512,7 @@ finish first; mail itself turns on with `MailFrom`.
 
 One reserved x86_64 VM polls the public GitHub main ref every five seconds.
 It has no GitHub credentials, webhook or job queue. It fetches only main,
-keeps Cargo's target directory across checkouts and builds the newest head,
+keeps Cargo's target directory across checkouts, compiles incrementally and builds the newest head,
 publishing every build it finishes even when main has moved on: a deploy may
 be waiting for it. It runs main's copy of its own scripts, so a change to them
 reaches it with the next merge. The fleet profile builds

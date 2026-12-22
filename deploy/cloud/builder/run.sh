@@ -34,7 +34,9 @@ if [[ -z ${SHIPPING:-} && -s /root/.aws/credentials ]]; then
 fi
 # .cargo/config.toml holds a checkout to 4 jobs; this is a machine of its own.
 CARGO_BUILD_JOBS=$(nproc)
-export CARGO_BUILD_JOBS
+# code-control alone is most of a build, and a merge touches little of it: a one-file change took
+# 19 s with this and a real merge 91 s, against 11 minutes from nothing (2026-12-22, a Mac).
+export CARGO_BUILD_JOBS CARGO_INCREMENTAL=1
 echo "builder: $(nproc) CPUs, $(free -g | awk '/^Mem/ {print $2}') GB of memory, $(df -Pm . | awk 'END {print $4}') MB of disk free"
 
 url=https://github.com/roll-sh/roll
@@ -64,7 +66,14 @@ while sleep 5; do
   # The dashboard builds beside the compiler: publish.sh then only copies its layers.
   if [[ -s /root/.aws/credentials ]]; then timeout 1800 bash ../publish.sh "$sha" warm & fi
   started=$SECONDS
-  timeout 3600 bash ../cross-build.sh || { wait || true; sleep 60; continue; }
+  timeout 3600 bash ../cross-build.sh || {
+    # Failing twice on one commit may be the incremental cache's fault.
+    [[ ${failed:-} != "$sha" ]] || rm -rf ../target/*/fleet/incremental
+    failed=$sha
+    wait || true
+    sleep 60
+    continue
+  }
   export COMPILE_SECONDS=$(( SECONDS - started ))
   echo "compiled $sha in ${COMPILE_SECONDS}s"
   wait || true
