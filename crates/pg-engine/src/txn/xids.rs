@@ -77,6 +77,9 @@ struct State {
     /// The running ones that are subtransactions' (a snapshot's subxip, not its xip).
     subs: BTreeSet<u64>,
     aborted: BTreeSet<u64>,
+    /// In `complete_from..next`, every id was assigned or recovered
+    /// here and every abort is still recorded.
+    complete_from: u64,
     /// Failed syncs, by database and commit timestamp. Like the abort
     /// history, needed only when reopening within the same engine.
     uncertain: Vec<(u32, u64, Vec<u64>)>,
@@ -267,6 +270,7 @@ impl Xids {
                 running: BTreeSet::new(),
                 subs: BTreeSet::new(),
                 aborted: BTreeSet::new(),
+                complete_from: next,
                 uncertain: Vec::new(),
                 latest_completed: next - 1,
                 snapshots: Default::default(),
@@ -410,8 +414,9 @@ impl Xids {
         }
         if !committed {
             s.aborted.insert(xid);
-            if s.aborted.len() > ABORTED_KEPT {
-                s.aborted.pop_first();
+            if s.aborted.len() > ABORTED_KEPT && let Some(lost) = s.aborted.pop_first() {
+                // A long-running transaction can abort out of xid order.
+                s.complete_from = s.complete_from.max(lost + 1);
             }
         }
         s.latest_completed = s.latest_completed.max(xid);
@@ -430,9 +435,11 @@ impl Xids {
             if let Some(r) = &self.recent {
                 r.set(x, Recent::RUNNING);
             }
-            if x >= s.next {
-                s.next = x + 1;
+            if x > s.next {
+                // Recovery skipped ids this instance never assigned.
+                s.complete_from = x;
             }
+            s.next = s.next.max(x + 1);
         }
         s.subs.extend(subs.iter().copied());
         self.publish(&s);
@@ -689,7 +696,12 @@ impl Xids {
     /// Positive commit evidence for reuse of an estimated heap slot.
     /// Unlike pg_xact_status, never assume a forgotten abort committed.
     pub(crate) fn known_committed(&self, xid: u64) -> bool {
-        self.recent.as_ref().and_then(|r| r.get(xid)) == Some("committed")
+        let Some(recent) = &self.recent else { return false };
+        if let Some(status) = recent.get(xid) {
+            return status == "committed";
+        }
+        let s = self.state.lock();
+        (s.complete_from..s.next).contains(&xid) && !s.running.contains(&xid) && !s.aborted.contains(&xid)
     }
 
     /// pg_xact_status(): in progress, committed or aborted.
@@ -711,5 +723,56 @@ impl Xids {
         } else {
             "committed"
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_slot_reuse_requires_complete_history() {
+        let ids = Xids::new(100, |_| {});
+        let running = ids.assign();
+        let aborted = ids.assign_sub();
+        ids.finish(aborted, false);
+        let committed = ids.assign();
+        ids.finish(committed, true);
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(!ids.known_committed(99));
+        assert!(!ids.known_committed(running));
+        assert!(!ids.known_committed(aborted));
+        assert!(ids.known_committed(committed));
+        assert!(!ids.known_committed(ids.next()));
+
+        // The general status API assumes an evicted abort committed.
+        // Slot reuse must decline it, even after an older id finishes.
+        for _ in 0..ABORTED_KEPT {
+            ids.finish(ids.assign(), false);
+        }
+        ids.finish(running, false);
+        assert_eq!(ids.status(aborted).unwrap(), "committed");
+        assert!(!ids.known_committed(aborted));
+        assert!(ids.known_committed(committed));
+    }
+
+    #[test]
+    fn recovery_does_not_certify_skipped_ids() {
+        let ids = Xids::new(100, |_| {});
+        ids.recover_running(110, &[111]);
+        let writer = ids.assign();
+        ids.uncertain(1, 7, vec![writer]);
+        ids.finish(writer, false);
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(!ids.known_committed(105));
+        assert!(!ids.known_committed(110));
+        assert!(!ids.known_committed(111));
+        assert!(!ids.known_committed(writer));
+        ids.recovered(1, 7);
+        assert!(ids.known_committed(writer));
     }
 }
