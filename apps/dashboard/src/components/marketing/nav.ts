@@ -3,12 +3,16 @@
  * (those come from lib/marketing.ts). Every link here is a route or an anchor that exists: add a
  * page before adding its link.
  */
-import { Activity, GitBranch, LayoutGrid, LogIn, Palette, Plug, Route, Sparkles, Waypoints, KeyRound, type LucideIcon } from "lucide-react";
+import { Activity, FolderGit2, GitBranch, LayoutGrid, LogIn, Palette, Plug, Route, Sparkles, Waypoints, KeyRound, type LucideIcon } from "lucide-react";
 import { LEGAL, legalHref } from "@/lib/company";
 import { productBySlug, productHref, type Scene } from "@/lib/marketing";
+import { GITHUB_REPO, ROLL_REPO } from "@/lib/own-stars";
 
 /** Where the CLI's releases live (the installer in `public/install.sh` downloads from it). */
-export const GITHUB = "https://github.com/roll-sh/roll";
+export const GITHUB = `https://github.com/${GITHUB_REPO}`;
+
+/** roll's own code, on roll. */
+export const SOURCE = `/${ROLL_REPO}`;
 
 /** The home page's sections a link can land on. */
 export const ANCHORS = { products: "/#products", how: "/#how", measured: "/#measured", shipped: "/#shipped" };
@@ -43,6 +47,7 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
     name: "Resources",
     links: [
       { title: "Brand", body: "Horizon, the dot globe and their states.", href: "/brand", icon: Palette },
+      { title: "Source", body: "roll's own code, hosted on roll.", href: SOURCE, icon: FolderGit2 },
       { title: "GitHub", body: "Releases of the roll CLI.", href: GITHUB, icon: GitBranch, external: true },
     ],
   },
