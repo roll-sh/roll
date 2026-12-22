@@ -1501,7 +1501,10 @@ MemoryEntry = {id /* bmm_… */, repo: string | null, text, private, source: {ki
 GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
 POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others); a bot's turn (bots.md §4.4): its access at most
        the bot's own within its person's, never `credential`, `endpoint_id`, `teammates`, `allow`, `budget` or `can_lead` (403
-       `not_yours_to_change`), unsaid choices defaulted on the server; at most 5 per person's ask (429 `too_many_bots`)
+       `not_yours_to_change`), unsaid choices defaulted on the server; at most 5 per person's ask (429 `too_many_bots`).
+       In an owner that isn't the bot's own → 202 {approval}: its person's placement card (bots.md §4.5), made as them on
+       `space:<owner>` (`answer.place.made.bot`); `visibility` is `members` unless it says `public`. 403 `not_your_space`
+       (an org its person isn't in), `personal_bots_off`. Every other bots route there is a 403 `not_its_owner`
        400 `bad_handle` (1–39 of a-z, 0-9 and -, not starting or ending in -; not a reserved name,
        the owner's own name or one of an org's people), 409 `handle_taken`, 400 `no_home` (a machine
        that isn't the owner's), 400 `no_model` (a model the home's provider doesn't list), 413 `too_large`,
@@ -1612,7 +1615,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/profile {kind: "preference" | "note
        environment, command}`) naming the person's own profile project (made on first use, kept by id); its `saved` answer is a
        409 `not_saved` until the key is there. A body with `text` or `value`, or a name past 64, is a 400. Only in the person's
        own chat (403 `not_your_chat`), from a turn that holds nothing untrusted, by its row or its token's live flow-guard mark
-       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`). After the turn read private data (its token's
+       (403 `untrusted_turn`; the flow guard holds it too: `flow_guard`; a note goes to its card all the same, which says the
+       conversation holds words from outside). After the turn read private data (its token's
        live `private` mark) the card says it may carry an org's code out, and an org's bot's note is a 403 `org_private`. 409 `no_secrets` (no roll secrets), `profile_project`
        (their project has another member). 413 `too_large` (2 KiB), 429 `too_many_pending` (20 of a bot's waiting for the
        person; their own entries keep their 200, `profile_full`), 429 `too_many_cards` (10 profile cards open). A receipt
