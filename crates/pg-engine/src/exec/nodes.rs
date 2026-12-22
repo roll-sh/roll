@@ -9368,6 +9368,8 @@ struct HashJoinNode {
     level: u8,
     /// Whether that was tried.
     tried: bool,
+    /// The probe can charge heap fetches at exhaustion (Probe::whole).
+    whole_probe: bool,
     /// A right or full join's inner rows the workers matched (`pipe::Probe::matched`).
     shared_matched: Option<Arc<[std::sync::atomic::AtomicBool]>>,
     /// Whether its outer side was asked to leave out rows of keys the inner side lacks
@@ -9623,6 +9625,7 @@ impl HashJoinNode {
             rnorm,
             level: super::pipe::ALL,
             tried: false,
+            whole_probe: false,
             shared_matched: None,
             restricted: false,
             ready: false,
@@ -10513,6 +10516,7 @@ impl HashJoinNode {
         });
         self.shared_matched = matched.clone();
         Ok(Some(Arc::new(super::pipe::Stage::Hash(super::pipe::Probe {
+            whole: self.whole_probe,
             built,
             keys,
             cond,
@@ -10831,9 +10835,13 @@ impl Node for HashJoinNode {
     /// A fully consumed hash join reads every probe once the build succeeds.
     /// Leave early outer reads and merge joins on the demand-driven path.
     fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
-        if !self.merge && self.kind == JoinKind::Inner && !ctx.instrumented() && !self.build_waits(ctx)
-            && matches!(&*self.left_plan, Plan::Join { .. })
-        {
+        if self.merge || self.kind != JoinKind::Inner || ctx.instrumented() || self.build_waits(ctx) {
+            return;
+        }
+        if matches!(&*self.left_plan, Plan::Scan(s) if matches!(s.access, crate::sql::plan::Access::Index { only: true, .. })) {
+            self.whole_probe = self.cond.is_none() && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..)))
+                && agg.is_some_and(super::agg::AggNode::counts_columns);
+        } else if matches!(&*self.left_plan, Plan::Join { .. }) {
             fn exact(e: &Expr) -> bool {
                 use super::kernel::{compile, StoredCmps};
                 match e {

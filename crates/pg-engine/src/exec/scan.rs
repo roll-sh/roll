@@ -3376,10 +3376,12 @@ fn tid_keys(s: &ScanPlan, quals: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Re
 /// unique, on NOT NULL columns, not under a row mark. (Each entry is a row's value at the
 /// snapshot, and those are unique: `unique_point`'s reason.)
 pub(super) fn distinct_entries(s: &ScanPlan) -> bool {
+    matches!(s.access, Access::Index { only: false, .. }) && unique_entries(s)
+}
+
+fn unique_entries(s: &ScanPlan) -> bool {
     use crate::catalog::{ConstraintKind, IndexKey};
-    let (Some((ix, _)), Access::Index { only: false, .. }) = (&s.index, &s.access) else {
-        return false;
-    };
+    let Some((ix, _)) = &s.index else { return false };
     ix.method == "btree"
         && ix.unique
         && ix.valid
@@ -7241,6 +7243,30 @@ fn initplans_first(f: &Expr, ctx: &ExecCtx) -> bool {
     }
 }
 
+/// An entry filter that cannot fail when read ahead. Run an IN subplan
+/// only after finding a first entry, and only if computing its list cannot
+/// fail before that entry has been counted. Other subplans stay serial.
+fn probe_filter(f: &Expr, ctx: &ExecCtx) -> bool {
+    use crate::sql::plan::Plan;
+    use super::kernel::{K, StoredCmps, compile};
+    let mut e = f;
+    while let Expr::Not(x) | Expr::SqlSyntax(x) | Expr::Relabel(x, _) = e {
+        e = x;
+    }
+    let Expr::Subquery(s) = e else { return false };
+    let Plan::Project { input, exprs } = &*s.plan else { return false };
+    let Plan::Scan(scan) = &**input else { return false };
+    let int = |t: &crate::types::DataType| matches!(t, crate::types::DataType::Int2 | crate::types::DataType::Int4 | crate::types::DataType::Int8);
+    initplans_first(f, ctx) && matches!(&s.ops[..], [op] if op.oid < crate::catalog::FIRST_USER_OID && op.args.iter().all(int))
+        && matches!(exprs.as_slice(), [Expr::Col(..)]) && matches!(scan.access, Access::Seq)
+        && super::memo_safe(&s.plan) && !scan.table.columns.iter().any(|c| c.virtual_gen)
+        && scan.filter.as_ref().is_none_or(|f| compile(f).is_some_and(|k| match &k {
+            // A trailing escape can raise 22025 only when a row reaches it.
+            K::Like(x, pat, _) => matches!(**x, K::Col(_)) && pat.by_bytes(),
+            _ => StoredCmps::of(&k).is_some_and(|c| c.exact()),
+        }))
+}
+
 /// An IN sub-select's rows put in as a list of at most this many values (more: left as
 /// it is, to the executor's thread).
 const INITPLAN_LIST_MAX: usize = 4096;
@@ -7805,12 +7831,29 @@ impl ScanNode {
         let serial = workers == 0;
         let mut ios_cols = self.ios_cols.clone();
         let mut vis = None;
-        if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
-            let Some(spec) = &spec else { return Ok(None) };
+        let modelled = super::sizing::heap_modelled_or_kept(&p.table, ctx);
+        if modelled {
             if !stages.is_empty() {
+                // A whole hash probe can use the same visibility accounting
+                // as an aggregate. No ties, no writes, and no early exit.
+                // Workers check each batch even if a concurrent write clears
+                // a visibility bit. The serial path has no first-entry check.
+                if serial || spec.is_some() || stages.len() != 1
+                    || !matches!(&*stages[0], super::pipe::Stage::Hash(h) if h.whole)
+                    || self.bound.is_some() || self.proj.is_some() || self.ios_cols.is_none()
+                    || !unique_entries(p) || p.table.columns.iter().any(|c| c.virtual_gen)
+                    || !matches!(&p.access, Access::Index { only: true, quals, .. } if quals.is_empty())
+                    || !super::sizing::fetches_change_nothing(p.table.oid, &ctx.sess.db, true)
+                    || ctx.txn.borrow().store_reader(&snap).is_none()
+                    || p.filter.as_ref().is_some_and(|f| !probe_filter(f, ctx))
+                {
+                    return Ok(None);
+                }
+            } else if spec.is_none() {
                 return Ok(None);
             }
             if self.distinct {
+                let Some(spec) = &spec else { return Ok(None) };
                 // A regular index scan feeding a whole GroupAggregate. Unique entries
                 // have no ties to put in heap order. Each fetch through the snapshot
                 // counts once and reaching its page would prune nothing. Keep checked
@@ -7935,6 +7978,11 @@ impl ScanNode {
         // (An index-only scan below a probe: its entries probed before they are made rows. In a
         // store writing column blocks too: an index's entries are never column blocks.)
         let ahead = super::parscan::IosAhead::of(&d);
+        // An IN list too large to compile or an unsupported key leaves
+        // the probe on the row path. Its subplan is cached for the statement.
+        if modelled && !d.stages.is_empty() && ahead.is_none() {
+            return Ok(None);
+        }
         let d = Decode { ahead, ..d };
         let par = match serial {
             true => Some(ParScan::start_inline(scans, d)),

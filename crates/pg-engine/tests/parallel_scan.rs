@@ -4158,6 +4158,51 @@ fn modelled_index_group_stream() {
 }
 
 #[test]
+fn modelled_index_only_hash_probe() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t(k int, id int, v int, pad text, PRIMARY KEY(k,id)) WITH (fillfactor=75); \
+             INSERT INTO t SELECT i%503, i, i%7, repeat('x',100) FROM generate_series(1,12000) i; \
+             CREATE TABLE u(k int,z int); INSERT INTO u SELECT i, i%5 FROM generate_series(1,47) i; \
+             CREATE TABLE x(id int, label varchar(100)); INSERT INTO x VALUES(7,'bad'),(17,'bad'),(23,'skip')",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "ANALYZE u; SET enable_seqscan=off; SET enable_bitmapscan=off; \
+             SET enable_mergejoin=off; SET enable_nestloop=off; SET min_parallel_index_scan_size=0; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        let q = "SELECT u.z, count(DISTINCT t.id) FROM t JOIN u ON t.k=u.k \
+                 WHERE t.id NOT IN (SELECT id FROM x WHERE label LIKE '%bad%') GROUP BY u.z ORDER BY 1";
+        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+        let before = workers();
+        // Without stats on x, PostgreSQL sees the bad escape only
+        // while checking the first index entry.
+        let a = ios_stats(&mut s);
+        assert_eq!(s.query(&q.replace("%bad%", r"%b\")).unwrap_err().code, "22025");
+        assert_eq!(delta(a, ios_stats(&mut s)), [1, 1, 0, 0]);
+        s.query("ANALYZE x").unwrap();
+        let a = ios_stats(&mut s);
+        // PostgreSQL 18.6 counts even entries whose probe has no match.
+        let expected = [216, 240, 238, 216, 216].into_iter().enumerate()
+            .map(|(i, n)| format!("[Int4({i}), Int8({n})]")).collect::<Vec<_>>();
+        assert_eq!(out(&mut s, q), expected);
+        assert_eq!(delta(a, ios_stats(&mut s)), [1, 12000, 0, 0]);
+        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
+        s.query("INSERT INTO x VALUES(NULL,'bad')").unwrap();
+        assert!(out(&mut s, q).is_empty());
+        assert_eq!(workers(), before + 2);
+        s.query("DELETE FROM x WHERE id IS NULL; UPDATE t SET v=42 WHERE id=1").unwrap();
+        assert_eq!(out(&mut s, q), expected);
+        assert_eq!(workers(), before + 2, "page no longer all-visible");
+    });
+}
+
+#[test]
 fn modelled_index_only_counts() {
     on_session_thread(modelled_index_only_counts_inner);
 }

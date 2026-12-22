@@ -3792,6 +3792,16 @@ impl AggNode {
         }
     }
 
+    /// A count over plain columns consumes every probe. A hashed DISTINCT
+    /// count can also do so without evaluating a sort expression.
+    pub(super) fn counts_columns(&self) -> bool {
+        let column = |e: &crate::sql::expr::Expr| matches!(e, crate::sql::expr::Expr::Col(..));
+        self.groups.iter().all(column) && self.aggs.iter().all(|a| {
+            a.user.is_none() && a.def.sig.name == "count" && a.filter.is_none() && a.order_by.is_empty()
+                && a.args.iter().all(column) && (!a.distinct || hash_distinct(a))
+        })
+    }
+
     /// A join may read ahead only if evaluating the groups and
     /// advancing the aggregates cannot stop it partway through a batch.
     pub(super) fn accepts_bitmap_batch(&self) -> bool {
