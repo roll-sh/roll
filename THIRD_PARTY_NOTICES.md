@@ -16,7 +16,8 @@ A file that is copied or ported says so at its top. When you add one, keep its n
 | T3 Code (ported) | `crates/agent-host`, `apps/dashboard/src/components/agents`, `apps/dashboard/src/lib` | MIT, [text](licenses/t3code.txt) |
 | CLIProxyAPI (ported) | `crates/model-gateway` | MIT, [text](licenses/cliproxyapi.txt) |
 | big-math (ported) | `crates/nosql-engine/src/functions/bigdec.rs` | MIT, [text](licenses/big-math.txt) |
-| musl (ported) | `crates/redis-engine/src/musl_math.rs`, `crates/redis-engine/src/tre/qsort.rs`, `crates/search-painless/src/fdlibm.rs` | MIT, [text](licenses/musl.txt) |
+| musl (ported) | `crates/redis-engine/src/musl_math.rs`, `crates/redis-engine/src/tre/qsort.rs` | MIT, [text](licenses/musl.txt) |
+| fdlibm (ported) | `crates/search-painless/src/fdlibm.rs` | Sun's permissive notice, [text](licenses/fdlibm.txt) |
 | TRE (ported) | `crates/redis-engine/src/tre` | BSD-2-Clause, text in `mod.rs` |
 | Snowball | `crates/snowball`, `crates/search-analysis/src/stem/sb` | BSD-3-Clause, [text](crates/snowball/COPYING) |
 | Lua 5.1, with cjson, cmsgpack, struct, bit and fpconv | `crates/redis-lua/lua` | MIT and BSD-2-Clause, `COPYRIGHT` and each file |
