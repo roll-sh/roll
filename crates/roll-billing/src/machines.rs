@@ -6,7 +6,7 @@
 //! Every call has timeouts, follows no redirects and reads a bounded body. The API key is sent as
 //! a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
 
-use crate::money::{NANOS_PER_USD, Nanos, Rate, div_round};
+use crate::money::{NANOS_PER_USD, Nanos, Rate};
 use crate::plans::Quotas;
 use crate::{Feed, FeedPage, Floor, Usage, period_of, period_start_ms};
 use async_trait::async_trait;
@@ -15,13 +15,15 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A 730-hour month, in milliseconds: list prices are per month, billed per millisecond of it.
-pub const MONTH_MS: i64 = 730 * 3_600 * 1_000;
+/// An hour, in milliseconds: list prices are per hour, billed per millisecond of it.
+pub const HOUR_MS: i64 = 3_600 * 1_000;
+/// The hours in an average month (365 × 24 ÷ 12): what "a month" of an hourly price means.
+pub const MONTH_HOURS: i64 = 730;
 /// A VM this large (memory) pays at least [`MINIMUM_MS`] per start, unless it's reserved.
 pub const MINIMUM_FROM_MB: u64 = 64 * 1024;
 pub const MINIMUM_MS: i64 = 10 * 60 * 1_000;
 
-/// A tier's list prices per 730-hour month.
+/// A tier's list prices per hour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierRates {
     pub vcpu: Nanos,
@@ -38,17 +40,18 @@ pub struct Prices {
 
 impl Default for Prices {
     fn default() -> Prices {
-        let n = |cents: i64| cents * NANOS_PER_USD / 100;
+        // Hundredths of a cent.
+        let n = |parts: i64| parts * NANOS_PER_USD / 10_000;
         Prices {
             shared: TierRates {
-                vcpu: n(44),
-                memory_gb: n(85),
-                disk_gb: n(9),
+                vcpu: n(7),
+                memory_gb: n(11),
+                disk_gb: n(1),
             },
             vm: TierRates {
-                vcpu: n(124),
-                memory_gb: n(220),
-                disk_gb: n(9),
+                vcpu: n(17),
+                memory_gb: n(30),
+                disk_gb: n(1),
             },
         }
     }
@@ -87,9 +90,9 @@ pub fn max_disk_gb(memory_mb: u64) -> u32 {
 }
 
 impl Prices {
-    /// The exact monthly price of `size` as a fraction of nano-dollars: compute and disk, or the
+    /// The exact hourly price of `size` as a fraction of nano-dollars: compute and disk, or the
     /// disk alone (asleep or stopped).
-    pub fn monthly(&self, size: Size, compute: bool) -> Rate {
+    pub fn hourly(&self, size: Size, compute: bool) -> Rate {
         let r = if size.vm { self.vm } else { self.shared };
         // Scaled by 1024 (memory is in MB) and 100 (the premium is in percent).
         let disk = r.disk_gb * size.disk_gb as i64 * 1024 * 100;
@@ -106,26 +109,24 @@ impl Prices {
         }
     }
 
-    /// `monthly`, per millisecond of a 730-hour month.
+    /// `hourly`, per millisecond.
     pub fn per_ms(&self, size: Size, compute: bool) -> Rate {
-        let m = self.monthly(size, compute);
+        let h = self.hourly(size, compute);
         Rate {
-            num: m.num,
-            den: m.den * MONTH_MS,
+            num: h.num,
+            den: h.den * HOUR_MS,
         }
     }
 
-    /// A month's list price, rounded once.
+    /// A 730-hour month's list price, rounded once.
     pub fn month(&self, size: Size, compute: bool) -> Nanos {
-        let m = self.monthly(size, compute);
-        div_round(m.num as i128, m.den as i128)
+        self.hourly(size, compute).amount(MONTH_HOURS)
     }
 
-    /// An hour of a 730-hour month's list price, rounded once (what roll code's sandboxes show an
-    /// hour of a size as; billing itself charges per millisecond).
+    /// An hour's list price, rounded once (what roll code's sandboxes show an hour of a size as;
+    /// billing itself charges per millisecond).
     pub fn hour(&self, size: Size, compute: bool) -> Nanos {
-        let m = self.monthly(size, compute);
-        div_round(m.num as i128, m.den as i128 * 730)
+        self.hourly(size, compute).amount(1)
     }
 }
 
@@ -480,13 +481,15 @@ mod tests {
             memory_mb: gb * 1024,
             disk_gb: disk,
         };
-        assert_eq!(usd(p.month(s(false, 2, 4, 8), true)), "5.000000000");
-        assert_eq!(usd(p.month(s(true, 2, 4, 8), true)), "12.000000000");
-        assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "180.192000000");
-        assert_eq!(usd(p.month(s(true, 16, 64, 256), true)), "191.712000000");
+        assert_eq!(usd(p.hour(s(false, 2, 4, 8), true)), "0.006600000");
+        assert_eq!(usd(p.hour(s(true, 2, 4, 8), true)), "0.016200000");
+        assert_eq!(usd(p.month(s(false, 2, 4, 8), true)), "4.818000000");
+        assert_eq!(usd(p.month(s(true, 2, 4, 8), true)), "11.826000000");
+        assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "177.360800000");
+        assert_eq!(usd(p.month(s(true, 16, 64, 256), true)), "186.704800000");
         assert_eq!(
             usd(p.month(s(false, 2, 4, 8), false)),
-            "0.720000000",
+            "0.584000000",
             "asleep: the disk"
         );
     }

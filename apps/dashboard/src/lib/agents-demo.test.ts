@@ -84,8 +84,8 @@ describe("agents demo", () => {
     const release = client.hold();
     const services = demo.services();
     const list = await services.sandboxes.list("demo");
-    expect(list.sizes[0]).toMatchObject({ name: "standard", tier: "shared", hourly: { running: { price_usd: 0.006849 } } });
-    expect(list.sizes.find((s) => s.name === "vm")).toMatchObject({ tier: "vm", hourly: { running: { price_usd: 0.016438 } } });
+    expect(list.sizes[0]).toMatchObject({ name: "standard", tier: "shared", hourly: { running: { price_usd: 0.0066 } } });
+    expect(list.sizes.find((s) => s.name === "vm")).toMatchObject({ tier: "vm", hourly: { running: { price_usd: 0.0162 } } });
     expect(list.sandboxes.map((s) => s.machine)).toEqual(["mch_demo_box", "mch_demo_dock", "mch_demo_pool"]);
 
     const { sandbox, machine } = await services.sandboxes.create("demo", { name: "scratch", env: { ANTHROPIC_API_KEY: "sk-test" } });

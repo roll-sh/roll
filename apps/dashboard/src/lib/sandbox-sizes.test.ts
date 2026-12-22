@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { counterpart, formatMonthly, sizeChoices, sizeRows } from "./sandbox-sizes";
 import type { SandboxOffer } from "./sandboxes-api";
 
-const price = (h: number) => ({ running: { price_usd: h }, stopped: { price_usd: 0.000986 } });
-const size = (name: string, cpu: number, memory_gb: number, tier: "shared" | "vm" = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb: memory_gb * 2, tier, hourly: price(0.006849) });
+const price = (h: number) => ({ running: { price_usd: h }, stopped: { price_usd: 0.0008 } });
+const size = (name: string, cpu: number, memory_gb: number, tier: "shared" | "vm" = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb: memory_gb * 2, tier, hourly: price(0.0066) });
 // roll cloud's sizes.
 const SIZES = [size("standard", 2, 4), size("large", 4, 8), size("xlarge", 4, 16), size("vm", 2, 4, "vm"), size("vm-large", 4, 8, "vm")];
 
@@ -36,6 +36,6 @@ describe("sandbox sizes", () => {
   });
 
   it("says a month running at an hour's price, to the cent", () => {
-    expect([formatMonthly(0.006849), formatMonthly(0.0329), formatMonthly(0.000001)]).toEqual(["$5.00", "$24.02", "<$0.01"]);
+    expect([formatMonthly(0.0066), formatMonthly(0.0329), formatMonthly(0.000001)]).toEqual(["$4.82", "$24.02", "<$0.01"]);
   });
 });

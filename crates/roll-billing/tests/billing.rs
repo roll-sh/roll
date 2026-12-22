@@ -367,11 +367,11 @@ async fn prices_to_the_nanodollar() {
         memory_mb: gb * 1024,
         disk_gb: disk,
     };
-    assert_eq!(usd(p.month(size(false, 2, 4, 8), true)), "5.000000000");
-    assert_eq!(usd(p.month(size(true, 2, 4, 8), true)), "12.000000000");
+    assert_eq!(usd(p.month(size(false, 2, 4, 8), true)), "4.818000000");
+    assert_eq!(usd(p.month(size(true, 2, 4, 8), true)), "11.826000000");
     assert_eq!(
         usd(p.month(size(true, 16, 64, 256), true)),
-        "191.712000000",
+        "186.704800000",
         "the ×1.05 premium on vCPU and memory, not disk"
     );
     let (nov, mid) = (at("2026-12", 0), at("2026-12", 15 * 24 * HOUR));
@@ -411,23 +411,23 @@ async fn prices_to_the_nanodollar() {
     ]);
     w.b.tick().await.unwrap();
     let st = w.statement("org_acme", "2026-12");
-    assert_eq!(line(&st, "m_run", "running")["amount_usd"], "5.000000000");
+    assert_eq!(line(&st, "m_run", "running")["amount_usd"], "4.818000000");
     assert_eq!(
         line(&st, "m_sleep", "disk only")["amount_usd"],
-        "0.720000000",
+        "0.584000000",
         "asleep pays its disk"
     );
     assert_eq!(
         line(&st, "m_res", "reserved")["amount_usd"],
-        "5.000000000",
+        "4.818000000",
         "reserved pays list whatever its state"
     );
-    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "191.712000000");
-    // $5 a month is 5e9 / 2,628,000 s = 1902.587… nano-dollars a second.
-    assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001903");
-    // 360 of 730 hours of $5: 2.4657534246…
-    assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.465753425");
-    assert_eq!(st["usage_usd"], "204.897755328", "{st}");
+    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "186.704800000");
+    // $0.0066 an hour is 6.6e6 / 3,600 s = 1833.33… nano-dollars a second.
+    assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001833");
+    // 360 hours at $0.0066.
+    assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.376000000");
+    assert_eq!(st["usage_usd"], "199.300801833", "{st}");
     // An interval over a month's end is split: each part its own month's.
     w.feed(vec![iv(
         7,
@@ -487,7 +487,7 @@ async fn included_usage_then_overage() {
     let w = world().await;
     w.set_plan("org_acme", "pro").await;
     let nov = at("2026-12", 0);
-    // Three shared 2/4 machines all month: $15 of pro's $20 included.
+    // Three shared 2/4 machines all month: $14.454 of pro's $20 included.
     w.feed(
         (1..=3)
             .map(|i| {
@@ -517,8 +517,8 @@ async fn included_usage_then_overage() {
             st["overage_usd"].as_str()
         ),
         (
-            Some("15.000000000"),
-            Some("15.000000000"),
+            Some("14.454000000"),
+            Some("14.454000000"),
             Some("0.000000000")
         )
     );
@@ -526,7 +526,7 @@ async fn included_usage_then_overage() {
         st["total_due_usd"], "20.000000000",
         "the plan's price, nothing more"
     );
-    // Two more VMs 2/4: $24 more, $19 past the included $20.
+    // Two more VMs 2/4: $23.652 more, $18.106 past the included $20, charged in whole cents.
     w.feed(
         (4..=5)
             .map(|i| {
@@ -556,14 +556,14 @@ async fn included_usage_then_overage() {
             st["overage_usd"].as_str()
         ),
         (
-            Some("39.000000000"),
+            Some("38.106000000"),
             Some("20.000000000"),
-            Some("19.000000000")
+            Some("18.106000000")
         )
     );
     assert_eq!(
         (st["overage_due_usd"].as_str(), st["total_due_usd"].as_str()),
-        (Some("19.000000000"), Some("39.000000000"))
+        (Some("18.110000000"), Some("38.110000000"))
     );
     // Members read the summary through the API, without lines.
     let (s, v) = w
@@ -576,7 +576,7 @@ async fn included_usage_then_overage() {
             v["overage_usd"].as_str(),
             v.get("lines")
         ),
-        (200, Some("pro"), Some("19.000000000"), None),
+        (200, Some("pro"), Some("18.106000000"), None),
         "{v}"
     );
 }
@@ -677,7 +677,7 @@ async fn a_big_vm_pays_ten_minutes_a_start_counted_by_run() {
         [("m_big", 5), ("m_big", 9)],
         "one minimum per run, a move inside a run counts once: {st}"
     );
-    // A 16/64 VM is $180.192 a month: 5 minutes of it, rounded once.
+    // A 16/64 VM is $177.3608 a month: 5 minutes of it, rounded once.
     let five = line(&st, "m_big", "minimum")["amount_usd"]
         .as_str()
         .unwrap()
@@ -723,9 +723,9 @@ async fn the_spend_cap_suspends_and_resumes_the_machines_account() {
     let w = world().await;
     w.set_plan("org_acme", "pro").await;
     let nov = at("2026-12", 0);
-    // $60: the included $20 and the default cap, twice pro's price ($40), all spent.
+    // $70.96: past the included $20 and the default cap, twice pro's price ($40).
     w.feed(
-        (1..=5)
+        (1..=6)
             .map(|i| {
                 iv(
                     i,
@@ -1321,9 +1321,9 @@ async fn overage_is_invoiced_once_and_equals_the_statement() {
 async fn rolls_own_accounts_are_free_and_never_limited() {
     let w = world().await;
     let dec = at("2026-12", 0);
-    // Five VM-months each ($60): far past free's included usage, and past pro's cap.
+    // Six VM-months each ($70.96): far past free's included usage, and past pro's cap.
     let vms = |from: u64, account: &str| -> Vec<Interval> {
-        (0..5)
+        (0..6)
             .map(|i| {
                 iv(
                     from + i,

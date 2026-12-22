@@ -55,14 +55,20 @@ function ridge(x: number, seed: number) {
  * (accent where it's brightest), a click sends a ring, the shared mark state plays (thinking
  * sweeps, deploying lifts the sun, success rings out from it, sleep dims), it's paused
  * offscreen, and under reduced motion it's the finished still. Fills its positioned parent.
+ *
+ * `valley` is the hero's land: no sun, and the mountains stand to
+ * either side of what's in front. Its sky stays empty: the light, the rings and the sweep fall on
+ * the land only, so nothing shows behind the words.
  */
-export function DitherScape({ state = "idle", className }: { state?: MarkState; className?: string }) {
+export function DitherScape({ state = "idle", valley = false, onDrawn, className }: { state?: MarkState; valley?: boolean; /** The first frame is on the canvas: whatever stood in for it can go. */ onDrawn?: () => void; className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const stateRef = useRef(state);
   const reduced = useReducedMotion();
   const ringsRef = useRef<{ x: number; y: number; t0: number }[]>([]);
   const sunRef = useRef({ x: 0, y: 0 });
   const still = useRef<() => void>(undefined);
+  const drawn = useRef(onDrawn);
+  drawn.current = onDrawn;
 
   useEffect(() => {
     stateRef.current = state;
@@ -144,9 +150,11 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
       const below = Math.min(300, Math.max(180, h * 0.32));
       hy = h - below;
       groundY = hy + below * 0.7;
-      R = Math.min(w * 0.36, 250, hy * 0.6);
+      // The valley is the same picture at every width, its middle on the dither's 4-cell grid, so its
+      // still (.stage-land in globals.css, placed by the same sum) is the same dots.
+      R = valley ? hy * 0.6 : Math.min(w * 0.36, 250, hy * 0.6);
       sunRef.current = { x: w / 2, y: hy - R * 0.5 };
-      const mid = w / 2;
+      const mid = valley ? 1600 + Math.round((w / 2 - 1600) / 8) * 8 : w / 2;
       const bell = (x: number, at: number, wide: number) => Math.exp(-(((x - mid - at * R) / (wide * R)) ** 2));
       const crest = new Float32Array(HILLS.length + 1);
       for (let cx = 0; cx < cols; cx++) {
@@ -154,7 +162,10 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
         const u = (x - mid) / 1000;
         // The mountain: a peak left of centre that hides the sun's lower left, a shoulder on its
         // right, lower country either side. Then the hills in front of it, nearer and broader.
-        crest[0] = hy - R * (0.1 + 0.56 * bell(x, -0.42, 0.5) + 0.2 * bell(x, 0.7, 0.34) + 0.16 * bell(x, -1.7, 0.7) + 0.1 * bell(x, 2, 0.8)) - (ridge(u * 30, 1) - 0.5) * R * 0.13;
+        const peaks = valley
+          ? 0.62 * bell(x, -2.75, 0.75) + 0.3 * bell(x, -1.75, 0.5) + 0.34 * bell(x, 1.8, 0.55) + 0.54 * bell(x, 2.9, 0.8)
+          : 0.56 * bell(x, -0.42, 0.5) + 0.2 * bell(x, 0.7, 0.34) + 0.16 * bell(x, -1.7, 0.7) + 0.1 * bell(x, 2, 0.8);
+        crest[0] = hy - R * (0.1 + peaks) - (ridge(u * 30, 1) - 0.5) * R * 0.13;
         HILLS.forEach((l, k) => (crest[k + 1] = hy + below * l.at - (ridge(u * l.freq, k + 2) - 0.5) * below * l.amp));
         const behind = Math.exp(-(((x - mid) / (R * 1.5)) ** 2));
         for (let cy = 0; cy < rows; cy++) {
@@ -177,7 +188,7 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
             kind[i] = SKY;
             // A halo around where the sun rests, and a little haze over the skyline.
             const d = Math.hypot(x - mid, y - (hy - R * 0.5)) / (R * 0.95);
-            base[i] = 0.062 * Math.exp(-d * d) + 0.04 * Math.exp(-(crest[0] - y) / (R * 0.12));
+            base[i] = (valley ? 0 : 0.062 * Math.exp(-d * d)) + 0.04 * Math.exp(-(crest[0] - y) / (R * 0.12));
           } else if (front === 0) {
             kind[i] = FAR;
             // Lit along its crest, most where the sun stands behind it.
@@ -248,19 +259,20 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
           let v = base[i];
           let sun = false;
           if (k === SKY) {
-            sun = band >= 0 && Math.abs(x - sx) <= half;
+            sun = !valley && band >= 0 && Math.abs(x - sx) <= half;
             if (sun) v = (0.8 - band * 0.11 - ((ly - bands[band].y1) / 12) * 0.07) * glow;
           } else if (k === GROUND) v += rowAdd[cy];
           else v += hazeX[cx] * rowAdd[cy];
           let hot = 0;
-          if (nearPointer) {
+          const dark = valley && k === SKY;
+          if (nearPointer && !dark) {
             const dx = x - pointer.x;
             if (Math.abs(dx) < pr * 2.2) {
               hot = Math.exp(-(dx * dx + dy * dy) / (pr * pr)) * pointer.s;
               v += hot * 0.34;
             }
           }
-          for (let r = 0; r < rings.length; r++) {
+          for (let r = 0; r < rings.length && !dark; r++) {
             const age = t - rings[r].t0;
             const d = Math.hypot(x - rings[r].x, y - rings[r].y) - age * 300;
             if (d > -60 && d < 60) {
@@ -269,7 +281,7 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
               hot = Math.max(hot, wave * 0.55);
             }
           }
-          if (sweepX >= 0) {
+          if (sweepX >= 0 && !dark) {
             const d = (x - sweepX) / 90;
             if (d > -3 && d < 3) v += Math.exp(-d * d) * 0.22 * busy;
           }
@@ -295,6 +307,8 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
         ctx.fillStyle = mask;
         ctx.fillRect(0, 0, cols * px, rows * px);
       }
+      drawn.current?.();
+      drawn.current = undefined;
     };
     still.current = () => {
       if (!running) draw(performance.now());
@@ -349,7 +363,7 @@ export function DitherScape({ state = "idle", className }: { state?: MarkState; 
       window.removeEventListener("pointerdown", onDown);
       document.documentElement.removeEventListener("pointerleave", onLeave);
     };
-  }, [reduced]);
+  }, [reduced, valley]);
 
   return <canvas ref={ref} aria-hidden className={`pointer-events-none absolute top-0 left-0 size-full text-muted ${className ?? ""}`} />;
 }

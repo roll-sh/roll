@@ -30,7 +30,7 @@ customer's own. Revision 3 adds hosted runners on roll's machines:
   (owner, repo, trust class, secrets environment). The `shared` tier is gVisor. It can be at most
   one check's sandbox, never a runner (section 1, "gVisor is not a boundary").
 - **It sleeps between jobs and an offer wakes it.** While asleep it pays for its disk alone
-  ($0.09 a GB-month). machines' sleep is a memory checkpoint that the repo says wakes "in about
+  ($0.073 a GB-month). machines' sleep is a memory checkpoint that the repo says wakes "in about
   200 ms". That is a claim nobody here has measured. Its warm state (the pool's blessed layers and
   Docker's pulled images) stays on its disk across sleeps.
 - **Several jobs share one awake runner** (its slots). A key whose checks queue gets more runners,
@@ -43,9 +43,9 @@ customer's own. Revision 3 adds hosted runners on roll's machines:
 
 **On cost**, at list prices, with the arithmetic in [7.4](#74-cost-at-rolls-list-prices):
 
-- A 2 vCPU / 4 GB job on a `vm` runner costs **$0.000258 a minute** of compute when the runner is
-  fully busy. A job of R seconds at the runner's utilisation u costs R × $0.0000042922 / u, plus
-  the runner's disk ($2.88 a month at 32 GB, asleep or awake).
+- A 2 vCPU / 4 GB job on a `vm` runner costs **$0.000257 a minute** of compute when the runner is
+  fully busy. A job of R seconds at the runner's utilisation u costs R × $0.0000042778 / u, plus
+  the runner's disk ($2.34 a month at 32 GB, asleep or awake).
 - That is cheaper than a Fargate task per check above u ≈ 0.07 for 20-second checks and u ≈ 0.20
   for checks of a minute or more.
 - Against vendors' published per-minute prices at the same 2 vCPU and memory, it is cheaper above
@@ -57,9 +57,9 @@ customer's own. Revision 3 adds hosted runners on roll's machines:
 - Instabox bills machines at almost the same compute rate (roll's `vm` is 9% lower), so the two
   are level before Instabox's disk and its per-start charges.
 - It is **never** cheaper than a `shared` machine per check at the same run time, because the
-  `vm` compute rate is 2.26× `shared`'s whole rate. A runner wins on cost only through what reuse
+  `vm` compute rate is 2.33× `shared`'s whole rate. A runner wins on cost only through what reuse
   removes: a create, a cold start and a cold build. With warm runs 3.2× shorter (the npm check in
-  [ci.md](ci.md), "Measured"), it is cheaper above u ≈ 0.71.
+  [ci.md](ci.md), "Measured"), it is cheaper above u ≈ 0.73.
 - **None of this is measured on roll's machines**: not wake, create, Docker inside a `vm` machine,
   or CPU speed against the vendors. Measuring it needs a machines key (H0).
 
@@ -974,12 +974,12 @@ What the repo says roll's machines are, with nothing measured here:
 - **Plan limits** are quotas billing pushes to machines ([billing.md](../billing.md), "Plans"):
   awake machines, machines, creates a minute and a day, the largest `shared` and `vm` sizes, the
   largest disk, and VM memory awake. A refusal is a 429, a 403 or a 402 naming the limit.
-- **Prices**, per 730-hour month and billed per millisecond:
+- **Prices**, per hour and billed per millisecond:
 
   | Tier | vCPU | Memory, per GB | Disk, per GB |
   |---|---|---|---|
-  | `shared` | $0.44 | $0.85 | $0.09 |
-  | `vm` | $1.24 | $2.20 | $0.09 |
+  | `shared` | $0.0007 | $0.0011 | $0.0001 |
+  | `vm` | $0.0017 | $0.0030 | $0.0001 |
 
   Asleep or stopped, a machine pays for its disk alone. A size premium applies above 32 GB of
   memory. A VM of 64 GB or more pays at least 10 minutes per start.
@@ -1111,7 +1111,7 @@ stays under review once H0 has measured the wake time and its jitter.
 
 **When it is deleted.** At its cap; when it is `failed` or has been `unreachable` for 2 minutes;
 or after **24 hours asleep with no job**. The last keeps unused keys from holding the plan's
-"machines" quota and disk forever. A day of disk costs $0.095 at 32 GB, and losing warm state
+"machines" quota and disk forever. A day of disk costs $0.077 at 32 GB, and losing warm state
 costs one cold build later.
 
 ### 7.3 Scheduling, room and the plan's limits
@@ -1164,51 +1164,51 @@ Assumptions, stated:
 
 The rates:
 
-- **Runner slot, 2 vCPU / 4 GB of a `vm` machine.** (2 × $1.24 + 4 × $2.20) / 730 h = $11.28 /
-  2,628,000 s = **$0.0000042922 a second** ($0.00025753 a minute).
-- **`shared` machine per check, 2 / 4 / 8 GB disk.** $5.00 a month = **$0.0000019026 a second**
-  ($0.00011416 a minute). The disk is included while it runs.
-- **`vm` machine per check, 2 / 4 / 8 GB disk.** $12.00 a month = **$0.0000045662 a second**
-  ($0.00027397 a minute).
+- **Runner slot, 2 vCPU / 4 GB of a `vm` machine.** 2 × $0.0017 + 4 × $0.0030 = $0.0154 an
+  hour = **$0.0000042778 a second** ($0.00025667 a minute).
+- **`shared` machine per check, 2 / 4 / 8 GB disk.** $0.0066 an hour = **$0.0000018333 a second**
+  ($0.00011 a minute). The disk is included while it runs.
+- **`vm` machine per check, 2 / 4 / 8 GB disk.** $0.0162 an hour = **$0.0000045 a second**
+  ($0.00027 a minute).
 - **Fargate, 2 vCPU / 4 GB.** (2 × $0.03238 + 4 × $0.00356) an hour = $0.07900 an hour =
   **$0.000021944 a second**, with at least 60 s billed.
-- **A sleeping runner's disk.** 32 GB × $0.09 = **$2.88 a month**, which is $0.003945 an hour or
-  $0.095 a day. At 16 GB it is $1.44 a month.
+- **A sleeping runner's disk.** 32 GB × $0.0001 = $0.0032 an hour, which is $0.077 a day or
+  **$2.34 a month**. At 16 GB it is $1.17 a month.
 
 Cost per check, at list price (roll's price is its list price: no markup):
 
 | Per check, 2 vCPU / 4 GB | R = 20 s | R = 120 s | R = 600 s |
 |---|---|---|---|
-| (a) `shared` machine per check (+ C, unknown) | $0.0000381 | $0.000228 | $0.001142 |
-| (a) `vm` machine per check (+ C, unknown) | $0.0000913 | $0.000548 | $0.002740 |
+| (a) `shared` machine per check (+ C, unknown) | $0.0000367 | $0.000220 | $0.001100 |
+| (a) `vm` machine per check (+ C, unknown) | $0.0000900 | $0.000540 | $0.002700 |
 | Fargate task per check (cost; ≥ 60 s) | $0.001317 | $0.002633 | $0.013167 |
-| (b) `vm` runner, u = 1 | $0.0000858 | $0.000515 | $0.002575 |
-| (b) `vm` runner, u = 0.8 | $0.000107 | $0.000644 | $0.003219 |
-| (b) `vm` runner, u = 0.5 | $0.000172 | $0.001030 | $0.005151 |
-| (b) `vm` runner, u = 0.25 | $0.000343 | $0.002060 | $0.010301 |
+| (b) `vm` runner, u = 1 | $0.0000856 | $0.000513 | $0.002567 |
+| (b) `vm` runner, u = 0.8 | $0.000107 | $0.000642 | $0.003208 |
+| (b) `vm` runner, u = 0.5 | $0.000171 | $0.001027 | $0.005133 |
+| (b) `vm` runner, u = 0.25 | $0.000342 | $0.002053 | $0.010267 |
 | **runner cheaper than Fargate above** | u ≈ 0.065 | u ≈ 0.20 | u ≈ 0.20 |
-| **runner cheaper than a `vm` machine per check above** | u ≈ 0.94 | u ≈ 0.94 | u ≈ 0.94 |
-| **runner cheaper than a `shared` machine per check above** | never (u would be 2.26) | never | never |
+| **runner cheaper than a `vm` machine per check above** | u ≈ 0.95 | u ≈ 0.95 | u ≈ 0.95 |
+| **runner cheaper than a `shared` machine per check above** | never (u would be 2.33) | never | never |
 
-Each runner row is R × $0.0000042922 / u. A runner also pays its disk, $2.88 a month, whatever
+Each runner row is R × $0.0000042778 / u. A runner also pays its disk, $2.34 a month, whatever
 it runs.
 
 The break-even arithmetic:
 
-- **Against Fargate.** u* = R × 0.0000042922 / (max(60, R) × 0.000021944). That is 0.065 at
-  R = 20 and 0.196 from R = 60 on.
-- **Against a `vm` machine per check.** u* = 0.0000042922 / 0.0000045662 = 0.94 when C = 0.
-  With C, u* = R × 0.0000042922 / ((R + C) × 0.0000045662). For example, C = 5 s at R = 20
-  gives 0.75.
-- **Against a `shared` machine per check.** u* = 0.0000042922 / 0.0000019026 = 2.26 when C = 0
-  and both run for the same R. The `vm` compute rate is 2.26× the `shared` tier's whole rate.
+- **Against Fargate.** u* = R × 0.0000042778 / (max(60, R) × 0.000021944). That is 0.065 at
+  R = 20 and 0.195 from R = 60 on.
+- **Against a `vm` machine per check.** u* = 0.0000042778 / 0.0000045 = 0.95 when C = 0.
+  With C, u* = R × 0.0000042778 / ((R + C) × 0.0000045). For example, C = 5 s at R = 20
+  gives 0.76.
+- **Against a `shared` machine per check.** u* = 0.0000042778 / 0.0000018333 = 2.33 when C = 0
+  and both run for the same R. The `vm` compute rate is 2.33× the `shared` tier's whole rate.
   Reuse can't win that back by itself.
 
 **Where the runner does win.** It runs shorter, because it is warm.
 - The npm check in [ci.md](ci.md) ("Measured") ran 7.3 s cold and 2.3 s warm: 3.2×.
 - With warm runs 3.2× shorter and per-check machines cold, the runner beats a `shared` machine
-  per check above u = 2.26 / 3.2 ≈ **0.71**, and a `vm` machine per check above
-  0.94 / 3.2 ≈ **0.29**, before any create time.
+  per check above u = 2.33 / 3.2 ≈ **0.73**, and a `vm` machine per check above
+  0.95 / 3.2 ≈ **0.30**, before any create time.
 - Whether a real repo's checks shrink that much is per repo. H3 measures it on roll's own repo.
 
 **Why u stays high with sleep.** Awake idle time is only T_keep after a burst, plus the wake.
@@ -1235,10 +1235,10 @@ page.
 
 | | 2 vCPU size | Per minute | 6-minute job | What else is on the bill | Isolation, as published |
 |---|---|---|---|---|---|
-| **roll, `vm` runner slot (b), u = 1** | 2 vCPU / 4 GB | $0.000258 | $0.00155 | the runner's disk ($0.09 a GB-month, asleep too); billed per ms; no start fee; plan from $20 a month, which returns as included usage | a microVM per runner (one owner's key); a container per job inside |
-| roll, `vm` runner slot (b), u = 1 | 2 vCPU / 8 GB | $0.000458 | $0.00275 | as above | as above |
-| roll, `shared` machine per check (a) | 2 vCPU / 4 GB / 8 GB disk | $0.000114 + C | $0.000685 + C | a create per check against the plan's creates a day | gVisor, one check per machine; no runner |
-| roll, `vm` machine per check (a) | 2 vCPU / 4 GB / 8 GB disk | $0.000274 + C | $0.00164 + C | as above | a microVM per check |
+| **roll, `vm` runner slot (b), u = 1** | 2 vCPU / 4 GB | $0.000257 | $0.00154 | the runner's disk ($0.073 a GB-month, asleep too); billed per ms; no start fee; plan from $20 a month, which returns as included usage | a microVM per runner (one owner's key); a container per job inside |
+| roll, `vm` runner slot (b), u = 1 | 2 vCPU / 8 GB | $0.000457 | $0.00274 | as above | as above |
+| roll, `shared` machine per check (a) | 2 vCPU / 4 GB / 8 GB disk | $0.00011 + C | $0.00066 + C | a create per check against the plan's creates a day | gVisor, one check per machine; no runner |
+| roll, `vm` machine per check (a) | 2 vCPU / 4 GB / 8 GB disk | $0.00027 + C | $0.00162 + C | as above | a microVM per check |
 | [GitHub-hosted](https://docs.github.com/en/billing/reference/actions-runner-pricing) | "Linux 2-core (x64)", 2 CPU / 8 GB ([specs](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)) | $0.006 | $0.036 | "rounds the minutes and partial minutes each job uses up to the nearest whole minute"; each GitHub plan's included minutes (not on the fetched page) | "each GitHub-hosted runner is a new virtual machine (VM)" (except the 1-CPU runner, "a container on a shared VM") |
 | [Blacksmith](https://www.blacksmith.sh/pricing) | `blacksmith-2vcpu-ubuntu-2404`, 2 vCPU / 8 GB / 80 GB ([docs](https://docs.blacksmith.sh/blacksmith-runners/overview)) | $0.004 | $0.024 | "3,000 free min/mo"; Docker layer caching and sticky disks "+$0.50/GB/mo"; granularity not stated on either page | "ephemeral Firecracker microVMs that boot in under 3 seconds" |
 | [Depot](https://depot.dev/pricing) | `depot-ubuntu-24.04`, 2 CPUs / 8 GB / 100 GB ([runner types](https://depot.dev/docs/github-actions/runner-types)) | $0.006 | $0.036 | plan $20 a month (2,000 minutes, 25 GB cache) or $200 (20,000, 250 GB); storage "$0.20 / GB / month" over; "tracked by the second … no one-minute minimum", billed in whole minutes monthly ([overview](https://depot.dev/docs/github-actions/overview)) | "ephemeral, single-tenant EC2 instances … never reused" |
@@ -1249,20 +1249,20 @@ page.
 boat's CI rate is not its sandbox rate. [Its pricing page](https://docs.boat.dev/pricing) lists a
 `small` sandbox (2 vCPU / 4 GB / 51 GB) at $0.018 an hour, which is $0.0003 a minute. The CI rate
 is 5.8× that, and a `boat new` sandbox started from CI "bills the sandbox price and counts as a
-start". So boat's sandbox rate is level with roll's `vm` machine per check ($0.000274 a minute
+start". So boat's sandbox rate is level with roll's `vm` machine per check ($0.00027 a minute
 plus C). Its CI rate includes its runner integration, and its start is free.
 
 Where roll's `vm` runner is cheaper, level or not, at the same vCPU and memory:
 
 | Against | Their 6-minute job | roll's runner is cheaper above | Reading |
 |---|---|---|---|
-| GitHub-hosted (8 GB) | $0.036 | u ≈ 0.076 ($0.000458 / $0.006) | cheaper at any realistic use |
+| GitHub-hosted (8 GB) | $0.036 | u ≈ 0.076 ($0.000457 / $0.006) | cheaper at any realistic use |
 | Depot (8 GB) | $0.036 | u ≈ 0.076 | cheaper; Depot's plan fee comes on top |
-| Blacksmith (8 GB) | $0.024 | u ≈ 0.115 ($0.000458 / $0.004) | cheaper |
-| boat CI `small` (4 GB) | $0.0105 | u ≈ 0.147 ($0.000258 / $0.00175) | cheaper |
-| Ubicloud premium (8 GB) | $0.012 | u ≈ 0.23 ($0.000458 / $0.002) | cheaper for most keys under sleep's u; not for a two-slot runner holding one job at a time |
-| Ubicloud standard (8 GB) | $0.0075 | u ≈ 0.37 ($0.000458 / $0.00125) | **level to more expensive** for sparse keys; cheaper only when slots fill |
-| Instabox `small` (4 GiB) | $0.0017 + disk | u ≈ 0.91 ($0.000258 / $0.000283) | **level**: the same kind of compute rate; Instabox per job pays no idle but pays a start (against quota, $0.05 past it) and is cold |
+| Blacksmith (8 GB) | $0.024 | u ≈ 0.114 ($0.000457 / $0.004) | cheaper |
+| boat CI `small` (4 GB) | $0.0105 | u ≈ 0.147 ($0.000257 / $0.00175) | cheaper |
+| Ubicloud premium (8 GB) | $0.012 | u ≈ 0.23 ($0.000457 / $0.002) | cheaper for most keys under sleep's u; not for a two-slot runner holding one job at a time |
+| Ubicloud standard (8 GB) | $0.0075 | u ≈ 0.37 ($0.000457 / $0.00125) | **level to more expensive** for sparse keys; cheaper only when slots fill |
+| Instabox `small` (4 GiB) | $0.0017 + disk | u ≈ 0.91 ($0.000257 / $0.000283) | **level**: the same kind of compute rate; Instabox per job pays no idle but pays a start (against quota, $0.05 past it) and is cold |
 
 What the table doesn't say:
 
@@ -1311,9 +1311,9 @@ What the table doesn't say:
   their meaning. A run on a hosted runner is never "free": its time is in the machine's bill. A run
   roll couldn't do still shows its share as roll's (`charged_to: "roll"`). Billing can't credit
   yet, so the account still pays that machine time (open question 4).
-- **Who pays for a sleeping runner's disk.** The owner's account, at $0.09 a GB-month, shown on
+- **Who pays for a sleeping runner's disk.** The owner's account, at $0.073 a GB-month, shown on
   the runner. Runners asleep for 24 hours are deleted, so the most a key's unused runner costs is
-  one day of disk ($0.095 at 32 GB).
+  one day of disk ($0.077 at 32 GB).
 - **The spend cap.** When billing suspends the account, machines puts its runners to sleep, and
   none wakes. Jobs wait, then end as the account's limit, named on the check, like a sandbox's
   `plan_limit`. They are not roll's failure.

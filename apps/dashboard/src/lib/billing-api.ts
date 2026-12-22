@@ -71,6 +71,7 @@ export interface Plan {
   quotas: Quotas;
 }
 
+/** An hour's list prices. */
 export interface TierRates {
   vcpu_usd: Usd;
   memory_gb_usd: Usd;

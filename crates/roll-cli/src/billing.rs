@@ -72,6 +72,11 @@ fn usd(v: &Value) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
+/// A list price an hour: every digit it has (`$0.0007`), as whole cents would show $0.00.
+fn rate(v: &Value) -> String {
+    v.as_str().map_or("-".into(), |t| format!("${}", if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.') } else { t }))
+}
+
 /// An amount, or `null` for `default`.
 fn amount(a: &str) -> Value {
     if a == "default" { Value::Null } else { json!(a.trim_start_matches('$')) }
@@ -138,7 +143,7 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
                 let m = &v["machines"];
                 for t in ["shared", "vm"] {
                     let r = &m[t];
-                    println!("{t:<6} vCPU {} · memory {}/GB · disk {}/GB per {}", usd(&r["vcpu_usd"]), usd(&r["memory_gb_usd"]), usd(&r["disk_gb_usd"]), s(&m["per"]));
+                    println!("{t:<6} vCPU {} · memory {}/GB · disk {}/GB per {}", rate(&r["vcpu_usd"]), rate(&r["memory_gb_usd"]), rate(&r["disk_gb_usd"]), s(&m["per"]));
                 }
                 return Ok(());
             }

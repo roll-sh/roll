@@ -150,7 +150,7 @@ async fn plans(State(b): S) -> R {
             "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas,
         })).collect::<Vec<_>>(),
         "machines": {
-            "per": "730-hour month, billed per second",
+            "per": "hour, billed per millisecond",
             "shared": rates(p.shared),
             "vm": rates(p.vm),
             "premium": [{ "up_to_memory_gb": 32, "factor": "1.00" }, { "up_to_memory_gb": 64, "factor": "1.05" }],

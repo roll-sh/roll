@@ -1,7 +1,7 @@
 // Screenshots of the real dashboard for the marketing pages, against the made-up rolld in
 // fixtures.mjs (every request to the API is answered by Playwright; nothing else is changed).
 //
-//   pnpm --filter @roll/dashboard build
+//   pnpm --filter dashboard build
 //   (cd apps/dashboard && node server.mjs -H 127.0.0.1 -p 3918) &
 //   NODE_PATH=/tmp/roll-pw/node_modules node apps/dashboard/scripts/marketing-shots/shots.mjs [name…]
 //
@@ -80,11 +80,11 @@ const SHOTS = {
 async function open(browser, shot, unmatched) {
   const { path, scheme = "dark" } = shot;
   setScene(shot.scene);
-  const ctx = await browser.newContext({ viewport: { width: 1360, height: 850 }, deviceScaleFactor: SCALE, colorScheme: scheme, locale: shot.locale ?? "en-US", timezoneId: "Europe/Berlin" });
-  await ctx.addInitScript(() => {
+  const ctx = await browser.newContext({ viewport: shot.viewport ?? { width: 1360, height: 850 }, deviceScaleFactor: shot.scale ?? SCALE, colorScheme: scheme, locale: shot.locale ?? "en-US", timezoneId: "Europe/Berlin" });
+  await ctx.addInitScript(shot.init ?? (() => {
     localStorage.setItem("roll.code.token", "roll_admin_demo");
     localStorage.setItem("roll.operator", "1");
-  });
+  }));
   await ctx.route(`${API}/**`, (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -94,7 +94,7 @@ async function open(browser, shot, unmatched) {
     try {
       sent = req.postDataJSON();
     } catch {}
-    const hit = answer(req.method(), url, req.headers(), sent);
+    const hit = (shot.answer ?? answer)(req.method(), url, req.headers(), sent);
     if (!hit) unmatched.add(`${req.method()} ${url.pathname}${url.search}`);
     const { status, body, sse } = hit ?? { status: 404, body: { error: "not_found" } };
     if (sse !== undefined) return route.fulfill({ status, headers, contentType: "text/event-stream", body: sse });
@@ -121,10 +121,11 @@ async function shoot(browser, name, shot) {
   const { ctx, page } = await open(browser, shot, unmatched);
   if (shot.before) await shot.before(page);
   const png = join(PNG_DIR, `${name}.png`);
-  await page.screenshot({ path: png });
+  await page.screenshot({ path: png, animations: "disabled" });
   await ctx.close();
-  const webp = join(WEBP_DIR, `dash-${name}.webp`);
-  execFileSync("cwebp", ["-quiet", "-q", "82", png, "-o", webp]);
+  const webp = join(WEBP_DIR, shot.name ? `${name}.webp` : `dash-${name}.webp`);
+  mkdirSync(dirname(webp), { recursive: true });
+  execFileSync("cwebp", ["-quiet", "-q", ...(shot.name ? ["87", "-sharp_yuv"] : ["82"]), png, "-o", webp]);
   console.log(`${name}: ${png}, ${webp} (${Math.round(statSync(webp).size / 1024)} KB)`);
   for (const u of unmatched) console.log(`  unmatched: ${u}`);
 }
@@ -140,6 +141,9 @@ try {
     await page.screenshot({ path: join(PNG_DIR, "probe.png") });
     await ctx.close();
     for (const u of unmatched) console.log(u);
+  } else if (first === "deploy") {
+    const { deploymentShots } = await import("./deploy.mjs");
+    for (const shot of deploymentShots) await shoot(browser, shot.name, shot);
   } else {
     const names = first ? [first, ...rest] : Object.keys(SHOTS);
     for (const name of names) await shoot(browser, name, SHOTS[name]);

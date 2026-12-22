@@ -59,11 +59,35 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
 
 ## The home page's hero
 
-`Hero` in `routes/index.tsx` is the first screen, centred: the announcement pill, the headline, one
-paragraph, the primary button and the install line, over `HorizonScape` (the sun on the skyline,
-the mask fading it out below), then the `Tour` with its tabs centred. Nothing sits between the
-words and the tour: the scrolling strip of client names that used to follow it is gone, and the
-products' protocols are said by the bento right after.
+`StageHero` in `components/marketing/stage-hero.tsx` is one headline, one sentence and the real
+dashboard on autopilot. Pip, Nova and Kit, the bots in that dashboard's sidebar, sit on its top
+edge. Each bot is in its own sandbox with its size and hourly price on the front. The boxes come up one
+after another on load. When the shop goes idle, the bots sleep and
+the price drops to the disk's.
+
+The boxes lead with the hourly rate, since a month's price alone reads as rent. On a wide screen they
+add what a month costs if it runs 24/7. `PriceRow` gives the price at 40 hours a week, asleep the rest
+(a sandbox sleeps after 30 idle minutes).
+
+Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
+
+`SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
+`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen, in a hidden tab
+and while the price calculator is open. With reduced motion it shows the live shop.
+
+`PriceRow` and the calculator (`sandbox-price.tsx`) compare a full month (730 hours) with E2B and
+Daytona. roll's price is `SANDBOX_RATE`; theirs are list prices typed in with the date they were
+read. Check them before changing the date.
+
+Behind the bots is the closing's `DitherScape` with `valley`: no sun, and the hills stand to either
+side of them.
+
+Around the words float the logos of subscriptions people can bring (`PLANS`), in their own colours
+(`--logo-*`), some of those the model gateway signs in to (`docs/code/gateway.md`, "Subscriptions").
+
+The hills come with the page as a still (`.stage-land`, 6 KB, preloaded) until their canvas has drawn
+its first frame. After changing `DitherScape`'s valley, make it again with
+`apps/dashboard/scripts/marketing-shots/land.mjs`.
 
 ## The bento grid
 
