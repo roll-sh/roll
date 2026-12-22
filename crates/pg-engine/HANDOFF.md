@@ -41586,6 +41586,18 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
+
+A cast error on the third match charged all 16 ties of the first probe.
+For serial modelled nonunique lookups, count the scan on its first step
+and each fetch as the join consumes it. Let the ordinary scan count a batch
+with a NULL key or a discarded row. Keep worker accounting unchanged.
+PostgreSQL 18.6 and the regression test agree on 3 reads and fetches in
+the first probe, 39 through the third and 3 with the first row filtered.
+Plain dist at SF 0.05 kept the q06 and q09 gains. q09 instructions rose
+0.14%. Neither query took longer on average.
+Next, remeasure all 22 on origin and revisit q05's composite index probes.
+
 ## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
 
 SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
