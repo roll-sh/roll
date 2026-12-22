@@ -15,10 +15,12 @@ import { StageHero } from "@/components/marketing/stage-hero";
 import { useMarkState } from "@/components/mark-state";
 import { pageHead } from "@/lib/head";
 import { PRODUCTS } from "@/lib/marketing";
+import { ownStars } from "@/lib/own-stars";
 import { homeOrApp, signedInHint } from "@/lib/public-pages";
 
 export const Route = createFileRoute("/")({
   beforeLoad: () => homeOrApp(signedInHint()),
+  loader: async () => ({ stars: await ownStars() }),
   head: () =>
     pageHead({
       description:
@@ -35,7 +37,7 @@ export const Route = createFileRoute("/")({
 function Home() {
   return (
     <>
-      <MarketingHeader />
+      <MarketingHeader stars={Route.useLoaderData().stars} />
       <main className="flex-1">
         <StageHero />
         <Products />

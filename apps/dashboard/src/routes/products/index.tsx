@@ -7,8 +7,10 @@ import { EYEBROW, H2, WRAP } from "@/components/marketing/layout";
 import { useMarkState } from "@/components/mark-state";
 import { pageHead } from "@/lib/head";
 import { PRODUCTS } from "@/lib/marketing";
+import { ownStars } from "@/lib/own-stars";
 
 export const Route = createFileRoute("/products/")({
+  loader: async () => ({ stars: await ownStars() }),
   head: () =>
     pageHead({
       title: "Products",
@@ -21,7 +23,7 @@ function Products() {
   const { state } = useMarkState();
   return (
     <>
-      <MarketingHeader />
+      <MarketingHeader stars={Route.useLoaderData().stars} />
       <main className="flex-1">
         <section className="relative isolate overflow-hidden">
           <HorizonScape state={state} horizon={0.74} sun={false} className="-z-10" />

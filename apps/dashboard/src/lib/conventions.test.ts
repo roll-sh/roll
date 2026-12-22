@@ -358,6 +358,7 @@ it("rows and cells that open something on a click take the keyboard too", () => 
  *  aren't code-split, so whatever they import goes in the entry every page downloads first. */
 const ENTRY_ALLOWED = new Set([
   "@/lib/head",
+  "@/lib/own-stars",
   "@/lib/prefetch",
   "@/lib/public-pages",
   "@/lib/roll-api",
