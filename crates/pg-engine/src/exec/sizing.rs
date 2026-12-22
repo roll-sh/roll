@@ -7542,20 +7542,24 @@ pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displa
     if let Some(kept) = h.displaced_kept() {
         return kept;
     }
-    let out = h.inserted_in_heap_order().map(|keys| {
-        let (bits, _) = displaced(&keys);
+    fn collect<K: Ord + Copy>(keys: &[K], key: impl Fn(K) -> Vec<u8>) -> Arc<heapsim::Displaced> {
+        let (bits, _) = displaced(keys);
         let mut out = Vec::new();
         // (Walked backward: the run row after each.)
-        let mut next: Option<&[u8]> = None;
-        for (i, k) in keys.iter().enumerate().rev() {
+        let mut next = None;
+        for (i, &k) in keys.iter().enumerate().rev() {
             if is_set(&bits, i) {
-                out.push((k.to_vec(), i as u64, next.map(<[u8]>::to_vec)));
+                out.push((key(k), i as u64, next.map(&key)));
             } else {
                 next = Some(k);
             }
         }
         out.reverse();
         Arc::new(out)
+    }
+    let out = h.inserted_for_scan().map(|keys| match keys {
+        heapsim::Inserted::Ascending(rows, map) => collect(&rows, |r| map.copy_key(r).expect("checked row")),
+        heapsim::Inserted::Other(keys) => collect(&keys, <[u8]>::to_vec),
     });
     h.keep_displaced(out.clone());
     out
