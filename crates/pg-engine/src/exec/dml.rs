@@ -927,7 +927,14 @@ fn find_conflict(
                 }
             }
         }
-        let Some(dkey) = committed_conflict(t, bix, vals, own, &nondet, ctx)? else {
+        // An index with its own entries locks their exact prefix, even
+        // under a nondeterministic collation. Reuse it for every retry.
+        let found = if bix.index.id != 0 {
+            index_prefix_conflict(t, bix, vals, own, &lock_key[8..], ctx)?
+        } else {
+            committed_conflict(t, bix, vals, own, &nondet, ctx)?
+        };
+        let Some(dkey) = found else {
             if let Some(f) = fresh.filter(|f| !f.exact) {
                 f.add(lock_key);
             }
@@ -1042,32 +1049,38 @@ pub(crate) fn committed_conflict(
             _ => None,
         });
     }
+    let prefix = index_value_prefix(t, &bix.index, vals, &bix.colls);
+    index_prefix_conflict(t, bix, vals, own, &prefix, ctx)
+}
+
+fn index_prefix_conflict(
+    t: &Table,
+    bix: &BoundIndex,
+    vals: &[Value],
+    own: Option<&[u8]>,
+    prefix: &[u8],
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<u8>>> {
     // record_image_ops columns (pg_opclass 10036) compare images: equal keys under the
     // encoding's record equality may still be distinct entries.
-    let image: Vec<bool> = bix
-        .index
-        .columns
-        .iter()
-        .map(|c| c.opclass == RECORD_IMAGE_OPS)
-        .collect();
-    let prefix = index_value_prefix(t, &bix.index, vals, &bix.colls);
-    let end = prefix_end(&prefix);
+    let image = bix.index.columns.iter().any(|c| c.opclass == RECORD_IMAGE_OPS);
+    let end = prefix_end(prefix);
     // (A table a CLUSTER kept as our snapshot sees it: its rows gone since don't conflict,
     // the newer ones the commit puts in do, `RewriteView`.)
     let view = ctx.txn.borrow().rewrite_view(t.oid).is_some();
     let scanned = || -> Result<Option<Vec<u8>>> {
-        let mut scan = ctx.txn.borrow().scan_latest(&prefix, &end);
+        let mut scan = ctx.txn.borrow().scan_latest(prefix, &end);
         for e in scan.by_ref() {
             let (_, dkey) = e?;
             if own == Some(dkey.as_ref()) || (view && ctx.txn.borrow().rewrite_gone(&dkey).is_some()) {
                 continue;
             }
-            if image.contains(&true) {
+            if image {
                 let latest = ctx.txn.borrow().get_latest(&dkey)?;
                 if let Some((_, Some(bytes))) = latest
                     && let Some(other) = index_values(bix, &decode_table_row(t, &bytes)?, ctx)?
-                    && !vals.iter().zip(&other).zip(&image).all(|((a, b), img)| {
-                        if *img {
+                    && !vals.iter().zip(&other).zip(&bix.index.columns).all(|((a, b), col)| {
+                        if col.opclass == RECORD_IMAGE_OPS {
                             crate::sql::func::ops::record_image_equal(a, b)
                         } else {
                             true
@@ -1097,8 +1110,8 @@ pub(crate) fn committed_conflict(
     }
     // The first entry, read without a merging scan, when it answers: it isn't `own`'s, and
     // no image comparison could pass over it.
-    if !image.contains(&true) {
-        let first = ctx.txn.borrow().first_latest(&prefix, &end)?;
+    if !image {
+        let first = ctx.txn.borrow().first_latest(prefix, &end)?;
         match first {
             Some(None) => return Ok(None),
             Some(Some((_, dkey))) if own != Some(dkey.as_ref()) => return Ok(Some(dkey.to_vec())),
@@ -3774,7 +3787,7 @@ pub fn insert_prepared(
 
 /// A row's index values, one per index, with what its unique checks did.
 struct CheckedEntries {
-    vals: smallvec::SmallVec<[Option<Vec<Value>>; 1]>,
+    vals: smallvec::SmallVec<[Option<Vec<Value>>; 2]>,
     /// A speculative insertion's arbiter found a (possible) conflict.
     conflict: bool,
     /// Unique key locks this attempt took, and every one its arbiter entries hold.
