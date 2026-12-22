@@ -47187,6 +47187,19 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Fence failed manifest syncs** (cand/a364-29, 2026-12-22).
+After a MANIFEST rename, a failed directory sync leaves the outcome
+uncertain. The next WAL writer could reuse the ingest's timestamp.
+Fence all three manifest syncs under the manifest lock. Preserve both
+file sets after rename and reject stale publication until recovery.
+A failed create or write before sync still allows retry.
+WAL and manifest fences return FATAL. Wait for in-flight WAL syncs
+before failing followers. Decoders keep an uncertain commit pending,
+while a definite abort still lets safe_end advance. A stale rotation
+checks the memtable identity before queuing behind the sync leader.
+Injected EIO covers both directory syncs and the file sync, plus
+reopen and logical decoding. No format or grouping policy change.
+
 **Fence failed WAL syncs** (cand/a364-28b, 2026-12-22).
 After EIO, Linux can report success on a second fdatasync despite lost
 writes. Group followers now check for closure before electing a leader
