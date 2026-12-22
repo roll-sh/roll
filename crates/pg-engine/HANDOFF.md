@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Stored column compression and grouping (cand/a367-15, 2026-12-22)
+
+Short rows can hold values compressed in another table. Use the exact
+row version for keyed reads. The 18.6 compression_per_row golden went
+from 0 to 300 copies reporting pglz and from 304 to 18 bytes per copy.
+A fresh value with the same bytes and xmin still reports 304 bytes.
+Reuse the bound GROUP BY call with its hidden row arguments for
+pg_column_compression and pg_column_size. This fixes 42803 in direct
+and nested keys and HAVING. Aggregate arguments use their input row.
+Checked goldens passed in process and over wire. Nothing dropped.
+BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
+Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
+and 0.065 G analytic. Only analytic won on wall time in both orders.
+
 ## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
 
 Size the row, detect NULLs and check for potentially copied compression

@@ -3424,6 +3424,31 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Load gaps after heap sizing (cand/a367-15, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 | PG mean | roll mean | roll vs PG |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.055 | 1.259 | 1.259 | 1.054 | 1.054 | 1.259 | +19.5% |
+| pgbench init s1, G cycles | 0.532 | 0.490 | 0.504 | 0.549 | 0.541 | 0.497 | −8.1% |
+| pgbench init s1, client ms | 205.4 | 182.3 | 215.9 | 208.4 | 206.9 | 199.1 | −3.8% |
+| pgbench init s1, peak anon + shmem, MiB | 111.2 | 49.2 | 48.8 | 113.7 | 112.5 | 49.0 | −56.4% |
+| OLTP 100k, G instructions | 2.049 | 2.267 | 2.267 | 2.048 | 2.049 | 2.267 | +10.7% |
+| OLTP 100k, G cycles | 0.973 | 0.960 | 0.966 | 0.948 | 0.961 | 0.963 | +0.2% |
+| OLTP 100k, client ms | 335.9 | 298.1 | 306.3 | 292.0 | 314.0 | 302.2 | −3.7% |
+| OLTP 100k, peak anon + shmem, MiB | 115.9 | 64.4 | 66.0 | 115.9 | 115.9 | 65.2 | −43.7% |
+| Analytic 200k, G instructions | 6.398 | 6.464 | 6.464 | 6.400 | 6.399 | 6.464 | +1.0% |
+| Analytic 200k, G cycles | 3.201 | 2.636 | 2.686 | 3.379 | 3.290 | 2.661 | −19.1% |
+| Analytic 200k, client ms | 906.2 | 733.4 | 742.8 | 971.8 | 939.0 | 738.1 | −21.4% |
+| Analytic 200k, peak anon + shmem, MiB | 141.6 | 97.1 | 96.2 | 140.6 | 141.1 | 96.6 | −31.5% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Stock PostgreSQL 18.6 Alpine and plain dist on origin `5f25933ce5`, before the stored-column reporting fixes. |
+| Lane A | Foreign cores 0.23 for PostgreSQL then roll, 0.23 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server cgroup user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
+
 ## Heap sizing and copied compression in one pass (cand/a367-14, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
