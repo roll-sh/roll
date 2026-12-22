@@ -336,6 +336,8 @@ fn update_past_vacuum_holes_preserves_other_ctids() {
 
 /// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
 /// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
+/// RETURNING and a later scan see the same version even when its TID
+/// lives only in the estimate.
 #[test]
 fn update_reuses_distinct_heap_slots_after_vacuum() {
     with_max_versions(10, || {
@@ -343,12 +345,14 @@ fn update_reuses_distinct_heap_slots_after_vacuum() {
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         updated_heap(&mut s);
-        run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3);
-            UPDATE t SET v=v+1 WHERE id%5=0;
-            VACUUM t;
-            UPDATE t SET v=v+1 WHERE id IN (4,6,8)");
-        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (4,6,8) ORDER BY id"),
-            ["[Int4(4), Tid(0, 35)]", "[Int4(6), Tid(0, 70)]", "[Int4(8), Tid(0, 105)]"]);
+        let placed = rows(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3) RETURNING id, ctid");
+        assert_eq!(placed, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id"), placed);
+        run(&mut s, "UPDATE t SET v=v+1 WHERE id%5=0;
+            VACUUM t");
+        let reused = rows(&mut s, "UPDATE t SET v=v+1 WHERE id IN (4,6,8) RETURNING id, ctid");
+        assert_eq!(reused, ["[Int4(4), Tid(0, 35)]", "[Int4(6), Tid(0, 70)]", "[Int4(8), Tid(0, 105)]"]);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (4,6,8) ORDER BY id"), reused);
         assert_eq!(rows(&mut s, "SELECT id FROM t WHERE ctid='(0,70)'::tid"), ["[Int4(6)]"]);
         let unique = "SELECT count(*), count(DISTINCT ctid) FROM t";
         assert_eq!(rows(&mut s, unique), ["[Int8(200), Int8(200)]"]);
@@ -386,7 +390,8 @@ fn free_space_map_skips_rolled_back_deletes() {
             if !vacuum_first {
                 run(&mut s, "VACUUM t");
             }
-            run(&mut s, "UPDATE t SET v=v+1 WHERE id IN (350,352,354)");
+            let moved = rows(&mut s, "UPDATE t SET v=v+1 WHERE id IN (350,352,354) RETURNING id, ctid");
+            assert_eq!(moved, ["[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,350,352,354) ORDER BY id"),
                 ["[Int4(1), Tid(0, 1)]", "[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM t"), ["[Int8(480), Int8(480)]"]);
