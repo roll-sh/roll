@@ -458,6 +458,51 @@ fn free_space_map_skips_rolled_back_deletes() {
     });
 }
 
+/// PostgreSQL 18.6 reuses both committed holes even when the first
+/// delete's xid has fallen out of the recent-status cache. The older
+/// rolled-back delete must never make the live first slot available.
+#[test]
+fn vacuum_reuses_slots_past_recent_xids() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE x(i int,v int) WITH (autovacuum_enabled=off);
+            CREATE TABLE y(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO x SELECT i,i FROM generate_series(1,200) i;
+            INSERT INTO y SELECT * FROM x;
+            BEGIN;
+            DELETE FROM x WHERE i=1;
+            DELETE FROM y WHERE i=1;
+            ROLLBACK;
+            BEGIN;
+            DELETE FROM x WHERE i=2;
+            DELETE FROM y WHERE i=2;
+            COMMIT;
+            BEGIN;
+            DELETE FROM x WHERE i=3;
+            DELETE FROM y WHERE i=3;
+            COMMIT");
+        for _ in 0..4095 {
+            run(&mut s, "SELECT pg_current_xact_id()");
+        }
+        let check = |s: &mut Session, table: &str| {
+            run(s, &format!("VACUUM {table}"));
+            assert_eq!(rows(s, &format!("INSERT INTO {table} VALUES(201,42),(202,42) RETURNING ctid")),
+                ["[Tid(0, 2)]", "[Tid(0, 3)]"], "{table}");
+            assert_eq!(rows(s, &format!("SELECT i,ctid FROM {table} WHERE i IN (1,201,202) ORDER BY i")),
+                ["[Int4(1), Tid(0, 1)]", "[Int4(201), Tid(0, 2)]", "[Int4(202), Tid(0, 3)]"]);
+            assert_eq!(rows(s, &format!("SELECT count(*), count(DISTINCT ctid) FROM {table}")), ["[Int8(200), Int8(200)]"]);
+        };
+        check(&mut s, "x");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s, "y");
+    });
+}
+
 /// SET UNLOGGED can rewrite the rows after the ALTER has already drained
 /// its rewrite list, to materialize a default or include a concurrent commit.
 #[test]
