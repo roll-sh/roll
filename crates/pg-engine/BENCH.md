@@ -3470,9 +3470,9 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
-## Estimated heap slots after 4,096 transactions (cand/a367-27, 2026-12-22)
+## Estimated heap slots after 4,096 transactions (cand/a367-27b, 2026-12-22)
 
-| VACUUM, million user instructions | Base | Per-writer lookup | Change | Base | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
+| VACUUM, million user instructions | Base for `3fd1eb02b0` | Per-writer lookup | Change | Base for `a765e553a0` | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 200k rows, no index, one DELETE | 294.780 | 295.886 | +0.38% | 294.778 | 295.510 | +0.25% | 7.3 |
 | 40k rows, unique index, 20k separate transactions | 55.671 | 57.971 | +4.13% | 55.667 | 55.923 | +0.46% | 12.8 |
@@ -3483,6 +3483,20 @@ G (-21.7%).
 | Work | Delete even rows, assign 4,096 more XIDs, count only the VACUUM session thread. Fresh engine per arm, 4 MiB cache, sync off, model limit 10 versions. |
 | Lane A | Foreign cores 2.38 and 3.09 for the first revision, 0.13 and 0.29 for the second. Bulk wall time varied from 35 to 67 ms. No latency claim. |
 | Check | Next insert returned (0,227) on base and (0,2) on both revisions. Counts and distinct CTIDs agreed at 100,001 and 20,001. Key sums were 10,000,000,000 and 400,000,000. |
+
+| pgbench -N, plain dist vs `46fb514619` | Clients | TPS | CPU µs/op | User instructions/op | Instruction change | Foreign cores, base first then reverse |
+|---|---:|---:|---:|---:|---:|---:|
+| `1ee85632ee` | 32 | 20,532 → 21,153 | 179.76 → 177.47 | 142,693 → 143,142 | +0.31% | 1.85, 2.02 |
+| `1ee85632ee` | 8 | 18,233 → 18,422 | 181.83 → 179.81 | 142,044 → 142,359 | +0.22% | 1.85, 2.02 |
+| `53710d48c8` | 32 | 19,528 → 18,800 | 183.57 → 184.59 | 142,754 → 142,850 | +0.07% | 1.91, 1.33 |
+| `53710d48c8` | 8 | 17,617 → 16,518 | 184.71 → 183.78 | 142,045 → 142,092 | +0.03% | 1.91, 1.33 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Each pair compares base → change on lane A. `1ee85632ee` checks history under the mutex on a cache miss. `53710d48c8` first checks the committed interval without locking. |
+| Work | Mean of two orders, fresh scale 5, prepared, four jobs, 2 GiB engine cache, fsync and synchronous commit on. After 16,384 warmup operations and CHECKPOINT, 131,072 measured per run. |
+| TPS order effect | Base first at 32 and 8 clients, `53710d48c8` went from 18,912 to 16,937 and 17,207 to 14,948. Reverse order gave 20,143 to 20,662 and 18,027 to 18,087 in base → change order. |
+| Check | No failures. All runs agreed on the sums and account-weighted sums for 500,000 accounts and 147,456 history rows at the same concurrency. Busy lane, use instructions only. |
 
 ## Load gaps after heap sizing (cand/a367-15, 2026-12-22)
 

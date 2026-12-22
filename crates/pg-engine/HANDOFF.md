@@ -13918,20 +13918,20 @@ work took about 28% of init and 22% of OLTP instruction samples.
 Nothing dropped. Remaining gaps to 18.6 in G instructions are 0.111
 for init and 0.218 for OLTP. Check projection and index key reuse next.
 
-## Estimated heap slots after 4,096 transactions (cand/a367-27, 2026-12-22)
+## Estimated heap slots after 4,096 transactions (cand/a367-27b, 2026-12-22)
 
 Roll back DELETE of slot 1, commit deletes of slots 2 and 3 separately,
-then assign 4,095 more XIDs. After VACUUM, PostgreSQL 18.6 returns
-(0,2) and (0,3) for two inserts. The base returned (0,3) and (0,201).
-The 4,096-entry cache had lost only the first committed delete.
-On a miss, check the existing running and aborted sets inside the range
-where every XID is accounted for. An eight-byte lower bound excludes
-startup gaps and evicted aborts. A lookup certifies a run up to the
-next running or aborted XID. The pruning horizon still applies.
-For 20k separate deletes this cut VACUUM overhead from 4.13% to 0.46%.
-An older slot without positive evidence stays unavailable. Going beyond
-65,536 newer aborts in general needs additional retained outcomes.
-The clean-close format and pg_xact_status are unchanged.
+then assign 4,095 more XIDs. After VACUUM, PostgreSQL 18.6 and roll put
+two inserts at (0,2) and (0,3). Base put them at (0,3) and (0,201).
+Sharing a verified interval across 20k separate deletes cut VACUUM
+overhead from 4.13% to 0.46%. On a cache miss, first check XIDs after
+the highest abort and recovery gap and below the oldest running XID.
+Only XIDs outside that interval need the mutex. With 32 pgbench
+clients, the extra instructions fell from 0.31% to 0.07%. The pruning
+horizon still applies. Gaps and 65,536 newer aborts can hide commits.
+After CHECKPOINT and SIGKILL roll uses (0,201..203) where PostgreSQL
+uses (0,2), (0,3), (0,201). A prepared delete across a clean restart
+also leaves its slot unavailable even if later committed. Both keep live slots safe.
 
 ## Stored column compression and grouping (cand/a367-15, 2026-12-22)
 
