@@ -92,21 +92,38 @@ fn encode(
     old: Option<&[Value]>,
     txn: &mut Txn,
 ) -> Result<(Vec<u8>, Vec<ValueId>)> {
+    let mut bytes = Vec::new();
+    let kept = encode_into(&mut bytes, t, key, row, xid, tid, keep, old, txn)?;
+    Ok((bytes, kept))
+}
+
+fn encode_into(
+    out: &mut Vec<u8>,
+    t: &Table,
+    key: &[u8],
+    row: &[Value],
+    xid: u64,
+    tid: Option<(u32, u16)>,
+    keep: &[(usize, ValueId)],
+    old: Option<&[Value]>,
+    txn: &mut Txn,
+) -> Result<Vec<ValueId>> {
     let mut thr: Option<Vec<Option<usize>>> = None;
-    let mut out = Vec::with_capacity(32 + row.len() * 10);
+    out.clear();
+    out.reserve(32 + row.len() * 10);
     out.push(if tid.is_some() { ROW_HEADER_TID } else { ROW_HEADER });
-    put_varint(&mut out, xid);
+    put_varint(out, xid);
     if let Some((block, off)) = tid {
-        put_varint(&mut out, block as u64);
-        put_varint(&mut out, off as u64);
+        put_varint(out, block as u64);
+        put_varint(out, off as u64);
     }
-    put_varint(&mut out, row.len() as u64);
+    put_varint(out, row.len() as u64);
     let mut kept = Vec::new();
     let mut ext = false;
     let mut scratch = Vec::new();
     for (i, v) in row.iter().enumerate() {
         let at = out.len();
-        encode_value(&mut out, v);
+        encode_value(out, v);
         let len = out.len() - at;
         // (No threshold is below toast_tuple_target's least value.)
         if len < MIN_THRESHOLD
@@ -135,12 +152,12 @@ fn encode(
             }
         };
         out.truncate(at);
-        toast::put_pointer(&mut out, id, len);
+        toast::put_pointer(out, id, len);
     }
     if ext {
         out[0] = if tid.is_some() { ROW_HEADER_TID_EXT } else { ROW_HEADER_EXT };
     }
-    Ok((out, kept))
+    Ok(kept)
 }
 
 /// One row of a sorted heap run, with its stored TID.
@@ -168,6 +185,19 @@ pub fn put_row(t: &Table, key: Vec<u8>, row: &[Value], xid: u64, tid: Option<(u3
 pub fn put_new_row(t: &Table, key: Vec<u8>, row: &[Value], xid: u64, tid: Option<(u32, u16)>, txn: &mut Txn) -> Result<()> {
     let (bytes, _) = encode(t, &key, row, xid, tid, &[], None, txn)?;
     txn.put_fresh(key, bytes)
+}
+
+/// `put_new_row` into a load's sink, which copies the key and encoded
+/// bytes before returning. Don't retain a large TOAST value's buffer.
+pub(super) fn put_buffered_row(
+    t: &Table, key: &[u8], row: &[Value], xid: u64, tid: Option<(u32, u16)>, bytes: &mut Vec<u8>, txn: &mut Txn,
+) -> Result<()> {
+    encode_into(bytes, t, key, row, xid, tid, &[], None, txn)?;
+    txn.put_fresh_parts(key, bytes, &[])?;
+    if bytes.capacity() > 64 << 10 {
+        *bytes = Vec::new();
+    }
+    Ok(())
 }
 
 /// A whole heap replaced under its old keys. Its previous out-of-line

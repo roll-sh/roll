@@ -55,6 +55,9 @@ export BENCH_DATA=${SB_DATA:-$HOME/.cache/scoreboard}
 export SERVER_CPUS=${SERVER_CPUS:-20-23} CLIENT_CPUS=${CLIENT_CPUS:-8-11}
 export PG_PORT=${PG_PORT:-55370} ENGINE_PORT=${ENGINE_PORT:-55371} PG_NAME=${PG_NAME:-sb-pg}
 export PG_NETWORK=host PG_CPU_SHARES=2
+# initdb otherwise trusts loopback before the image's password rule can
+# match. Charge the same SCRAM exchange as roll-engine --password.
+export BENCH_AUTH_HOST=scram-sha-256
 # pgrust (github.com/malisper/pgrust), a third server (SB_PGRUST= empty leaves it out): run.sh's
 # pgrust-start, in a container as PostgreSQL's (same cpuset, CPU weight, slice, network).
 export PGRUST_PORT=${PGRUST_PORT:-55372} PGRUST_NAME=${PGRUST_NAME:-$PG_NAME-pgrust}
@@ -194,6 +197,14 @@ done
 
 # ---- the workloads, both servers up, rounds interleaved
 for t in $SERVERS; do start "$t"; done
+for t in $SERVERS; do
+  # Verify the matched rule on the same TCP route as the benchmark client.
+  auth=$(BENCH_DB=postgres "$RUN" psql "$t" "SELECT system_user") || exit 1
+  if [ "$auth" != "$BENCH_AUTH_HOST:postgres" ]; then
+    echo "$t: expected $BENCH_AUTH_HOST:postgres, got ${auth:-trust}" >&2
+    exit 1
+  fi
+done
 for t in $SERVERS; do "$RUN" bench "$t" --label sb createdb --db bench >>"$LOG" 2>&1; done
 if has tpch; then for t in $SERVERS; do "$RUN" bench "$t" --label sb createdb --db tpch >>"$LOG" 2>&1; done; fi
 if [ "$MODE" = quick ]; then

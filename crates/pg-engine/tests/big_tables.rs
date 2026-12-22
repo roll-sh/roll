@@ -3432,6 +3432,39 @@ fn generated_load_between_small_writes() {
     assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
 }
 
+/// Keep the heap and all four btrees modelled. Alternate short and
+/// external values around the signed key boundary, including a value
+/// bigger than a spill, then fetch the heap rows through the primary key.
+#[test]
+fn fresh_integer_keys_and_toast() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE ik(i smallint PRIMARY KEY, b bigint, d date, k integer, v text);
+        CREATE INDEX ik_b ON ik(b DESC NULLS LAST);
+        CREATE INDEX ik_d ON ik(d);
+        CREATE INDEX ik_k ON ik(k) INCLUDE (i);
+        INSERT INTO ik SELECT g, CASE WHEN g % 17 <> 0 THEN -10000000000::bigint*g END, date '2000-01-01'+g, -g,
+          CASE WHEN g = 2 THEN repeat('w',70000) WHEN g % 1000 = 0 THEN repeat('b',4096) ELSE 'r' || g END
+          FROM generate_series(-6000,5999) g;
+        VACUUM ANALYZE ik;");
+    // PostgreSQL 18.6 packs the ascending smallint and date keys alike.
+    assert_eq!(rows(&mut s, "SELECT relpages FROM pg_class WHERE relname IN ('ik_pkey', 'ik_d')"),
+               ["[Int4(35)]", "[Int4(35)]"]);
+    drop(s);
+    eng.shutdown();
+    drop(eng);
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "SET enable_seqscan = off;
+        SET enable_bitmapscan = off");
+    assert_eq!(rows(&mut s, "SELECT i, length(v) FROM ik WHERE i BETWEEN -1 AND 3 ORDER BY i"), [
+        "[Int2(-1), Int4(3)]", "[Int2(0), Int4(4096)]", "[Int2(1), Int4(2)]",
+        "[Int2(2), Int4(70000)]", "[Int2(3), Int4(2)]",
+    ]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM ik WHERE b IS NULL"), ["[Int8(705)]"]);
+}
+
 /// NULLs skip locking but still need distinct entries. Vary the length and
 /// direction of the second unique key, with a nonunique index between them.
 #[test]

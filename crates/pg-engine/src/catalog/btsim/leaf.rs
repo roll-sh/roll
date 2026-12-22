@@ -79,6 +79,9 @@ const HEAD: usize = 3;
 pub(super) struct Leaf {
     buf: Vec<u8>,
     at: Vec<u32>,
+    /// On a small packed page receiving out-of-order inserts, the top half of each
+    /// offset holds two bytes of the first attribute following this prefix.
+    prefix: Option<[u8; 7]>,
     /// Bytes of `buf` no item holds.
     garbage: usize,
     /// Items not LP_DEAD: a page of none is passed whole by a scan's marking
@@ -116,7 +119,7 @@ impl Leaf {
             buf.extend_from_slice(it.tids.0);
             buf.extend_from_slice(it.key.as_bytes());
         }
-        *self = Leaf { buf, at: Vec::new(), garbage: 0, live: self.live, stride: n as u32 };
+        *self = Leaf { buf, live: self.live, stride: n as u32, ..Leaf::default() };
     }
 
     /// A split can copy a plain page's items as one span.
@@ -156,8 +159,42 @@ impl Leaf {
         self.live as usize
     }
 
+    fn offset(&self, i: usize) -> usize {
+        let slot = self.at[i];
+        if self.prefix.is_some() { slot as u16 as usize } else { slot as usize }
+    }
+
+    /// Monotone in the first attribute. Values outside the prefix saturate at
+    /// the ends. Even there a tie always compares the full key and TID.
+    fn abbrev(prefix: &[u8; 7], key: &[u8]) -> u32 {
+        use std::cmp::Ordering::*;
+        match key[..key.len().min(prefix.len())].cmp(prefix) {
+            Less => 0,
+            Greater => 0xffff0000,
+            Equal => {
+                let hi = key.get(7).copied().unwrap_or(0);
+                let lo = key.get(8).copied().unwrap_or(0);
+                u32::from_be_bytes([hi, lo, 0, 0])
+            }
+        }
+    }
+
+    fn slot(&mut self, offset: usize, k: &[u8]) -> u32 {
+        if let Some(prefix) = self.prefix {
+            if self.buf.len() <= u16::MAX as usize {
+                return Self::abbrev(&prefix, KeyBytes::of(k).key_bytes(1)) | offset as u32;
+            }
+            // Even a legal page can need the whole u32 for its offsets.
+            for a in &mut self.at {
+                *a &= 0xffff;
+            }
+            self.prefix = None;
+        }
+        offset as u32
+    }
+
     fn span(&self, i: usize) -> (usize, usize) {
-        let a = self.at[i] as usize;
+        let a = self.offset(i);
         let n = u16::from_le_bytes([self.buf[a + 1], self.buf[a + 2]]) as usize;
         let k = a + HEAD + 6 * n;
         (a, k + KeyBytes::len_of(&self.buf[k..]))
@@ -168,7 +205,10 @@ impl Leaf {
             let b = &self.buf[i * self.stride as usize..(i + 1) * self.stride as usize];
             return ItemRef { key: KeyBytes::of(&b[6..]), tids: Tids(&b[..6]), dead: false };
         }
-        let a = self.at[i] as usize;
+        self.packed(self.offset(i))
+    }
+
+    fn packed(&self, a: usize) -> ItemRef<'_> {
         let b = &self.buf[a..];
         let n = u16::from_le_bytes([b[1], b[2]]) as usize;
         let k = &b[HEAD + 6 * n..];
@@ -186,7 +226,7 @@ impl Leaf {
             let b = &self.buf[i * self.stride as usize + 6..(i + 1) * self.stride as usize];
             return KeyBytes::of(b).key_bytes(nkey);
         }
-        let a = self.at[i] as usize;
+        let a = self.offset(i);
         let n = u16::from_le_bytes([self.buf[a + 1], self.buf[a + 2]]) as usize;
         // (The encoding's header gives where its key attributes end: its length isn't needed.)
         KeyBytes::of(&self.buf[a + HEAD + 6 * n..]).key_bytes(nkey)
@@ -194,7 +234,7 @@ impl Leaf {
 
     /// Whether item `i` is LP_DEAD.
     pub fn is_dead(&self, i: usize) -> bool {
-        self.stride == 0 && self.buf[self.at[i] as usize] & 1 != 0
+        self.stride == 0 && self.buf[self.offset(i)] & 1 != 0
     }
 
     /// Item `i`'s heap TIDs.
@@ -203,9 +243,27 @@ impl Leaf {
             let s = i * self.stride as usize;
             return Tids(&self.buf[s..s + 6]);
         }
-        let a = self.at[i] as usize;
+        let a = self.offset(i);
         let n = u16::from_le_bytes([self.buf[a + 1], self.buf[a + 2]]) as usize;
         Tids(&self.buf[a + HEAD..a + HEAD + 6 * n])
+    }
+
+    /// Search the offsets alone until an abbreviation ties. No need to
+    /// fetch the item or follow its posting list on the other comparisons.
+    pub fn insert_pos(&self, key: &KeyBytes, tid: Tid, nkey: usize) -> usize {
+        let k = key.key_bytes(nkey);
+        if let Some(prefix) = &self.prefix && nkey != 0 {
+            let code = Self::abbrev(prefix, key.key_bytes(1));
+            return self.at.partition_point(|&slot| {
+                let other = slot & 0xffff0000;
+                if other != code {
+                    return other < code;
+                }
+                let it = self.packed(slot as u16 as usize);
+                it.key.key_bytes(nkey).cmp(k).then_with(|| it.tids.first().cmp(&tid)).is_lt()
+            });
+        }
+        self.partition_point_keys(nkey, |ik, i| ik.cmp(k).then_with(|| self.tids(i).first().cmp(&tid)).is_lt())
     }
 
     /// The first item for which `f` of its key attributes' encodings and its index is false.
@@ -232,7 +290,7 @@ impl Leaf {
 
     pub fn set_dead(&mut self, i: usize) {
         self.unplain();
-        let a = self.at[i] as usize;
+        let a = self.offset(i);
         if self.buf[a] & 1 == 0 {
             self.live -= 1;
         }
@@ -266,7 +324,7 @@ impl Leaf {
         }
         self.buf.extend_from_slice(k);
         self.live += !dead as u32;
-        a as u32
+        self.slot(a, k)
     }
 
     /// Append an item given by its parts (`k`: a well-formed key encoding).
@@ -278,7 +336,7 @@ impl Leaf {
     /// An empty page laid out item by item, with room for `bytes` of items and `n` items: a
     /// pass that lays a page out anew (deduplication, a split) appends to it, then `plain`.
     pub fn with_capacity(bytes: usize, n: usize) -> Leaf {
-        Leaf { buf: Vec::with_capacity(bytes), at: Vec::with_capacity(n), garbage: 0, live: 0, stride: 0 }
+        Leaf { buf: Vec::with_capacity(bytes), at: Vec::with_capacity(n), ..Leaf::default() }
     }
 
     /// The bytes its items take laid out item by item (`with_capacity` for a copy).
@@ -306,7 +364,8 @@ impl Leaf {
         self.buf.extend_from_slice(tids);
         self.buf.extend_from_slice(k);
         self.live += !dead as u32;
-        self.at.push(a as u32);
+        let slot = self.slot(a, k);
+        self.at.push(slot);
     }
 
     pub fn insert(&mut self, i: usize, it: &Item) {
@@ -315,6 +374,18 @@ impl Leaf {
         }
         let a = self.encode(it.dead, &it.tids, it.key.as_bytes());
         self.at.insert(i, a);
+        // Nine-byte attributes (a tag and an ordered word, e.g. integers)
+        // often differ only at the end within a leaf. Leave builds and
+        // right-edge appends alone.
+        if self.prefix.is_none() && i + 1 < self.at.len() && self.buf.len() <= u16::MAX as usize
+            && let Some((&prefix, [_, _])) = it.key.key_bytes(1).split_first_chunk::<7>()
+        {
+            for j in 0..self.at.len() {
+                let code = Self::abbrev(&prefix, self.key_bytes(j, 1));
+                self.at[j] |= code;
+            }
+            self.prefix = Some(prefix);
+        }
     }
 
     pub fn push(&mut self, it: &Item) {
@@ -354,9 +425,7 @@ impl Leaf {
         *self = Leaf {
             buf: Vec::with_capacity(bytes),
             at: Vec::with_capacity(items.len()),
-            garbage: 0,
-            live: 0,
-            stride: 0,
+            ..Leaf::default()
         };
         for it in items {
             self.push(it);
@@ -394,7 +463,7 @@ impl Leaf {
             }
             buf.extend_from_slice(it.key.as_bytes());
         }
-        *self = Leaf { buf, at, garbage: 0, live, stride: 0 };
+        *self = Leaf { buf, at, live, ..Leaf::default() };
         self.plain();
         (removed, left, used)
     }
@@ -411,6 +480,7 @@ impl Leaf {
             buf.extend_from_slice(&self.buf[a..b]);
         }
         self.buf = buf;
+        self.prefix = None;
         self.garbage = 0;
     }
 
@@ -427,6 +497,43 @@ mod tests {
 
     fn show(key: &[u8], tids: Vec<Tid>, dead: bool) -> String {
         format!("{key:?} {tids:?} {dead}")
+    }
+
+    /// Compare each out-of-order insertion to a full search. Exercise ties in
+    /// the first attribute, both ends of a prefix, mixed lengths, posting
+    /// lists and a buffer that grows beyond a 16-bit offset.
+    #[test]
+    fn insertion_order_matches_full_keys() {
+        let mut leaf = Leaf::default();
+        let mut items: Vec<Item> = Vec::new();
+        for n in 0..800u32 {
+            let v = (n * 7919 % 31) as i64 - 15;
+            let mut first = Vec::new();
+            match n % 17 {
+                2 => first.push(0),
+                3 => first.push(255),
+                4 => first.extend_from_slice(&[32, 128, 0, 0, 0, 0, 0, 1]),
+                5 => crate::storage::keys::put_int_key(&mut first, i64::MAX),
+                6 => crate::storage::keys::put_int_key(&mut first, i64::MIN),
+                _ => crate::storage::keys::put_int_key(&mut first, v),
+            }
+            let key = Key::new(&[first, vec![(n % 3) as u8; 100]], &[16, 120]);
+            let tid = (n * 877 % 809, 1);
+            let want = items.partition_point(|it| {
+                it.key.cmp_keys(&key, 2).then_with(|| it.tids[0].cmp(&tid)).is_lt()
+            });
+            assert_eq!(leaf.insert_pos(&key, tid, 2), want, "entry {n}");
+            let it = Item::posting(key, vec![tid, (tid.0, 2)]);
+            leaf.insert(want, &it);
+            items.insert(want, it);
+            if n == 200 {
+                leaf.compact();
+            }
+        }
+        for (it, expected) in leaf.iter().zip(items) {
+            assert_eq!(it.key.as_bytes(), expected.key.as_bytes());
+            assert_eq!(it.tids.first(), expected.tids[0]);
+        }
     }
 
     /// A packed page reads back as the items put in it, through inserts, LP_DEAD marks,

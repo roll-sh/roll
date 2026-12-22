@@ -14,8 +14,6 @@ pub mod discard;
 mod dirlock;
 pub mod durable;
 pub mod fileio;
-mod group;
-pub(crate) use group::{CommitDelay, Writer};
 mod hot;
 pub mod keys;
 pub mod point;
@@ -968,9 +966,7 @@ pub struct Store {
     /// Every commit up to this one is fsynced.
     durable: Padded<AtomicU64>,
     /// Held by the commit fsyncing the WAL for every commit appended so far.
-    /// The leader leaves the measured time of its fdatasync for the next one.
-    sync_lock: Padded<Mutex<std::time::Duration>>,
-    writers: Arc<()>,
+    sync_lock: Padded<Mutex<()>>,
     /// Commits waiting for another's fsync sleep here (`wait_durable`), woken when
     /// `durable` advances (`made_durable`): they used to queue on `sync_lock`, spinning.
     durable_wait: Padded<(Mutex<()>, parking_lot::Condvar)>,
@@ -1009,8 +1005,11 @@ pub struct Store {
     closed: AtomicBool,
     /// A sync failure also forbids the manifest writes a normal close still makes.
     fenced: AtomicBool,
+    pub(crate) on_fence: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     fail_manifest_sync: AtomicUsize,
+    #[cfg(test)]
+    fail_wal_dir_sync: AtomicBool,
     /// Small ranges scanned whole again and again, kept as version chains (`hot`).
     hot: hot::Hot,
     /// Ranges scans found holding no live row (`dead`).
@@ -1310,8 +1309,7 @@ impl Store {
             visible: Padded(AtomicU64::new(last_ts)),
             assigned: Padded(AtomicU64::new(last_ts)),
             durable: Padded(AtomicU64::new(last_ts)),
-            sync_lock: Padded(Mutex::new(std::time::Duration::ZERO)),
-            writers: Arc::default(),
+            sync_lock: Padded(Mutex::new(())),
             durable_wait: Padded((Mutex::new(()), parking_lot::Condvar::new())),
             next_id: AtomicU64::new(next_id),
             snapshots: Padded(Mutex::new(BTreeMap::new())),
@@ -1331,8 +1329,11 @@ impl Store {
             rewriting: parking_lot::RwLock::new(()),
             closed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
+            on_fence: Default::default(),
             #[cfg(test)]
             fail_manifest_sync: AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_wal_dir_sync: AtomicBool::new(false),
             hot: hot::Hot::default(),
             dead: Arc::default(),
             discard: Default::default(),
@@ -2155,10 +2156,18 @@ impl Store {
     /// The outcome of a failed sync is known only after recovery. Stop writers
     /// and wake group followers before releasing the lock protecting the sync.
     fn fence(&self) {
-        self.fenced.store(true, Ordering::Release);
+        let first = !self.fenced.swap(true, Ordering::AcqRel);
         self.closing.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);
         self.wake_durable();
+        if first && let Some(stop) = self.on_fence.get() {
+            stop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_sync(&self) {
+        self.commit.lock().wal.handle().fail_next_sync_data.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn fenced(&self) -> bool {
@@ -2166,8 +2175,7 @@ impl Store {
     }
 
     fn closed_error(&self) -> crate::error::Error {
-        let error = internal("database is closed");
-        if self.fenced() { error.fatal() } else { error }
+        if self.fenced() { crate::error::Error::crash_shutdown() } else { internal("database is closed") }
     }
 
     /// A failed WAL sync closes the store. A later sync can succeed after EIO even
@@ -2205,15 +2213,11 @@ impl Store {
     /// Wait until commit `ts` is fsynced (and so visible), fsyncing the WAL for every commit
     /// appended so far when no other commit is doing it.
     fn wait_durable(&self, ts: u64) -> Result<()> {
-        self.wait_group(ts, CommitDelay::OFF)
-    }
-
-    fn wait_group(&self, ts: u64, delay: CommitDelay) -> Result<()> {
         while self.durable.load(Ordering::Acquire) < ts {
             self.check_wal_open(ts)?;
             // Another commit is fsyncing: sleep until it is done (it may cover this one),
             // then sync if it didn't.
-            let Some(mut _g) = self.sync_lock.try_lock() else {
+            let Some(_g) = self.sync_lock.try_lock() else {
                 let mut w = self.durable_wait.0.0.lock();
                 while self.durable.load(Ordering::Acquire) < ts && self.sync_lock.is_locked()
                     && !self.closed.load(Ordering::Acquire)
@@ -2235,10 +2239,6 @@ impl Store {
                 if self.closed.load(Ordering::Acquire) {
                     continue;
                 }
-                self.gather_for_sync(&mut c, delay, *_g);
-                if self.closed.load(Ordering::Acquire) {
-                    continue;
-                }
                 c.wal.flush().map(|_| (c.wal.handle(), self.assigned.load(Ordering::Acquire)))
             };
             let (file, upto) = match written {
@@ -2248,14 +2248,12 @@ impl Store {
                     return Err(e.fatal());
                 }
             };
-            let started = std::time::Instant::now();
             if let Err(e) = file.sync_data() {
                 // The commits are in the memtable already and can't be taken back: the
                 // store stops (Postgres PANICs on a failed WAL fsync).
                 self.fence();
                 return Err(crate::error::Error::from(e).fatal());
             }
-            *_g = started.elapsed();
             self.durable.fetch_max(upto, Ordering::AcqRel);
             self.visible.fetch_max(upto, Ordering::AcqRel);
             // (Woken once the fsync is over: a commit appended after `upto` syncs next.)
@@ -2295,25 +2293,12 @@ impl Store {
     /// commit lock through their own fsync, so they took turns at the disk's latency.
     pub fn commit_grouped(
         self: &Arc<Self>,
-        writes: Vec<(Vec<u8>, Option<Bytes>)>,
-        check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
-        appended: impl FnOnce(u64),
-        after: impl FnOnce(u64),
-    ) -> Result<u64> {
-        self.commit_in_group(self.writer(), CommitDelay::Auto, writes, check, appended, after)
-    }
-
-    pub(crate) fn commit_in_group(
-        self: &Arc<Self>,
-        writer: Option<Writer>,
-        delay: CommitDelay,
         mut writes: Vec<(Vec<u8>, Option<Bytes>)>,
         check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
         appended: impl FnOnce(u64),
         after: impl FnOnce(u64),
     ) -> Result<u64> {
         if !self.opts.sync || self.ingests(&writes) {
-            drop(writer);
             return self.commit_with(writes, check, after);
         }
         let rotate;
@@ -2385,10 +2370,9 @@ impl Store {
                 }
             }
             appended(ts);
-            drop(writer);
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
         }
-        self.wait_group(ts, delay)?;
+        self.wait_durable(ts).map_err(|e| e.uncertain(ts))?;
         after(ts);
         if let Some(m) = &rotate {
             self.rotate_full(m);
@@ -2442,9 +2426,9 @@ impl Store {
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
         }
         if self.durable.load(Ordering::Acquire) < before {
-            self.wait_durable(before)?;
+            self.wait_durable(before).map_err(|e| e.uncertain(ts))?;
         }
-        self.check_wal_open(ts)?;
+        self.check_wal_open(ts).map_err(|e| e.uncertain(ts))?;
         self.visible.fetch_max(ts, Ordering::AcqRel);
         self.wal_writer_delay.store(wal_writer_delay_ms.max(1), Ordering::Relaxed);
         self.wal_writer();
@@ -2539,7 +2523,7 @@ impl Store {
                     && let Err(e) = c.wal.sync()
                 {
                     self.fence();
-                    return Err(e.fatal());
+                    return Err(e.fatal().uncertain(ts));
                 }
                 self.assigned.store(ts, Ordering::Release);
                 ranged = self.note_rdels(writes.iter().map(|(k, v)| (k.as_slice(), v.as_deref())), ts);
@@ -2784,7 +2768,7 @@ impl Store {
             match write_manifest(self, &next) {
                 Ok(()) => {}
                 Err(u) if u.old => return fail(&files, u.error),
-                Err(u) => return Err(u.error),
+                Err(u) => return Err(u.error.uncertain(ts)),
             }
             *m = next;
             // (Handed out before its versions can be read: `last_assigned_ts`.)
@@ -3027,7 +3011,26 @@ impl Store {
     /// `rotate` under the commit lock.
     fn rotate_locked(&self, c: &mut CommitState) -> Result<()> {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let new_wal = WalWriter::create(&self.dir, seq, self.opts.sync)?;
+        // This sync also covers directory entries belonging to an SST or
+        // MANIFEST. After an EIO a later sync can falsely report success.
+        // Serialize with publication and distinguish an open error (retryable).
+        let new_wal = WalWriter::create_with(&self.dir, seq, self.opts.sync, || {
+            let _manifest = self.manifest.lock();
+            if self.fenced() {
+                return Err(self.closed_error());
+            }
+            let sync = || {
+                #[cfg(test)]
+                if self.fail_wal_dir_sync.swap(false, Ordering::Relaxed) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                durable::sync_dir(&self.dir)
+            };
+            sync().map_err(|e| {
+                self.fence();
+                crate::error::Error::from(e).fatal()
+            })
+        })?;
         fileio::wal_added();
         // The memtable frozen here holds only durable commits (group commits waiting for an
         // fsync of the old file get it now).
@@ -7720,13 +7723,15 @@ mod tests {
 
     #[test]
     fn failed_manifest_sync_fences_ingest_until_recovery() {
-        for step in [3, 1, 2] {
+        for (step, lost) in [(3, false), (3, true), (1, false), (2, false)] {
             let dir = tempfile::tempdir().unwrap();
             let open = || Store::open(dir.path(), StoreOptions {
                 sync: true, background: false, memtable_bytes: 4096, ..Default::default()
             }).unwrap();
             let s = open();
             let prefix = put(&s, "prefix", Some("ok"));
+            let path = dir.path().join("MANIFEST");
+            let previous = std::fs::read(&path).ok();
             // Sync the SST directory, then MANIFEST.tmp, then the directory after rename.
             s.fail_manifest_sync.store(step, Ordering::Relaxed);
             let ingest = vec![(b"bulk".to_vec(), Some(Bytes::from(vec![7; 2048])))];
@@ -7744,12 +7749,19 @@ mod tests {
             assert!(write_manifest(&s, &s.manifest.lock()).is_err());
             s.close().unwrap();
 
-            // The rename survives this reopen. Recovery alone can decide the ingest's outcome.
+            // Either directory image can survive a power loss after rename.
+            if lost {
+                match previous {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
+                }
+            }
+            let recovered = step == 3 && !lost;
             let s = open();
             let ts = s.visible_ts();
-            assert_eq!(ts, prefix + u64::from(step == 3));
+            assert_eq!(ts, prefix + u64::from(recovered));
             assert_eq!(s.get(b"prefix", ts).unwrap().as_deref(), Some(&b"ok"[..]));
-            assert_eq!(s.get(b"bulk", ts).unwrap().is_some(), step == 3);
+            assert_eq!(s.get(b"bulk", ts).unwrap().is_some(), recovered);
             assert!(s.get(b"later", ts).unwrap().is_none());
             assert!(put(&s, "next", Some("ok")) > ts);
         }
@@ -7834,6 +7846,24 @@ mod tests {
         s.close().unwrap();
         assert_eq!(s.durable_ts(), prefix);
         assert_eq!(s.visible_ts(), prefix);
+    }
+
+    #[test]
+    fn failed_wal_directory_sync_stops_manifest_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, ..Default::default() }).unwrap();
+        let prefix = put(&s, "prefix", Some("ok"));
+        s.fail_wal_dir_sync.store(true, Ordering::Relaxed);
+        let err = s.rotate().unwrap_err();
+        assert_eq!(err.code, crate::error::code::IO_ERROR);
+        assert_eq!(err.severity, crate::error::Severity::Fatal);
+        assert!(write_manifest(&s, &s.manifest.lock()).is_err());
+        assert!(s.commit(vec![(b"later".to_vec(), None)], |_| Ok(())).is_err());
+        s.close().unwrap();
+        drop(s);
+        let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        assert_eq!(s.visible_ts(), prefix);
+        assert_eq!(s.get(b"prefix", prefix).unwrap().as_deref(), Some(&b"ok"[..]));
     }
 
     #[test]

@@ -3495,6 +3495,155 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
+
+| Quick scoreboard with SCRAM, fresh clusters, DDL then connect | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| DDL start / peak / after CHECKPOINT, MiB | 95.06 / 101.59 / 97.81 | 12.48 / 34.73 / 34.44 | 14.16 / 34.88 / 34.46 | 95.06 / 100.07 / 97.80 |
+| 50 connects with SELECT 1, ms each | 16.339 | 5.522 | 5.960 | 17.022 |
+| Whole connect phase, s | 6.873 | 4.221 | 4.267 | 6.913 |
+| Server CPU, s | 2.569 | 0.340 | 0.340 | 2.556 |
+| Peak anon + shmem, MiB | 247.48 | 68.04 | 68.13 | 246.67 |
+
+| Fresh 100-table DDL, plain dist | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|
+| Peak anon + shmem, MiB | 35.215 | 30.102 | 29.816 | 34.570 | −14.1% |
+| After CHECKPOINT, MiB | 34.83 | 29.70 | 29.41 | 34.36 | −14.6% |
+| Parse and template cache estimates, MiB | 6.58 | 1.16 | 1.16 | 6.58 | −82.4% |
+| User instructions, millions | 789.87 | 783.75 | 783.44 | 788.67 | −0.72% |
+| User cycles, millions | 652.45 | 638.12 | 621.58 | 638.10 | −2.39% |
+| Server CPU, ms | 243 | 219 | 261 | 260 | −4.6% |
+| Whole phase, ms | 786 | 807 | 848 | 804 | +4.1% |
+
+| Warm quick history, DDL, MiB | Before | Peak | After CHECKPOINT | Next idle baseline |
+|---|---:|---:|---:|---:|
+| 18.6 before base | 288.41 | 291.71 | 288.55 | 288.6 |
+| Base | 319.27 | 331.38 | 330.45 | 330.6 |
+| Candidate | 325.86 | 330.21 | 328.23 | 328.2 |
+| 18.6 after candidate | 288.34 | 292.37 | 288.48 | 288.5 |
+
+| DDL attribution before the admission change | Before | After |
+|---|---:|---:|
+| Diagnostic replay after analytic, TPC-H and bulk, block cache bytes | 93,581,696 | 93,581,696 |
+| Same replay, bench / tpch size models, bytes | 18,301,756 / 43,414,854 | 18,301,756 / 43,414,854 |
+| Same replay, bench memtables, bytes | 18,983 | 2,268,083 |
+
+| Conditions | Reading |
+|---|---|
+| Connection pair | Plain dist `08dab077cd` with the harness fix, lane A 0.40 and 0.38 foreign cores. Both servers used SCRAM over TCP. Whole phase includes 100 warmed sessions, ten databases, settling and CHECKPOINT. |
+| DDL pair | Plain dist `08dab077cd` and `a640dad36f`, 0.55 and 0.69 foreign cores. Server cgroup through CHECKPOINT, 500 ms peak samples. The parse and template caches recorded 1,711 and 25 hits in each arm. |
+| Timing control | Three DDL rounds per server in each order, 0.58 and 0.81 foreign cores. Client command mean 337.2 → 339.9 ms, Docker CHECKPOINT command 451.1 → 459.9 ms. Total 788.3 → 799.8 ms, mixed by order. |
+| History | One quick round each through pgbench, OLTP, analytic, TPC-H and bulk before DDL. Lane A 0.86 and 0.89 foreign cores. Prior timed workloads did different amounts of work. During candidate DDL, resident no-huge-page mappings fell 4.09 MiB. Warm connect 6.061 ms on candidate and 17.385 ms on 18.6. |
+| Probe | Shorter replay with temporary counters in a verify build, 0.59 foreign cores. Before TPC-H the block cache held 19,606,384 bytes and the tpch database had no models. |
+| Settings | Tuned 18.6 Alpine and roll with 2 GiB caches, 8 GiB container limit, synchronous commit and fsync. DDL creates 100 tables and indexes, alters them, runs ten catalog queries three times and drops the tables. |
+
+## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| TPS | 42,845 | 38,563 | 38,984 | 38,626 | 38,508 | +0.70% |
+| User instructions/op | 72,786 | 68,271 | 68,016 | 68,077 | 68,337 | −0.38% |
+| User cycles/op | 143,400 | 164,370 | 162,537 | 162,295 | 165,735 | −1.60% |
+| CPU µs/op | 68.81 | 78.47 | 77.07 | 78.22 | 77.96 | −0.73% |
+| Peak anon + shmem MiB | 135.95 | 110.8 | 108.1 | 108.3 | 109.2 | −1.64% |
+| Written bytes/op | 8,424 | 4,489 | 4,521 | 4,484 | 4,539 | −0.25% |
+| LLC load misses/op | | 58.85 | 48.89 | 48.03 | 53.23 | −13.52% |
+| Cache misses/op | | 128.25 | 108.34 | 107.95 | 125.34 | −14.71% |
+| Context switches/op | | 3.562 | 3.501 | 3.540 | 3.491 | −0.18% |
+| CPU migrations/op | | 0.951 | 0.948 | 0.991 | 0.988 | −0.01% |
+| p99 µs | | 417 | 403 | 414 | 414 | −1.68% |
+
+| Conditions | Reading |
+|---|---|
+| Lane A | `55ec956250` and `2111456cf0`, 0.08 and 0.05 foreign cores. PostgreSQL 18.6 Alpine means from the earlier pair against `1b80233e9c`, 0.07 and 0.10 foreign cores. |
+| Work | Fresh 100k account load, then five seconds of prepared autocommit inserts into events with an identity primary key and account index. Eight clients, no preceding TPC-B. Client TPS excludes CHECKPOINT. Server cgroup counters include it. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, fsync and synchronous_commit on. PostgreSQL max_connections 300, max_wal_size 8 GiB, maintenance_work_mem 256 MiB. |
+| Validation | Zero client errors. Row count, distinct IDs and non-null timestamps matched each run's completed operations. |
+
+| Separate cycle profiles, DWARF stacks, period 4,000,003 | PostgreSQL 18.6 | Plain dist `1b80233e9c` |
+|---|---:|---:|
+| Lane A foreign cores | 0.15 | 0.15 |
+| User cycle samples | 7,345 | 7,898 |
+| LLC load misses/op | 33.96 | 96.78 |
+| Cache misses/op | 103.75 | 221.47 |
+| Context switches/op | 2.96 | 3.61 |
+| CPU migrations/op | 0.79 | 0.94 |
+| Insert including indexes, ExecInsert / InsertNode::next | 26.59% | 38.25% |
+| CommitTransaction / TxnState::commit_in | 15.70% | 21.23% |
+
+| Second cycle profile, same method | Base `55ec956250` | Candidate `2111456cf0` |
+|---|---:|---:|
+| Lane A foreign cores | 0.11 | 0.11 |
+| Samples | 7,980 | 7,943 |
+| User cycles/op | 167,839 | 164,822 |
+| LLC load misses/op | 58.83 | 50.23 |
+| Cache misses/op | 134.18 | 116.00 |
+| Btree::insert including insert_pos | 7.06% | 6.94% |
+| insert_pos | 2.07% | 0.86% |
+| index_entries_checked | 11.24% | 10.76% |
+| commit_grouped including Memtable::insert | 14.45% | 14.45% |
+| Memtable::insert | 8.18% | 8.38% |
+
+## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 1.091 | 1.091 | 1.092 | 1.091 | 0.0% |
+| pgbench init s1, G cycles | 0.541 | 0.428 | 0.437 | 0.464 | 0.437 | +4.1% |
+| pgbench init s1, client ms | 206.9 | 154.5 | 163.6 | 165.8 | 163.0 | +3.7% |
+| pgbench init s1, peak anon + shmem MiB | 112.5 | 48.8 | 49.1 | 48.8 | 49.9 | −0.7% |
+| OLTP 100k, G instructions | 2.049 | 2.207 | 2.150 | 2.150 | 2.207 | −2.6% |
+| OLTP 100k, G cycles | 0.961 | 1.009 | 0.938 | 0.925 | 0.939 | −4.4% |
+| OLTP 100k, client ms | 314.0 | 322.8 | 288.2 | 308.5 | 307.8 | −5.4% |
+| OLTP 100k, peak anon + shmem MiB | 115.9 | 63.7 | 65.8 | 61.9 | 65.2 | −0.9% |
+| Analytic 200k, G instructions | 6.399 | 6.393 | 6.334 | 6.333 | 6.391 | −0.9% |
+| Analytic 200k, G cycles | 3.290 | 2.749 | 2.728 | 2.615 | 2.716 | −2.3% |
+| Analytic 200k, client ms | 939.0 | 728.1 | 744.5 | 707.2 | 745.8 | −1.5% |
+| Analytic 200k, peak anon + shmem MiB | 141.1 | 94.4 | 95.3 | 92.0 | 93.8 | −0.4% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Plain dist on `e59df1ff0b` and `72c4708fd8`. Same-day PostgreSQL 18.6 Alpine means from a367-15. |
+| Lane A | Foreign cores 0.23 both reference orders, 0.33 for base then candidate, 0.36 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched PostgreSQL in both orders. |
+
+| Isolated pgbench init, plain dist | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|
+| G instructions | 1.088 | 1.089 | 1.088 | 1.088 | +0.04% |
+| G cycles | 0.446 | 0.439 | 0.442 | 0.441 | −0.69% |
+| Client ms | 184.3 | 173.6 | 184.4 | 182.6 | −2.43% |
+| Foreign cores, five fresh databases per arm per order | 0.24 | 0.24 | 0.25 | 0.25 | |
+
+| Merged PGO | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | vs base | vs PostgreSQL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 0.992 | 0.992 | 1.001 | 0.991 | +0.5% | −5.5% |
+| pgbench init s1, G cycles | 0.541 | 0.420 | 0.403 | 0.393 | 0.386 | −1.2% | −26.3% |
+| pgbench init s1, client ms | 206.9 | 176.4 | 177.8 | 168.7 | 172.0 | −0.5% | −16.3% |
+| pgbench init s1, peak anon + shmem MiB | 112.5 | 48.9 | 49.3 | 48.8 | 48.7 | +0.5% | −56.4% |
+| OLTP 100k, G instructions | 2.049 | 1.848 | 1.802 | 1.802 | 1.847 | −2.5% | −12.0% |
+| OLTP 100k, G cycles | 0.961 | 0.806 | 0.776 | 0.755 | 0.777 | −3.3% | −20.3% |
+| OLTP 100k, client ms | 314.0 | 286.8 | 255.8 | 245.0 | 255.3 | −7.6% | −20.2% |
+| OLTP 100k, peak anon + shmem MiB | 115.9 | 64.2 | 65.3 | 62.8 | 65.6 | −1.3% | −44.7% |
+| Analytic 200k, G instructions | 6.399 | 5.550 | 5.504 | 5.504 | 5.550 | −0.8% | −14.0% |
+| Analytic 200k, G cycles | 3.290 | 2.370 | 2.297 | 2.266 | 2.300 | −2.3% | −30.7% |
+| Analytic 200k, client ms | 939.0 | 665.6 | 656.5 | 615.8 | 634.0 | −2.1% | −32.3% |
+| Analytic 200k, peak anon + shmem MiB | 141.1 | 96.2 | 97.5 | 95.3 | 96.4 | +0.1% | −31.7% |
+
+| Conditions | Reading |
+|---|---|
+| Shipped build | `e59df1ff0b` and `72c4708fd8`, one training each, identical merged profile `b2e2c8da729e`. 9 of 300 functions differ, 1.44% of the counts. |
+| Lane A | Five fresh databases per arm in each order, 0.26 and 0.16 foreign cores. Memory from the first database per arm only, to match the fresh PostgreSQL clusters. |
+| Reference | Same PostgreSQL pair and settings as plain dist. Four ordered digests and 19 relation counts matched all 20 runs. |
+| Init variation | 5 of 10 candidate runs and 4 of 10 base runs used 1.018–1.022 G instructions. The others used 0.972–0.975 G. Median client time 167.2 → 175.5 ms. |
+
+| First database per arm, merged PGO candidate | G instructions | G cycles | Client ms |
+|---|---:|---:|---:|
+| pgbench init s1 | 0.973 | 0.403 | 166.5 |
+| OLTP 100k | 1.802 | 0.754 | 272.8 |
+| Analytic 200k | 5.509 | 2.291 | 642.2 |
+
 ## Reusing fresh unique index keys (cand/a367-18, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |

@@ -24,8 +24,6 @@ pub struct WalWriter {
     /// Records appended and not written to the file yet (`flush`): group commits' wait for
     /// the fsync that covers them, which writes them all with one write.
     buf: Vec<u8>,
-    /// Synchronous commits still in the buffer. An async append writes it out.
-    group: usize,
     /// Where `buf` goes in the file.
     written: u64,
     /// The file is zero-filled up to here, ahead of the records (0: not at all).
@@ -47,9 +45,18 @@ impl WalWriter {
     /// commit in it is: an fdatasync of the file doesn't cover its name, and a power cut
     /// would otherwise take the file, with every commit acknowledged in it, along.
     pub fn create(dir: &Path, seq: u64, sync: bool) -> Result<WalWriter> {
+        Self::create_with(dir, seq, sync, || Ok(super::durable::sync_dir(dir)?))
+    }
+
+    pub(super) fn create_with(
+        dir: &Path,
+        seq: u64,
+        sync: bool,
+        sync_dir: impl FnOnce() -> Result<()>,
+    ) -> Result<WalWriter> {
         let file = DFile::open_write(&wal_path(dir, seq))?;
         if sync {
-            super::durable::sync_dir(dir)?;
+            sync_dir()?;
         }
         let prealloc = if sync { PREALLOC } else { 0 };
         let bytes = file.metadata()?.len();
@@ -59,7 +66,6 @@ impl WalWriter {
             max_ts: 0,
             bytes,
             buf: Vec::with_capacity(4096),
-            group: 0,
             written: bytes,
             zeroed: bytes,
             prealloc,
@@ -108,12 +114,7 @@ impl WalWriter {
             (self.bytes, self.max_ts) = (bytes, max_ts);
             return Err(e);
         }
-        self.group += 1;
         Ok(())
-    }
-
-    pub(super) fn pending_group(&self) -> (usize, usize) {
-        (self.group, self.buf.len())
     }
 
     /// Zero-fill the file from `zeroed` to `end` at least, `prealloc` ahead.
@@ -152,7 +153,6 @@ impl WalWriter {
         self.file.write_all_at(&self.buf, self.written)?;
         self.written = end;
         self.buf.clear();
-        self.group = 0;
         // (A burst's buffer isn't kept for good.)
         if self.buf.capacity() > 1 << 20 {
             self.buf.shrink_to(4096);

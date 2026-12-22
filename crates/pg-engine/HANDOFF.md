@@ -13932,6 +13932,51 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
+
+The scoreboard sets initdb host authentication to SCRAM and verifies SYSTEM_USER
+on each workload server over TCP. Loopback previously matched trust on 18.6.
+With SCRAM the 50-connect loop averaged 16.68 ms on 18.6 and 5.74 ms on roll.
+A 4 KiB fingerprint array delays caching CREATE TABLE, CREATE INDEX, ALTER TABLE
+and DROP trees and templates until reuse. Only full keys can hit either cache.
+Fresh 100-table DDL peak fell 34.89 → 29.96 MiB. Cycles fell 2.4%. Wall time
+including the Docker checkpoint varied by order in a separate timing control.
+In the full quick replay 37.52 MiB of the 37.84 MiB peak gap preceded DDL.
+The largest earlier jump was TPC-H. Its live models alone held 41.4 MiB in a
+shorter probe. Neither model bytes nor block-cache bytes grew during DDL.
+To close the warm gap, reduce the footprint of live models alongside cached
+blocks. No storage changes or cache limit reductions. Nothing dropped.
+
+## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
+
+On a middle insert with a nine-byte first attribute, a small packed model leaf uses
+the upper half of its offsets for two ordering bytes. Values outside the chosen prefix
+saturate. Ties compare full keys and TIDs. Above 64 KiB the leaf restores full offsets.
+The on-disk image stays unchanged. Unique checks reuse the lock key's index prefix
+and consult record_image_ops directly. Two sets of index values fit inline.
+Lane A plain dist on 55ec956250 saved 1.6% cycles and 13.5% LLC misses per insert.
+TPS rose 0.7% to 38,805 vs PostgreSQL 18.6's earlier 42,845. Compare counters within
+each pair only. The profile's insert_pos fell from 2.07% to 0.86% of samples, the
+whole Btree::insert from 7.06% to 6.94%. Group commit still took 14.45%, including
+8.38% in memtable inserts. No storage changes. Nothing dropped.
+Checked tests passed. Reversing the abbreviated order failed at entry 8. PostgreSQL
+matched 52 probes including 130k random keys, page counts, ordered digest and errors.
+
+## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
+
+Single integer and date keys without INCLUDE use the existing encoder and a fixed
+16-byte tuple size. Checked builds compare the complete key with the general encoding.
+Once an INSERT … SELECT sink opens, reuse its heap key and row buffers unless AFTER
+events need the key. COPY still holds rows for TID stamping. Large buffers are released.
+PostgreSQL 18.6 matched 43 forced-spill outputs including page counts and errors.
+A mutant lost both external values on primary-key lookup after reopen.
+Plain dist OLTP instructions 2.207 → 2.150 G and analytic 6.392 → 6.333 G.
+Init instructions flat. Its +3.7% wall in the pair reversed in isolation (−2.4%).
+Merged PGO beat the 18.6 reference on all three loads in instructions, cycles, mean
+client time and memory. Init had one extra high-instruction run and +5% median time
+vs the PGO base, with −0.5% mean. No init speed claim. Nothing dropped.
+Plain dist remains above PG by 0.101 G instructions for OLTP and 0.037 G for init.
+
 ## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
 
 For a bulk load's initially empty unique btrees, keep a buffer per index.

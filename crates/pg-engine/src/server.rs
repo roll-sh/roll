@@ -414,6 +414,7 @@ impl Read for IdleRead {
 // ── framing ──
 
 struct Conn {
+    store: std::sync::Weak<crate::storage::Store>,
     rd: BufReader<IdleRead>,
     /// The connection's one socket, which the reader, notices, notifications and the
     /// backend table share (PostgreSQL's backend has one descriptor per connection).
@@ -580,6 +581,10 @@ impl Conn {
     }
 
     fn error(&mut self, e: &Error) {
+        let fenced = self.store.upgrade().is_some_and(|s| s.fenced());
+        if fenced && matches!(e.code, code::QUERY_CANCELED | code::CONNECTION_EXCEPTION | code::ADMIN_SHUTDOWN) {
+            return self.error(&Error::crash_shutdown());
+        }
         // A statement interrupted by pg_terminate_backend ends the session (ProcessInterrupts:
         // ProcDiePending wins over QueryCancelPending).
         // (Or COPY FROM STDIN finding its input shut down by the termination.)
@@ -603,7 +608,12 @@ impl Conn {
             self.sent.push(e.clone());
         }
         self.errors += 1;
-        self.msg(b'E', |b| error_fields(b, e, e.severity.as_str()));
+        let severity = if fenced && e.code == code::IO_ERROR && e.severity == crate::error::Severity::Fatal {
+            "PANIC"
+        } else {
+            e.severity.as_str()
+        };
+        self.msg(b'E', |b| error_fields(b, e, severity));
     }
 
     fn notice(&mut self, e: &Error) {
@@ -1028,6 +1038,7 @@ fn handle(
     let _closing = Closing::new(stream.clone());
     let reading = Arc::new(AtomicBool::new(false));
     let mut c = Conn {
+        store: Default::default(),
         rd: BufReader::with_capacity(16 << 10, IdleRead::new(stream.clone(), reading.clone())?),
         wr: stream.clone(),
         out: BytesMut::with_capacity(8 << 10),
@@ -1251,6 +1262,7 @@ fn handle(
             return c.flush();
         }
     };
+    c.store = Arc::downgrade(&s.state.db.store);
     s.reads_clear_cancel = true;
     s.state.settings.borrow_mut().tcp = !unix;
     if method != AuthMethod::Trust {
@@ -3397,6 +3409,79 @@ mod tests {
         if let Some(f) = BEFORE_WAIT.with(|b| b.borrow_mut().take()) {
             f();
         }
+    }
+
+    #[test]
+    fn failed_sync_ends_idle_peers_and_replay_decides_the_xid() {
+        use super::{AuthMethod, Engine, ServerOptions};
+        use crate::engine::EngineOptions;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        fn response(s: &mut TcpStream, want: u8) -> Vec<u8> {
+            loop {
+                let mut header = [0; 5];
+                s.read_exact(&mut header).unwrap();
+                let len = u32::from_be_bytes(header[1..].try_into().unwrap());
+                assert!((4..65536).contains(&len));
+                let mut data = vec![0; len as usize - 4];
+                s.read_exact(&mut data).unwrap();
+                if matches!(header[0], b'E' | b'Z') {
+                    assert_eq!(header[0], want, "{}", String::from_utf8_lossy(&data));
+                    return data;
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(EngineOptions {
+            data_dir: dir.path().into(), idle_close: Duration::MAX, ..Default::default()
+        }).unwrap();
+        let connect = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut s = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (socket, peer) = listener.accept().unwrap();
+            let e = engine.clone();
+            let worker = std::thread::Builder::new().stack_size(super::THREAD_STACK).spawn(move || {
+                let opts = ServerOptions { auth: AuthMethod::Trust };
+                super::handle(e, socket, Some(peer), &opts, Instant::now()).unwrap();
+            }).unwrap();
+            let login = b"\0\x03\0\0user\0postgres\0database\0postgres\0\0";
+            s.write_all(&(login.len() as u32 + 4).to_be_bytes()).unwrap();
+            s.write_all(login).unwrap();
+            response(&mut s, b'Z');
+            (s, worker)
+        };
+        let (pid, ..) = engine.register_backend(None, None, 4);
+        let mut setup = engine.connect(pid, "postgres", "postgres", "").unwrap();
+        setup.query("CREATE TABLE t(x xid8)").unwrap();
+        let (mut writer, w) = connect();
+        let (mut idle, i) = connect();
+        setup.state.db.store.fail_next_wal_sync();
+        drop(setup);
+        engine.unregister_backend(pid);
+        let q = b"INSERT INTO t VALUES(pg_current_xact_id())\0";
+        writer.write_all(b"Q").unwrap();
+        writer.write_all(&(q.len() as u32 + 4).to_be_bytes()).unwrap();
+        writer.write_all(q).unwrap();
+        for (mut socket, prefix) in [(writer, "SPANIC\0VPANIC\0C58030\0"), (idle, "SFATAL\0VFATAL\0C57P02\0")] {
+            let data = response(&mut socket, b'E');
+            assert!(data.starts_with(prefix.as_bytes()), "{}", String::from_utf8_lossy(&data));
+        }
+        w.join().unwrap();
+        i.join().unwrap();
+        // The WAL write survived this failed sync. Recovery observes the
+        // row and pg_xact_status must agree, even in this same process.
+        let (pid, ..) = engine.register_backend(None, None, 4);
+        let mut s = engine.connect(pid, "postgres", "postgres", "").unwrap();
+        let result = s.query("SELECT pg_xact_status(x) FROM t").unwrap();
+        assert_eq!(result[0].rows.len(), 1);
+        assert_eq!(result[0].rows[0][0], crate::types::Value::text("committed"));
+        drop(s);
+        engine.unregister_backend(pid);
+        engine.shutdown();
     }
 
     #[test]
