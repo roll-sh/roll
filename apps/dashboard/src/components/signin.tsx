@@ -1,4 +1,4 @@
-import { RollLogo, RollMark, useReducedMotion } from "@roll/brand";
+import { RollLogo, useReducedMotion } from "@roll/brand";
 import { ArrowLeft, Check, Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -8,6 +8,7 @@ import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
+import { SignInCrew, type CrewStep } from "./signin-crew";
 import { forgetOperatorToken } from "@/lib/code-token";
 import { peekReturn, safeReturn } from "@/lib/return-to";
 import { credentialJSON, passkeyAutofillSupported, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
@@ -60,6 +61,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const [current, setCurrent] = useState<Step>(link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
   const [problem, setProblem] = useState<string | null>(error ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
   const [busy, setBusy] = useState(false);
+  // Someone is in a field: a bot on the card reads along.
+  const [typing, setTyping] = useState(false);
   const to = safeReturn(returnTo);
   // Where a sign-in lands: a mail's link remembers where its person was going.
   // An OAuth page that sent its person here comes first when the return_to was too long to carry.
@@ -211,49 +214,52 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const inviteBad = invited === "invalid";
   // What's on the card: a change of it arrives (a short fade up), and the card's height follows.
   const stepKey = current.kind === "link" ? (current.confirm ? "confirm" : "opening") : current.kind === "mfa" ? `mfa-${current.recovery}` : current.kind === "reset" ? `reset-${current.sent}` : current.kind;
+  const crew: CrewStep =
+    current.kind === "done" ? "done" : busy ? "busy" : problem || unreachable ? "problem" : current.kind === "code" ? "mail" : current.kind !== "start" ? "check" : typing ? "typing" : "start";
   return (
-    <main className="relative grid min-h-svh place-items-center overflow-hidden bg-bg px-4 py-10" data-agents>
-      <Link href="/" aria-label="roll home" className="absolute top-5 left-5 desktop:hidden">
-        <RollLogo state={state} size={18} />
+    <main className="relative isolate min-h-svh overflow-hidden bg-bg">
+      <Link href="/" aria-label="roll home" className="absolute top-6 left-5 z-10 sm:left-10 md:top-8 md:left-[clamp(2.5rem,5vw,6rem)] desktop:hidden">
+        <RollLogo state={state} size={20} />
       </Link>
-      <div className="rise w-full max-w-[380px]">
-        <div className="mb-6 flex flex-col items-center text-center">
-          <RollMark size={88} state={busy ? "thinking" : state} />
-          <div key={current.kind === "mfa" || current.kind === "reset" ? current.kind : stepKey} className="arrive">
-            <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.045em]">
-              {current.kind === "mfa"
-                ? "One more step"
-                : current.kind === "reset"
-                  ? "Ask an admin"
-                  : current.kind === "code"
-                    ? "Check your email"
-                    : current.kind === "done"
-                      ? "You're in"
-                      : current.kind === "link" && current.confirm
-                        ? "Is this you?"
-                        : "Sign in to roll"}
-            </h1>
-            <p className="mt-1 text-[13px] text-muted">
-              {current.kind === "mfa"
-                ? "Enter the code from your authenticator app."
-                : current.kind === "reset"
-                  ? "To reset your second factor."
-                  : current.kind === "code"
-                    ? "A sign-in link and a code are on their way."
-                    : current.kind === "done"
-                      ? "Taking you to roll…"
-                      : current.kind === "link"
-                        ? current.confirm
-                          ? "This link was asked for in another browser."
-                          : "Signing you in…"
-                        : invited && invited !== "invalid"
-                          ? `You're invited as ${invited.email}.`
-                          : "Databases, storage, agents: your projects in one place."}
-            </p>
-          </div>
+      <div className="mx-auto w-full max-w-[28rem] px-4 pt-[6.5rem] pb-10 md:pt-[clamp(3rem,22svh-5.5rem,9rem)]">
+        <div key={current.kind === "mfa" || current.kind === "reset" ? current.kind : stepKey} className="arrive mb-7 text-center">
+          <h1 className="text-[clamp(2.25rem,4vw,3.25rem)] leading-[1.03] font-semibold tracking-[-0.05em]">
+            {current.kind === "mfa"
+              ? "One more step"
+              : current.kind === "reset"
+                ? "Ask an admin"
+                : current.kind === "code"
+                  ? "Check your email"
+                  : current.kind === "done"
+                    ? "You're in"
+                    : current.kind === "link" && current.confirm
+                      ? "Is this you?"
+                      : "Sign in to roll"}
+          </h1>
+          <p className="mt-3 text-[15px] leading-[1.5] text-muted">
+            {current.kind === "mfa"
+              ? "Enter the code from your authenticator app."
+              : current.kind === "reset"
+                ? "To reset your second factor."
+                : current.kind === "code"
+                  ? "A sign-in link and a code are on their way."
+                  : current.kind === "done"
+                    ? "Taking you to roll…"
+                    : current.kind === "link"
+                      ? current.confirm
+                        ? "This link was asked for in another browser."
+                        : "Signing you in…"
+                      : invited && invited !== "invalid"
+                        ? `You're invited as ${invited.email}.`
+                        : "The cloud your agents ship to."}
+          </p>
         </div>
-
-        <div className="rounded-2xl border border-line-2 bg-sheet p-5 shadow-sheet inset-shadow-highlight">
+        <SignInCrew step={crew} state={busy ? "thinking" : state} />
+        <div
+          className="rounded-2xl border border-line-2 bg-panel p-5"
+          onFocus={(e) => setTyping(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)}
+          onBlur={() => setTyping(false)}
+        >
           <AnimatedHeight>
           {problem && (
             <p key={problem} role="alert" className="arrive mb-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12.5px] leading-relaxed text-danger">
@@ -319,7 +325,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                 <p className="text-[12.5px] leading-relaxed text-muted">
                   Continue to sign this browser in as <b className="font-medium text-fg">{current.confirm}</b>. If you didn&apos;t ask for a sign-in link yourself, don&apos;t.
                 </p>
-                <button disabled={busy} onClick={() => openLink(true)} className="flex h-10 w-full items-center justify-center rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+                <button disabled={busy} onClick={() => openLink(true)} className="flex h-11 w-full items-center justify-center rounded-lg bg-fg text-[13.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
                   Continue as {current.confirm}
                 </button>
                 <button disabled={busy} onClick={() => setCurrent({ kind: "start" })} className={button}>
@@ -386,7 +392,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           </AnimatedHeight>
         </div>
 
-        <div className="mt-5 flex flex-col items-center gap-2 text-center text-[11.5px] text-subtle">
+        <div className="mt-3 flex items-center justify-between gap-4 rounded-2xl border border-line-2 bg-panel py-2.5 pr-2.5 pl-5 text-[12px] text-subtle">
           roll is invite-only for now.
           {/* Signed in by token: on to where they were going, as a person's sign-in goes. */}
           <TokenButton label="Use an admin token" onSignedIn={() => window.location.assign(to)} />
@@ -415,9 +421,9 @@ function ResetAsk({ busy, onSubmit }: { busy: boolean; onSubmit: (reason: string
         value={reason}
         onChange={(e) => setReason(e.target.value)}
         placeholder="Lost my phone and my recovery codes. Call me on…"
-        className="w-full resize-none rounded-lg border border-line-2 bg-canvas px-3 py-2 text-[13px] outline-none transition-colors focus:border-accent/60"
+        className="w-full resize-none rounded-lg border border-line-2 bg-bg px-3 py-2 text-[13px] outline-none transition-colors focus:border-accent/60"
       />
-      <button type="submit" disabled={busy || !reason.trim()} className="flex h-10 w-full items-center justify-center rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+      <button type="submit" disabled={busy || !reason.trim()} className="flex h-11 w-full items-center justify-center rounded-lg bg-fg text-[13.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
         Ask an admin
       </button>
     </form>
@@ -425,7 +431,7 @@ function ResetAsk({ busy, onSubmit }: { busy: boolean; onSubmit: (reason: string
 }
 
 const button =
-  "flex h-10 w-full items-center justify-center gap-2.5 rounded-lg border border-line-2 bg-raised text-[13px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
+  "flex h-11 w-full items-center justify-center gap-2.5 rounded-lg border border-line-2 bg-panel text-[13.5px] font-medium transition-colors hover:border-subtle disabled:opacity-50";
 
 /** "Send it again", once the first mail has had a moment to arrive. */
 function SendAgain({ busy, onSend }: { busy: boolean; onSend: () => void }) {
@@ -522,9 +528,9 @@ function Start({
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="you@company.com"
-            className="h-10 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors focus:border-accent/60"
+            className="h-11 w-full rounded-lg border border-line-2 bg-bg px-3 text-[13px] outline-none transition-colors focus:border-accent/60"
           />
-          <button type="submit" disabled={busy || !email.includes("@")} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-fg text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+          <button type="submit" disabled={busy || !email.includes("@")} className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-fg text-[13.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
             {busy && via === "email" ? turning : <Mail className="size-4" />} Continue with email
           </button>
         </form>
@@ -573,7 +579,7 @@ function Code({
           if (!recovery && v.length === length) onSubmit(v);
         }}
         placeholder={recovery ? "xxxx-xxxx-xxxx-xxxx" : "000000"}
-        className={`h-12 w-full rounded-lg border border-line-2 bg-canvas px-3 text-center font-mono outline-none transition-colors focus:border-accent/60 ${recovery ? "text-[15px] tracking-[0.08em]" : "text-[22px] tracking-[0.5em]"}`}
+        className={`h-12 w-full rounded-lg border border-line-2 bg-bg px-3 text-center font-mono outline-none transition-colors focus:border-accent/60 ${recovery ? "text-[15px] tracking-[0.08em]" : "text-[22px] tracking-[0.5em]"}`}
       />
       <div className="mt-3 flex items-center justify-between">
         {onBack ? (
