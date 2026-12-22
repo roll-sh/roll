@@ -298,12 +298,18 @@ fn commit_settings(state: &SessionState, txn: &mut Txn) {
     txn.commit_delay = if hot.commit_delay == 0 {
         CommitDelay::Off
     } else {
-        let procs = state.cluster.procs().clone();
-        let me = state.proc.number();
-        let minimum = hot.commit_siblings;
-        let micros = hot.commit_delay;
+        let (micros, minimum, me) = (hot.commit_delay, hot.commit_siblings, state.lock_owner);
+        // Snapshot the database list outside WAL locks. Count XIDs later,
+        // once we know which backend actually flushes the group.
+        let mut dbs = Vec::new();
+        if minimum != 0 {
+            dbs = state.cluster.opened_databases();
+            if dbs.is_empty() {
+                dbs.push(state.db.clone()); // Embedded session.
+            }
+        }
         CommitDelay::Session(Box::new(move || {
-            if procs.enough_siblings(me, minimum) { micros } else { 0 }
+            if crate::txn::Database::enough_siblings(&dbs, me, minimum) { micros } else { 0 }
         }))
     };
 }

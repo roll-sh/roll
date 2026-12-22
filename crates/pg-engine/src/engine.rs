@@ -874,24 +874,6 @@ impl Engine {
         self.opts.data_dir.join("base").join(oid.to_string())
     }
 
-    fn server_commit_delay(&self) -> u32 {
-        let files = self.conf.loaded();
-        let get = |name: &str, default| {
-            self.argv.iter().rev().find(|(k, _)| k == name)
-                .and_then(|(_, v)| crate::session::settings::check_setting(name, v).ok())
-                .as_deref()
-                .or_else(|| files.values.get(name).map(|v| v.value.as_str()))
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(default)
-        };
-        let micros = get("commit_delay", 0);
-        if micros != 0 && self.procs.enough_siblings(-1, get("commit_siblings", 5)) {
-            micros
-        } else {
-            0
-        }
-    }
-
     fn store_options(&self, oid: u32) -> StoreOptions {
         let backends = self.backends.clone();
         StoreOptions {
@@ -969,8 +951,28 @@ impl Engine {
         // Commits without session settings use the server's command line
         // over the current file layer (including SIGHUP changes).
         let weak = self.me.clone();
+        let arg = |name| self.argv.iter().rev().find(|(k, _)| k == name)
+            .and_then(|(_, v)| crate::session::settings::check_setting(name, v).ok()?.parse::<u32>().ok());
+        let delay = arg("commit_delay");
+        let siblings = arg("commit_siblings");
+        let file_delay = self.conf.commit_delay.clone();
         let _ = store.server_delay.set(Box::new(move || {
-            weak.upgrade().map_or(0, |engine| engine.server_commit_delay())
+            let micros = delay.unwrap_or_else(|| file_delay.load(Ordering::Relaxed));
+            if micros == 0 {
+                return 0;
+            }
+            let Some(engine) = weak.upgrade() else { return 0 };
+            let minimum = siblings.unwrap_or_else(|| {
+                engine.conf.loaded().values.get("commit_siblings").and_then(|v| v.value.parse().ok()).unwrap_or(5)
+            });
+            if minimum == 0 {
+                return micros;
+            }
+            // Never wait on database open/close under the WAL sync lock.
+            let Some(open) = engine.open.try_lock() else { return 0 };
+            let dbs: Vec<_> = open.dbs.values().cloned().collect();
+            drop(open);
+            if Database::enough_siblings(&dbs, 0, minimum) { micros } else { 0 }
         }));
         self.xids.recovered(entry.oid, store.visible_ts());
         let db = Database::open(&entry.name, entry.oid, store, &entry.owner)?;

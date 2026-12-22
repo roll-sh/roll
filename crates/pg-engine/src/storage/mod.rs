@@ -7828,7 +7828,10 @@ mod tests {
         b.query("BEGIN; SELECT 1").unwrap();
         a.query("BEGIN; INSERT INTO t VALUES (1); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 1; COMMIT").unwrap();
         assert_eq!(delay(), 0); // Neither the leader nor a reader counts.
-        b.query("INSERT INTO t VALUES (2)").unwrap();
+        b.query("SAVEPOINT s; INSERT INTO t VALUES (2)").unwrap();
+        a.query("BEGIN; INSERT INTO t VALUES (2); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 2; COMMIT").unwrap();
+        assert_eq!(delay(), 0); // Multiple XIDs of one backend still count once.
+        b.query("RELEASE s").unwrap();
         a.query("BEGIN; INSERT INTO t VALUES (3); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 1; COMMIT").unwrap();
         assert_eq!(delay(), 70);
         a.query("INSERT INTO t VALUES (4)").unwrap();

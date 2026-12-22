@@ -10,7 +10,7 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// Which free list a backend's slot comes from (InitProcess's choice).
@@ -49,9 +49,6 @@ struct Slot {
     last_lxid: AtomicU32,
     /// PGPROC subxid count (low 7 bits) and sticky overflow (bit 7), published together.
     subxacts: AtomicU32,
-    /// While this backend has an assigned xid, the key of its possible lock
-    /// wait in locks::SLEEPING. Only compared as an integer, never dereferenced.
-    xid_backend: AtomicUsize,
 }
 
 /// The slots of one cluster.
@@ -107,26 +104,6 @@ impl Procs {
         r.retain(|w| w.strong_count() > 0);
         r.push(Arc::downgrade(&p));
         p
-    }
-
-    /// MinimumActiveBackends: count other backends with assigned xids
-    /// across the cluster, except those blocked waiting for a lock. As in
-    /// PostgreSQL, this is a hint: a backend can finish while we count it.
-    pub(crate) fn enough_siblings(&self, me: i32, minimum: u32) -> bool {
-        if minimum == 0 {
-            return true;
-        }
-        let mut count = 0;
-        for slot in &self.all.lock().0 {
-            let key = slot.xid_backend.load(Relaxed);
-            if key != 0 && slot.number != me && !super::locks::waiting(key) {
-                count += 1;
-                if count >= minimum {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// The slots of clusters without a server (embedded and test sessions).
@@ -211,7 +188,6 @@ impl Slot {
             owner: AtomicU64::new(0),
             last_lxid: AtomicU32::new(0),
             subxacts: AtomicU32::new(0),
-            xid_backend: AtomicUsize::new(0),
         }
     }
 
@@ -230,11 +206,6 @@ pub struct Proc {
 }
 
 impl Proc {
-    /// An xid outlives the session's virtual id through the commit flush.
-    pub(super) fn set_xid_backend(&self, cancel: Option<&std::sync::atomic::AtomicBool>) {
-        self.slot.xid_backend.store(cancel.map_or(0, |c| c as *const _ as usize), Relaxed);
-    }
-
     pub fn number(&self) -> i32 {
         self.slot.number
     }

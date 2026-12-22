@@ -678,14 +678,9 @@ impl State {
 
 /// The lock waits in progress, by their cancel flag's address: what a cancel or terminate
 /// request signals (Postgres's SIGINT sets the waiter's latch), so it ends the wait at
-/// once, not at the next poll. Also checked for a nonzero commit_delay.
+/// once, not at the next poll. Touched only by backends that wait.
 static SLEEPING: std::sync::LazyLock<Mutex<HashMap<usize, Arc<Condvar>>>> =
     std::sync::LazyLock::new(Default::default);
-
-/// Whether the backend with this cancel key currently waits for a lock.
-pub(super) fn waiting(key: usize) -> bool {
-    SLEEPING.lock().contains_key(&key)
-}
 
 /// A cancel or terminate request set `flag`: wake its backend if it waits for a lock or
 /// sleeps (`latch_sleep`).
@@ -1412,6 +1407,32 @@ impl LockManager {
             }
         }
         drop(s);
+    }
+
+    /// MinimumActiveBackends, only for a positive commit_delay. An assigned
+    /// top-level XID already owns an exclusive transaction lock until release.
+    /// A subtransaction's owner differs from its holder, a prepared transaction
+    /// has no backend pid, and a virtual transaction alone has no xid.
+    pub(crate) fn commit_siblings(&self, me: u64, limit: u32) -> u32 {
+        let s = self.state.lock();
+        let mut count = 0;
+        for (key, entry) in &s.locks {
+            if entry.xid == 0 {
+                continue;
+            }
+            let Some(holder) = xact_key_owner(key) else { continue };
+            if entry.holds.iter().any(|h| {
+                h.owner == holder && h.mode == LockMode::Exclusive && h.proc != me
+                    && pid_of(h.proc).is_some()
+                    && !s.waiters.get(&h.proc).is_some_and(|w| w.status == Status::Waiting)
+            }) {
+                count += 1;
+                if count == limit {
+                    break;
+                }
+            }
+        }
+        count
     }
 
     /// Hold (sub)transaction `holder`'s own lock from when it gets a transaction id

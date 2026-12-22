@@ -473,9 +473,8 @@ impl crate::txn::TxnState {
     /// own dummy backend, its snapshot goes (a prepared transaction holds none), and its
     /// commit later skips the checks `prepare_checks` made.
     pub fn detach_prepared(&mut self) {
-        if let Some(proc) = self.backend_proc.take() {
-            proc.set_xid_backend(None);
-        }
+        // Release the preparing backend's database list. The finishing
+        // backend supplies its own settings.
         self.commit_delay = Default::default();
         self.prepared = true;
         self.db.locks.transfer(self.id, self.id);

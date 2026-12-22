@@ -354,6 +354,18 @@ impl Database {
         }))
     }
 
+    /// As in MinimumActiveBackends this is a hint. Backends may come
+    /// and go while the WAL leader counts them, one database at a time.
+    pub(crate) fn enough_siblings(dbs: &[Arc<Database>], me: u64, mut minimum: u32) -> bool {
+        for db in dbs {
+            if minimum == 0 {
+                break;
+            }
+            minimum -= db.locks.commit_siblings(me, minimum);
+        }
+        minimum == 0
+    }
+
     /// Take part in the cluster's WAL positions and slots (`repl`).
     pub fn set_repl(&self, r: Arc<crate::repl::Repl>) {
         *self.repl.write() = Some(r);
@@ -2545,9 +2557,6 @@ impl TxnState {
     pub fn xid(&mut self) -> u64 {
         if self.xid == 0 {
             self.xid = self.db.xids().assign();
-            if let Some(proc) = &self.backend_proc {
-                proc.set_xid_backend(Some(&self.cancel));
-            }
             // (After the id is running: a slot being made either sees this transaction
             // running, and waits for it, or this transaction sees the slot.)
             if self.db.log.capture.load(Ordering::SeqCst) {
@@ -2709,9 +2718,6 @@ impl TxnState {
             xids.finish(x, committed);
         }
         if self.xid != 0 {
-            if let Some(proc) = &self.backend_proc {
-                proc.set_xid_backend(None);
-            }
             xids.finish(self.xid, committed);
             self.xid = 0;
         }
@@ -5503,10 +5509,6 @@ impl TxnState {
                 self.release_locks_above(i, journal_len);
             }
             None => {
-                // A failed top-level block can remain idle until ROLLBACK.
-                if let Some(proc) = &self.backend_proc {
-                    proc.set_xid_backend(None);
-                }
                 self.subxid_cache.clear();
                 self.subxid_overflowed = false;
                 self.release_locks();
