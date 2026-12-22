@@ -464,31 +464,57 @@ impl Record {
         p.older.add(&Dead { dead: 1, bytes: size.min(u16::MAX as usize) as u16, newest: xid, ..Default::default() });
     }
 
-    /// A page the free space map gives a new version of `len` bytes (fillfactor
-    /// `fillfactor`) of `table` that its old one's page (`not`) had no room for: the next
-    /// kept page its last VACUUM left room on that has room for it, as
-    /// RelationGetBufferForTuple finds one (GetPageWithFreeSpace). Its TID there.
-    pub(super) fn fsm_page(&mut self, e: &EstHeap, table: u32, len: usize, fillfactor: usize, not: u32) -> Option<Tid> {
+    /// A VACUUMed page for an INSERT or an UPDATE that left its old
+    /// page. UPDATE tries the fill and tail separately. INSERT can reuse
+    /// their line pointers here and must update both copies of the page.
+    pub(super) fn fsm_page(&mut self, e: &mut EstHeap, table: u32, len: usize, fillfactor: usize, old: Option<u32>) -> Option<Tid> {
         let (pages, at) = self.fsm.get_mut(&table)?;
         let size = heapsim::maxalign(len);
         let need = size + heapsim::ITEM_ID;
         let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
-        while let Some(&page) = pages.get(*at) {
+        let owner = old.is_none().then(heapsim::session_key);
+        let target = e.fsm_target.filter(|&(id, _)| Some(id) == owner).map(|(_, page)| page);
+        // Keep the search cursor past a successful lookup. Repeated
+        // inserts by this session try its cached page first. A new
+        // search wraps once to find room on earlier pages.
+        let start = (*at).min(pages.len());
+        let wrap = if old.is_none() { start } else { 0 };
+        let search = (start..pages.len()).chain(0..wrap).map(|i| (Some(i), pages[i]));
+        for (index, page) in target.map(|p| (None, p)).into_iter().chain(search) {
             let set = page_set(table, page);
             let Some(p) = self.pages[set..set + WAYS].iter_mut().find(|p| p.table == table && p.page == page) else {
-                *at += 1;
                 continue;
             };
-            if page != not
-                && (page != e.fill || e.pages == 0)
-                && e.tail.as_ref().is_none_or(|t| t.page != page)
-                && need + reserve <= p.free as usize
-                && let Some(tid) = p.place(size)
+            let fill = e.pages > 0 && e.fill == page;
+            let tail = e.tail.as_ref().is_some_and(|t| t.page == page);
+            if old.is_some() && (old == Some(page) || fill || tail) {
+                continue;
+            }
+            // Appends may have raised the line pointer count since
+            // this page was last in use by the record.
+            if let Some((items, room)) = e.page_left(page)
+                && items > p.items()
             {
+                p.lps = items | (p.lps & FULL);
+                p.free = room;
+            }
+            if need + reserve <= p.free as usize && let Some(tid) = p.place(size) {
+                if fill {
+                    (e.items, e.room) = (p.items(), p.free as usize);
+                } else if let Some(t) = e.tail.as_mut().filter(|t| t.page == page) {
+                    (t.items, t.room) = (p.items(), p.free as usize);
+                }
+                if let Some(i) = index {
+                    *at = i + usize::from(owner.is_some());
+                }
+                if let Some(id) = owner {
+                    e.fsm_target = Some((id, page));
+                }
                 return Some(tid);
             }
-            *at += 1;
         }
+        *at = pages.len();
+        e.fsm_target = None;
         None
     }
 

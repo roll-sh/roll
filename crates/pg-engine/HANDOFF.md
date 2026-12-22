@@ -13932,6 +13932,28 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## INSERT after VACUUM on estimated heaps (cand/a367-25, 2026-12-22)
+
+INSERT and COPY now try the pages VACUUM recorded. If no page fits, they
+append without discarding the other rows' CTIDs. Stored rows supply their
+keys during placement. Heap scans use row ID differences within each run
+so deleted rows leave gaps for the new rows in scan order.
+PostgreSQL 18.6 reused (0,7) through (0,42) in steps of seven, then (8,5)
+and (8,12) for a wide and a short row. The base returned synthetic CTIDs
+from the first insert. CREATE INDEX clears the previous COPY target, so
+the next COPY starts at (1,5). The test includes a clean reopen.
+The existing bounds on retained pages and moved rows still apply. Earlier
+heaps that already lost their positions cannot recover them from totals.
+
+## UPDATE RETURNING on estimated heaps (cand/a367-24, 2026-12-22)
+
+The shared TID lookup in 7e01109a8f also fixes the UPDATE RETURNING gap from
+a364-13b. The new checks compare RETURNING with a later scan and PostgreSQL
+18.6. Page zero gave offsets 227–229 for the first three updates, then 35,
+70 and 105 after VACUUM. A rolled-back delete kept slot 1 occupied, so three
+updates from another page took slots 2–4 across a restart. Tests only.
+Losing placement on INSERT into a vacuumed heap remains a separate issue.
+
 ## VACUUM sizes after TRUNCATE and failed loads (cand/a367-23, 2026-12-22)
 
 TRUNCATE uses the rewrite journal for a new file, even when only the replacement
