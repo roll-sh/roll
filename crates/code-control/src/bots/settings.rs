@@ -33,6 +33,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/bots/seats", get(seats))
         .route("/v1/code/agents/{owner}/bots/audit", get(owner_audit))
         .route("/v1/code/agents/{owner}/bots/options", get(options))
+        .route("/v1/code/agents/{owner}/bots/usage", get(bots_days))
         .route("/v1/code/agents/{owner}/bots/{handle}/audit", get(bot_audit))
         .route("/v1/code/agents/{owner}/bots/{handle}/usage", get(bot_usage))
 }
@@ -481,6 +482,34 @@ async fn bot_usage(State(code): S, caller: Caller, Path((owner, handle)): Path<(
         "month": month, "turns": turns, "minutes": minutes, "usd": usd,
         "tokens": { "input": input, "output": output, "cache_read": cache_read }, "by_credential": by_credential,
     })))
+}
+
+/// The days `GET …/bots/usage` covers, today the last.
+const DAYS: i64 = 30;
+
+/// `GET …/bots/usage` (members) → `BotsDays`: what each of the owner's bots did a day (UTC) over
+/// the last [`DAYS`] days, counting the turns `bot_usage` counts. Bots without one aren't listed.
+async fn bots_days(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    let start = now().div_euclid(86_400) - (DAYS - 1);
+    let rows: Vec<(String, i64, String)> = code.db.sql().query(
+        "SELECT b.handle, t.created_at, t.usage FROM bots b JOIN bot_sessions s ON s.bot_id = b.id JOIN bot_turns t ON t.session_id = s.id \
+         WHERE b.owner_id = ? AND t.started_at IS NOT NULL AND t.created_at >= ?",
+        params![o.id, start * 86_400],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut bots: BTreeMap<String, [Vec<u64>; 3]> = BTreeMap::new();
+    for (handle, at, usage) in rows {
+        let Some(day) = usize::try_from(at.div_euclid(86_400) - start).ok().filter(|d| *d < DAYS as usize) else { continue };
+        let u = parse_json(&usage, json!({}));
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let days = bots.entry(handle).or_insert_with(|| std::array::from_fn(|_| vec![0; DAYS as usize]));
+        for (d, add) in days.iter_mut().zip([1, n("minutes"), n("input") + n("output") + n("cache_read")]) {
+            d[day] += add;
+        }
+    }
+    let bots: Vec<Value> = bots.into_iter().map(|(handle, [turns, minutes, tokens])| json!({ "handle": handle, "turns": turns, "minutes": minutes, "tokens": tokens })).collect();
+    Ok(Json(json!({ "start": start, "bots": bots })))
 }
 
 // ── what the New bot form may choose (proposed `BotOptions`) ──

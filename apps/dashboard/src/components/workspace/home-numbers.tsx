@@ -1,16 +1,21 @@
-import { useId, useState } from "react";
+import { useId, useState, type PointerEvent } from "react";
 import { Link } from "@/components/link";
-import { Tips, tip } from "@/components/hover";
-import { botColor } from "@/lib/bot-color";
 import { duration } from "@/lib/bot-state";
+import { colorVars, useBotColor } from "@/lib/bot-color";
 import { botAppHref } from "@/lib/bots-panel";
-import { axis, METRICS, SPAN, totalOf, valueOf, weekChange, type BotMonth, type Metric, type Numbers, type NumbersDay } from "@/lib/home-numbers";
+import { axis, METRICS, SPAN, sum, totalOf, valueOf, weekChange, type BotDays, type Metric, type Numbers, type NumbersDay } from "@/lib/home-numbers";
+import { NOTHING, type Waiting } from "@/lib/home-waiting";
+import { tally, viewsOf } from "@/lib/home-overview";
 import { dayLabel, kindColor, percent, plural, tokens } from "@/lib/profile";
+import type { ListedProject } from "@/lib/project-list";
+import { usd } from "@/lib/workspace-resources";
+import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { RosterHead } from "../bots/sidebar-bots";
-import { NUMBERS_FRAME as FRAME, NumbersSkeleton, Panel } from "./home-panels";
+import { DayLines, Ring, RowLine, slicesOf, stepAt, type Slice } from "./charts";
+import { cents, NUMBERS_FRAME as FRAME, NumbersSkeleton, Panel, TallyWords } from "./home-panels";
+import { ProjectIcon } from "./project-icon";
+import { ProjectState } from "./project-row";
 
-/** The models named; the rest are one row. */
-const MODELS = 4;
 const LANDED = { landed: "var(--accent)", byAgents: kindColor("agents") };
 
 const shown = (n: number, m: Metric) => (m === "tokens" ? tokens(n) : n.toLocaleString("en-US"));
@@ -20,7 +25,7 @@ function dayWords(d: NumbersDay, m: Metric): string {
   if (!valueOf(d, m)) return m === "landed" ? "Nothing landed" : "No agent runs";
   if (m === "runs") return plural(d.runs, "agent run");
   if (m === "tokens") return `${tokens(d.tokens)} tokens`;
-  return d.byAgents ? `${plural(d.landed + d.byAgents, "change")} landed\n${d.landed} by you, ${d.byAgents} by your agents` : `${plural(d.landed, "change")} landed`;
+  return `${plural(d.landed + d.byAgents, "change")} landed`;
 }
 
 /**
@@ -62,7 +67,7 @@ export function NumbersPanel({ numbers: n }: { numbers: Numbers | null | undefin
                 <span className="mt-1.5 flex items-baseline gap-2">
                   <span className="text-[24px] leading-none font-semibold tracking-[-0.045em] tabular-nums">{shown(totalOf(n, m.key), m.key)}</span>
                   {change !== null && change !== 0 && (
-                    <span title="The last 7 days against the 7 before" className="text-[11.5px] text-subtle tabular-nums">
+                    <span title="The last 7 full days against the 7 before" className="text-[11.5px] text-subtle tabular-nums">
                       {change > 0 ? "+" : "−"}
                       {Math.min(999, Math.abs(change))}%<span className="sr-only"> on the week before</span>
                     </span>
@@ -76,79 +81,52 @@ export function NumbersPanel({ numbers: n }: { numbers: Numbers | null | undefin
         </div>
       </div>
       <div role="tabpanel" id={`${id}-chart`} aria-labelledby={`${id}-${on.key}`} className="flex flex-1 flex-col px-4 pt-4 pb-3">
-        <DayChart key={on.key} days={n.days} metric={on.key} />
+        <DayChart days={n.days} metric={on.key} />
       </div>
     </section>
   );
 }
 
-/** A bar a day on round gridlines, as tall as the column beside it leaves room for; landings in two parts, the viewer's and their agents'. */
+/** The picked figure a day at a time; landings in two layers, the viewer's and their agents'. */
 function DayChart({ days, metric }: { days: NumbersDay[]; metric: Metric }) {
-  const ticks = axis(Math.max(...days.map((d) => valueOf(d, metric))));
-  const top = ticks.at(-1)!;
+  const label = METRICS.find((m) => m.key === metric)!.label;
   const split = metric === "landed" && days.some((d) => d.byAgents > 0);
-  const last = days.length - 1;
+  const lines = split
+    ? [
+        { key: "landed", label: "You", color: LANDED.landed, values: days.map((d) => d.landed) },
+        { key: "byAgents", label: "Your agents", color: LANDED.byAgents, values: days.map((d) => d.byAgents) },
+      ]
+    : [{ key: "all", label, color: "var(--accent)", values: days.map((d) => valueOf(d, metric)) }];
   return (
     <>
-      <Tips className="flex flex-1 flex-col">
-        <div aria-hidden className="fade-in grid flex-1 grid-cols-[auto_minmax(0,1fr)] grid-rows-[minmax(176px,1fr)_auto] gap-x-3 text-[10.5px] text-subtle tabular-nums">
-          <div className="relative">
-            {/* As wide as the widest label. */}
-            <span className="invisible">{ticks.map((t) => shown(t, metric)).reduce((a, b) => (b.length > a.length ? b : a))}</span>
-            {ticks.map((t) => (
-              <span key={t} className="absolute right-0 translate-y-1/2 leading-none" style={{ bottom: `${(t / top) * 100}%` }}>
-                {shown(t, metric)}
-              </span>
-            ))}
-          </div>
-          <div className="relative">
-            {ticks.map((t) => (
-              <i key={t} className={`absolute inset-x-0 h-px ${t ? "bg-line" : "bg-line-2"}`} style={{ bottom: `${(t / top) * 100}%` }} />
-            ))}
-            <div className="absolute inset-0 flex">
-              {days.map((d, i) => {
-                const v = valueOf(d, metric);
-                const parts = metric === "landed" ? [{ v: d.byAgents, c: LANDED.byAgents }, { v: d.landed, c: LANDED.landed }] : [{ v, c: "var(--accent)" }];
-                return (
-                  <div key={d.day} {...tip(dayWords(d, metric).split("\n")[0], [...dayWords(d, metric).split("\n").slice(1), i === last ? "Today" : dayLabel(d.day, false)].join("\n"))} className="group/day flex h-full min-w-0 flex-1 flex-col justify-end px-px transition-colors duration-100 hover:bg-fg/[0.04] sm:px-0.5">
-                    <div className="mx-auto flex w-full max-w-6 flex-col gap-0.5 overflow-hidden rounded-t-[4px]" style={{ height: v ? `max(3px, ${(v / top) * 100}%)` : 0 }}>
-                      {parts.map((p) => p.v > 0 && <i key={p.c} className="min-h-0.5 w-full opacity-85 transition-opacity duration-100 group-hover/day:opacity-100" style={{ flex: p.v, background: p.c }} />)}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-          <span />
-          <div className="relative mt-2 h-4">
-            {/* A label a week, back from today. */}
-            {days.map((d, i) =>
-              (last - i) % 7 ? null : (
-                <span key={d.day} className={`absolute whitespace-nowrap ${i === last ? "right-0" : "-translate-x-1/2"}`} style={i === last ? undefined : { left: `${((i + 0.5) / days.length) * 100}%` }}>
-                  {i === last ? "Today" : dayLabel(d.day, false)}
-                </span>
-              ),
-            )}
-          </div>
-        </div>
-      </Tips>
+      <DayLines
+        label={label}
+        lines={lines}
+        ticks={axis(Math.max(...days.map((d) => valueOf(d, metric))))}
+        format={(n) => shown(n, metric)}
+        dayAt={(i) => (i === days.length - 1 ? "Today" : dayLabel(days[i].day, false))}
+        headline={(i) => dayWords(days[i], metric)}
+      />
       {split && (
         <p className="mt-2 flex gap-4 text-[11.5px] text-muted">
-          {[["You", LANDED.landed], ["Your agents", LANDED.byAgents]].map(([label, c]) => (
-            <span key={label} className="flex items-center gap-1.5">
-              <i aria-hidden className="size-2 rounded-[2px]" style={{ background: c }} />
-              {label}
+          {lines.map((l) => (
+            <span key={l.key} className="flex items-center gap-1.5">
+              <i aria-hidden className="h-0.5 w-3 rounded-full" style={{ background: l.color }} />
+              {l.label}
             </span>
           ))}
         </p>
       )}
       <table className="sr-only">
-        <caption>{METRICS.find((m) => m.key === metric)!.label} a day</caption>
+        <caption>{label} a day</caption>
         <tbody>
           {days.map((d) => (
             <tr key={d.day}>
               <th scope="row">{dayLabel(d.day)}</th>
-              <td>{dayWords(d, metric)}</td>
+              <td>
+                {dayWords(d, metric)}
+                {split && `, ${d.landed} by you, ${d.byAgents} by your agents`}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -157,61 +135,145 @@ function DayChart({ days, metric }: { days: NumbersDay[]; metric: Metric }) {
   );
 }
 
-/** A row's bar: how much of the most it is. */
-function Bar({ share, color }: { share: number; color: string }) {
+/**
+ * What each bot did over the last 30 days: a curve each in its colour, all on one scale. Pointing
+ * at a day reads it for every bot at once; a row opens the bot.
+ */
+export function BotsPanel({ bots }: { bots: BotDays[] }) {
+  const [on, setOn] = useState<number | null>(null);
+  if (!bots.length) return null;
+  const top = Math.max(...bots.flatMap((b) => b.turns));
+  const today = Math.floor(Date.now() / 86_400_000);
+  const of = (v: number[]) => (on === null ? sum(v) : v[on]);
+  const move = (e: PointerEvent<HTMLElement>) => {
+    const box = e.currentTarget.querySelector("[data-line]")!.getBoundingClientRect();
+    setOn(e.clientX < box.left - 8 || e.clientX > box.right + 8 ? null : stepAt(e.clientX, box, SPAN));
+  };
   return (
-    <span aria-hidden className="h-1.5 overflow-hidden rounded-full bg-fg/[0.06]">
-      <i className="block h-full min-w-[3px] rounded-full" style={{ width: `${share * 100}%`, background: color }} />
-    </span>
-  );
-}
-
-/** Who did what this month: a bar a bot, in its colour. A row opens the bot. */
-export function BotsPanel({ months }: { months: BotMonth[] }) {
-  if (!months.length) return null;
-  const most = months[0].usage.turns;
-  const all = months.reduce((s, m) => s + m.usage.turns, 0);
-  return (
-    <Panel title="Your bots this month" aside={plural(all, "task")}>
-      <ul className="border-t border-line p-1.5">
-        {months.map(({ row: r, usage: u }) => (
-          <li key={r.bot.id}>
-            <Link
-              href={botAppHref(r.bot.owner, r.bot.handle)}
-              title={`${plural(u.turns, "task")}, ${duration(u.minutes * 60)} of work, ${tokens(u.tokens.input + u.tokens.output + u.tokens.cache_read)} tokens`}
-              className="grid h-9 grid-cols-[26px_minmax(0,88px)_minmax(0,1fr)_52px_28px] items-center gap-2.5 rounded-lg px-2 text-[12.5px] transition-colors duration-150 hover:bg-fg/[0.04]"
-            >
-              <RosterHead row={r} size={22} />
-              <span className="truncate font-medium">{r.bot.display_name}</span>
-              <Bar share={u.turns / most} color={`var(--bot-${botColor(r.bot.owner, r.bot.handle, r.bot.avatar)})`} />
-              <span className="text-right text-[11.5px] whitespace-nowrap text-subtle tabular-nums">{u.minutes > 0 && duration(u.minutes * 60)}</span>
-              <span className="text-right tabular-nums">{u.turns}</span>
-            </Link>
-          </li>
+    <Panel title="Your bots" aside={`${plural(sum(bots.map((b) => of(b.turns))), "task")}, ${on === null ? `last ${SPAN} days` : on === SPAN - 1 ? "today" : dayLabel(today - SPAN + 1 + on, false)}`}>
+      <ul onPointerMove={move} onPointerLeave={() => setOn(null)} className="border-t border-line p-1.5">
+        {bots.map((b) => (
+          <BotRow key={b.row.bot.id} b={b} top={top} on={on} turns={of(b.turns)} minutes={of(b.minutes)} />
         ))}
       </ul>
     </Panel>
   );
 }
 
-/** The models the tokens went to. */
-export function ModelsPanel({ models }: { models: Numbers["models"] }) {
-  if (!models.length) return null;
-  const all = models.reduce((s, m) => s + m.tokens, 0);
-  const rest = models.slice(MODELS);
-  const rows = rest.length > 1 ? [...models.slice(0, MODELS), { model: `${rest.length} others`, tokens: rest.reduce((s, m) => s + m.tokens, 0) }] : models;
-  const most = Math.max(...rows.map((m) => m.tokens));
+function BotRow({ b: { row: r, turns: days }, top, on, turns, minutes }: { b: BotDays; top: number; on: number | null; turns: number; minutes: number }) {
+  const color = useBotColor(r.bot.owner, r.bot.handle, r.bot.avatar);
   return (
-    <Panel title="Models" aside="last 30 days">
-      <ul className="border-t border-line px-3.5 py-2">
-        {rows.map((m) => (
-          <li key={m.model} className="grid h-7 grid-cols-[minmax(0,148px)_minmax(0,1fr)_36px] items-center gap-2.5 text-[12.5px]">
-            <span title={m.model} className="truncate font-mono text-[12px]">{m.model}</span>
-            <Bar share={m.tokens / most} color="color-mix(in srgb, var(--fg) 60%, transparent)" />
-            <span title={`${tokens(m.tokens)} tokens`} className="text-right tabular-nums">{percent(m.tokens, all)}%</span>
-          </li>
-        ))}
-      </ul>
+    <li>
+      <Link
+        href={botAppHref(r.bot.owner, r.bot.handle)}
+        aria-label={`${r.bot.display_name}: ${plural(sum(days), "task")} in the last ${SPAN} days`}
+        className="grid h-11 grid-cols-[26px_minmax(0,84px)_minmax(0,1fr)_52px_28px] items-center gap-2.5 rounded-lg px-2 text-[12.5px] transition-colors duration-150 hover:bg-fg/[0.04]"
+      >
+        <RosterHead row={r} size={22} />
+        <span className="truncate font-medium">{r.bot.display_name}</span>
+        <RowLine values={days} top={top} color={colorVars(color).fill} on={on} />
+        <span className="text-right text-[11.5px] whitespace-nowrap text-subtle tabular-nums">{minutes > 0 && duration(minutes * 60)}</span>
+        <span className="text-right tabular-nums">{turns || ""}</span>
+      </Link>
+    </li>
+  );
+}
+
+function Swatch({ slice, on }: { slice: Slice | undefined; on: string | null }) {
+  return <i aria-hidden className={`size-2 shrink-0 rounded-[2.5px] transition-opacity duration-150 ${on && on !== slice?.key ? "opacity-30" : ""}`} style={{ background: slice?.color }} />;
+}
+
+/** The models the tokens went to, as parts of them all. */
+export function ModelsPanel({ models }: { models: Numbers["models"] }) {
+  const [on, setOn] = useState<string | null>(null);
+  if (!models.length) return null;
+  const slices = slicesOf(models.map((m) => ({ key: m.model, label: m.model, value: m.tokens })));
+  const all = sum(slices.map((s) => s.value));
+  const read = slices.find((s) => s.key === on);
+  return (
+    <Panel title="Models" aside={`last ${SPAN} days`}>
+      <div className="flex items-center gap-4 border-t border-line px-3.5 py-4">
+        <Ring slices={slices} size={116} on={on} onOn={setOn}>
+          {/* A model's tokens are what went in and out; the figure above counts cached ones too, so no total here. */}
+          <span className="text-[17px] leading-none font-semibold tracking-[-0.04em] tabular-nums">{read ? tokens(read.value) : models.length}</span>
+          <span className="mt-1 text-[10.5px] text-subtle">{read ? "in and out" : models.length === 1 ? "model" : "models"}</span>
+        </Ring>
+        <ul className="min-w-0 flex-1">
+          {slices.map((s) => (
+            <li key={s.key} onPointerEnter={() => setOn(s.key)} onPointerLeave={() => setOn(null)} className="flex h-6 items-center gap-2 text-[12px]">
+              <Swatch slice={s} on={on} />
+              <span title={s.label} className="min-w-0 flex-1 truncate">
+                {s.label}
+              </span>
+              <span className="text-muted tabular-nums">{percent(s.value, all)}%</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * What each project runs and costs this month, the dearest first, and beside them what each is of
+ * the whole. A project with nothing in it has no numbers: it's in the sidebar, as they all are.
+ */
+export function ProjectsPanel({ listed, needs, ws }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState }) {
+  const [on, setOn] = useState<string | null>(null);
+  const rows = listed
+    .filter((r) => r.project.resources.length > 0)
+    .map((r) => ({ ...r, spend: spendOf(ws, r.project.resources), tally: tally(viewsOf(r.project, ws.inventory)) }))
+    .sort((a, b) => cents(b.spend.usd) - cents(a.spend.usd));
+  if (!rows.length) return null;
+  const priced = rows.filter((r) => cents(r.spend.usd) > 0);
+  const slices = slicesOf(priced.map((r) => ({ key: r.project.id, label: r.project.name, value: cents(r.spend.usd) })));
+  // One project is the whole: a ring would say nothing.
+  const ring = priced.length > 1;
+  const sliceOf = (id: string) => slices.find((s) => s.key === id) ?? slices.find((s) => s.key === "rest");
+  const read = slices.find((s) => s.key === on);
+  const atLeast = rows.some((r) => r.spend.unread) ? "≥ " : "";
+  return (
+    <Panel title="Projects" aside="this month">
+      <div className="@container border-t border-line">
+        <div className="flex flex-col @lg:flex-row @lg:items-center">
+          {ring && (
+            <div className="grid shrink-0 place-items-center pt-4 @lg:py-4 @lg:pl-4">
+              <Ring slices={slices} size={136} on={on} onOn={setOn}>
+                <span className="text-[18px] leading-none font-semibold tracking-[-0.04em] tabular-nums">
+                  {!read && atLeast}
+                  {usd((read?.value ?? sum(slices.map((s) => s.value))) / 100)}
+                </span>
+                <span className="mx-auto mt-1 max-w-[84px] truncate text-[10.5px] text-subtle">{read?.label ?? "all projects"}</span>
+              </Ring>
+            </div>
+          )}
+          <ul className="min-w-0 flex-1 p-1.5">
+            {rows.map(({ project: p, whose, spend: s, tally: t }) => {
+              const slice = ring && cents(s.usd) > 0 ? sliceOf(p.id) : undefined;
+              return (
+                <li key={p.id} onPointerEnter={() => setOn(slice?.key ?? null)} onPointerLeave={() => setOn(null)}>
+                  <Link href={`/dashboard/projects/${p.id}`} className="flex h-9 items-center gap-2.5 rounded-lg px-2 text-[12.5px] transition-colors duration-150 hover:bg-fg/[0.04]">
+                    <ProjectIcon project={p} className="size-[22px]" />
+                    <span className="min-w-0 flex-1 truncate">
+                      <span className="font-medium">{p.name}</span>
+                      {whose && <span className="ml-1.5 text-[11.5px] text-subtle">{whose.label}</span>}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-3 text-[11.5px] whitespace-nowrap text-muted">
+                      <ProjectState project={p} staged={(ws.staged[p.id] ?? []).length} waits={needs.get(p.id) ?? NOTHING} />
+                      {/* What runs in it; beside a ring there's room for what's up alone. */}
+                      {!ring && <span className="max-sm:hidden">{t.total > 0 ? <TallyWords t={t} short /> : <span className="text-subtle">{plural(p.resources.length, "resource")}</span>}</span>}
+                    </span>
+                    <span title={s.unread ? "Some of its resources' spend couldn't be read: at least this" : undefined} className="flex w-[68px] shrink-0 items-center justify-end gap-2 tabular-nums">
+                      {cents(s.usd) > 0 && `${s.unread ? "≥ " : ""}${usd(s.usd)}`}
+                      {slice && <Swatch slice={slice} on={on} />}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </div>
     </Panel>
   );
 }

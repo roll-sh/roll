@@ -1,10 +1,10 @@
 /**
  * What Home's numbers are made of: an owner's agent runs and tokens a day (30 days) and what the
- * viewer landed (a year), from the owners' profiles, and each bot's month. Only what roll counted:
+ * viewer landed (a year), from the owners' profiles, and each bot's days. Only what roll counted:
  * an owner whose usage the viewer can't read adds nothing.
  */
 import { useEffect, useRef, useState } from "react";
-import type { BotUsage } from "./bots-api";
+import type { BotsDays } from "./bots-api";
 import type { TeamRow } from "./bots-team";
 import type { OwnerProfile } from "./code-api";
 
@@ -62,11 +62,14 @@ export function numbersOf(profiles: readonly OwnerProfile[], mine: OwnerProfile 
 
 export const totalOf = (n: Numbers, m: Metric) => n.days.reduce((s, d) => s + valueOf(d, m), 0);
 
-/** The last 7 days against the 7 before, in whole percent; null with nothing to compare with. */
+export const sum = (v: readonly number[]) => v.reduce((a, b) => a + b, 0);
+
+/** The last 7 days against the 7 before, in whole percent; null with nothing to compare with. Today
+ *  isn't over, so it isn't in either. */
 export function weekChange(n: Numbers, m: Metric): number | null {
-  const sum = (from: number, to?: number) => n.days.slice(from, to).reduce((s, d) => s + valueOf(d, m), 0);
-  const before = sum(-14, -7);
-  return before > 0 ? Math.round(((sum(-7) - before) / before) * 100) : null;
+  const of = (from: number, to: number) => sum(n.days.slice(from, to).map((d) => valueOf(d, m)));
+  const before = of(-15, -8);
+  return before > 0 ? Math.round(((of(-8, -1) - before) / before) * 100) : null;
 }
 
 /** An axis for values up to `max`: whole, round steps, at most four, the last at or over it. */
@@ -99,31 +102,35 @@ export function useNumbers(owners: readonly string[], me: string | null): Number
   return got?.key === key ? got.numbers : undefined;
 }
 
-export interface BotMonth {
+export interface BotDays {
   row: TeamRow;
-  usage: BotUsage;
+  /** A day each, `SPAN` of them, today the last. */
+  turns: number[];
+  minutes: number[];
 }
 
-/** The bots that did something this month, the busiest first. */
-export function useBotMonths(rows: readonly TeamRow[]): BotMonth[] {
-  const [usage, setUsage] = useState<ReadonlyMap<string, BotUsage>>(new Map());
+/** The bots that did something in the last 30 days, the busiest first. One read an owner. */
+export function useBotDays(rows: readonly TeamRow[]): BotDays[] {
+  const [read, setRead] = useState<ReadonlyMap<string, BotsDays>>(new Map());
   const asked = useRef(new Set<string>());
-  const key = rows.map((r) => r.bot.id).join();
+  const owners = [...new Set(rows.map((r) => r.bot.owner))].sort();
+  const key = owners.join();
   useEffect(() => {
-    const next = rows.filter((r) => !asked.current.has(r.bot.id));
-    if (!next.length) return;
-    for (const r of next) asked.current.add(r.bot.id);
-    void (async () => {
-      const { viewerBots } = await import("./bots-api");
-      const read = await Promise.all(next.map((r) => viewerBots.usage(r.bot.owner, r.bot.handle).then((u) => [r.bot.id, u] as const, () => null)));
-      setUsage((had) => new Map([...had, ...read.filter((x) => x !== null)]));
-    })().catch(() => null);
+    for (const o of owners) {
+      if (asked.current.has(o)) continue;
+      asked.current.add(o);
+      void import("./bots-api")
+        .then(({ viewerBots }) => viewerBots.days(o))
+        .then((d) => setRead((had) => new Map(had).set(o, d)))
+        // Left out: nothing here waits on it.
+        .catch(() => null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   return rows
     .flatMap((row) => {
-      const u = usage.get(row.bot.id);
-      return u && u.turns > 0 ? [{ row, usage: u }] : [];
+      const d = read.get(row.bot.owner)?.bots.find((b) => b.handle === row.bot.handle);
+      return d ? [{ row, turns: d.turns, minutes: d.minutes }] : [];
     })
-    .sort((a, b) => b.usage.turns - a.usage.turns);
+    .sort((a, b) => sum(b.turns) - sum(a.turns));
 }

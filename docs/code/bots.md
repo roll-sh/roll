@@ -3223,6 +3223,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
+| `GET …/bots/usage` | member | → `BotsDays`: each bot's last 30 days | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
 | `POST …/bots/{handle}/estop` | member (on), admin (off) | `{on}` → `Bot` | 403 when a member turns it off | W |

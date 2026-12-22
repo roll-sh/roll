@@ -3523,6 +3523,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")).session_only("setting your own plan for bots", "/dashboard/bots/settings?owner={owner}&tab=you"),
     row("GET", "/v1/code/agents/{owner}/bots/seats", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/usage", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/options", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")).session_only("answering a bot's request", "/dashboard/bots/inbox"),
     // Stopping (§5.9): any member pulls an emergency stop (write; the route lets only an admin

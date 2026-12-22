@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import type { OwnerProfile } from "./code-api";
+import { linePath } from "./curve";
 import { axis, numbersOf, SPAN, totalOf, weekChange } from "./home-numbers";
 
 const today = 20_000;
@@ -27,12 +28,22 @@ test("Home adds up everyone's agents by day, and counts only the viewer's landin
   expect(n.models).toEqual([{ model: "m", tokens: 8 }]);
 });
 
-test("a week compares with the one before it, and with nothing before it says nothing", () => {
+test("a full week compares with the one before it, today in neither, and with nothing before it says nothing", () => {
   const of = (runs: number[]) => weekChange(numbersOf([profile(runs)], null, today), "runs");
-  expect(of([10, 0, 0, 0, 0, 0, 0, 15])).toBe(50);
-  expect(of([15])).toBeNull();
+  expect(of([10, 0, 0, 0, 0, 0, 0, 15, 99])).toBe(50);
+  expect(of([15, 0])).toBeNull();
 });
 
 test("the chart's axis is whole round steps that reach the top", () => {
   expect([1, 7, 40, 100].map(axis)).toEqual([[0, 1], [0, 5, 10], [0, 20, 40], [0, 50, 100]]);
+});
+
+test("a chart's curve passes through every day and never dips past one", () => {
+  const days = [0, 0, 9, 1, 1, 0, 6];
+  const nums = linePath(days).match(/-?[\d.]+/g)!.map(Number);
+  // M x y, then C with two handles and an end, x y each.
+  const ys = nums.filter((_, i) => i % 2);
+  expect([ys[0], ...ys.slice(1).filter((_, i) => i % 3 === 2)]).toEqual(days);
+  expect(Math.min(...ys)).toBe(0);
+  expect(Math.max(...ys)).toBe(9);
 });

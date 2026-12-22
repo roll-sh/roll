@@ -1,10 +1,8 @@
 import { ArrowUpRight, Check } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
-import { KIND_HOME, fleet, mapBox, spendByKind, tally, viewsOf, type Step, type Tally } from "@/lib/home-overview";
+import { KIND_HOME, fleet, mapBox, spendByKind, tally, type Step, type Tally } from "@/lib/home-overview";
 import { Skeleton } from "../loading";
-import { NOTHING, type Waiting } from "@/lib/home-waiting";
-import type { ListedProject } from "@/lib/project-list";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
@@ -13,8 +11,6 @@ import type { ContextBilling } from "@/lib/billing-summary";
 import { isInternal, monthView, planLabel, usdOf } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
 import { KIND_ICON, KindTile } from "./kind";
-import { ProjectIcon } from "./project-icon";
-import { ProjectState } from "./project-row";
 
 /** A panel on Home: the sheet's frame, a title row, then whatever it holds. */
 export function Panel({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
@@ -85,42 +81,6 @@ export function MiniMap({ project, ws, className = "relative h-[108px] rounded-l
   );
 }
 
-/**
- * What each project runs and costs this month, the dearest first. A project with nothing in it has
- * no numbers: it's in the sidebar, as they all are.
- */
-export function ProjectsPanel({ listed, needs, ws }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState }) {
-  const rows = listed
-    .filter((r) => r.project.resources.length > 0)
-    .map((r) => ({ ...r, spend: spendOf(ws, r.project.resources), tally: tally(viewsOf(r.project, ws.inventory)) }))
-    .sort((a, b) => cents(b.spend.usd) - cents(a.spend.usd));
-  if (!rows.length) return null;
-  return (
-    <Panel title="Projects" aside="this month">
-      <ul className="border-t border-line p-1.5">
-        {rows.map(({ project: p, whose, spend: s, tally: t }) => (
-          <li key={p.id}>
-            <Link href={`/dashboard/projects/${p.id}`} className="flex h-9 items-center gap-2.5 rounded-lg px-2 text-[12.5px] transition-colors duration-150 hover:bg-fg/[0.04]">
-              <ProjectIcon project={p} className="size-[22px]" />
-              <span className="min-w-0 flex-1 truncate">
-                <span className="font-medium">{p.name}</span>
-                {whose && <span className="ml-1.5 text-[11.5px] text-subtle">{whose.label}</span>}
-              </span>
-              <span className="flex shrink-0 items-center gap-3 text-[11.5px] whitespace-nowrap text-muted">
-                <ProjectState project={p} staged={(ws.staged[p.id] ?? []).length} waits={needs.get(p.id) ?? NOTHING} />
-                <span className="max-sm:hidden">{t.total > 0 ? <TallyWords t={t} short /> : <span className="text-subtle">{p.resources.length} {p.resources.length === 1 ? "resource" : "resources"}</span>}</span>
-              </span>
-              <span title={s.unread ? "Some of its resources' spend couldn't be read: at least this" : undefined} className="w-14 shrink-0 text-right tabular-nums">
-                {cents(s.usd) > 0 ? `${s.unread ? "≥ " : ""}${usd(s.usd)}` : ""}
-              </span>
-            </Link>
-          </li>
-        ))}
-      </ul>
-    </Panel>
-  );
-}
-
 // ── this month ──
 
 /** The days of the month as ticks: gone, today, still to come. */
@@ -135,7 +95,7 @@ function MonthTicks({ elapsed, days }: { elapsed: number; days: number }) {
 }
 
 /** An amount as its figure reads, in cents: a bar is drawn from this, so "$0.00" never has one. */
-const cents = (v: number) => Math.round(v * 100);
+export const cents = (v: number) => Math.round(v * 100);
 
 export const NUMBERS_FRAME = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 

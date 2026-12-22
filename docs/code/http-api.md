@@ -1648,6 +1648,7 @@ POST   /v1/code/me/profile/{id}/confirm → ProfileEntry                the pers
        from now on), its card withdrawn
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
+GET    /v1/code/agents/{owner}/bots/usage → BotsDays                                   member; each bot's last 30 days, today the last
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
        the caller's own chat with the bot (a person; the operator's is the bot's maker's; a bot's, when the bot's
        allow list names it: 403 `cannot_summon` otherwise). One per (bot, person), never closed; nobody else reads it,
@@ -1865,6 +1866,8 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
 InboxItem   = {owner, bot: PublicBot, request: BotRequest, subject: Subject}
 BotUsage    = {month /* "2026-12" */, turns, minutes, usd /* keys only */, tokens: {input, output, cache_read},
                by_credential: {mode, turns, minutes, usd}[] /* by the turns' recorded mode */}
+BotsDays    = {start /* unix day, UTC, of the first of the 30 */, bots: {handle, turns: number[], minutes: number[],
+               tokens: number[] /* in, out and cached */}[] /* only bots with a turn that ran */}
 
 GET  /v1/code/agents/{owner}/bots/settings → OwnerBotSettings                  member; the defaults without a row
 PUT  /v1/code/agents/{owner}/bots/settings Partial<OwnerBotSettings> → OwnerBotSettings

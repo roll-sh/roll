@@ -3320,6 +3320,18 @@ async fn money_is_reserved_before_dispatch() {
     let (_, u) = w.a.req("GET", &format!("{bot}/usage"), None, A).await;
     assert_eq!((u["turns"].as_u64(), u["usd"].as_f64(), u["tokens"]["input"].as_u64(), u["tokens"]["output"].as_u64()), (Some(2), Some(0.6), Some(1000), Some(200)), "{u}");
     assert_eq!((u["by_credential"][0]["mode"].as_str(), u["by_credential"][0]["turns"].as_u64()), (Some("endpoint"), Some(2)), "{u}");
+    // The same turns by day, for every bot at once: today's are the last, and one older than the
+    // 30 days isn't there.
+    let days = async || w.a.req("GET", "/v1/code/agents/acme/bots/usage", None, A).await.1;
+    let sum = |v: &Value| v.as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+    let d = days().await;
+    let rev = &d["bots"][0];
+    assert_eq!((d["bots"].as_array().map(Vec::len), rev["handle"].as_str(), rev["turns"].as_array().map(Vec::len)), (Some(1), Some("rev"), Some(30)), "{d}");
+    assert_eq!((sum(&rev["turns"]), sum(&rev["tokens"]) >= 1200), (2, true), "{d}");
+    w.a.code.db.sql().execute("UPDATE bot_turns SET created_at = created_at - 29 * 86400 WHERE id = ?", [&turn1]).unwrap();
+    w.a.code.db.sql().execute("UPDATE bot_turns SET created_at = created_at - 40 * 86400 WHERE id = ?", [&turn2]).unwrap();
+    let d = days().await;
+    assert_eq!((d["bots"][0]["turns"][0].as_u64(), sum(&d["bots"][0]["turns"])), (Some(1), 1), "{d}");
 }
 
 /// §5.9, §6.6: one plan account runs two sessions at once (a third waits, `plan_busy`). A member's

@@ -15,10 +15,10 @@ import { onDemand } from "../on-demand";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgentsState } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton, ProjectsPanel } from "./home-panels";
+import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton } from "./home-panels";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { useBotMonths, useNumbers } from "@/lib/home-numbers";
+import { useBotDays, useNumbers } from "@/lib/home-numbers";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
@@ -27,11 +27,12 @@ import { takeReturn } from "@/lib/return-to";
 // They show only once their data is here, so their code isn't in the page's first load.
 const NumbersPanel = onDemand(() => import("./home-numbers").then((m) => m.NumbersPanel));
 const ModelsPanel = onDemand(() => import("./home-numbers").then((m) => m.ModelsPanel));
+const ProjectsPanel = onDemand(() => import("./home-numbers").then((m) => m.ProjectsPanel));
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
 
 /**
  * `/dashboard`: what wants the viewer, then how things are going: what the agents did a day at a
- * time beside the month's spend and the models, then each bot's month, what each project runs and
+ * time beside the month's spend and the models, then each bot's days, what each project runs and
  * costs, and the resources by product. In the person's own view it's everything they reach, in an
  * org's the org's. It's to read: bots, projects and agents are opened in the sidebar. A panel with
  * nothing in it isn't there. The page lays itself out by its own width, which a bot's panel beside
@@ -61,7 +62,7 @@ export function Home() {
   // Everyone whose agents count here: the org, or the viewer and every org they're in.
   const numbers = useNumbers(personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [], me);
   const roster = useRoster().bots;
-  const months = useBotMonths(personal ? roster : roster.filter((r) => r.bot.owner === org));
+  const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
@@ -135,14 +136,18 @@ export function Home() {
         {/* Two columns, each as long as what's in it; one alone takes the whole width. */}
         <div className="flex flex-col gap-2.5 @3xl:flex-row @3xl:items-start">
           <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
-            {months.length > 0 && (
+            {bots.length > 0 && (
               <Suspense>
-                <BotsPanel months={months} />
+                <BotsPanel bots={bots} />
               </Suspense>
             )}
           </div>
           <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
-            {known && <ProjectsPanel listed={listed} needs={needs} ws={ws} />}
+            {known && (
+              <Suspense>
+                <ProjectsPanel listed={listed} needs={needs} ws={ws} />
+              </Suspense>
+            )}
             {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
             {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
           </div>

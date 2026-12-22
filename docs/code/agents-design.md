@@ -426,13 +426,20 @@ state, or draw a project's logo inline (only in an `<img>`).
   of projects, per browser. A finger scrolls.
 - **Home** (`components/workspace/home.tsx`) is to read, never a place to run agents from: the
   sidebar is where things are opened (the user's request). What needs the viewer is a row of pills.
-  Then the last 30 days in figures (agent runs, tokens, changes landed), each with how its week
-  compares; the one picked is drawn a day at a time under them, landings in two parts, the viewer's
-  and their agents' (`home-numbers.tsx`, `lib/home-numbers.ts`, from the owners' profiles). Beside it
-  the month's spend and the models; under it each bot's month, a bar in its colour, and each
-  project's cost and what's up in it, then the resources by product. In the viewer's own view it all
-  counts everything they reach; in an org's, the org's. Only what roll counted: never a zero, an
-  empty panel or a list of what isn't there.
+  Then the last 30 days in figures (agent runs, tokens, changes landed), each with how its last full
+  week compares; the one picked is a curve a day at a time under them, landings in two layers, the
+  viewer's and their agents' (`home-numbers.tsx`, `lib/home-numbers.ts`, from the owners' profiles).
+  Beside it the month's spend and a ring of the models; under it each bot's 30 days as a small curve
+  in its colour, all on one scale (`GET …/bots/usage`), and a ring of what each project costs with
+  what's up in it, then the resources by product. In the viewer's own view it all counts everything
+  they reach; in an org's, the org's. Only what roll counted: never a zero, an empty panel or a list
+  of what isn't there, and no line for what has no days (the month's spend has none).
+- **Home's charts** (`components/workspace/charts.tsx`, `lib/curve.ts`): SVG, no library. A curve is
+  a monotone cubic, 2px (1.5px in a row) on a flat wash, so it never goes past a day; its last step
+  is dashed, as today isn't over. The pointer, a finger or ←/→ reads a day: a hairline, a dot and a
+  `pop` beside it; in the bots' rows it reads that day for every bot at once. Another figure glides
+  in (300ms). A ring has at most five parts, in the accent and `--viz-1`, `-2`, `-4`, the rest grey;
+  pointing at a part or its row dims the others and puts it in the middle.
 - **The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`; docs/code/bots.md §10.2): an
   11px subtle "Bots" header with a + , then 36px rows: the head at 26px, the name at 13px/medium
   (600 with something for the viewer), and at the end an accent pill with the number, or "working"
