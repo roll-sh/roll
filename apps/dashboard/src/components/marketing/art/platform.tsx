@@ -17,7 +17,7 @@ export function SecretsArt() {
         const rotated = i === 0;
         return (
           <g key={l.key}>
-            <rect x={14} y={y} width={126} height={26} rx={7} className={rotated ? "stroke-subtle" : "stroke-line-2"} />
+            <rect x={14} y={y} width={126} height={26} rx={7} className={rotated ? "art-hit stroke-subtle" : "stroke-line-2"} />
             <T x={24} y={y + 17} tone={rotated ? "fg" : "muted"} size={9}>
               {l.key}
             </T>
@@ -64,7 +64,7 @@ export function AccessArt() {
           <g key={i}>
             <path
               d={`M160,42 C160,82 ${x},72 ${x},108`}
-              className={ask ? "stroke-accent/80" : none ? "stroke-line-2" : "stroke-subtle"}
+              className={ask ? "stroke-accent/80" : none ? "stroke-line-2" : "art-success stroke-subtle"}
               strokeDasharray={none ? "2 4" : "3 4"}
               {...(none ? {} : flow(1.6 + i * 0.2, 7))}
             />
@@ -76,7 +76,7 @@ export function AccessArt() {
               height={40}
               rx={10}
               strokeDasharray={none ? "3 3" : undefined}
-              className={ask ? "stroke-accent" : none ? "stroke-line-2" : "stroke-subtle"}
+              className={ask ? "stroke-accent" : none ? "stroke-line-2" : "art-success stroke-subtle"}
             />
             <Glyph icon={s.icon} cx={x} cy={128} size={16} className={ask ? "text-accent" : none ? "text-subtle/60" : "text-fg"} />
             <T x={x} y={166} tone={ask ? "accent" : none ? "faint" : "muted"} anchor="middle" size={8.5}>
@@ -112,12 +112,12 @@ export function GatewayArt() {
       <Glyph icon={Route} cx={160} cy={100} size={16} className="text-fg" />
 
       <path d="M178,100 C212,100 214,42 250,42" className="stroke-line-2" strokeDasharray="2 4" />
-      <Cross cx={214} cy={64} s={2.5} />
+      <Cross cx={214} cy={64} s={2.5} className="art-failure stroke-subtle" />
       <path d="M178,100 H250" className="stroke-accent" strokeDasharray="3 4" {...flow(1.1, 7)} />
       <path d="M178,100 C212,100 214,158 250,158" className="stroke-line-2" />
       {[42, 100, 158].map((y, i) => (
         <g key={y}>
-          <rect x={250} y={y - 14} width={56} height={28} rx={8} strokeDasharray={i === 0 ? "3 3" : undefined} className={i === 1 ? "stroke-subtle" : "stroke-line-2"} />
+          <rect x={250} y={y - 14} width={56} height={28} rx={8} strokeDasharray={i === 0 ? "3 3" : undefined} className={i === 1 ? "art-hit stroke-subtle" : "stroke-line-2"} />
           <Glyph icon={KeyRound} cx={266} cy={y} size={13} className={i === 1 ? "text-fg" : "text-subtle"} />
           <T x={278} y={y + 3} tone={i === 1 ? "fg" : "faint"} size={8.5}>
             key {i + 1}

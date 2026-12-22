@@ -8,7 +8,7 @@ import { QueuesArt, StreamsArt, TasksArt } from "./art/messaging";
 import { AccessArt, GatewayArt, SecretsArt } from "./art/platform";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { DEVELOPERS, FEATURED, transcript, type NavLink } from "./nav";
+import { DEVELOPERS, FEATURED, revisitSection, transcript, type NavLink } from "./nav";
 
 /** Each product's drawing, the bento's own (art/), for the Products menu's tile. */
 const ART: Record<string, () => ReactNode> = {
@@ -59,7 +59,7 @@ function Row({ icon: Icon, title, body, href, external, onPoint }: Omit<NavLink,
       {inner}
     </a>
   ) : (
-    <Link href={href} className={ROW} onPointerEnter={onPoint} onFocus={onPoint}>
+    <Link href={href} onClick={revisitSection} className={ROW} onPointerEnter={onPoint} onFocus={onPoint}>
       {inner}
     </Link>
   );
@@ -234,7 +234,7 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
                       <ArrowUpRight className="size-3.5 text-subtle" strokeWidth={1.5} />
                     </a>
                   ) : (
-                    <Link href={l.href} className={item}>
+                    <Link href={l.href} onClick={revisitSection} className={item}>
                       {l.title}
                     </Link>
                   )}

@@ -3,14 +3,20 @@
  * (those come from lib/marketing.ts). Every link here is a route or an anchor that exists: add a
  * page before adding its link.
  */
-import { Activity, GitBranch, LayoutGrid, LogIn, Palette, Plug, Route, Sparkles, Waypoints, KeyRound, type LucideIcon } from "lucide-react";
+import { Calculator, Eye, GitBranch, KeyRound, LayoutGrid, LogIn, Palette, Play, Plug, Route, Waypoints, type LucideIcon } from "lucide-react";
+import type { MouseEvent } from "react";
 import { productBySlug, productHref, type Scene } from "@/lib/marketing";
+
+/** The router skips scrolling when the visitor follows the same section link again. */
+export function revisitSection(event: MouseEvent<HTMLAnchorElement>) {
+  const link = event.currentTarget;
+  if (!link.hash || link.href !== window.location.href || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  document.getElementById(link.hash.slice(1))?.scrollIntoView();
+}
 
 /** Where the CLI's releases live (the installer in `public/install.sh` downloads from it). */
 export const GITHUB = "https://github.com/roll-sh/roll";
-
-/** The home page's sections a link can land on. */
-export const ANCHORS = { products: "/#products", how: "/#how", measured: "/#measured", shipped: "/#shipped" };
 
 export type NavLink = { title: string; body: string; href: string; icon: LucideIcon; external?: boolean };
 
@@ -19,15 +25,16 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
     name: "Get started",
     links: [
       { title: "Dashboard", body: "A project's products on one canvas.", href: "/dashboard", icon: LayoutGrid },
+      { title: "Sandbox pricing", body: "Estimate a month of usage.", href: "/#pricing", icon: Calculator },
       { title: "Sign in", body: "Google, GitHub or a link by email.", href: "/signin", icon: LogIn },
     ],
   },
   {
     name: "Learn",
     links: [
-      { title: "How roll works", body: "One request through the daemon.", href: ANCHORS.how, icon: Waypoints },
-      { title: "Measured", body: "Numbers, beside what they're measured against.", href: ANCHORS.measured, icon: Activity },
-      { title: "Recently shipped", body: "What's new across the products.", href: ANCHORS.shipped, icon: Sparkles },
+      { title: "Deploy demo", body: "Watch an agent ship a storefront.", href: "/#tour", icon: Play },
+      { title: "Bots at work", body: "They monitor traffic, catch errors and do DevOps.", href: "/#how", icon: Waypoints },
+      { title: "Preview demo", body: "Start a preview and ask for a fix.", href: "/#previews", icon: Eye },
     ],
   },
   {
