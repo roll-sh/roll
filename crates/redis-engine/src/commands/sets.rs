@@ -754,8 +754,6 @@ mod tests {
         assert_eq!(call(&mut e, &mut c, &["SINTER", "a", "b"]), Reply::Set(bulks(&["2", "3"])));
         assert_eq!(call(&mut e, &mut c, &["SINTERSTORE", "d", "b", "a"]), Reply::Int(2));
         assert_eq!(call(&mut e, &mut c, &["OBJECT", "ENCODING", "d"]), Reply::bulk("intset"));
-        assert_eq!(call(&mut e, &mut c, &["SDIFFCARD", "2", "b", "a"]), Reply::Int(1));
-        assert_eq!(call(&mut e, &mut c, &["SUNIONCARD", "2", "b", "a"]), Reply::Int(4));
         assert!(!call(&mut e, &mut c, &["SPOP", "a", "10"]).is_error());
         assert_eq!(call(&mut e, &mut c, &["EXISTS", "a"]), Reply::Int(0));
         assert_eq!(call(&mut e, &mut c, &["SMOVE", "b", "n", "x"]), Reply::Int(1));

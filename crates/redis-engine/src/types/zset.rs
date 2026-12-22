@@ -1216,7 +1216,7 @@ impl ZSet {
     pub fn encoding(&self) -> &'static str {
         match &self.enc {
             Enc::Pack(_) => "listpack",
-            Enc::Skip(_) => "skiplist",
+            Enc::Skip(_) => "btree",
         }
     }
 
@@ -1789,11 +1789,11 @@ mod tests {
         }
         assert_eq!(z.encoding(), "listpack");
         z.insert(b"x", 0.5, lim);
-        assert_eq!(z.encoding(), "skiplist");
+        assert_eq!(z.encoding(), "btree");
         assert_eq!(z.len(), 129);
         let mut z = ZSet::new();
         z.insert(&[b'a'; 65], 1.0, lim);
-        assert_eq!(z.encoding(), "skiplist");
+        assert_eq!(z.encoding(), "btree");
         // -0 becomes 0 in a listpack, stays -0 in a skiplist.
         let mut z = ZSet::new();
         z.insert(b"a", -0.0, lim);

@@ -1156,8 +1156,8 @@ mod tests {
         let mut c = Client::new(1);
         run(&mut e, &mut c, "HSET h a 1 b 2");
         assert_eq!(run(&mut e, &mut c, "HPEXPIRE h 100000 FIELDS 1 a"), Reply::Array(vec![Reply::Int(1)]));
-        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING h"), bulk("listpackex"));
-        assert_eq!(e.dbs[0].subexpires.len(), 1);
+        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING h"), bulk("listpack"));
+        assert_eq!(e.dbs[0].field_expires.len(), 1);
         // Expire it "in the past" by rewriting the field's expiry directly.
         assert_eq!(run(&mut e, &mut c, "HPEXPIREAT h 1 FIELDS 1 b"), Reply::Array(vec![Reply::Int(2)]));
         assert_eq!(run(&mut e, &mut c, "HKEYS h"), Reply::Array(vec![bulk("a")]));
@@ -1167,28 +1167,14 @@ mod tests {
         // Active expiry deletes due fields of registered hashes.
         if let Some(crate::Value::Hash(h)) = e.dbs[0].keys.get_mut(&b"h"[..]).and_then(|e| e.into_aggregate_mut()) {
             h.set_expire(b"a", 1);
-            h.set_subexpiry(1);
         }
-        e.dbs[0].sync_subexpiry(b"h");
+        e.dbs[0].sync_field_expiry(b"h");
         e.active_expire(1_000_000);
         assert_eq!(run(&mut e, &mut c, "EXISTS h"), Reply::Int(0));
-        assert_eq!(e.dbs[0].subexpires.len(), 0);
+        assert_eq!(e.dbs[0].field_expires.len(), 0);
         let effects = e.take_effects();
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0].args, vec![Bytes::from("HDEL"), Bytes::from("h"), Bytes::from("a")]);
-    }
-
-    #[test]
-    fn hincrbyfloat_propagates_hsetex() {
-        let mut e = Engine::standalone();
-        let mut c = Client::new(1);
-        run(&mut e, &mut c, "HINCRBYFLOAT h f 1.5");
-        let eff = e.take_effects();
-        let args: Vec<&[u8]> = eff[0].args.iter().map(|a| a.as_ref()).collect();
-        assert_eq!(args, vec![&b"HSETEX"[..], b"h", b"KEEPTTL", b"FIELDS", b"1", b"f", b"1.5"]);
-        run(&mut e, &mut c, "HEXPIRE h 100 FIELDS 1 f");
-        let eff = e.take_effects();
-        assert_eq!(eff[0].args[0].as_ref(), b"HPEXPIREAT");
     }
 
     fn effects(e: &mut Engine) -> Vec<String> {
@@ -1204,19 +1190,21 @@ mod tests {
         let mut c = Client::new(1);
         run(&mut e, &mut c, "HSET h a 1 b 2 c 3");
         effects(&mut e);
-        // Only updated fields, relative time made absolute; a deleted field goes as HDEL first.
+        // Only updated fields, relative time made absolute.
         run(&mut e, &mut c, "HPEXPIREAT h 9999999999999 FIELDS 1 c");
         run(&mut e, &mut c, "HEXPIRE h 100 NX FIELDS 3 a c nofield");
         let eff = effects(&mut e);
         assert_eq!(eff[0], "HPEXPIREAT h 9999999999999 FIELDS 1 c");
-        assert!(eff[1].starts_with("HPEXPIREAT h ") && eff[1].ends_with(" NX FIELDS 1 a"), "{eff:?}");
+        assert!(eff[1].starts_with("HPEXPIREAT h ") && eff[1].ends_with(" FIELDS 1 a"), "{eff:?}");
         run(&mut e, &mut c, "HEXPIRE h 100 GT FIELDS 1 b");
         assert!(effects(&mut e).is_empty());
         run(&mut e, &mut c, "HSETEX h EX 100 FIELDS 1 d 4");
         let eff = effects(&mut e);
         assert!(eff[0].starts_with("HSETEX h PXAT ") && eff[0].ends_with(" FIELDS 1 d 4"), "{eff:?}");
+        run(&mut e, &mut c, "HINCRBYFLOAT h f 1.5");
+        assert_eq!(effects(&mut e), vec!["HSET h f 1.5"]);
         run(&mut e, &mut c, "HGETDEL h FIELDS 2 d nofield");
-        assert_eq!(effects(&mut e), vec!["HDEL h d nofield"]);
+        assert_eq!(effects(&mut e), vec!["HDEL h d"]);
         run(&mut e, &mut c, "HPEXPIREAT h 1 FIELDS 1 b");
         assert_eq!(effects(&mut e), vec!["HDEL h b"]);
         run(&mut e, &mut c, "HGETEX h PERSIST FIELDS 1 a");
@@ -1258,76 +1246,32 @@ mod tests {
     }
 
     #[test]
-    fn lazy_expiry_propagates_hdels_in_the_commands_unit() {
+    fn expired_fields_are_hidden_until_replaced() {
         let mut e = Engine::standalone();
         let mut c = Client::new(1);
-        // Hidden but kept: HGETALL, HLEN.
+        // Reads hide them and delete nothing; HLEN counts them.
         with_expired(&mut e, &mut c, &["a", "b", "c"], 1);
         assert_eq!(run(&mut e, &mut c, "HGETALL h"), Reply::Map(vec![(bulk("b"), bulk("vb")), (bulk("c"), bulk("vc"))]));
-        assert_eq!(run(&mut e, &mut c, "HLEN h"), Reply::Int(3));
-        assert!(effects(&mut e).is_empty());
-        // One deleted field: a lone HDEL.
-        assert_eq!(run(&mut e, &mut c, "HGET h a"), Reply::Nil);
-        assert_eq!(effects(&mut e), vec!["HDEL h a"]);
-        assert_eq!(run(&mut e, &mut c, "HLEN h"), Reply::Int(2));
-        // Several: one transaction, with the command's own effect last.
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 2);
-        run(&mut e, &mut c, "HMGET h a b c");
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h a", "HDEL h b", "EXEC"]);
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 1);
-        assert_eq!(run(&mut e, &mut c, "HSETNX h a z"), Reply::Int(1));
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h a", "HSETNX h a z", "EXEC"]);
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 1);
-        run(&mut e, &mut c, "HINCRBYFLOAT h a 1.5");
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h a", "HSETEX h KEEPTTL FIELDS 1 a 1.5", "EXEC"]);
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 1);
-        run(&mut e, &mut c, "HGETDEL h FIELDS 3 a b zz");
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h a", "HDEL h a b zz", "EXEC"]);
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 2);
-        run(&mut e, &mut c, "HRANDFIELD h");
-        // In expiry order (`b` got the same TTL later, so it sorts first).
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h b", "HDEL h a", "EXEC"]);
-        // HSET overwrites an expired field without expiring it (and counts it as existing).
-        with_expired(&mut e, &mut c, &["a", "b"], 1);
-        assert_eq!(run(&mut e, &mut c, "HSET h a z"), Reply::Int(0));
-        assert_eq!(effects(&mut e), vec!["HSET h a z"]);
-        assert_eq!(run(&mut e, &mut c, "HGET h a"), bulk("z"));
-        // The last field: its HDEL deletes the key on the replica too, no DEL.
-        with_expired(&mut e, &mut c, &["a"], 1);
-        assert_eq!(run(&mut e, &mut c, "HGET h a"), Reply::Nil);
-        assert_eq!(run(&mut e, &mut c, "EXISTS h"), Reply::Int(0));
-        assert_eq!(effects(&mut e), vec!["HDEL h a"]);
-        // Transactions and scripts: the unit is the whole EXEC / script.
-        with_expired(&mut e, &mut c, &["a", "b", "c"], 1);
-        run(&mut e, &mut c, "MULTI");
-        run(&mut e, &mut c, "HGET h a");
-        run(&mut e, &mut c, "HSET h d 1");
-        run(&mut e, &mut c, "EXEC");
-        assert_eq!(effects(&mut e), vec!["MULTI", "HDEL h a", "HSET h d 1", "EXEC"]);
-    }
-
-    #[test]
-    fn replicas_hide_expired_fields_without_deleting() {
-        let mut e = Engine::standalone();
-        let mut c = Client::new(1);
-        with_expired(&mut e, &mut c, &["a", "b"], 1);
-        with_expired(&mut e, &mut c, &["a"], 1);
-        e.replica = true;
         assert_eq!(run(&mut e, &mut c, "HGET h a"), Reply::Nil);
         assert_eq!(run(&mut e, &mut c, "HEXISTS h a"), Reply::Int(0));
+        assert_eq!(run(&mut e, &mut c, "HLEN h"), Reply::Int(3));
+        assert!(effects(&mut e).is_empty());
+        assert_eq!(e.stats.expired_fields, 0);
+        // A write takes an expired field's place as a new one.
+        assert_eq!(run(&mut e, &mut c, "HSET h a z"), Reply::Int(1));
+        assert_eq!(effects(&mut e), vec!["HSET h a z"]);
+        assert_eq!(e.stats.expired_fields, 1);
+        assert_eq!(run(&mut e, &mut c, "HGET h a"), bulk("z"));
+        with_expired(&mut e, &mut c, &["a", "b"], 1);
+        assert_eq!(run(&mut e, &mut c, "HINCRBY h a 5"), Reply::Int(5));
+        assert_eq!(run(&mut e, &mut c, "HTTL h FIELDS 1 a"), Reply::Array(vec![Reply::Int(-1)]));
+        // The same on a replica.
+        with_expired(&mut e, &mut c, &["a"], 1);
+        e.replica = true;
         assert_eq!(run(&mut e, &mut c, "HGETALL h"), Reply::Map(vec![]));
         assert_eq!(run(&mut e, &mut c, "HLEN h"), Reply::Int(1));
-        // No expiry on a replica: HRANDFIELD picks among every field.
-        assert_eq!(run(&mut e, &mut c, "HRANDFIELD h"), bulk("a"));
-        assert_eq!(run(&mut e, &mut c, "HRANDFIELD h -2"), Reply::Array(vec![bulk("a"), bulk("a")]));
         assert_eq!(run(&mut e, &mut c, "EXISTS h"), Reply::Int(1));
         assert!(effects(&mut e).is_empty());
-        assert_eq!(e.stats.expired_subkeys, 0);
-        // Promoted: the next access deletes it.
-        e.replica = false;
-        assert_eq!(run(&mut e, &mut c, "HGET h a"), Reply::Nil);
-        assert_eq!(run(&mut e, &mut c, "EXISTS h"), Reply::Int(0));
-        assert_eq!(e.stats.expired_subkeys, 1);
     }
 
     #[test]

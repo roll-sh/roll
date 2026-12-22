@@ -40,7 +40,7 @@ impl<S: Src> Dec<'_, S> {
                 if !items.len().is_multiple_of(3) {
                     return Err(bad("hash listpack with a partial entry"));
                 }
-                let mut entries = items.chunks_exact(3);
+                let mut entries = items.as_chunks::<3>().0.iter();
                 let mut ib = itoa::Buffer::new();
                 let h = self.hash_fields((items.len() / 3) as u64, |_, a, b| {
                     let e = entries.next().ok_or(bad("hash listpack with a partial entry"))?;

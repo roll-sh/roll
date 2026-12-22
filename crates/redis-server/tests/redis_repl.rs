@@ -1,5 +1,5 @@
-//! Redis' replication protocol against real Redis 8 (Docker): a Redis replica following roll,
-//! `redis-cli --rdb`, roll following a Redis primary with REPLICAOF, and failover both ways with
+//! Redis' replication protocol against real Valkey (Docker): a Valkey replica following roll,
+//! `valkey-cli --rdb`, roll following a Valkey primary with REPLICAOF, and failover both ways with
 //! partial resynchronization. Skipped without Docker unless ROLL_COMPAT_REQUIRED is set.
 
 use redis_engine::{Config, Reply};
@@ -24,9 +24,9 @@ impl Container {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!("roll-psync-{}-{}-{n}", std::process::id(), redis_engine::util::now_us() % 1_000_000);
-        let image = std::env::var("ROLL_COMPAT_IMAGE").unwrap_or_else(|_| "redis:8.10.3-alpine@sha256:71885d8cc6e42f2bc0aa2eb853bfc4be200b5108a46ac50e117ae1df0531fb80".into());
+        let image = std::env::var("ROLL_COMPAT_IMAGE").unwrap_or_else(|_| "valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c".into());
         let out = Command::new("docker")
-            .args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::6379", &image, "redis-server", "--save", "", "--repl-diskless-sync-delay", "0"])
+            .args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::6379", &image, "valkey-server", "--save", "", "--repl-diskless-sync-delay", "0"])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -41,7 +41,7 @@ impl Container {
 
     /// `redis-cli` inside the container (`-p 6390`: the replica started there).
     fn cli(&self, args: &[&str]) -> String {
-        let out = Command::new("docker").args(["exec", &self.0, "redis-cli"]).args(args).output().unwrap();
+        let out = Command::new("docker").args(["exec", &self.0, "valkey-cli"]).args(args).output().unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -146,7 +146,7 @@ async fn redis_replication_protocol() {
     cmd(&mut r, &["SELECT", "2"]).await;
     cmd(&mut r, &["SET", "b", "2"]).await;
     cmd(&mut r, &["SELECT", "0"]).await;
-    let started = ctr.sh(&format!("redis-server --port 6390 --replicaof host.docker.internal {rport} --daemonize yes --save '' --logfile /tmp/r.log"));
+    let started = ctr.sh(&format!("valkey-server --port 6390 --replicaof host.docker.internal {rport} --daemonize yes --save '' --logfile /tmp/r.log"));
     let synced = || ctr.cli(&["-p", "6390", "INFO", "replication"]).contains("master_link_status:up");
     for _ in 0..300 {
         if synced() {
@@ -220,13 +220,13 @@ async fn redis_replication_protocol() {
     eventually("writes after the resync", || ctr.cli(&["-p", "6390", "GET", "after"]) == "resume").await;
     assert_eq!(field(&info(&mut r, "stats").await, "sync_full").as_deref(), Some("1"));
     ctr.cli(&["-p", "6390", "SHUTDOWN", "NOSAVE"]);
-    // (redis-check-rdb has no modules: keep module values out of the snapshot it checks.)
+    // (valkey-check-rdb has no modules: keep module values out of the snapshot it checks.)
     cmd(&mut r, &["DEL", "tsrc", "tdst"]).await;
 
-    // ---- redis-cli --rdb: a snapshot Redis' own checker accepts ----
-    let out = ctr.sh(&format!("redis-cli -h host.docker.internal -p {rport} --rdb /tmp/roll.rdb && redis-check-rdb /tmp/roll.rdb"));
+    // ---- valkey-cli --rdb: a snapshot Valkey's own checker accepts ----
+    let out = ctr.sh(&format!("valkey-cli -h host.docker.internal -p {rport} --rdb /tmp/roll.rdb && valkey-check-rdb /tmp/roll.rdb"));
     assert!(out.contains("RDB looks OK"), "{out}");
-    let out = ctr.sh(&format!("redis-cli -h host.docker.internal -p {rport} --functions-rdb /tmp/f.rdb && redis-check-rdb /tmp/f.rdb"));
+    let out = ctr.sh(&format!("valkey-cli -h host.docker.internal -p {rport} --functions-rdb /tmp/f.rdb && valkey-check-rdb /tmp/f.rdb"));
     assert!(out.contains("RDB looks OK") && out.contains("functions"), "{out}");
 
     // ---- roll follows a Redis primary ----

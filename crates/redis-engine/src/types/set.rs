@@ -65,15 +65,6 @@ impl Ints {
         ints_dispatch!(self, v => v.len())
     }
 
-    /// Bytes per member.
-    fn width(&self) -> usize {
-        match self {
-            Ints::W16(_) => 2,
-            Ints::W32(_) => 4,
-            Ints::W64(_) => 8,
-        }
-    }
-
     fn get(&self, i: usize) -> i64 {
         match self {
             Ints::W16(v) => v[i].into(),

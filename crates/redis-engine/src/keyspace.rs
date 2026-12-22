@@ -893,7 +893,7 @@ mod tests {
     use crate::dict::Dict;
 
     fn snap(e: &Entry) -> String {
-        format!("{:?}/{}/{}/{}/{}/{}", e.value, e.expire, e.lru, e.sized, e.obj, e.sds)
+        format!("{:?}/{}/{}/{}", e.value, e.expire, e.lru, e.obj)
     }
 
     fn value(r: &mut Rng) -> Value {
@@ -956,7 +956,7 @@ mod tests {
                         if r.next_u64().is_multiple_of(3) {
                             e.expire = 1_000 + (r.next_u64() % 1_000_000) as i64;
                         }
-                        (e.sized, e.obj, e.sds) = (r.next_u64() as u16, r.next_u64() as u8, r.next_u64() as u8);
+                        e.obj = r.next_u64() as u8;
                         ks.insert_new(&k, e.clone());
                         if e.expire != 0 {
                             m.vol.insert_new(Str::from_slice(&k), ());
@@ -991,12 +991,12 @@ mod tests {
                     let lru = r.next_u64() as u32;
                     if let Some(e) = m.keys.get_mut(&k) {
                         e.lru = lru;
-                        e.sds = e.sds.wrapping_add(1);
+                        e.obj = e.obj.wrapping_add(1);
                     }
                     if let Some(mut e) = ks.get_mut(&k) {
                         e.set_lru(lru);
-                        let s = e.sds();
-                        e.set_sds(s.wrapping_add(1));
+                        let o = e.obj();
+                        e.set_obj(o.wrapping_add(1));
                     }
                 }
                 7 => {
@@ -1028,11 +1028,11 @@ mod tests {
         }
         let mut n = 0;
         ks.for_each_mut(|mut e| {
-            e.set_sized(1);
+            e.set_obj(1);
             n += 1;
         });
         assert_eq!(n, m.keys.len());
-        assert!(ks.iter().all(|(_, e)| Fields::sized(&e) == 1));
+        assert!(ks.iter().all(|(_, e)| e.obj() == 1));
         ks.clear();
         assert!(ks.is_empty() && ks.expires_is_empty());
     }
@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     fn node_sizes() {
         assert_eq!(std::mem::size_of::<Head>(), 12);
-        let meta = Meta { lru: 0, sized: 0, obj: 0, sds: 0 };
+        let meta = Meta { lru: 0, obj: 0 };
         let size = |key: &[u8], exp: i64, v: &[u8]| {
             let p = node_new(key, meta, exp, Value::str(v));
             let n = NodeRef::new(p).shape().size;

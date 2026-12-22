@@ -54,7 +54,9 @@ fn sds_size(len: usize) -> usize {
 /// Whether a value of `val_len` is embedded next to a key of `key_len` and an expiry
 /// (`shouldEmbedStringObject`): the object without its value pointer, then each part.
 fn embeds(key_len: usize, val_len: usize, expire: bool) -> bool {
-    8 + 1 + sds_size(key_len) + if expire { 8 } else { 0 } + 3 + val_len + 1 <= EMBED_MAX
+    let object = 8 + 1 + sds_size(key_len) + if expire { 8 } else { 0 };
+    let value = 3 + val_len + 1;
+    object + value <= EMBED_MAX
 }
 
 /// The stored encoding of a string under a key of `key_len`.

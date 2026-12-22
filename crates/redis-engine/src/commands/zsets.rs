@@ -1544,7 +1544,7 @@ mod tests {
         for i in 0..300 {
             run(&mut e, &mut c, &format!("ZADD z {i} m{i}"));
         }
-        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING z"), Reply::bulk("skiplist"));
+        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING z"), Reply::bulk("btree"));
         assert_eq!(run(&mut e, &mut c, "ZRANK z m150"), Reply::Int(150));
         assert_eq!(run(&mut e, &mut c, "ZRANGEBYSCORE z 10 12"), Reply::bulks(["m10", "m11", "m12"]));
         assert_eq!(run(&mut e, &mut c, "ZREVRANGE z 0 1"), Reply::bulks(["m299", "m298"]));

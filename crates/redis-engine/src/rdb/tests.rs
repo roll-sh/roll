@@ -1,5 +1,5 @@
 use super::encode::{put_len, put_string};
-use super::listpack::{Item, LpWriter};
+use super::listpack::Item;
 use super::*;
 use crate::client::Client;
 use crate::engine::Engine;
@@ -8,9 +8,9 @@ use crate::util::Rng;
 use bytes::Bytes;
 use redis_proto::Reply;
 
-#[path = "redis_cases.rs"]
-mod redis_cases;
-use redis_cases::{CAPTURED_AT, ENCODINGS, REDIS};
+#[path = "captured.rs"]
+mod captured;
+use captured::{ENCODINGS, OLD, VALKEY};
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -29,15 +29,24 @@ fn payload(obj: &[u8]) -> Vec<u8> {
     p
 }
 
-fn redis(name: &str) -> Vec<u8> {
-    unhex(REDIS.iter().find(|(n, _)| *n == name).unwrap().1)
+fn valkey(name: &str) -> Vec<u8> {
+    unhex(VALKEY.iter().find(|(n, _)| *n == name).unwrap().1)
+}
+
+/// An object of one of roll's old snapshots.
+fn old(name: &str) -> Result<Value, RdbError> {
+    let p = unhex(OLD.iter().find(|(n, _)| *n == name).unwrap().1);
+    let c = cfg();
+    let mut d = Dec::new(SliceSrc::new(&p), &c, OLD_SNAPSHOT);
+    let t = d.byte()?;
+    d.old_object(t)
 }
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
 
-/// The commands that built each case in `redis_cases.rs` (mirrors the capture script).
+/// The commands that built each case in `captured.rs` (mirrors the capture script).
 fn commands() -> Vec<(&'static str, Vec<Vec<String>>)> {
     let mut c: Vec<(&'static str, Vec<Vec<String>>)> = Vec::new();
     let set = |k: &str, v: String| vec![vec!["SET".into(), k.to_string(), v]];
@@ -96,25 +105,14 @@ fn commands() -> Vec<(&'static str, Vec<Vec<String>>)> {
     };
     c.push(("h_ht", vec![fields("h_ht", 200)]));
     c.push((
-        "h_lpex",
+        "h_ttl",
         vec![
-            s(&["HSET", "h_lpex", "a", "1", "b", "2", "c", "3", "d", "4"]),
-            s(&["HPEXPIREAT", "h_lpex", "4102444800000", "FIELDS", "1", "b"]),
-            s(&["HPEXPIREAT", "h_lpex", "4102444801000", "FIELDS", "1", "a"]),
-            s(&["HPEXPIREAT", "h_lpex", "4102444800000", "FIELDS", "1", "d"]),
+            s(&["HSET", "h_ttl", "a", "1", "b", "2", "c", "3", "d", "4"]),
+            s(&["HPEXPIREAT", "h_ttl", "4102444800000", "FIELDS", "1", "b"]),
+            s(&["HPEXPIREAT", "h_ttl", "4102444801000", "FIELDS", "1", "a"]),
+            s(&["HPEXPIREAT", "h_ttl", "4102444800000", "FIELDS", "1", "d"]),
         ],
     ));
-    for (name, n) in [("h_lpex_big", 100), ("h_htex", 200)] {
-        c.push((
-            name,
-            vec![
-                fields(name, n),
-                s(&["HPEXPIREAT", name, "4102444800000", "FIELDS", "2", "field:3", "field:7"]),
-                s(&["HPEXPIREAT", name, "4102444900000", "FIELDS", "1", "field:9"]),
-            ],
-        ));
-    }
-
     c.push((
         "x_plain",
         vec![
@@ -137,8 +135,8 @@ fn commands() -> Vec<(&'static str, Vec<Vec<String>>)> {
     c
 }
 
-/// Cases whose bytes depend on hash-table order or the clock: compared by content.
-const UNORDERED: &[&str] = &["set_ht", "h_ht", "h_htex"];
+/// Cases whose bytes depend on hash-table order: compared by content.
+const UNORDERED: &[&str] = &["set_ht", "h_ht", "h_ttl"];
 
 fn engine() -> (Engine, Client) {
     let mut e = Engine::standalone();
@@ -164,26 +162,26 @@ fn contents(v: &Value) -> String {
         Value::Set(s) => s.iter_members().map(|m| format!("{m:?}")).collect(),
         Value::ZSet(z) => return format!("{:?}", z.iter().collect::<Vec<_>>()),
         Value::Hash(h) => h.iter().map(|(f, v, at)| format!("{f:?}={v:?}@{at}")).collect(),
-        Value::Stream(_) => return format!("{:?}", dump(v.view(), CAPTURED_AT)),
+        Value::Stream(_) => return format!("{:?}", dump(v.view())),
     };
     parts.sort();
     format!("{} {}", v.encoding(), parts.join(","))
 }
 
 #[test]
-fn redis_payloads_restore_and_dump_identically() {
+fn valkey_payloads_restore_and_dump_identically() {
     let cfg = cfg();
-    for &(name, hex) in REDIS {
+    for &(name, hex) in VALKEY {
         let p = unhex(hex);
-        let v = restore_at(&p, &cfg, CAPTURED_AT).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let v = restore(&p, &cfg).unwrap_or_else(|e| panic!("{name}: {e}"));
         let enc = ENCODINGS.iter().find(|(n, _)| *n == name).unwrap().1;
-        // String encodings depend on Redis 8's key embedding; aggregates must match.
+        // A string's encoding depends on its key too; aggregates must match.
         if !name.starts_with("s_") {
             assert_eq!(v.encoding(), enc, "{name}: encoding");
         }
-        let again = dump(v.view(), CAPTURED_AT);
+        let again = dump(v.view());
         if UNORDERED.contains(&name) {
-            let back = restore_at(&again, &cfg, CAPTURED_AT).unwrap();
+            let back = restore(&again, &cfg).unwrap();
             assert_eq!(contents(&back), contents(&v), "{name}");
         } else {
             assert_eq!(again, p, "{name}: re-encoded bytes differ");
@@ -192,7 +190,7 @@ fn redis_payloads_restore_and_dump_identically() {
 }
 
 #[test]
-fn engine_dump_matches_redis_bytes() {
+fn engine_dump_matches_valkey_bytes() {
     let (mut e, mut c) = engine();
     for (name, cmds) in commands() {
         for cmd in &cmds {
@@ -201,62 +199,53 @@ fn engine_dump_matches_redis_bytes() {
             assert!(!r.is_error(), "{name}: {cmd:?} -> {r:?}");
         }
         let Reply::Bulk(got) = call(&mut e, &mut c, &[b"DUMP", name.as_bytes()]) else { panic!("{name}: no value") };
-        let want = redis(name);
+        let want = valkey(name);
         if UNORDERED.contains(&name) {
             let a = restore(&got, &cfg()).unwrap();
             let b = restore(&want, &cfg()).unwrap();
             assert_eq!(contents(&a), contents(&b), "{name}");
         } else {
-            assert_eq!(got.as_ref(), &want[..], "{name}: engine DUMP differs from Redis");
+            assert_eq!(got.as_ref(), &want[..], "{name}: engine DUMP differs from Valkey");
         }
     }
 }
 
 #[test]
-fn streams_with_groups_nack_zone_and_idmp() {
-    let cfg = cfg();
-    let v = restore_at(&redis("x_groups"), &cfg, CAPTURED_AT).unwrap();
-    let Value::Stream(s) = &v else { panic!() };
+fn streams_with_groups() {
+    let Value::Stream(s) = restore(&valkey("x_groups"), &cfg()).unwrap() else { panic!() };
     assert_eq!(s.entries.len(), 6);
     let names: Vec<&[u8]> = s.groups.iter().map(|(n, _)| n).collect();
     assert_eq!(names, [&b"g0"[..], b"g1", b"g2"]);
     let g1 = s.groups.get(b"g1").unwrap();
-    assert_eq!(g1.pel_len(), 4);
-    assert_eq!(g1.nacked_count(), 1);
-    assert_eq!(g1.by_time().next(), Some(StreamId::new(4, 0)));
-    assert!(g1.nack(StreamId::new(4, 0)).unwrap().consumer.is_none());
+    assert_eq!(g1.pel_len(), 3);
     assert_eq!(g1.nack(StreamId::new(2, 0)).unwrap().delivery_count, 4);
     let cons: Vec<(&[u8], usize)> = g1.consumers().map(|(n, c)| (n, c.pending())).collect();
     assert_eq!(cons, [(&b"alice"[..], 1), (b"bob", 2), (b"carol", 0)]);
     assert_eq!(g1.consumer(b"carol").unwrap().active_time, -1);
     assert_eq!(s.groups.get(b"g2").unwrap().entries_read, 7);
-
-    let v = restore_at(&redis("x_idmp"), &cfg, CAPTURED_AT).unwrap();
-    let Value::Stream(s) = &v else { panic!() };
-    assert_eq!((s.idmp_duration, s.idmp_maxsize, s.iids_added, s.iids_duplicates), (300, 50, 4, 1));
-    assert_eq!(s.idmp.producers().map(|(_, p)| p.len()).collect::<Vec<_>>(), [2, 1]);
-    // Long after the window, IIDs are dropped on load and on save.
-    let later = CAPTURED_AT + 301_000;
-    let v = restore_at(&redis("x_idmp"), &cfg, later).unwrap();
-    let Value::Stream(s) = &v else { panic!() };
-    assert!(s.idmp.is_empty());
-    let v = restore_at(&redis("x_idmp"), &cfg, CAPTURED_AT).unwrap();
-    let late = dump(v.view(), later);
-    let Value::Stream(s) = restore_at(&late, &cfg, CAPTURED_AT).unwrap() else { panic!() };
-    assert!(s.idmp.is_empty());
 }
 
 #[test]
-fn hash_field_ttls_register_subexpiry() {
-    let v = restore_at(&redis("h_lpex"), &cfg(), CAPTURED_AT).unwrap();
-    let Value::Hash(h) = &v else { panic!() };
-    assert_eq!(h.subexpiry(), 4102444800000);
-    let order: Vec<(&[u8], i64)> = h.iter().map(|(f, _, at)| (f, at)).collect();
-    // A field given the same expiry later goes first (`listpackExAddInternal`).
-    assert_eq!(order, [(&b"d"[..], 4102444800000), (b"b", 4102444800000), (b"a", 4102444801000), (b"c", 0)]);
-    let v = restore_at(&redis("h_htex"), &cfg(), CAPTURED_AT).unwrap();
-    let Value::Hash(h) = &v else { panic!() };
-    assert_eq!((h.subexpiry(), h.expire_of(b"field:9")), (4102444800000, Some(4102444900000)));
+fn old_snapshots_objects_load() {
+    let Value::Hash(h) = old("h_lpex").unwrap() else { panic!() };
+    assert_eq!(h.min_expire(), 4102444800000);
+    let mut fields: Vec<(&[u8], i64)> = h.iter().map(|(f, _, at)| (f, at)).collect();
+    fields.sort();
+    assert_eq!(fields, [(&b"a"[..], 4102444801000), (b"b", 4102444800000), (b"c", 0), (b"d", 4102444800000)]);
+    let Value::Hash(h) = old("h_htex").unwrap() else { panic!() };
+    assert_eq!((h.len(), h.min_expire(), h.expire_of(b"field:9")), (200, 4102444800000, Some(4102444900000)));
+    let Value::Hash(h) = old("h_lpex_big").unwrap() else { panic!() };
+    assert_eq!((h.len(), h.expire_of(b"field:3"), h.expire_of(b"field:4")), (100, Some(4102444800000), Some(0)));
+
+    let Value::Stream(s) = old("x_plain").unwrap() else { panic!() };
+    assert_eq!((s.entries.len(), s.entries.last_id()), (3, StreamId::new(3, 5)));
+    let Value::Stream(s) = old("x_idmp").unwrap() else { panic!() };
+    assert!(!s.is_empty());
+    let Value::Stream(s) = old("x_groups").unwrap() else { panic!() };
+    // One entry was pending without a consumer: it goes back to the group.
+    let g1 = s.groups.get(b"g1").unwrap();
+    assert_eq!((g1.pel_len(), g1.consumer(b"bob").unwrap().pending()), (3, 2));
+    assert!(g1.nack(StreamId::new(4, 0)).is_none());
 }
 
 #[test]
@@ -271,38 +260,26 @@ fn conversions_follow_config() {
     };
     for (name, enc) in [
         ("h_lp", "hashtable"),
-        ("h_lpex", "hashtable"),
+        ("h_ttl", "hashtable"),
         ("set_lp", "hashtable"),
         ("set_int16", "hashtable"),
-        ("z_lp", "skiplist"),
+        ("z_lp", "btree"),
         ("l_small", "listpack"),
     ] {
-        let v = restore_at(&redis(name), &tiny, CAPTURED_AT).unwrap();
+        let v = restore(&valkey(name), &tiny).unwrap();
         assert_eq!(v.encoding(), enc, "{name}");
     }
     // And large encodings shrink back when they fit (types that are rebuilt on load).
     let big = Config { zset_max_listpack_entries: 1000, ..cfg() };
-    assert_eq!(restore_at(&redis("z_skip"), &big, CAPTURED_AT).unwrap().encoding(), "listpack");
+    assert_eq!(restore(&valkey("z_skip"), &big).unwrap().encoding(), "listpack");
     let one = Config { list_max_listpack_size: -5, ..cfg() };
-    assert_eq!(restore_at(&redis("l_large"), &one, CAPTURED_AT).unwrap().encoding(), "quicklist");
+    assert_eq!(restore(&valkey("l_large"), &one).unwrap().encoding(), "quicklist");
 }
 
 fn obj(t: u8, body: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
     let (mut o, mut z) = (vec![t], Vec::new());
     body(&mut o, &mut z);
     payload(&o)
-}
-
-fn listpack(items: &[Item]) -> Vec<u8> {
-    let mut b = Vec::new();
-    let mut w = LpWriter::new(&mut b);
-    for it in items {
-        match *it {
-            Item::Int(v) => w.int(v),
-            Item::Str(s) => w.str(s),
-        }
-    }
-    w.finish().to_vec()
 }
 
 #[test]
@@ -378,33 +355,15 @@ fn legacy_types_load() {
     .unwrap();
     // Several nodes stay a quicklist (only a single small node becomes a listpack).
     assert_eq!((v.encoding(), contents(&v).len() > 10), ("quicklist", true));
-    // Pre-GA hash field TTLs: absolute times, no min-expire prefix.
-    let p = obj(ty::HASH_METADATA_PRE_GA, |o, z| {
-        put_len(o, 2);
-        put_len(o, 0);
-        strs(o, z, &[b"a", b"1"]);
-        put_len(o, 4102444800000);
-        strs(o, z, &[b"b", b"2"]);
-    });
-    let Value::Hash(h) = restore(&p, &c).unwrap() else { panic!() };
-    assert_eq!((h.is_listpack_ex(), h.expire_of(b"b"), h.subexpiry()), (true, Some(4102444800000), 4102444800000));
-    let lp = listpack(&[Item::Str(b"a"), Item::Str(b"1"), Item::Int(4102444800000), Item::Str(b"b"), Item::Str(b"2"), Item::Int(0)]);
-    let Value::Hash(h) = restore(&obj(ty::HASH_LISTPACK_EX_PRE_GA, |o, z| put_string(o, &lp, z)), &c).unwrap() else {
-        panic!()
-    };
-    assert_eq!(h.expire_of(b"a"), Some(4102444800000));
-    // Expiries out of order are rejected.
-    let lp = listpack(&[Item::Str(b"a"), Item::Str(b"1"), Item::Int(0), Item::Str(b"b"), Item::Str(b"2"), Item::Int(9)]);
-    assert!(restore(&obj(ty::HASH_LISTPACK_EX_PRE_GA, |o, z| put_string(o, &lp, z)), &c).is_err());
 }
 
-/// Rewrite a type-27 stream payload without groups or IDMP producers into an older layout.
-fn old_stream(p27: &[u8], t: u8, groups: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
+/// Rewrite a stream payload without groups into an older layout.
+fn old_stream(p: &[u8], t: u8, groups: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
     // Trailing metadata of the source (all small values): length, last, first, max-deleted,
-    // entries-added, 0 groups, idmp duration/max (2 bytes each), 0 producers, iids x2.
-    let obj = &p27[..p27.len() - 10];
-    let meta = &obj[obj.len() - 16..];
-    let mut o = obj[..obj.len() - 16].to_vec();
+    // entries-added, 0 groups.
+    let obj = &p[..p.len() - 10];
+    let meta = &obj[obj.len() - 9..];
+    let mut o = obj[..obj.len() - 9].to_vec();
     o[0] = t;
     o.extend_from_slice(&meta[..3]); // length, last
     if t >= ty::STREAM_LISTPACKS_2 {
@@ -418,7 +377,7 @@ fn old_stream(p27: &[u8], t: u8, groups: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)
 #[test]
 fn old_stream_layouts_load() {
     let c = cfg();
-    let p = redis("x_plain");
+    let p = valkey("x_plain");
     for t in [ty::STREAM_LISTPACKS, ty::STREAM_LISTPACKS_2] {
         let v = restore(&old_stream(&p, t, |o, _| put_len(o, 0)), &c).unwrap();
         let Value::Stream(s) = &v else { panic!() };
@@ -428,7 +387,7 @@ fn old_stream_layouts_load() {
             assert_eq!((s.entries.entries_added(), s.entries.max_deleted_id()), (3, StreamId::default()));
         }
     }
-    // A group in the v3 layout (active time, no NACK zone), and one in v1 (no entries_read).
+    // A group in the v3 layout (active time), and one in v1 (no entries_read).
     let group = |o: &mut Vec<u8>, z: &mut Vec<u8>, t: u8| {
         put_len(o, 1);
         put_string(o, b"g", z);
@@ -466,18 +425,17 @@ fn old_stream_layouts_load() {
 #[test]
 fn rejects_bad_payloads() {
     let c = cfg();
-    let mut p = redis("s_small");
+    let mut p = valkey("s_small");
     let n = p.len();
     p[n - 1] ^= 1;
     assert!(matches!(restore(&p, &c), Err(RdbError::Checksum)));
-    let mut p = redis("s_small");
-    p[n - 10] = 16;
-    assert!(matches!(restore(&p, &c), Err(RdbError::Version(16))));
+    let mut p = valkey("s_small");
+    p[n - 10] = 82;
+    assert!(matches!(restore(&p, &c), Err(RdbError::Version(82))));
+    // Another product's versions, unless the config is relaxed.
+    p[n - 10] = 14;
+    assert!(matches!(restore(&p, &c), Err(RdbError::Version(14))));
     assert!(matches!(restore(b"short", &c), Err(RdbError::Checksum)));
-    // A zero CRC is not checked.
-    let mut p = redis("s_small");
-    p[n - 8..].fill(0);
-    assert!(restore(&p, &c).is_ok());
     // Modules and other things this engine can't hold.
     for t in [ty::MODULE_PRE_GA, ty::MODULE_2] {
         assert!(matches!(restore(&payload(&[t, 0]), &c), Err(RdbError::Unsupported(_))), "type {t}");
@@ -495,14 +453,14 @@ fn rejects_bad_payloads() {
 fn fuzz_never_panics() {
     let c = cfg();
     let mut rng = Rng::seeded(7);
-    for &(name, hex) in REDIS {
+    for &(name, hex) in VALKEY {
         let p = unhex(hex);
         let obj = &p[..p.len() - 10];
         let step = (obj.len() / 300).max(1);
         for cut in (0..obj.len()).step_by(step) {
             // Reading may run into the footer (as in Redis): only a clean result is required.
-            let _ = restore_at(&payload(&obj[..cut]), &c, CAPTURED_AT);
-            let mut d = Dec::new(SliceSrc::new(&obj[..cut]), &c, CAPTURED_AT, RDB_VERSION);
+            let _ = restore(&payload(&obj[..cut]), &c);
+            let mut d = Dec::new(SliceSrc::new(&obj[..cut]), &c, RDB_VERSION);
             assert!(d.byte().and_then(|t| d.object(t)).is_err(), "{name} cut at {cut}");
         }
         for _ in 0..300 {
@@ -511,9 +469,9 @@ fn fuzz_never_panics() {
                 let i = rng.below(o.len());
                 o[i] = rng.next_u64() as u8;
             }
-            if let Ok(v) = restore_at(&payload(&o), &c, CAPTURED_AT) {
-                let again = dump(v.view(), CAPTURED_AT);
-                restore_at(&again, &c, CAPTURED_AT).unwrap_or_else(|e| panic!("{name}: re-dump fails: {e}"));
+            if let Ok(v) = restore(&payload(&o), &c) {
+                let again = dump(v.view());
+                restore(&again, &c).unwrap_or_else(|e| panic!("{name}: re-dump fails: {e}"));
             }
         }
     }
@@ -526,7 +484,7 @@ fn fuzz_never_panics() {
         }
     }
     // Huge claimed lengths with no data behind them.
-    for t in [ty::STRING, ty::LIST, ty::SET, ty::HASH, ty::ZSET_2, ty::STREAM_LISTPACKS_5] {
+    for t in [ty::STRING, ty::LIST, ty::SET, ty::HASH, ty::ZSET_2, ty::STREAM_LISTPACKS_3] {
         let o = [t, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0];
         assert!(restore(&payload(&o), &c).is_err());
     }
@@ -554,14 +512,14 @@ fn save_and_load_multiple_dbs() {
     let mut file = Vec::new();
     let funcs = vec![b"#!lua name=lib\nredis.register_function('f', function() return 1 end)".to_vec()];
     save(e.dbs.iter().enumerate(), &[("extra", "yes")], &funcs, &mut file).unwrap();
-    assert_eq!(&file[..9], b"REDIS0015");
+    assert_eq!(&file[..9], b"VALKEY081");
 
     let mut got: Vec<(usize, Vec<u8>, i64, Vec<u8>)> = Vec::new();
     let mut aux = Vec::new();
     let mut fns = Vec::new();
     let info = load(&file[..], &cfg(), |it| {
         match it {
-            LoadItem::Entry { db, key, entry } => got.push((db, key.to_vec(), entry.expire, dump(entry.value.view(), 0))),
+            LoadItem::Entry { db, key, entry } => got.push((db, key.to_vec(), entry.expire, dump(entry.value.view()))),
             LoadItem::Aux { key, value } => aux.push((String::from_utf8_lossy(key).into_owned(), String::from_utf8_lossy(value).into_owned())),
             LoadItem::Function(f) => fns.push(f),
             LoadItem::ResizeDb { .. } => {}
@@ -569,17 +527,17 @@ fn save_and_load_multiple_dbs() {
         Ok(())
     })
     .unwrap();
-    assert_eq!((info.version, info.functions, info.expired), (15, 1, 0));
+    assert_eq!((info.version, info.functions, info.expired), (81, 1, 0));
     assert_eq!(fns, funcs);
     let keys: Vec<&str> = aux.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["redis-ver", "redis-bits", "ctime", "used-mem", "extra", "aof-base"]);
+    assert_eq!(keys, ["valkey-ver", "redis-bits", "ctime", "used-mem", "extra", "aof-base"]);
     let total: usize = e.dbs.iter().map(|d| d.len()).sum();
     assert_eq!(got.len(), total - 1, "the expired key is skipped");
     for (db, key, expire, bytes) in &got {
         let entry = e.dbs[*db].keys.get(key).unwrap();
         assert_eq!(*expire, entry.expire());
         if !UNORDERED.contains(&std::str::from_utf8(key).unwrap()) {
-            assert_eq!(*bytes, dump(entry.value(), 0), "{}", String::from_utf8_lossy(key));
+            assert_eq!(*bytes, dump(entry.value()), "{}", String::from_utf8_lossy(key));
         }
     }
     assert!(got.iter().any(|(db, k, _, _)| *db == 15 && k == b"last"));
@@ -590,15 +548,15 @@ fn save_and_load_multiple_dbs() {
     bad[mid] ^= 0x55;
     assert!(load(&bad[..], &cfg(), |_| Ok(())).is_err());
     let mut future = file.clone();
-    future[5..9].copy_from_slice(b"0016");
-    assert!(matches!(load(&future[..], &cfg(), |_| Ok(())), Err(RdbError::Version(16))));
+    future[6..9].copy_from_slice(b"082");
+    assert!(matches!(load(&future[..], &cfg(), |_| Ok(())), Err(RdbError::Version(82))));
     assert!(matches!(load(&b"RODIS0011"[..], &cfg(), |_| Ok(())), Err(RdbError::Signature)));
     for cut in [10, file.len() / 3, file.len() - 1] {
         assert!(load(&file[..cut], &cfg(), |_| Ok(())).is_err());
     }
 
     // The low-level writer: repeated database indexes, LRU info.
-    let mut w = RdbWriter::new(Vec::new(), &[], 0).unwrap();
+    let mut w = RdbWriter::new(Vec::new(), &[]).unwrap();
     let entry = Entry::new(Value::str(b"v"), 0);
     w.begin_db(0, 1, 0).unwrap();
     w.entry(b"a", crate::keyspace::KvRef::from(&entry), Lru::Idle(30)).unwrap();
@@ -650,7 +608,7 @@ fn restore_command() {
     // Already expired: with REPLACE the old key is deleted (and a DEL replicated).
     assert_eq!(restore(&mut e, &mut c, &[b"l3", b"1", &p, b"REPLACE", b"ABSTTL"]), Reply::Ok);
     assert_eq!(run(&mut e, &mut c, "EXISTS l3"), Reply::Int(0));
-    assert_eq!(&e.take_effects().last().unwrap().args[0][..], b"DEL");
+    assert_eq!(&e.take_effects().last().unwrap().args[0][..], b"UNLINK");
     // Option errors.
     assert_eq!(err(restore(&mut e, &mut c, &[b"x", b"-1", &p])), "ERR Invalid TTL value, must be >= 0");
     assert_eq!(err(restore(&mut e, &mut c, &[b"x", b"0", &p, b"IDLETIME", b"-1"])), "ERR Invalid IDLETIME value, must be >= 0");
@@ -660,7 +618,8 @@ fn restore_command() {
     let mut bad = p.to_vec();
     bad[1] = 0x3f;
     let n = bad.len();
-    bad[n - 8..].fill(0);
+    let crc = crc64(0, &bad[..n - 8]);
+    bad[n - 8..].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(err(restore(&mut e, &mut c, &[b"x", b"0", &bad])), "ERR Bad data format");
     // IDLETIME sets the LRU clock.
     assert_eq!(restore(&mut e, &mut c, &[b"idle", b"0", &p, b"IDLETIME", b"1000"]), Reply::Ok);

@@ -844,7 +844,7 @@ fn hash_from_items(items: &[Item], lim: hash::Limits) -> R<Hash> {
     let mut h = Hash::new();
     let mut seen = set_of(items.len() / 2);
     let (mut fb, mut vb) = (itoa::Buffer::new(), itoa::Buffer::new());
-    for t in items.chunks_exact(2) {
+    for t in items.as_chunks::<2>().0 {
         if !seen.insert(t[0].norm()) {
             return Err(bad("duplicate hash fields"));
         }

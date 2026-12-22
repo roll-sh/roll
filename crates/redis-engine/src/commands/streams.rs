@@ -1753,7 +1753,7 @@ mod tests {
         assert_eq!(fx.len(), 5, "{fx:?}");
         assert_eq!(fx[0], "MULTI");
         assert!(fx[1].starts_with("XCLAIM s g c 0 1-0 TIME "), "{fx:?}");
-        assert!(fx[1].ends_with(" RETRYCOUNT 1 FORCE JUSTID LASTID 0-0"), "{fx:?}");
+        assert!(fx[1].ends_with(" RETRYCOUNT 1 FORCE JUSTID LASTID 1-0"), "{fx:?}");
         assert!(fx[2].starts_with("XCLAIM s g c 0 2-0 TIME "), "{fx:?}");
         assert_eq!(fx[3], "XGROUP SETID s g 2-0 ENTRIESREAD 2");
         assert_eq!(fx[4], "EXEC");

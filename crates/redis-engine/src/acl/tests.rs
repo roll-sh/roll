@@ -206,7 +206,7 @@ fn selectors_pick_the_most_specific_error() {
 }
 
 #[test]
-fn categories_match_redis() {
+fn categories_match_valkey() {
     let cats = |name: &str| categories_of(lookup(name.as_bytes()).unwrap());
     assert_eq!(cats("get"), ["read", "string", "fast"]);
     assert_eq!(cats("set"), ["write", "string", "slow"]);
@@ -218,9 +218,7 @@ fn categories_match_redis() {
     assert_eq!(full_name(lookup_sub(config, b"get").unwrap()), Some("config|get"));
     let string = commands_in_category(category_bit(b"STRING").unwrap());
     assert!(string.contains(&"get") && string.contains(&"set") && !string.contains(&"del"));
-    let json = commands_in_category(category_bit(b"json").unwrap());
-    assert!(json.contains(&"json.get") && json.contains(&"json.set") && json.len() == 25);
-    assert_eq!(CATEGORIES.len(), 30);
+    assert_eq!(CATEGORIES.len(), 22);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Redis test suite: unit and integration tests, the cluster tests (memory and DynamoDB Local),
 # clippy, and the differential compatibility suite
-# (every reply compared with a real Redis 8 in Docker).
+# (every reply compared with a real Valkey 9.2 in Docker).
 #
 # Only runs when something Redis-related changed since the last green run. `--force` runs
 # regardless; `--unit` skips the Docker compatibility suite. `ROLL_COMPAT_FILTER=lists` runs one
@@ -15,7 +15,7 @@ PATHS=(crates/redis-proto crates/redis-lua crates/redis-engine crates/redis-serv
        Cargo.toml Cargo.lock scripts/test-redis.sh .github/workflows/redis.yml)
 STAMP=target/.test-redis.hash
 # Images are pinned by digest (tag@multi-arch index digest): a rebuilt upstream tag can't change them.
-COMPAT_IMAGE=${ROLL_COMPAT_IMAGE:-redis:8.10.3-alpine@sha256:71885d8cc6e42f2bc0aa2eb853bfc4be200b5108a46ac50e117ae1df0531fb80}
+COMPAT_IMAGE=${ROLL_COMPAT_IMAGE:-valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c}
 DYNAMODB_IMAGE=amazon/dynamodb-local:3.3.2@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
 
 force=0 unit_only=0
@@ -67,7 +67,7 @@ if [[ $unit_only == 0 ]]; then
   fi
   docker image inspect "$COMPAT_IMAGE" >/dev/null 2>&1 || docker pull -q "$COMPAT_IMAGE"
   ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test compat
-  # Redis' replication protocol against real Redis (its own container).
+  # Redis' replication protocol against real Valkey (its own container).
   ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test redis_repl
 fi
 
