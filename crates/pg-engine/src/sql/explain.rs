@@ -9964,8 +9964,8 @@ impl Builder<'_, '_> {
                 n.target.push(("Command", cmd.into(), false));
                 // generate_nonunion_paths: the inputs' group counts; INTERSECT puts the
                 // input with fewer groups on the left.
-                let lgroups = self.num_groups_as(&l.node.cols, l.node.rows, true);
-                let rgroups = self.num_groups_as(&r.node.cols, r.node.rows, true);
+                let lgroups = self.setop_groups(left, &l.node);
+                let rgroups = self.setop_groups(right, &r.node);
                 let exported = l.exported.clone();
                 let mut groups = lgroups;
                 // (A Sort over an input: the executor counts it as the input's plan node's
@@ -12247,6 +12247,48 @@ impl Builder<'_, '_> {
         Built::passthrough(best, exported)
     }
 
+    /// build_setop_child_paths estimates groups in the input's own query,
+    /// before the projection that converts it to the set operation's types.
+    /// Both the executor's choice of first input and EXPLAIN need this number.
+    fn setop_groups(&self, plan: &Plan, node: &ExNode) -> f64 {
+        let (mut plan, node) = match plan {
+            Plan::Project { input, .. }
+                if let Plan::Barrier { input: arm, alias, .. } = &**input
+                    && alias.starts_with("*SELECT* ")
+                    && node.node_type == "Subquery Scan"
+                    && let Some(child) = node.children.first() =>
+            {
+                (&**arm, child)
+            }
+            _ => (plan, node),
+        };
+        let mut target = None;
+        loop {
+            match plan {
+                Plan::Project { input, exprs } => {
+                    target.get_or_insert(exprs);
+                    plan = input;
+                }
+                Plan::Limit { input, .. } | Plan::Sort { input, .. }
+                | Plan::Filter { input, .. } | Plan::Context { input, .. } => plan = input,
+                Plan::With { body, .. } => plan = body,
+                // Grouped and DISTINCT inputs are assumed unique. A nested
+                // set operation also contributes its estimated row count.
+                Plan::Agg { .. } | Plan::Distinct { .. } | Plan::SetOp { .. }
+                | Plan::Append { inh: None, pw: None, .. } => return node.rows,
+                _ => break,
+            }
+        }
+        // Count each source variable just once across computed keys.
+        // Boolean expressions contribute two possibilities independently.
+        if let Some(exprs) = target
+            && !node.proj_in.is_empty()
+        {
+            return self.group_num_groups(exprs, &node.proj_in, node.rows);
+        }
+        self.num_groups_as(&node.cols, node.rows, true)
+    }
+
     /// estimate_num_groups: the product of the columns' distinct counts (a default for an
     /// expression), scaled down when the input is a filtered relation, at most the input.
     fn num_groups(&self, cols: &[ColInfo], in_rows: f64) -> f64 {
@@ -12269,6 +12311,9 @@ impl Builder<'_, '_> {
         let mut rel_rows = None;
         for c in cols {
             match &c.var {
+                // A plain scan can supply the arm's target list without
+                // a Project. Count booleans as in group_num_groups.
+                Some(v) if own && v.ty() == &DataType::Bool => total *= 2.0,
                 Some(v) => {
                     if rel_rows.is_none() && v.rows > 0.0 && v.expr.is_none() {
                         rel_rows = Some(v.rows);
@@ -22085,7 +22130,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
         dummy_target: None,
         };
         let n = b.level(p);
-        b.num_groups(&n.cols, n.rows)
+        b.setop_groups(p, &n)
     };
     let lg = groups(left);
     if !intersect {

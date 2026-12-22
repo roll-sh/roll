@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## INTERSECT input order and numeric scale (cand/a367-29, 2026-12-22)
+
+INTERSECT returns the first input's copy of equal values. On 27a138c826
+it could return 1.500 where PostgreSQL 18.6 returned 1.50. EXPLAIN and
+execution now estimate groups from each input before coercing its columns.
+Repeated expressions share the variables they read. A boolean contributes
+a separate factor of two. Grouped, DISTINCT and nested set operations use
+their estimated rows. Ties keep the left input, as EXCEPT always does.
+The new golden went from 12 of 18 SELECTs and 4 of 5 plans differing to
+all matching, including sorted and hashed plans before and after ANALYZE.
+Another 24 SELECTs and 6 plans matched. The extra expression statistics
+work is confined to planning and set operation startup. No per-row change.
+The runtime CASE over different record descriptors below remains open.
+
 ## PL/pgSQL record results and domains (cand/a367-28, 2026-12-22)
 
 Closes the two returned-row items in agent 363's open list. Anonymous rows
