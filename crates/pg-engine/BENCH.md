@@ -3470,6 +3470,20 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
+## Estimated heap slots after 4,096 transactions (cand/a367-27, 2026-12-22)
+
+| VACUUM, million user instructions | Base | Per-writer lookup | Change | Base | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 200k rows, no index, one DELETE | 294.780 | 295.886 | +0.38% | 294.778 | 295.510 | +0.25% | 7.3 |
+| 40k rows, unique index, 20k separate transactions | 55.671 | 57.971 | +4.13% | 55.667 | 55.923 | +0.46% | 12.8 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | In-process `verify` profile. Each revision ran against `e097aa1541` in both orders. Per-writer lookup `3fd1eb02b0`, shared lookup `a765e553a0`. |
+| Work | Delete even rows, assign 4,096 more XIDs, count only the VACUUM session thread. Fresh engine per arm, 4 MiB cache, sync off, model limit 10 versions. |
+| Lane A | Foreign cores 2.38 and 3.09 for the first revision, 0.13 and 0.29 for the second. Bulk wall time varied from 35 to 67 ms. No latency claim. |
+| Check | Next insert returned (0,227) on base and (0,2) on both revisions. Counts and distinct CTIDs agreed at 100,001 and 20,001. Key sums were 10,000,000,000 and 400,000,000. |
+
 ## Load gaps after heap sizing (cand/a367-15, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 | PG mean | roll mean | roll vs PG |
