@@ -120,6 +120,12 @@ impl LookupScratch {
         self.fetched
     }
 
+    /// Can the serial join count one scan per outer row and one fetch per
+    /// match? NULL probes skip a scan and a filter can discard fetched rows.
+    pub(super) fn counts_match(&self, probes: usize, matches: usize) -> bool {
+        self.loops == probes as u64 && self.fetched == matches as u64
+    }
+
     /// `max` as a count no batch reaches when there is none.
     #[inline]
     fn cap(&self) -> usize {
@@ -618,6 +624,12 @@ impl Lookup {
             cache: modelled && !order,
             unique: (ix.unique || ix.primary) && b.eq.len() == ix.columns.len(),
         }))
+    }
+
+    /// A modelled scan that can return many ties for one probe. Its serial
+    /// caller counts them as consumed, even when a parent stops on an error.
+    pub(super) fn tie_index(&self) -> Option<u32> {
+        self.order.as_ref().map(|_| self.index)
     }
 
     /// The inner rows outer row `l` joins (its index entries' rows passing the scan's

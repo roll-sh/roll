@@ -1515,6 +1515,44 @@ fn modelled_lookup_ties() {
     });
 }
 
+/// A whole join can still stop on an error. PostgreSQL 18.6 counts through
+/// the failing row, including a row discarded by the index scan's filter.
+#[test]
+fn modelled_lookup_error_counts() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (k int, b int, v int, pad text); \
+             INSERT INTO t SELECT i % 307, i % 3, i, repeat('a',100) FROM generate_series(1,14000) i; \
+             CREATE INDEX t_pkey ON t(k,b); CREATE TABLE o4 AS SELECT i FROM generate_series(1,12) i; \
+             CREATE TABLE h5 AS SELECT x FROM (VALUES (1843),(5529),(8296),(11984)) v(x) \
+             UNION ALL SELECT 100000 + i FROM generate_series(1,36) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t, o4, h5").unwrap();
+        s.query(
+            "SET enable_mergejoin=off; SET enable_material=off; SET enable_memoize=off; \
+             SET enable_bitmapscan=off; SET enable_indexonlyscan=off; SET max_parallel_workers_per_gather=0; \
+             SET join_collapse_limit=1; SET random_page_cost=1.1",
+        ).unwrap();
+        for (bad, filter, counts) in [(1843, "", [1, 3, 3, 3]), (5529, "", [3, 39, 39, 39]), (1843, "WHERE t.v > 1", [1, 3, 3, 3])] {
+            let q = format!(
+                "SELECT sum((CASE WHEN t.v = {bad} THEN 'bad' ELSE '1' END)::int) \
+                 FROM (o4 o JOIN t ON t.k = o.i % 307 AND t.b = o.i % 3) JOIN h5 h ON h.x = t.v {filter}"
+            );
+            let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert!(plan.contains("Hash Join") && plan.contains("Index Scan using t_pkey"), "{plan}");
+            let before = ios_stats(&mut s);
+            let started = pg_engine::exec::lookup::serial_started();
+            let err = s.query(&q).unwrap_err();
+            assert_eq!(err.message, "invalid input syntax for type integer: \"bad\"");
+            assert!(pg_engine::exec::lookup::serial_started() > started, "{plan}");
+            assert_eq!(delta(before, ios_stats(&mut s)), counts, "{q}");
+        }
+    });
+}
+
 /// A unique index's lookups in the workers (`Lookup::unique`: its one visible entry probed)
 /// after updates that moved rows to other keys and back: the entries of the old versions
 /// are still there, the rows are those the serial scans find.

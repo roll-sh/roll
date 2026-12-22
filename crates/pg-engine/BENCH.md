@@ -3495,6 +3495,40 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Reusing fresh unique index keys (cand/a367-18, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 1.091 | 1.091 | 1.090 | 1.091 | 0.0% |
+| pgbench init s1, G cycles | 0.541 | 0.431 | 0.428 | 0.423 | 0.433 | −1.5% |
+| pgbench init s1, client ms | 206.9 | 173.1 | 184.7 | 185.8 | 184.0 | +3.8% |
+| pgbench init s1, peak anon + shmem MiB | 112.5 | 48.8 | 48.6 | 50.6 | 49.3 | +1.2% |
+| OLTP 100k, G instructions | 2.049 | 2.237 | 2.207 | 2.207 | 2.237 | −1.3% |
+| OLTP 100k, G cycles | 0.961 | 0.962 | 0.948 | 0.946 | 0.940 | −0.4% |
+| OLTP 100k, client ms | 314.0 | 302.7 | 304.5 | 327.1 | 294.9 | +5.7% |
+| OLTP 100k, peak anon + shmem MiB | 115.9 | 65.9 | 64.0 | 60.1 | 63.8 | −4.3% |
+| Analytic 200k, G instructions | 6.399 | 6.420 | 6.390 | 6.394 | 6.420 | −0.4% |
+| Analytic 200k, G cycles | 3.290 | 2.719 | 2.697 | 2.612 | 2.610 | −0.4% |
+| Analytic 200k, client ms | 939.0 | 763.6 | 725.7 | 736.6 | 716.2 | −1.2% |
+| Analytic 200k, peak anon + shmem MiB | 141.1 | 97.1 | 95.6 | 94.7 | 105.1 | −5.9% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Plain dist on `e13d0cb05b` and `8d59cf6dc6`. Same-day PostgreSQL 18.6 Alpine means from a367-15. |
+| Lane A | Foreign cores 0.23 both reference orders, 0.25 for base then candidate, 0.38 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched PostgreSQL in both orders. |
+
+| Timing control, same builds, five fresh databases per arm and order | Base first | Candidate second | Candidate first | Base second | Mean change |
+|---|---:|---:|---:|---:|---:|
+| pgbench init, client ms | 184.0 | 184.7 | 175.6 | 200.2 | −6.2% |
+| pgbench init, M cycles | 419.0 | 433.5 | 426.7 | 423.9 | +2.1% |
+| OLTP, client ms | 300.8 | 296.6 | 300.2 | 337.7 | −6.5% |
+| OLTP, M cycles | 935.1 | 940.8 | 943.1 | 950.3 | −0.1% |
+| OLTP, M instructions | 2235.6 | 2206.7 | 2206.3 | 2236.0 | −1.3% |
+| Limits | 0.26 foreign cores | 0.29 in reverse | One 486.6 ms base OLTP run | OLTP median 303.5 → 298.8 ms | No wall claim |
+
 ## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
@@ -13457,6 +13491,19 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 / 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
+
+## TPC-H full-key join statistics (agent 365, 2026-12-22)
+
+| SF 0.05 plain dist | M user instructions | Δ % | M cycles | Δ % | Median ms | Δ % |
+|---|---:|---:|---:|---:|---:|---:|
+| q06 | 124.14 → 124.15 | +0.01 | 88.35 → 86.72 | −1.85 | 14.05 → 13.25 | −5.69 |
+| q09 | 581.11 → 581.95 | +0.14 | 487.36 → 481.52 | −1.20 | 118.15 → 114.90 | −2.75 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Reviewed `ddcbba896b` → `d7794692d0` on landed `745d055c96`, which also includes load changes |
+| Lane C | B/N/N/B with 0.00 / 0.00 foreign cores, format 4, copies of one snapshot, 2 GiB cache, workers 2 per Gather / 8 maximum |
+| Measurement | Warm then five runs per query per arm, server cgroup perf, mean of client medians. Wall deltas changed sign between passes. Both hashes match PostgreSQL 18.6. |
 
 ## TPC-H bitmap aggregates and full-key joins (agent 365, 2026-12-22)
 

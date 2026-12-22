@@ -13932,6 +13932,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
+
+For a bulk load's initially empty unique btrees, keep a buffer per index.
+Build the key once, use it for the lock and append the hidden row ID after
+checks. A NULL that skips locking still gets its own entry. The existing
+transaction writer handles both direct and buffered writes.
+Plain dist on e13d0cb05b including a367-16 and -17. OLTP instructions 2.237 → 2.207 G,
+analytic 6.420 → 6.392 G, init flat 1.091 G. OLTP and init client times rose in the pair
+and fell in the control. OLTP cycles flat, init mixed. No timing claim. Nothing dropped.
+PostgreSQL 18.6 matched on mixed indexes, savepoint rollback, duplicate errors, COPY,
+NULLS NOT DISTINCT and TRUNCATE reload. After reopen a mutant lost 2,400 NULL entries.
+Remaining above PG in instructions, OLTP 0.159 G and init 0.037 G. Next look at the
+model's repeated integer encoding and the heap row allocations in plain_row.
+
 ## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
 
 Generated rows take typed literals in one projection. Staged row IDs use fixed-stride keys.
@@ -41586,6 +41600,18 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
+
+A cast error on the third match charged all 16 ties of the first probe.
+For serial modelled nonunique lookups, count the scan on its first step
+and each fetch as the join consumes it. Let the ordinary scan count a batch
+with a NULL key or a discarded row. Keep worker accounting unchanged.
+PostgreSQL 18.6 and the regression test agree on 3 reads and fetches in
+the first probe, 39 through the third and 3 with the first row filtered.
+Plain dist at SF 0.05 kept the q06 and q09 gains. q09 instructions rose
+0.14%. Neither query took longer on average.
+Next, remeasure all 22 on origin and revisit q05's composite index probes.
+
 ## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
 
 SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
@@ -47160,6 +47186,21 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Fence failed WAL syncs** (cand/a364-28b, 2026-12-22).
+After EIO, Linux can report success on a second fdatasync despite lost
+writes. Group followers now check for closure before electing a leader
+and the leader checks again under the commit lock. Only the durable prefix
+passes a durability wait after failure. An async commit already visible
+when rotation fails remains successful. The store rejects later writes.
+Direct commits, rotations and final shutdown wait for an outstanding
+group sync before taking the commit lock, so none can race a retry.
+A failed rotation sync also closes the store. A failed allocation of
+the next WAL still leaves the old one usable.
+One-shot file-local EIO on the base let a follower acknowledge a failed
+group and a failed rotation advance on retry. Both regressions now pass.
+No format or grouping policy change. The earlier delay proposal (27)
+is held for the mixed readers and writers latency issue.
 
 **Single-row integer groups in a batch** (cand/a364-26, 2026-12-21).
 For one int4 key, check for distinct, non-NULL slots before touching
