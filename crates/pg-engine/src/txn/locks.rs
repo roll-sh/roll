@@ -599,6 +599,8 @@ enum Status {
 }
 
 struct Waiter {
+    /// May take the tuple and wait for its one updater without waking.
+    follow_row: bool,
     key: Vec<u8>,
     owner: u64,
     mode: LockMode,
@@ -1053,7 +1055,7 @@ impl LockManager {
         w: &Waits<'_>,
         what: &dyn Fn() -> String,
     ) -> Result<bool> {
-        Ok(self.acquire_locked(self.state.lock(), key, owner, proc, mode, w, what)?.is_some())
+        Ok(self.acquire_locked(self.state.lock(), key, owner, proc, mode, w, what, None)?.is_some())
     }
 
     /// Return the guard with a grant so a row waiter can recheck its
@@ -1069,6 +1071,7 @@ impl LockManager {
         mode: LockMode,
         w: &Waits<'_>,
         what: &dyn Fn() -> String,
+        row_wait: Option<&dyn Fn() -> Option<String>>,
     ) -> Result<Option<parking_lot::MutexGuard<'a, State>>> {
         // (A compact unique-key lock someone else asks for goes to the main table first.)
         s.materialize(key);
@@ -1174,10 +1177,14 @@ impl LockManager {
             None => e.queue.push(proc),
         }
         let start = Instant::now();
+        let log_waits = crate::log::logs_lock_waits();
         let cv = Arc::new(Condvar::new());
         s.waiters.insert(
             proc,
             Waiter {
+                follow_row: row_wait.is_some() && mode == LockMode::Exclusive && my_held == 0
+                    && w.lock_timeout.is_none() && w.deadline.is_none() && w.txn_deadline.is_none()
+                    && !log_waits,
                 key: key.to_vec(),
                 owner,
                 mode,
@@ -1203,19 +1210,28 @@ impl LockManager {
         let mut s = self.state.lock();
         let mut checked = false;
         // log_lock_waits (the statement carries a log context only when it is on).
-        let log_waits = crate::log::logs_lock_waits();
         let mut logged = false;
         loop {
-            if s.waiters.get(&proc).is_some_and(|w| w.status == Status::Granted) {
+            let waiter = &s.waiters[&proc];
+            // A tuple waiter transferred to an XID still owns the tuple.
+            // From here its timer and errors belong to the new wait.
+            let followed = row_wait.filter(|_| waiter.mode == LockMode::Share);
+            let start = if followed.is_some() { waiter.since } else { start };
+            if waiter.status == Status::Granted {
                 if logged {
                     log_wait(&s, key, proc, mode, start, "acquired", false);
                 }
-                s.waiters.remove(&proc);
+                let granted = s.waiters.remove(&proc).unwrap();
+                if followed.is_some() {
+                    Self::release_locked(&mut s, &granted.key, owner, LockMode::Share);
+                }
                 // A cancel that came while it slept was Postgres's interrupt of the wait, before
                 // the grant: the lock goes back.
                 if w.cancel.load(Ordering::Relaxed) {
                     Self::release_locked(&mut s, key, owner, mode);
-                    return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"));
+                    drop(s);
+                    let e = Error::new(code::QUERY_CANCELED, "canceling statement due to user request");
+                    return Err(if let Some(context) = followed { e.inner_context(context()) } else { e });
                 }
                 return Ok(Some(s));
             }
@@ -1239,6 +1255,7 @@ impl LockManager {
                 Some(transaction_timeout())
             } else if !checked && now >= start + w.deadlock_timeout {
                 checked = true;
+                s.waiters.get_mut(&proc).unwrap().follow_row = false;
                 match self.deadlock_check(&mut s, proc) {
                     Deadlock::Hard(cycle) => {
                         if log_waits {
@@ -1268,6 +1285,11 @@ impl LockManager {
             };
             if let Some(e) = fail {
                 self.remove_waiter(&mut s, proc);
+                if let Some(context) = followed {
+                    Self::release_locked(&mut s, key, owner, mode);
+                    drop(s);
+                    return Err(e.inner_context(context()));
+                }
                 drop(s);
                 return Err(e);
             }
@@ -1286,6 +1308,52 @@ impl LockManager {
             }
             cv.wait_until(&mut s, wake.max(now + Duration::from_millis(1)));
         }
+    }
+
+    /// Release a NO KEY UPDATE tuple lock to a waiting updater of the same
+    /// row. Its next step under this mutex would be to queue for the new
+    /// holder's transaction. In the single-blocker case do both before
+    /// signalling it, so it only needs to wake when the transaction ends.
+    fn queue_next_updater(s: &mut State, row: &[u8], tuple: &[u8], owner: u64) -> bool {
+        let Some(t) = s.locks.get(tuple) else { return false };
+        let Some(&next) = t.queue.first() else { return false };
+        let Some(w) = s.waiters.get(&next) else { return false };
+        if !w.follow_row || !s.bulk.is_empty() || !s.autovacuum.is_empty() || owner == w.owner
+            || tuple.get(7) != Some(&TUPLE) || tuple.get(16..) != Some(row)
+            || t.queue.iter().skip(1).any(|p| !s.waiters.get(p).is_some_and(|q| q.mode == LockMode::Exclusive))
+        {
+            return false;
+        }
+        let [prior] = t.holds.as_slice() else { return false };
+        if prior.owner != owner || prior.count != 1 || prior.proc == next || prior.mode != LockMode::Exclusive {
+            return false;
+        }
+        let Some([h]) = s.rows.get(row).map(Vec::as_slice) else { return false };
+        if h.holder != owner || h.owner != owner || h.mode != RowLockMode::NoKeyUpdate || h.proc != prior.proc {
+            return false;
+        }
+        let xact = xact_key_bytes(owner);
+        let Some(x) = s.locks.get(xact.as_slice()) else { return false };
+        let [writer] = x.holds.as_slice() else { return false };
+        if x.xid == 0 || !x.queue.is_empty() || writer.owner != owner || writer.count != 1
+            || writer.proc != prior.proc || writer.mode != LockMode::Exclusive
+        {
+            return false;
+        }
+        // The same mode replaces the sole tuple hold. No other request
+        // can become eligible. The XID's queue was empty.
+        let t = s.locks.get_mut(tuple).unwrap();
+        t.holds.clear();
+        t.queue.remove(0);
+        t.grant(w.owner, next, w.mode, tuple);
+        let w = s.waiters.get_mut(&next).unwrap();
+        w.follow_row = false;
+        w.mode = LockMode::Share;
+        w.key.clear();
+        w.key.extend_from_slice(&xact);
+        w.since = Instant::now();
+        s.locks.get_mut(xact.as_slice()).unwrap().queue.push(next);
+        true
     }
 
     fn drop_empty(s: &mut State, key: &[u8]) {
@@ -1606,7 +1674,9 @@ impl LockManager {
                     Some(h) => h.mode = h.mode.max(mode),
                     None => holds.push(RowHold { holder, owner, proc, mode, modifies: false }),
                 }
-                if have_tuple_lock {
+                if have_tuple_lock && !(mode == RowLockMode::NoKeyUpdate && holder == owner
+                    && Self::queue_next_updater(&mut s, row, tuple(), owner))
+                {
                     Self::release_locked(&mut s, tuple(), owner, mode.heavy());
                 }
                 return Ok(true);
@@ -1634,7 +1704,7 @@ impl LockManager {
                 let key = tuple();
                 s = match self.acquire_locked(self.state.lock(), key, owner, proc, mode.heavy(), w, &|| {
                     format!("row in relation \"{}\"", what())
-                }) {
+                }, (key.get(16..) == Some(row)).then_some(xact_ctx)) {
                     Ok(Some(g)) => g,
                     Ok(None) => return Ok(false),
                     Err(e) if e.code == code::LOCK_NOT_AVAILABLE && w.policy == WaitPolicy::NoWait => {
@@ -1655,7 +1725,7 @@ impl LockManager {
                     WaitPolicy::Block => WaitPolicy::Block,
                     _ => WaitPolicy::NoWait,
                 });
-                match self.acquire_locked(s, &k, owner, proc, LockMode::Share, &wait, &String::new) {
+                match self.acquire_locked(s, &k, owner, proc, LockMode::Share, &wait, &String::new, None) {
                     Ok(Some(granted)) => {
                         s = granted;
                         Self::release_locked(&mut s, &k, owner, LockMode::Share);
