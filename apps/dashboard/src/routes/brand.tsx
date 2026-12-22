@@ -5,10 +5,8 @@ import { Hero } from "@/components/hero";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { WRAP } from "@/components/marketing/layout";
 import { pageHead } from "@/lib/head";
-import { ownStars } from "@/lib/own-stars";
 
 export const Route = createFileRoute("/brand")({
-  loader: async () => ({ stars: await ownStars() }),
   head: () => pageHead({ title: "Brand", description: "The roll mark: Horizon, the dot globe, their six states and the static assets." }),
   component: Brand,
 });
@@ -52,7 +50,7 @@ function Section({ id, title, lede, children }: { id: string; title: string; led
 function Brand() {
   return (
     <>
-      <MarketingHeader stars={Route.useLoaderData().stars} />
+      <MarketingHeader />
       <main className="flex-1">
         <Hero />
 

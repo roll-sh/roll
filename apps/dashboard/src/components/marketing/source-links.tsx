@@ -1,10 +1,37 @@
 import { HorizonMark } from "@roll/brand";
 import { Star } from "lucide-react";
+import { useEffect, useState } from "react";
+import { GitHubMark } from "@/components/agents/brand-icons";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/format-count";
 import type { OwnStars } from "@/lib/own-stars";
-import { GitHubMark } from "../code/host-mark";
+import { loadOwnStars } from "@/lib/own-stars-server";
 import { GITHUB, SOURCE } from "./nav";
+
+const UNKNOWN: OwnStars = { roll: null, github: null };
+let known: OwnStars | undefined;
+
+/**
+ * roll's stars, asked for once the header shows and kept for the next page. Not from the routes'
+ * loaders: those are in every page's first load.
+ */
+export function useOwnStars(): OwnStars {
+  const [stars, setStars] = useState(UNKNOWN);
+  useEffect(() => {
+    if (known) return setStars(known);
+    let live = true;
+    loadOwnStars()
+      .then((s) => {
+        known = s;
+        if (live) setStars(s);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return stars;
+}
 
 /** The fewest stars worth showing: a smaller number says nobody uses it. */
 const MIN_STARS = 50;

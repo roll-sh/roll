@@ -11,7 +11,7 @@ import { serverApi } from "./roll-api";
 const FRESH_MS = 15 * 60_000;
 /** How long until a failed read is tried again. */
 const RETRY_MS = 60_000;
-/** The longest the first page after a start waits for a count. */
+/** The longest a read may take. */
 const TIMEOUT_MS = 1_000;
 
 async function read(url: string, field: string): Promise<number | null> {
@@ -27,8 +27,8 @@ async function read(url: string, field: string): Promise<number | null> {
 
 /**
  * The count `field` of the repo at `url`, kept between pages. Only the first read is waited for;
- * after it a page takes the last count at once while an old one is read again behind it, and a
- * failed read keeps the last count.
+ * after it the last count answers at once while an old one is read again behind it, and a failed
+ * read keeps the last count.
  */
 export function starCounter(url: () => string, field: string) {
   let count: number | null = null;

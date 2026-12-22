@@ -6,7 +6,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("GitHub's star count is asked for once for everyone, and a failing GitHub never holds a page or loses the last count", async () => {
+it("GitHub's star count is asked for once for everyone, and a failing GitHub keeps the last count", async () => {
   vi.useFakeTimers();
   const github = vi.fn(async () => Response.json({ stargazers_count: 42 }));
   vi.stubGlobal("fetch", github);
@@ -15,13 +15,13 @@ it("GitHub's star count is asked for once for everyone, and a failing GitHub nev
   expect(await stars()).toBe(42);
   expect(github).toHaveBeenCalledTimes(1);
 
-  // Old by now, and GitHub doesn't answer: the page has the last count without waiting.
+  // Old by now, and GitHub doesn't answer: the last count answers without waiting.
   vi.advanceTimersByTime(60 * 60_000);
   github.mockImplementation(() => new Promise(() => {}));
   expect(await stars()).toBe(42);
   expect(github).toHaveBeenCalledTimes(2);
 
-  // Rate limited from the start: no count, and not asked again on the next page.
+  // Rate limited from the start: no count, and not asked again at once.
   github.mockClear();
   github.mockImplementation(async () => new Response(null, { status: 403 }));
   const limited = starCounter(() => "https://api.github.com/repos/acme/web", "stargazers_count");
