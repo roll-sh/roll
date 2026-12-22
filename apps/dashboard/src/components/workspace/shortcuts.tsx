@@ -167,7 +167,7 @@ function OrgProjects({ org, projects, open, onFold, pathname }: { org: Shortcut[
           <span title={name} className="min-w-0 truncate font-medium">
             {name}
           </span>
-          <ChevronRight aria-hidden className={`size-3 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+          <ChevronRight aria-hidden className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
           {!open && <span className="ml-auto font-mono text-[10.5px] text-subtle tabular-nums">{projects.length}</span>}
         </button>
         <Unpin name={name} onClick={() => unpin("org", org.id)} className="group-hover/org:opacity-100" />
