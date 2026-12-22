@@ -3470,9 +3470,9 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
-## Estimated heap slots after 4,096 transactions (cand/a367-27, 2026-12-22)
+## Estimated heap slots after 4,096 transactions (cand/a367-27b, 2026-12-22)
 
-| VACUUM, million user instructions | Base | Per-writer lookup | Change | Base | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
+| VACUUM, million user instructions | Base for `3fd1eb02b0` | Per-writer lookup | Change | Base for `a765e553a0` | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 200k rows, no index, one DELETE | 294.780 | 295.886 | +0.38% | 294.778 | 295.510 | +0.25% | 7.3 |
 | 40k rows, unique index, 20k separate transactions | 55.671 | 57.971 | +4.13% | 55.667 | 55.923 | +0.46% | 12.8 |
@@ -3483,6 +3483,20 @@ G (-21.7%).
 | Work | Delete even rows, assign 4,096 more XIDs, count only the VACUUM session thread. Fresh engine per arm, 4 MiB cache, sync off, model limit 10 versions. |
 | Lane A | Foreign cores 2.38 and 3.09 for the first revision, 0.13 and 0.29 for the second. Bulk wall time varied from 35 to 67 ms. No latency claim. |
 | Check | Next insert returned (0,227) on base and (0,2) on both revisions. Counts and distinct CTIDs agreed at 100,001 and 20,001. Key sums were 10,000,000,000 and 400,000,000. |
+
+| pgbench -N, plain dist vs `46fb514619` | Clients | TPS | CPU µs/op | User instructions/op | Instruction change | Foreign cores, base first then reverse |
+|---|---:|---:|---:|---:|---:|---:|
+| `1ee85632ee` | 32 | 20,532 → 21,153 | 179.76 → 177.47 | 142,693 → 143,142 | +0.31% | 1.85, 2.02 |
+| `1ee85632ee` | 8 | 18,233 → 18,422 | 181.83 → 179.81 | 142,044 → 142,359 | +0.22% | 1.85, 2.02 |
+| `53710d48c8` | 32 | 19,528 → 18,800 | 183.57 → 184.59 | 142,754 → 142,850 | +0.07% | 1.91, 1.33 |
+| `53710d48c8` | 8 | 17,617 → 16,518 | 184.71 → 183.78 | 142,045 → 142,092 | +0.03% | 1.91, 1.33 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Each pair compares base → change on lane A. `1ee85632ee` checks history under the mutex on a cache miss. `53710d48c8` first checks the committed interval without locking. |
+| Work | Mean of two orders, fresh scale 5, prepared, four jobs, 2 GiB engine cache, fsync and synchronous commit on. After 16,384 warmup operations and CHECKPOINT, 131,072 measured per run. |
+| TPS order effect | Base first at 32 and 8 clients, `53710d48c8` went from 18,912 to 16,937 and 17,207 to 14,948. Reverse order gave 20,143 to 20,662 and 18,027 to 18,087 in base → change order. |
+| Check | No failures. All runs agreed on the sums and account-weighted sums for 500,000 accounts and 147,456 history rows at the same concurrency. Busy lane, use instructions only. |
 
 ## Load gaps after heap sizing (cand/a367-15, 2026-12-22)
 
@@ -36072,6 +36086,39 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Row-lock waits in TPC-B-like, scale 1 (a364-31, 2026-12-22)
+
+| Plain dist e097aa1541 / experiment | Client count | TPS | CPU µs/op | User kcycles/op | Peak MiB |
+|---|---|---:|---:|---:|---:|
+| Reuse mutex after grant | TPC-B 1 | 2758 / 2726 | 345.91 / 350.51 | 590 / 599 | 59.2 / 59.1 |
+| | TPC-B 8 | 3585 / 3881 | 529.67 / 515.81 | 779 / 746 | 86.5 / 86.7 |
+| | INSERT 8 | 37022 / 37522 | 81.62 / 80.34 | 173 / 171 | 133.4 / 131.5 |
+| Same change, fixed work | TPC-B 1 | 2878 / 2915 | 333.41 / 328.96 | 595 / 584 | 63.2 / 63.1 |
+| | TPC-B 8 | 3577 / 3501 | 584.85 / 582.70 | 737 / 766 | 91.6 / 93.2 |
+| Also move the tuple queue head to the next XID wait before waking it | TPC-B 1 | 2784 / 3027 | 342.06 / 313.41 | 590 / 572 | 59.4 / 60.9 |
+| | TPC-B 8 | 3988 / 3758 | 491.57 / 539.31 | 793 / 731 | 88.3 / 89.0 |
+| | INSERT 8 | 36799 / 34836 | 81.60 / 84.43 | 174 / 178 | 133.8 / 133.2 |
+
+| Conditions | Results |
+|---|---|
+| Lane B, format 4, fsync and synchronous_commit on, 2 GiB cache | Base/new/new/base. Server cgroup counters include final CHECKPOINT, TPS excludes it. Peak anon + shmem sampled every 200 ms. No transaction failures. |
+| Timed | Fresh servers, pgbench 18.6 prepared, 10 s c1 j1 then 10 s c8 j4. INSERT c8 for 5 s after 100k OLTP load. |
+| Mutex reuse, 0.63 foreign cores | TPC-B c8 TPS −0.10% and +17.39%. In the latter pair foreign load on server CPUs was 0.81 cores on base and 0.23 on new. |
+| Fixed work, 0.14 foreign cores | Two live servers, equal seeds. 8k warm, 16k c1 and 28k c8 per pass. TPS at c8 −6.70% and +2.45%. Connection instructions −0.61%. Only the faster new pass had autovacuum, adding 47.9k instructions/op. |
+| Direct handoff, 0.80 foreign cores | TPC-B c8 context switches 10.95 to 10.02 per transaction. TPS fell 5.76% and CPU rose 9.71%. |
+| Earlier socket polling experiment on c6370856c6, 0.28 foreign cores | Excluding parked lock waiters from the poll budget gave +2.01% TPC-B c8 TPS, −2.04% CPU. Connection instruction counters exceeded cgroup totals by 9–22%. Dropped all three experiments. |
+
+| Fixed 28k TPC-B c8 j4 per pass | TPS | CPU µs/txn | User instructions | Total cycles | Reference cycles | Effective GHz | Switches/txn |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PostgreSQL 18.6 | 4532 | 487.68 | 504123 | 1594079 | 1361797 | 3.51 | 13.66 |
+| Plain dist e097aa1541 | 3724 | 554.58 | 307445 | 1166579 | 1484730 | 2.36 | 10.77 |
+
+| Clock comparison | Details |
+|---|---|
+| Lane B, 0.32 foreign cores, peak 0.83 | PG/roll/roll/PG on fresh servers. Same seed, 12k c1 warm, scale 1 prepared. Verified PG 18.6 via SELECT version(). Excluded reverse order at 1.45 foreign cores. |
+| Server cgroup, no multiplexing | Per-pass GHz from 3.00 × cycles / ref-cycles on Xeon W-2295 with intel_pstate powersave. PG 3.47 and 3.55, roll 2.52 and 2.20. No governor change. |
+| Scope | Roll used 26.8% fewer cycles but 9.0% more reference cycles, 13.7% more CPU time and delivered 17.8% fewer TPS. The clock difference explains the reversal in cycle rankings. This does not predict equal-clock throughput. |
 
 ## Explicit commit_delay and commit_siblings (cand/a364-27e, 2026-12-22)
 

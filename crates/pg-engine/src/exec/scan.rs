@@ -4524,7 +4524,11 @@ impl ScanNode {
 
     /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
     fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
-        if matches!(self.phase, Phase::Bound { .. }) || matches!(self.keys, Some(Keys::Pending(_))) {
+        // heap_fetch does not prune. This also applies when the
+        // estimate cannot resolve a TID and we scan to find its row.
+        if (matches!(self.phase, Phase::Bound { .. }) || matches!(self.keys, Some(Keys::Pending(_))))
+            && !matches!(self.plan.access, Access::Tid { .. })
+        {
             self.est_prune = super::sizing::EstPrune::start(&self.plan.table, ctx);
         }
         if let Some(Keys::Pending(_)) = self.keys {
@@ -5817,7 +5821,7 @@ impl ScanNode {
             // reordering and before filtering the first row of a page.
             let (key, bytes) = match &self.one {
                 Some((k, v)) => (&k[..], &v[..]),
-                None => self.rb.peek().expect("a row handed out"),
+                None => self.rb.peek().ok_or_else(|| crate::error::internal("scan returned an empty row batch"))?,
             };
             let tid = if self.ios_cols.is_some() { None } else { stored_tid(bytes) };
             prune.read(self.plan.table.oid, key, tid, ctx);
@@ -7857,9 +7861,11 @@ impl ScanNode {
             let t = index_prefix(p.table.oid, 0);
             ctx.sess.db.store.bulk_range(&t, &prefix_end(&t))
         };
+        let pages = self.est_prune.as_mut().and_then(|prune| prune.index_pages(p.table.oid, ctx));
         let mut scans = Vec::with_capacity(bounds.len() - 1);
         for w in bounds.windows(2) {
             let mut c = IndexChunk::new(txn.scan_snap(&w[0], &w[1], &snap), fetch.clone());
+            c.pages = pages.clone();
             if let Some((counts, snap)) = &vis {
                 let Some(v) = super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx) else { return Ok(None) };
                 c.vis = Some(v);
@@ -7991,7 +7997,7 @@ impl ScanNode {
 
     /// A bitmap heap scan of a big table (its row keys collected, `bitmap_rows`) whose rows
     /// worker threads fetch, decode and filter: the keys cut into runs taken in order, so the
-    /// rows come as the serial scan's (a table not modelled: no page a fetch could prune).
+    /// rows come as the serial scan's. Workers also mark the estimated pages they reached.
     fn start_parallel_keys(
         &mut self,
         spec: Option<Arc<super::partial::Spec>>,
@@ -8042,9 +8048,14 @@ impl ScanNode {
             None => Arc::new([]),
         };
         let per = keys.len().div_ceil(ParScan::chunks(workers)).max(1);
+        let pages = self.est_prune.as_mut().and_then(|prune| prune.index_pages(p.table.oid, ctx));
         let scans = (0..keys.len())
             .step_by(per)
-            .map(|i| super::parscan::fill_source(IndexChunk::keyed(keys.clone(), i..(i + per).min(keys.len()), fetch.clone()), false))
+            .map(|i| {
+                let mut c = IndexChunk::keyed(keys.clone(), i..(i + per).min(keys.len()), fetch.clone());
+                c.pages = pages.clone();
+                super::parscan::fill_source(c, false)
+            })
             .collect();
         let d = Decode {
             need: self.need.as_deref().map(Arc::from),
@@ -8109,14 +8120,12 @@ impl ScanNode {
             k.done();
             self.count_kill_reads(ctx);
         }
-        if self.est_prune.is_some()
-            && self.plan.index.is_none()
-            && self.keys.is_none()
-            && self.keyset.is_none()
-            && self.first_range_size().is_some_and(|r| r.covers(&index_prefix(self.plan.table.oid, 0)))
-            && let Some(prune) = self.est_prune.take()
-        {
-            prune.complete(self.plan.table.oid, ctx);
+        if let Some(prune) = self.est_prune.take() {
+            let full = self.plan.index.is_none()
+                && self.keys.is_none()
+                && self.keyset.is_none()
+                && self.first_range_size().is_some_and(|r| r.covers(&index_prefix(self.plan.table.oid, 0)));
+            prune.complete(self.plan.table.oid, full, ctx);
         }
         let Some(c) = self.ios_vis.take() else { return };
         let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));

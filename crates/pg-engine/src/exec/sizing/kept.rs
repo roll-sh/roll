@@ -150,7 +150,7 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
         for &oid in reset {
             rec.forget(oid);
         }
-        *db.relfiles.pages.lock() = rec;
+        *db.relfiles.pages.write() = rec;
     }
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
@@ -399,7 +399,7 @@ fn persist_inner(db: &Database) -> Result<()> {
         }
     }
     // (The pages updates past the model changed, as they are now.)
-    let pages = db.relfiles.pages.lock().encode(xids);
+    let pages = db.relfiles.pages.read().encode(xids);
     if let Some(p) = &pages {
         tracing::info!(db = db.oid, bytes = p.len(), "kept the pages updates past the model changed");
     }
