@@ -948,6 +948,38 @@ impl Engine {
     fn open_closed(&self, entry: &DbEntry) -> Result<Arc<Database>> {
         hold_at(|| format!("open {}", entry.name));
         let store = Store::open(&self.db_dir(entry.oid), self.store_options(entry.oid))?;
+        // Commits without session settings use the server's command line
+        // over the current file layer (including SIGHUP changes).
+        let weak = self.me.clone();
+        let arg = |name| self.argv.iter().rev().find(|(k, _)| k == name)
+            .and_then(|(_, v)| crate::session::settings::check_setting(name, v).ok()?.parse::<u32>().ok());
+        let delay = arg("commit_delay");
+        let siblings = arg("commit_siblings");
+        let file_delay = self.conf.commit_delay.clone();
+        let _ = store.server_delay.set(Box::new(move || {
+            let micros = delay.unwrap_or_else(|| file_delay.load(Ordering::Relaxed));
+            if micros == 0 {
+                return 0;
+            }
+            let Some(engine) = weak.upgrade() else { return 0 };
+            let minimum = siblings.unwrap_or_else(|| {
+                engine.conf.loaded().values.get("commit_siblings").and_then(|v| v.value.parse().ok()).unwrap_or(5)
+            });
+            if minimum == 0 {
+                return micros;
+            }
+            // Never wait on database open/close under the WAL sync lock.
+            let Some(open) = engine.open.try_lock() else { return 0 };
+            let dbs: Vec<_> = open.dbs.values().cloned().collect();
+            drop(open);
+            // An internal transaction can run inside a statement. As
+            // with MyProc, skip that backend's own XID in this cluster.
+            let me = crate::session::current::with_current(|ctx| {
+                std::ptr::addr_eq(Arc::as_ptr(&ctx.sess.cluster), Arc::as_ptr(&engine))
+                    .then_some(ctx.sess.lock_owner)
+            }).flatten().unwrap_or(0);
+            if Database::enough_siblings(&dbs, me, minimum) { micros } else { 0 }
+        }));
         self.xids.recovered(entry.oid, store.visible_ts());
         let db = Database::open(&entry.name, entry.oid, store, &entry.owner)?;
         // Fence runs under storage locks. Do not take the backend table

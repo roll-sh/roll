@@ -118,7 +118,9 @@ impl Session {
         // stream's records and its PREPARE record, when the transaction logs its changes.)
         let rec = txn.borrow().prepared_record(&info)?;
         let writes = vec![(twophase::record_key(gid), Some(rec.into()))];
-        crate::repl::log::prepare(&self.state.db, &mut txn.borrow_mut(), &info, writes)?;
+        let mut txn = txn.borrow_mut();
+        super::commit_settings(&self.state, &mut txn);
+        crate::repl::log::prepare(&self.state.db, &mut txn, &info, writes)?;
         Ok(info)
     }
 
@@ -128,6 +130,8 @@ impl Session {
         let cat = self.state.db.catalog();
         let user = self.state.current_role(&cat);
         let (_, mut t) = tp.lock(gid, user, cat.is_superuser(user), self.state.db.oid)?;
+        // The finishing backend's settings apply, including after a restart.
+        super::commit_settings(&self.state, &mut t);
         let stats = std::mem::take(&mut t.pgstat);
         let r = if commit {
             t.remove_state_record(gid);
