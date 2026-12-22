@@ -69,7 +69,7 @@ export type NavigationDecision =
 /**
  * For `will-navigate`, `will-redirect` and `setWindowOpenHandler`. A page never opens windows:
  * one of the app's own pages asked for in a new window (a change's link in the Agents window)
- * shows in the main window, a trip gets a window of its own (trip.ts), and anything else goes to
+ * shows in the main window, a trip gets a window of its own (`startTrip`, main.ts), and anything else goes to
  * the system browser.
  */
 export function decideNavigation(origins: Origins, target: string, newWindow: boolean): NavigationDecision {
