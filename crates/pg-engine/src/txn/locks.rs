@@ -678,9 +678,14 @@ impl State {
 
 /// The lock waits in progress, by their cancel flag's address: what a cancel or terminate
 /// request signals (Postgres's SIGINT sets the waiter's latch), so it ends the wait at
-/// once, not at the next poll. Touched only by backends that wait.
+/// once, not at the next poll. Also checked for a nonzero commit_delay.
 static SLEEPING: std::sync::LazyLock<Mutex<HashMap<usize, Arc<Condvar>>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Whether the backend with this cancel key currently waits for a lock.
+pub(super) fn waiting(key: usize) -> bool {
+    SLEEPING.lock().contains_key(&key)
+}
 
 /// A cancel or terminate request set `flag`: wake its backend if it waits for a lock or
 /// sleeps (`latch_sleep`).
@@ -1269,7 +1274,6 @@ impl LockManager {
             if let Some(d) = w.txn_deadline {
                 wake = wake.min(d);
             }
-            let _waiting = crate::server::lock_wait();
             cv.wait_until(&mut s, wake.max(now + Duration::from_millis(1)));
         }
     }

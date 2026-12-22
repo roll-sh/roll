@@ -572,6 +572,8 @@ pub struct Hot {
     /// synchronous_commit off: commits return before their WAL fsync, which the WAL writer
     /// does every wal_writer_delay (ms).
     pub async_commit: Option<u64>,
+    pub(crate) commit_delay: u32,
+    pub(crate) commit_siblings: u32,
     /// default_transaction_deferrable.
     pub default_deferrable: bool,
     /// application_name, as SHOW gives it.
@@ -1534,6 +1536,8 @@ impl Settings {
                         .get_str("synchronous_commit")
                         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0"))
                         .then(|| self.int("wal_writer_delay").max(1) as u64),
+                    commit_delay: self.int("commit_delay") as u32,
+                    commit_siblings: self.int("commit_siblings") as u32,
                     default_deferrable: self.bool("default_transaction_deferrable"),
                     application_name: self.show("application_name").unwrap_or_default(),
                     parallel_workers: {

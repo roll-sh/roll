@@ -609,6 +609,7 @@ impl Database {
             lo_descs: Vec::new(),
             publish: false,
             async_commit: None,
+            commit_delay: Default::default(),
             new_storage: HashMap::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
@@ -1243,6 +1244,7 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
+    pub(crate) commit_delay: crate::storage::CommitDelay,
     /// Storage replacements (TRUNCATE, rewrite) by relation.
     new_storage: HashMap<u32, StorageChanges>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
@@ -2543,6 +2545,9 @@ impl TxnState {
     pub fn xid(&mut self) -> u64 {
         if self.xid == 0 {
             self.xid = self.db.xids().assign();
+            if let Some(proc) = &self.backend_proc {
+                proc.set_xid_backend(Some(&self.cancel));
+            }
             // (After the id is running: a slot being made either sees this transaction
             // running, and waits for it, or this transaction sees the slot.)
             if self.db.log.capture.load(Ordering::SeqCst) {
@@ -2704,6 +2709,9 @@ impl TxnState {
             xids.finish(x, committed);
         }
         if self.xid != 0 {
+            if let Some(proc) = &self.backend_proc {
+                proc.set_xid_backend(None);
+            }
             xids.finish(self.xid, committed);
             self.xid = 0;
         }
@@ -5349,7 +5357,7 @@ impl TxnState {
                     *db3.pending.lock() = Some((ts, c));
                 }
             };
-            self.db.store.commit_grouped(writes, check, appended, publish_catalog)
+            self.db.store.commit_in_group(&self.commit_delay, writes, check, appended, publish_catalog)
         } else if let Some(delay) = self.async_commit.filter(|_| !self.prepared && !decoded) {
             // (RecordTransactionCommit: asynchronous unless it changed the catalog; COMMIT
             // PREPARED always waits.)
@@ -5359,12 +5367,19 @@ impl TxnState {
             // it left in their versions' xmax (`multixact`) needn't wait for an fsync.
             self.db.store.commit_async(writes, check, STATE_ONLY_DELAY_MS)
         } else {
-            self.db.store.commit_grouped(writes, check, |_| {}, |_| {})
+            self.db.store.commit_in_group(&self.commit_delay, writes, check, |_| {}, |_| {})
         };
         // (Other commits move the WAL position by what the statistics count them writing:
         // `exec::pgstat`.)
         if let Some(lsn) = sealed.get() {
             crate::repl::log::finish_sealed(&self.db, lsn, &result);
+        }
+        // Roll back local state as usual, but keep the XIDs of a record
+        // recovery might replay. A rejected write has no such timestamp.
+        if let Err(e) = &result && e.uncertain_ts != 0 && self.xid != 0 {
+            let mut ids = self.committed_subxids();
+            ids.push(self.xid);
+            self.db.xids().uncertain(self.db.oid, e.uncertain_ts, ids);
         }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those
@@ -5488,6 +5503,10 @@ impl TxnState {
                 self.release_locks_above(i, journal_len);
             }
             None => {
+                // A failed top-level block can remain idle until ROLLBACK.
+                if let Some(proc) = &self.backend_proc {
+                    proc.set_xid_backend(None);
+                }
                 self.subxid_cache.clear();
                 self.subxid_overflowed = false;
                 self.release_locks();
