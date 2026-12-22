@@ -375,10 +375,15 @@ impl Accounts {
         if policy.joins(&v.email) {
             let domain = v.email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
             if p == Provider::Google && v.hosted_domain.as_deref() == Some(domain) {
-                let user = self.provision_user(&v.email, v.name.as_deref(), Some((provider, &v.subject, &v.login)), "domain")?;
+                let user = self.provision_user(&v.email, v.name.as_deref(), Some((provider, &v.subject, &v.login)), "domain", None)?;
                 return Ok(Finished::SignIn { user, return_to: st.return_to, new: Some("joined"), sid: None, grant: None });
             }
             return Err(Error::BadRequest("the first sign-in is by a link to your email: link this provider in settings afterwards".into(), Some("email_first")));
+        }
+        // The beta: in if an admin let this address in, else on the list (`beta_requested`).
+        if policy.beta {
+            let user = self.beta_join(&v.email, v.name.as_deref(), Some((provider, &v.subject, &v.login)))?;
+            return Ok(Finished::SignIn { user, return_to: st.return_to, new: Some("beta"), sid: None, grant: None });
         }
         Err(Error::BadRequest("no account has this identity, and nobody added its address".into(), Some("not_invited")))
     }

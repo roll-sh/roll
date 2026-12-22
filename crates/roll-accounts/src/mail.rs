@@ -185,10 +185,10 @@ impl Mailer {
 impl crate::Accounts {
     /// Send `mail` off the request: the answer doesn't wait for (or reveal) it. The log says
     /// `what` went out, never the address or the body.
-    pub(crate) fn send_later(self: &std::sync::Arc<Self>, mail: Mail, what: &'static str) {
-        let accounts = self.clone();
+    pub(crate) fn send_later(&self, mail: Mail, what: &'static str) {
+        let mailer = self.mailer.clone();
         tokio::spawn(async move {
-            match accounts.mailer.send(&mail).await {
+            match mailer.send(&mail).await {
                 Ok(()) => tracing::info!(what, "accounts: mail sent"),
                 Err(e) => tracing::warn!(what, error = %e, "accounts: mail failed"),
             }
