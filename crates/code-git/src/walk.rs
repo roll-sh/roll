@@ -8,6 +8,7 @@
 //! So an incremental fetch reads O(changed paths), not the whole tree.
 
 use crate::backend::{FetchPlan, FetchRequest, Filter, GitBackend, GitError, GitResult};
+use crate::history::parents_first;
 use crate::object::{CommitInfo, Kind, ObjectId, parse_commit, parse_tag, tree_entries};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
@@ -150,7 +151,7 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
                                     heap.push((t, p, false));
                                 }
                             }
-                            Some(f) if f & UNINTERESTING == 0 => mark_down(&mut flags, &w.commits, p),
+                            Some(f) if f & UNINTERESTING == 0 => mark_down(&mut flags, &w.commits, &client_shallow, p),
                             Some(_) => {}
                         }
                     }
@@ -213,14 +214,17 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
         }
     }
 
-    // Trees and blobs: per commit, what differs from every available parent.
+    // Trees and blobs: per commit, what differs from every available parent. Parents first: a tree
+    // already sent is skipped whole, which is only right once everything in it is sent or had. A
+    // folder changed and put back has one tree in two commits, and the later one leaves out what
+    // its parent has, trusting the earlier one to send it.
     for &c in &send {
         if sent.insert(c) {
             objects.push(c);
         }
     }
     if req.filter != Some(Filter::TreeNone) {
-        for &c in &send {
+        for (c, _) in parents_first(send.iter().map(|c| (*c, w.commits[c].parents.clone())).collect()) {
             let info = w.commits[&c].clone();
             let mut bases = Vec::new();
             for p in &info.parents {
@@ -240,15 +244,18 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
     Ok(plan)
 }
 
-/// Marks a commit and its known ancestors uninteresting.
-fn mark_down(flags: &mut HashMap<ObjectId, u8>, commits: &HashMap<ObjectId, CommitInfo>, from: ObjectId) {
+/// Marks a commit and its known ancestors uninteresting, down to the client's shallow boundary:
+/// it has nothing below that.
+fn mark_down(flags: &mut HashMap<ObjectId, u8>, commits: &HashMap<ObjectId, CommitInfo>, client_shallow: &HashSet<ObjectId>, from: ObjectId) {
     let mut stack = vec![from];
     while let Some(id) = stack.pop() {
         match flags.get_mut(&id) {
             Some(f) if *f & UNINTERESTING == 0 => *f |= UNINTERESTING,
             _ => continue,
         }
-        if let Some(info) = commits.get(&id) {
+        if !client_shallow.contains(&id)
+            && let Some(info) = commits.get(&id)
+        {
             stack.extend(info.parents.iter().copied());
         }
     }
