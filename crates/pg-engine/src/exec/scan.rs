@@ -2086,7 +2086,7 @@ fn end_of_index(t: &Table, ix: &crate::catalog::Index, of: EndOf, min: bool, cou
         crate::exec::pgstat::count_blocks(ctx, ix.oid, 1);
         let all_visible = match crate::exec::sizing::row_locations(t, &[dkey.to_vec()], ctx) {
             Some(l) => l.into_iter().next().flatten().is_some_and(|(_, v)| v),
-            None => crate::exec::sizing::estimated_all_visible(t.oid, &ctx.sess.db),
+            None => crate::exec::sizing::estimated_entry_visible(t.oid, dkey, ctx),
         };
         if !all_visible {
             crate::exec::pgstat::count_fetched(ctx, ix.oid, 1);
@@ -7865,6 +7865,8 @@ impl ScanNode {
             ctx.sess.db.store.bulk_range(&t, &prefix_end(&t))
         };
         let pages = self.est_prune.as_mut().and_then(|prune| prune.index_pages(p.table.oid, ctx));
+        let partial_vm = (fetch.is_none() && vis.is_none() && super::sizing::estimated_visibility(p.table.oid, &ctx.sess.db).is_none())
+            .then(|| Arc::new(super::sizing::IosCounts::default()));
         let mut scans = Vec::with_capacity(bounds.len() - 1);
         for w in bounds.windows(2) {
             let mut c = IndexChunk::new(txn.scan_snap(&w[0], &w[1], &snap), fetch.clone());
@@ -7872,6 +7874,8 @@ impl ScanNode {
             if let Some((counts, snap)) = &vis {
                 let Some(v) = super::sizing::IosVis::new(p.table.oid, counts.clone(), snap.clone(), ctx) else { return Ok(None) };
                 c.vis = Some(v);
+            } else if let Some(counts) = &partial_vm {
+                c.vis = Some(super::sizing::IosVis::estimated(p.table.oid, counts.clone(), snap.ts(), ctx));
             }
             scans.push(super::parscan::fill_source(c, bulk));
         }
@@ -7915,7 +7919,7 @@ impl ScanNode {
             false => ParScan::start(scans, workers, pool, d),
         };
         if par.is_some() {
-            self.ios_vis = vis.map(|(counts, _)| counts);
+            self.ios_vis = vis.map(|(counts, _)| counts).or(partial_vm);
             if !serial {
                 PAR_INDEX_WORKERS.with(|c| c.set(c.get() + 1));
             }
@@ -9531,7 +9535,7 @@ impl ScanNode {
         match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx) {
             Some(l) => l.into_iter().next().flatten().is_none_or(|(_, all_visible)| !all_visible),
             // (Past the model: its visibility map since a VACUUM, where known.)
-            None => !super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db),
+            None => !super::sizing::estimated_entry_visible(self.plan.table.oid, key, ctx),
         }
     }
 
@@ -9552,7 +9556,7 @@ impl ScanNode {
                 None => (None, Some(true)),
             },
             // (Past the model: its visibility map since a VACUUM, where known.)
-            None => (None, Some(!super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db))),
+            None => (None, Some(!super::sizing::estimated_entry_visible(self.plan.table.oid, key, ctx))),
         }
     }
 
@@ -9746,9 +9750,8 @@ impl ScanNode {
                 None => match self.ios_est {
                     Some(f) => (None, Some(f)),
                     None if super::sizing::is_estimated(t, &ctx.sess.db) => {
-                        let f = !super::sizing::estimated_all_visible(t, &ctx.sess.db);
-                        self.ios_est = Some(f);
-                        (None, Some(f))
+                        self.ios_est = super::sizing::estimated_visibility(t, &ctx.sess.db).map(|v| !v);
+                        (None, self.ios_est)
                     }
                     None => self.ios_location(self.erb.get(self.epos).1, ctx),
                 },
@@ -10221,7 +10224,7 @@ impl ScanNode {
                     let fetch = match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx) {
                         Some(l) => l.into_iter().next().flatten().is_none_or(|(_, all_visible)| !all_visible),
                         // (Past the model: its visibility map since a VACUUM, where known.)
-                        None => !super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db),
+                        None => !super::sizing::estimated_entry_visible(self.plan.table.oid, key, ctx),
                     };
                     u64::from(fetch)
                 }

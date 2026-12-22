@@ -454,6 +454,21 @@ fn prune_tid_range_but_not_direct_fetches() {
     });
 }
 
+#[test]
+fn generated_tid_qual_puts_ctid_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE p(i int,v int);
+        SET enable_seqscan=off");
+    for equality in ["p.ctid = v.column1", "v.column1 = p.ctid"] {
+        let plan = s.query(&format!("EXPLAIN (COSTS OFF) SELECT i FROM p WHERE EXISTS
+            (SELECT 1 FROM (VALUES ('(0,1)'::tid), ('(0,2)'::tid)) v WHERE {equality})")).unwrap();
+        let cond = plan[0].rows.iter().find_map(|r| r[0].as_str()?.trim().strip_prefix("TID Cond: "));
+        assert_eq!(cond, Some(r#"(ctid = "*VALUES*".column1)"#));
+    }
+}
+
 /// Only workers fetching rows on the last page make room there.
 #[test]
 fn parallel_index_prunes_visited_pages() {
@@ -468,6 +483,7 @@ fn parallel_index_prunes_visited_pages() {
             ("SELECT sum(i) FROM pi WHERE i >= 19889", "[Int8(2233784)]", "[Tid(88, 244)]"),
             ("SELECT count(*) FROM pi WHERE i >= 19889", "[Int8(112)]", "[Tid(88, 244)]"),
             ("SELECT sum(v) FROM pi WHERE i >= 19889 AND v < 0", "[Null]", "[Tid(88, 244)]"),
+            ("SELECT 1/(v-v) FROM pi WHERE i >= 19889", "22012", "[Tid(88, 244)]"),
         ] {
             run(&mut s, "CREATE TABLE pi(i int,v int) WITH (autovacuum_enabled=off);
                 INSERT INTO pi SELECT i,i FROM generate_series(1,20000) i;
@@ -483,13 +499,84 @@ fn parallel_index_prunes_visited_pages() {
                 SET enable_bitmapscan=off");
             let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
             let before = workers();
-            assert_eq!(rows(&mut s, sql), [aggregate], "{sql}");
+            if aggregate == "22012" {
+                assert_eq!(s.query(sql).unwrap_err().code, aggregate);
+            } else {
+                assert_eq!(rows(&mut s, sql), [aggregate], "{sql}");
+            }
             assert!(workers() > before, "{sql}");
             run(&mut s, "RESET ALL");
             let placed = rows(&mut s, "INSERT INTO pi SELECT i,i FROM generate_series(20001,20030) i RETURNING ctid");
             assert_eq!(placed[29], expected, "{sql}");
             run(&mut s, "DROP TABLE pi");
         }
+    });
+}
+
+#[test]
+fn vacuum_marks_only_pages_without_pending_versions_all_visible() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut reader = eng.connect(1, "postgres", "postgres", "r").unwrap();
+        run(&mut s, "CREATE TABLE rv(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO rv SELECT i,i FROM generate_series(1,20000) i;
+            CREATE INDEX rv_i ON rv(i);
+            VACUUM rv;
+            SET enable_seqscan=off;
+            SET enable_bitmapscan=off");
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(20000)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i BETWEEN 19000 AND 19100;
+            VACUUM rv");
+        let pages = "SELECT relpages, relallvisible FROM pg_class WHERE relname='rv'";
+        let fetches = |s: &mut Session, pred: &str| {
+            let plan = s.query(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+                SELECT count(i) FROM rv WHERE {pred}")).unwrap();
+            let n = plan[0].rows.iter().find_map(|r| r[0].as_str()?.trim().strip_prefix("Heap Fetches: "));
+            n.unwrap().parse::<usize>().unwrap()
+        };
+        // Page 84 holds 18985..19210. Probe through its first fifteen
+        // surviving entries, so the range also covers all-visible pages.
+        for commit in [false, true] {
+            if commit {
+                run(&mut reader, "COMMIT");
+            }
+            assert_eq!(rows(&mut s, pages), ["[Int4(89), Int4(88)]"]);
+            assert_eq!(fetches(&mut s, "i < 5000"), 0);
+            assert_eq!(fetches(&mut s, "i BETWEEN 18801 AND 18999"), 15);
+            assert_eq!(fetches(&mut s, "i > 19210"), 0);
+        }
+        run(&mut s, "SET max_parallel_workers_per_gather=2;
+            SET parallel_setup_cost=0;
+            SET parallel_tuple_cost=0;
+            SET min_parallel_table_scan_size=0;
+            SET min_parallel_index_scan_size=0");
+        let workers = || pg_engine::exec::scan::PAR_INDEX_WORKERS.with(|v| v.get());
+        let index_fetches = |s: &mut Session| {
+            run(s, "SELECT pg_stat_force_next_flush()");
+            let r = s.query("SELECT idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname='rv_i'").unwrap();
+            r[0].rows[0][0].as_i64().unwrap()
+        };
+        let before = index_fetches(&mut s);
+        let started = workers();
+        assert_eq!(rows(&mut s, "SELECT count(i) FROM rv WHERE i < 19000"), ["[Int8(18999)]"]);
+        assert!(workers() > started);
+        assert_eq!(index_fetches(&mut s) - before, 15);
+        run(&mut s, "VACUUM rv");
+        assert_eq!(rows(&mut s, pages), ["[Int4(89), Int4(89)]"]);
+        assert_eq!(fetches(&mut s, "i > 18800"), 0);
+
+        // The first rows still carry the TIDs stamped before the heap
+        // crossed the model limit. Now the affected page is theirs.
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(19899)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i=20;
+            VACUUM rv");
+        assert_eq!(fetches(&mut s, "i <= 10"), 10);
+        assert_eq!(fetches(&mut s, "i BETWEEN 227 AND 240"), 0);
+        run(&mut reader, "COMMIT");
     });
 }
 
