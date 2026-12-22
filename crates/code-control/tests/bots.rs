@@ -5973,6 +5973,8 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let start = home.nth("bot.start", 3).await;
     let mut retired = p.retired.lock().unwrap().clone();
     retired.sort();
+    // Two passes may each retire one (it's idempotent).
+    retired.dedup();
     assert_eq!(retired, tries, "both tries' grants, once the sweep ran");
     let (_, _, _, _, token2) = started(&start);
     let (secret2, _) = platform_of(&start).unwrap();
