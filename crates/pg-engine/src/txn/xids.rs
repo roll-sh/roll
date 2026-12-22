@@ -77,6 +77,9 @@ struct State {
     /// The running ones that are subtransactions' (a snapshot's subxip, not its xip).
     subs: BTreeSet<u64>,
     aborted: BTreeSet<u64>,
+    /// Failed syncs, by database and commit timestamp. Like the abort
+    /// history, needed only when reopening within the same engine.
+    uncertain: Vec<(u32, u64, Vec<u64>)>,
     latest_completed: u64,
     /// The xmins of the snapshots transactions hold (PGPROC.xmin), by registration, with
     /// how many hold each.
@@ -264,6 +267,7 @@ impl Xids {
                 running: BTreeSet::new(),
                 subs: BTreeSet::new(),
                 aborted: BTreeSet::new(),
+                uncertain: Vec::new(),
                 latest_completed: next - 1,
                 snapshots: Default::default(),
                 owners: Default::default(),
@@ -369,6 +373,31 @@ impl Xids {
         let x = self.assign();
         self.state.lock().subs.insert(x);
         x
+    }
+
+    pub(super) fn uncertain(&self, db: u32, ts: u64, ids: Vec<u64>) {
+        self.state.lock().uncertain.push((db, ts, ids));
+    }
+
+    /// The fence prevents timestamp reuse until recovery. The recovered
+    /// prefix decides the result before the first new commit can extend it.
+    pub(crate) fn recovered(&self, db: u32, prefix: u64) {
+        let mut s = self.state.lock();
+        let State { aborted, uncertain, .. } = &mut *s;
+        uncertain.retain(|(oid, ts, ids)| {
+            if *oid != db {
+                return true;
+            }
+            if *ts <= prefix {
+                for &x in ids {
+                    aborted.remove(&x);
+                    if let Some(r) = &self.recent && r.get(x).is_some() {
+                        r.set(x, Recent::COMMITTED);
+                    }
+                }
+            }
+            false
+        });
     }
 
     /// Transaction `xid` committed or aborted.

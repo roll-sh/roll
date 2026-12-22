@@ -45,9 +45,18 @@ impl WalWriter {
     /// commit in it is: an fdatasync of the file doesn't cover its name, and a power cut
     /// would otherwise take the file, with every commit acknowledged in it, along.
     pub fn create(dir: &Path, seq: u64, sync: bool) -> Result<WalWriter> {
+        Self::create_with(dir, seq, sync, || super::durable::sync_dir(dir).map_err(Into::into))
+    }
+
+    pub(super) fn create_with(
+        dir: &Path,
+        seq: u64,
+        sync: bool,
+        sync_dir: impl FnOnce() -> Result<()>,
+    ) -> Result<WalWriter> {
         let file = DFile::open_write(&wal_path(dir, seq))?;
         if sync {
-            super::durable::sync_dir(dir)?;
+            sync_dir()?;
         }
         let prealloc = if sync { PREALLOC } else { 0 };
         let bytes = file.metadata()?.len();
