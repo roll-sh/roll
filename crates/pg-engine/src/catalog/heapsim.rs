@@ -1078,6 +1078,13 @@ impl Drop for HintsHandle {
 /// one's key, its place in heap order and the key of the run row after it there.
 pub type Displaced = Vec<(Vec<u8>, u64, Option<Vec<u8>>)>;
 
+/// Keys in heap order for a scan looking for displaced rows. Ascending
+/// keys can be compared by row number, even while packed as a range.
+pub(crate) enum Inserted<'a> {
+    Ascending(Vec<u32>, &'a super::keymap::KeyMap),
+    Other(Vec<&'a [u8]>),
+}
+
 #[derive(Debug, Default)]
 pub struct Heap {
     pages: Vec<Page>,
@@ -1649,6 +1656,21 @@ impl Heap {
     /// Every row's key in heap (TID) order, when each row has one version: nothing updated,
     /// deleted or pending, only inserted. None otherwise.
     pub fn inserted_in_heap_order(&self) -> Option<Vec<&[u8]>> {
+        self.inserted_by(|r| self.keys.key(r))
+    }
+
+    /// As above, using row numbers if they have the same ordering.
+    pub(crate) fn inserted_for_scan(&self) -> Option<Inserted<'_>> {
+        let k = &self.keys;
+        if k.all_ascending() {
+            let rows = self.inserted_by(|r| ((r as usize) < k.rows()).then_some(r))?;
+            Some(Inserted::Ascending(rows, k))
+        } else {
+            self.inserted_in_heap_order().map(Inserted::Other)
+        }
+    }
+
+    fn inserted_by<K>(&self, key: impl Fn(u32) -> Option<K>) -> Option<Vec<K>> {
         let k = &self.keys;
         if !self.pending.is_empty() || k.rows() != k.len() || self.versions != k.len() {
             return None;
@@ -1657,7 +1679,7 @@ impl Heap {
         for p in &self.pages {
             for off in 1..=p.lps.len() as u16 {
                 if let Some(t) = p.tup(off) {
-                    out.push(self.keys.key(t.row)?);
+                    out.push(key(t.row)?);
                 }
             }
         }
@@ -1689,7 +1711,7 @@ impl Heap {
     /// The rows whose versions are at `tids` (each version's row: `key_at`): (TID, key), in
     /// the order given; a TID of no normal tuple, or of one with no row, has none.
     pub fn keys_at(&self, tids: &[Tid]) -> Vec<(Tid, Vec<u8>)> {
-        tids.iter().filter_map(|&t| Some((t, self.key_at(t)?.to_vec()))).collect()
+        tids.iter().filter_map(|&t| Some((t, self.keys.copy_key(self.tuple(t)?.row)?))).collect()
     }
 
     /// The tuple at `tid`, if it is a normal one.
@@ -2253,14 +2275,14 @@ impl Heap {
             if v.state(x) == Xs::Aborted {
                 for &(row, tid, moved) in list.iter().rev() {
                     // (Rare: the keys are copied out of the map they go back into.)
-                    let Some(key) = self.keys.key(row).map(<[u8]>::to_vec) else { continue };
+                    let Some(key) = self.keys.copy_key(row) else { continue };
                     if self.keys.get(&key) != Some(tid) {
                         continue;
                     }
                     let back = self.locate(&key, v);
                     if let Some(old) = moved {
                         self.keys.remove(&key);
-                        if let (Some(b), Some(k)) = (back, self.keys.key(old).map(<[u8]>::to_vec)) {
+                        if let (Some(b), Some(k)) = (back, self.keys.copy_key(old)) {
                             self.keyed(&k, b);
                         }
                     } else if let Some(b) = back {
@@ -2794,6 +2816,7 @@ impl Heap {
         self.forget_deleted(&freed);
         res.dead = freed;
         res.pages = pages;
+        self.keys.pack_series();
         self.publish_pages();
         res.all_visible = self.all_visible_pages();
         self.note_size();
@@ -3174,6 +3197,7 @@ impl Heap {
     /// Every page's line pointers as one run where they can be (`lps::Lps::freeze`): a
     /// layout's pages.
     fn freeze_pages(&mut self) {
+        self.keys.pack_series();
         for p in &mut self.pages {
             p.lps.freeze();
         }
@@ -3364,6 +3388,31 @@ mod tests {
             h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
             assert_visible_count(&h, 3);
         }
+    }
+
+    #[test]
+    fn scanning_a_vacuumed_heap_keeps_its_keys_packed() {
+        let xids = Xids::new(10, |_| {});
+        let mut h = Heap::new(100);
+        let mut mode = InsertMode::single();
+        let mut key = [0; 17];
+        let mut last = (0, 0);
+        for i in 1..=8192u64 {
+            key[9..].copy_from_slice(&i.to_be_bytes());
+            last = h.insert(&key, 100, 2, 0, &mut mode);
+        }
+        let vacuum = |h: &mut Heap| h.vacuum(&Vis::new(&xids), 0, false, Skip::None, false);
+        vacuum(&mut h);
+        let packed = h.keys.bytes();
+        assert!(packed < 8192 * 7);
+        let Some(Inserted::Ascending(rows, map)) = h.inserted_for_scan() else { panic!("expected ordinals") };
+        assert_eq!(rows, (0..8192).collect::<Vec<_>>());
+        assert_eq!(map.copy_key(rows[8191]), Some(key.to_vec()));
+        assert_eq!(h.keys_at(&[last]), [(last, key.to_vec())]);
+        assert_eq!(h.keys.bytes(), packed);
+        assert_eq!(h.key_at(last), Some(&key[..]));
+        vacuum(&mut h);
+        assert_eq!(h.keys.bytes(), packed);
     }
 
     /// The displaced rows kept for a heap (`keep_displaced`) are its answer while nothing
