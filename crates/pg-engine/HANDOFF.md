@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Sorted INTERSECT and EXCEPT over grouped inputs (cand/a367-30, 2026-12-23)
+
+PostgreSQL 18.6 drops a hash path when a sorted SetOp ties it within 1%
+on both startup and total cost. Apply that comparison again to surviving
+paths after LIMIT adjusts the costs. Execution follows the limited plan.
+On the 10k-row golden, 57 groups sort, 58 hash, and 58 with LIMIT 2 sort.
+The last query returned 29 and 54 on 274d880c3d, and now returns 0 and 1.
+Across the golden and extra probes, 16 of 27 SELECTs and 6 of 9 plans
+differed before. All now match, including ALL, OFFSET and disabled sorts.
+Planning reuses the DISTINCT path comparison. Opening a LIMIT over these
+operations records its plan once for the executor. No per-row checks.
+Open separately, SELECT DISTINCT over an analyzed all-true boolean column
+estimates one row where PostgreSQL estimates two.
+
 ## INTERSECT input order and numeric scale (cand/a367-29, 2026-12-22)
 
 INTERSECT returns the first input's copy of equal values. On 27a138c826

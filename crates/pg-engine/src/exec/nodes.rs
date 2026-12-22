@@ -806,7 +806,10 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     match &**q {
                         Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
                         Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
-                        Plan::Sort { .. } => super::pghash::note_order_grouping(plan, q, ctx),
+                        // The Limit can favor a sorted SetOp even without ORDER BY.
+                        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => {
+                            super::pghash::note_order_grouping(plan, q, ctx)
+                        }
                         _ => {}
                     }
                 }

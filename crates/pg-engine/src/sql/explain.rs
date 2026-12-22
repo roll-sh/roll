@@ -9093,8 +9093,17 @@ impl Builder<'_, '_> {
                 }
                 let mut n: Option<ExNode> = None;
                 for f in forms {
+                    // A sorted SetOp beside a cheaper hash path can displace it
+                    // in add_path once the Limit has reduced their total costs.
+                    let sorted_setop = f.node_type == "SetOp" && f.strategy == Some("Sorted");
                     let m = limit_over(f, count, off);
-                    if n.as_ref().is_none_or(|n| parallel::cheaper(&m, n)) {
+                    if n.as_ref().is_none_or(|n| {
+                        if sorted_setop {
+                            !parallel::unsorted_kept(n, &m)
+                        } else {
+                            parallel::cheaper(&m, n)
+                        }
+                    }) {
                         n = Some(m);
                     }
                 }
@@ -10051,11 +10060,11 @@ impl Builder<'_, '_> {
                 so.children.push(sr.child("Inner"));
                 n.children.push(l.node.child("Outer"));
                 n.children.push(r.node.child("Inner"));
-                if can_sort && (!can_hash || parallel::cheaper(&so, &n)) {
-                    let hashed = std::mem::replace(&mut n, so);
-                    if can_hash {
-                        n.alt = Some(Box::new(hashed));
-                    }
+                // add_path drops the unordered path when the costs tie within
+                // 1%. A LIMIT above must not bring that path back. Both forms
+                // use the same inputs, so only sorting can add to the total.
+                if can_sort && (!can_hash || !parallel::unsorted_kept(&n, &so)) {
+                    n = so;
                 } else if can_sort {
                     n.alt = Some(Box::new(so));
                 }
