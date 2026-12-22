@@ -4,6 +4,7 @@
  * page before adding its link.
  */
 import { Activity, GitBranch, LayoutGrid, LogIn, Palette, Plug, Route, Sparkles, Waypoints, KeyRound, type LucideIcon } from "lucide-react";
+import { LEGAL, legalHref } from "@/lib/company";
 import { productBySlug, productHref, type Scene } from "@/lib/marketing";
 
 /** Where the CLI's releases live (the installer in `public/install.sh` downloads from it). */
@@ -47,10 +48,11 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
   },
 ];
 
-/** The footer's last two columns: the same links, dealt by what they're for. */
+/** The footer's last columns: the same links, dealt by what they're for, and the legal pages. */
 export const FOOTER: { name: string; links: { title: string; href: string; external?: boolean }[] }[] = [
   { name: "Developers", links: [...DEVELOPERS[0].links, ...DEVELOPERS[2].links] },
   { name: "Resources", links: [{ title: "All products", href: "/products" }, ...DEVELOPERS[1].links, ...DEVELOPERS[3].links] },
+  { name: "Legal", links: [...LEGAL.map((l) => ({ title: l.short, href: legalHref(l.slug) })), { title: "Company", href: "/legal" }, { title: "Report something", href: "/legal#report" }] },
 ];
 
 /** The product the Products menu shows until another is pointed at, and whether it's marked new. */

@@ -397,6 +397,17 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           {/* Signed in by token: on to where they were going, as a person's sign-in goes. */}
           <TokenButton label="Use an admin token" onSignedIn={() => window.location.assign(to)} />
         </div>
+        <p className="mt-4 px-5 text-center text-[12px] leading-relaxed text-subtle">
+          By signing in you agree to the{" "}
+          <Link href="/legal/terms" className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg">
+            terms
+          </Link>
+          . The{" "}
+          <Link href="/legal/privacy" className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg">
+            privacy policy
+          </Link>{" "}
+          says what roll keeps about you.
+        </p>
       </div>
     </main>
   );
