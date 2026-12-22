@@ -13903,6 +13903,20 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
+
+Size the row, detect NULLs and check for potentially copied compression
+together. The aligned header can be added last. Decoded bulk rows reuse
+the length and short unpinned tuples need no TOAST setup. Plain dist OLTP
+saved 1.2% of instructions and 3.2% of cycles. Analytic wall rose 1.1%.
+Cumulative merged PGO from 0b95490301 saved 12.4% of OLTP instructions
+and 3.8% on analytic. Init timing was mixed. A separate probe found both
+plain builds report a compressed copy in a short row as uncompressed.
+Check stored_datum's early return and the row's actual placement next.
+VACUUM FULL now runs native builds in index order after the swap, without
+a separate expression scan. Two Bloom indexes on 21 rows gave 42 notices
+as on 18.6, down from 84. Clarified the legacy TRUNCATE marker comment.
+
 ## Native indexes across CLUSTER and REFRESH (cand/a367-13, 2026-12-21)
 
 CLUSTER and non-concurrent REFRESH built native indexes in their old files
@@ -41527,6 +41541,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
+
+SF 0.05 q18 spent 78% of instructions in the grouping below HAVING. When the caller
+reads every group, fetch unique entries in index order through snapshot chunks on
+unprunable heaps. Count fetches per batch and finish marks at exhaustion. LIMIT can
+still stop a serial stream early. Batching alone cost 924 M instructions against
+PostgreSQL 18.6's 892 M. Numbering consecutive single-word groups without hashing
+brought that to 828 M plain and 756 M with PGO. See BENCH "TPC-H grouped index scans".
+PGO q18 at SF 0.05 still uses 523 M cycles vs PG's 479 M, but takes 49 vs 116 ms.
+At SF1 the 22 used 3.73% fewer cycles and took 2.64% less time with PGO. All hashes
+matched. The existing SF1 q18 plan runs a serial merge join instead of PG's Gather
+Merge. All 63 rows match PG byte for byte in order. At SF 0.05 uncosted plans match.
+Watch SF1 q21. Its wall time rose 7.74% under cycle sampling but fell 2.26% with counters alone.
+An odd batch now continues the last ordered group. The test split a count of 4 into two 2s before the fix.
 
 ## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
 
