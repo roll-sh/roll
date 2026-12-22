@@ -9,10 +9,18 @@
   - the Cloudflare cache rule (#2593) applied with `apply.mjs`, and a purge of roll.sh and
     api.roll.sh (a token with Cache Rules Edit and Cache Purge, or an AWS sign-in for the fleet's);
   - room in the system database for a swap plus one more node: `SystemDbConnections=6` (a stack
-    update) or a larger `max_connections` at PlanetScale;
-  - the fleet builder (#2808) publishing no image within the 12 minutes a build waits, so builds
-    run on GitHub's runners (slower; no longer on Docker Hub): its machine needs a look, which
-    takes access to roll's machines or AWS.
+    update) or a larger `max_connections` at PlanetScale.
+- **The fleet builder was dead for six days** (2026-12-16 17:38 to 2026-12-22 UTC). Its VM failed
+  to boot ("Cannot open disk path: I/O error"): a volume that errored once kept erroring on its
+  host until machined restarts. `wake_builder` started only a `stopped` VM, never a `failed` one,
+  and every deploy waited 12 minutes from its push for an image that couldn't come, then built on
+  GitHub: 45 minutes merge to live. Nothing said so. Now nothing waits for it (it's raced), a
+  deploy starts or replaces it, an issue says when it's down, and its log is in CloudWatch ("Fleet
+  builder"). Two of ten deploys had also lost ten minutes to a BuildKit export that never answered:
+  it's stopped after 150 s and asked again.
+- **Pending stack update: the deploy role reads the builder's push key** (2026-12-22, `DeployRole`
+  only: `roll-cloud/builder-push-key`). Until it's run, a deploy can start the builder but not
+  replace it, and opens the `fleet-builder` issue instead.
 - **Pending stack update: closed previews on the fleet** (2026-12-19, docs/previews.md, "Roll-only
   egress on the fleet"). Until it's run, a preview whose code is held to roll's products
   (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image
@@ -502,53 +510,52 @@ finish first; mail itself turns on with `MailFrom`.
 
 ### Fleet builder
 
-One reserved x86_64 VM polls the public GitHub main ref every ten seconds.
+One reserved x86_64 VM polls the public GitHub main ref every five seconds.
 It has no GitHub credentials, webhook or job queue. It fetches only main,
-keeps Cargo's target directory across checkouts and builds the newest head,
+keeps Cargo's target directory across checkouts, compiles incrementally and builds the newest head,
 publishing every build it finishes even when main has moved on: a deploy may
 be waiting for it. It runs main's copy of its own scripts, so a change to them
 reaches it with the next merge. The fleet profile builds
 rolld and roll-fetch for arm64. Both must run under QEMU and require at most
-trixie's glibc 2.41. BuildKit runs Vite natively and packages the arm64
-dependencies. It pushes `fetch-<sha>` before `<sha>`, then updates dashboard
+trixie's glibc 2.41. BuildKit runs Vite natively beside the compiler and packages
+the arm64 dependencies. It pushes `fetch-<sha>` before `<sha>`, then updates dashboard
 asset history. The VM has no deployment permissions.
 
-Set the repository variable `FLEET_BUILDER=true` to let main pushes wait for
-the SHA in ECR for up to twelve minutes from the push, including queue time.
-Existing images win immediately. With merges minutes apart the builder may skip
-a commit, so a deploy waiting for one ships the newest later main commit that
-has an image instead: it includes the waited-for commit, and that commit's own
-run then finds nothing to deploy. Manual runs and missing timestamps skip the
-wait. On timeout Actions builds as usual. If both builders push, the first
-immutable tag wins. Unset the variable to skip waiting. Stop the VM as well
-to return all publication to Actions.
+With the repository variable `FLEET_BUILDER=true`, a push to main races it
+(`deploy.sh race_builder`): GitHub's runner starts building at once, and stops as soon as the
+builder's image is in ECR. Nothing ever waits for the builder, so one that's down costs what
+GitHub's own build costs and no more (the repository is public, so its runners are free). With
+merges minutes apart the builder may skip a commit: a deploy then ships the newest later main
+commit that has an image, which includes its own, and that commit's own run finds nothing to
+deploy. If both push, the first immutable tag wins. Unset the variable to build on GitHub only,
+and stop the VM as well (`builder/provision.sh stop`) to return all publication to Actions.
 
-To put the scripts and a fresh push key on the running builder by hand (its
-disk and Cargo's target stay), run `bash deploy/cloud/builder/provision.sh
-reload <id>`. It stops the VM, starts it with them and deletes the old key.
+**Its size** (`builder/machine.json`: 10 vCPUs, 32 GB) is what the host can spare, not what the
+build could use. roll machines places or wakes nothing on a host that was over 65% busy in the last
+ten minutes, and the fleet has one 24-thread host: a 16-vCPU builder (tried 2026-12-22) kept every
+sandbox and bot asleep with `no_capacity` for as long as it compiled. Raise it only with a host
+of its own.
 
-#### Recreate the builder
+**When it's down.** Each deploy that compiles Rust also runs `builder/provision.sh ensure`: a
+stopped or failed VM is started, and one that won't start is replaced by a new one (at most one
+in six hours; its disk holds only caches). A builder that runs but published nothing while GitHub
+built the whole image is stopped, and the next deploy starts it. If none of that works, an issue
+labelled `fleet-builder` stays open until a deploy takes the builder's image again. The dead VM
+stays two days for whoever looks into it, then a deploy deletes it.
 
-Use Bash, jq, curl and the AWS CLI with profile `roll` in us-east-1. From
-the repo root, after retiring the previous VM and its dedicated IAM user
-`roll-main-builder` (revoke its key first), run
-
-```sh
-bash deploy/cloud/builder/provision.sh create
-```
-
-This returns the machine id. Check that machine alone on machines.roll.sh.
-Once running, stop it and wait until stopped. Then run
+**Its log** is in CloudWatch, `/roll-cloud/builder`, a stream a start: nobody can log in to it.
 
 ```sh
-bash deploy/cloud/builder/provision.sh "$id"
+aws logs tail /roll-cloud/builder --since 1h --format short
 ```
 
-The installer verifies the machine spec and creates a push user for
-roll-cloud and roll-cloud-cache. It passes the key to the controller's
-sealed, write-only boot environment over HTTPS. The boot command writes it
-to a mode 0600 file and removes it from the service environment. The
-compiler mounts that file read-only. Keep tracing off. No pull request
+**By hand** (Bash, jq, curl and the AWS CLI with profile `roll`): `builder/provision.sh create`
+makes a new one, `reload <id>` puts this checkout's scripts on it, and `rotate <id>` gives it a
+new push key and deletes the old one. The key pushes to roll-cloud and roll-cloud-cache and
+writes that log, nothing else. It's kept in Secrets Manager (`roll-cloud/builder-push-key`), so
+a deploy can make a new VM with it, and reaches a VM as the controller's sealed, write-only boot
+environment, over HTTPS. The boot command writes it to a mode 0600 file and removes it from the
+service environment. The compiler mounts that file read-only. Keep tracing off. No pull request
 checkout or runner may share the VM or its Docker socket.
 
 The pinned Alpine image in `builder/machine.json` includes the startup hook

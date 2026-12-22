@@ -4,6 +4,9 @@
 #
 #   report.sh failed <log>   the end of the deploy's log: what deploy.sh printed before rolling back
 #   report.sh deployed       close the open issue, if any
+#   report.sh builder <up|down|stuck>
+#                            the fleet builder's own issue: open while it's down, closed once a
+#                            deploy took its image
 #
 # Needs GH_TOKEN (issues: write) and the workflow's GITHUB_* variables.
 set -euo pipefail
@@ -89,8 +92,27 @@ case "${1:-}" in
       retry gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Deployed \`$commit\`, which contains every commit that failed here: $run"
     fi
     ;;
+  builder)
+    LABEL=fleet-builder
+    n=$(open_issue)
+    case "${2:-}" in
+      up) [ -z "$n" ] || retry gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "The fleet builder published an image a deploy took: $run" ;;
+      down | stuck)
+        # Said once: the next deploys try it again by themselves.
+        [ -z "$n" ] || exit 0
+        why="It doesn't run, and neither starting it nor making another worked."
+        [ "$2" != stuck ] || why="It runs but published nothing while GitHub built the whole image, so the deploy stopped it; the next one starts it again."
+        gh label create "$LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 --description "The fleet builder is down (opened by the deploy workflow)" >/dev/null 2>&1 || true
+        retry gh issue create --repo "$GITHUB_REPOSITORY" --title "The fleet builder is down: deploys build on GitHub" --label "$LABEL" \
+          --body "$why Deploys still go out, built on GitHub's runner, which takes up to half an hour: $run
+
+deploy/cloud/README.md, \"Fleet builder\", says how to look at it and replace it. The next deploy that takes its image closes this issue."
+        ;;
+      *) echo "report.sh builder up, down or stuck" >&2; exit 2 ;;
+    esac
+    ;;
   *)
-    sed -n '2,8p' "$0" >&2
+    sed -n '2,11p' "$0" >&2
     exit 2
     ;;
 esac

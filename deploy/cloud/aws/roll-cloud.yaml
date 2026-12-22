@@ -2708,12 +2708,15 @@ Resources:
                 Effect: Allow
                 Action: [application-autoscaling:RegisterScalableTarget, application-autoscaling:DescribeScalableTargets]
                 Resource: "*"
-              # The machines key, to start the fleet builder again when it stopped (deploy.sh
-              # wake_builder). This role already ships any image to production.
+              # The machines key and the builder's ECR push key, to start the fleet builder again
+              # when it stopped, or make another (builder/provision.sh ensure, which made the push
+              # key's secret). This role already ships any image to production.
               - Sid: FleetBuilder
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !Ref MachinesKey
+                Resource:
+                  - !Ref MachinesKey
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/builder-push-key-*"
               - Sid: FleetBuilderKey
                 Effect: Allow
                 Action: kms:Decrypt

@@ -20,6 +20,8 @@ compile_fleet() {
   export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
   export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
   export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include"
+  # .cargo/config.toml holds a checkout to 4 jobs: this machine does nothing else.
+  export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(nproc)}
   rm -rf "$PREBUILT"
   log "building rolld and roll-fetch (fleet profile)"
   (cd "$ROOT" && cargo build --locked "${args[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
