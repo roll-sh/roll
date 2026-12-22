@@ -36317,6 +36317,32 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## MVCC user-key order follow-up (a364-34b, 2026-12-23)
+
+| Plain dist base / revised fix | Ops/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB | Cycles change |
+|---|---:|---:|---:|---:|---:|---:|
+| OLTP load | 249084 / 250997 | 3.41 / 3.40 | 22680 / 22710 | 11565 / 11334 | — | -2.00% |
+| INSERT c8 | 38179 / 39076 | 80.00 / 78.70 | 80208 / 81151 | 179592 / 179491 | 175.7 / 177.9 | -0.06% |
+| Point c8 | 104693 / 108618 | 34.73 / 33.42 | 37664 / 37820 | 85793 / 82419 | 130.4 / 129.9 | -3.93% |
+| Text sort | 14.9 / 15.2 | 67147.81 / 65756.23 | 498716524 / 498807770 | 229046943 / 225228861 | 165.0 / 164.3 | -1.67% |
+| Hash aggregate | 44.2 / 45.9 | 65446.23 / 62254.17 | 304974701 / 304958128 | 226650457 / 215695443 | 151.3 / 151.1 | -4.83% |
+| Index range | 162.6 / 171.2 | 6065.58 / 5788.60 | 64875862 / 65302870 | 21219583 / 20288866 | 139.2 / 139.1 | -4.39% |
+
+| Merged PGO base / original fix | Ops/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB | Cycles change |
+|---|---:|---:|---:|---:|---:|---:|
+| OLTP load | 278574 / 260656 | 2.83 / 3.14 | 19155 / 19146 | 9207 / 9998 | — | +8.60% |
+| INSERT c8 | 46498 / 46190 | 64.03 / 64.78 | 66942 / 67741 | 128713 / 130355 | 178.2 / 176.1 | +1.28% |
+| Point c8 | 145258 / 144548 | 24.92 / 24.95 | 29568 / 29757 | 52098 / 52461 | 129.2 / 130.6 | +0.70% |
+
+| Conditions | Details |
+|---|---|
+| Lane B | Base `9de507923e`, revised plain dist `3bd66e7cf8`, original fix PGO `5759b6ce32`. Base/new/new/base with 0.15 and 0.16 foreign cores respectively. Same settings as a364-34 below. |
+| Work | After pgbench, load 100k accounts through CHECKPOINT, update 160k and 192k rows at c8 and c32, insert 160k, restore balances, then 640k point queries. Plain only, load 200k analytic facts then 24 repetitions after one warmup. |
+| PGO | Each arm trained once. Both built with the same merged profile `d86e077f`, zero of 3,607 hot functions missing. 25/300 hot function layouts differed (5.62% weight). |
+| Load follow-up, original PGO pair | Isolated eight consecutive 100k loads and checkpoints, 6.332 / 6.212 G cycles, 0.32 foreign cores. At period 4,000,003 the top samples in both were in InsertNode::plain_row (21.6 / 19.5%), at the same indirect load and test. SST add_from accounted for 1.64 / 2.06%. |
+| Load by statement after pgbench, original PGO builds | Separate psql calls and counters, base/new/new/base, 0.31 foreign cores. M cycles per 100k accounts for INSERT SELECT 710 / 705, CREATE INDEX 116 / 111, VACUUM ANALYZE 169 / 173 and CHECKPOINT 0.73 / 0.72. Neither follow-up reproduced the uninterrupted load's 8.6% increase. |
+| Plain profile before revisions | No out-of-line comparator among hot symbols. Skiplist search_position took 4.77 / 4.98% of INSERT cycles. Point file_first took 3.01 / 2.45%. The leading allocator samples hit the same instruction in both builds. |
+
 ## MVCC user-key order (a364-34, 2026-12-22)
 
 | Plain dist base / candidate | Rows, transactions or queries/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB |
