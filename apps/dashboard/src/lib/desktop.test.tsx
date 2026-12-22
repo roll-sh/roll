@@ -1,6 +1,7 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyData, type AgentsData } from "./agents-store";
+import { DESKTOP_MARK, sidebarHidden, toggleSidebar } from "./desktop-frame";
 import { useDesktop, type DeepLink, type RollDesktop } from "./desktop";
 import { approval, machine, M1, thread } from "@/test/agents";
 
@@ -13,6 +14,31 @@ function dataWith(threads: ReturnType<typeof thread>[], requests: ReturnType<typ
     requests: new Map(requests.map((r, i) => [r.id, { cursor: i + 10, machine: M1, value: r }])),
   };
 }
+
+describe("the desktop app's frame", () => {
+  const html = document.documentElement;
+  const mark = () => new Function(DESKTOP_MARK)();
+  afterEach(() => {
+    delete window.rollDesktop;
+    for (const k of ["desktop", "window", "sidebar"]) delete html.dataset[k];
+    localStorage.clear();
+  });
+
+  it("marks the document before the first paint, never in a browser, and a hidden sidebar stays hidden", () => {
+    mark();
+    expect(html.dataset.desktop).toBeUndefined();
+    window.rollDesktop = { version: "0.1.0", platform: "darwin", window: "main", setStatus: vi.fn(), notify: vi.fn(), onDeepLink: () => () => {}, openAgents: vi.fn() };
+    mark();
+    expect({ ...html.dataset }).toEqual({ desktop: "mac", window: "main" });
+    toggleSidebar();
+    expect(sidebarHidden.get()).toBe(true);
+    delete html.dataset.sidebar;
+    mark();
+    expect(sidebarHidden.get()).toBe(true);
+    toggleSidebar();
+    expect(sidebarHidden.get()).toBe(false);
+  });
+});
 
 describe("useDesktop", () => {
   afterEach(() => {

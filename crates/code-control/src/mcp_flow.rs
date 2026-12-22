@@ -60,7 +60,7 @@ pub const TRANSCRIPTS: &[&str] = &["bot_session", "bot_chat", "teammate_replies"
 /// agent just read never becomes a bot's standing orders.
 pub const HELD: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "changes what a bot is told on every turn"),
-    ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "changes what a person's bots follow"),
+    ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "changes what a person's bots follow (kind note doesn't: it asks them with a card, so save it as one)"),
 ];
 
 /// What a request of a [`HELD`] route does. Two profile writes are only a card (`bots::profile`): a

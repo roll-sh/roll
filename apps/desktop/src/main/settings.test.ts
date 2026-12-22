@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agentConfigPath, extractPath, findRollBinary, mergePath, readAgentLogin } from "./local.ts";
 import { DEFAULT_URL, defaults, loadSettings, parseSettings, resolveSettings } from "./settings.ts";
-import { fitBounds, parseState, readState, writeState } from "./state.ts";
+import { fitBounds, MIN_SIZE, parseState, readState, writeState } from "./state.ts";
 
 let dir: string;
 beforeEach(() => {
@@ -99,7 +99,7 @@ describe("window state", () => {
 
   it("restores bounds that are on a display, clamped to the minimum size", () => {
     expect(fitBounds({ x: 100, y: 100, width: 1200, height: 800 }, [display])).toEqual({ x: 100, y: 100, width: 1200, height: 800 });
-    expect(fitBounds({ x: 100, y: 100, width: 200, height: 100 }, [display])).toEqual({ x: 100, y: 100, width: 720, height: 480 });
+    expect(fitBounds({ x: 100, y: 100, width: 200, height: 100 }, [display])).toEqual({ x: 100, y: 100, ...MIN_SIZE });
   });
 
   it("drops bounds left on an unplugged monitor or with the title bar off screen", () => {

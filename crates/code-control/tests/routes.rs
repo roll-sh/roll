@@ -1090,6 +1090,9 @@ async fn agents_routes_follow_the_auth_matrix() {
     assert_eq!(s, StatusCode::CREATED, "{m}");
     let mid = m["machine"]["id"].as_str().unwrap().to_string();
     let machine = m["token"].as_str().unwrap().to_string();
+    // Offline now, but its daemon said hello once: one that holds an agent's messages to auto_edit.
+    let info = agent_proto::MachineInfo { features: vec![agent_proto::feature::AGENT_CEILING.into()], ..common::daemon::info() };
+    a.code.db.sql().execute("UPDATE agent_machines SET info = ? WHERE id = ?", [&serde_json::to_string(&info).unwrap(), &mid]).unwrap();
     let base = "/v1/code/agents/acme";
     let body = json!({ "name": "x", "user_code": "BCDF-GHJK", "id": "c1", "command": { "type": "provider.refresh" }, "canvas": {}, "settings": {} });
     let reads = [format!("{base}/machines"), format!("{base}/state"), format!("{base}/events"), format!("{base}/shares"), format!("{base}/canvas"), format!("{base}/settings"), format!("{base}/endpoints")];

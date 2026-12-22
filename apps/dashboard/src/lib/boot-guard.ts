@@ -17,7 +17,7 @@ import { RELOAD_KEY, RELOAD_WINDOW_MS } from "./stale-build";
  *
  * Once the app runs (`markBooted`), it stops: later chunks are Vite's (`vite:preloadError`).
  *
- * Inlined by its source (`BOOT_GUARD`), so it uses nothing outside itself.
+ * Inlined by its source (`bootGuardScript`), so it uses nothing outside itself.
  */
 export function bootGuard(key: string, windowMs: number, delayMs: number, reportPath: string, reload: () => void = () => location.reload()) {
   const w = window as Window & { __rollBooted?: boolean };
@@ -115,5 +115,6 @@ export function markBooted() {
   (window as Window & { __rollBooted?: boolean }).__rollBooted = true;
 }
 
-/** The guard as an inline script, first in the document's head (`__root.tsx`). */
-export const BOOT_GUARD = `(${bootGuard.toString()})(${JSON.stringify(RELOAD_KEY)},${RELOAD_WINDOW_MS},1500,${JSON.stringify(REPORT_PATH)})`;
+/** The guard as an inline script, first in the document's head (`__root.tsx`). A function, so the
+ *  browser's bundle, which never writes it, leaves its source out. */
+export const bootGuardScript = () => `(${bootGuard.toString()})(${JSON.stringify(RELOAD_KEY)},${RELOAD_WINDOW_MS},1500,${JSON.stringify(REPORT_PATH)})`;
