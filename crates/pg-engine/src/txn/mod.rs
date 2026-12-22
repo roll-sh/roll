@@ -2825,14 +2825,32 @@ impl TxnState {
     }
 
     /// `put_fresh` of a value that is `head` then `rest`: into an open sink as it is (no
-    /// key or value made for it), unless the load holds or measures its rows.
+    /// key or value made for it), unless the load holds or needs to measure its rows.
     pub fn put_fresh_parts(&mut self, key: &[u8], head: &[u8], rest: &[u8]) -> Result<()> {
+        self.put_fresh_parts_measured(key, head, rest, None)
+    }
+
+    /// A staged heap row already has its tuple length and xmin. Use them
+    /// for the load's VACUUM statistics instead of assembling the row and
+    /// parsing its header and values again. Outside the sink, `put_fresh`
+    /// still owns all measurement, including for rows held or rolled back.
+    pub(crate) fn put_fresh_parts_measured(
+        &mut self, key: &[u8], head: &[u8], rest: &[u8], measured: Option<(usize, u64)>,
+    ) -> Result<()> {
         if !self.read_only
             && self.savepoints.is_empty()
             && self.held.is_none()
-            && self.loading.is_none()
+            && (self.loading.is_none() || measured.is_some())
             && let Some(s) = &mut self.sink
         {
+            if let (Some(l), Some((len, xmin))) = (&mut self.loading, measured)
+                && key_table(key) == l.table
+            {
+                debug_assert!(crate::storage::toast::is_row_key(key));
+                debug_assert_eq!(crate::exec::scan::row_xmin(head).ok(), Some(xmin));
+                debug_assert_eq!(crate::storage::row::stored_tuple_len(rest, &l.types, &l.virt), Some(len));
+                l.load.row(Some(len), xmin);
+            }
             if !self.loads.is_empty() {
                 let t = key_table(key);
                 self.loads.retain(|l| l.0 != t);
