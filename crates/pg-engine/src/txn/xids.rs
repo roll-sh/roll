@@ -693,15 +693,23 @@ impl Xids {
             .retain(|_, e| !(e.db == db && e.owner == owner));
     }
 
-    /// Positive commit evidence for reuse of an estimated heap slot.
-    /// Unlike pg_xact_status, never assume a forgotten abort committed.
-    pub(crate) fn known_committed(&self, xid: u64) -> bool {
-        let Some(recent) = &self.recent else { return false };
+    /// Consecutive ids known to have committed, starting at `xid`. An
+    /// empty range gives no permission to reuse a heap slot. Unlike
+    /// pg_xact_status, never assume a forgotten abort committed.
+    pub(crate) fn committed_run(&self, xid: u64) -> std::ops::Range<u64> {
+        let Some(recent) = &self.recent else { return xid..xid };
         if let Some(status) = recent.get(xid) {
-            return status == "committed";
+            return xid..xid + u64::from(status == "committed");
         }
         let s = self.state.lock();
-        (s.complete_from..s.next).contains(&xid) && !s.running.contains(&xid) && !s.aborted.contains(&xid)
+        if !(s.complete_from..s.next).contains(&xid) {
+            return xid..xid;
+        }
+        // A page can have a different updater for every line pointer.
+        // Stop at the first exception, including xid itself if necessary.
+        let running = s.running.range(xid..).next().copied().unwrap_or(s.next);
+        let aborted = s.aborted.range(xid..).next().copied().unwrap_or(s.next);
+        xid..running.min(aborted)
     }
 
     /// pg_xact_status(): in progress, committed or aborted.
@@ -733,29 +741,33 @@ mod tests {
     #[test]
     fn old_slot_reuse_requires_complete_history() {
         let ids = Xids::new(100, |_| {});
-        let running = ids.assign();
-        let aborted = ids.assign_sub();
-        ids.finish(aborted, false);
+        let early = ids.assign();
         let committed = ids.assign();
         ids.finish(committed, true);
+        let aborted = ids.assign_sub();
+        ids.finish(aborted, false);
+        let later = ids.assign();
+        ids.finish(later, true);
+        let running = ids.assign();
         for _ in 0..RECENT {
             ids.finish(ids.assign(), true);
         }
-        assert!(!ids.known_committed(99));
-        assert!(!ids.known_committed(running));
-        assert!(!ids.known_committed(aborted));
-        assert!(ids.known_committed(committed));
-        assert!(!ids.known_committed(ids.next()));
+        assert!(ids.committed_run(99).is_empty());
+        assert_eq!(ids.committed_run(committed), committed..aborted);
+        assert!(ids.committed_run(aborted).is_empty());
+        assert_eq!(ids.committed_run(later), later..running);
+        assert!(ids.committed_run(running).is_empty());
+        assert!(ids.committed_run(ids.next()).is_empty());
 
         // The general status API assumes an evicted abort committed.
         // Slot reuse must decline it, even after an older id finishes.
         for _ in 0..ABORTED_KEPT {
             ids.finish(ids.assign(), false);
         }
-        ids.finish(running, false);
+        ids.finish(early, false);
         assert_eq!(ids.status(aborted).unwrap(), "committed");
-        assert!(!ids.known_committed(aborted));
-        assert!(ids.known_committed(committed));
+        assert!(ids.committed_run(aborted).is_empty());
+        assert_eq!(ids.committed_run(later), later..running);
     }
 
     #[test]
@@ -768,11 +780,11 @@ mod tests {
         for _ in 0..RECENT {
             ids.finish(ids.assign(), true);
         }
-        assert!(!ids.known_committed(105));
-        assert!(!ids.known_committed(110));
-        assert!(!ids.known_committed(111));
-        assert!(!ids.known_committed(writer));
+        assert!(ids.committed_run(105).is_empty());
+        assert!(ids.committed_run(110).is_empty());
+        assert!(ids.committed_run(111).is_empty());
+        assert!(ids.committed_run(writer).is_empty());
         ids.recovered(1, 7);
-        assert!(ids.known_committed(writer));
+        assert_eq!(ids.committed_run(writer), writer..ids.next());
     }
 }
