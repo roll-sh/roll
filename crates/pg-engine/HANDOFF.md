@@ -13942,6 +13942,8 @@ On 204 rows the first UPDATE crossed the free-space threshold. The base
 then pruned mid-page, keeping row 23 at (0,227). PostgreSQL 18.6 and
 roll now move it to (1,1) and reclaim space on the next visit.
 A SELECT before INSERT changes the last CTID from (1,4) to (0,230).
+Checking every subsequent read cost 18% extra instructions on 500k
+range scans. A pending-page count now stops the checks after cleanup.
 The table must still have retained positions and a free cleanup lock.
 The 4096-XID history limit remains. BENCH has the plain dist costs.
 
