@@ -4250,8 +4250,16 @@ pub struct InsertNode {
     source_done: bool,
     /// A plain multi-insert COPY's unique checks of indexes empty as it started.
     fresh: Option<FreshUnique>,
+    heap_scratch: Option<Box<HeapScratch>>,
     /// `deferrable_shape`'s answer, once asked: kept by a restart, which runs the same plan.
     shape: Option<bool>,
+}
+
+/// An INSERT … SELECT sink copies both slices before returning. Reuse
+/// their storage when no AFTER event needs to keep the key.
+struct HeapScratch {
+    key: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 thread_local! {
@@ -4614,7 +4622,7 @@ impl StoredInsert {
             if self.insert_data(plan, v, plain_counts, ctx)? {
                 STORED_INSERTS.with(|n| n.set(n.get() + 1));
             } else {
-                InsertNode::plain_row(plan, plain_counts, None, crate::storage::row::decode_row(v)?, None, ctx)?;
+                InsertNode::plain_row(plan, plain_counts, None, None, crate::storage::row::decode_row(v)?, None, ctx)?;
             }
         }
         Ok(())
@@ -4832,6 +4840,7 @@ impl InsertNode {
             held_counts: Default::default(),
             copy_stored: None,
             source_done: false,
+            heap_scratch: None,
             fresh,
             shape,
         })
@@ -5141,7 +5150,13 @@ impl InsertNode {
     /// `plain_row` of this insert's row.
     fn insert_plain(&mut self, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
         let open = self.sink == Some(false) && self.plan.copy.is_none() && ctx.processed.get() >= self.sink_after;
-        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_mut(), src, open.then_some(&mut self.sink), ctx)
+        let scratch = (self.sink == Some(true) && self.plan.copy.is_none() && !self.queue_after).then(|| {
+            self.heap_scratch.get_or_insert_with(|| Box::new(HeapScratch {
+                key: index_prefix(self.plan.rules.table.oid, 0),
+                bytes: Vec::new(),
+            })).as_mut()
+        });
+        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_mut(), scratch, src, open.then_some(&mut self.sink), ctx)
     }
 
     /// A plain COPY's stored row (`CopyRow::Stored`): whether the COPY's `StoredInsert` took
@@ -5186,7 +5201,7 @@ impl InsertNode {
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
-                    Self::plain_row(plan, plain_counts, None, r, None, ctx)?;
+                    Self::plain_row(plan, plain_counts, None, None, r, None, ctx)?;
                 }
             }
             if staged.rows.len() >= STAGED_ROWS {
@@ -5225,6 +5240,7 @@ impl InsertNode {
         plan: &InsertPlan,
         plain_counts: &std::cell::Cell<i64>,
         mut prepared: Option<&mut FreshUnique>,
+        mut scratch: Option<&mut HeapScratch>,
         src: Row,
         open: Option<&mut Option<bool>>,
         ctx: &ExecCtx,
@@ -5245,7 +5261,15 @@ impl InsertNode {
         } else {
             None
         };
-        let dkey = data_key(t, &row, rowid);
+        let dkey = if let Some(buf) = scratch.as_deref_mut() {
+            let mut k = std::mem::take(&mut buf.key);
+            k.truncate(8);
+            crate::storage::keys::put_int_key(&mut k, rowid.unwrap());
+            debug_assert_eq!(k, data_key(t, &row, rowid));
+            k
+        } else {
+            data_key(t, &row, rowid)
+        };
         let p = Prepared { row, dkey };
         ssi_insert(t, &rules.indexes, &p.dkey, &p.row, ctx)?;
         let vals = index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?;
@@ -5260,14 +5284,23 @@ impl InsertNode {
         let xid = ctx.txn.borrow_mut().cur_xid();
         let fresh = t.has_rowid();
         // AFTER events (including foreign keys) and index entries need the key.
-        let kept = if rules.indexes.is_empty() && rules.triggers.is_empty() { Vec::new() } else { dkey.clone() };
-        if fresh {
-            super::toast::put_new_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
+        let mut kept = if let Some(buf) = scratch.as_deref_mut() {
+            super::toast::put_buffered_row(t, &dkey, &row, xid, tid, &mut buf.bytes, &mut ctx.txn.borrow_mut())?;
+            dkey
         } else {
-            super::toast::put_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
-        }
+            let kept = if rules.indexes.is_empty() && rules.triggers.is_empty() { Vec::new() } else { dkey.clone() };
+            if fresh {
+                super::toast::put_new_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
+            } else {
+                super::toast::put_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
+            }
+            kept
+        };
         crate::repl::log::insert(t, &row, ctx)?;
         put_index_entries_with(t, &rules.indexes, &vals.vals, &kept, fresh, prepared, ctx)?;
+        if let Some(buf) = scratch {
+            buf.key = std::mem::take(&mut kept);
+        }
         Ok(Some((row, kept, None)))
     }
 
