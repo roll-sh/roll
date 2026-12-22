@@ -5802,11 +5802,12 @@ pub fn assign(
     Ok(())
 }
 
-/// The heap TID the version stored under `key` was written at (when modelled).
+/// Beyond the model, the estimate can hold the written version's TID
+/// instead of the row itself. Use the same place as a subsequent scan.
 fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
     let bytes = ctx.txn.borrow().get(key)?;
     Ok(bytes
-        .and_then(|b| super::scan::stored_tid(&b))
+        .and_then(|b| super::scan::stored_tid(&b).or_else(|| super::sizing::estimated_ctid(key_table(key), key, &ctx.sess.db)))
         .map(|(b, o)| Value::Tid(b, o)))
 }
 

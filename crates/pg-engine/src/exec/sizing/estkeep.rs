@@ -580,39 +580,60 @@ fn btree_oids(t: &Table) -> Vec<u32> {
     v
 }
 
-/// An ALTER rewriting a heap holds AccessExclusive until it ends. Keep the old
-/// layout for rollback, including row positions that aren't in the rows themselves.
-/// Only the rewriting transaction can publish the replacement's estimate.
+/// ALTER and TRUNCATE hold AccessExclusive until they end. Only the
+/// replacing transaction can publish the new layout. Keep the old one for
+/// rollback, including row positions that aren't in the rows themselves.
 pub(crate) struct Replaced {
     oid: u32,
     first: bool,
-    heap: EstHeap,
-    indexes: Vec<(u32, btest::BtEst)>,
+    was_gone: bool,
+    heap: Option<EstHeap>,
+    indexes: Vec<(u32, Option<btest::BtEst>)>,
     saved: Option<Saved>,
     pages: estpages::SavedPages,
 }
 
 pub(crate) fn before_rewrite(t: &Table, ctx: &ExecCtx) {
+    save_layout(t, ctx, false);
+}
+
+/// Even a modelled heap can acquire an estimate if it is reloaded past
+/// the limit after TRUNCATE. Rollback must discard that estimate too.
+pub(crate) fn before_truncate(t: &Table, ctx: &ExecCtx) {
+    save_layout(t, ctx, true);
+}
+
+fn save_layout(t: &Table, ctx: &ExecCtx, reloading: bool) {
     let db = &ctx.sess.db;
     let oid = t.oid;
     let mut rf = db.relfiles.of(oid).write();
-    let (heap, indexes, saved) = if let Some(heap) = rf.estimated.remove(&oid) {
-        let indexes = btree_oids(t).into_iter().filter_map(|i| rf.est_btrees.remove(&i).map(|b| (i, b))).collect();
-        (heap, indexes, rf.est_saved.get(&oid).cloned())
-    } else if !rf.dropped.contains(&oid) && !rf.heaps.contains_key(&oid) {
+    let mut heap = rf.estimated.remove(&oid);
+    if heap.is_none() && !rf.dropped.contains(&oid) && !rf.heaps.contains_key(&oid) {
         // First use after open. There may be no in-memory layout yet.
         drop(rf);
-        let Some((mut heap, indexes, saved)) = restore(t, ctx) else { return };
-        estlocks::loaded(db, oid, &mut heap);
+        let mut restored = restore(t, ctx);
+        if let Some((h, _, _)) = &mut restored {
+            estlocks::loaded(db, oid, h);
+        }
         rf = db.relfiles.of(oid).write();
-        (heap, indexes, Some(saved))
-    } else {
+        if let Some((h, indexes, saved)) = restored {
+            heap = Some(h);
+            rf.est_btrees.extend(indexes);
+            rf.est_saved.insert(oid, saved);
+        }
+    }
+    if heap.is_none() && !reloading {
         return;
-    };
+    }
     let first = rf.est_replacing.insert(oid);
-    gone(db, &mut rf, oid);
-    let pages = db.relfiles.pages.lock().take_table(oid, &heap);
-    ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, heap, indexes, saved, pages });
+    let was_gone = rf.est_gone.contains(&oid);
+    let saved = rf.est_saved.get(&oid).cloned();
+    let indexes = btree_oids(t).into_iter().map(|i| (i, rf.est_btrees.remove(&i))).collect();
+    let pages = heap.as_ref().map(|h| {
+        gone(db, &mut rf, oid);
+        db.relfiles.pages.lock().take_table(oid, h)
+    }).unwrap_or_default();
+    ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, was_gone, heap, indexes, saved, pages });
 }
 
 /// End the replacements back to a savepoint or the transaction's start, before
@@ -625,14 +646,34 @@ pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commi
             rf.est_replacing.remove(&oid);
         }
         if !commit {
-            rf.est_gone.retain(|&o| o != oid);
-            db.relfiles.pages.lock().restore_table(oid, old.pages);
-            rf.heaps.remove(&oid);
-            db.relfiles.note_untracked(oid);
-            rf.untracked.insert(oid);
-            rf.estimated.insert(oid, old.heap);
-            rf.est_btrees.extend(old.indexes);
-            rf.est_saved.insert(oid, old.saved.unwrap_or_default());
+            // A pending deletion from an outer TRUNCATE stays pending.
+            if !old.was_gone {
+                rf.est_gone.retain(|&o| o != oid);
+            }
+            let discarded = rf.estimated.remove(&oid).is_some();
+            if old.heap.is_some() || discarded {
+                db.relfiles.pages.lock().restore_table(oid, old.pages);
+            }
+            if let Some(heap) = old.heap {
+                rf.heaps.remove(&oid);
+                db.relfiles.note_untracked(oid);
+                rf.untracked.insert(oid);
+                rf.estimated.insert(oid, heap);
+            } else {
+                rf.untracked.remove(&oid);
+            }
+            for (i, index) in old.indexes {
+                if let Some(index) = index {
+                    rf.est_btrees.insert(i, index);
+                } else {
+                    rf.est_btrees.remove(&i);
+                }
+            }
+            if let Some(saved) = old.saved {
+                rf.est_saved.insert(oid, saved);
+            } else {
+                rf.est_saved.remove(&oid);
+            }
             note(db, oid);
         }
     }
