@@ -13746,44 +13746,45 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
-## TPC-H bitmap prefix joins after the HOT and statistics review (agent 365, 2026-12-22)
+## TPC-H bitmap prefix joins after the outer fetch correction (agent 365, 2026-12-22)
 
-| SF 0.05, merged PGO, 08dab077cd → d06ec584e2 | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+| SF 0.05, merged PGO, 2a94e850cb → e1b2e7bc8e | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
 |---|---:|---:|---:|---:|---:|---:|
-| q03 | 362.64 → 186.63 | -48.54 | 249.70 → 129.60 | -48.10 | 53.15 → 20.80 | -60.87 |
-| q05 | 268.96 → 144.93 | -46.11 | 195.18 → 118.06 | -39.51 | 48.75 → 20.90 | -57.13 |
-| q07 | 307.73 → 177.66 | -42.27 | 250.99 → 143.88 | -42.67 | 62.65 → 37.10 | -40.78 |
-| q09 | 509.71 → 425.63 | -16.50 | 456.02 → 394.08 | -13.58 | 113.55 → 98.40 | -13.34 |
-| q13 | 213.85 → 213.93 | +0.04 | 179.69 → 173.93 | -3.21 | 23.10 → 22.50 | -2.60 |
-| q20 | 48.91 → 48.91 | +0.00 | 47.82 → 48.00 | +0.39 | 12.55 → 12.40 | -1.20 |
-| q21 | 477.48 → 477.41 | -0.02 | 347.95 → 346.15 | -0.52 | 59.25 → 56.80 | -4.14 |
-| all | 5089.35 → 4563.18 | -10.34 | 3727.00 → 3357.71 | -9.91 | 703.05 → 602.85 | -14.25 |
+| q03 | 361.98 → 186.29 | -48.54 | 261.14 → 129.37 | -50.46 | 56.45 → 21.40 | -62.09 |
+| q05 | 269.52 → 145.14 | -46.15 | 203.87 → 113.83 | -44.17 | 52.70 → 19.20 | -63.57 |
+| q07 | 308.20 → 178.00 | -42.25 | 264.61 → 139.08 | -47.44 | 68.00 → 36.35 | -46.54 |
+| q09 | 512.98 → 429.16 | -16.34 | 449.77 → 395.55 | -12.06 | 110.95 → 103.15 | -7.03 |
+| q13 | 213.55 → 213.63 | +0.03 | 180.10 → 179.77 | -0.19 | 23.45 → 25.20 | +7.46 |
+| q20 | 49.41 → 49.41 | +0.01 | 46.96 → 48.12 | +2.47 | 12.40 → 13.00 | +4.84 |
+| q21 | 476.93 → 477.37 | +0.09 | 352.07 → 343.85 | -2.33 | 59.75 → 65.65 | +9.87 |
+| all | 5092.83 → 4567.90 | -10.31 | 3802.15 → 3385.01 | -10.97 | 725.95 → 633.75 | -12.70 |
 
-| SF 0.05, plain dist, 556fdd06b4 → 6f17858e3a | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+| SF 0.05, plain dist, 7dca8ea0d1 → ebef86c8dc | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
 |---|---:|---:|---:|---:|---:|---:|
-| q05 | 157.94 → 158.02 | +0.05 | 126.70 → 126.65 | -0.04 | 22.25 → 21.05 | -5.39 |
-| q13 | 240.93 → 241.71 | +0.32 | 182.64 → 185.07 | +1.33 | 23.70 → 25.60 | +8.02 |
-| all | 4979.24 → 4979.67 | +0.01 | 3417.25 → 3496.25 | +2.31 | 611.85 → 629.20 | +2.84 |
+| q05 | 158.01 → 157.99 | -0.01 | 130.43 → 131.13 | +0.53 | 21.75 → 23.65 | +8.74 |
+| q07 | 189.42 → 189.52 | +0.05 | 154.40 → 153.03 | -0.88 | 40.30 → 38.95 | -3.35 |
+| q09 | 479.90 → 479.95 | +0.01 | 423.22 → 434.54 | +2.68 | 103.70 → 105.20 | +1.45 |
+| q13 | 240.78 → 240.70 | -0.04 | 195.38 → 197.21 | +0.94 | 25.95 → 26.70 | +2.89 |
+| all | 4978.77 → 4979.61 | +0.02 | 3646.35 → 3686.72 | +1.11 | 663.65 → 667.30 | +0.55 |
 
-| SF1, merged PGO, 08dab077cd → d06ec584e2 | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+| SF1, merged PGO, 2a94e850cb → e1b2e7bc8e | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
 |---|---:|---:|---:|---:|---:|---:|
-| q03 | 2939.70 → 2940.39 | +0.02 | 2325.74 → 2387.18 | +2.64 | 227.50 → 235.25 | +3.41 |
-| q05 | 1565.89 → 1565.99 | +0.01 | 1386.91 → 1414.72 | +2.01 | 202.80 → 203.25 | +0.22 |
-| q07 | 1766.61 → 1766.92 | +0.02 | 2399.83 → 2409.98 | +0.42 | 245.50 → 235.70 | -3.99 |
-| q09 | 5398.33 → 5398.02 | -0.01 | 7423.14 → 7294.27 | -1.74 | 666.70 → 643.45 | -3.49 |
-| q13 | 3143.73 → 3156.55 | +0.41 | 5428.15 → 5371.33 | -1.05 | 611.90 → 612.00 | +0.02 |
-| q20 | 440.75 → 440.84 | +0.02 | 449.83 → 469.19 | +4.30 | 118.85 → 119.70 | +0.72 |
-| q21 | 4350.55 → 4352.18 | +0.04 | 3471.49 → 3520.69 | +1.42 | 328.85 → 324.00 | -1.47 |
-| all | 57138.68 → 57147.79 | +0.02 | 49953.21 → 50392.66 | +0.88 | 5581.10 → 5439.20 | -2.54 |
+| q03 | 2935.18 → 2934.67 | -0.02 | 2393.34 → 2347.14 | -1.93 | 236.30 → 236.90 | +0.25 |
+| q05 | 1565.95 → 1566.07 | +0.01 | 1402.44 → 1406.25 | +0.27 | 208.80 → 202.75 | -2.90 |
+| q07 | 1765.81 → 1764.94 | -0.05 | 2474.58 → 2592.20 | +4.75 | 246.95 → 259.05 | +4.90 |
+| q09 | 5399.18 → 5400.56 | +0.03 | 7379.90 → 7273.00 | -1.45 | 663.60 → 668.15 | +0.69 |
+| q13 | 3146.19 → 3148.75 | +0.08 | 5749.61 → 5701.03 | -0.84 | 657.30 → 672.35 | +2.29 |
+| q20 | 441.29 → 441.13 | -0.04 | 484.52 → 493.02 | +1.76 | 124.90 → 137.20 | +9.85 |
+| q21 | 4349.05 → 4348.51 | -0.01 | 3501.65 → 3620.01 | +3.38 | 333.20 → 338.55 | +1.61 |
+| all | 57094.87 → 57093.33 | -0.00 | 51183.35 → 51423.29 | +0.47 | 5582.30 → 5654.95 | +1.30 |
 
 | Conditions | Reading |
 |---|---|
-| Plain dist | Original candidate against its correction only. The merged PGO comparison covers the whole candidate against origin. |
 | Lane C, format 4 | B/N/N/B with fresh snapshots and servers, 2 GiB cache and workers 2 per Gather / 8 maximum. Warmup then five runs per query at SF 0.05 and one at SF1. Mean of both passes, client wall time and server cgroup user counters. |
-| Foreign cores | SF 0.05 plain 0.00 / 0.00 and PGO 0.00 / 0.00. SF1 PGO 0.05 / 0.06. |
-| PGO layout | Identical merged profile. AggNode::run and Lookup::batch changed size among the hottest 300 functions, 0.17% of counts. |
-| SF1 variability | Base q15 took 125.7 and 452.9 ms, skewing total wall. Five warm runs per window on q01/q03/q08/q15/q18 only gave wall changes of −4.79/−6.67/−7.59/−4.40/−2.27% at 0.01 / 0.00 foreign cores. |
-| Results | All 22 row counts and hashes agreed with PostgreSQL 18.6 at both scales. SF 0.05 q03/q04/q05/q07/q09/q13 plans matched with costs off. |
+| Scope | Plain dist compares 12b with the outer fetch correction. Merged PGO compares the complete candidate with origin. Both binaries used the same profile. AggNode::run and Lookup::batch changed size among the hottest 300 functions, 0.18% of counts. |
+| Foreign cores | SF 0.05 plain 0.00 / 0.00 and PGO 0.49 / 0.08. SF1 PGO 0.38 / 0.57. Excluded an earlier series with holds over one core. |
+| SF1 variability | Five warm runs per window at 0.60 / 0.81 foreign cores gave q07/q13/q20/q21 wall changes of −3.32/−3.51/+5.62/+3.00%. Twelve-run cycle profiles at 0.42 cores gave q13/q20/q21 wall +1.45/−1.16/−2.29% and cycles −2.17/−0.96/+1.21%. |
+| Results | All 22 row counts and hashes matched PostgreSQL 18.6 at both scales. Plans with costs off matched for SF 0.05 q03/q04/q05/q07/q09/q13 and SF1 q02/q08/q11/q20. The SF1 cost estimates still differ from PostgreSQL. |
 
 ## TPC-H composite key prefix joins (agent 365, 2026-12-22)
 

@@ -41729,19 +41729,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
-## Batched composite key prefixes (agent 365, cand/a365-12b, 2026-12-22)
+## Batched composite key prefixes (agent 365, cand/a365-12c, 2026-12-22)
 
-Whole inner and left joins batch probes of a modelled btree prefix when the complete
-keys are distinct. Keep index order within each probe. The first attempt saved nothing
-because lineitem had 13 initialized empty pages past 5,643 visible pages. Multirow
-lookups now allow a tail accounting for every missing bit if empty and unmarked.
-On exact bitmap inputs select displaced rows before restoring heap order. Use the
-serial bitmap reader for heaps with redirects so a HOT update followed by VACUUM
-keeps root order. Allow bitmap batches only for safe aggregate inputs, including
-with workers off. A failing cast now charges 310 outer fetches and 930 inner matches
-on the review fixture, as in PostgreSQL 18.6. See BENCH for the alternating pairs.
-Merged PGO cut SF 0.05 wall by 14.25%. SF1 q13 was level and q03's 3.41% increase
-reversed with five warm repetitions. Next gap is q15's grouped bitmap.
+Inner and left joins batch probes of a modelled btree prefix with distinct complete keys.
+Restore displaced rows to heap order and use serial bitmaps for HOT redirects. Accept
+unmarked tail pages only when they account for every missing visibility bit and are empty.
+For every multi-match lookup, require safe aggregate and lookup expressions to read
+multiple outer rows. Otherwise consume one probe at a time and count each match on use.
+On a cast error, plain index and OFFSET 0 / LIMIT 1000 bitmap outer fetch counts now
+match PostgreSQL 18.6 at 1,700 / 310 / 310 with zero or two workers. Refusing projected
+sums altogether nearly doubled q07 instructions, so allow bounded numeric arithmetic.
+Merged PGO cut SF 0.05 wall by 12.70%. SF1 rose 1.30% with flat instructions. Watch
+q13, q20 and q21, which changed direction in follow-ups. Next gap is q15.
+An existing issue remains in `~/.cache/rv-a365-12b/sql/deep3.sql`. With a repeatable-read
+snapshot taken before another session's HOT update and VACUUM, bitmap and plain index
+scans return the right values in a different order from PostgreSQL.
 
 ## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
 
