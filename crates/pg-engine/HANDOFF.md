@@ -13932,6 +13932,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
+
+For a bulk load's initially empty unique btrees, keep a buffer per index.
+Build the key once, use it for the lock and append the hidden row ID after
+checks. A NULL that skips locking still gets its own entry. The existing
+transaction writer handles both direct and buffered writes.
+Plain dist on e13d0cb05b including a367-16 and -17. OLTP instructions 2.237 → 2.207 G,
+analytic 6.420 → 6.392 G, init flat 1.091 G. OLTP and init client times rose in the pair
+and fell in the control. OLTP cycles flat, init mixed. No timing claim. Nothing dropped.
+PostgreSQL 18.6 matched on mixed indexes, savepoint rollback, duplicate errors, COPY,
+NULLS NOT DISTINCT and TRUNCATE reload. After reopen a mutant lost 2,400 NULL entries.
+Remaining above PG in instructions, OLTP 0.159 G and init 0.037 G. Next look at the
+model's repeated integer encoding and the heap row allocations in plain_row.
+
 ## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
 
 Generated rows take typed literals in one projection. Staged row IDs use fixed-stride keys.
