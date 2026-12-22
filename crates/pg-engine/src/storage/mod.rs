@@ -2376,8 +2376,8 @@ impl Store {
             self.rotate_full(m);
             self.schedule_background();
         }
-        // The WAL writer's synchronous fallback or rotation may have failed.
-        self.check_wal_open(ts)?;
+        // Once visible, an async commit cannot be aborted. A later sync
+        // failure still fences subsequent writes and durability waits.
         Ok(ts)
     }
 
@@ -7690,6 +7690,26 @@ mod tests {
         assert!(s.wait_durable(pending).is_err());
         assert!(s.commit_with(vec![(b"b".to_vec(), None)], |_, _| Ok(()), |_| {}).is_err());
         assert_eq!(s.durable_ts(), prefix);
+    }
+
+    #[test]
+    fn rotation_failure_cannot_abort_a_visible_async_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions { sync: true, background: false, memtable_bytes: 256, ..Default::default() };
+        let s = Store::open(dir.path(), opts).unwrap();
+        // Leave the memtable just short of rotation. The async commit fills it.
+        for key in ["a", "b", "c", "d"] {
+            put(&s, key, Some("v"));
+        }
+        let prefix = s.durable_ts();
+        s.commit.lock().wal.handle().fail_next_sync_data.store(true, Ordering::Relaxed);
+        let ts = s.commit_async(vec![(b"e".to_vec(), Some(Bytes::from_static(b"v")))], |_, _| Ok(()), 60_000).unwrap();
+        assert!(s.closed.load(Ordering::Acquire));
+        assert_eq!(s.visible_ts(), ts);
+        assert_eq!(s.get(b"e", ts).unwrap().as_deref(), Some(&b"v"[..]));
+        assert_eq!(s.durable_ts(), prefix);
+        assert!(s.wait_durable(ts).is_err());
+        assert!(s.commit(vec![(b"later".to_vec(), None)], |_| Ok(())).is_err());
     }
 
     /// An asynchronous commit is visible as soon as it returns, and the WAL writer makes it
