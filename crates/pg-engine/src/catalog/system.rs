@@ -335,6 +335,7 @@ impl SysTable {
             name: Some(Arc::from(r.1)),
             fields: (*self.columns()).clone(),
             colls: Vec::new(),
+            domains: None,
         })))
     }
 
@@ -404,6 +405,7 @@ fn parse_cols(spec: &str) -> Vec<(String, DataType)> {
                         name: Some(Arc::from("pg_statistic")),
                         fields: parse_cols(spec),
                         colls: Vec::new(),
+                        domains: None,
                     }))
                 }
                 _ => DataType::from_name(base).unwrap_or_else(|| panic!("type {base}")),
@@ -4039,6 +4041,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     name: Some(Arc::from(name)),
                     fields: Vec::new(),
                     colls: Vec::new(),
+                    domains: None,
                 }));
                 push(
                     reltype,

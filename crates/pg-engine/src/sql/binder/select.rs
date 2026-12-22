@@ -6331,12 +6331,17 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, _) = super::resolve_type_name(
+                let (t, d) = super::resolve_type_name(
                     &self.cat,
                     &self.ctx.search_path,
                     c.type_name.as_ref().unwrap(),
                 )?;
-                cols.push(OutCol::new(c.colname.clone(), t));
+                let mut col = OutCol::new(c.colname.clone(), t);
+                if fdef.language == "plpgsql" {
+                    col.domain = d;
+                    col.domain_array = self.domain_array(d);
+                }
+                cols.push(col);
             }
         }
         // A C function: its native code, as a built-in function in FROM runs.
@@ -9117,11 +9122,7 @@ impl Binder<'_, '_> {
         // theirs against them as it runs.
         if record && fdef.language == "plpgsql" {
             let mut f = fdef.clone();
-            f.ret = DataType::row(
-                cols.iter()
-                    .map(|c| (c.name.clone(), c.ty.clone()))
-                    .collect(),
-            );
+            f.ret = crate::plpgsql::record_type(&cols);
             let (body, _) = b.bind_user_body(&f, args)?;
             return Ok((body, cols));
         }

@@ -13947,6 +13947,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## PL/pgSQL record results and domains (cand/a367-28, 2026-12-22)
+
+Closes the two returned-row items in agent 363's open list. Anonymous rows
+carry the declared field domains from binding through subqueries, variables
+and caller column lists. RETURN, RETURN NEXT and RETURN QUERY compare them
+by position. Assigning a record field checks its current domain. The plan
+cache distinguishes records whose base types agree but whose domains differ.
+PostgreSQL 18.6 disagreed with 12 of the first 22 SELECTs on 9de507923e.
+All 30 SELECTs in a367_plpgsql_records now match, including SQLSTATEs.
+Open in a separate probe. A nonconstant CASE choosing between ROW(1::pos)
+and ROW(0) has no single descriptor. With a positive integer domain pos,
+the second arm fails the fallback value check (23514) instead of the row
+type check (42804). The selected arm's descriptor would have to travel
+with its value. A base value satisfying the check can still pass there.
+
 ## Page visibility after VACUUM on estimated heaps (cand/a367-26c, 2026-12-22)
 
 VACUUM retains the sorted page numbers that still have pending versions.

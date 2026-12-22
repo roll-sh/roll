@@ -312,7 +312,7 @@ impl Binder<'_, '_> {
                     .enumerate()
                     .map(|(i, a)| (format!("f{}", i + 1), a.ty()))
                     .collect();
-                let ty = self.with_field_colls(DataType::row(fields), &args);
+                let ty = self.with_field_types(DataType::row(fields), &args);
                 Ok(Expr::Row(args, ty))
             }
             NodeEnum::AIndirection(ind) => self.bind_indirection(ind),
@@ -796,7 +796,13 @@ impl Binder<'_, '_> {
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
             Expr::Field(r, f, t) if matches!(**r, Expr::Outer(1, ..)) => {
-                Some(match self.inline_arg(lvl, r)? {
+                let record = self.inline_arg(lvl, r)?;
+                // A plain constant would lose the field's declared domain.
+                // Keep the FieldSelect over the constant record in that case.
+                if l.var_conflict.is_some() && self.declared_domain(e).is_some() {
+                    return Some(Expr::Field(Box::new(record), *f, t.clone()));
+                }
+                Some(match record {
                     Expr::Const(Value::Record(v), _) => {
                         Expr::Const(v.get(*f).cloned().unwrap_or(Value::Null), t.clone())
                     }
@@ -1306,7 +1312,7 @@ impl Binder<'_, '_> {
                 }
                 _ => {
                     let exprs: Vec<Expr> = cols.iter().map(|(_, e)| e.clone()).collect();
-                    self.with_field_colls(DataType::row(fields), &exprs)
+                    self.with_field_types(DataType::row(fields), &exprs)
                 }
             };
             let mut row = Expr::Row(cols.into_iter().map(|(_, e)| e).collect(), ty.clone());
@@ -1800,7 +1806,7 @@ impl Binder<'_, '_> {
             return Ok(None);
         }
         let (row, array) = match ty {
-            DataType::Row(r) if r.oid != 0 => (r.clone(), false),
+            DataType::Row(r) if r.oid != 0 || r.domains.is_some() => (r.clone(), false),
             DataType::Array(e) => match &**e {
                 DataType::Row(r) if r.oid != 0 => (r.clone(), true),
                 _ => return Ok(None),
@@ -2691,10 +2697,16 @@ impl Binder<'_, '_> {
         crate::types::collation::for_type(&self.cat, &ty)
     }
 
-    /// An anonymous row type over `args` with the field collations they derive other than
-    /// the default (`RowType::colls`).
-    fn with_field_colls(&self, ty: DataType, args: &[Expr]) -> DataType {
-        let DataType::Row(rt) = &ty else { return ty };
+    /// Capture the fields' collations and, for PL/pgSQL, their declared
+    /// domains while this query level still knows what its columns mean.
+    fn with_field_types(&self, mut ty: DataType, args: &[Expr]) -> DataType {
+        let DataType::Row(rt) = &mut ty else { return ty };
+        if !self.deparse
+            && self.levels.first().is_some_and(|l| l.var_conflict.is_some())
+            && !self.cat.no_field_domains()
+        {
+            Arc::make_mut(rt).domains = Some(args.iter().map(|arg| self.declared_domain(arg)).collect());
+        }
         let colls: Vec<Option<Arc<str>>> = args
             .iter()
             .map(|a| match a.ty().collatable().then(|| self.collation_of(a)) {
@@ -2707,10 +2719,8 @@ impl Binder<'_, '_> {
         if self.deparse || colls.iter().all(Option::is_none) {
             return ty;
         }
-        DataType::Row(Arc::new(crate::types::RowType {
-            colls,
-            ..(**rt).clone()
-        }))
+        Arc::make_mut(rt).colls = colls;
+        ty
     }
 
     /// A comparison over composite values (or arrays or ranges of them) under their fields'
@@ -10610,7 +10620,7 @@ fn spec_fn(u: &crate::catalog::Function, f: impl Fn(&crate::catalog::AggSpec) ->
 
 /// A mark of domain (or array-of-domain) type `dc` on a value, checking nothing and shown as
 /// the value alone (`DomainCoerce::tag`).
-fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCoerce {
+pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCoerce {
     crate::sql::expr::DomainCoerce {
         oid: dc.oid,
         name: dc.name.clone(),

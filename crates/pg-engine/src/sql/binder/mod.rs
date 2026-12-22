@@ -9,7 +9,7 @@ pub mod ast;
 pub(crate) mod custom;
 mod dml;
 mod expr;
-pub(crate) use expr::numeric_const;
+pub(crate) use expr::{domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
@@ -676,8 +676,8 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
-    /// PL/pgSQL variables' collations, by argument index (None: their type's).
-    pub fn_arg_colls: Vec<Option<String>>,
+    /// PL/pgSQL variables' collations and declared domains, by argument index.
+    pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
     /// PL/pgSQL `label.variable` names: (label, variable, argument index).
     pub fn_quals: Vec<(String, String, usize)>,
@@ -732,7 +732,7 @@ impl Level {
             clause: Clause::Other,
             barrier: false,
             fn_args: None,
-            fn_arg_colls: Vec::new(),
+            pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
             fn_aliases: Vec::new(),
@@ -2187,6 +2187,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),
+            Expr::Outer(1, i, _) if let Some((_, domain)) = self.levels.get(depth.checked_sub(1)?)?.pl_vars.get(*i) => {
+                return *domain;
+            }
             // A value of the enclosing level, read through this level's parameters (`lift`):
             // what it is declared as there. (Its number is the parameter's, not a column's:
             // read as one, an array of a domain compared with the enclosing query's own
@@ -2599,8 +2602,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                         .checked_sub(1)
                         .and_then(|l| self.levels.get(l))
                         .filter(|l| l.fn_args.is_some())
-                        .and_then(|l| l.fn_arg_colls.get(*i))
-                        .and_then(Option::clone) =>
+                        .and_then(|l| l.pl_vars.get(*i))
+                        .and_then(|(coll, _)| coll.clone()) =>
             {
                 return Ok(Coll::Implicit(c));
             }
@@ -3082,7 +3085,16 @@ pub fn unify_types(types: &[DataType], context: &str) -> Result<DataType> {
                 .iter()
                 .all(|t| matches!(t, DataType::Row(_) | DataType::Record)) =>
         {
-            Ok((*first).clone())
+            // The first row's field domains describe the common result
+            // only if all alternatives agree (CASE, ARRAY, UNION).
+            let mut ty = (*first).clone();
+            if let DataType::Row(r) = &mut ty
+                && r.domains.is_some()
+                && known.iter().skip(1).any(|t| !matches!(t, DataType::Row(x) if x.domains == r.domains))
+            {
+                Arc::make_mut(r).domains = None;
+            }
+            Ok(ty)
         }
         _ => common_type(types, context),
     }
