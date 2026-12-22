@@ -62,6 +62,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+import { demoSandboxPrice } from "./sandbox-sizes";
+
+// Standard shared machine on roll's fleet (docs/billing.md, "Machine prices"). No credits or plan fees.
+export const SANDBOX_RATE = demoSandboxPrice("shared", 2, 4, 8);
+
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
@@ -566,7 +571,7 @@ export const PRODUCTS: Product[] = [
       { icon: Laptop, title: "Your machines", body: "roll agent up turns a laptop or a build box into a machine roll can run agents on. Provider logins never leave it." },
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
-      { icon: Box, title: "Sandboxes", body: "Hosted sandboxes from $0.03 per running hour, for 2 vCPU and 4 GB." },
+      { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Only the disk costs money while it sleeps.` },
     ],
     scenes: [
       {

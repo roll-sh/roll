@@ -81,7 +81,7 @@ describe("AddMachinePaths", () => {
 
   it("shows a price an hour, a month never asleep and asleep, never what it's made of, and makes it dedicated with one switch", async () => {
     const shared = { ...SIZE, hourly: { running: { price_usd: 0.008416 }, stopped: { price_usd: 0.001184 } } };
-    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.016438 }, stopped: { price_usd: 0.000986 } } };
+    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.0162 }, stopped: { price_usd: 0.0008 } } };
     const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, unlimited: false, enabled: true, local: false } }) } });
     const { container } = renderAgents(<AddMachinePaths />, h);
     expect(screen.getByRole("radio", { name: /^Standard/ })).toHaveTextContent("$0.0084/h");
@@ -92,8 +92,8 @@ describe("AddMachinePaths", () => {
     expect(container.textContent).not.toMatch(/\bVM\b|shared/);
     await userEvent.click(screen.getByRole("switch"));
     expect(screen.getByRole("switch")).toBeChecked();
-    expect(screen.getByRole("radio", { name: /^Standard/ })).toHaveTextContent("$0.0164/h");
-    expect(screen.getByLabelText("Price")).toHaveTextContent("$12.00 a month if it never sleeps");
+    expect(screen.getByRole("radio", { name: /^Standard/ })).toHaveTextContent("$0.0162/h");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$11.83 a month if it never sleeps");
     await userEvent.click(screen.getByRole("button", { name: "Rent sandbox" }));
   });
 

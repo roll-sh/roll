@@ -48,7 +48,7 @@ says ([below](#rolls-own-accounts)).
 
 | plan | price / month | included usage | spend cap by default | bought |
 | --- | --- | --- | --- | --- |
-| free | $0 | $0.136986301 (20 awake hours of a shared 2 vCPU / 4 GB with an 8 GB disk) | none: it stops at its included usage | — |
+| free | $0 | $0.132 (20 awake hours of a shared 2 vCPU / 4 GB with an 8 GB disk) | none: it stops at its included usage | — |
 | pro | $20 | $20 | $40 (2× price) | Checkout |
 | team | $100 | $100 | $200 | Checkout |
 | scale | $500 | $500 | $1,000 | Checkout |
@@ -126,12 +126,12 @@ The operator's marks need billing on.
 
 ### Machine prices
 
-Per 730-hour month, billed per millisecond:
+Per hour, billed per millisecond ("a month" below is 730 hours):
 
 | | vCPU | memory, per GB | disk, per GB |
 | --- | --- | --- | --- |
-| shared | $0.44 | $0.85 | $0.09 |
-| VM | $1.24 | $2.20 | $0.09 |
+| shared | $0.0007 | $0.0011 | $0.0001 |
+| VM | $0.0017 | $0.0030 | $0.0001 |
 
 - **Size premium** on vCPU and memory (not disk), by the machine's memory: ×1.00 up to 32 GB, ×1.05
   up to 64 GB.
@@ -141,8 +141,9 @@ Per 730-hour month, billed per millisecond:
 - **A VM of 64 GB or more** pays at least **10 minutes per start**. A start is machines' `run`: the
   intervals a move splits one run into count as one start. Reserved VMs are exempt.
 
-Examples: a shared 2/4 with 8 GB of disk is $5.00 a month; a VM 2/4/8 is $12.00; a VM 16 vCPU /
-64 GB / 128 GB is $180.192; a VM 16 / 64 / 256 is $191.712. Asleep, the shared 2/4/8 is $0.72.
+Examples: a shared 2/4 with 8 GB of disk is $0.0066 an hour ($0.00011 a minute), $4.82 a month if it
+never sleeps; a VM 2/4/8 is $0.0162, $11.83 a month; a VM 16 vCPU / 64 GB / 128 GB is $177.36 a
+month; a VM 16 / 64 / 256 is $186.70. Asleep, the shared 2/4/8 is $0.0008 an hour, $0.58 a month.
 
 `GET /v1/billing/plans` answers all of this.
 

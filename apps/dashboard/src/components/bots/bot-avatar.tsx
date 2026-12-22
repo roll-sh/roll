@@ -64,6 +64,7 @@ export function BotAvatar({
   activity,
   asleep = false,
   waiting = false,
+  paused = false,
   look,
   className,
 }: {
@@ -78,6 +79,8 @@ export function BotAvatar({
   asleep?: boolean;
   /** A part that hasn't started: dimmed, the head at rest and still. */
   waiting?: boolean;
+  /** Show the current activity's still pose when its containing demo is paused. */
+  paused?: boolean;
   /** At rest, the head and eyes follow the pointer wherever it is. On from 96 px unless said otherwise. */
   look?: boolean;
   className?: string;
@@ -92,7 +95,7 @@ export function BotAvatar({
   const rig = useMemo(() => rigOf(face, s), [face, s]);
   const tm = useMemo(() => temperament(seed), [seed]);
   const reduced = useReducedMotion();
-  useHead(root, { behaviour, rig, temperament: tm, look: look ?? s >= 96, reduced }, `${s}:${image ?? seed}`);
+  useHead(root, { behaviour, rig, temperament: tm, look: look ?? s >= 96, reduced: reduced || paused }, `${s}:${image ?? seed}`);
   // The pose React draws is the first one (the server's, and hydration's): after that the head
   // moves the picture itself, and a render must not put an old pose back under it.
   const [first] = useState(behaviour);

@@ -181,7 +181,7 @@ async fn a_sandbox_runs_from_create_to_delete() {
     let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } }))).await;
     assert_eq!((s, v["home"]["size"].as_str()), (StatusCode::CREATED, Some("standard")), "{v}");
     // A size's hour, running and asleep: the price only.
-    let standard = json!({ "running": { "price_usd": 0.006849 }, "stopped": { "price_usd": 0.000986 } });
+    let standard = json!({ "running": { "price_usd": 0.0066 }, "stopped": { "price_usd": 0.0008 } });
     assert_eq!(list["sizes"][0]["hourly"], standard);
     // Never where it runs, what it costs roll or a markup (the person's request).
     let leaks = |v: &Value| ["machines.roll.sh", "markup", "cost_usd", "backend"].into_iter().filter(|w| v.to_string().contains(w)).collect::<Vec<_>>();
@@ -1648,26 +1648,26 @@ async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
 }
 
 /// roll's machines' prices are roll billing's list prices (the backend keeps none): a `standard`
-/// is $5.00 a 730-hour month and a `vm` $12.00 (its disk alone, $0.72, asleep), with no markup.
+/// is $0.0066 an hour ($4.818 a 730-hour month) and a `vm` $0.0162 (its disk alone, $0.0008, asleep), with no
+/// markup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn machines_prices_are_their_list_prices() {
     use code_control::pricing::{Amount, Markup, Rate};
     let sizes = machines_sizes();
     let (standard, vm) = (list_price(&sizes[0]), list_price(&sizes[3]));
-    assert_eq!((standard.running, standard.stopped), (6_849_315, 986_301));
-    assert_eq!((vm.running, vm.stopped), (16_438_356, 986_301));
-    // A month at the hourly rate, to the nano-dollar: the list price less what rounding an hour
-    // to the nano-dollar leaves (under 365 nano-dollars a month).
+    assert_eq!((standard.running, standard.stopped), (6_600_000, 800_000));
+    assert_eq!((vm.running, vm.stopped), (16_200_000, 800_000));
+    // A month at the hourly rate is exact: an hour is a whole number of nano-dollars.
     let month = |cost| Rate { cost, markup: Markup(0) }.over(730 * 3_600_000);
-    assert_eq!(month(standard.running), Amount { cost: 4_999_999_950, price: 4_999_999_950 });
-    assert_eq!(month(vm.running), Amount { cost: 11_999_999_880, price: 11_999_999_880 });
-    assert_eq!(month(standard.stopped), Amount { cost: 719_999_730, price: 719_999_730 });
+    assert_eq!(month(standard.running), Amount { cost: 4_818_000_000, price: 4_818_000_000 });
+    assert_eq!(month(vm.running), Amount { cost: 11_826_000_000, price: 11_826_000_000 });
+    assert_eq!(month(standard.stopped), Amount { cost: 584_000_000, price: 584_000_000 });
 
     let (w, _, _fleet) = machines_world(|_| {}).await;
     let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     let hourly = |name: &str| list["sizes"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["hourly"].clone();
-    assert_eq!(hourly("standard"), json!({ "running": { "price_usd": 0.006849 }, "stopped": { "price_usd": 0.000986 } }));
-    assert_eq!(hourly("vm"), json!({ "running": { "price_usd": 0.016438 }, "stopped": { "price_usd": 0.000986 } }));
+    assert_eq!(hourly("standard"), json!({ "running": { "price_usd": 0.0066 }, "stopped": { "price_usd": 0.0008 } }));
+    assert_eq!(hourly("vm"), json!({ "running": { "price_usd": 0.0162 }, "stopped": { "price_usd": 0.0008 } }));
 }
 
 /// `ROLL_MACHINES_API_KEY` makes the machines backend the default, with its

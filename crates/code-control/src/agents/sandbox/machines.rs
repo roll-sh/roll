@@ -123,7 +123,7 @@ fn releases(spec: &str) -> anyhow::Result<pg_storage::Objects> {
 }
 
 /// An hour of `size` at roll billing's list prices: running (compute and disk) and asleep or
-/// stopped (the disk alone), each rounded once from the month.
+/// stopped (the disk alone).
 pub fn list_price(size: &Size) -> HourlyCost {
     let prices = roll_billing::machines::Prices::default();
     let s = roll_billing::machines::Size { vm: size.tier == Tier::Vm, vcpus: size.cpu, memory_mb: size.memory_gb as u64 * 1024, disk_gb: size.disk_gb };

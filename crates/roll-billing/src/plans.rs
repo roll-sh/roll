@@ -121,8 +121,8 @@ fn usd(d: i64) -> Nanos {
 }
 
 /// Free's included usage: 20 awake hours of a shared 2 vCPU / 4 GB machine with its 8 GB disk
-/// ($5.00 a 730-hour month), rounded once.
-pub const FREE_INCLUDED: Nanos = 136_986_301;
+/// ($0.0066 an hour).
+pub const FREE_INCLUDED: Nanos = 132_000_000;
 
 fn quotas(
     awake: u32,

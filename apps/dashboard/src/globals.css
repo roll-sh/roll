@@ -664,6 +664,88 @@ body {
     opacity: 0;
   }
 }
+
+/* Everything that moves in the hero stops with its demo. */
+.sandbox-demo[data-live="false"] :is([data-a], .animate-pulse, .animate-spin) {
+  animation-play-state: paused !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sandbox-demo [data-a] {
+    animation: none !important;
+  }
+}
+/* Other companies' logos in the hero keep their own colours (at the user's request), Claude's too. */
+:root {
+  --logo-claude: #d97757;
+  --logo-chatgpt: #10a37f;
+  --logo-gemini: #4285f4;
+  --logo-meta: #0082fb;
+}
+/* The hills before their canvas runs (scripts/marketing-shots/land.mjs): a pixel a cell, scaled up
+   and cut into the same 2px dots. */
+.stage-land {
+  mask:
+    url("./assets/marketing/stage-land.webp") round(50vw - 1600px, 8px) 0 / 3200px 544px no-repeat,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Ccircle cx='1' cy='1' r='.86'/%3E%3C/svg%3E") 0 0 / 2px 2px;
+  mask-composite: intersect;
+  image-rendering: pixelated;
+}
+.stage-drift {
+  animation: stage-drift 7s ease-in-out infinite;
+}
+@keyframes stage-drift {
+  50% {
+    transform: translateY(-9px);
+  }
+}
+
+/* A sandbox comes up from behind the dashboard's edge, then its bot comes up out of the box. */
+@media (prefers-reduced-motion: no-preference) {
+  .stage-box {
+    animation: stage-up 0.7s var(--ease-out-soft) backwards;
+  }
+  .stage-bot {
+    animation: stage-up 0.8s var(--ease-out-soft) backwards;
+  }
+}
+@keyframes stage-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+.sandbox-demo [data-typing="true"] .sandbox-hand {
+  animation: sandbox-type 1.6s ease-out infinite;
+}
+@keyframes sandbox-type {
+  12%, 38%, 66% { transform: translate(2px, -4px); }
+  0%, 25%, 51%, 78%, 100% { transform: translate(0); }
+}
+
+/* The whole dashboard on a laptop. Smaller windows pan to the part Nova is using. */
+.deploy-window {
+  container-type: size;
+  width: 100%;
+  aspect-ratio: 2;
+  min-height: min(112vw, 27rem);
+}
+.deploy-camera {
+  --w: max(100cqw, 200cqh);
+  width: var(--w);
+  aspect-ratio: 2;
+  left: clamp(100cqw - var(--w), 50cqw - var(--w) * var(--focus-x), 0px);
+  top: clamp(100cqh - var(--w) / 2, 50cqh - var(--w) / 2 * var(--focus-y), 0px);
+}
+@media (width < 1024px) {
+  .deploy-camera {
+    --w: max(200cqh, min(1370px, 366vw));
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .deploy-camera, .deploy-pointer {
+    transition: left 760ms var(--shot-ease), top 760ms var(--shot-ease);
+  }
+}
+
 /* A click in a note's session replay (components/workspace/preview-replay.tsx): one ring, out and
    gone, while it plays. Paused or with reduced motion it's a still ring. */
 @keyframes replay-click {

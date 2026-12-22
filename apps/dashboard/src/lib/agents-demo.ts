@@ -66,6 +66,7 @@ import { ApiError } from "./code-api";
 import { memoryLinear, type LinearStatus, type LinearTeam } from "./linear-api";
 import { demoLookup } from "./lookup-demo";
 import type { Sandbox, SandboxOffer, SandboxUsageRow } from "./sandboxes-api";
+import { demoSandboxPrice } from "./sandbox-sizes";
 import { isMemberId, MAX_MEMBERS, type ChatInstall, type ChatPlatform, type Integrations, type IntegrationsApi } from "./integrations-api";
 import { reasoningLevels } from "@/lib/agents-model-options";
 
@@ -261,21 +262,7 @@ const antigravity: ProviderInfo = {
   capabilities: { steer: false, fork: false, rollback: false, plan_mode: true, images: true, subagents: true, mode_switch: true },
 };
 
-/**
- * roll's machines' list price for an hour of a size, per 730-hour month: shared $0.44 a vCPU and
- * $0.85 a GB of memory, a VM $1.24 and $2.20, $0.09 a GB of disk either way (asleep, the disk
- * alone).
- */
-function machinesPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
-  const hour = (monthly: number) => {
-    const usd = Math.round((monthly / 730) * 1e6) / 1e6;
-    return { price_usd: usd };
-  };
-  const [vcpu, memory] = tier === "vm" ? [1.24, 2.2] : [0.44, 0.85];
-  return { running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
-}
-
-const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: machinesPrice(tier, cpu, memory_gb, disk_gb) });
+const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: demoSandboxPrice(tier, cpu, memory_gb, disk_gb) });
 const DEMO_SIZES: SandboxOffer[] = [size("standard", 2, 4, 8), size("large", 4, 8, 16), size("xlarge", 4, 16, 32), size("vm", 2, 4, 8, "vm"), size("vm-large", 4, 8, 16, "vm")];
 /** A self-hosted sandbox whose server states no cost. */
 const FREE: SandboxPrice = { running: { price_usd: 0 }, stopped: { price_usd: 0 } };

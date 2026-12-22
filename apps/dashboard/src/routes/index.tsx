@@ -7,15 +7,14 @@ import { AgentsChapter, CodeChapter, DataChapter, HostingChapter, MessagingChapt
 import { InstallCommand, MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { DitherScape } from "@/components/marketing/dither-scape";
 import { Reveal } from "@/components/marketing/fx";
-import { HorizonScape } from "@/components/marketing/horizon-scape";
 import { HowItWorks } from "@/components/marketing/how-it-works";
 import { useSeen } from "@/components/marketing/in-view";
 import { EYEBROW, H2, WRAP } from "@/components/marketing/layout";
 import { Numbers } from "@/components/marketing/numbers";
-import { Tour } from "@/components/marketing/shot";
+import { StageHero } from "@/components/marketing/stage-hero";
 import { useMarkState } from "@/components/mark-state";
 import { pageHead } from "@/lib/head";
-import { PRODUCTS, productHref } from "@/lib/marketing";
+import { PRODUCTS } from "@/lib/marketing";
 import { homeOrApp, signedInHint } from "@/lib/public-pages";
 
 export const Route = createFileRoute("/")({
@@ -23,10 +22,10 @@ export const Route = createFileRoute("/")({
   head: () =>
     pageHead({
       description:
-        "Postgres, Redis, Kafka, S3, Elasticsearch, Cassandra, RabbitMQ and your own apps: wire-compatible, branchable, and at zero when idle.",
+        "Give coding agents their own sandboxes and run production apps, databases, streams, and storage on roll’s serverless infrastructure.",
       og: {
-        title: "roll: serverless infrastructure for everything",
-        description: "Wire-compatible databases, streams, storage, hosting, source control and agents, in one daemon.",
+        title: "roll · From sandbox to production",
+        description: "Coding agents, hosted sandboxes, and the serverless infrastructure to run what you ship.",
         type: "website",
       },
     }),
@@ -38,7 +37,7 @@ function Home() {
     <>
       <MarketingHeader />
       <main className="flex-1">
-        <Hero />
+        <StageHero />
         <Products />
         <Overview />
         <DataChapter />
@@ -52,44 +51,6 @@ function Home() {
       </main>
       <MarketingFooter />
     </>
-  );
-}
-
-function Hero() {
-  const { state } = useMarkState();
-  return (
-    <section className="relative isolate overflow-hidden">
-      <div aria-hidden className="absolute inset-x-0 top-0 -z-10 h-[42rem] [mask-image:linear-gradient(to_bottom,black_70%,transparent)] sm:h-[48rem]">
-        <HorizonScape state={state} horizon={0.6} />
-      </div>
-      <div className={`${WRAP} flex flex-col items-center pt-16 text-center sm:pt-28`}>
-        <Link
-          href={productHref("previews")}
-          className="rise inline-flex items-center gap-2 rounded-full border border-line bg-bg/70 py-1 pr-3 pl-1 text-[12px] text-muted backdrop-blur transition hover:border-line-2 hover:text-fg"
-        >
-          <span className="rounded-full bg-accent/15 px-2 py-0.5 font-medium text-accent">New</span>
-          Previews run your own Playwright tests
-          <ArrowRight className="size-3.5" strokeWidth={1.5} />
-        </Link>
-        <h1 className="rise mt-7 max-w-6xl text-[2.9rem] leading-[0.96] font-semibold tracking-[-0.06em] text-balance [animation-delay:80ms] sm:text-[4.75rem] lg:text-[6rem]">
-          Serverless infrastructure for everything.
-        </h1>
-        <p className="rise mt-7 max-w-3xl text-[16px] leading-relaxed text-muted text-balance [animation-delay:160ms] sm:text-[19px]">
-          Postgres, Redis, Kafka, S3, Elasticsearch, Cassandra, RabbitMQ and your own apps. Compatible with the clients you have, branchable like
-          code, and at zero when nobody's asking.
-        </p>
-        <div className="rise mt-9 flex w-full max-w-xl flex-col gap-3 [animation-delay:240ms] sm:flex-row">
-          <Link
-            href="/dashboard"
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-fg px-5 py-2.5 text-[13.5px] font-medium text-bg transition hover:opacity-85 active:scale-[0.98]"
-          >
-            Start rolling <ArrowRight className="size-3.5" strokeWidth={1.5} />
-          </Link>
-          <InstallCommand className="bg-bg/70 backdrop-blur" />
-        </div>
-      </div>
-      <Tour className={`rise ${WRAP} mt-14 pb-20 [animation-delay:360ms] sm:mt-20 sm:pb-28`} />
-    </section>
   );
 }
 
