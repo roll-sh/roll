@@ -213,7 +213,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const stepKey = current.kind === "link" ? (current.confirm ? "confirm" : "opening") : current.kind === "mfa" ? `mfa-${current.recovery}` : current.kind === "reset" ? `reset-${current.sent}` : current.kind;
   return (
     <main className="relative grid min-h-svh place-items-center overflow-hidden bg-bg px-4 py-10" data-agents>
-      <Link href="/" aria-label="roll home" className="absolute top-5 left-5">
+      <Link href="/" aria-label="roll home" className="absolute top-5 left-5 desktop:hidden">
         <RollLogo state={state} size={18} />
       </Link>
       <div className="rise w-full max-w-[380px]">

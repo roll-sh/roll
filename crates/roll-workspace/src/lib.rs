@@ -874,7 +874,7 @@ fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Resource> 
     Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)?, provisioning })
 }
 
-fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
+pub(crate) fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
     Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })
 }
 

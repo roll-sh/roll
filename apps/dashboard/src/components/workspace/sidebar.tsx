@@ -1,4 +1,4 @@
-import { Bot, ChevronDown, ChevronRight, House, Inbox, MoreHorizontal, Plus, Search } from "lucide-react";
+import { Bot, ChevronDown, ChevronRight, House, Inbox, MoreHorizontal, Plus, Search, SlidersHorizontal } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -9,11 +9,12 @@ import { requestSignIn } from "@/lib/code-token";
 import { agentsHref, viewFromPath } from "@/lib/agents-surface";
 import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
+import type { Org } from "@/lib/orgs-api";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs, whoseProject, type Whose } from "@/lib/org-scope";
-import { useShortcuts } from "@/lib/shortcuts";
+import { inOwnView, useShortcuts } from "@/lib/shortcuts";
 import { useContextBilling } from "@/lib/billing-summary";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
@@ -37,7 +38,9 @@ import { SideCard, useSideCard } from "./side-card";
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   return (
-    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
+    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
+      {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
+      <div data-titlebar className="hidden h-14 shrink-0 desktop:block" />
       <div className="relative flex shrink-0 items-center gap-1.5 pb-4 pl-1.5">
         <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
@@ -168,6 +171,7 @@ const OPEN = "roll.sidebar.projects";
 
 /** A row's menu and its hover card, with their code loaded the first time one opens. */
 const ProjectRowMenu = onDemand(() => import("./project-row-menu").then((m) => m.ProjectRowMenu));
+const OwnViewMenu = onDemand(() => import("./own-view-menu").then((m) => m.OwnViewMenu));
 const ProjectHover = onDemand(() => import("./project-hover").then((m) => m.ProjectHover));
 
 /**
@@ -215,7 +219,7 @@ function Projects({ pathname }: { pathname: string }) {
 }
 
 /**
- * Every project the viewer reaches, in one list: the context's first (and what they pinned to their
+ * Every project the viewer reaches, in one list: the context's first (and what they show in their
  * own), then the rest behind "N more", each saying whose it is. They drag any of them where they
  * want it (`useReorder`), each context keeping its own order.
  */
@@ -227,15 +231,16 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
   const orgs = useOrgs();
   const session = useSession();
   const me = session.status === "signed_in" ? session.user : null;
-  const pins = useShortcuts([ws.projects, orgs.orgs]).list;
+  const kept = useShortcuts([ws.projects, orgs.orgs]);
+  const [picking, setPicking] = useState<Element | null>(null);
   const [all, setAll] = useState(false);
   const list = `projects:${orgs.scope}`;
   const placed = useArranged(list);
   // What was on screen when something was moved stays on screen: a row put last doesn't slip behind "N more".
   const [held, setHeld] = useState<{ list: string; ids: readonly string[] }>({ list, ids: [] });
 
-  /** One of the context's own, or pinned to it: the list leads with these. */
-  const leads = (p: WorkspaceProject) => projectInScope(p, orgs.scope) || (orgs.scope === "personal" && pins.some((x) => x.kind === "project" && x.ref === p.id));
+  /** One of the context's own, or shown there (its whole org, or the project itself): the list leads with these. */
+  const leads = (p: WorkspaceProject) => projectInScope(p, orgs.scope) || (orgs.scope === "personal" && inOwnView(p, kept.list));
   const natural = [...ws.projects.filter((p) => projectInScope(p, orgs.scope)), ...ws.projects.filter((p) => !projectInScope(p, orgs.scope) && leads(p)), ...ws.projects.filter((p) => !leads(p))];
   const rows = inOrder(natural, placed, (p) => p.id).map((p) => {
     const base = `/dashboard/projects/${p.id}`;
@@ -303,7 +308,7 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
               <ProjectItem
                 {...r}
                 current={pathname === r.base}
-                pins={orgs.orgs.some((o) => o.id === r.project.owner)}
+                org={orgs.orgs.find((o) => o.id === r.project.owner)}
                 onTop={rows[0] === r ? undefined : () => place([r.project.id, ...shown.filter((x) => x !== r).map((x) => x.project.id)], r.project.id)}
                 onReset={placed.length ? () => arrange(list, null) : undefined}
               />
@@ -312,11 +317,12 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
         </ul>
         {reorder.status}
         {open && (hidden.length > 0 || (all && rows.length > first.size)) && (
+          <div className="flex items-center">
           <button
             type="button"
             onClick={() => setAll((a) => !a)}
             aria-expanded={all}
-            className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-subtle transition-colors hover:text-fg"
+            className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-[12.5px] text-subtle transition-colors hover:text-fg"
           >
             <Slot>
               <ChevronDown className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${all ? "rotate-180" : ""}`} />
@@ -324,6 +330,24 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
             {all ? "Show fewer" : `${hidden.length} more`}
             <Owners of={hidden.flatMap((r) => r.whose ?? [])} />
           </button>
+          {all && orgs.scope === "personal" && kept.status === "ready" && orgs.orgs.length > 0 && (
+            <button
+              type="button"
+              onClick={(e) => setPicking(e.currentTarget)}
+              aria-label="Choose what shows here"
+              aria-haspopup="menu"
+              title="Choose what shows here"
+              className="mr-2 grid size-5 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <SlidersHorizontal className="size-3.5" />
+            </button>
+          )}
+          </div>
+        )}
+        {picking && (
+          <Suspense fallback={null}>
+            <OwnViewMenu at={picking} orgs={orgs.orgs} projects={ws.projects} list={kept.list} onClose={() => setPicking(null)} />
+          </Suspense>
         )}
       </div>
   );
@@ -347,7 +371,7 @@ function Owners({ of }: { of: Whose[] }) {
  * it. One that isn't the context's own wears its owner's picture on the icon's corner, with who
  * that is faintly under the name.
  */
-function ProjectItem({ project: p, base, inside, current, waits, whose, pins, onTop, onReset }: { project: WorkspaceProject; base: string; inside: boolean; current: boolean; waits: Waiting; whose: Whose | null; pins: boolean; onTop?: () => void; onReset?: () => void }) {
+function ProjectItem({ project: p, base, inside, current, waits, whose, org, onTop, onReset }: { project: WorkspaceProject; base: string; inside: boolean; current: boolean; waits: Waiting; whose: Whose | null; org?: Org; onTop?: () => void; onReset?: () => void }) {
   const ws = useWorkspace();
   const ref = useRef<HTMLAnchorElement>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -396,7 +420,7 @@ function ProjectItem({ project: p, base, inside, current, waits, whose, pins, on
       </button>
       {menu && (
         <Suspense fallback={null}>
-          <ProjectRowMenu project={p} at={menu === "button" ? more.current : menu} pins={pins} onTop={onTop} onReset={onReset} onClose={() => setMenu(null)} />
+          <ProjectRowMenu project={p} at={menu === "button" ? more.current : menu} org={org} onTop={onTop} onReset={onReset} onClose={() => setMenu(null)} />
         </Suspense>
       )}
       {card.open && !menu && ref.current && (

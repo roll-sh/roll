@@ -1645,10 +1645,16 @@ async fn shortcuts_reach_only_whats_in_your_orgs_and_go_when_you_leave() {
     assert_eq!((s, pinned["org"]["name"].as_str(), pinned["project"].as_str()), (StatusCode::OK, Some("acme"), Some(&*web)), "{pinned}");
     let (s, _) = api.call_as(bob, Method::PUT, "/v1/workspace/shortcuts/repo/acme%2Fsite", None).await;
     assert_eq!(s, StatusCode::OK);
+    // The whole org, by its id, while they're in it: it's on no project.
+    let org = pinned["org"]["id"].as_str().unwrap().to_string();
+    let whole = format!("/v1/workspace/shortcuts/org/{org}");
+    assert_eq!(api.call_as(Some("usr_carol"), Method::PUT, &whole, None).await.0, StatusCode::NOT_FOUND, "not an org carol is in");
+    let (s, all) = api.call_as(bob, Method::PUT, &whole, None).await;
+    assert_eq!((s, all["org"]["name"].as_str(), all["project"].is_null()), (StatusCode::OK, Some("acme"), true), "{all}");
     let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
     let got: Vec<(&str, &str, &str)> = list.as_array().unwrap().iter().map(|x| (x["kind"].as_str().unwrap(), x["ref"].as_str().unwrap(), x["org"]["display_name"].as_str().unwrap())).collect();
-    assert_eq!(got.len(), 2, "{list}");
-    assert!(got.contains(&("project", &*web, "Acme")) && got.contains(&("repo", "acme/site", "Acme")), "{list}");
+    assert_eq!(got.len(), 3, "{list}");
+    assert!(got.contains(&("org", &*org, "Acme")) && got.contains(&("project", &*web, "Acme")) && got.contains(&("repo", "acme/site", "Acme")), "{list}");
 
     // A token never reads or keeps them: they're the person's own.
     let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/shortcuts").body(Body::empty()).unwrap();
@@ -1659,10 +1665,11 @@ async fn shortcuts_reach_only_whats_in_your_orgs_and_go_when_you_leave() {
     // Checked on every read: a base role of none takes the org's projects away from a member.
     api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "none" }))).await;
     let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
-    assert_eq!(list, json!([]), "nothing bob doesn't reach");
+    let kinds: Vec<&str> = list.as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["org"], "nothing bob doesn't reach: still in the org, with nothing of it to see");
     api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "viewer" }))).await;
     let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
-    assert_eq!(list.as_array().unwrap().len(), 2, "back as they reach it again");
+    assert_eq!(list.as_array().unwrap().len(), 3, "back as they reach it again");
 
     // Leaving drops them for good: joining again doesn't bring them back.
     let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/me", None).await;

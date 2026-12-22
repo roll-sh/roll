@@ -68,14 +68,14 @@ export function PinButton({ kind, refId, compact = false }: { kind: Shortcut["ki
 
 /**
  * In the person's own view: the resources they pinned from their orgs, each with the org it lives
- * in (a pinned project is one of the rows above). Only those they still reach come back (the API
+ * in (the projects and orgs they show there are rows above). Only those they still reach come back (the API
  * asks on every read).
  */
 export function SidebarShortcuts({ pathname }: { pathname: string }) {
   const ws = useWorkspace();
   const orgs = useOrgs();
   const s = useShortcuts([ws.projects, orgs.orgs]);
-  const pinned = s.list.filter((x): x is Shortcut & { kind: ResourceKind } => x.kind !== "project");
+  const pinned = s.list.filter((x): x is Shortcut & { kind: ResourceKind } => x.kind !== "project" && x.kind !== "org");
   if (orgs.scope !== "personal" || !pinned.length) return null;
   return (
     <section aria-label="Pinned from your organisations">

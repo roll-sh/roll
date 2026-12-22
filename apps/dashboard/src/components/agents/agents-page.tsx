@@ -613,7 +613,7 @@ export function AgentsSurface({
         {/* The full window drives the logo itself (in the dashboard, the shell already does). */}
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
-          <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region>
+          <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region data-titlebar>
             <span className="flex shrink-0 items-center gap-2.5">
               {menu}
               <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />

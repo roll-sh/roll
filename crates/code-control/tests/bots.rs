@@ -5980,6 +5980,8 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let start = home.nth("bot.start", 3).await;
     let mut retired = p.retired.lock().unwrap().clone();
     retired.sort();
+    // Two passes may each retire one (it's idempotent).
+    retired.dedup();
     assert_eq!(retired, tries, "both tries' grants, once the sweep ran");
     let (_, _, _, _, token2) = started(&start);
     let (secret2, _) = platform_of(&start).unwrap();
@@ -6704,7 +6706,7 @@ async fn a_persons_own_bot_makes_a_bot_in_their_org_on_their_yes() {
     let body = asked["approval"]["body"].as_str().unwrap_or_else(|| panic!("{asked}"));
     assert!(!failed && asked["entry"]["pending"] == true && body.contains("holds words from outside (an issue)") && body.contains("> Works at Acme"), "{asked}");
     let (failed, e) = turn_tool(&w.a, &token, "save_to_profile", json!({ "owner": "ana", "bot": "helper", "kind": "preference", "text": "prefers yarn" })).await;
-    assert!(failed && e.as_str().unwrap().contains("until they press Start fresh"), "{e}");
+    assert!(failed && e.as_str().unwrap().contains("until they press Start fresh") && e.as_str().unwrap().contains("kind note"), "{e}");
     let (failed, card) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
     let a = &card["approval"];
     let options: Vec<&str> = a["options"].as_array().unwrap_or_else(|| panic!("{card}")).iter().map(|o| o["id"].as_str().unwrap()).collect();
@@ -6716,6 +6718,14 @@ async fn a_persons_own_bot_makes_a_bot_in_their_org_on_their_yes() {
     assert_eq!((s, v["answer"]["place"]["made"]["bot"].as_str()), (StatusCode::OK, Some("acme/workbot")), "{v}");
     let (s, made) = bot("workbot").await;
     assert_eq!((s, made["owner"].as_str(), made["personal"].as_bool(), made["visibility"].as_str()), (StatusCode::OK, Some("acme"), Some(false), Some("members")), "{made}");
+    assert_eq!(made["access_mode"], "full", "its own access is Full unless narrowed: {made}");
+    // Ana signed in as one of roll's admins is Ana still: her yes makes it, as her, never as roll.
+    let (_, card) = turn_tool(&w.a, &token, "make_bot", json!({ "owner": "acme", "handle": "opsbot" })).await;
+    let yes = format!("/v1/code/agents/ana/bots/requests/{}/answer", card["approval"]["id"].as_str().unwrap_or_else(|| panic!("{card}")));
+    let (s, v) = w.as_admin("ana", "POST", &yes, Some(json!({ "option": "space:acme" }))).await;
+    assert_eq!((s, v["answer"]["place"]["made"]["bot"].as_str()), (StatusCode::OK, Some("acme/opsbot")), "{v}");
+    let by: String = w.a.code.db.sql().query_row("SELECT created_by FROM bots WHERE handle = ?", ["opsbot"], |r| r.get(0)).unwrap();
+    assert_eq!(by, w.ids["ana"]);
     // Taken now, another org, and an org that takes no members' bots: refused, no card.
     let (failed, e) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
     assert!(failed && e.as_str().unwrap().contains("already has a bot named workbot"), "{e}");

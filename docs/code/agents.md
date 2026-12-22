@@ -1763,11 +1763,13 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       `roll` binary's crates and everything they depend on, and `deploy/agent/`, which pins the
       proxy release and the provider CLIs); a merge that changed none of it reuses the image
       tagged `inputs-<hash>`. `roll` is built outside Docker with the fleet deploy's compiler
-      cache. It's then started as roll's machines start it (`deploy/agent/smoke.sh`: uid 1000, no
-      capability, the fleet's gVisor release), and one that doesn't stay up is never published.
+      cache. It's then started both ways roll's machines start it (`deploy/agent/smoke.sh`, under the
+      fleet's gVisor release: as root with three capabilities, where it must run as two users, and
+      as uid 1000 with none, as older sandboxes are), and one that doesn't stay up is never
+      published.
       Only after that does it publish the digest to the servers:
-      `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …}`) in the
-      data bucket, which only the deploy role writes. Every server reads it again each minute
+      `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …, "layout": "two-users"}`,
+      the layout from the image's label) in the data bucket, which only the deploy role writes. Every server reads it again each minute
       (`ROLL_MACHINES_IMAGE_FROM`, by default the fleet's releases, `ROLL_SWAP_SOURCE`) and boots
       new sandboxes on it, moves updated ones to it and warms the hosts with it; a published
       image must be pinned by digest and in `ROLL_MACHINES_IMAGE`'s repository. Nothing
@@ -2013,8 +2015,9 @@ injected command therefore can't read or change what the daemon keeps:
   the sandbox on a disk of its own (`ROLL_AGENT_LAYOUT=two-users` in its env: only roll sets
   `ROLL_*`, an owner's env and copied secrets never hold one), and only with an image known to do
   it (`SandboxBackend::two_users`: the docker backend reads the image's `sh.roll.agent.layout`
-  label; on Fargate a task's home is fresh every start), where the backend lets it: never on roll's
-  machines yet ("The privilege", below). And only on a home whose data directory
+  label; on roll's machines the published image says so, `"layout": "two-users"` in
+  `releases/agent-image.json`, and one that says nothing, such as the `ROLL_MACHINES_IMAGE`
+  fallback, is one user; on Fargate a task's home is fresh every start). And only on a home whose data directory
   the daemon lays out itself, with a marker in it (`layout`) that no single user could have made:
   a file owned by the agent user, made as that user (after the daemon checked it can act as it)
   and moved into the daemon's own 0700 directory, where the agent user can't reach it. A boot that
@@ -2090,11 +2093,15 @@ injected command therefore can't read or change what the daemon keeps:
   inherited by a child; it drops the rest of the bounding set where the container lets it. It's the
   image's `ROLL_AGENT_RUN_AS=agent`. The docker backend adds those three capabilities back after
   `--cap-drop ALL`, and no new privileges stays (they're kept, never gained by an exec). **Roll's
-  machines can't do two users yet**: machined runs every image as uid 1000 in both tiers, whatever
-  the image's user, with no capability and no new privileges. The entrypoint keeps the container's
-  `HOME` there (the home disk), the daemon and its agents are that one user, its `hello` doesn't
-  name `isolated`, and a bot's turn runs at `auto_edit`. Full access on the hosted product needs
-  machined to start roll's image as root with those three capabilities first. A setcap'd binary wasn't chosen: no new privileges ignores file
+  machines** run every image as uid 1000 in both tiers, with no capability and no new privileges,
+  unless the machine was made with `own_users`: roll makes a two-user sandbox's with the uid of the
+  image's `roll`, so its process starts as root holding those three capabilities alone (still no
+  new privileges) and the home disk is `roll`'s. It's for the machine's life, and the service
+  places and moves such a machine only to hosts that do it. A service that answers without it is
+  asked once, then new sandboxes there are one user's until the server restarts. A sandbox made
+  before that stays as it was: the entrypoint keeps the container's `HOME` (the home disk), the
+  daemon and its agents are that one user, its `hello` doesn't name `isolated`, and a bot's turn
+  runs at `auto_edit` until it moves to a new one. A setcap'd binary wasn't chosen: no new privileges ignores file
   capabilities, and the home disk can't hold them.
 - **When it can't.** Anything that goes wrong on the way (no capabilities, no `agent` user, an
   older home, a step that fails after the uid changed) ends as `roll` with every capability out
@@ -2684,15 +2691,31 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   is one of it, opened from the dashboard header's agents control (`openAgents`), `roll://`
   links, notifications, the tray and the menu ("Open agents", "Open roll"). The dock icon shows
   the main window. Closing the Agents window only closes it; the agents keep running. Closing
-  the main window keeps roll in the tray. On macOS the Agents window has no title bar (inset
-  traffic lights at 16,16), so the canvas draws its own 48 px bar. The page pads it and makes it
-  a drag region when `rollDesktop.window` is `"agents"`. Each window remembers its own bounds. In
+  the main window keeps roll in the tray. On macOS neither window has a title bar: the pages are
+  it (see "The frame"). Each window remembers its own bounds. In
   both windows a trackpad pinch reaches the page as ctrl+wheel, so the canvas zooms itself and
   the page doesn't. Both renderers are sandboxed and context-isolated, with no Node and no
   webviews. Only the app's origin (plus `extraOrigins`, for a sign-in provider) loads in them.
-  Other web links open in the system browser, new windows are never opened by a page, and every
+  Other web links open in the system browser, a page never opens a window itself, and every
   web permission is denied except notifications, clipboard writes and fullscreen for the app's
-  own top frame.
+  own top frame. A right click shows the system's menu (editing, spelling, a link's address)
+  where the page has none of its own.
+- **The frame.** The page's first script marks the document (`html[data-desktop]`, `data-window`;
+  `DESKTOP_MARK` in `lib/desktop-frame.ts`), and `globals.css`, "The desktop app's windows", does the
+  rest, so it's native from the first paint. Bars marked `data-titlebar` move the window and leave
+  room for the traffic lights (`env(titlebar-area-x)`: right at any zoom, none in full screen).
+  Beside the lights are the sidebar's toggle (⌘B), Back and Forward (`window-controls.tsx`). The
+  main window's sidebar is macOS's own translucent material under the base colour, and the
+  dashboard's page scrolls inside its panel, never the window. What opens over a bar must be
+  `no-drag`, or a click on it moves the window: dialogs, menus and `pop` already are. On Windows
+  and Linux the windows keep the system's title bar, with the same controls in the page.
+- **Trips.** Signing in with GitHub or a company's provider, installing the GitHub App and
+  connecting Linear or Slack leave roll and come back, and roll ties each to a cookie of the
+  browser that started it, so they can't finish in the system browser. A page leaving for one
+  (`isTrip` in `policy.ts`: a `state`, and a `redirect_uri` on roll's own origins or GitHub's App
+  install) opens in a window over the one it left: the app's session, no bridge, its title always
+  the site's host. Back at roll it closes, and the window it left goes where the trip came back to.
+- **Offline.** When roll can't be reached the window says so and loads the page once roll answers.
 - **This machine.** It ships the `roll` CLI (`<resources>/bin/roll`; in development
   `target/release/roll` or `ROLL_BIN`) and supervises `roll agent up`, which takes the API and
   token from `agent.json`. If the daemon exits, the app restarts it after 1 s, doubling up to
@@ -2704,7 +2727,8 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   `~/.config/roll/agent.json`), the app runs `roll agent login --json --api <api>`. It reads the
   `verification_uri` (`/dashboard/agents/connect?code=…`) from the output and opens it in the
   main window, where the user is already signed in, so approving is one click. When the CLI exits
-  with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`).
+  with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`). For development, `ROLL_DESKTOP_DATA=<dir>` is
+  a profile of its own (settings, session, logs), which never takes over `roll://` links.
   Unset, it is api.roll.sh for roll.sh and the web origin anywhere else. If `agent.json`
   disappears (`roll agent logout`, a revoked machine), the app stops retrying and offers
   "Connect this machine…" again. "Pause agents" stops the daemon and stays paused across

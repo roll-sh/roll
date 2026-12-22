@@ -411,14 +411,16 @@ state, or draw a project's logo inline (only in an `<img>`).
   a count or a second line here, find where else it belongs.
 - **Projects, open:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium,
   and at the end only what's up (alerts, agents at work, previews, staged changes). The list is every
-  project the viewer reaches: the context's first (and, in their own, what they pinned from their
-  orgs), five of them past seven, then "N more" with the pictures of whose the rest are. One that
+  project the viewer reaches: the context's first (and, in their own, what they show there from
+  their orgs: an org whole, or one project), five of them past seven, then "N more" with the pictures of whose the rest are. One that
   isn't the context's own says whose it is (`whoseProject`, `lib/org-scope.ts`): the owner's picture,
   13px, on the icon's corner, and their name under the project's at 10.5px in faint text. Someone
   invited to one project of an org sees that org there too. Opening one never moves the viewer to
   another context: the row, and the crumb over the page, say where it lives. The one they're in and
   any with an alert or a waiting preview always show. Its hover card is the canvas small, whose it
-  is, what runs and the month's spend; its "…" (and a right-click) has Settings, a pin, Move to top.
+  is, what runs and the month's spend; its "…" (and a right-click) has Settings, a pin (the
+  project, or all of its org), Move to top. All open in their own view, the button beside "Show fewer"
+  picks what shows there (`own-view-menu.tsx`).
 - **Putting rows in order** (`components/workspace/reorder.tsx`, `lib/arrange.ts`), projects and bots
   alike: press and drag (5px makes it a drag, not a click); the held row lifts onto a `panel-2`
   surface with a soft shadow, the others slide out of its way (180ms), it settles where it's let go

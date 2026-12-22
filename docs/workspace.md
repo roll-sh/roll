@@ -97,7 +97,8 @@ review, preview). Their panels are `Sheet` and `Part` in `components/code/shared
 ### Shortcuts
 
 A person's own view (personal, in the dashboard's context switcher) can hold shortcuts to what
-lives in their orgs: a project, or a resource on one of an org's projects
+lives in their orgs, so they manage everything from one place: an org whole (`org`: every project
+of it they reach, new ones too), a project, or a resource on one of an org's projects
 (`crates/roll-workspace/src/shortcuts.rs`). A shortcut is only where to look:
 
 - **It never decides anything.** Ownership, billing and permissions stay the org's: everything done
@@ -106,7 +107,7 @@ lives in their orgs: a project, or a resource on one of an org's projects
 - **Read back only while it's reached.** `GET /v1/workspace/shortcuts` answers a shortcut only
   while the person reaches the project it is or is on (their own membership, a group's or the
   org's role, now), and only while that project is in an org; a base role of `none` hides them
-  until it's raised again. Each comes with the org it lives in now.
+  until it's raised again. An org's own is answered while they're in it. Each comes with the org it lives in now.
 - **Leaving drops them.** Leaving an org, being removed from it, or a linked group taking them out
   deletes their shortcuts to what's in it, in the same write; joining again doesn't bring them
   back. A project moved out of an org takes its other members' shortcuts to it, and a deleted
@@ -114,10 +115,16 @@ lives in their orgs: a project, or a resource on one of an org's projects
 - **The person's own.** Only a signed-in person's session reads or changes them, never a token
   (403), as with their invites. At most 100 a person (409 `limit`).
 
-The dashboard pins an org's project from its top bar and a resource from its sheet's More menu
-(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`). In the personal sidebar a pinned project
-stands among the person's own and a resource under "From your organisations"; Home lists both under
-that. Each has the org's name and mark.
+The personal sidebar lists every project the person reaches in one list, each org's with its picture
+and name (docs/code/agents-design.md, "Projects, open"). What they show there leads it with their
+own: an org whole, and the projects pinned one by one; the rest wait behind "N more". Pinned
+resources are under "From your organisations". What shows is picked in the list once it's all open
+(`components/workspace/own-view-menu.tsx`) or in a project's "…" menu; an org is also shown or
+hidden from the context switcher while it's the context, a project is pinned from its top bar, a
+resource from its sheet's More menu (`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`).
+Opening an org's project keeps the person where they are. Home has the projects they show too, and
+says what in them is failing, waits on the person or has a secret to fix; `/dashboard/code` lists
+the repositories of orgs shown whole. The month's spend stays each context's own.
 
 ## Tables
 
@@ -140,7 +147,7 @@ group_members(group_id, user_id, added_by, added_at, PRIMARY KEY (group_id, user
 group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMARY KEY (group_id, project_id))
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
-shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: project or a resource kind
+shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: org, project or a resource kind
 project_event_heads(project_id PRIMARY KEY, seq)  -- each project's head; '*' the live feed's, '*floor' what's pruned
 project_events(project_id, seq, at, kind, subject, data, gseq, PRIMARY KEY (project_id, seq))  -- gseq: the sequencer's, NULL until stamped
 feed_state(name PRIMARY KEY, value)  -- the cursors' key
@@ -213,7 +220,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `POST /v1/workspace/invites/{token}/accept` | | `Member` |
 | `POST /v1/workspace/invites/{token}/decline` | | 204 |
 | `GET /v1/workspace/shortcuts` | | the signed-in person's `Shortcut[]` they still reach, newest first ([Shortcuts](#shortcuts)) |
-| `PUT /v1/workspace/shortcuts/{kind}/{ref}` | | `Shortcut`; `kind` is `project` (`ref` its id) or a resource kind; 404 unless it's in an org they reach |
+| `PUT /v1/workspace/shortcuts/{kind}/{ref}` | | `Shortcut`; `kind` is `org` or `project` (`ref` its id) or a resource kind; `project` is null for an org; 404 unless it's an org they're in, or in one and they reach it |
 | `DELETE /v1/workspace/shortcuts/{kind}/{ref}` | | 204 |
 | `/v1/orgs…`, `/v1/org-invites…` | | orgs, their members, invites and base permissions: docs/orgs.md |
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
@@ -515,7 +522,7 @@ it: the dashboard's safety read and the product's own state on the card still sa
 ## Shapes
 
 ```ts
-type Project = { id: string; owner: string; org?: { id: string; name: string; display_name: string }; name: string; description: string; icon: Icon | null; created_at: number; resources: Resource[] };
+type Project = { id: string; owner: string; name: string; description: string; icon: Icon | null; created_at: number; resources: Resource[] };
 type Icon = { color?: Color } & (
   | { kind: "monogram"; text?: string } // 1–3 characters; none: from the name
   | { kind: "emoji"; emoji: string }
@@ -526,7 +533,6 @@ type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: numbe
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 
-A project's resources are ordered by `added_at`. `org` names the org it's in (absent for a person's or
-the operator's), for someone in the project who isn't in the org too.
+A project's resources are ordered by `added_at`.
 
 A description is at most 280 characters. Icon colours are the dashboard's identity colours (`--id-<color>`).
