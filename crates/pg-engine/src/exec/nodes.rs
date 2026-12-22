@@ -3999,7 +3999,7 @@ impl Node for ProjectNode {
 
     /// (A projection reads a row of its input for each of its own.)
     fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
-        let agg = agg.filter(|_| self.exprs.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..))));
+        let agg = agg.filter(|_| self.exprs.iter().all(super::agg::AggNode::batch_projection));
         self.input.read_whole_for(agg, ctx);
     }
 
@@ -7955,6 +7955,8 @@ struct NestLoopNode {
     /// read a batch of outer rows at a time (`Ahead`), once tried (`whole`: asked, not tried
     /// yet).
     whole: bool,
+    /// Reading another outer row cannot run past an error in the consumer.
+    batch_safe: bool,
     bitmap_outer: bool,
     ahead: Option<Box<Ahead>>,
 }
@@ -8009,6 +8011,9 @@ struct Ahead {
     /// more than they save; TPC-H q02's SubPlan looks up 4 suppliers and their nations a
     /// run, 1,309 runs).
     rowwise: bool,
+    /// A tie run can still be fetched together (counts are charged per
+    /// match), but the next outer row must wait until this one succeeds.
+    single_probe: bool,
 }
 
 /// A lookup's remaining inner matches for the same outer row. The projection
@@ -8332,6 +8337,7 @@ impl NestLoopNode {
             right_node: None,
             pick: None,
             whole: false,
+            batch_safe: false,
             bitmap_outer: false,
             ahead: None,
         }
@@ -8366,7 +8372,9 @@ impl NestLoopNode {
             self.whole,
             ctx,
         )?;
-        let lk = lk.filter(|l| !self.bitmap_outer || l.accepts_bitmap_batch());
+        // A worker reads multiple outer rows before handing back a match.
+        let lk = lk.filter(|l| (!self.bitmap_outer && l.tie_index().is_none())
+            || (self.batch_safe && l.accepts_bitmap_batch()));
         let st = lk.map(|l| Arc::new(super::pipe::Stage::Lookup(Box::new(l))));
         self.stage = st.clone();
         Ok(st)
@@ -8649,6 +8657,7 @@ impl NestLoopNode {
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 rowwise: !lk.batches(),
+                single_probe: lk.tie_index().is_some() && !(self.batch_safe && lk.accepts_bitmap_batch()),
                 tie_index: lk.tie_index().filter(|_| super::pgstat::scan_counts(ctx)),
                 lk: Box::new(lk),
                 sc,
@@ -8770,7 +8779,7 @@ impl NestLoopNode {
             // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
             // this one's.)
             let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
-            a.size = if a.rowwise { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
+            a.size = if a.rowwise || a.single_probe { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
             if a.tie_index.is_some() {
                 a.lk.drop_counts(&mut a.sc);
             } else {
@@ -9022,9 +9031,17 @@ impl Node for NestLoopNode {
             // nothing that the rows between would come between.)
             let bitmap = bitmap_probe(&self.left_plan);
             self.bitmap_outer = bitmap.is_some();
-            self.whole = plan_silent(&self.left_plan)
-                && bitmap.is_none_or(|safe| safe && agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch));
-            self.left.read_whole(ctx);
+            self.batch_safe = agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch);
+            self.whole = plan_silent(&self.left_plan) && bitmap.is_none_or(|safe| safe && self.batch_safe);
+            // Pass the guarantee through another nested loop only when
+            // this lookup's keys and filters also cannot fail.
+            let pass = self.batch_safe && self.whole && !self.bitmap_outer
+                && matches!(&*self.left_plan, Plan::Join { hash: None, .. })
+                && super::lookup::Lookup::new(
+                    self.kind, &self.right_plan, &self.params, self.cond.as_ref(),
+                    self.nleft, self.nright, None, true, ctx,
+                ).ok().flatten().is_some_and(|l| l.accepts_bitmap_batch());
+            self.left.read_whole_for(agg.filter(|_| pass), ctx);
         }
     }
 
@@ -10790,7 +10807,14 @@ impl Node for HashJoinNode {
         if !self.merge && self.kind == JoinKind::Inner && !ctx.instrumented() && !self.build_waits(ctx)
             && matches!(&*self.left_plan, Plan::Join { .. })
         {
-            let agg = agg.filter(|_| self.cond.is_none() && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..))));
+            fn exact(e: &Expr) -> bool {
+                use super::kernel::{compile, StoredCmps};
+                match e {
+                    Expr::Or(args) => args.iter().all(exact),
+                    _ => compile(e).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact()),
+                }
+            }
+            let agg = agg.filter(|_| self.cond.as_ref().is_none_or(exact) && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..))));
             self.left.read_whole_for(agg, ctx);
         }
     }

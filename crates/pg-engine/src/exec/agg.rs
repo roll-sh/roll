@@ -3742,29 +3742,49 @@ impl AggNode {
             .collect()
     }
 
-    /// A bitmap join may read ahead only if evaluating the groups and
+    /// Columns and constants, bounded numeric arithmetic and simple
+    /// date fields cannot interrupt an outer scan between two matches.
+    pub(super) fn batch_projection(mut e: &crate::sql::expr::Expr) -> bool {
+        use crate::sql::expr::Expr;
+        while let Expr::SqlSyntax(x) = e { e = x; }
+        match e {
+            Expr::Col(..) | Expr::Const(..) => true,
+            Expr::Call(f, args, _) if matches!(args.as_slice(), [Expr::Const(Value::Text(unit), _), Expr::Col(_, T::Date)]
+                if crate::sql::func::datetime::extract_date_field(f.imp, unit).is_some()) => true,
+            _ => Self::bounded_numeric(e, 3),
+        }
+    }
+
+    /// A numeric typmod limits precision and scale magnitude to 1000.
+    /// Even eight such factors fit numeric's precision and scale limits.
+    fn bounded_numeric(e: &crate::sql::expr::Expr, depth: u8) -> bool {
+        use crate::sql::expr::Expr;
+        match e {
+            Expr::Col(_, T::Numeric(m)) => *m >= 4,
+            Expr::Const(v, _) => super::kernel::small_num(v).is_some_and(|(_, scale)| scale <= 1000),
+            Expr::Cast(a, T::Int2 | T::Int4 | T::Int8, T::Numeric(m), _) if *m < 4 => matches!(&**a, Expr::Col(..) | Expr::Const(..)),
+            Expr::Call(f, args, T::Numeric(_)) if depth > 0 && crate::sql::func::ops::num_op(f.imp).is_some() => {
+                args.iter().all(|arg| Self::bounded_numeric(arg, depth - 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// A join may read ahead only if evaluating the groups and
     /// advancing the aggregates cannot stop it partway through a batch.
     pub(super) fn accepts_bitmap_batch(&self) -> bool {
         use crate::sql::expr::Expr;
-        // A bounded numeric has at most 1000 digits of precision and
-        // scale magnitude. Two levels of +, - and * stay within numeric.
-        fn bounded(e: &Expr, depth: u8) -> bool {
-            match e {
-                Expr::Col(_, T::Numeric(m)) => *m >= 4,
-                Expr::Const(v, _) => super::kernel::small_num(v).is_some_and(|(_, scale)| scale <= 1000),
-                Expr::Cast(a, T::Int2 | T::Int4 | T::Int8, T::Numeric(m), _) if *m < 4 => matches!(&**a, Expr::Col(..) | Expr::Const(..)),
-                Expr::Call(f, args, T::Numeric(_)) if depth > 0 && crate::sql::func::ops::num_op(f.imp).is_some() => {
-                    args.iter().all(|arg| bounded(arg, depth - 1))
-                }
-                _ => false,
-            }
-        }
+        let sum = |e: &Expr| match (e, self.below().as_deref()) {
+            (Expr::Col(i, _), Some(crate::sql::plan::Plan::Project { exprs, .. })) =>
+                exprs.get(*i).is_some_and(|arg| Self::bounded_numeric(arg, 3)),
+            _ => Self::bounded_numeric(e, 2),
+        };
         let plain = |e: &Expr| matches!(e, Expr::Col(..) | Expr::Const(..));
         self.groups.iter().all(plain) && self.aggs.iter().all(|a| {
             a.user.is_none() && a.filter.is_none() && !a.distinct && a.order_by.is_empty() && match a.def.sig.name {
                 "count" => a.args.iter().all(plain),
                 "array_agg" => a.args.iter().all(plain) && !a.arg_types[0].is_array(),
-                "sum" => matches!(a.arg_types.as_slice(), [T::Numeric(_)]) && bounded(&a.args[0], 2),
+                "sum" => matches!(a.arg_types.as_slice(), [T::Numeric(_)]) && sum(&a.args[0]),
                 _ => false,
             }
         })

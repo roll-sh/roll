@@ -1537,6 +1537,58 @@ fn modelled_bitmap_prefix_lookup() {
     });
 }
 
+/// PostgreSQL 18.6 stops the outer scan on the row whose third inner
+/// match raises the error, including through a subquery boundary.
+#[test]
+fn prefix_error_outer_fetches() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT i%2000,i/2000,i FROM generate_series(5999,0,-1) i; \
+             CREATE TABLE probe (i int,k int,d int,pad text); \
+             INSERT INTO probe SELECT i,i%2000,i%100,CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t, probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off",
+        ).unwrap();
+        let fetched = |s: &mut Session| {
+            let r = out(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let mut got = Vec::new();
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for clause in ["", "OFFSET 0", "LIMIT 1000"] {
+                let join = if clause.is_empty() {
+                    s.query("SET enable_bitmapscan=off").unwrap();
+                    "probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25".to_string()
+                } else {
+                    s.query("SET enable_bitmapscan=on").unwrap();
+                    format!("(SELECT * FROM probe WHERE d>=10 AND d<25 {clause}) p JOIN t ON t.k=p.k")
+                };
+                let q = format!("SELECT sum((CASE WHEN v=5824 THEN 'bad' ELSE '1' END)::int) FROM {join}");
+                let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                let scan = if clause.is_empty() { "Index Scan using probe_d" } else { "Bitmap Heap Scan on probe" };
+                assert!(plan.contains(scan) && plan.contains("Index Scan using t_pkey"), "{plan}");
+                let before = ios_stats(&mut s);
+                let outer = fetched(&mut s);
+                assert_eq!(s.query(&q).unwrap_err().code, "22P02");
+                let inner = delta(before, ios_stats(&mut s));
+                let n = if clause.is_empty() { 1700 } else { 310 };
+                assert_eq!(inner, [n, 3 * n, 3 * n, 3 * n], "{plan}");
+                got.push(fetched(&mut s) - outer);
+            }
+        }
+        assert_eq!(got, [1700, 310, 310, 1700, 310, 310]);
+    });
+}
+
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.
