@@ -37,12 +37,12 @@ pub static COMMANDS: &[Command] = &[
 ];
 
 static SCRIPT: &[Command] = &[
-    Command { since: "3.2.0", ..cmd!("debug", 3, NOSCRIPT, 0, 0, 0, script_debug, Scripting) },
-    Command { since: "2.6.0", ..cmd!("exists", -3, NOSCRIPT, 0, 0, 0, script_exists, Scripting) },
-    Command { since: "2.6.0", ..cmd!("flush", -2, NOSCRIPT, 0, 0, 0, script_flush, Scripting) },
+    Command { since: "3.2.0", ..cmd!("debug", -3, NOSCRIPT, 0, 0, 0, script_debug, Scripting) },
+    Command { since: "2.6.0", ..cmd!("exists", -3, NOSCRIPT | STALE, 0, 0, 0, script_exists, Scripting) },
+    Command { since: "2.6.0", ..cmd!("flush", -2, NOSCRIPT | STALE, 0, 0, 0, script_flush, Scripting) },
     Command { since: "5.0.0", ..cmd!("help", 2, LOADING | STALE, 0, 0, 0, script_help, Scripting) },
     Command { since: "2.6.0", ..cmd!("kill", 2, NOSCRIPT | ALLOW_BUSY, 0, 0, 0, script_kill, Scripting) },
-    Command { since: "2.6.0", ..cmd!("load", 3, NOSCRIPT | STALE, 0, 0, 0, script_load, Scripting) },
+    Command { since: "2.6.0", ..cmd!("load", 3, DENYOOM | NOSCRIPT | STALE, 0, 0, 0, script_load, Scripting) },
 ];
 
 static FUNCTION: &[Command] = &[
@@ -676,7 +676,7 @@ impl Run {
         };
         if cmd.has(NOSCRIPT) && !self.cx().eng.debug.disable_deny_scripts {
             let name = Engine::resolve_as(args, true).map(|(_, n)| n).unwrap_or_default();
-            return self.cx().eng.reject(name, Reply::error("ERR This Redis command is not allowed from script"));
+            return self.cx().eng.reject(name, Reply::error("ERR This Valkey command is not allowed from script"));
         }
         let read_only = self.read_only;
         let mut client = std::mem::replace(&mut self.client, Client::new(0));
@@ -700,8 +700,8 @@ impl Run {
     pub fn acl_check(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
         let cmd = match crate::engine::Engine::resolve_as(args, true) {
             Ok((c, _)) => c,
-            Err(Reply::Error(e)) if e.starts_with("ERR wrong number") => return Err("Wrong number of args for redis.acl_check_cmd()"),
-            Err(_) => return Err("Invalid command passed to redis.acl_check_cmd()"),
+            Err(Reply::Error(e)) if e.starts_with("ERR wrong number") => return Err("Wrong number of args for server.acl_check_cmd()"),
+            Err(_) => return Err("Invalid command passed to server.acl_check_cmd()"),
         };
         let user = self.cx().client.user.clone();
         Ok(user.check(cmd, args).is_ok())
@@ -722,13 +722,13 @@ impl Run {
 
 /// Command lookup for scripts, with their error messages.
 fn script_lookup(args: &[Bytes]) -> Result<&'static Command, &'static str> {
-    let unknown = "ERR Unknown Redis command called from script";
+    let unknown = "ERR Unknown command called from script";
     let mut cmd = lookup(&args[0]).ok_or(unknown)?;
     if !cmd.subs.is_empty() && args.len() > 1 {
         cmd = lookup_sub(cmd, &args[1]).ok_or(unknown)?;
     }
     if !cmd.check_arity(args.len()) {
-        return Err("ERR Wrong number of args calling Redis command from script");
+        return Err("ERR Wrong number of args calling command from script");
     }
     Ok(cmd)
 }
@@ -985,7 +985,7 @@ fn eval_script(cx: &mut Cx, args: &[Bytes], by_sha: bool, ro: bool) -> CmdResult
     let l = cx.eng.scripting.eval_vm().l;
     let fname = std::ffi::CString::new(format!("f_{sha}")).unwrap();
     unsafe {
-        lua_getglobal(l, c"__redis__err__handler".as_ptr());
+        lua_getglobal(l, c"__server__err__handler".as_ptr());
         lua_getfield(l, LUA_REGISTRYINDEX, fname.as_ptr());
         if lua_type(l, -1) == LUA_TNIL {
             lua_pop(l, 1);
@@ -1022,20 +1022,23 @@ fn eval_script(cx: &mut Cx, args: &[Bytes], by_sha: bool, ro: bool) -> CmdResult
 fn script_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(help(&[
         "SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "DEBUG (YES|SYNC|NO)",
-        "    Set the debug mode for subsequent scripts executed.",
+        "DEBUG (YES|SYNC|NO) [<engine_name>]",
+        "    Set the debug mode for subsequent scripts executed of the specified engine.",
+        "    Default engine name: 'lua'",
         "EXISTS <sha1> [<sha1> ...]",
         "    Return information about the existence of the scripts in the script cache.",
         "FLUSH [ASYNC|SYNC]",
         "    Flush the Lua scripts cache. Very dangerous on replicas.",
-        "    When called without the optional mode argument, the behavior is determined by the",
-        "    lazyfree-lazy-user-flush configuration directive. Valid modes are:",
+        "    When called without the optional mode argument, the behavior is determined",
+        "     by the lazyfree-lazy-user-flush configuration directive. Valid modes are:",
         "    * ASYNC: Asynchronously flush the scripts cache.",
         "    * SYNC: Synchronously flush the scripts cache.",
         "KILL",
         "    Kill the currently executing Lua script.",
         "LOAD <script>",
         "    Load a script into the scripts cache without executing it.",
+        "SHOW <sha1>",
+        "    Show a script from the scripts cache.",
         "HELP",
         "    Print this help.",
     ]))
@@ -1200,10 +1203,7 @@ fn function_delete(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 fn function_flush(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if args.len() > 3 {
-        return Err(Error::msg(format!(
-            "ERR unknown subcommand or wrong number of arguments for '{}'. Try FUNCTION HELP.",
-            String::from_utf8_lossy(&args[1])
-        )));
+        return Err(sub_syntax(args));
     }
     flush_mode(args, "ERR FUNCTION FLUSH only supports SYNC|ASYNC option")?;
     cx.eng.scripting.flush_functions();
@@ -1217,10 +1217,7 @@ fn function_dump(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 
 fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if args.len() > 4 {
-        return Err(Error::msg(format!(
-            "ERR unknown subcommand or wrong number of arguments for '{}'. Try FUNCTION HELP.",
-            String::from_utf8_lossy(&args[1])
-        )));
+        return Err(sub_syntax(args));
     }
     let policy = match args.get(3) {
         None => RestorePolicy::Append,
@@ -1229,7 +1226,7 @@ fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         Some(p) if eq(p, "flush") => RestorePolicy::Flush,
         Some(_) => return Err(Error::new("ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.")),
     };
-    let codes = crate::rdb::restore_functions(&args[2], cx.eng.debug.skip_checksum).map_err(|e| match e {
+    let codes = crate::rdb::restore_functions(&args[2], cx.cfg(), cx.eng.debug.skip_checksum).map_err(|e| match e {
         crate::rdb::FunctionsPayloadError::Footer => Error::new("ERR DUMP payload version or checksum are wrong"),
         crate::rdb::FunctionsPayloadError::Message(m) => Error::msg(format!("ERR {m}")),
     })?;
@@ -1328,8 +1325,8 @@ fn running_script(ctl: &ScriptCtl) -> Reply {
     }
 }
 
-const BUSY_EVAL: &str = "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
-const BUSY_FUNCTION: &str = "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+const BUSY_EVAL: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 
 /// The reply to a command from another connection while a script runs past
 /// `busy-reply-threshold` (`ctl.busy`): SCRIPT KILL, FUNCTION KILL and FUNCTION STATS work,

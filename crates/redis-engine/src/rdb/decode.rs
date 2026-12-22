@@ -17,17 +17,14 @@ use std::collections::HashSet;
 use std::io::{BufReader, Read};
 use std::mem::take;
 
-type R<T> = Result<T, RdbError>;
-
-/// Latest field expiry Redis accepts (`EB_EXPIRE_TIME_MAX`).
-const EB_EXPIRE_TIME_MAX: u64 = (1 << 48) - 1;
+pub(super) type R<T> = Result<T, RdbError>;
 
 #[inline]
-fn bad(what: &'static str) -> RdbError {
+pub(super) fn bad(what: &'static str) -> RdbError {
     RdbError::Corrupt(what)
 }
 
-fn set_of<T: std::hash::Hash + Eq>(n: usize) -> HashSet<T, RandomState> {
+pub(super) fn set_of<T: std::hash::Hash + Eq>(n: usize) -> HashSet<T, RandomState> {
     HashSet::with_capacity_and_hasher(n, RandomState::default())
 }
 
@@ -125,12 +122,11 @@ type Span = (usize, usize, Option<i64>);
 /// The decoder: a source, the configuration, and scratch buffers reused across values.
 pub(crate) struct Dec<'c, S: Src> {
     src: S,
-    cfg: &'c Config,
-    now: i64,
+    pub(super) cfg: &'c Config,
     pub ver: u16,
     z: Vec<u8>,
-    a: Vec<u8>,
-    b: Vec<u8>,
+    pub(super) a: Vec<u8>,
+    pub(super) b: Vec<u8>,
     arena: Vec<u8>,
     spans: Vec<Span>,
     scores: Vec<(usize, usize, f64)>,
@@ -139,11 +135,10 @@ pub(crate) struct Dec<'c, S: Src> {
 }
 
 impl<'c, S: Src> Dec<'c, S> {
-    pub fn new(src: S, cfg: &'c Config, now: i64, ver: u16) -> Self {
+    pub fn new(src: S, cfg: &'c Config, ver: u16) -> Self {
         Dec {
             src,
             cfg,
-            now,
             ver,
             z: Vec::new(),
             a: Vec::new(),
@@ -226,14 +221,14 @@ impl<'c, S: Src> Dec<'c, S> {
 
     /// A raw 128-bit big-endian stream ID.
     #[inline]
-    fn id(&mut self) -> R<StreamId> {
+    pub(super) fn id(&mut self) -> R<StreamId> {
         let mut x = [0u8; 16];
         self.src.fill(&mut x)?;
         Ok(StreamId::from_be_bytes(x))
     }
 
     #[inline]
-    fn id_pair(&mut self) -> R<StreamId> {
+    pub(super) fn id_pair(&mut self) -> R<StreamId> {
         Ok(StreamId { ms: self.len()?, seq: self.len()? })
     }
 
@@ -313,29 +308,11 @@ impl<'c, S: Src> Dec<'c, S> {
             ty::SET_LISTPACK => Value::Set(Box::new(self.set_listpack()?)),
             ty::ZSET | ty::ZSET_2 => Value::ZSet(Box::new(self.zset(t)?)),
             ty::ZSET_ZIPLIST | ty::ZSET_LISTPACK => Value::ZSet(Box::new(self.zset_packed(t)?)),
-            ty::HASH
-            | ty::HASH_METADATA
-            | ty::HASH_METADATA_PRE_GA
-            | ty::HASH_ZIPMAP
-            | ty::HASH_ZIPLIST
-            | ty::HASH_LISTPACK
-            | ty::HASH_LISTPACK_EX
-            | ty::HASH_LISTPACK_EX_PRE_GA => {
-                let mut h = match t {
-                    ty::HASH | ty::HASH_METADATA | ty::HASH_METADATA_PRE_GA => self.hash(t)?,
-                    ty::HASH_ZIPMAP => self.hash_zipmap()?,
-                    ty::HASH_ZIPLIST | ty::HASH_LISTPACK => self.hash_packed(t)?,
-                    _ => self.hash_listpack_ex(t)?,
-                };
-                // Register the next field expiry, as the loader adds the key to `subexpires`.
-                h.set_subexpiry(h.min_expire());
-                Value::Hash(Box::new(h))
-            }
-            ty::STREAM_LISTPACKS
-            | ty::STREAM_LISTPACKS_2
-            | ty::STREAM_LISTPACKS_3
-            | ty::STREAM_LISTPACKS_4
-            | ty::STREAM_LISTPACKS_5 => Value::Stream(Box::new(self.stream(t)?)),
+            ty::HASH | ty::HASH_2 => Value::Hash(Box::new(self.hash(t)?)),
+            ty::HASH_ZIPMAP => Value::Hash(Box::new(self.hash_zipmap()?)),
+            ty::HASH_ZIPLIST | ty::HASH_LISTPACK => Value::Hash(Box::new(self.hash_packed(t)?)),
+            ty::STREAM_LISTPACKS | ty::STREAM_LISTPACKS_2 | ty::STREAM_LISTPACKS_3 => Value::Stream(Box::new(self.stream(t)?)),
+            ty::PATH_HASH => return Err(RdbError::Unsupported("path hashes")),
             ty::MODULE_PRE_GA | ty::MODULE_2 => return Err(RdbError::Unsupported("module values")),
             _ => return Err(bad("unknown object type")),
         })
@@ -534,11 +511,26 @@ impl<'c, S: Src> Dec<'c, S> {
         z
     }
 
-    /// RDB_TYPE_HASH and HASH_METADATA(_PRE_GA): field/value pairs (with TTLs), listpack while
-    /// small, converting like `hashTypeTryConversion`.
+    /// RDB_TYPE_HASH and HASH_2: field/value pairs (with expiries), a listpack while small.
     fn hash(&mut self, t: u8) -> R<Hash> {
-        let min = if t == ty::HASH_METADATA { self.ms()? as u64 } else { 0 };
         let n = self.len()?;
+        self.hash_fields(n, |d, a, b| {
+            d.string(a)?;
+            d.string(b)?;
+            if t == ty::HASH {
+                return Ok(0);
+            }
+            match d.ms()? {
+                -1 => Ok(0),
+                at if at < 0 => Err(bad("invalid hash field expiry")),
+                // An expiry of 0 is long past, and no less so a millisecond later.
+                at => Ok(at.max(1)),
+            }
+        })
+    }
+
+    /// A hash of `n` fields, each read by `next` into (field, value), returning its expiry.
+    pub(super) fn hash_fields(&mut self, n: u64, mut next: impl FnMut(&mut Self, &mut Vec<u8>, &mut Vec<u8>) -> R<i64>) -> R<Hash> {
         if n == 0 {
             return Err(RdbError::EmptyKey);
         }
@@ -546,30 +538,12 @@ impl<'c, S: Src> Dec<'c, S> {
         let mut h = Hash::new();
         if n > lim.entries as u64 {
             h.prepare(lim.entries.saturating_add(1), std::iter::empty(), lim);
-        } else if t != ty::HASH {
-            h.enable_ttl();
         }
         let (mut a, mut b) = (take(&mut self.a), take(&mut self.b));
         for _ in 0..n {
-            let at = match t {
-                ty::HASH => 0,
-                ty::HASH_METADATA => match self.len()? {
-                    0 => 0,
-                    rel => rel.wrapping_add(min).wrapping_sub(1),
-                },
-                _ => self.len()?,
-            };
-            if at > EB_EXPIRE_TIME_MAX {
-                return Err(bad("invalid hash field expiry"));
-            }
-            self.string(&mut a)?;
-            self.string(&mut b)?;
-            h.prepare(1, [a.len(), b.len()], lim);
-            if !h.set(&a, &b, false, lim) {
+            let at = next(self, &mut a, &mut b)?;
+            if !h.set(&a, &b, at, lim) {
                 return Err(bad("duplicate hash fields"));
-            }
-            if at != 0 {
-                h.set_expire(&a, at as i64);
             }
         }
         (self.a, self.b) = (a, b);
@@ -582,14 +556,14 @@ impl<'c, S: Src> Dec<'c, S> {
         self.string(&mut a)?;
         let zm = Zipmap::parse(&a).ok_or(bad("zipmap integrity check failed"))?;
         let mut seen = set_of(zm.len());
-        let mut h = Hash::new_pack(false);
+        let mut h = Hash::new();
         let mut maxlen = 0;
         for (f, v) in zm.iter() {
             if !seen.insert(Item::Str(f).norm()) {
                 return Err(bad("hash zipmap with duplicate fields"));
             }
             maxlen = maxlen.max(f.len()).max(v.len());
-            h.load_pack_entry(f, v, 0);
+            h.load_pack_entry(f, v);
         }
         drop(seen);
         self.a = a;
@@ -606,34 +580,16 @@ impl<'c, S: Src> Dec<'c, S> {
         } else {
             Ziplist::parse(&a).ok_or(bad("hash ziplist integrity check failed"))?.iter().collect()
         };
-        let h = hash_from_items(&items, 2, hash::Limits::of(self.cfg));
+        let h = hash_from_items(&items, hash::Limits::of(self.cfg));
         drop(items);
         self.a = a;
         h
     }
 
-    /// RDB_TYPE_HASH_LISTPACK_EX(_PRE_GA): (field, value, expiry) triples, expiring fields
-    /// first in expiry order.
-    fn hash_listpack_ex(&mut self, t: u8) -> R<Hash> {
-        if t == ty::HASH_LISTPACK_EX {
-            self.ms()?;
-        }
-        let mut a = take(&mut self.a);
-        self.string(&mut a)?;
-        let items: Vec<Item> =
-            Listpack::parse(&a).ok_or(bad("hash listpack integrity check failed"))?.iter().collect();
-        let h = hash_from_items(&items, 3, hash::Limits::of(self.cfg));
-        drop(items);
-        self.a = a;
-        h
-    }
-
-    /// The stream types: listpack nodes, metadata, consumer groups (PELs, consumers, the NACK
-    /// zone) and IDMP state, each layout version adding fields.
-    fn stream(&mut self, t: u8) -> R<Stream> {
+    /// The stream types: listpack nodes, metadata and consumer groups (PELs, consumers), each
+    /// layout version adding fields.
+    pub(super) fn stream(&mut self, t: u8) -> R<Stream> {
         let mut s = Stream::new();
-        s.idmp_duration = self.cfg.stream_idmp_duration;
-        s.idmp_maxsize = self.cfg.stream_idmp_maxsize;
         let (mut a, mut b) = (take(&mut self.a), take(&mut self.b));
         let mut arena = take(&mut self.arena);
         let mut spans = take(&mut self.spans);
@@ -791,6 +747,7 @@ impl<'c, S: Src> Dec<'c, S> {
             if s.groups.get(a).is_some() {
                 return Err(bad("duplicate consumer group"));
             }
+            let mut unowned = 0;
             let mut g = Group::new(last_id, entries_read);
             for _ in 0..self.len()? {
                 let id = self.id()?;
@@ -800,6 +757,7 @@ impl<'c, S: Src> Dec<'c, S> {
                     return Err(bad("duplicate global PEL entry"));
                 }
                 g.load_nack(id, None, time, count);
+                unowned += 1;
             }
             for _ in 0..self.len()? {
                 self.string(b)?;
@@ -817,56 +775,20 @@ impl<'c, S: Src> Dec<'c, S> {
                     match g.nack(id) {
                         None => return Err(bad("consumer PEL entry not found in group PEL")),
                         Some(n) if n.consumer.is_some() => return Err(bad("PEL entry owned by two consumers")),
-                        Some(_) => g.assign(id, b),
+                        Some(_) => {
+                            g.assign(id, b);
+                            unowned -= 1;
+                        }
                     }
                 }
             }
-            if t >= ty::STREAM_LISTPACKS_5 {
-                for _ in 0..self.len()? {
-                    let id = self.id()?;
-                    match g.nack(id) {
-                        None => return Err(bad("NACK zone entry not found in group PEL")),
-                        Some(n) if n.consumer.is_some() => return Err(bad("NACK zone entry has a consumer")),
-                        Some(_) => g.release(id),
-                    }
-                }
+            if t == super::legacy::STREAM_5 {
+                unowned -= self.old_unowned(&mut g)?;
+            }
+            if unowned != 0 {
+                return Err(bad("stream PEL entry without a consumer"));
             }
             s.groups.insert(a, g);
-        }
-
-        if t >= ty::STREAM_LISTPACKS_4 {
-            let duration = self.len()?;
-            if !(1..=86400).contains(&duration) {
-                return Err(bad("stream IDMP duration out of range"));
-            }
-            let maxsize = self.len()?;
-            if !(1..=10000).contains(&maxsize) {
-                return Err(bad("stream IDMP max entries out of range"));
-            }
-            s.idmp_duration = duration;
-            s.idmp_maxsize = maxsize;
-            let cutoff = self.now as i128 - duration as i128 * 1000;
-            let mut pids = set_of::<Str>(0);
-            for _ in 0..self.len()? {
-                self.string(a)?;
-                let count = self.len()?;
-                if count == 0 {
-                    continue;
-                }
-                if !pids.insert(Str::from_slice(a)) {
-                    return Err(bad("duplicate IDMP producer"));
-                }
-                for _ in 0..count {
-                    self.string(b)?;
-                    let id = self.id_pair()?;
-                    // Expired entries and duplicates are dropped, as Redis does.
-                    if id.ms as i128 > cutoff && s.idmp.lookup(a, b).is_none() {
-                        s.idmp.insert(a, b, id, u64::MAX);
-                    }
-                }
-            }
-            s.iids_added = self.len()?;
-            s.iids_duplicates = self.len()?;
         }
         Ok(())
     }
@@ -910,41 +832,23 @@ fn build_zset(arena: &[u8], scores: &mut [(usize, usize, f64)], listpack: bool) 
     Ok(ZSet::from_sorted(scores.iter().map(|x| (m(x), x.2)), lim))
 }
 
-/// A hash from listpack/ziplist items in tuples of `width` (2: field, value; 3: plus expiry),
-/// kept packed unless it has more entries than `hash-max-listpack-entries`.
-fn hash_from_items(items: &[Item], width: usize, lim: hash::Limits) -> R<Hash> {
-    if !items.len().is_multiple_of(width) {
+/// A hash from listpack/ziplist items (field, value), kept packed unless it has more entries than
+/// `hash-max-listpack-entries`.
+fn hash_from_items(items: &[Item], lim: hash::Limits) -> R<Hash> {
+    if !items.len().is_multiple_of(2) {
         return Err(bad("hash listpack with a partial entry"));
     }
     if items.is_empty() {
         return Err(RdbError::EmptyKey);
     }
-    let mut h = Hash::new_pack(width == 3);
-    let mut seen = set_of(items.len() / width);
+    let mut h = Hash::new();
+    let mut seen = set_of(items.len() / 2);
     let (mut fb, mut vb) = (itoa::Buffer::new(), itoa::Buffer::new());
-    let (mut last, mut untimed) = (0i64, false);
-    for t in items.chunks_exact(width) {
-        let at = if width == 3 {
-            let at = match t[2].norm() {
-                Item::Int(x) if (0..=EB_EXPIRE_TIME_MAX as i64).contains(&x) => x,
-                _ => return Err(bad("invalid hash field expiry")),
-            };
-            // Fields with a TTL come first, in expiry order; then those without.
-            if at == 0 {
-                untimed = true;
-            } else if untimed || at < last {
-                return Err(bad("hash listpack expiries out of order"));
-            } else {
-                last = at;
-            }
-            at
-        } else {
-            0
-        };
+    for t in items.chunks_exact(2) {
         if !seen.insert(t[0].norm()) {
             return Err(bad("duplicate hash fields"));
         }
-        h.load_pack_entry(t[0].bytes(&mut fb), t[1].bytes(&mut vb), at);
+        h.load_pack_entry(t[0].bytes(&mut fb), t[1].bytes(&mut vb));
     }
     h.prepare(h.len(), std::iter::empty(), lim);
     Ok(h)

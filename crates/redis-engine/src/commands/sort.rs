@@ -81,7 +81,7 @@ fn lookup_by_pattern(cx: &mut Cx, pattern: &[u8], elem: &[u8]) -> Option<Vec<u8>
     match (cx.get(&key)?, field) {
         (ValueRef::Str(s), None) => Some(s.to_vec()),
         // `hashTypeGetValueObject(HFE_LAZY_EXPIRE)`: an expired field is deleted.
-        (ValueRef::Hash(_), Some(f)) => super::hashes::lazy_get(cx, &key, &pattern[f + 2..]).map(|v| v.to_vec()),
+        (ValueRef::Hash(_), Some(f)) => super::hashes::field_value(cx, &key, &pattern[f + 2..]),
         _ => None,
     }
 }

@@ -25,14 +25,6 @@ static SUBCOMMANDS: &[Command] = &[
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, acl_help, Server),
 ];
 
-/// `addReplySubcommandSyntaxError`: the subcommand exists but got the wrong arguments.
-fn sub_syntax(args: &[Bytes]) -> Error {
-    Error::msg(format!(
-        "ERR unknown subcommand or wrong number of arguments for '{}'. Try ACL HELP.",
-        String::from_utf8_lossy(&args[1]).chars().take(128).collect::<String>()
-    ))
-}
-
 /// The error text as one line (`addReplyErrorSdsSafe`).
 fn safe_err(s: String) -> Error {
     Error::msg(format!("ERR {}", s.replace(['\r', '\n'], " ")))
@@ -102,7 +94,7 @@ pub fn acl_whoami(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 
 pub fn acl_no_file(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Err(Error::new(
-        "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.",
+        "ERR This instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the configuration.",
     ))
 }
 
@@ -190,6 +182,8 @@ pub fn acl_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "    when no category is specified.",
         "DELUSER <username> [<username> ...]",
         "    Delete a list of users.",
+        "DIGEST",
+        "    Return a fingerprint of the rules currently in effect.",
         "DRYRUN <username> <command> [<arg> ...]",
         "    Returns whether the user can execute the given command without executing the command.",
         "GETUSER <username>",
@@ -197,6 +191,14 @@ pub fn acl_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "GENPASS [<bits>]",
         "    Generate a secure 256-bit user password. The optional `bits` argument can",
         "    be used to specify a different size.",
+        "SETROLE <rolename> <rule> [<rule> ...]",
+        "    Create or modify a role with the specified rules.",
+        "DELROLE <rolename> [<rolename> ...]",
+        "    Delete one or more roles (each must not be assigned to any user).",
+        "GETROLE <rolename>",
+        "    Get the role's details.",
+        "ROLES",
+        "    List all the registered role names.",
         "LIST",
         "    Show users details in config file format.",
         "LOAD",
@@ -205,8 +207,8 @@ pub fn acl_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "    Show the ACL log entries.",
         "SAVE",
         "    Save the current config to the ACL file.",
-        "SETUSER <username> <attribute> [<attribute> ...]",
-        "    Create or modify a user with the specified attributes.",
+        "SETUSER <username> <rule> [<rule> ...]",
+        "    Create or modify a user with the specified rules.",
         "USERS",
         "    List all the registered usernames.",
         "WHOAMI",

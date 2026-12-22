@@ -1,9 +1,9 @@
-//! INFO: every section and field of Redis 8.10's `genRedisInfoString`, in its order. What only
+//! INFO: every section and field of Valkey 9.2's `genValkeyInfoString`, in its order. What only
 //! the server around the engine knows (connections, network, replication) comes from [`Host`].
 
 use super::*;
 use super::persist::ChildKind;
-use super::server::REDIS_VERSION;
+use super::server::{REDIS_VERSION, VALKEY_VERSION};
 use crate::engine::Engine;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -346,8 +346,7 @@ impl Engine {
 
 // ---- section selection ----
 
-const DEFAULT: &[&str] =
-    &["server", "clients", "memory", "persistence", "stats", "replication", "threads", "cpu", "hotkeys", "module_list", "errorstats", "cluster", "keyspace", "keysizes"];
+const DEFAULT: &[&str] = &["server", "clients", "memory", "persistence", "stats", "replication", "cpu", "module_list", "errorstats", "cluster", "keyspace"];
 
 struct Want {
     names: BTreeSet<String>,
@@ -521,12 +520,6 @@ pub fn system_memory() -> u64 {
     }
 }
 
-const SIZE_LABELS: [&str; 63] = [
-    "0", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K", "32K", "64K", "128K", "256K", "512K", "1M", "2M",
-    "4M", "8M", "16M", "32M", "64M", "128M", "256M", "512M", "1G", "2G", "4G", "8G", "16G", "32G", "64G", "128G", "256G", "512G", "1T", "2T", "4T",
-    "8T", "16T", "32T", "64T", "128T", "256T", "512T", "1P", "2P", "4P", "8P", "16P", "32P", "64P", "128P", "256P", "512P", "1E", "2E",
-];
-
 // ---- the command ----
 
 /// INFO [section [section …]]
@@ -563,10 +556,11 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let bind = crate::config::find("bind").map_or_else(|| "* -::*".to_string(), |p| p.get(&eng.cfg));
         let _ = write!(
             s,
-            "redis_version:{REDIS_VERSION}\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:{:016x}\r\nredis_mode:standalone\r\nos:{}\r\narch_bits:{}\r\n\
-             monotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:{}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\n\
-             tcp_port:{port}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nhz:{}\r\nconfigured_hz:{}\r\nlru_clock:{}\r\nexecutable:{}\r\nconfig_file:\r\nio_threads_active:0\r\n",
-            REDIS_VERSION.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)),
+            "redis_version:{REDIS_VERSION}\r\nserver_name:valkey\r\nvalkey_version:{VALKEY_VERSION}\r\nvalkey_release_stage:ga\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:{:016x}\r\n{}_mode:standalone\r\nos:{}\r\narch_bits:{}\r\n\
+             monotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:{}\r\ngcc_version:0.0.0\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\n\
+             tcp_port:{port}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nhz:{}\r\nconfigured_hz:{}\r\nclients_hz:{}\r\nlru_clock:{}\r\nexecutable:{}\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:{}\r\n",
+            VALKEY_VERSION.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)),
+            if crate::config::extended_redis(&eng.cfg) { "redis" } else { "server" },
             uname(),
             usize::BITS,
             if cfg!(target_os = "linux") { "epoll" } else if cfg!(any(target_os = "macos", target_os = "freebsd")) { "kqueue" } else { "select" },
@@ -576,8 +570,10 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             uptime / 86400,
             eng.cfg.hz,
             eng.cfg.hz,
+            eng.cfg.hz,
             Engine::lru_clock(now),
             std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+            crate::config::find("availability-zone").map(|p| p.get(&eng.cfg)).unwrap_or_default(),
         );
         s.push_str("listener0:name=tcp");
         for b in bind.split_whitespace() {
@@ -586,27 +582,31 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(s, ",port={port}\r\n");
     }
 
+    if want.has("tls") {
+        begin(&mut s, "# TLS");
+        for cert in ["server_cert", "server_alt_cert", "client_cert", "ca_cert"] {
+            let _ = write!(s, "tls_{cert}_serial:none\r\ntls_{cert}_expires_in_seconds:0\r\n");
+        }
+    }
+
     if want.has("clients") {
         begin(&mut s, "# Clients");
         let cl = &eng.clients;
-        let (mut max_in, mut max_out, mut postponed, mut pubsub, mut active) = (0u64, 0u64, 0usize, 0usize, 0usize);
-        let window = (now / 128) * 128 - 3 * 128;
+        let (mut max_in, mut max_out, mut postponed, mut pubsub) = (0u64, 0u64, 0usize, 0usize);
         for e in cl.by_id.values() {
             max_in = max_in.max(e.stats.qbuf.load(Ordering::Relaxed));
             max_out = max_out.max(e.stats.obuf.load(Ordering::Relaxed));
             postponed += e.stats.postponed.load(Ordering::Relaxed) as usize;
             pubsub += (e.view.sub + e.view.psub + e.view.ssub > 0) as usize;
-            let last = e.stats.last_cmd_ms.load(Ordering::Relaxed);
-            active += (last > 0 && (last / 128) * 128 >= window) as usize;
         }
         let b = &eng.blocking;
-        let in_timeout = b.waiters.values().filter(|w| w.deadline > 0 || w.wake_at > 0).count();
+        let in_timeout = b.waiters.values().filter(|w| w.deadline > 0).count();
         let on_nokey = b.by_key.values().filter(|q| q.iter().any(|id| b.waiters.get(id).is_some_and(|w| w.unblock_on_nokey))).count();
         let _ = write!(
             s,
-            "connected_clients:{}\r\ncluster_connections:0\r\nmaxclients:{}\r\nclient_recent_max_input_buffer:{max_in}\r\nclient_recent_max_output_buffer:{max_out}\r\n\
-             blocked_clients:{}\r\ntracking_clients:{}\r\npubsub_clients:{pubsub}\r\nwatching_clients:{}\r\nclients_in_timeout_table:{in_timeout}\r\nactive_clients:{active}\r\n\
-             total_watched_keys:{}\r\ntotal_blocking_keys:{}\r\ntotal_blocking_keys_on_nokey:{on_nokey}\r\n",
+            "connected_clients:{}\r\nconnected_priority_clients:0\r\ncluster_connections:0\r\nmaxclients:{}\r\nclient_recent_max_input_buffer:{max_in}\r\nclient_recent_max_output_buffer:{max_out}\r\n\
+             blocked_clients:{}\r\ntracking_clients:{}\r\npubsub_clients:{pubsub}\r\nwatching_clients:{}\r\nclients_in_timeout_table:{in_timeout}\r\n\
+             total_watched_keys:{}\r\ntotal_blocking_keys:{}\r\ntotal_blocking_keys_on_nokey:{on_nokey}\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n",
             cl.by_id.len(),
             eng.cfg.maxclients,
             b.waiters.len() + postponed,
@@ -629,21 +629,20 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(
             s,
             "used_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\nused_memory_rss_human:{}\r\nused_memory_peak:{peak}\r\nused_memory_peak_human:{}\r\n\
-             used_memory_peak_time:{}\r\nused_memory_peak_perc:{:.2}%\r\nused_memory_overhead:{overhead}\r\nused_memory_startup:{startup}\r\nused_memory_dataset:{dataset}\r\n\
+             used_memory_peak_perc:{:.2}%\r\nused_memory_overhead:{overhead}\r\nused_memory_startup:{startup}\r\nused_memory_dataset:{dataset}\r\n\
              used_memory_dataset_perc:{:.2}%\r\nallocator_allocated:{used}\r\nallocator_active:{used}\r\nallocator_resident:{rss}\r\nallocator_muzzy:0\r\n\
              total_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
              used_memory_scripts_eval:{scripts_eval}\r\nnumber_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\nused_memory_vm_functions:{vm_functions}\r\n\
              used_memory_vm_total:{}\r\nused_memory_vm_total_human:{}\r\nused_memory_functions:{functions}\r\nused_memory_scripts:{}\r\n\
              used_memory_scripts_human:{}\r\nmaxmemory:{}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:1.00\r\nallocator_frag_bytes:0\r\n\
              allocator_rss_ratio:{:.2}\r\nallocator_rss_bytes:{}\r\nrss_overhead_ratio:1.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:{:.2}\r\nmem_fragmentation_bytes:{}\r\n\
-             mem_not_counted_for_evict:0\r\nmem_replication_backlog:{}\r\nmem_total_replication_buffers:0\r\nmem_replica_full_sync_buffer:0\r\nmem_clients_slaves:0\r\n\
-             mem_clients_normal:{clients_mem}\r\nmem_clients_normal_shared:0\r\nmem_clients_normal_unshared:{clients_mem}\r\nmem_cluster_slot_migration_output_buffer:0\r\n\
-             mem_cluster_slot_migration_input_buffer:0\r\nmem_cluster_slot_migration_input_buffer_peak:0\r\nmem_cluster_links:0\r\nmem_aof_buffer:0\r\nmem_allocator:libc\r\n\
+             mem_not_counted_for_evict:0\r\nmem_replication_backlog:{}\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\n\
+             mem_clients_normal:{clients_mem}\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\n\
+             mem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:libc\r\n\
              mem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n",
             human(used),
             human(rss),
             human(peak),
-            eng.peak_time,
             pct(used, peak),
             pct(dataset, net),
             human(total),
@@ -673,14 +672,17 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(
             s,
             "loading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\n\
-             current_save_keys_total:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:ok\r\n\
-             rdb_last_bgsave_time_sec:{}\r\nrdb_current_bgsave_time_sec:{}\r\nrdb_saves:{}\r\nrdb_saves_consecutive_failures:0\r\nrdb_last_cow_size:0\r\n\
+             current_save_keys_total:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\nrdb_current_bgsave_type:{}\r\nrdb_last_bgsave_type:{}\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:ok\r\n\
+             rdb_last_bgsave_time_sec:{}\r\nrdb_current_bgsave_time_sec:{}\r\nrdb_saves:{}\r\nrdb_last_cow_size:0\r\n\
              rdb_last_load_keys_expired:{}\r\nrdb_last_load_keys_loaded:{}\r\naof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:{}\r\n\
              aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:{}\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:{}\r\naof_rewrites_consecutive_failures:0\r\n\
-             aof_last_write_status:ok\r\naof_last_cow_size:0\r\nbackup_in_progress:{}\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\n",
+             aof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\n\
+             slot_migration_fork_in_progress:0\r\nforkless_estimated_seconds_remaining:-1\r\n",
             p.child.as_ref().map_or(0, |c| c.keys),
             eng.dirty(),
             p.in_progress(ChildKind::Rdb) as i32,
+            if p.in_progress(ChildKind::Rdb) { "fork" } else { "none" },
+            if p.rdb_last_time >= 0 { "fork" } else { "none" },
             eng.lastsave,
             p.rdb_last_time,
             p.current_time(ChildKind::Rdb, now_s),
@@ -693,7 +695,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             p.aof_last_time,
             p.current_time(ChildKind::Aof, now_s),
             p.aof_rewrites,
-            p.backup.in_progress() as i32,
         );
         if eng.cfg.appendonly || eng.host.as_ref().is_some_and(|h| h.aof_enabled()) {
             let size = eng.host.as_ref().map_or(0, |h| h.replication().offset);
@@ -703,11 +704,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
                 p.aof_rewrite_scheduled as i32,
             );
         }
-    }
-
-    if want.has("threads") {
-        begin(&mut s, "# Threads");
-        let _ = write!(s, "io_thread_0:clients={},reads={},writes={}\r\n", eng.clients.by_id.len(), counters.reads, counters.writes);
     }
 
     if want.has("stats") {
@@ -721,20 +717,20 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(
             s,
             "total_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
-             total_net_repl_input_bytes:{}\r\ntotal_net_repl_output_bytes:{}\r\ninstantaneous_input_kbps:{:.2}\r\ninstantaneous_output_kbps:{:.2}\r\n\
-             instantaneous_input_repl_kbps:{:.2}\r\ninstantaneous_output_repl_kbps:{:.2}\r\nrejected_connections:{}\r\nsync_full:{}\r\nsync_partial_ok:{}\r\nsync_partial_err:{}\r\n\
-             expired_subkeys:{}\r\nexpired_subkeys_active:{}\r\nexpired_keys:{}\r\nexpired_keys_active:{}\r\nexpired_stale_perc:{:.2}\r\nexpired_time_cap_reached_count:{}\r\n\
+             total_net_repl_input_bytes:{}\r\ntotal_net_repl_output_bytes:{}\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:{:.2}\r\ninstantaneous_output_kbps:{:.2}\r\n\
+             instantaneous_input_repl_kbps:{:.2}\r\ninstantaneous_output_repl_kbps:{:.2}\r\nrejected_connections:{}\r\nrejected_priority_connections:0\r\nsync_full:{}\r\nsync_partial_ok:{}\r\nsync_partial_err:{}\r\n\
+             expired_keys:{}\r\nexpired_fields:{}\r\nexpired_stale_perc:{:.2}\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:{}\r\n\
              expire_cycle_cpu_milliseconds:{}\r\nevicted_keys:{}\r\nevicted_clients:{}\r\nevicted_scripts:{}\r\ntotal_eviction_exceeded_time:{}\r\ncurrent_eviction_exceeded_time:0\r\n\
              keyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\npubsubshard_channels:{}\r\nlatest_fork_usec:{}\r\ntotal_forks:{}\r\n\
              migrate_cached_sockets:{}\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\n\
              total_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:{}\r\ntracking_total_items:{}\r\ntracking_total_prefixes:{}\r\n\
              unexpected_error_replies:{}\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
-             io_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\n\
+             io_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\n\
+             io_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\n\
              client_query_buffer_limit_disconnections:{qbuf_disconnections}\r\nclient_output_buffer_limit_disconnections:{obuf_disconnections}\r\nreply_buffer_shrinks:{}\r\nreply_buffer_expands:{}\r\n\
              eventloop_cycles:{}\r\neventloop_duration_sum:{}\r\neventloop_duration_cmd_sum:{}\r\ninstantaneous_eventloop_cycles_per_sec:{}\r\ninstantaneous_eventloop_duration_usec:{}\r\n\
-             eventloop_cycles_with_clients_processing:{}\r\ntotal_client_processing_events:{}\r\navg_pipeline_length_sum:{}\r\navg_pipeline_length_cnt:{}\r\navg_pipeline_length:{:.2}\r\n\
-             slowlog_commands_count:{}\r\nslowlog_commands_time_ms_max:{:.2}\r\nslowlog_commands_time_ms_sum:{:.2}\r\n\
-             acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\n",
+             eventloop_priority_cycles:0\r\neventloop_priority_duration_sum:0\r\neventloop_priority_duration_cmd_sum:0\r\n\
+             acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n",
             counters.connections,
             st.commands,
             m.command.get(),
@@ -750,10 +746,8 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             counters.sync_full,
             counters.sync_partial_ok,
             counters.sync_partial_err,
-            st.expired_subkeys,
-            st.expired_subkeys_active,
             st.expired_keys,
-            st.expired_keys_active,
+            st.expired_fields,
             st.expired_stale_perc * 100.0,
             st.expired_time_cap_reached,
             st.expire_cycle_us / 1000,
@@ -783,14 +777,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             m.cmd_us,
             m.el_cycle.get(),
             m.el_duration.get(),
-            m.cycles_with_clients,
-            counters.processing_events,
-            counters.pipeline_sum,
-            counters.pipeline_cnt,
-            if counters.pipeline_cnt > 0 { counters.pipeline_sum as f64 / counters.pipeline_cnt as f64 } else { 0.0 },
-            st.slowlog_count,
-            st.slowlog_us_max as f64 / 1000.0,
-            st.slowlog_us_sum as f64 / 1000.0,
             acl[0],
             acl[1],
             acl[2],
@@ -807,8 +793,8 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             let unix = now / 1000;
             let _ = write!(
                 s,
-                "master_host:{}\r\nmaster_port:{}\r\nmaster_link_status:{}\r\nmaster_last_io_seconds_ago:{}\r\nmaster_sync_in_progress:{}\r\nslave_read_repl_offset:{}\r\n\
-                 slave_repl_offset:{}\r\nreplica_full_sync_buffer_size:0\r\nreplica_full_sync_buffer_peak:0\r\nmaster_current_sync_attempts:0\r\nmaster_total_sync_attempts:1\r\n",
+                "master_host:{}\r\nmaster_port:{}\r\nmaster_link_status:{}\r\nmaster_last_io_seconds_ago:{}\r\nlast_successful_sync_duration_ms:0\r\nmaster_sync_in_progress:{}\r\nslave_read_repl_offset:{}\r\n\
+                 slave_repl_offset:{}\r\nreplicas_repl_buffer_size:0\r\nreplicas_repl_buffer_peak:0\r\n",
                 m.host,
                 m.port,
                 if m.link_up { "up" } else { "down" },
@@ -817,17 +803,14 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
                 m.offset,
                 m.offset,
             );
-            if m.link_up {
-                let _ = write!(s, "master_link_up_since_seconds:{}\r\nmaster_client_io_thread:0\r\n", if m.up_since > 0 { unix - m.up_since } else { -1 });
-            } else {
+            if !m.link_up {
                 let _ = write!(s, "master_link_down_since_seconds:{}\r\n", if m.down_since > 0 { unix - m.down_since } else { -1 });
             }
-            let down = if !m.link_up && m.down_since > 0 { unix - m.down_since } else { 0 };
-            let _ = write!(s, "total_disconnect_time_sec:{down}\r\nslave_priority:100\r\nslave_read_only:1\r\nreplica_announced:1\r\n");
+            s.push_str("slave_priority:100\r\nslave_read_only:1\r\nreplica_announced:1\r\n");
         }
         let _ = write!(s, "connected_slaves:{}\r\n", r.replicas.len());
         for (i, rep) in r.replicas.iter().enumerate() {
-            let _ = write!(s, "slave{i}:ip={},port={},state=online,offset={},lag={},io-thread=0\r\n", rep.ip, rep.port, rep.offset, rep.lag);
+            let _ = write!(s, "slave{i}:ip={},port={},state=online,offset={},lag={},type=replica\r\n", rep.ip, rep.port, rep.offset, rep.lag);
         }
         let replid = if r.replid.is_empty() { run_id().to_string() } else { r.replid.clone() };
         let (active, size, first, hist) = match r.backlog {
@@ -836,7 +819,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         };
         let _ = write!(
             s,
-            "master_failover_state:{}\r\nmaster_replid:{replid}\r\nmaster_replid2:{}\r\nmaster_repl_offset:{}\r\n\
+            "replicas_waiting_psync:0\r\nmaster_failover_state:{}\r\nmaster_replid:{replid}\r\nmaster_replid2:{}\r\nmaster_repl_offset:{}\r\n\
              second_repl_offset:{}\r\nrepl_backlog_active:{active}\r\nrepl_backlog_size:{size}\r\nrepl_backlog_first_byte_offset:{first}\r\nrepl_backlog_histlen:{hist}\r\n",
             if r.failover_state.is_empty() { "no-failover" } else { r.failover_state },
             r.replid2.as_ref().map_or("0000000000000000000000000000000000000000", |(id, _)| id.as_str()),
@@ -856,6 +839,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         #[cfg(not(target_os = "linux"))]
         let (tsys, tuser) = (sys, user);
         let _ = write!(s, "used_cpu_sys_main_thread:{tsys}\r\nused_cpu_user_main_thread:{tuser}\r\n");
+        let _ = write!(s, "used_active_time_main_thread:{:.6}\r\n", eng.metrics.duration_us as f64 / 1e6);
     }
 
     if want.has("module_list") || want.names.contains("modules") {
@@ -881,15 +865,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             }
             let per = if v.calls > 0 { v.usec as f64 / v.calls as f64 } else { 0.0 };
             let _ = write!(s, "cmdstat_{k}:calls={},usec={},usec_per_call={per:.2},rejected_calls={},failed_calls={}", v.calls, v.usec, v.rejected, v.failed);
-            if v.slowlog_count > 0 {
-                let _ = write!(
-                    s,
-                    ",slowlog_count={},slowlog_time_ms_sum={:.2},slowlog_time_ms_max={:.2}",
-                    v.slowlog_count,
-                    v.slowlog_us_sum as f64 / 1000.0,
-                    v.slowlog_us_max as f64 / 1000.0
-                );
-            }
             s.push_str("\r\n");
         }
     }
@@ -928,40 +903,35 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         s.push_str("cluster_enabled:0\r\n");
     }
 
+    if want.has("cluster_info") {
+        begin(&mut s, "# Cluster Info");
+    }
+
+    if want.has("scriptingengines") {
+        begin(&mut s, "# Scripting Engines");
+        let (vm, scripts) = (eng.scripting.memory() + eng.scripting.functions_memory(), eng.scripting.scripts_memory() + eng.scripting.libraries_memory());
+        let _ = write!(
+            s,
+            "engines_count:1\r\nengines_total_used_memory:{vm}\r\nengines_total_memory_overhead:{scripts}\r\n\
+             engine_0:name=LUA,module=lua,abi_version=4,used_memory={vm},memory_overhead={scripts}\r\n"
+        );
+    }
+
     if want.has("keyspace") {
         begin(&mut s, "# Keyspace");
         for (i, d) in eng.dbs.iter().enumerate() {
             if !d.is_empty() || d.expires() > 0 {
-                let _ = write!(s, "db{i}:keys={},expires={},avg_ttl={},subexpiry={}\r\n", d.len(), d.expires(), d.avg_ttl, d.subexpires.len());
+                let _ = write!(s, "db{i}:keys={},expires={},avg_ttl={},keys_with_volatile_items={}\r\n", d.len(), d.expires(), d.avg_ttl, d.field_expires.len());
             }
         }
     }
 
-    if want.has("keysizes") {
-        begin(&mut s, "# Keysizes");
-        const NAMES: [&str; 5] = ["distrib_strings_sizes", "distrib_lists_items", "distrib_sets_items", "distrib_zsets_items", "distrib_hashes_items"];
-        for (i, d) in eng.dbs.iter().enumerate() {
-            if d.is_empty() {
-                continue;
-            }
-            for (t, name) in NAMES.iter().enumerate() {
-                let bins = &d.keysizes[t * crate::value::SIZE_BINS..(t + 1) * crate::value::SIZE_BINS];
-                // `sdscatHistograms`: bins as `%llu` (a miscounted bin can be negative), the line
-                // left out when they add up to 0 in its `int` counter.
-                let mut line = format!("db{i}_{name}:");
-                let mut cnt = 0i32;
-                for (b, &n) in bins.iter().enumerate() {
-                    if n != 0 {
-                        let _ = write!(line, "{}{}={n}", if cnt == 0 { "" } else { "," }, SIZE_LABELS[b]);
-                        cnt = (i64::from(cnt) + n as i64) as i32;
-                    }
-                }
-                if cnt != 0 {
-                    s.push_str(&line);
-                    s.push_str("\r\n");
-                }
-            }
-        }
+    if want.has("throttling") {
+        begin(&mut s, "# Throttling");
+        s.push_str(
+            "total_throttled_commands:0\r\nrepl_throttle_rate:-1.00\r\nrepl_throttle_activation_events:0\r\n\
+             repl_throttle_below_guardrail_secs:0\r\nrepl_throttle_total_commands:0\r\n",
+        );
     }
 
     if want.names.contains("debug") {
@@ -969,20 +939,15 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let m = &eng.metrics;
         let _ = write!(
             s,
-            "eventloop_duration_aof_sum:0\r\neventloop_duration_cron_sum:{}\r\neventloop_duration_max:{}\r\neventloop_cmd_per_cycle_max:{}\r\nallocator_allocated_lua:{}\r\n\
-             allocator_active_lua:{}\r\nallocator_resident_lua:{}\r\nallocator_frag_bytes_lua:0\r\n",
-            m.cron_us,
-            m.duration_max_us,
-            m.cmds_per_cycle_max,
-            eng.scripting.memory(),
-            eng.scripting.memory(),
-            eng.scripting.memory(),
+            "used_memory_module_external:0\r\neventloop_duration_aof_sum:0\r\neventloop_duration_cron_sum:{}\r\neventloop_duration_max:{}\r\neventloop_cmd_per_cycle_max:{}\r\n\
+             eventloop_priority_duration_max:0\r\neventloop_priority_cmd_per_cycle_max:0\r\nio_threaded_reads_pending:0\r\nio_threaded_writes_pending:0\r\n",
+            m.cron_us, m.duration_max_us, m.cmds_per_cycle_max,
         );
     }
     s
 }
 
-/// `genRedisInfoStringCommandStats`: the command table's iteration order, each container
+/// `genValkeyInfoStringCommandStats`: the command table's iteration order, each container
 /// followed by its subcommands.
 fn in_table_order(m: &crate::engine::CmdStats) -> Vec<(&&'static str, &crate::engine::CmdStat)> {
     super::order::in_order(m.iter().map(|(k, v)| (*k, (k, v)))).into_iter().map(|(_, kv)| kv).collect()

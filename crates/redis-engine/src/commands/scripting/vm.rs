@@ -7,7 +7,7 @@
 //! fresh tables (or tables we unlocked ourselves), which can't fail.
 
 use super::{Load, Run};
-use crate::commands::server::REDIS_VERSION;
+use crate::commands::server::{REDIS_VERSION, VALKEY_VERSION};
 use bytes::Bytes;
 use redis_lua::*;
 use redis_proto::Reply;
@@ -88,6 +88,8 @@ impl Vm {
                 set_fn(l, c"debug", debug);
                 set_fn(l, c"replicate_commands", replicate_commands);
             }
+            lua_setglobal(l, c"server".as_ptr());
+            lua_getglobal(l, c"server".as_ptr());
             lua_setglobal(l, c"redis".as_ptr());
 
             lua_getglobal(l, c"math".as_ptr());
@@ -96,7 +98,7 @@ impl Vm {
 
             match flavor {
                 Flavor::Eval => {
-                    let src = format!("local dbg = debug\ndebug = nil\nfunction __redis__err__handler(err)\n{ERROR_HANDLER_BODY}end\n");
+                    let src = format!("local dbg = debug\ndebug = nil\nfunction __server__err__handler(err)\n{ERROR_HANDLER_BODY}end\n__redis__err__handler = __server__err__handler\n");
                     load_and_run(l, &src, 0);
                     lua_pushvalue(l, LUA_GLOBALSINDEX);
                     roll_set_error_metatable(l);
@@ -104,14 +106,16 @@ impl Vm {
                     lua_pop(l, 1);
                 }
                 Flavor::Functions => {
-                    // What library code sees while FUNCTION LOAD runs it: only `redis` with
-                    // register_function, log and the version.
+                    // What library code sees while FUNCTION LOAD runs it: only `server` (and its
+                    // alias `redis`) with register_function, log and the version.
                     lua_newtable(l);
                     lua_newtable(l);
                     set_fn(l, c"register_function", register_function);
                     register_log(l);
                     register_version(l);
                     roll_set_error_metatable(l);
+                    lua_setfield(l, -2, c"server".as_ptr());
+                    lua_getfield(l, -1, c"server".as_ptr());
                     lua_setfield(l, -2, c"redis".as_ptr());
                     roll_set_error_metatable(l);
                     roll_protect(l);
@@ -206,9 +210,9 @@ unsafe fn register_log(l: *mut lua_State) {
     }
 }
 
-pub(crate) fn version_num() -> f64 {
+pub(crate) fn version_num(version: &str) -> f64 {
     let mut n = 0u32;
-    for part in REDIS_VERSION.split('.').take(3) {
+    for part in version.split('.').take(3) {
         n = (n << 8) | part.parse::<u32>().unwrap_or(0);
     }
     n as f64
@@ -216,9 +220,12 @@ pub(crate) fn version_num() -> f64 {
 
 unsafe fn register_version(l: *mut lua_State) {
     unsafe {
-        set_num(l, c"REDIS_VERSION_NUM", version_num());
-        push_bytes(l, REDIS_VERSION.as_bytes());
-        lua_setfield(l, -2, c"REDIS_VERSION".as_ptr());
+        set_num(l, c"REDIS_VERSION_NUM", version_num(REDIS_VERSION));
+        set_num(l, c"VALKEY_VERSION_NUM", version_num(VALKEY_VERSION));
+        for (name, v) in [(c"REDIS_VERSION", REDIS_VERSION), (c"VALKEY_VERSION", VALKEY_VERSION), (c"SERVER_NAME", "valkey")] {
+            push_bytes(l, v.as_bytes());
+            lua_setfield(l, -2, name.as_ptr());
+        }
     }
 }
 
@@ -692,7 +699,7 @@ unsafe extern "C" fn redis_pcall(l: *mut lua_State) -> c_int {
 unsafe fn command(l: *mut lua_State, raise: bool) -> c_int {
     unsafe {
         let Some(run) = run_ctx(l) else {
-            push_error(l, b"redis.call can only be called inside a script invocation");
+            push_error(l, b"server.call can only be called inside a script invocation");
             return RAISE;
         };
         let Some(args) = take_args(l) else {
@@ -798,7 +805,7 @@ unsafe extern "C" fn set_resp(l: *mut lua_State) -> c_int {
         guard(l, || {
             let Some(run) = run_ctx(l) else { return 0 };
             if lua_gettop(l) != 1 {
-                push_error(l, b"redis.setresp() requires one argument.");
+                push_error(l, b"server.setresp() requires one argument.");
                 return RAISE;
             }
             let resp = lua_tonumber(l, -1) as i64;
@@ -817,7 +824,7 @@ unsafe extern "C" fn set_repl(l: *mut lua_State) -> c_int {
         guard(l, || {
             let Some(run) = run_ctx(l) else { return 0 };
             if lua_gettop(l) != 1 {
-                push_error(l, b"redis.set_repl() requires one argument.");
+                push_error(l, b"server.set_repl() requires one argument.");
                 return RAISE;
             }
             let flags = lua_tonumber(l, -1) as i64 as i32;
@@ -855,7 +862,7 @@ unsafe extern "C" fn log(l: *mut lua_State) -> c_int {
         guard(l, || {
             let argc = lua_gettop(l);
             if argc < 2 {
-                push_error(l, b"redis.log() requires two arguments or more.");
+                push_error(l, b"server.log() requires two arguments or more.");
                 return RAISE;
             }
             if lua_isnumber(l, -argc) == 0 {
@@ -906,13 +913,13 @@ unsafe extern "C" fn register_function(l: *mut lua_State) -> c_int {
     unsafe {
         guard(l, || {
             let Some(load) = load_ctx(l) else {
-                push_error(l, b"redis.register_function can only be called on FUNCTION LOAD command");
+                push_error(l, b"server.register_function can only be called on FUNCTION LOAD command");
                 return RAISE;
             };
             let def = match lua_gettop(l) {
                 1 => named_args(l),
                 2 => positional_args(l),
-                _ => Err("wrong number of arguments to redis.register_function"),
+                _ => Err("wrong number of arguments to server.register_function"),
             };
             let def = match def {
                 Ok(d) => d,
@@ -950,9 +957,9 @@ unsafe fn string_arg(l: *mut lua_State, idx: c_int) -> Option<String> {
 
 unsafe fn positional_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
     unsafe {
-        let name = string_arg(l, 1).ok_or("first argument to redis.register_function must be a string")?;
+        let name = string_arg(l, 1).ok_or("first argument to server.register_function must be a string")?;
         if lua_type(l, 2) != LUA_TFUNCTION {
-            return Err("second argument to redis.register_function must be a function");
+            return Err("second argument to server.register_function must be a function");
         }
         let lua_ref = luaL_ref(l, LUA_REGISTRYINDEX);
         Ok(FnDef { name, desc: None, flags: 0, lua_ref })
@@ -962,7 +969,7 @@ unsafe fn positional_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
 unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
     unsafe {
         if lua_type(l, 1) != LUA_TTABLE {
-            return Err("calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments).");
+            return Err("calling server.register_function with a single argument is only applicable to Lua table (representing named arguments).");
         }
         let (mut name, mut desc, mut lua_ref, mut flags) = (None, None, None, 0u64);
         let fail = |l, lua_ref: Option<c_int>, e| {
@@ -974,7 +981,7 @@ unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
         lua_pushnil(l);
         while lua_next(l, -2) != 0 {
             if lua_isstring(l, -2) == 0 {
-                return fail(l, lua_ref, "named argument key given to redis.register_function is not a string");
+                return fail(l, lua_ref, "named argument key given to server.register_function is not a string");
             }
             // Copy the key: converting a number key in place would break lua_next.
             lua_pushvalue(l, -2);
@@ -983,15 +990,15 @@ unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
             match key.as_slice() {
                 b"function_name" => match string_arg(l, -1) {
                     Some(n) => name = Some(n),
-                    None => return fail(l, lua_ref, "function_name argument given to redis.register_function must be a string"),
+                    None => return fail(l, lua_ref, "function_name argument given to server.register_function must be a string"),
                 },
                 b"description" => match string_arg(l, -1) {
                     Some(d) => desc = Some(d),
-                    None => return fail(l, lua_ref, "description argument given to redis.register_function must be a string"),
+                    None => return fail(l, lua_ref, "description argument given to server.register_function must be a string"),
                 },
                 b"callback" => {
                     if lua_type(l, -1) != LUA_TFUNCTION {
-                        return fail(l, lua_ref, "callback argument given to redis.register_function must be a function");
+                        return fail(l, lua_ref, "callback argument given to server.register_function must be a function");
                     }
                     if let Some(r) = lua_ref {
                         luaL_unref(l, LUA_REGISTRYINDEX, r);
@@ -1001,22 +1008,22 @@ unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
                 }
                 b"flags" => {
                     if lua_type(l, -1) != LUA_TTABLE {
-                        return fail(l, lua_ref, "flags argument to redis.register_function must be a table representing function flags");
+                        return fail(l, lua_ref, "flags argument to server.register_function must be a table representing function flags");
                     }
                     match read_flags(l) {
                         Some(f) => flags = f,
                         None => return fail(l, lua_ref, "unknown flag given"),
                     }
                 }
-                _ => return fail(l, lua_ref, "unknown argument given to redis.register_function"),
+                _ => return fail(l, lua_ref, "unknown argument given to server.register_function"),
             }
             lua_pop(l, 1);
         }
         let Some(name) = name else {
-            return fail(l, lua_ref, "redis.register_function must get a function name argument");
+            return fail(l, lua_ref, "server.register_function must get a function name argument");
         };
         let Some(lua_ref) = lua_ref else {
-            return Err("redis.register_function must get a callback argument");
+            return Err("server.register_function must get a callback argument");
         };
         Ok(FnDef { name, desc, flags, lua_ref })
     }

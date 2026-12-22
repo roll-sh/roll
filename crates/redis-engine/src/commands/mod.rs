@@ -90,7 +90,7 @@ pub const BLOCKING: u64 = 1 << 6;
 pub const LOADING: u64 = 1 << 7;
 pub const STALE: u64 = 1 << 8;
 pub const SKIP_MONITOR: u64 = 1 << 9;
-pub const SKIP_SLOWLOG: u64 = 1 << 10;
+pub const SKIP_COMMANDLOG: u64 = 1 << 10;
 pub const FAST: u64 = 1 << 11;
 pub const NO_AUTH: u64 = 1 << 12;
 pub const MAY_REPLICATE: u64 = 1 << 13;
@@ -113,10 +113,6 @@ pub const TXN_CONTROL: u64 = 1 << 23;
 pub const SCRIPT_RUNNER: u64 = 1 << 24;
 /// Allowed on a cluster node that is importing the slot (`ASKING`).
 pub const ASKING: u64 = 1 << 25;
-/// Implemented by a module in Redis (JSON, Bloom, Search…).
-pub const MODULE: u64 = 1 << 26;
-/// Not a command flag: a module command its module puts in the @fast ACL category.
-pub const ACL_FAST: u64 = 1 << 27;
 /// A module's internal command (`CMD_INTERNAL`): unknown to ordinary connections, left out of
 /// COMMAND's listings (its subcommands stay visible).
 pub const INTERNAL: u64 = 1 << 28;
@@ -139,7 +135,6 @@ pub enum Group {
     Geo,
     Stream,
     Bitmap,
-    Array,
 }
 
 impl Group {
@@ -161,7 +156,6 @@ impl Group {
             Group::Geo => "geo",
             Group::Stream => "stream",
             Group::Bitmap => "bitmap",
-            Group::Array => "array",
         }
     }
 }
@@ -233,12 +227,11 @@ impl Command {
 
     /// `COMMAND INFO`-style flag names.
     pub fn flag_names(&self) -> Vec<&'static str> {
-        // Redis' order; may_replicate is hidden on purpose, as there.
+        // The order they're listed in; may_replicate is hidden on purpose.
         let names = [
             (WRITE, "write"),
             (READONLY, "readonly"),
             (DENYOOM, "denyoom"),
-            (MODULE, "module"),
             (ADMIN, "admin"),
             (PUBSUB, "pubsub"),
             (NOSCRIPT, "noscript"),
@@ -246,7 +239,7 @@ impl Command {
             (LOADING, "loading"),
             (STALE, "stale"),
             (SKIP_MONITOR, "skip_monitor"),
-            (SKIP_SLOWLOG, "skip_slowlog"),
+            (SKIP_COMMANDLOG, "skip_commandlog"),
             (ASKING, "asking"),
             (FAST, "fast"),
             (NO_AUTH, "no_auth"),
@@ -255,7 +248,6 @@ impl Command {
             (NO_MULTI, "no_multi"),
             (MOVABLE_KEYS, "movablekeys"),
             (ALLOW_BUSY, "allow_busy"),
-            (SCRIPT_RUNNER, "script_runner"),
         ];
         names.iter().filter(|(f, _)| self.has(*f)).map(|(_, n)| *n).collect()
     }
@@ -496,6 +488,15 @@ pub fn unknown_sub(cmd: &str, sub: &[u8]) -> Error {
         "ERR unknown subcommand '{}'. Try {} HELP.",
         redis_proto::escape_prefix(sub, 128),
         cmd.to_uppercase()
+    ))
+}
+
+/// `addReplySubcommandSyntaxError`: the subcommand exists but got the wrong arguments.
+pub fn sub_syntax(args: &[Bytes]) -> Error {
+    Error::msg(format!(
+        "ERR unknown subcommand or wrong number of arguments for '{}'. Try {} HELP.",
+        String::from_utf8_lossy(&args[1]).chars().take(128).collect::<String>(),
+        String::from_utf8_lossy(&args[0]).to_uppercase()
     ))
 }
 

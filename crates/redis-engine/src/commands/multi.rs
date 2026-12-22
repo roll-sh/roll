@@ -1,22 +1,20 @@
 //! Transactions: MULTI, EXEC, DISCARD, WATCH, UNWATCH.
 
 use super::*;
+use crate::value::ValueRef;
 use crate::client::Multi;
 use crate::cmd;
 use crate::engine::{Effect, Mode};
 
 pub static COMMANDS: &[Command] = &[
-    cmd!("multi", 1, NOSCRIPT | LOADING | STALE | FAST | ALLOW_BUSY | TXN_CONTROL, 0, 0, 0, multi, Transactions),
-    cmd!("exec", 1, NOSCRIPT | LOADING | STALE | SKIP_SLOWLOG | TXN_CONTROL, 0, 0, 0, exec, Transactions),
+    cmd!("multi", 1, NOSCRIPT | LOADING | STALE | FAST | NO_MULTI | ALLOW_BUSY | TXN_CONTROL, 0, 0, 0, multi, Transactions),
+    cmd!("exec", -1, NOSCRIPT | LOADING | STALE | NO_MANDATORY_KEYS | TXN_CONTROL, keys = exec_keys, exec, Transactions),
     cmd!("discard", 1, NOSCRIPT | LOADING | STALE | FAST | ALLOW_BUSY | TXN_CONTROL, 0, 0, 0, discard, Transactions),
-    cmd!("watch", -2, NOSCRIPT | LOADING | STALE | FAST | ALLOW_BUSY | TXN_CONTROL, 1, -1, 1, watch, Transactions),
+    cmd!("watch", -2, NOSCRIPT | LOADING | STALE | FAST | NO_MULTI | ALLOW_BUSY | TXN_CONTROL, 1, -1, 1, watch, Transactions),
     cmd!("unwatch", 1, NOSCRIPT | LOADING | STALE | FAST | ALLOW_BUSY, 0, 0, 0, unwatch, Transactions),
 ];
 
 pub fn multi(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    if cx.client.multi.is_some() {
-        return Err(Error::new("ERR MULTI calls can not be nested"));
-    }
     cx.client.multi = Some(Multi::default());
     Ok(Reply::Ok)
 }
@@ -31,9 +29,6 @@ pub fn discard(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 }
 
 pub fn watch(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    if cx.client.multi.is_some() {
-        return Err(Error::new("ERR WATCH inside MULTI is not allowed"));
-    }
     let now = cx.now;
     for k in &args[1..] {
         cx.eng.watch(cx.client, k, now);
@@ -47,7 +42,63 @@ pub fn unwatch(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(Reply::Ok)
 }
 
-pub fn exec(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
+/// A condition of EXEC on a key.
+enum ExecCond<'a> {
+    IfEq(&'a Bytes),
+    IfNe(&'a Bytes),
+    Nx,
+    Xx,
+}
+
+/// `[IFEQ key value | IFNE key value | NX key | XX key] …`: each condition with its key's place.
+fn exec_conditions(args: &[Bytes]) -> Option<Vec<(usize, ExecCond<'_>)>> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let key = i + 1;
+        let (cond, words) = match args[i].to_ascii_lowercase().as_slice() {
+            b"ifeq" => (ExecCond::IfEq(args.get(i + 2)?), 3),
+            b"ifne" => (ExecCond::IfNe(args.get(i + 2)?), 3),
+            b"nx" => (ExecCond::Nx, 2),
+            b"xx" => (ExecCond::Xx, 2),
+            _ => return None,
+        };
+        args.get(key)?;
+        out.push((key, cond));
+        i += words;
+    }
+    Some(out)
+}
+
+fn exec_keys(args: &[Bytes]) -> Vec<usize> {
+    exec_conditions(args).unwrap_or_default().into_iter().map(|(key, _)| key).collect()
+}
+
+/// `checkExecConditions`: whether every condition holds; the syntax of all of them is checked
+/// before any key is read.
+fn exec_conditions_hold(cx: &mut Cx, args: &[Bytes]) -> Result<bool, &'static str> {
+    for (key, cond) in exec_conditions(args).ok_or("invalid check condition syntax")? {
+        let found = cx.peek(&args[key]).map(|e| e.value());
+        let equals = |v: &Bytes| match &found {
+            None => Ok(false),
+            Some(ValueRef::Str(s)) => Ok(*s == &v[..]),
+            Some(_) => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        };
+        let holds = match cond {
+            ExecCond::IfEq(v) => equals(v)?,
+            ExecCond::IfNe(v) => !equals(v)?,
+            ExecCond::Nx => found.is_none(),
+            ExecCond::Xx => found.is_some(),
+        };
+        if !holds {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// EXEC [IFEQ key value | IFNE key value | NX key | XX key …]
+pub fn exec(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let Some(m) = cx.client.multi.take() else {
         return Err(Error::new("ERR EXEC without MULTI"));
     };
@@ -61,6 +112,11 @@ pub fn exec(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     cx.eng.unwatch_all(id);
     if failed {
         return Ok(Reply::NilArray);
+    }
+    match exec_conditions_hold(cx, args) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Reply::NilArray),
+        Err(why) => return Err(Error::msg(format!("EXECABORT Transaction discarded because of: {why}"))),
     }
     let start = cx.eng.effects.len();
     let mut replies = Vec::with_capacity(m.queued.len());
@@ -132,9 +188,6 @@ mod tests {
     fn watched_expired_key_deleted_later() {
         let mut eng = Engine::standalone();
         let mut c = Client::new(1);
-        // With RediSearch subscribed to keyspace events, as the compat suites run.
-        run(&mut eng, &mut c, "FT.CREATE sub ON HASH PREFIX 1 sub: SCHEMA t TEXT");
-        run(&mut eng, &mut c, "FT.DROPINDEX sub");
         assert_eq!(run(&mut eng, &mut c, "MSETEX 1 w 1e3 EXAT 1"), Reply::Int(1));
         assert_eq!(run(&mut eng, &mut c, "WATCH w"), Reply::Ok);
         eng.active_expire(1_000_000);

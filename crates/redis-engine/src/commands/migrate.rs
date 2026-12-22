@@ -182,7 +182,7 @@ fn migrate(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         if cx.get_entry(k).is_some() {
             let e = cx.eng.dbs[cx.client.db].keys.get(k).expect("found");
             let ttl = if e.expire() == 0 { 0 } else { (e.expire() - now).max(1) };
-            items.push((k.clone(), ttl, crate::rdb::dump(e.value(), now)));
+            items.push((k.clone(), ttl, crate::rdb::dump(e.value())));
         }
     }
     if items.is_empty() {

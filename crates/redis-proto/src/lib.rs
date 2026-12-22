@@ -161,6 +161,24 @@ impl Reply {
         }
     }
 
+    /// The length of what [`Reply::encode`] writes.
+    pub fn encoded_len(&self, resp: u8) -> usize {
+        let items = |n: usize, items: &[Reply]| header_len(n) + items.iter().map(|r| r.encoded_len(resp)).sum::<usize>();
+        match self {
+            Reply::Bulk(b) => bulk_len(b.len()),
+            Reply::Status(s) | Reply::Error(s) => unescape(s).len() + 3,
+            Reply::Array(v) | Reply::Set(v) | Reply::Push(v) => items(v.len(), v),
+            Reply::Map(v) => {
+                header_len(if resp >= 3 { v.len() } else { 2 * v.len() }) + v.iter().map(|(k, v)| k.encoded_len(resp) + v.encoded_len(resp)).sum::<usize>()
+            }
+            Reply::Seq(v) => v.iter().map(|r| r.encoded_len(resp)).sum(),
+            Reply::Raw(b) => b.len(),
+            Reply::Verbatim(_, b) => bulk_len(b.len() + if resp >= 3 { 4 } else { 0 }),
+            // A handful of bytes.
+            Reply::Ok | Reply::Int(_) | Reply::Nil | Reply::NilArray | Reply::Double(_) | Reply::Bool(_) | Reply::BigNum(_) => self.to_bytes(resp).len(),
+        }
+    }
+
     pub fn to_bytes(&self, resp: u8) -> Bytes {
         let mut out = BytesMut::new();
         self.encode(resp, &mut out);
@@ -234,8 +252,16 @@ pub fn bulk(out: &mut BytesMut, b: &[u8]) {
 /// Encode a command as a multibulk request (`*N` of bulk strings).
 /// Length of `args` encoded as a RESP command (what [`encode_command`] writes).
 pub fn command_len<T: AsRef<[u8]>>(args: &[T]) -> usize {
-    let digits = |n: usize| n.checked_ilog10().unwrap_or(0) as usize + 1;
-    3 + digits(args.len()) + args.iter().map(|a| a.as_ref().len()).map(|n| 5 + digits(n) + n).sum::<usize>()
+    header_len(args.len()) + args.iter().map(|a| bulk_len(a.as_ref().len())).sum::<usize>()
+}
+
+/// `*N\r\n` and the like.
+fn header_len(n: usize) -> usize {
+    n.checked_ilog10().unwrap_or(0) as usize + 4
+}
+
+fn bulk_len(n: usize) -> usize {
+    header_len(n) + n + 2
 }
 
 pub fn encode_command<I, T>(args: I, out: &mut BytesMut)

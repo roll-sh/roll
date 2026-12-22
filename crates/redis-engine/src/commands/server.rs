@@ -7,15 +7,22 @@ use crate::client::ReplyMode;
 use crate::util::now_us;
 use crate::{cmd, container};
 
-/// The Redis version we are compatible with (reported by INFO and HELLO).
-pub const REDIS_VERSION: &str = "8.10.3";
+/// The Valkey version we are compatible with (reported by INFO and HELLO).
+pub const VALKEY_VERSION: &str = "9.2.2";
+/// The Redis version Valkey says it is compatible with (`redis_version`).
+pub const REDIS_VERSION: &str = "7.2.4";
+
+/// The name and version the server gives itself: `extended-redis-compatibility` says Redis.
+pub fn product(cfg: &crate::config::Config) -> (&'static str, &'static str) {
+    if crate::config::extended_redis(cfg) { ("Redis", REDIS_VERSION) } else { ("Valkey", VALKEY_VERSION) }
+}
 
 const CONN_FLAGS: u64 = NOSCRIPT | LOADING | STALE | FAST | NO_AUTH | ALLOW_BUSY;
 
 pub static COMMANDS: &[Command] = &[
     cmd!("ping", -1, FAST | SUBSCRIBED_OK, 0, 0, 0, ping, Connection),
     cmd!("echo", 2, FAST | LOADING | STALE, 0, 0, 0, echo, Connection),
-    cmd!("select", 2, LOADING | STALE | FAST, 0, 0, 0, select, Connection),
+    cmd!("select", 2, LOADING | STALE | FAST | ALLOW_BUSY, 0, 0, 0, select, Connection),
     cmd!("swapdb", 3, WRITE | FAST, 0, 0, 0, swapdb, Server),
     cmd!("dbsize", 1, READONLY | FAST | ALL_SHARDS, 0, 0, 0, dbsize, Server),
     cmd!("flushdb", -1, WRITE | ALL_SHARDS | DANGEROUS, 0, 0, 0, flushdb, Server),
@@ -38,8 +45,8 @@ pub static COMMANDS: &[Command] = &[
     cmd!("replicaof", 3, ADMIN | NOSCRIPT | STALE | NO_ASYNC_LOADING, 0, 0, 0, super::replication::replicaof, Server),
     cmd!("slaveof", 3, ADMIN | NOSCRIPT | STALE | NO_ASYNC_LOADING, 0, 0, 0, super::replication::replicaof, Server),
     cmd!("role", 1, NOSCRIPT | LOADING | STALE | FAST, 0, 0, 0, role, Server),
-    cmd!("sync", 1, ADMIN | NOSCRIPT | NO_ASYNC_LOADING | NO_MULTI, 0, 0, 0, server_only, Server),
-    cmd!("psync", -3, ADMIN | NOSCRIPT | NO_ASYNC_LOADING | NO_MULTI, 0, 0, 0, server_only, Server),
+    cmd!("sync", 1, ADMIN | NOSCRIPT | STALE | NO_ASYNC_LOADING | NO_MULTI, 0, 0, 0, server_only, Server),
+    cmd!("psync", -3, ADMIN | NOSCRIPT | STALE | NO_ASYNC_LOADING | NO_MULTI, 0, 0, 0, server_only, Server),
     cmd!("replconf", -1, ADMIN | NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, super::replication::replconf_cmd, Server),
     cmd!("failover", -1, ADMIN | NOSCRIPT | STALE, 0, 0, 0, server_only, Server),
     cmd!("readonly", 1, LOADING | STALE | FAST, 0, 0, 0, readonly, Cluster),
@@ -52,10 +59,9 @@ pub static COMMANDS: &[Command] = &[
     Command { arity: -1, handler: command_all, ..container!("command", LOADING | STALE, Server, COMMAND) },
     container!("memory", 0, Server, MEMORY),
     container!("slowlog", 0, Server, SLOWLOG),
+    container!("commandlog", 0, Server, COMMANDLOG),
     container!("latency", 0, Server, LATENCY),
     container!("module", 0, Server, MODULE),
-    // Redis declares BACKUP with arity 2 (every subcommand takes no argument).
-    Command { arity: 2, ..container!("backup", 0, Server, BACKUP) },
     cmd!("debug", -2, ADMIN | NOSCRIPT | LOADING | STALE | DANGEROUS, 0, 0, 0, super::debug::debug, Server),
 ];
 
@@ -64,7 +70,7 @@ static CLUSTER: &[Command] = &[
     cmd!("addslots", -3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("addslotsrange", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("bumpepoch", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("count-failure-reports", 3, ADMIN | LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("count-failure-reports", 3, ADMIN | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("countkeysinslot", 3, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("delslots", -3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("delslotsrange", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
@@ -74,21 +80,20 @@ static CLUSTER: &[Command] = &[
     cmd!("getkeysinslot", 4, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("info", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("keyslot", 3, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("links", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("keyslot", 3, STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("links", 2, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("meet", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("migration", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("myid", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("myshardid", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("nodes", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("replicas", 3, ADMIN | LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("replicate", 3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("replicas", 3, ADMIN | STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("replicate", -3, ADMIN | NOSCRIPT | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("reset", -2, ADMIN | NOSCRIPT | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("saveconfig", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("set-config-epoch", 3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("setslot", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("shards", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
-    cmd!("slaves", 3, ADMIN | LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("slaves", 3, ADMIN | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("slot-stats", -4, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("slots", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("syncslots", -3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
@@ -116,19 +121,16 @@ static MEMORY: &[Command] = &[
     cmd!("usage", -3, READONLY, 2, 2, 1, memory_usage, Server),
     cmd!("stats", 2, 0, 0, 0, 0, memory_stats, Server),
     cmd!("doctor", 2, 0, 0, 0, 0, memory_doctor, Server),
-    cmd!("malloc-stats", 2, 0, 0, 0, 0, memory_malloc_stats, Server),
-    cmd!("purge", 2, 0, 0, 0, 0, memory_purge, Server),
+    cmd!("malloc-stats", 2, LOADING, 0, 0, 0, memory_malloc_stats, Server),
+    cmd!("purge", 2, LOADING, 0, 0, 0, memory_purge, Server),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, memory_help, Server),
 ];
 
-static BACKUP: &[Command] = &[
-    cmd!("abort", 2, ADMIN | NOSCRIPT, 0, 0, 0, super::persist::backup_abort, Server),
-    cmd!("cleanup", 2, ADMIN | NOSCRIPT, 0, 0, 0, super::persist::backup_cleanup, Server),
-    cmd!("help", 2, LOADING | STALE, 0, 0, 0, super::persist::backup_help, Server),
-    cmd!("list", 2, ADMIN | STALE, 0, 0, 0, super::persist::backup_list, Server),
-    cmd!("seal", 2, ADMIN | NOSCRIPT, 0, 0, 0, super::persist::backup_seal, Server),
-    cmd!("start", 2, ADMIN | NOSCRIPT, 0, 0, 0, super::persist::backup_start, Server),
-    cmd!("status", 2, ADMIN | STALE, 0, 0, 0, super::persist::backup_status, Server),
+static COMMANDLOG: &[Command] = &[
+    cmd!("get", 4, ADMIN | LOADING | STALE, 0, 0, 0, commandlog_get, Server),
+    cmd!("len", 3, ADMIN | LOADING | STALE, 0, 0, 0, commandlog_len, Server),
+    cmd!("reset", 3, ADMIN | LOADING | STALE, 0, 0, 0, commandlog_reset, Server),
+    cmd!("help", 2, LOADING | STALE, 0, 0, 0, commandlog_help, Server),
 ];
 
 static SLOWLOG: &[Command] = &[
@@ -243,7 +245,7 @@ fn acked_replicas(cx: &Cx) -> i64 {
 pub fn wait_queued(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if cx.eng.replica {
         return Err(Error::new(
-            "ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.",
+            "ERR WAIT cannot be used with replica instances. Please also note that if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.",
         ));
     }
     int(&args[1])?;
@@ -426,15 +428,20 @@ pub fn hello(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if let Some(n) = name {
         cx.client.name = if n.is_empty() { None } else { Some(n) };
     }
-    Ok(Reply::Map(vec![
-        (Reply::bulk("server"), Reply::bulk("redis")),
-        (Reply::bulk("version"), Reply::bulk(REDIS_VERSION)),
+    let mut m = vec![
+        (Reply::bulk("server"), Reply::bulk_str(product(cx.cfg()).0.to_lowercase())),
+        (Reply::bulk("version"), Reply::bulk(product(cx.cfg()).1)),
         (Reply::bulk("proto"), Reply::Int(resp as i64)),
         (Reply::bulk("id"), Reply::Int(cx.client.id as i64)),
         (Reply::bulk("mode"), Reply::bulk("standalone")),
         (Reply::bulk("role"), Reply::bulk(if cx.eng.replica { "replica" } else { "master" })),
         (Reply::bulk("modules"), loaded_modules()),
-    ]))
+    ];
+    let zone = crate::config::find("availability-zone").map(|p| p.get(cx.cfg())).unwrap_or_default();
+    if !zone.is_empty() {
+        m.push((Reply::bulk("availability_zone"), Reply::bulk_str(zone)));
+    }
+    Ok(Reply::Map(m))
 }
 
 pub fn reset(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
@@ -459,44 +466,18 @@ pub fn quit(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(Reply::Ok)
 }
 
-/// `configGetCommand`: the matches gathered in a dict of their own (case-insensitive, first
-/// name wins), exact names looked up (a rehash step of `configs`), patterns matched against
-/// every visible config in the `configs` dict's order; answered in the matches' order.
+/// `configGetCommand`: every match once, by name.
 pub fn config_get(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    // The primary this server follows with REPLICAOF (platform replicas follow no Redis primary).
+    // The primary this server follows with REPLICAOF (platform replicas follow none of the tenant's).
     let master = cx.eng.host.as_ref().and_then(|h| h.replication().master).filter(|m| !m.managed).map(|m| format!("{} {}", m.host, m.port));
-    let known = |name: &[u8]| std::str::from_utf8(name).ok().and_then(crate::config::find);
-    let mut matches = crate::sdict::ServerDict::new(true);
-    for pat in &args[2..] {
-        if !pat.iter().any(|c| b"[*?".contains(c)) {
-            if matches.find(pat).is_some() {
-                continue;
-            }
-            if cx.eng.config_dict.find(pat) && known(pat).is_some() {
-                matches.add(pat);
-            }
-            continue;
-        }
-        for key in cx.eng.config_dict.dict().iter() {
-            let Some(p) = known(key) else { continue };
-            if p.flags & crate::config::HIDDEN != 0 || matches.find(key).is_some() {
-                continue;
-            }
-            if crate::util::glob_match(pat, key, true) {
-                matches.add(key);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for name in matches.iter() {
-        let name = String::from_utf8_lossy(name).into_owned();
-        let Some((_, mut v)) = cx.eng.cfg.get(name.as_bytes()).into_iter().next() else { continue };
-        if name.eq_ignore_ascii_case("replicaof") || name.eq_ignore_ascii_case("slaveof") {
+    let patterns: Vec<&[u8]> = args[2..].iter().map(|p| &p[..]).collect();
+    let out = cx.eng.cfg.get_all(&patterns).into_iter().map(|(name, mut v)| {
+        if name == "replicaof" || name == "slaveof" {
             v = master.clone().unwrap_or_default();
         }
-        out.push((Reply::bulk_str(name), Reply::bulk_str(v)));
-    }
-    Ok(Reply::Map(out))
+        (Reply::bulk_str(name), Reply::bulk_str(v))
+    });
+    Ok(Reply::Map(out.collect()))
 }
 
 /// `allowProtectedAction`: `yes`, or `local` for a loopback connection.
@@ -509,10 +490,6 @@ pub(crate) fn protected_allowed(setting: u8, client: &crate::client::Client) -> 
 pub fn config_set(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !(args.len() - 2).is_multiple_of(2) {
         return Err(SYNTAX);
-    }
-    // `lookupConfig` for every name (rehash steps), as Redis finds them all first.
-    for kv in args[2..].chunks(2) {
-        cx.eng.config_dict.find(&kv[0]);
     }
     let pairs: Vec<(String, String)> =
         args[2..].chunks(2).map(|kv| (String::from_utf8_lossy(&kv[0]).into_owned(), String::from_utf8_lossy(&kv[1]).into_owned())).collect();
@@ -558,6 +535,8 @@ pub fn config_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "    Reset statistics reported by the INFO command.",
         "REWRITE",
         "    Rewrite the configuration file.",
+        "INFO <pattern> [<pattern> ...]",
+        "    Return information about configs matching the glob-like <pattern>(s).",
         "HELP",
         "    Print this help.",
     ]))
@@ -752,29 +731,30 @@ pub fn command_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(help(&[
         "COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "(no subcommand)",
-        "    Return details about all Redis commands.",
+        "    Return details about all commands.",
         "COUNT",
-        "    Return the total number of commands in this Redis server.",
+        "    Return the total number of commands in this server.",
         "LIST",
-        "    Return a list of all commands in this Redis server.",
+        "    Return a list of all commands in this server.",
         "INFO [<command-name> ...]",
-        "    Return details about multiple Redis commands.",
+        "    Return details about multiple commands.",
         "    If no command names are given, documentation details for all",
         "    commands are returned.",
         "DOCS [<command-name> ...]",
-        "    Return documentation details about multiple Redis commands.",
+        "    Return documentation details about multiple commands.",
         "    If no command names are given, documentation details for all",
         "    commands are returned.",
         "GETKEYS <full-command>",
-        "    Return the keys from a full Redis command.",
+        "    Return the keys from a full command.",
         "GETKEYSANDFLAGS <full-command>",
-        "    Return the keys and the access flags from a full Redis command.",
+        "    Return the keys and the access flags from a full command.",
         "HELP",
         "    Print this help.",
     ]))
 }
 
-/// MEMORY USAGE key [SAMPLES n]...: `kvobjAllocSize`, found without expiring it (`dbFind`).
+/// MEMORY USAGE key [SAMPLES n]...: the bytes roll holds for the key, kept as it changes (nothing
+/// is sampled); found without expiring it (`dbFind`).
 pub fn memory_usage(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let mut j = 3;
     while j < args.len() {
@@ -788,7 +768,7 @@ pub fn memory_usage(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let key = &args[2];
     let Some(e) = cx.eng.dbs[cx.client.db].keys.get(key) else { return Ok(Reply::Nil) };
-    Ok(Reply::Int(crate::object::usage(&e, key.len()) as i64))
+    Ok(Reply::Int((crate::db::Db::key_cost(&crate::value::s(key)) + e.value_mem()) as i64))
 }
 
 /// MEMORY STATS: `getMemoryOverheadData` in Redis' order. roll's allocator reports exactly
@@ -866,11 +846,11 @@ pub fn memory_doctor(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     let empty = mh.used < 5 * MB;
     if !empty {
         if mh.peak as f32 / mh.used as f32 > 1.5 {
-            issues.push(" * Peak memory: In the past this instance used more than 150% the memory that is currently using. The allocator is normally not able to release memory after a peak, so you can expect to see a big fragmentation ratio, however this is actually harmless and is only due to the memory peak, and if the Redis instance Resident Set Size (RSS) is currently bigger than expected, the memory will be used as soon as you fill the Redis instance with more data. If the memory peak was only occasional and you want to try to reclaim memory, please try the MEMORY PURGE command, otherwise the only other option is to shutdown and restart the instance.\n\n");
+            issues.push(" * Peak memory: In the past this instance used more than 150% the memory that is currently using. The allocator is normally not able to release memory after a peak, so you can expect to see a big fragmentation ratio, however this is actually harmless and is only due to the memory peak, and if the Valkey instance Resident Set Size (RSS) is currently bigger than expected, the memory will be used as soon as you fill the Valkey instance with more data. If the memory peak was only occasional and you want to try to reclaim memory, please try the MEMORY PURGE command, otherwise the only other option is to shutdown and restart the instance.\n\n");
         }
         let (frag, frag_bytes) = (mh.rss as f32 / mh.used as f32, mh.rss as i64 - mh.used as i64);
         if frag > 1.4 && frag_bytes > 10 << 20 {
-            issues.push(" * High total RSS: This instance has a memory fragmentation and RSS overhead greater than 1.4 (this means that the Resident Set Size of the Redis process is much larger than the sum of the logical allocations Redis performed). This problem is usually due either to a large peak memory (check if there is a peak memory entry above in the report) or may result from a workload that causes the allocator to fragment memory a lot. If the problem is a large peak memory, then there is no issue. Otherwise, make sure you are using the Jemalloc allocator and not the default libc malloc. Note: The currently used allocator is \"libc\".\n\n");
+            issues.push(" * High total RSS: This instance has a memory fragmentation and RSS overhead greater than 1.4 (this means that the Resident Set Size of the Valkey process is much larger than the sum of the logical allocations Valkey performed). This problem is usually due either to a large peak memory (check if there is a peak memory entry above in the report) or may result from a workload that causes the allocator to fragment memory a lot. If the problem is a large peak memory, then there is no issue. Otherwise, make sure you are using the Jemalloc allocator and not the default libc malloc. Note: The currently used allocator is \"libc\".\n\n");
         }
         // The allocator's own fragmentation is 1 / 0 here; its RSS overhead is the total one.
         if frag > 1.1 && frag_bytes > 10 << 20 {
@@ -878,7 +858,7 @@ pub fn memory_doctor(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         }
         let clients = cx.eng.clients.by_id.len().max(1) as u64;
         if mh.clients_mem / clients > 1024 * 200 {
-            issues.push(" * Big client buffers: The clients output buffers in this instance are greater than 200K per client (on average). This may result from different causes, like Pub/Sub clients subscribed to channels bot not receiving data fast enough, so that data piles on the Redis instance output buffer, or clients sending commands with large replies or very large sequences of commands in the same pipeline. Please use the CLIENT LIST command in order to investigate the issue if it causes problems in your instance, or to understand better why certain clients are using a big amount of memory.\n\n");
+            issues.push(" * Big client buffers: The clients output buffers in this instance are greater than 200K per client (on average). This may result from different causes, like Pub/Sub clients subscribed to channels bot not receiving data fast enough, so that data piles on the Valkey instance output buffer, or clients sending commands with large replies or very large sequences of commands in the same pipeline. Please use the CLIENT LIST command in order to investigate the issue if it causes problems in your instance, or to understand better why certain clients are using a big amount of memory.\n\n");
         }
         if cx.eng.scripting.cached_scripts() > 1000 {
             issues.push(" * Many scripts: There seem to be many cached scripts in this instance (more than 1000). This may be because scripts are generated and `EVAL`ed, instead of being parameterized (with KEYS and ARGV), `SCRIPT LOAD`ed and `EVALSHA`ed. Unless `SCRIPT FLUSH` is called periodically, the scripts' caches may end up consuming most of your memory.\n\n");
@@ -889,7 +869,7 @@ pub fn memory_doctor(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     } else if issues.is_empty() {
         "Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n".to_string()
     } else {
-        let mut s = String::from("Sam, I detected a few issues in this Redis instance memory implants:\n\n");
+        let mut s = String::from("Sam, I detected a few issues in this Valkey instance memory implants:\n\n");
         issues.iter().for_each(|i| s.push_str(i));
         s.push_str("I'm here to keep you safe, Sam. I want to help you.\n");
         s
@@ -915,7 +895,9 @@ pub fn memory_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "MALLOC-STATS",
         "    Return internal statistics report from the memory allocator.",
         "PURGE",
-        "    Attempt to purge dirty pages for reclamation by the allocator.",
+        "    Attempt to purge dirty pages so they can be reclaimed by the allocator.",
+        "    On glibc systems this also releases free pages from the libc main arena",
+        "    (the process [heap] segment) back to the OS via malloc_trim(3).",
         "STATS",
         "    Return information about the memory usage of the server.",
         "USAGE <key> [SAMPLES <count>]",
@@ -926,44 +908,86 @@ pub fn memory_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     ]))
 }
 
-pub fn slowlog_get(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let n = match args.get(2) {
-        Some(a) => {
-            let v = crate::util::parse_i64(a).ok_or(Error::new("ERR count should be greater than or equal to -1"))?;
-            if v < -1 {
-                return Err(Error::new("ERR count should be greater than or equal to -1"));
-            }
-            if v == -1 { usize::MAX } else { v as usize }
-        }
-        None => 10,
+fn log_count(a: &Bytes) -> Result<usize, Error> {
+    match crate::util::parse_i64(a) {
+        Some(-1) => Ok(usize::MAX),
+        Some(n) if n >= 0 => Ok(n as usize),
+        _ => Err(Error::new("ERR count should be greater than or equal to -1")),
+    }
+}
+
+/// `commandlogGetTypeOrReply`.
+fn log_kind(a: &Bytes) -> Result<usize, Error> {
+    crate::engine::COMMANDLOGS
+        .iter()
+        .position(|n| eq(a, n))
+        .ok_or(Error::new("ERR type should be one of the following: slow, large-request, large-reply"))
+}
+
+fn log_entries(cx: &Cx, kind: usize, n: usize) -> Reply {
+    let entry = |e: &crate::engine::LogEntry| {
+        Reply::Array(vec![
+            Reply::Int(e.id as i64),
+            Reply::Int(e.at),
+            Reply::Int(e.value as i64),
+            Reply::Array(e.args.iter().cloned().map(Reply::Bulk).collect()),
+            Reply::bulk(&e.addr),
+            Reply::bulk(&e.name),
+        ])
     };
-    Ok(Reply::Array(
-        cx.eng
-            .slowlog
-            .iter()
-            .take(n)
-            .map(|e| {
-                Reply::Array(vec![
-                    Reply::Int(e.id as i64),
-                    Reply::Int(e.at),
-                    Reply::Int(e.micros as i64),
-                    Reply::Array(e.args.iter().cloned().map(Reply::Bulk).collect()),
-                    Reply::bulk(&e.addr),
-                    Reply::bulk(&e.name),
-                    Reply::Int(e.argc as i64),
-                ])
-            })
-            .collect(),
-    ))
+    Reply::Array(cx.eng.commandlog[kind].entries.iter().take(n).map(entry).collect())
+}
+
+pub fn slowlog_get(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    if args.len() > 3 {
+        return Err(sub_syntax(args));
+    }
+    let n = args.get(2).map_or(Ok(10), log_count)?;
+    Ok(log_entries(cx, 0, n))
 }
 
 pub fn slowlog_len(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    Ok(Reply::Int(cx.eng.slowlog.len() as i64))
+    Ok(Reply::Int(cx.eng.commandlog[0].entries.len() as i64))
 }
 
 pub fn slowlog_reset(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    cx.eng.slowlog.clear();
+    cx.eng.commandlog[0].entries.clear();
     Ok(Reply::Ok)
+}
+
+pub fn commandlog_get(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let n = log_count(&args[2])?;
+    Ok(log_entries(cx, log_kind(&args[3])?, n))
+}
+
+pub fn commandlog_len(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    Ok(Reply::Int(cx.eng.commandlog[log_kind(&args[2])?].entries.len() as i64))
+}
+
+pub fn commandlog_reset(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    cx.eng.commandlog[log_kind(&args[2])?].entries.clear();
+    Ok(Reply::Ok)
+}
+
+pub fn commandlog_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
+    Ok(help(&[
+        "COMMANDLOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        "GET <count> <type>",
+        "    Return top <count> entries of the specified <type> from the commandlog (-1 mean all).",
+        "    Entries are made of:",
+        "    id, timestamp,",
+        "        time in microseconds for type of slow,",
+        "        or size in bytes for type of large-request,",
+        "        or size in bytes for type of large-reply",
+        "    arguments array, client IP and port,",
+        "    client name",
+        "LEN <type>",
+        "    Return the length of the specified type of commandlog.",
+        "RESET <type>",
+        "    Reset the specified type of commandlog.",
+        "HELP",
+        "    Print this help.",
+    ]))
 }
 
 pub fn slowlog_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
@@ -1023,8 +1047,8 @@ pub fn latency_doctor(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     let cfg = &cx.eng.cfg;
     let ctx = crate::latency::ReportCtx {
         threshold_ms: cfg.latency_monitor_threshold,
-        slowlog_slower_than: cfg.slowlog_log_slower_than,
-        slowlog_max_len: cfg.slowlog_max_len,
+        slowlog_slower_than: cfg.commandlog_threshold[0],
+        slowlog_max_len: cfg.commandlog_max_len[0],
         fsync_always: cfg.get(b"appendfsync").first().is_some_and(|(_, v)| v == "always"),
         hz: cfg.hz,
         now: crate::util::now_ms() / 1000,

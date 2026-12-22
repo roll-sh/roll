@@ -14,7 +14,7 @@ use crate::db::Db;
 use crate::engine::{BlockReq, Effect, Engine, Mode, Signals};
 use crate::notify;
 use crate::types::{Hash, List, Set, Stream, ZSet};
-use crate::keyspace::{Fields, FieldsMut, KvMut, KvRef};
+use crate::keyspace::{FieldsMut, KvMut, KvRef};
 use crate::object::{Object, ObjectMut};
 use crate::value::{Entry, Kind, Str, Value, ValueRef};
 use bytes::Bytes;
@@ -61,8 +61,6 @@ pub struct KeyMut<'a> {
     /// The string lent by [`KeyMut::str`], until it goes back.
     taken: Option<Value>,
     mem: &'a mut usize,
-    /// The database's keysizes histogram, updated as the change ends.
-    sizes: &'a mut Vec<u64>,
     sig: &'a mut Signals,
     db: u16,
     old: usize,
@@ -71,10 +69,10 @@ pub struct KeyMut<'a> {
 
 impl<'a> KeyMut<'a> {
     /// (`key` is the entry's own, read from its node when needed.)
-    fn new(entry: KvMut<'a>, mem: &'a mut usize, sizes: &'a mut Vec<u64>, sig: &'a mut Signals, db: u16, key: &[u8], changed: bool) -> Self {
+    fn new(entry: KvMut<'a>, mem: &'a mut usize, sig: &'a mut Signals, db: u16, key: &[u8], changed: bool) -> Self {
         debug_assert_eq!(entry.key(), key);
         let old = entry.value_mem();
-        KeyMut { entry, taken: None, mem, sizes, sig, db, old, changed }
+        KeyMut { entry, taken: None, mem, sig, db, old, changed }
     }
 
     /// The entry with its value back in place.
@@ -132,35 +130,15 @@ impl<'a> KeyMut<'a> {
         }
     }
 
-    /// An existing string about to change in place, to at least `grow_to` bytes: raw from now
-    /// on (`dbUnshareStringValue`), its sds grown like Redis grows it (`sdsMakeRoomFor`).
-    pub fn str_in_place(&mut self, grow_to: usize) -> &mut Str {
-        let klen = self.entry.key().len();
-        let e = self.settled();
-        let len = match e.as_ref().value() {
-            ValueRef::Str(s) => s.len(),
-            _ => unreachable!("type checked by lookup"),
-        };
-        e.unshare(klen);
-        if grow_to > len {
-            e.sds_make_room(grow_to - len);
-        }
+    /// An existing string about to change in place (`dbUnshareStringValue`): raw from now on.
+    pub fn str_in_place(&mut self) -> &mut Str {
+        self.unshare();
         self.str()
     }
 
-    /// A string just created raw and exactly sized (SETRANGE, SETBIT on a new key).
-    pub fn str_new_raw(&mut self) -> &mut Str {
-        let e = self.settled();
-        let obj = (e.obj() & crate::object::SLOT) | crate::object::ENC_RAW;
-        e.set_obj(obj);
-        e.set_sds(0);
-        self.str()
-    }
-
-    /// `dbUnshareStringValue` without growing (HyperLogLog commands).
+    /// A string about to change, or just created raw (SETRANGE, SETBIT on a new key).
     pub fn unshare(&mut self) {
-        let klen = self.entry.key().len();
-        self.settled().unshare(klen);
+        self.settled().unshare();
     }
 
     /// `OBJECT ENCODING` of the value.
@@ -169,53 +147,18 @@ impl<'a> KeyMut<'a> {
         self.settled().encoding(klen)
     }
 
-    /// The string's stored encoding.
-    pub fn str_enc(&mut self) -> crate::object::StrEnc {
-        let klen = self.entry.key().len();
-        let e = self.settled();
-        match e.as_ref().value() {
-            ValueRef::Str(s) => crate::object::str_encoding(e.obj(), klen, s),
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
-
-    /// [`KeyMut::str_enc`] for a value known to be a canonical integer (INCR parsed it).
-    pub fn int_str_enc(&mut self) -> crate::object::StrEnc {
-        let klen = self.entry.key().len();
-        let e = self.settled();
-        let len = match e.as_ref().value() {
-            ValueRef::Str(s) => s.len(),
-            _ => unreachable!("type checked by lookup"),
-        };
-        crate::object::int_str_encoding(e.obj(), klen, len)
-    }
-
     /// Replace the string's bytes (in its node when they fit).
     pub fn set_str(&mut self, b: &[u8]) {
         self.settled().put_str(b);
     }
 
-    /// Whether the value is an embedded string (before replacing it: [`KeyMut::str_replaced`]).
-    pub fn embedded(&mut self) -> bool {
-        let klen = self.entry.key().len();
-        self.settled().embedded(klen)
-    }
-
-    /// The sds behind the raw string.
-    pub fn sds(&mut self) -> crate::object::Sds {
-        self.settled().sds_now()
-    }
-
-    /// Record the raw string's sds after it was reallocated (HyperLogLog updates).
-    pub fn set_sds(&mut self, sds: crate::object::Sds) {
-        self.settled().set_sds_of(sds);
-    }
-
     /// The string's content was replaced by a value created with `enc` (INCR, INCRBYFLOAT:
-    /// `dbReplaceValue`, keeping the TTL; `shared_ints` from the config).
-    pub fn str_replaced(&mut self, was_embedded: bool, enc: u8, shared_ints: bool) {
+    /// `dbReplaceValue`, keeping the TTL).
+    pub fn str_replaced(&mut self, enc: u8) {
         let klen = self.entry.key().len();
-        self.settled().revalue(was_embedded, klen, enc, true, shared_ints);
+        let e = self.settled();
+        e.set_obj(enc);
+        e.settle(klen);
     }
 
     pub fn list(&mut self) -> &mut List {
@@ -257,18 +200,11 @@ impl<'a> KeyMut<'a> {
 
 impl Drop for KeyMut<'_> {
     fn drop(&mut self) {
-        // One look at what the change left.
-        let (slot, empty) = {
-            let v = self.settled().as_ref().value();
-            (v.size_slot(), v.is_empty_aggregate())
-        };
+        let empty = self.settled().as_ref().value().is_empty_aggregate();
         let new = self.entry.value_mem();
         *self.mem = (*self.mem + new).saturating_sub(self.old);
         if self.changed {
-            // The keysizes slot is moved here, while the entry is at hand, rather than looked
-            // up again with the touched keys.
-            crate::db::Db::resize_entry_to(self.sizes, &mut self.entry, slot);
-            self.sig.touch_sized(self.db, self.entry.key());
+            self.sig.touch(self.db, self.entry.key());
         }
         if empty {
             self.sig.empty.push((self.db, Str::from_slice(self.entry.key())));
@@ -398,7 +334,7 @@ impl<'a> Cx<'a> {
         let read = self.read_stats;
         let db = self.client.db;
         let Engine { dbs, cfg, rng, stats, sig, .. } = &mut *self.eng;
-        let Db { keys, mem, keysizes: sizes, .. } = &mut dbs[db];
+        let Db { keys, mem, .. } = &mut dbs[db];
         let Some(mut entry) = (if expired { None } else { keys.get_mut(key) }) else {
             if read {
                 stats.keyspace_misses += 1;
@@ -415,7 +351,7 @@ impl<'a> Cx<'a> {
         if entry.as_ref().value().kind() != kind {
             return Err(WRONGTYPE);
         }
-        Ok(Some(KeyMut::new(entry, mem, sizes, sig, db as u16, key, true)))
+        Ok(Some(KeyMut::new(entry, mem, sig, db as u16, key, true)))
     }
 
     /// [`Cx::get_mut`] for a key this command has just checked for expiry.
@@ -424,27 +360,12 @@ impl<'a> Cx<'a> {
         let no_touch = self.client.no_touch;
         let db = self.client.db;
         let Engine { dbs, cfg, rng, sig, .. } = &mut *self.eng;
-        let Db { keys, mem, keysizes: sizes, .. } = &mut dbs[db];
+        let Db { keys, mem, .. } = &mut dbs[db];
         let mut entry = keys.get_mut(key)?;
-        if cfg.maxmemory_policy.is_lrm() {
-            entry.set_lru(Engine::lru_clock(now));
-        } else if !no_touch {
+        if !no_touch {
             Engine::touch_entry(cfg, rng, &mut entry, now);
         }
-        Some(KeyMut::new(entry, mem, sizes, sig, db as u16, key, true))
-    }
-
-    /// Mutable access to a key a module opened for reading and then changes internally (a
-    /// t-digest compressing its buffer): no access time, no signal, no propagation.
-    pub fn get_mut_quiet(&mut self, key: &[u8]) -> Option<KeyMut<'_>> {
-        if self.expire_check(key) {
-            return None;
-        }
-        let db = self.client.db;
-        let Engine { dbs, sig, .. } = &mut *self.eng;
-        let Db { keys, mem, keysizes: sizes, .. } = &mut dbs[db];
-        let entry = keys.get_mut(key)?;
-        Some(KeyMut::new(entry, mem, sizes, sig, db as u16, key, false))
+        Some(KeyMut::new(entry, mem, sig, db as u16, key, true))
     }
 
     /// Mutable access to an existing key of `kind` (`Ok(None)` if missing).
@@ -480,50 +401,35 @@ impl<'a> Cx<'a> {
     /// Create or overwrite a key. `keep_ttl` keeps an existing TTL (SET KEEPTTL); otherwise any
     /// TTL is removed.
     pub fn set(&mut self, key: &[u8], value: Value, keep_ttl: bool) {
-        self.set_value(key, value, keep_ttl, true, crate::object::ENC_AUTO);
-    }
-
-    /// Like [`Cx::set`] without the `overwritten` / `type_changed` events (`dbReplaceValue`).
-    pub fn replace(&mut self, key: &[u8], value: Value, keep_ttl: bool) {
-        self.set_value(key, value, keep_ttl, false, crate::object::ENC_AUTO);
+        self.set_encoded(key, value, keep_ttl, crate::object::ENC_AUTO);
     }
 
     /// [`Cx::set`] for a string created with encoding `enc` ([`crate::object`]): BITOP's raw
     /// result, INCRBYFLOAT's never-int one.
-    pub fn set_encoded(&mut self, key: &[u8], value: Value, keep_ttl: bool, events: bool, enc: u8) {
-        self.set_value(key, value, keep_ttl, events, enc);
-    }
-
-    fn set_value(&mut self, key: &[u8], value: Value, keep_ttl: bool, events: bool, enc: u8) {
+    pub fn set_encoded(&mut self, key: &[u8], value: Value, keep_ttl: bool, enc: u8) {
         self.expire_check(key);
         let db = self.client.db;
         let lru = self.eng.new_lru(self.now);
-        let shared_ints = self.eng.cfg.shared_integers();
         let d = &mut self.eng.dbs[db];
         match d.keys.get_mut(key) {
             Some(mut e) => {
                 let (old, old_kind) = (e.value_mem(), e.as_ref().value().kind());
                 let (new, new_kind) = (value.mem(), value.kind());
                 let hashes = old_kind == Kind::Hash || new_kind == Kind::Hash;
-                let embedded = e.embedded(key.len());
                 e.put_value(value);
                 e.set_lru(lru);
-                e.revalue(embedded, key.len(), enc, keep_ttl, shared_ints);
-                crate::db::Db::resize_entry(&mut d.keysizes, &mut e);
+                // The new object is made with the expiry the key had (`dbSetValue`), even one
+                // removed next.
+                e.set_obj(enc);
+                e.settle(key.len());
                 let had_ttl = e.expire() != 0;
                 d.mem = (d.mem + new).saturating_sub(old);
                 if had_ttl && !keep_ttl {
                     d.set_expire(key, 0);
                 }
                 if hashes {
-                    // A hash with field TTLs replaced (or installed): keep `subexpires` in sync.
-                    d.sync_subexpiry(key);
-                }
-                if events {
-                    self.eng.sig.notify(notify::OVERWRITTEN, "overwritten", db as u16, key);
-                    if old_kind != new_kind {
-                        self.eng.sig.notify(notify::TYPE_CHANGED, "type_changed", db as u16, key);
-                    }
+                    // A hash with field TTLs replaced (or installed): keep `field_expires` in sync.
+                    d.sync_field_expiry(key);
                 }
             }
             None => {
@@ -531,8 +437,7 @@ impl<'a> Cx<'a> {
                 self.eng.sig.notify(notify::NEW, "new", db as u16, key);
             }
         }
-        // Either way the keysizes slot is current (set above, or by the insert).
-        self.eng.sig.touch_sized(db as u16, key);
+        self.eng.sig.touch(db as u16, key);
     }
 
     /// Create or overwrite a key with an absolute expiry (0 = none).
@@ -604,12 +509,6 @@ impl<'a> Cx<'a> {
         self.eng.sig.notify(class, event, self.client.db as u16, key);
     }
 
-    /// An event naming some of the key's fields (hash commands), also sent on the subkey channels.
-    pub fn notify_fields<F: AsRef<[u8]>>(&mut self, class: u32, event: &'static str, key: &[u8], fields: impl IntoIterator<Item = F>) {
-        let db = self.client.db as u16;
-        self.eng.sig.notify_fields(class, event, db, key, fields);
-    }
-
     /// Signal `key` as modified (WATCH, blocked clients, propagation) without going through a
     /// `KeyMut`.
     pub fn touch(&mut self, key: &[u8]) {
@@ -661,13 +560,12 @@ impl<'a> Cx<'a> {
             return timeout_reply;
         }
         let deadline = if timeout_ms > 0 { self.now.saturating_add(timeout_ms) } else { 0 };
-        self.block = Some(BlockReq { keys, timeout_reply, deadline, args: None, unblock_on_nokey: false, wake_at: 0, rerun_on_timeout: false });
+        self.block = Some(BlockReq { keys, timeout_reply, deadline, args: None, unblock_on_nokey: false });
         Reply::Nil
     }
 
     /// [`Cx::block_on`] with extras: re-run with `args` instead of the original arguments, also
-    /// wake when a key is deleted, and/or re-run at `wake_at` (absolute Unix ms, 0 = never).
-    /// When re-blocking from a re-run, the original deadline is kept.
+    /// wake when a key is deleted. When re-blocking from a re-run, the original deadline is kept.
     pub fn block_on_ex(
         &mut self,
         keys: Vec<Str>,
@@ -675,31 +573,13 @@ impl<'a> Cx<'a> {
         timeout_reply: Reply,
         args: Option<Vec<Bytes>>,
         unblock_on_nokey: bool,
-        wake_at: i64,
     ) -> Reply {
         let r = self.block_on(keys, timeout_ms, timeout_reply);
         if let Some(b) = self.block.as_mut() {
             b.args = args;
             b.unblock_on_nokey = unblock_on_nokey;
-            b.wake_at = wake_at;
         }
         r
-    }
-
-    /// A module's `RM_BlockClientOnKeysWithFlags(…, UNBLOCK_DELETED)`: re-run with `args` when
-    /// `key` is signalled or deleted, and once more when `timeout_ms` passes (0 = never) to
-    /// answer with what there is then ([`Cx::timing_out`]).
-    pub fn block_module(&mut self, key: &[u8], timeout_ms: i64, args: Vec<Bytes>) -> Reply {
-        let r = self.block_on_ex(vec![Str::from_slice(key)], timeout_ms, Reply::NilArray, Some(args), true, 0);
-        if let Some(b) = self.block.as_mut() {
-            b.rerun_on_timeout = true;
-        }
-        r
-    }
-
-    /// Is this the re-run of a module block that timed out?
-    pub fn timing_out(&self) -> bool {
-        self.eng.blocking.timing_out
     }
 
     /// Wake clients blocked on `key` (they re-run their command) without signalling it as

@@ -14,33 +14,25 @@ use std::sync::atomic::Ordering;
 const TRIM_IDLE_SECS: i64 = 2;
 
 pub static CLIENT: &[Command] = &[
-    cmd!("id", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, id, Connection),
-    cmd!("getname", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, getname, Connection),
-    cmd!("setname", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, setname, Connection),
-    cmd!("setinfo", 4, NOSCRIPT | LOADING | STALE, 0, 0, 0, setinfo, Connection),
+    cmd!("id", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, id, Connection),
+    cmd!("getname", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, getname, Connection),
+    cmd!("setname", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, setname, Connection),
+    cmd!("setinfo", 4, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, setinfo, Connection),
     cmd!("info", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, info, Connection),
     cmd!("list", -2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, list, Connection),
     cmd!("kill", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, kill, Connection),
     cmd!("pause", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, pause, Connection),
     cmd!("unpause", 2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, unpause, Connection),
     cmd!("unblock", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, unblock, Connection),
-    cmd!("reply", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, reply, Connection),
-    cmd!("no-evict", 3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, no_evict, Connection),
-    cmd!("no-touch", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, no_touch, Connection),
+    cmd!("reply", 3, NOSCRIPT | LOADING | STALE | NO_MULTI | ALLOW_BUSY, 0, 0, 0, reply, Connection),
+    cmd!("no-evict", 3, ADMIN | NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, no_evict, Connection),
+    cmd!("no-touch", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, no_touch, Connection),
     cmd!("tracking", -3, NOSCRIPT | LOADING | STALE, 0, 0, 0, tracking, Connection),
     cmd!("trackinginfo", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, trackinginfo, Connection),
-    cmd!("caching", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, caching, Connection),
-    cmd!("getredir", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, getredir, Connection),
+    cmd!("caching", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, caching, Connection),
+    cmd!("getredir", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, getredir, Connection),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, client_help, Connection),
 ];
-
-/// `addReplySubcommandSyntaxError`.
-fn subcommand_syntax(args: &[Bytes]) -> Error {
-    Error::msg(format!(
-        "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
-        String::from_utf8_lossy(&args[1]).chars().take(128).collect::<String>()
-    ))
-}
 
 fn id(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(Reply::Int(cx.client.id as i64))
@@ -436,7 +428,7 @@ fn kill(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 fn unblock(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if args.len() > 4 {
-        return Err(subcommand_syntax(args));
+        return Err(sub_syntax(args));
     }
     let mut error = false;
     if args.len() == 4 {
@@ -462,7 +454,7 @@ fn unblock(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 fn pause(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if args.len() > 4 {
-        return Err(subcommand_syntax(args));
+        return Err(sub_syntax(args));
     }
     let mut all = true;
     if args.len() == 4 {
@@ -660,6 +652,10 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "CACHING (YES|NO)",
         "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+        "CAPA <option> [options...]",
+        "    The client claims its some capability options. Options are:",
+        "    * REDIRECT",
+        "      The client can handle redirection (standalone failover and keyless commands on replicas).",
         "GETREDIR",
         "    Return the client ID we are redirecting to when tracking is enabled.",
         "GETNAME",
@@ -673,23 +669,67 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "KILL <option> <value> [<option> <value> [...]]",
         "    Kill connections. Options are:",
         "    * ADDR (<ip:port>|<unixsocket>:0)",
-        "      Kill connections made from the specified address",
+        "      Kill connections made from the specified address.",
         "    * LADDR (<ip:port>|<unixsocket>:0)",
-        "      Kill connections made to specified local address",
-        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "      Kill connections made to the specified local address.",
+        "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
         "      Kill connections by type.",
         "    * USER <username>",
         "      Kill connections authenticated by <username>.",
         "    * SKIPME (YES|NO)",
         "      Skip killing current connection (default: yes).",
-        "    * ID <client-id>",
-        "      Kill connections by client id.",
+        "    * ID <client-id> [<client-id>...]",
+        "      Kill connections by client IDs.",
         "    * MAXAGE <maxage>",
         "      Kill connections older than the specified age.",
+        "    * FLAGS <flags>",
+        "      Kill connections that include the specified flags.",
+        "    * NAME <client-name>",
+        "      Kill connections with the specified name.",
+        "    * IDLE <idle>",
+        "      Kill connections with idle time greater than or equal to <idle> seconds.",
+        "    * LIB-NAME <library-name>",
+        "      Kill connections with the specified library name.",
+        "    * LIB-VER <library-version>",
+        "      Kill connections with the specified library version.",
+        "    * DB <db-id>",
+        "      Kill connections currently operating on the specified database ID.",
+        "    * CAPA <capa>",
+        "      Kill connections currently with the specified capa.",
+        "    * IP <ip>",
+        "      Kill connections made from the specified ip.",
         "LIST [options ...]",
         "    Return information about client connections. Options:",
-        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
         "      Return clients of specified type.",
+        "    * USER <username>",
+        "      Return clients authenticated by <username>.",
+        "    * ADDR <ip:port>",
+        "      Return clients connected from the specified address.",
+        "    * LADDR <ip:port>",
+        "      Return clients connected to the specified local address.",
+        "    * ID <client-id> [<client-id>...]",
+        "      Return clients with the specified IDs.",
+        "    * SKIPME (YES|NO)",
+        "      Exclude the current client from the list (default: no).",
+        "    * MAXAGE <maxage>",
+        "      List connections older than the specified age.",
+        "    * FLAGS <flags>",
+        "      Return clients with the specified flags.",
+        "    * NAME <client-name>",
+        "      Return clients with the specified name.",
+        "    * IDLE <idle>",
+        "      Return clients with idle time greater than or equal to <idle> seconds.",
+        "    * LIB-NAME <lib-name>",
+        "      Return clients with the specified lib name.",
+        "    * LIB-VER <lib-version>",
+        "      Return clients with the specified lib version.",
+        "    * DB <db-id>",
+        "      Return clients currently operating on the specified database ID.",
+        "    * CAPA <capa>",
+        "      Return connections currently with the specified capa.",
+        "    * IP <ip>",
+        "      Return connections made from the specified ip.",
         "UNPAUSE",
         "    Stop the current client pause, resuming traffic.",
         "PAUSE <timeout> [WRITE|ALL]",
@@ -713,6 +753,10 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "    Protect current client connection from eviction.",
         "NO-TOUCH (ON|OFF)",
         "    Will not touch LRU/LFU stats when this mode is on.",
+        "IMPORT-SOURCE (ON|OFF)",
+        "    Mark this connection as an import source if import-mode is enabled.",
+        "    Sync tools can set their connections into 'import-source' state to visit",
+        "    expired keys.",
         "HELP",
         "    Print this help.",
     ]))

@@ -20,7 +20,6 @@ pub const CATEGORIES: &[&str] = &[
     "list",
     "hash",
     "string",
-    "array",
     "bitmap",
     "hyperloglog",
     "geo",
@@ -34,14 +33,7 @@ pub const CATEGORIES: &[&str] = &[
     "connection",
     "transaction",
     "scripting",
-    "bloom",
-    "cuckoo",
-    "cms",
-    "topk",
-    "tdigest",
-    "search",
-    "timeseries",
-    "json",
+    "pathhash",
 ];
 
 const fn cat(name: &str) -> u32 {
@@ -198,7 +190,6 @@ fn fallback_categories(c: &Command) -> u32 {
         Group::Geo => cat("geo"),
         Group::Stream => cat("stream"),
         Group::Bitmap => cat("bitmap"),
-        Group::Array => cat("array"),
         Group::Server | Group::Cluster => 0,
     };
     if c.has(commands::WRITE) {

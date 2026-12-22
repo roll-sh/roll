@@ -66,11 +66,6 @@ impl Value {
         self.view().kind()
     }
 
-    /// What Redis allocates for an aggregate's encoding ([`ValueRef::alloc_size`]).
-    pub fn alloc_size(&self) -> usize {
-        self.view().alloc_size()
-    }
-
     /// Aggregates are deleted when they become empty. Strings and streams never are.
     #[inline]
     pub fn is_empty_aggregate(&self) -> bool {
@@ -80,11 +75,6 @@ impl Value {
     /// `OBJECT ENCODING`.
     pub fn encoding(&self) -> &'static str {
         self.view().encoding()
-    }
-
-    /// The keysizes histogram slot ([`ValueRef::size_slot`]).
-    pub fn size_slot(&self) -> u16 {
-        self.view().size_slot()
     }
 
     /// The value seen in place.
@@ -156,19 +146,6 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    /// What Redis allocates for an aggregate's encoding (`kvobjAllocSize` past the object and its
-    /// key; strings are measured with their object, [`crate::object::usage`]).
-    pub fn alloc_size(self) -> usize {
-        match self {
-            ValueRef::Str(_) => 0,
-            ValueRef::List(l) => l.alloc_size(),
-            ValueRef::Hash(h) => h.alloc_size(),
-            ValueRef::Set(x) => x.alloc_size(),
-            ValueRef::ZSet(z) => z.alloc_size(),
-            ValueRef::Stream(x) => x.alloc_size(),
-        }
-    }
-
     /// Aggregates are deleted when they become empty. Strings and streams never are.
     #[inline]
     pub fn is_empty_aggregate(self) -> bool {
@@ -201,21 +178,6 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    /// The keysizes histogram slot (`type * SIZE_BINS + bin`): bin 0 for an empty value, else
-    /// `floor(log2(len)) + 1` of the string length or element count (Redis' `getObjectLength`).
-    pub fn size_slot(self) -> u16 {
-        let (t, n) = match self {
-            ValueRef::Str(s) => (0, s.len()),
-            ValueRef::List(l) => (1, l.len()),
-            ValueRef::Set(s) => (2, s.len()),
-            ValueRef::ZSet(z) => (3, z.len()),
-            ValueRef::Hash(h) => (4, h.len()),
-            ValueRef::Stream(_) => return NO_SIZE,
-        };
-        let bin = (usize::BITS - n.leading_zeros()) as usize;
-        (t * SIZE_BINS + bin.min(SIZE_BINS - 1)) as u16
-    }
-
     /// An owned copy.
     pub fn to_value(self) -> Value {
         match self {
@@ -237,18 +199,13 @@ pub struct Entry {
     pub expire: i64,
     /// LRU clock (seconds, 24 bits) or LFU state (16-bit minutes + 8-bit counter), per policy.
     pub lru: u32,
-    /// The INFO keysizes histogram slot this key is counted in ([`Value::size_slot`]), kept by
-    /// [`crate::db::Db`].
-    pub sized: u16,
-    /// How Redis would hold the object: string encoding, expire slot ([`crate::object`]).
+    /// How Valkey would hold the string ([`crate::object`]).
     pub obj: u8,
-    /// A grown raw string's sds size class ([`crate::object::GROWN`]).
-    pub sds: u8,
 }
 
 impl Entry {
     pub fn new(value: Value, lru: u32) -> Self {
-        Self { value, expire: 0, lru, sized: NO_SIZE, obj: 0, sds: 0 }
+        Self { value, expire: 0, lru, obj: 0 }
     }
 
     /// A key with a TTL (RESTORE, RDB load).
@@ -261,12 +218,6 @@ impl Entry {
         self.expire != 0 && self.expire <= now
     }
 }
-
-/// Not counted in the keysizes histogram (streams).
-pub const NO_SIZE: u16 = u16::MAX;
-/// Keysizes histogram dimensions: strings, lists, sets, zsets, hashes × power-of-two bins.
-pub const SIZE_TYPES: usize = 5;
-pub const SIZE_BINS: usize = 60;
 
 /// Fixed bytes per key: the dict node plus the entry, and allocator rounding.
 pub const KEY_OVERHEAD: usize = std::mem::size_of::<Entry>() + std::mem::size_of::<Str>() + 24;

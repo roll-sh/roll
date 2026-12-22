@@ -1,8 +1,6 @@
-//! SAVE, BGSAVE, BGREWRITEAOF and BACKUP. Durability is the platform's log, so these only keep
-//! Redis' bookkeeping: a background "child" runs from the command until the next cron tick, like
-//! a fork that finishes before serverCron notices, with the same replies and INFO fields. The AOF
-//! state and the multi-part AOF manifest (file sequence numbers) are tracked so BACKUP names the
-//! files Redis would.
+//! SAVE, BGSAVE and BGREWRITEAOF. Durability is the platform's log, so these only keep Valkey's
+//! bookkeeping: a background "child" runs from the command until the next cron tick, like a fork
+//! that finishes before serverCron notices, with the same replies and INFO fields.
 
 use super::*;
 use crate::engine::{Engine, Mode};
@@ -35,70 +33,10 @@ pub enum AofState {
     On,
 }
 
-/// The AOF manifest's bookkeeping: file sequence numbers and the INCR files it lists.
-#[derive(Debug, Default)]
-pub struct AofManifest {
-    pub base_seq: u64,
-    pub incr_seq: u64,
-    pub incrs: Vec<u64>,
-    /// `appenddirname` holds files (a rewrite or an INCR wrote them).
-    pub files: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackupState {
-    #[default]
-    Idle,
-    Pending,
-    Snapshotting,
-    Incrementing,
-    Sealed,
-    Failed,
-}
-
-impl BackupState {
-    fn name(self) -> &'static str {
-        match self {
-            BackupState::Idle => "idle",
-            BackupState::Pending => "pending",
-            BackupState::Snapshotting => "snapshotting",
-            BackupState::Incrementing => "incrementing",
-            BackupState::Sealed => "sealed",
-            BackupState::Failed => "failed",
-        }
-    }
-}
-
-/// BACKUP's state: the window between START and SEAL, and the files it pinned.
-#[derive(Debug, Default)]
-pub struct Backup {
-    pub state: BackupState,
-    pub error: Option<String>,
-    pub start: i64,
-    pub end: i64,
-    pub base: Option<String>,
-    pub incr: Option<String>,
-    pub manifest: Option<String>,
-    /// The AOF directory belongs to the backup (it started the AOF on an empty one).
-    pub owns_aof_dir: bool,
-}
-
-impl Backup {
-    pub fn in_progress(&self) -> bool {
-        matches!(self.state, BackupState::Pending | BackupState::Snapshotting | BackupState::Incrementing)
-    }
-
-    fn clear_files(&mut self) {
-        (self.base, self.incr, self.manifest) = (None, None, None);
-    }
-}
-
 #[derive(Debug)]
 pub struct Persist {
     pub child: Option<Child>,
     pub aof: AofState,
-    pub manifest: AofManifest,
-    pub backup: Backup,
     pub bgsave_scheduled: bool,
     pub aof_rewrite_scheduled: bool,
     pub rdb_last_time: i64,
@@ -115,8 +53,6 @@ impl Default for Persist {
         Self {
             child: None,
             aof: AofState::Off,
-            manifest: AofManifest::default(),
-            backup: Backup::default(),
             bgsave_scheduled: false,
             aof_rewrite_scheduled: false,
             rdb_last_time: -1,
@@ -149,7 +85,7 @@ impl Persist {
 }
 
 impl Engine {
-    /// The dataset as an RDB file, the bytes Redis' SAVE writes: aux fields, the function
+    /// The dataset as an RDB file, the bytes Valkey's SAVE writes: aux fields, the function
     /// libraries, then every database with expiries and each key's idle time
     /// (LRU/LRM policies) or frequency counter (LFU policies).
     pub fn write_rdb(&self, out: &mut Vec<u8>, now: i64) -> std::io::Result<()> {
@@ -157,17 +93,17 @@ impl Engine {
         use crate::rdb::{Lru, RdbWriter};
         let policy = self.cfg.maxmemory_policy;
         let lfu = policy.is_lfu();
-        let idle = matches!(policy, Policy::AllKeysLru | Policy::VolatileLru | Policy::AllKeysLrm | Policy::VolatileLrm);
+        let idle = matches!(policy, Policy::AllKeysLru | Policy::VolatileLru);
         let ctime = (now / 1000).to_string();
         let used = self.used_memory().to_string();
         let aux = [
-            ("redis-ver", super::server::REDIS_VERSION),
+            ("valkey-ver", super::server::VALKEY_VERSION),
             ("redis-bits", "64"),
             ("ctime", &ctime),
             ("used-mem", &used),
             ("aof-base", "0"),
         ];
-        let mut w = RdbWriter::new(out, &aux, now)?;
+        let mut w = RdbWriter::new(out, &aux)?;
         for code in self.scripting.library_codes() {
             w.function(&code)?;
         }
@@ -204,7 +140,7 @@ impl Engine {
         let cfg = self.cfg.clone();
         let (mut entries, mut functions, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
         let keep_expired = self.replica;
-        crate::rdb::load(data, &cfg, |it| {
+        crate::rdb::load_snapshot(data, &cfg, |it| {
             match it {
                 LoadItem::Function(code) => functions.push(code),
                 LoadItem::Entry { db, key, entry } => entries.push((db, key, entry)),
@@ -257,59 +193,14 @@ impl Engine {
         p.latest_fork_us = started.elapsed().as_micros().max(1) as u64;
     }
 
-    /// `rewriteAppendOnlyFileBackground`: false when a child runs or a backup window is open.
+    /// `rewriteAppendOnlyFileBackground`: false when a child runs.
     fn aof_rewrite(&mut self, now_ms: i64) -> bool {
-        let p = &mut self.persist;
-        if p.child.is_some() || matches!(p.backup.state, BackupState::Snapshotting | BackupState::Incrementing) {
+        if self.persist.child.is_some() {
             return false;
         }
-        if p.aof == AofState::On {
-            // `openNewIncrAofForAppend`: writes go to a new INCR file during the rewrite.
-            p.manifest.incr_seq += 1;
-            let seq = p.manifest.incr_seq;
-            p.manifest.incrs.push(seq);
-            p.manifest.files = true;
-        }
-        p.aof_rewrite_scheduled = false;
+        self.persist.aof_rewrite_scheduled = false;
         self.fork(ChildKind::Aof, now_ms);
         true
-    }
-
-    /// `backgroundRewriteDoneHandler` on success: a new BASE, the rewritten INCRs become history.
-    fn aof_rewrite_done(&mut self) {
-        let p = &mut self.persist;
-        let m = &mut p.manifest;
-        m.base_seq += 1;
-        m.files = true;
-        if p.aof == AofState::WaitRewrite {
-            m.incr_seq += 1;
-            m.incrs.push(m.incr_seq);
-        }
-        // With the AOF open, the INCR being written stays; the others were rewritten.
-        if p.aof == AofState::Off {
-            m.incrs.clear();
-        } else if let Some(&last) = m.incrs.last() {
-            m.incrs = vec![last];
-        }
-        if p.aof == AofState::WaitRewrite {
-            p.aof = AofState::On;
-        }
-        // `backupHandleSnapshotDone`: pin the new BASE.
-        if p.backup.state == BackupState::Snapshotting {
-            let base = self.base_file_name();
-            let b = &mut self.persist.backup;
-            b.base = Some(base);
-            b.state = BackupState::Incrementing;
-        }
-    }
-
-    fn base_file_name(&self) -> String {
-        let suffix = if crate::config::aof_use_rdb_preamble(&self.cfg) { "rdb" } else { "aof" };
-        format!("{}.{}.base.{suffix}", crate::config::appendfilename(&self.cfg), self.persist.manifest.base_seq)
-    }
-
-    fn incr_file_name(&self, seq: u64) -> String {
-        format!("{}.{seq}.incr.aof", crate::config::appendfilename(&self.cfg))
     }
 
     /// `startAppendOnly`: a rewrite now (replacing a running one), or scheduled behind another
@@ -331,7 +222,7 @@ impl Engine {
         true
     }
 
-    /// `stopAppendOnly`: the rewrite is abandoned, and a backup that needed the AOF fails.
+    /// `stopAppendOnly`: the rewrite is abandoned.
     fn stop_append_only(&mut self) {
         let p = &mut self.persist;
         p.aof = AofState::Off;
@@ -339,94 +230,13 @@ impl Engine {
         if p.in_progress(ChildKind::Aof) {
             p.child = None;
         }
-        self.backup_failed("appendonly is stopped");
     }
 
-    /// Stop the AOF a backup started under `appendonly no`, keeping a postponed BGREWRITEAOF.
-    fn backup_stop_temp_aof(&mut self) {
-        if self.cfg.appendonly || self.persist.aof == AofState::Off {
-            return;
-        }
-        let postponed = self.persist.aof_rewrite_scheduled;
-        self.stop_append_only();
-        self.persist.aof_rewrite_scheduled = postponed;
-    }
-
-    /// Forget the AOF files a backup created in a directory it owned.
-    fn backup_remove_aof_dir(&mut self) {
-        if self.persist.backup.owns_aof_dir {
-            self.persist.manifest = AofManifest::default();
-        }
-    }
-
-    /// `backupSetFailed`.
-    pub(crate) fn backup_failed(&mut self, err: &str) {
-        if !self.persist.backup.in_progress() {
-            return;
-        }
-        let b = &mut self.persist.backup;
-        b.state = BackupState::Failed;
-        b.error = Some(err.to_string());
-        self.backup_stop_temp_aof();
-        self.backup_remove_aof_dir();
-        let b = &mut self.persist.backup;
-        b.clear_files();
-        b.owns_aof_dir = false;
-        b.end = 0;
-    }
-
-    /// `backupStartPendingSnapshot`: start (or join) the rewrite that makes the backup's BASE.
-    fn backup_start_snapshot(&mut self, now_ms: i64) -> bool {
-        if self.persist.backup.state != BackupState::Pending {
-            return true;
-        }
-        if self.persist.in_progress(ChildKind::Aof) {
-            // A rewrite feeding an open AOF can be reused; one without can't.
-            if self.persist.aof != AofState::Off {
-                self.persist.backup.start = now_ms / 1000;
-                self.persist.backup.state = BackupState::Snapshotting;
-            }
-            return true;
-        }
-        if self.persist.child.is_some() {
-            return true;
-        }
-        if self.persist.aof == AofState::Off {
-            self.persist.backup.owns_aof_dir = !self.persist.manifest.files && !self.persist.aof_rewrite_scheduled;
-            if !self.start_append_only(now_ms, false) {
-                self.backup_failed("failed to temporarily enable AOF for backup");
-                return false;
-            }
-        } else if !self.aof_rewrite(now_ms) {
-            self.backup_failed("failed to start AOF rewrite for backup");
-            return false;
-        }
-        if !self.persist.in_progress(ChildKind::Aof) {
-            self.backup_failed("failed to start AOF rewrite child for backup");
-            return false;
-        }
-        self.persist.backup.start = now_ms / 1000;
-        self.persist.backup.state = BackupState::Snapshotting;
-        true
-    }
-
-    /// `backupCron`: start a pending snapshot, expire a sealed backup after `backup-sealed-ttl`.
-    fn backup_cron(&mut self, now_ms: i64) {
-        self.backup_start_snapshot(now_ms);
-        let now_s = now_ms / 1000;
-        let ttl = crate::config::backup_sealed_ttl(&self.cfg);
-        let b = &mut self.persist.backup;
-        if b.state == BackupState::Sealed && ttl > 0 && b.end > 0 && now_s >= b.end && now_s - b.end >= ttl {
-            *b = Backup::default();
-        }
-    }
-
-    /// serverCron's part: the backup, a scheduled rewrite, finishing the running child, the
+    /// serverCron's part: a scheduled rewrite, finishing the running child, the
     /// `save` rules, then a scheduled BGSAVE.
     pub fn persist_cron(&mut self, now_ms: i64) {
         let now_s = now_ms / 1000;
-        self.backup_cron(now_ms);
-        if self.persist.child.is_none() && self.persist.aof_rewrite_scheduled && !self.persist.backup.in_progress() {
+        if self.persist.child.is_none() && self.persist.aof_rewrite_scheduled {
             self.aof_rewrite(now_ms);
             return;
         }
@@ -443,7 +253,9 @@ impl Engine {
                     }
                     ChildKind::Aof => {
                         self.persist.aof_last_time = now_s - c.start;
-                        self.aof_rewrite_done();
+                        if self.persist.aof == AofState::WaitRewrite {
+                            self.persist.aof = AofState::On;
+                        }
                     }
                 }
             }
@@ -456,8 +268,7 @@ impl Engine {
         }
     }
 
-    /// CONFIG SET appendonly (`updateAppendonly`): start or stop the AOF when its state differs
-    /// (a backup may have opened one under `appendonly no`).
+    /// CONFIG SET appendonly (`updateAppendonly`): start or stop the AOF when its state differs.
     pub fn set_appendonly(&mut self, on: bool, now_ms: i64, in_exec: bool) {
         if !on && self.persist.aof != AofState::Off {
             self.stop_append_only();
@@ -466,11 +277,9 @@ impl Engine {
         }
     }
 
-    /// The AOF at startup with `appendonly yes`: a BASE and an INCR are created.
+    /// The AOF at startup with `appendonly yes`.
     pub fn open_aof_at_start(&mut self) {
-        let p = &mut self.persist;
-        p.aof = AofState::On;
-        p.manifest = AofManifest { base_seq: 1, incr_seq: 1, incrs: vec![1], files: true };
+        self.persist.aof = AofState::On;
     }
 }
 
@@ -485,15 +294,29 @@ pub fn save(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(Reply::Ok)
 }
 
-/// BGSAVE [SCHEDULE]
+/// BGSAVE [SCHEDULE | CANCEL]
 pub fn bgsave(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let schedule = match args.len() {
-        1 => false,
-        2 if eq(&args[1], "schedule") => true,
-        _ => return Err(SYNTAX),
-    };
     let exec = cx.mode == Mode::Exec;
+    let now = cx.now;
     let p = &mut cx.eng.persist;
+    let mut schedule = false;
+    for a in &args[1..] {
+        if eq(a, "schedule") {
+            schedule = true;
+        } else if !eq(a, "cancel") {
+            return Err(SYNTAX);
+        } else if args.len() != 2 {
+            return Err(Error::new("ERR Cancel cannot be combined with other options"));
+        } else if p.in_progress(ChildKind::Rdb) {
+            p.kill_rdb(now);
+            return Ok(Reply::status("Background saving cancelled"));
+        } else if p.bgsave_scheduled {
+            p.bgsave_scheduled = false;
+            return Ok(Reply::status("Scheduled background saving cancelled"));
+        } else {
+            return Err(Error::new("ERR Background saving is currently not in progress or scheduled"));
+        }
+    }
     if p.in_progress(ChildKind::Rdb) {
         Err(Error::new("ERR Background save already in progress"))
     } else if p.child.is_some() || exec {
@@ -515,10 +338,7 @@ pub fn bgsave(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 pub fn bgrewriteaof(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     let exec = cx.mode == Mode::Exec;
     let p = &mut cx.eng.persist;
-    if p.backup.in_progress() {
-        p.aof_rewrite_scheduled = true;
-        Ok(Reply::status("Background append only file rewriting scheduled"))
-    } else if p.in_progress(ChildKind::Aof) {
+    if p.in_progress(ChildKind::Aof) {
         Err(Error::new("ERR Background append only file rewriting already in progress"))
     } else if p.child.is_some() || exec {
         p.aof_rewrite_scheduled = true;
@@ -528,110 +348,4 @@ pub fn bgrewriteaof(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     } else {
         Err(Error::new("ERR Can't execute an AOF background rewriting. Please check the server logs for more information."))
     }
-}
-
-/// BACKUP START
-pub fn backup_start(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let b = &cx.eng.persist.backup;
-    if b.in_progress() {
-        return Err(Error::new("ERR A backup is already in progress, ABORT it first"));
-    }
-    if b.state == BackupState::Sealed {
-        return Err(Error::new("ERR A sealed backup exists, CLEANUP it first"));
-    }
-    cx.eng.persist.backup = Backup { state: BackupState::Pending, ..Backup::default() };
-    // Not from inside EXEC: the BASE could capture half a transaction. The cron starts it.
-    if cx.mode != Mode::Exec && !cx.eng.backup_start_snapshot(cx.now) {
-        return Err(Error::new("ERR Can't start the AOF rewrite for the backup"));
-    }
-    Ok(Reply::Ok)
-}
-
-/// BACKUP SEAL: pin the INCR and the manifest; the backup is complete.
-pub fn backup_seal(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    if cx.eng.persist.backup.state != BackupState::Incrementing {
-        return Err(Error::new("ERR No backup ready to seal (must be in the incrementing state)"));
-    }
-    let m = &mut cx.eng.persist.manifest;
-    if m.incrs.is_empty() {
-        m.incr_seq += 1;
-        m.incrs.push(m.incr_seq);
-    }
-    let incr = cx.eng.incr_file_name(*cx.eng.persist.manifest.incrs.last().expect("one INCR"));
-    let manifest = format!("{}.manifest", crate::config::appendfilename(&cx.eng.cfg));
-    let b = &mut cx.eng.persist.backup;
-    (b.incr, b.manifest) = (Some(incr), Some(manifest));
-    if !cx.eng.cfg.appendonly {
-        cx.eng.persist.backup.state = BackupState::Sealed;
-        cx.eng.backup_stop_temp_aof();
-        cx.eng.backup_remove_aof_dir();
-    } else {
-        // The live AOF moves to a new INCR so the pinned one stops growing.
-        let m = &mut cx.eng.persist.manifest;
-        m.incr_seq += 1;
-        m.incrs.push(m.incr_seq);
-        cx.eng.persist.backup.state = BackupState::Sealed;
-    }
-    cx.eng.persist.backup.end = cx.now / 1000;
-    Ok(Reply::Ok)
-}
-
-/// BACKUP ABORT
-pub fn backup_abort(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    if !cx.eng.persist.backup.in_progress() {
-        return Err(Error::new("ERR No backup in progress"));
-    }
-    cx.eng.backup_failed("aborted by user");
-    Ok(Reply::Ok)
-}
-
-/// BACKUP CLEANUP
-pub fn backup_cleanup(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    if cx.eng.persist.backup.in_progress() {
-        return Err(Error::new("ERR Backup is in progress"));
-    }
-    cx.eng.persist.backup = Backup::default();
-    Ok(Reply::Ok)
-}
-
-/// BACKUP STATUS
-pub fn backup_status(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let b = &cx.eng.persist.backup;
-    Ok(Reply::Map(vec![
-        (Reply::bulk("state"), Reply::bulk(b.state.name())),
-        (Reply::bulk("error"), Reply::bulk_str(b.error.clone().unwrap_or_default())),
-        (Reply::bulk("start_time"), Reply::Int(b.start)),
-        (Reply::bulk("end_time"), Reply::Int(b.end)),
-    ]))
-}
-
-/// BACKUP LIST: absolute paths of the files pinned so far.
-pub fn backup_list(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let dir = crate::config::backupdirname(&cx.eng.cfg);
-    let root = if dir.starts_with('/') { dir } else { format!("{}/{dir}", crate::config::DIR) };
-    let b = &cx.eng.persist.backup;
-    Ok(Reply::Array([&b.base, &b.incr, &b.manifest].into_iter().flatten().map(|f| Reply::bulk_str(format!("{root}/{f}"))).collect()))
-}
-
-/// BACKUP HELP
-pub fn backup_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    Ok(help(&[
-        "BACKUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        "START",
-        "    Start a new backup into the configured 'backupdirname'.",
-        "SEAL",
-        "    Freeze the current backup (BASE + INCR + manifest).",
-        "ABORT",
-        "    Cancel a backup that has not been sealed yet.",
-        "CLEANUP",
-        "    Remove a sealed backup's files and return to idle.",
-        "STATUS",
-        "    Report the current backup state.",
-        "LIST",
-        "    List the immutable files pinned so far.",
-        "HELP",
-        "    Return this help.",
-        "HELP",
-        "    Print this help.",
-    ]))
 }

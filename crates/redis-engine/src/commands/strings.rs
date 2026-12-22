@@ -32,8 +32,8 @@ pub static COMMANDS: &[Command] = &[
     cmd!("substr", 4, READONLY, 1, 1, 1, getrange, String),
     cmd!("setrange", 4, WRITE | DENYOOM, 1, 1, 1, setrange, String),
     cmd!("lcs", -3, READONLY, 1, 2, 1, lcs, String),
-    cmd!("digest", 2, READONLY | FAST, 1, 1, 1, digest, String),
-    cmd!("delex", -2, WRITE | FAST, 1, 1, 1, delex, String),
+    cmd!("delex", 4, WRITE | FAST, 1, 1, 1, delex, String),
+    cmd!("delifeq", 3, WRITE | FAST, 1, 1, 1, delifeq, String),
 ];
 
 const TOO_BIG: Error = Error::new("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
@@ -89,64 +89,36 @@ enum Cond<'a> {
     Xx,
     IfEq(&'a [u8]),
     IfNe(&'a [u8]),
-    IfDeq(&'a [u8]),
-    IfDne(&'a [u8]),
 }
 
-fn xxh3_hex(v: &[u8]) -> String {
-    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(v))
-}
-
-fn cond_holds(cond: Cond, cur: Option<&[u8]>) -> bool {
-    match cond {
-        Cond::Any => true,
-        Cond::Nx => cur.is_none(),
-        Cond::Xx => cur.is_some(),
-        Cond::IfEq(v) => cur == Some(v),
-        Cond::IfNe(v) => cur.is_some_and(|c| c != v),
-        Cond::IfDeq(d) => cur.is_some_and(|c| xxh3_hex(c).as_bytes().eq_ignore_ascii_case(d)),
-        Cond::IfDne(d) => cur.is_some_and(|c| !xxh3_hex(c).as_bytes().eq_ignore_ascii_case(d)),
-    }
-}
-
-/// SET key value [NX | XX | IFEQ v | IFNE v | IFDEQ d | IFDNE d] [GET]
+/// SET key value [NX | XX | IFEQ v | IFNE v] [GET]
 ///     [EX s | PX ms | EXAT ts | PXAT ms | KEEPTTL]
 pub fn set(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let o = parse_ext(args, 3, ExtFor::Set)?;
-    let cond = o.cond;
-    let get = o.get;
     let exp = o.expiry(cx.now, "set")?;
     let key = &args[1];
     // GET replies first (`getGenericCommand`): a WRONGTYPE ends the command there.
-    let current: Option<Str> = if get { cx.get_str(key)?.map(Str::from_slice) } else { None };
+    let old: Option<Str> = if o.get { cx.get_str(key)?.map(Str::from_slice) } else { None };
     // Without a condition only the write's own lookup is needed (it expires a stale key first,
     // as `lookupKeyWrite` does).
-    let exists = if get { current.is_some() } else { !matches!(cond, Cond::Any) && cx.peek(key).is_some() };
-    let old_reply = |current: &Option<Str>| if get { Reply::opt_bulk(current.as_deref()) } else { Reply::Nil };
-    if (cond == Cond::Nx && exists) || (matches!(cond, Cond::Xx | Cond::IfEq(_) | Cond::IfDeq(_)) && !exists) {
-        return Ok(old_reply(&current));
+    let holds = match (o.cond, if o.cond == Cond::Any { None } else { cx.peek(key).map(|e| e.value()) }) {
+        (Cond::Any, _) | (Cond::Nx | Cond::IfNe(_), None) | (Cond::Xx, Some(_)) => true,
+        (Cond::Nx, Some(_)) | (Cond::Xx | Cond::IfEq(_), None) => false,
+        (Cond::IfEq(v), Some(ValueRef::Str(s))) => s == v,
+        (Cond::IfNe(v), Some(ValueRef::Str(s))) => s != v,
+        (Cond::IfEq(_) | Cond::IfNe(_), Some(_)) => return Err(WRONGTYPE),
+    };
+    if holds {
+        write_string(cx, key, &args[2], exp);
     }
-    // IFNE / IFDNE hold for a missing key; IF* compare an existing one (a string).
-    if exists && matches!(cond, Cond::IfEq(_) | Cond::IfNe(_) | Cond::IfDeq(_) | Cond::IfDne(_)) {
-        let cur = match &current {
-            Some(c) => c.clone(),
-            None => cx.get_str(key)?.map(Str::from_slice).unwrap_or_default(),
-        };
-        if let Cond::IfDeq(d) | Cond::IfDne(d) = cond
-            && d.len() != 16
-        {
-            // After GET's reply Redis still adds the error: two replies.
-            return if get { Ok(Reply::Seq(vec![old_reply(&current), Reply::Error(DIGEST_LEN.0.to_string())])) } else { Err(DIGEST_LEN) };
-        }
-        if !cond_holds(cond, Some(&cur)) {
-            return Ok(old_reply(&current));
-        }
-    }
-    write_string(cx, key, &args[2], exp);
-    Ok(if get { old_reply(&current) } else { Reply::Ok })
+    Ok(if o.get {
+        Reply::opt_bulk(old)
+    } else if holds {
+        Reply::Ok
+    } else {
+        Reply::Nil
+    })
 }
-
-const DIGEST_LEN: Error = Error::new("ERR must be exactly 16 hexadecimal characters");
 
 #[derive(Clone, Copy, PartialEq)]
 enum ExtFor {
@@ -155,7 +127,7 @@ enum ExtFor {
     Msetex,
 }
 
-/// SET / GETEX / MSETEX options, as `parseExtendedStringArgumentsOrReply` reads them: one
+/// SET / GETEX / MSETEX options, as `parseExtendedCommandArgumentsOrReply` reads them: one
 /// condition (repeating the same one is fine, the last value counts), one kind of expiry (the
 /// same option again replaces the time), values checked only later.
 struct Ext<'a> {
@@ -202,20 +174,8 @@ fn parse_ext(args: &[Bytes], start: usize, what: ExtFor) -> Result<Ext<'_>, Erro
         } else if let Some(v) = next.filter(|_| is_expire_opt(a) && !o.keepttl && !o.persist && !other_exp(&String::from_utf8_lossy(a))) {
             o.expire = Some((a, v));
             i += 1;
-        } else if let Some(v) = next.filter(|_| what == ExtFor::Set && (eq(a, "ifeq") || eq(a, "ifne") || eq(a, "ifdeq") || eq(a, "ifdne"))) {
-            let c = if eq(a, "ifeq") {
-                Cond::IfEq(v)
-            } else if eq(a, "ifne") {
-                Cond::IfNe(v)
-            } else if eq(a, "ifdeq") {
-                Cond::IfDeq(v)
-            } else {
-                Cond::IfDne(v)
-            };
-            if !cond_ok(&c) {
-                return Err(SYNTAX);
-            }
-            o.cond = c;
+        } else if let Some(v) = next.filter(|_| what == ExtFor::Set && (eq(a, "ifeq") || eq(a, "ifne")) && o.cond == Cond::Any) {
+            o.cond = if eq(a, "ifeq") { Cond::IfEq(v) } else { Cond::IfNe(v) };
             i += 1;
         } else {
             return Err(SYNTAX);
@@ -225,20 +185,25 @@ fn parse_ext(args: &[Bytes], start: usize, what: ExtFor) -> Result<Ext<'_>, Erro
     Ok(o)
 }
 
+/// `deleteExpiredKeyFromOverwriteAndPropagate`, if the key exists: a command gave it a time that
+/// has passed, so it expires at once, propagated as its deletion.
+fn expire_overwritten(cx: &mut Cx, key: &Bytes) {
+    if cx.delete(key) {
+        cx.notify(notify::EXPIRED, "expired", key);
+        let del = if cx.cfg().lazyfree_lazy_expire { "UNLINK" } else { "DEL" };
+        cx.propagate_as(vec![b(del), key.clone()]);
+        cx.eng.stats.expired_keys += 1;
+    } else {
+        cx.no_propagate();
+    }
+}
+
 /// Store a string with SET semantics (notifications, propagation with absolute expiry).
 fn write_string(cx: &mut Cx, key: &Bytes, value: &Bytes, exp: Expiry) {
     match exp {
         Expiry::At(at) if at <= cx.now => {
-            // Already expired: an existing key is deleted (propagated as a DEL) and nothing is
-            // stored; stats count it as set and expired.
-            if cx.delete(key) {
-                cx.notify(notify::GENERIC, "del", key);
-                let del = if cx.cfg().lazyfree_lazy_server_del { "UNLINK" } else { "DEL" };
-                cx.propagate_as(vec![b(del), key.clone()]);
-            } else {
-                cx.changes(0);
-            }
-            cx.eng.stats.expired_keys += 1;
+            // Already expired: nothing is stored, and a key that was there expires.
+            expire_overwritten(cx, key);
         }
         Expiry::At(at) => {
             cx.set_with_expire(key, Value::str(value), at);
@@ -299,15 +264,10 @@ pub fn getdel(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 pub fn getex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let o = parse_ext(args, 2, ExtFor::Get)?;
     let key = &args[1];
-    let Some(v) = cx.get_str(key)?.map(Str::from_slice) else { return Ok(Reply::Nil) };
-    // The time is checked once the key is known to be a string.
     let exp = o.expiry(cx.now, "getex")?;
+    let Some(v) = cx.get_str(key)?.map(Str::from_slice) else { return Ok(Reply::Nil) };
     match exp {
-        Expiry::At(at) if at <= cx.now => {
-            cx.delete(key);
-            cx.notify(notify::GENERIC, "del", key);
-            cx.propagate_as(vec![b("DEL"), key.clone()]);
-        }
+        Expiry::At(at) if at <= cx.now => expire_overwritten(cx, key),
         Expiry::At(at) => {
             cx.set_expire(key, at);
             cx.notify(notify::GENERIC, "expire", key);
@@ -371,11 +331,11 @@ fn msetex_keys(args: &[Bytes]) -> Vec<usize> {
 pub fn msetex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let n = match parse_i64(&args[1]) {
         Some(n) if (1..=i32::MAX as i64).contains(&n) => n as usize,
-        _ => return Err(Error::new("ERR invalid numkeys value")),
+        _ => return Err(Error::new("ERR invalid numkeys value or out of range")),
     };
     let data_end = 2 + 2 * n;
     if args.len() < data_end {
-        return Err(Error::new("ERR wrong number of key-value pairs"));
+        return Err(SYNTAX);
     }
     let o = parse_ext(args, data_end, ExtFor::Msetex)?;
     let (nx, xx) = (o.cond == Cond::Nx, o.cond == Cond::Xx);
@@ -397,11 +357,10 @@ pub fn msetex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             Expiry::KeepTtl => cx.set(k, Value::str(v), true),
             _ => cx.set(k, Value::str(v), false),
         }
-        // `expire` first, then `set` (msetexCommand).
+        cx.notify(notify::STRING, "set", k);
         if matches!(exp, Expiry::At(_)) {
             cx.notify(notify::GENERIC, "expire", k);
         }
-        cx.notify(notify::STRING, "set", k);
         prop.push((*k).clone());
         prop.push((*v).clone());
     }
@@ -429,12 +388,7 @@ pub fn append(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         }
     let existed = cx.peek(&args[1]).is_some();
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
-    let s = if existed {
-        let to = e.str().len() + args[2].len();
-        e.str_in_place(to)
-    } else {
-        e.str()
-    };
+    let s = if existed { e.str_in_place() } else { e.str() };
     s.extend_from_slice(&args[2]);
     let len = s.len();
     e.notify(notify::STRING, "append");
@@ -446,24 +400,19 @@ pub fn strlen(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 fn incr_generic(cx: &mut Cx, key: &Bytes, by: i64) -> CmdResult {
-    let shared_ints = cx.cfg().shared_integers();
     // One lookup for an existing key (`lookupKeyWrite`, then the value changed through it).
     let found = cx.get_mut_kind(key, Kind::String)?;
     let Some(mut e) = found else {
         drop(found);
-        let mut e = cx.get_or_create(key, Kind::String)?;
-        let enc = e.str_enc();
-        return incr_store(e, enc, by, shared_ints);
+        let e = cx.get_or_create(key, Kind::String)?;
+        return incr_store(e, by);
     };
     let cur = match e.view() {
         ValueRef::Str(s) => parse_i64(s),
         _ => unreachable!("type checked by lookup"),
     };
     match cur.ok_or(NOT_INT).and_then(|cur| cur.checked_add(by).ok_or(OVERFLOW)) {
-        Ok(new) => {
-            let enc = e.int_str_enc();
-            incr_store(e, enc, new, shared_ints)
-        }
+        Ok(new) => incr_store(e, new),
         Err(err) => {
             e.unchanged();
             Err(err)
@@ -471,13 +420,10 @@ fn incr_generic(cx: &mut Cx, key: &Bytes, by: i64) -> CmdResult {
     }
 }
 
-/// Store INCR's result: an int-encoded value (`enc`, the stored encoding) changes in place;
-/// anything else is replaced.
-fn incr_store(mut e: crate::cx::KeyMut, enc: crate::object::StrEnc, new: i64, shared_ints: bool) -> CmdResult {
+/// Store INCR's result, an int-encoded value.
+fn incr_store(mut e: crate::cx::KeyMut, new: i64) -> CmdResult {
     e.set_str(itoa::Buffer::new().format(new).as_bytes());
-    if enc != crate::object::StrEnc::Int {
-        e.str_replaced(enc == crate::object::StrEnc::Embstr, crate::object::ENC_AUTO, shared_ints);
-    }
+    e.str_replaced(crate::object::ENC_AUTO);
     e.notify(notify::STRING, "incrby");
     Ok(Reply::Int(new))
 }
@@ -509,17 +455,15 @@ pub fn incrbyfloat(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !decimal::valid(&args[2]) {
         return Err(NOT_FLOAT);
     }
-    let shared_ints = cx.cfg().shared_integers();
     let new = decimal::incr_by_float(&cur, &args[2]).map_err(|e| match e {
         IncrError::NotFloat => NOT_FLOAT,
         IncrError::NanOrInf => Error::new("ERR increment would produce NaN or Infinity"),
     })?;
     let mut e = cx.get_or_create(key, Kind::String)?;
-    let embedded = e.embedded();
     let s = e.str();
     s.clear();
     s.extend_from_slice(new.as_bytes());
-    e.str_replaced(embedded, crate::object::ENC_STR, shared_ints);
+    e.str_replaced(crate::object::ENC_STR);
     e.notify(notify::STRING, "incrbyfloat");
     drop(e);
     let nb = Bytes::from(new);
@@ -538,7 +482,7 @@ enum IncrExpire {
     At(i64),
 }
 
-/// INCREX key [BYINT n | BYFLOAT f] [LBOUND l] [UBOUND u] [SATURATE]
+/// INCREX key [NX | XX] [BYINT n | BYFLOAT f] [LBOUND l] [UBOUND u] [SATURATE]
 /// [EX s | PX ms | EXAT s | PXAT ms | PERSIST] [ENX]
 pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let msg = |m: &str| Error::msg(format!("ERR {m}"));
@@ -546,6 +490,7 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let (mut saturate, mut enx) = (false, false);
     let mut expire: Option<(&Bytes, &Bytes)> = None;
     let mut persist = false;
+    let mut cond = Cond::Any;
     let mut j = 2;
     while j < args.len() {
         let next = args.get(j + 1);
@@ -573,6 +518,8 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         } else if eq(a, "ubound") && next.is_some() && ub.is_none() {
             ub = next;
             j += 1;
+        } else if (eq(a, "nx") || eq(a, "xx")) && cond == Cond::Any {
+            cond = if eq(a, "nx") { Cond::Nx } else { Cond::Xx };
         } else if eq(a, "saturate") && !saturate {
             saturate = true;
         } else if eq(a, "enx") && !enx && !persist {
@@ -615,14 +562,15 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             Bounds::Int(lo, hi)
         }
     };
-    if enx && expire.is_none() && !persist {
+    if enx && expire.is_none() {
         return Err(msg("ENX flag requires an expiration"));
     }
     let expire_at = expire.map(|(o, v)| expire_value(o, v, cx.now, "increx")).transpose()?;
 
     let key = &args[1];
     let cur = cx.get_str(key)?.map(|s| s.to_vec());
-    let exists = cur.is_some();
+    // A declined operation reports the current value and no change.
+    let declined = (cond == Cond::Nx && cur.is_some()) || (cond == Cond::Xx && cur.is_none());
     let resp3 = cx.resp() == 3;
     let human = |v: &Ld| if resp3 { Reply::Raw(Bytes::from(format!(",{}\r\n", v.human()))) } else { Reply::bulk(v.human()) };
     let (new, reply) = match (by, bounds) {
@@ -633,6 +581,9 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             };
             if old.is_inf() {
                 return Err(msg("value cannot be Infinity"));
+            }
+            if declined {
+                return Ok(Reply::Array(vec![human(&old), human(&Ld::ZERO)]));
             }
             let mut v = old.add(&incr);
             let overflow = v.is_inf();
@@ -653,6 +604,9 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
                 Some(s) => parse_i64(s).ok_or(NOT_INT)?,
                 None => 0,
             };
+            if declined {
+                return Ok(Reply::Array(vec![Reply::Int(old), Reply::Int(0)]));
+            }
             let (mut v, overflow) = old.overflowing_add(incr);
             if overflow || v > hi || v < lo {
                 if !saturate {
@@ -671,13 +625,7 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if let Some(at) = new_ttl
         && at <= cx.now
     {
-        // Already expired: the key goes away (replicated as DEL).
-        if exists && cx.delete(key) {
-            cx.notify(notify::GENERIC, "del", key);
-            cx.propagate_as(vec![b("DEL"), key.clone()]);
-        } else {
-            cx.no_propagate();
-        }
+        expire_overwritten(cx, key);
         return Ok(reply);
     }
     let what = if persist {
@@ -689,9 +637,9 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     };
     if float {
         // createStringObjectFromLongDouble: a string object, never int-encoded.
-        cx.set_encoded(key, Value::str(new.as_bytes()), true, false, crate::object::ENC_STR);
+        cx.set_encoded(key, Value::str(new.as_bytes()), true, crate::object::ENC_STR);
     } else {
-        cx.replace(key, Value::str(new.as_bytes()), true);
+        cx.set(key, Value::str(new.as_bytes()), true);
     }
     cx.changes(1);
     let nb = Bytes::from(new);
@@ -754,7 +702,7 @@ pub fn setrange(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(TOO_BIG);
     }
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
-    let s = if cur_len.is_some() { e.str_in_place(offset + value.len()) } else { e.str_new_raw() };
+    let s = e.str_in_place();
     if s.len() < offset + value.len() {
         s.resize(offset + value.len(), 0);
     }
@@ -875,52 +823,33 @@ pub fn lcs(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     Ok(Reply::bulk(out))
 }
 
-pub fn digest(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    Ok(match cx.get_str(&args[1])? {
-        Some(s) => Reply::bulk_str(xxh3_hex(s)),
-        None => Reply::Nil,
-    })
+/// DELEX key IFEQ | IFNE value
+pub fn delex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let equal = if eq(&args[2], "ifeq") {
+        true
+    } else if eq(&args[2], "ifne") {
+        false
+    } else {
+        return Err(SYNTAX);
+    };
+    delete_if(cx, &args[1], &args[3], equal)
 }
 
-/// DELEX key [IFEQ v | IFNE v | IFDEQ d | IFDNE d]
-pub fn delex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let key = &args[1];
-    match args.len() {
-        2 => {}
-        4 => {
-            // A missing key first, then its type, then the condition (`delexCommand`).
-            let cur = match cx.get(key) {
-                None => return Ok(Reply::Int(0)),
-                Some(ValueRef::Str(s)) => s,
-                Some(_) => return Err(Error::new("ERR Key should be of string type if conditions are specified")),
-            };
-            let v = &args[3][..];
-            let a = &args[2];
-            let cond = if eq(a, "ifeq") {
-                Cond::IfEq(v)
-            } else if eq(a, "ifne") {
-                Cond::IfNe(v)
-            } else if eq(a, "ifdeq") {
-                Cond::IfDeq(v)
-            } else if eq(a, "ifdne") {
-                Cond::IfDne(v)
-            } else {
-                return Err(Error::new("ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE"));
-            };
-            if matches!(cond, Cond::IfDeq(_) | Cond::IfDne(_)) && v.len() != 16 {
-                return Err(DIGEST_LEN);
-            }
-            if !cond_holds(cond, Some(cur)) {
-                return Ok(Reply::Int(0));
-            }
-        }
-        _ => return Err(arity_error("delex")),
-    }
-    if cx.delete(key) {
+/// DELIFEQ key value
+pub fn delifeq(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    delete_if(cx, &args[1], &args[2], true)
+}
+
+fn delete_if(cx: &mut Cx, key: &Bytes, value: &[u8], equal: bool) -> CmdResult {
+    let holds = match cx.peek(key).map(|e| e.value()) {
+        None => false,
+        Some(ValueRef::Str(s)) => (s == value) == equal,
+        Some(_) => return Err(WRONGTYPE),
+    };
+    if holds {
+        cx.delete(key);
         cx.notify(notify::GENERIC, "del", key);
         cx.propagate_as(vec![b("DEL"), key.clone()]);
-        Ok(Reply::Int(1))
-    } else {
-        Ok(Reply::Int(0))
     }
+    Ok(Reply::Int(holds as i64))
 }

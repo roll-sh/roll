@@ -163,13 +163,13 @@ fn save_filtered(eng: &redis_engine::Engine, functions: bool, out: &mut Vec<u8>)
     let ctime = (now / 1000).to_string();
     let used = eng.used_memory().to_string();
     let aux = [
-        ("redis-ver", redis_engine::commands::server::REDIS_VERSION),
+        ("valkey-ver", redis_engine::commands::server::VALKEY_VERSION),
         ("redis-bits", "64"),
         ("ctime", &ctime),
         ("used-mem", &used),
         ("aof-base", "0"),
     ];
-    let mut w = RdbWriter::new(out, &aux, now)?;
+    let mut w = RdbWriter::new(out, &aux)?;
     if functions {
         for code in eng.scripting.library_codes() {
             w.function(&code)?;

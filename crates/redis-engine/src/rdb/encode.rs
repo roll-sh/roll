@@ -1,4 +1,4 @@
-//! Value → RDB, byte-identical to Redis 8 (`rdbSaveObject` and friends).
+//! Value → RDB, byte-identical to Valkey 9.2 (`rdbSaveObject` and friends).
 
 use super::listpack::LpWriter;
 use super::{RDB_VERSION, crc64, lzf, op, ty};
@@ -76,29 +76,22 @@ pub(crate) fn type_of(v: ValueRef<'_>) -> u8 {
         ValueRef::Set(_) => ty::SET,
         ValueRef::ZSet(z) if z.is_listpack() => ty::ZSET_LISTPACK,
         ValueRef::ZSet(_) => ty::ZSET_2,
-        ValueRef::Hash(h) if h.is_listpack_ex() => ty::HASH_LISTPACK_EX,
+        ValueRef::Hash(h) if h.has_expiring() => ty::HASH_2,
         ValueRef::Hash(h) if h.is_listpack() => ty::HASH_LISTPACK,
-        ValueRef::Hash(h) if h.min_expire() != 0 => ty::HASH_METADATA,
         ValueRef::Hash(_) => ty::HASH,
-        ValueRef::Stream(_) => ty::STREAM_LISTPACKS_5,
+        ValueRef::Stream(_) => ty::STREAM_LISTPACKS_3,
     }
 }
 
 /// Serializes values into `out`, with reusable scratch buffers.
+#[derive(Default)]
 pub(crate) struct Encoder {
     pub out: Vec<u8>,
     lp: Vec<u8>,
     z: Vec<u8>,
-    now: i64,
-    /// Writing a `DUMP` payload (self-contained) rather than a file.
-    pub dump: bool,
 }
 
 impl Encoder {
-    pub fn new(now: i64) -> Self {
-        Encoder { out: Vec::new(), lp: Vec::new(), z: Vec::new(), now, dump: false }
-    }
-
     #[inline]
     fn string(&mut self, s: &[u8]) {
         put_string(&mut self.out, s, &mut self.z);
@@ -214,18 +207,8 @@ impl Encoder {
     }
 
     fn hash(&mut self, h: &Hash) {
-        if h.is_listpack_ex() {
-            // The registered next expiry (`ExpireMeta`), 0 when not registered.
-            self.ms(h.subexpiry());
-            let mut w = LpWriter::new(&mut self.lp);
-            for (f, v, at) in h.iter() {
-                w.str(f);
-                w.str(v);
-                w.int(at);
-            }
-            w.finish();
-            self.flush_lp();
-        } else if h.is_listpack() {
+        let ttls = h.has_expiring();
+        if h.is_listpack() && !ttls {
             let mut w = LpWriter::new(&mut self.lp);
             for (f, v, _) in h.iter() {
                 w.str(f);
@@ -233,19 +216,15 @@ impl Encoder {
             }
             w.finish();
             self.flush_lp();
-        } else {
-            let min = h.min_expire();
-            if min != 0 {
-                self.ms(min);
-            }
-            self.len(h.len() as u64);
-            for (f, v, at) in h.iter() {
-                if min != 0 {
-                    // Relative to the minimum, +1 so that 0 keeps meaning "no TTL".
-                    self.len(if at == 0 { 0 } else { (at - min) as u64 + 1 });
-                }
-                self.string(f);
-                self.string(v);
+            return;
+        }
+        self.len(h.len() as u64);
+        for (f, v, at) in h.iter() {
+            self.string(f);
+            self.string(v);
+            if ttls {
+                // -1: no expiry (`EXPIRY_NONE`).
+                self.ms(if at == 0 { -1 } else { at });
             }
         }
     }
@@ -315,32 +294,7 @@ impl Encoder {
                     self.id(id);
                 }
             }
-            let nacked = g.nacked_count();
-            self.len(nacked as u64);
-            for id in g.by_time().take(nacked) {
-                self.id(id);
-            }
         }
-
-        self.len(s.idmp_duration);
-        self.len(s.idmp_maxsize);
-        // IIDs older than the IDMP window are dropped (a producer left with none is written
-        // with count 0).
-        let cutoff = self.now as i128 - s.idmp_duration as i128 * 1000;
-        let producers = s.idmp.producers();
-        self.len(s.idmp.producers().count() as u64);
-        for (pid, p) in producers {
-            self.string(pid);
-            let expired = p.entries().take_while(|(_, id)| (id.ms as i128) <= cutoff).count();
-            self.len((p.len() - expired) as u64);
-            for (iid, id) in p.entries().skip(expired) {
-                self.string(iid);
-                self.len(id.ms);
-                self.len(id.seq);
-            }
-        }
-        self.len(s.iids_added);
-        self.len(s.iids_duplicates);
     }
 }
 
@@ -364,10 +318,10 @@ pub struct RdbWriter<W: Write> {
 }
 
 impl<W: Write> RdbWriter<W> {
-    /// Write the `REDIS0015` magic and `aux` fields.
-    pub fn new(w: W, aux: &[(&str, &str)], now_ms: i64) -> io::Result<Self> {
-        let mut r = RdbWriter { w, crc: 0, enc: Encoder::new(now_ms) };
-        r.enc.out.extend_from_slice(format!("REDIS{RDB_VERSION:04}").as_bytes());
+    /// Write the `VALKEY081` magic and `aux` fields.
+    pub fn new(w: W, aux: &[(&str, &str)]) -> io::Result<Self> {
+        let mut r = RdbWriter { w, crc: 0, enc: Encoder::default() };
+        r.enc.out.extend_from_slice(format!("VALKEY{RDB_VERSION:03}").as_bytes());
         for (k, v) in aux {
             r.enc.out.push(op::AUX);
             r.enc.string(k.as_bytes());

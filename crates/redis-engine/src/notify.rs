@@ -14,17 +14,10 @@ pub const STREAM: u32 = 1 << 10; // t
 pub const KEY_MISS: u32 = 1 << 11; // m
 pub const MODULE: u32 = 1 << 12; // d
 pub const NEW: u32 = 1 << 13; // n
-pub const ARRAY: u32 = 1 << 14; // a
-pub const OVERWRITTEN: u32 = 1 << 15; // o
-pub const TYPE_CHANGED: u32 = 1 << 16; // c
-pub const SUBKEYSPACE: u32 = 1 << 17; // S
-pub const SUBKEYEVENT: u32 = 1 << 18; // T
-pub const SUBKEYSPACEITEM: u32 = 1 << 19; // I
-pub const SUBKEYSPACEEVENT: u32 = 1 << 20; // V
+pub const PATH_HASH: u32 = 1 << 14; // p
 
-pub const SUBKEY_ALL: u32 = SUBKEYSPACE | SUBKEYEVENT | SUBKEYSPACEITEM | SUBKEYSPACEEVENT;
-/// `A`: every class except `m`, `n`, `o`, `c` and the subkey ones.
-pub const ALL: u32 = GENERIC | STRING | LIST | SET | HASH | ZSET | EXPIRED | EVICTED | STREAM | MODULE | ARRAY;
+/// `A`: every class except `m` and `n`.
+pub const ALL: u32 = GENERIC | STRING | LIST | SET | HASH | ZSET | EXPIRED | EVICTED | STREAM | MODULE | PATH_HASH;
 
 pub fn parse_flags(s: &str) -> Option<u32> {
     let mut f = 0;
@@ -44,14 +37,8 @@ pub fn parse_flags(s: &str) -> Option<u32> {
             't' => STREAM,
             'm' => KEY_MISS,
             'd' => MODULE,
-            'a' => ARRAY,
+            'p' => PATH_HASH,
             'n' => NEW,
-            'o' => OVERWRITTEN,
-            'c' => TYPE_CHANGED,
-            'S' => SUBKEYSPACE,
-            'T' => SUBKEYEVENT,
-            'I' => SUBKEYSPACEITEM,
-            'V' => SUBKEYSPACEEVENT,
             _ => return None,
         };
     }
@@ -74,25 +61,14 @@ pub fn flags_to_string(f: u32) -> String {
             (EVICTED, 'e'),
             (STREAM, 't'),
             (MODULE, 'd'),
-            (ARRAY, 'a'),
-            (NEW, 'n'),
-            (OVERWRITTEN, 'o'),
-            (TYPE_CHANGED, 'c'),
+            (PATH_HASH, 'p'),
         ] {
             if f & bit != 0 {
                 s.push(c);
             }
         }
     }
-    for (bit, c) in [
-        (KEYSPACE, 'K'),
-        (KEYEVENT, 'E'),
-        (KEY_MISS, 'm'),
-        (SUBKEYSPACE, 'S'),
-        (SUBKEYEVENT, 'T'),
-        (SUBKEYSPACEITEM, 'I'),
-        (SUBKEYSPACEEVENT, 'V'),
-    ] {
+    for (bit, c) in [(NEW, 'n'), (KEYSPACE, 'K'), (KEYEVENT, 'E'), (KEY_MISS, 'm')] {
         if f & bit != 0 {
             s.push(c);
         }
