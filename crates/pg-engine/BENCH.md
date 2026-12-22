@@ -3495,6 +3495,50 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Heap model memory and matched connections (cand/a367-22, 2026-12-22)
+
+| Fresh connect 100, quick scoreboard with SCRAM | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| Whole phase, s | 6.969 | 4.351 | 4.538 | 7.531 |
+| 50 connects with SELECT 1, ms each | 17.986 | 5.557 | 7.386 | 17.940 |
+| Server CPU, s | 2.660 | 0.366 | 0.384 | 2.568 |
+| Peak anon + shmem, MiB | 244.348 | 48.656 | 47.078 | 243.941 |
+
+| Plain dist base, SF 0.05 after 3.5 s disconnected | Default | Close after 1 s | Close after 1 s | Default |
+|---|---:|---:|---:|---:|
+| Before repeat, MiB | 154.18 | 62.91 | 98.52 | 154.87 |
+| After repeat, MiB | 154.61 | 205.29 | 208.09 | 155.69 |
+| Server CPU during gap, s | 0.0004 | 0.7432 | 0.7174 | 0.0005 |
+| Repeat, G user instructions | 5.605 | 8.104 | 8.105 | 5.608 |
+| Repeat, G user cycles | 3.927 | 5.212 | 5.085 | 3.714 |
+| Repeat, s | 1.496 | 1.668 | 1.667 | 1.594 |
+
+| Verify probe, SF 0.05, bytes after all 22 queries | Base | Range alone | Range and scan by row number |
+|---|---:|---:|---:|
+| Heap and btree model capacity | 43,414,854 | 38,479,218 | 31,106,046 |
+| Used block cache | 73,747,792 | 73,747,792 | 73,747,792 |
+
+| Plain dist, SF 0.05, mean of both orders | Base | Candidate | Change |
+|---|---:|---:|---:|
+| After load, MiB | 137.95 | 131.12 | −5.0% |
+| After first pass, MiB | 157.07 | 148.29 | −5.6% |
+| Before repeat, MiB | 154.64 | 146.83 | −5.1% |
+| After repeat, MiB | 157.59 | 150.05 | −4.8% |
+| Load, G user instructions / G user cycles / s | 15.036 / 7.619 / 3.004 | 15.052 / 7.983 / 2.981 | +0.1% / +4.8% / −0.8% |
+| First pass, same units | 5.997 / 3.984 / 1.674 | 5.914 / 3.983 / 1.569 | −1.4% / 0.0% / −6.3% |
+| Repeat, same units | 5.604 / 3.963 / 1.522 | 5.546 / 3.869 / 1.551 | −1.0% / −2.4% / +1.9% |
+| Timing control, load | 15.034 / 7.515 / 2.570 | 15.061 / 7.501 / 2.568 | +0.2% / −0.2% / −0.1% |
+| Timing control, first pass | 5.997 / 3.961 / 1.544 | 5.915 / 3.939 / 1.543 | −1.4% / −0.6% / −0.1% |
+| Timing control, repeat each query three times | 16.927 / 11.727 / 3.074 | 16.748 / 11.352 / 2.828 | −1.1% / −3.2% / −8.0% |
+| After three repetitions, MiB | 158.60 | 150.96 | −4.8% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Base `c6370856c6` (same tree as `88ad179e6a`), candidate `cbc89542dc`. Plain dist, 2 GiB cache, SCRAM. |
+| Lane A, foreign cores | Connect 0.37 / 0.59, close 0.83 / 0.83, probe 0.62 / 0.73 / 0.63, main 0.92 / 0.87, timing control 0.84 / 0.79. |
+| TPC-H | Fresh server per arm, load then all 22 queries, disconnect for 3.5 s, then all 22 again. Row counts and hashes matched every pass. |
+| Counters | Whole server cgroup user counters, client wall time, cgroup anon + shmem at phase boundaries. Model capacity includes reserved space. The close experiment includes saving, reopening and warming caches. |
+
 ## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
 
 | Quick scoreboard with SCRAM, fresh clusters, DDL then connect | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |

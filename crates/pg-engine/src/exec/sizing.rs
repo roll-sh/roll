@@ -7050,6 +7050,53 @@ fn freeze_cutoffs(v: &Vis, freeze: bool, ctx: &ExecCtx) -> crate::txn::multixact
     }
 }
 
+/// The command option overrides the heap's (or TOAST heap's) storage
+/// parameter, which in turn overrides the session setting.
+fn vacuum_truncate(t: &Table, ctx: &ExecCtx, name: &str) -> bool {
+    VACUUM_TRUNCATE.with(|c| c.get()).unwrap_or_else(|| match option(&t.options, name) {
+        Some(v) => crate::types::text::parse_bool(&v).unwrap_or(true),
+        None => ctx.sess.settings.borrow().bool("vacuum_truncate"),
+    })
+}
+
+fn vacuum_cleanup(t: &Table, name: &str) -> Option<bool> {
+    VACUUM_INDEX_CLEANUP.with(|c| c.get()).or_else(|| option(&t.options, name).and_then(|v| crate::types::text::parse_bool(&v).ok()))
+}
+
+/// An estimate cannot identify a partially empty tail. When no rows
+/// remain, every page can go unless dead index entries still need it.
+pub(crate) fn may_truncate_empty(t: &Table, ctx: &ExecCtx) -> bool {
+    is_estimated(t.oid, &ctx.sess.db)
+        && vacuum_truncate(t, ctx, "vacuum_truncate")
+        && ((t.indexes.is_empty() && t.pkey_index.is_none()) || vacuum_cleanup(t, "vacuum_index_cleanup") != Some(false))
+}
+
+/// Under AccessExclusive, recheck that the empty scan is still current.
+/// Without per-version xids in the estimate, keep the pages if an older
+/// snapshot could still need them. Index files keep their own sizes.
+pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
+    let db = &ctx.sess.db;
+    let xids = db.xids();
+    let next = xids.next();
+    let own = ctx.txn.borrow().xid_if_assigned();
+    let start = index_prefix(t.oid, 0);
+    let required = own.filter(|x| *x + 1 == next).unwrap_or(next);
+    if xids.horizon() < required
+        || db.store.changed_since(&start, &prefix_end(&start), ctx.txn.borrow().snapshot_ts())
+    {
+        return None;
+    }
+    let mut rf = db.relfiles.of(t.oid).write();
+    let e = rf.estimated.get_mut(&t.oid)?;
+    let mut report = VacuumReport::default();
+    report.heap.rel_pages = e.pages;
+    report.heap.scanned = e.pages;
+    *e = EstHeap { limit: max_limit(), order: EstOrder::InOrder, vm: true, ..Default::default() };
+    db.relfiles.pages.lock().forget(t.oid);
+    full_next(db, &mut rf, t.oid);
+    Some(report)
+}
+
 /// Lazy VACUUM of a table (and of its TOAST table).
 pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
     let gin = gin_cleanup_pages(t, ctx)?;
@@ -7077,30 +7124,14 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         return Ok(None);
     };
     let v = vis_for(xids, t.oid, ctx);
-    // VACUUM's TRUNCATE option, else the vacuum_truncate storage parameter (its toast.
-    // one for the TOAST table).
-    // (Else the vacuum_truncate setting.)
-    let opt = VACUUM_TRUNCATE.with(|c| c.get());
-    let guc = ctx.sess.settings.borrow().bool("vacuum_truncate");
-    let truncate = |name: &str| {
-        opt.unwrap_or_else(|| match option(&t.options, name) {
-            Some(v) => crate::types::text::parse_bool(&v).unwrap_or(true),
-            None => guc,
-        })
-    };
     let (skip, freeze) = VACUUM_SKIP.with(|c| c.get());
-    // INDEX_CLEANUP, else the vacuum_index_cleanup storage parameter (auto, or a bool).
-    let cleanup_opt = VACUUM_INDEX_CLEANUP.with(|c| c.get());
-    let cleanup = |name: &str| {
-        cleanup_opt.or_else(|| option(&t.options, name).and_then(|v| crate::types::text::parse_bool(&v).ok()))
-    };
-    let main_cleanup = cleanup("vacuum_index_cleanup");
+    let main_cleanup = vacuum_cleanup(t, "vacuum_index_cleanup");
     let cut = freeze_cutoffs(&v, freeze, ctx);
     let mut frz = |x: crate::txn::multixact::Xmax| match ctx.txn.try_borrow_mut() {
         Ok(mut txn) => crate::txn::multixact::freeze_xmax(x, &cut, &mut MxEnv { v: &v, txn: &mut txn }),
         Err(_) => crate::txn::multixact::Frozen { xmax: x, required: false },
     };
-    let mut res = heap.vacuum_frz(&v, indexes.len(), main_cleanup, truncate("vacuum_truncate"), skip, freeze, &mut frz);
+    let mut res = heap.vacuum_frz(&v, indexes.len(), main_cleanup, vacuum_truncate(t, ctx, "vacuum_truncate"), skip, freeze, &mut frz);
     // (The versions whose xmax freezing changed: their kept records follow.)
     for &(at, x) in &res.xmax_changed {
         if let Some(k) = heap.key_at(at) {
@@ -7170,8 +7201,8 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
     if t.toast != 0
         && let Some(th) = heaps.get_mut(&t.toast)
     {
-        let toast_cleanup = cleanup("toast.vacuum_index_cleanup");
-        let mut r = th.vacuum_with(&v, 1, toast_cleanup, truncate("toast.vacuum_truncate"), skip, freeze);
+        let toast_cleanup = vacuum_cleanup(t, "toast.vacuum_index_cleanup");
+        let mut r = th.vacuum_with(&v, 1, toast_cleanup, vacuum_truncate(t, ctx, "toast.vacuum_truncate"), skip, freeze);
         // (No row of a TOAST table is locked: its NewRelminMxid is OldestMxact.)
         r.min_multi = Some(cut.oldest_mxact);
         let mut report = VacuumReport::default();
@@ -7542,20 +7573,24 @@ pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displa
     if let Some(kept) = h.displaced_kept() {
         return kept;
     }
-    let out = h.inserted_in_heap_order().map(|keys| {
-        let (bits, _) = displaced(&keys);
+    fn collect<K: Ord + Copy>(keys: &[K], key: impl Fn(K) -> Vec<u8>) -> Arc<heapsim::Displaced> {
+        let (bits, _) = displaced(keys);
         let mut out = Vec::new();
         // (Walked backward: the run row after each.)
-        let mut next: Option<&[u8]> = None;
-        for (i, k) in keys.iter().enumerate().rev() {
+        let mut next = None;
+        for (i, &k) in keys.iter().enumerate().rev() {
             if is_set(&bits, i) {
-                out.push((k.to_vec(), i as u64, next.map(<[u8]>::to_vec)));
+                out.push((key(k), i as u64, next.map(&key)));
             } else {
                 next = Some(k);
             }
         }
         out.reverse();
         Arc::new(out)
+    }
+    let out = h.inserted_for_scan().map(|keys| match keys {
+        heapsim::Inserted::Ascending(rows, map) => collect(&rows, |r| map.copy_key(r).expect("checked row")),
+        heapsim::Inserted::Other(keys) => collect(&keys, <[u8]>::to_vec),
     });
     h.keep_displaced(out.clone());
     out

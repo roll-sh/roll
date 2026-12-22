@@ -391,8 +391,6 @@ pub struct ServerConfig {
     current: RwLock<Arc<Loaded>>,
     /// `current`'s generation, read without the lock by every session's next message.
     generation: AtomicU64,
-    /// File setting for internal WAL flushes without a session's GUC cache.
-    pub(crate) commit_delay: Arc<std::sync::atomic::AtomicU32>,
     /// Where pg_hba.conf / pg_ident.conf come from (none: the server's one rule).
     auth: AuthFiles,
     /// pg_hba.conf's rules as last loaded without errors.
@@ -444,7 +442,6 @@ impl ServerConfig {
             startup: Arc::default(),
             current: RwLock::new(Loaded::empty()),
             generation: AtomicU64::new(1),
-            commit_delay: Default::default(),
             auth: AuthFiles::default(),
             hba: RwLock::new(None),
         };
@@ -461,15 +458,9 @@ impl ServerConfig {
         };
         l.generation = 1;
         l.load_time = now();
-        c.cache_commit_delay(&l);
         c.startup = Arc::new(l.clone());
         c.current = RwLock::new(Arc::new(l));
         c
-    }
-
-    fn cache_commit_delay(&self, files: &Loaded) {
-        let us = files.values.get("commit_delay").and_then(|v| v.value.parse().ok()).unwrap_or(0);
-        self.commit_delay.store(us, Ordering::Relaxed);
     }
 
     fn read_auto(&self, memory: &str) -> String {
@@ -601,7 +592,6 @@ impl ServerConfig {
             l.generation = self.generation.load(Ordering::Acquire) + 1;
             l.load_time = now();
             let generation = l.generation;
-            self.cache_commit_delay(&l);
             *self.current.write() = Arc::new(l);
             self.generation.store(generation, Ordering::Release);
         }

@@ -990,19 +990,13 @@ pub fn stored_commits(store: &crate::storage::Store) -> Result<Vec<Unconfirmed>>
 
 /// Commit `writes` with a commit record of `m` sealed under the commit lock (`bytes`: what
 /// the transaction's change records take); its end position.
-fn commit_sealed(
-    db: &crate::txn::Database,
-    txn: &crate::txn::Txn,
-    mut m: Marker,
-    bytes: u64,
-    writes: Vec<(Vec<u8>, Option<Bytes>)>,
-) -> Result<u64> {
+fn commit_sealed(db: &crate::txn::Database, mut m: Marker, bytes: u64, writes: Vec<(Vec<u8>, Option<Bytes>)>) -> Result<u64> {
     let Some(r) = db.repl() else {
-        db.store.commit_in_group(&txn.commit_delay, writes, |_, _| Ok(()), |_| {}, |_| {})?;
+        db.store.commit(writes, |_| Ok(()))?;
         return Ok(0);
     };
     let sealed = std::cell::Cell::new(0);
-    let res = db.store.commit_in_group(&txn.commit_delay, writes, |_, w| {
+    let res = db.store.commit_grouped(writes, |_, w| {
         let m = std::mem::replace(&mut m, Marker::new(Kind::Commit, 0, 0));
         let (rec, lsn) = seal(&db.log, &r.wal, m, bytes);
         sealed.set(lsn);
@@ -1029,7 +1023,7 @@ pub fn prepare(
         txn.log = None;
     }
     let Some(log) = txn.log.as_ref() else {
-        db.store.commit_in_group(&txn.commit_delay, writes, |_, _| Ok(()), |_| {}, |_| {})?;
+        db.store.commit(writes, |_| Ok(()))?;
         return Ok(());
     };
     let (bytes, origin, origin_lsn) = (log.bytes, log.origin, log.origin_lsn);
@@ -1038,7 +1032,7 @@ pub fn prepare(
     m.gid = info.gid.clone();
     m.origin = origin;
     m.origin_lsn = origin_lsn;
-    let end = commit_sealed(db, txn, m, bytes, writes)?;
+    let end = commit_sealed(db, m, bytes, writes)?;
     if let Some(l) = txn.log.as_mut() {
         l.prepared = Some(Prepared { gid: info.gid.clone(), time: info.prepared_at, end_lsn: end });
     }
@@ -1048,14 +1042,14 @@ pub fn prepare(
 /// ROLLBACK PREPARED's commit (`writes`: the state record's removal), with its record.
 pub fn rollback_prepared(db: &crate::txn::Database, txn: &crate::txn::Txn, writes: Vec<(Vec<u8>, Option<Bytes>)>) -> Result<u64> {
     let Some((log, p)) = txn.log.as_ref().and_then(|l| Some((l, l.prepared.as_ref()?))) else {
-        return db.store.commit_in_group(&txn.commit_delay, writes, |_, _| Ok(()), |_| {}, |_| {});
+        return db.store.commit(writes, |_| Ok(()));
     };
     let mut m = Marker::new(Kind::RollbackPrepared, txn.xid_if_assigned().unwrap_or(0), now());
     m.gid = p.gid.clone();
     m.prepare_time = p.time;
     m.prepare_end_lsn = p.end_lsn;
     m.origin = log.origin;
-    commit_sealed(db, txn, m, 0, writes)
+    commit_sealed(db, m, 0, writes)
 }
 
 /// A prepared transaction rebuilt after a restart logs its changes if it did before: its

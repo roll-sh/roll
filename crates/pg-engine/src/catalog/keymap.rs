@@ -8,6 +8,7 @@
 //! Rows added in key order (a load, a model laid out from a record: most of a big table's)
 //! are the ascending rows `..asc`: found by searching them, not hashed; their keys back to
 //! back (all of one length: no length or place kept per row) and their TIDs in 6 bytes each.
+//! After VACUUM, consecutive integer keys can share one range instead.
 //! The rows after them keep each key's place in an arena (a varint length, then the bytes),
 //! their TID, and a slot in the hash table.
 //!
@@ -77,11 +78,39 @@ impl AscTid {
     }
 }
 
-/// How the ascending rows' keys are laid out in `KeyMap::asc_bytes`.
+/// A run of integer keys (including hidden rowids). Lookups need only its
+/// first key. A reader borrowing whole keys, e.g. a clean close saving the
+/// layout, materializes the run once under the heap's shared lock.
+#[derive(Debug)]
+struct Series {
+    /// Table, index and type tag, followed in storage by an eight-byte integer.
+    prefix: [u8; 9],
+    first: u64,
+    bytes: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl Series {
+    fn offset(&self, key: &[u8]) -> Option<u64> {
+        let suffix = key.strip_prefix(&self.prefix)?;
+        u64::from_be_bytes(suffix.try_into().ok()?).checked_sub(self.first)
+    }
+
+    fn expand(&self, n: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(n as usize * 17);
+        for i in 0..n {
+            bytes.extend_from_slice(&self.prefix);
+            bytes.extend_from_slice(&(self.first + i as u64).to_be_bytes());
+        }
+        bytes
+    }
+}
+
+/// How the ascending rows' keys are laid out.
 #[derive(Debug)]
 enum AscKeys {
     /// All this many bytes long, back to back (0 with no ascending row yet).
     Fixed(usize),
+    Series(Box<Series>),
     /// Each where its entry says: a varint length, then the bytes (keys of other lengths).
     Var(Vec<u32>),
 }
@@ -154,6 +183,31 @@ fn hashed_key<'a>(rows: &[Row], arena: &'a [u8], asc: u32, row: u32) -> &'a [u8]
 }
 
 impl KeyMap {
+    /// Reclaim a large load's key buffer at VACUUM and after a restore. The
+    /// ascending keys are strictly increasing. With a common prefix and a
+    /// fixed width, n distinct keys between x and x+n-1 fill every position.
+    pub fn pack_series(&mut self) {
+        if let AscKeys::Series(s) = &mut self.asc_keys {
+            s.bytes.take();
+            return;
+        }
+        // Only release buffers of at least 64 KiB.
+        if self.asc < 4096 || !matches!(self.asc_keys, AscKeys::Fixed(17)) {
+            return;
+        }
+        let first = self.asc_key(0);
+        let series = Series {
+            prefix: first[..9].try_into().unwrap(),
+            first: u64::from_be_bytes(first[9..].try_into().unwrap()),
+            bytes: Default::default(),
+        };
+        let last = self.asc - 1;
+        if series.offset(self.asc_key(last as usize)) == Some(last as u64) {
+            self.asc_keys = AscKeys::Series(Box::new(series));
+            self.asc_bytes = Vec::new();
+        }
+    }
+
     fn hash(&self, key: &[u8]) -> u64 {
         self.state.hash_one(key)
     }
@@ -175,6 +229,10 @@ impl KeyMap {
     /// Ascending row `i`'s key.
     fn asc_key(&self, i: usize) -> &[u8] {
         match &self.asc_keys {
+            AscKeys::Series(s) => {
+                let b = s.bytes.get_or_init(|| s.expand(self.asc));
+                &b[i * 17..(i + 1) * 17]
+            }
             AscKeys::Fixed(n) => &self.asc_bytes[i * n..(i + 1) * n],
             AscKeys::Var(at) => {
                 let mut b = &self.asc_bytes[at[i] as usize..];
@@ -238,6 +296,9 @@ impl KeyMap {
     /// The ascending row whose key is `key`, present or not.
     fn asc_row(&self, key: &[u8]) -> Option<u32> {
         let n = self.asc as usize;
+        if let AscKeys::Series(s) = &self.asc_keys {
+            return s.offset(key).filter(|&i| i < self.asc as u64).map(|i| i as u32);
+        }
         if n == 0 || key > self.asc_key(n - 1) {
             return None;
         }
@@ -299,7 +360,9 @@ impl KeyMap {
     pub fn reserve(&mut self, n: usize, bytes: usize) {
         if self.rows.is_empty() {
             self.asc_tids.reserve(n);
-            self.asc_bytes.reserve(bytes);
+            if !matches!(self.asc_keys, AscKeys::Series(_)) {
+                self.asc_bytes.reserve(bytes);
+            }
             if let AscKeys::Var(at) = &mut self.asc_keys {
                 at.reserve(n);
             }
@@ -312,6 +375,9 @@ impl KeyMap {
 
     /// The row under `key`.
     pub fn find(&self, key: &[u8]) -> Option<u32> {
+        if matches!(self.asc_keys, AscKeys::Series(_)) {
+            return self.asc_row(key).filter(|&r| self.present(r)).or_else(|| self.table_row(key));
+        }
         let cur = self.cursor.load(Relaxed);
         let c = cur.wrapping_add(1);
         if (c as usize) < self.rows() && self.present(c) && self.key_of(c) == key {
@@ -368,6 +434,22 @@ impl KeyMap {
     /// Row `row`'s key (present or removed).
     pub fn key(&self, row: u32) -> Option<&[u8]> {
         ((row as usize) < self.rows()).then(|| self.key_of(row))
+    }
+
+    /// The order of row numbers is the order of the keys.
+    pub fn all_ascending(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Copy a single row's key without expanding the whole range.
+    pub fn copy_key(&self, row: u32) -> Option<Vec<u8>> {
+        if row < self.asc && let AscKeys::Series(s) = &self.asc_keys {
+            let mut k = Vec::with_capacity(17);
+            k.extend_from_slice(&s.prefix);
+            k.extend_from_slice(&(s.first + row as u64).to_be_bytes());
+            return Some(k);
+        }
+        self.key(row).map(<[u8]>::to_vec)
     }
 
     /// The row under `key` now has its current version at `tid` (a new row if no row is
@@ -432,6 +514,13 @@ impl KeyMap {
         if self.asc == 0 {
             self.asc_keys = if key.is_empty() { AscKeys::Var(Vec::new()) } else { AscKeys::Fixed(key.len()) };
         }
+        if let AscKeys::Series(s) = &mut self.asc_keys
+            && (s.bytes.get().is_some() || s.offset(key) != Some(self.asc as u64))
+        {
+            // A gap, a different width, or a reader already needed the keys.
+            self.asc_bytes = s.bytes.take().unwrap_or_else(|| s.expand(self.asc));
+            self.asc_keys = AscKeys::Fixed(17);
+        }
         if let AscKeys::Fixed(n) = self.asc_keys
             && n != key.len()
         {
@@ -446,6 +535,7 @@ impl KeyMap {
             self.asc_keys = AscKeys::Var(at);
         }
         match &mut self.asc_keys {
+            AscKeys::Series(_) => {}
             AscKeys::Fixed(_) => self.asc_bytes.extend_from_slice(key),
             AscKeys::Var(at) => {
                 let Ok(pos) = u32::try_from(self.asc_bytes.len() + key.len() + 10) else { return false };
@@ -587,6 +677,9 @@ impl KeyMap {
         }
         if var {
             self.asc_keys = AscKeys::Var(at);
+        } else if matches!(self.asc_keys, AscKeys::Series(_)) {
+            // Compaction materialized the surviving keys, gaps included.
+            self.asc_keys = AscKeys::Fixed(17);
         }
         self.asc = asc_tids.len() as u32;
         (self.asc_tids, self.asc_bytes, self.rows, self.arena) = (asc_tids, asc_bytes, rows, arena);
@@ -598,6 +691,7 @@ impl KeyMap {
     pub fn bytes(&self) -> usize {
         let at = match &self.asc_keys {
             AscKeys::Var(at) => at.capacity() * 4,
+            AscKeys::Series(s) => size_of::<Series>() + s.bytes.get().map_or(0, Vec::capacity),
             AscKeys::Fixed(_) => 0,
         };
         self.table.capacity() * (size_of::<u64>() + 1)
@@ -613,6 +707,63 @@ impl KeyMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_keys_after_vacuum() {
+        let key = |n: u64| {
+            let mut k = vec![3; 9];
+            k.extend_from_slice(&n.to_be_bytes());
+            k
+        };
+        let mut m = KeyMap::default();
+        for i in 0..8192 {
+            m.insert(&key(100 + i), (i as u32, 1));
+        }
+        m.pack_series();
+        let packed = m.bytes();
+        assert!(packed < 8192 * 7);
+        assert_eq!(m.find(&key(99)), None);
+        assert_eq!(m.find(&key(8292)), None);
+        assert_eq!(m.find(&key(100)[1..]), None);
+        let mut other = key(101);
+        other[0] += 1;
+        assert_eq!(m.find(&other), None);
+        for i in (0..8192).rev() {
+            assert_eq!(m.get(&key(100 + i)), Some((i as u32, 1)));
+        }
+        assert_eq!(m.copy_key(20), Some(key(120)));
+        assert_eq!(m.bytes(), packed);
+        m.insert(&key(8292), (8192, 1));
+        assert_eq!(m.remove(&key(101)), Some(1));
+        assert_eq!(m.get(&key(101)), None);
+        m.insert(&key(101), (1, 2));
+        assert_eq!(m.get(&key(101)), Some((1, 2)));
+        assert_eq!(m.key(1), Some(&key(101)[..]));
+        assert_eq!(m.key(8192), Some(&key(8292)[..]));
+        m.remove(&key(102));
+        m.compact(&[]);
+        m.pack_series();
+        assert_eq!(m.key(1), Some(&key(103)[..]));
+        assert_eq!(m.get(&key(102)), None);
+        assert_eq!(m.get(&key(101)), Some((1, 2)));
+    }
+
+    #[test]
+    fn append_after_key_range() {
+        for next in [vec![4; 16], vec![4; 17]] {
+            let mut m = KeyMap::default();
+            let mut key = [3u8; 17];
+            for i in 0..8192u64 {
+                key[9..].copy_from_slice(&(u64::MAX - 8191 + i).to_be_bytes());
+                m.insert(&key, (i as u32, 1));
+            }
+            m.pack_series();
+            m.insert(&next, (8192, 1));
+            assert_eq!(m.key(8191), Some(&key[..]));
+            assert_eq!(m.get(&key), Some((8191, 1)));
+            assert_eq!(m.get(&next), Some((8192, 1)));
+        }
+    }
 
     /// The map answers as a `HashMap` does through inserts, overwrites, removals, retains and
     /// compactions; a removed key's row keeps its key until compacted away.

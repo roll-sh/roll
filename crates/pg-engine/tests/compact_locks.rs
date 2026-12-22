@@ -200,3 +200,42 @@ fn compact_locks_prepare_and_finish() {
         assert_eq!(q(&mut b, "INSERT INTO t VALUES (14999, -1, 1)"), Err("23505".into()));
     });
 }
+
+#[test]
+fn cancel_first_waiter_then_release_compact_holder() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let (mut owner, observer) = setup(&e);
+        ok(&mut owner, "BEGIN; UPDATE t SET v = 10 WHERE id <= 5000");
+        let writer = |pid| {
+            let engine = e.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+                let mut s = engine.connect(pid, "postgres", "postgres", "writer").unwrap();
+                ok(&mut s, "SET statement_timeout = '10s'");
+                send.send(s.cancel.clone()).unwrap();
+                q(&mut s, "UPDATE t SET v = v + 1 WHERE id = 4500 RETURNING v")
+            }).unwrap();
+            (receive.recv_timeout(Duration::from_secs(5)).unwrap(), thread)
+        };
+        let waits_on = |pid, holder| {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !observer.state.db.locks.blocking_pids(pid).contains(&holder) {
+                assert!(std::time::Instant::now() < until, "{pid} did not block on {holder}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (cancel, first) = writer(3);
+        waits_on(3, 1); // Transaction lock of the compact holder.
+        let (_, second) = writer(4);
+        waits_on(4, 3); // Heavyweight tuple lock of the first waiter.
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        pg_engine::txn::locks::interrupt(&cancel);
+        assert_eq!(first.join().unwrap(), Err("57014".into()));
+        waits_on(4, 1); // The next waiter took the tuple lock and rechecked.
+        ok(&mut owner, "ROLLBACK");
+        assert_eq!(second.join().unwrap().unwrap(), ["[Int4(1)]"]);
+        ok(&mut owner, "SELECT 1 FROM t WHERE id = 4500 FOR UPDATE NOWAIT");
+    });
+}

@@ -336,6 +336,8 @@ fn update_past_vacuum_holes_preserves_other_ctids() {
 
 /// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
 /// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
+/// RETURNING and a later scan see the same version even when its TID
+/// lives only in the estimate.
 #[test]
 fn update_reuses_distinct_heap_slots_after_vacuum() {
     with_max_versions(10, || {
@@ -343,12 +345,14 @@ fn update_reuses_distinct_heap_slots_after_vacuum() {
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         updated_heap(&mut s);
-        run(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3);
-            UPDATE t SET v=v+1 WHERE id%5=0;
-            VACUUM t;
-            UPDATE t SET v=v+1 WHERE id IN (4,6,8)");
-        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (4,6,8) ORDER BY id"),
-            ["[Int4(4), Tid(0, 35)]", "[Int4(6), Tid(0, 70)]", "[Int4(8), Tid(0, 105)]"]);
+        let placed = rows(&mut s, "UPDATE t SET v=99 WHERE id IN (1,2,3) RETURNING id, ctid");
+        assert_eq!(placed, ["[Int4(1), Tid(0, 227)]", "[Int4(2), Tid(0, 228)]", "[Int4(3), Tid(0, 229)]"]);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,2,3) ORDER BY id"), placed);
+        run(&mut s, "UPDATE t SET v=v+1 WHERE id%5=0;
+            VACUUM t");
+        let reused = rows(&mut s, "UPDATE t SET v=v+1 WHERE id IN (4,6,8) RETURNING id, ctid");
+        assert_eq!(reused, ["[Int4(4), Tid(0, 35)]", "[Int4(6), Tid(0, 70)]", "[Int4(8), Tid(0, 105)]"]);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (4,6,8) ORDER BY id"), reused);
         assert_eq!(rows(&mut s, "SELECT id FROM t WHERE ctid='(0,70)'::tid"), ["[Int4(6)]"]);
         let unique = "SELECT count(*), count(DISTINCT ctid) FROM t";
         assert_eq!(rows(&mut s, unique), ["[Int8(200), Int8(200)]"]);
@@ -386,7 +390,8 @@ fn free_space_map_skips_rolled_back_deletes() {
             if !vacuum_first {
                 run(&mut s, "VACUUM t");
             }
-            run(&mut s, "UPDATE t SET v=v+1 WHERE id IN (350,352,354)");
+            let moved = rows(&mut s, "UPDATE t SET v=v+1 WHERE id IN (350,352,354) RETURNING id, ctid");
+            assert_eq!(moved, ["[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT id, ctid FROM t WHERE id IN (1,350,352,354) ORDER BY id"),
                 ["[Int4(1), Tid(0, 1)]", "[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM t"), ["[Int8(480), Int8(480)]"]);
@@ -1984,6 +1989,81 @@ fn vacuum_skips_unchanged_tables() {
         run(&mut s, "INSERT INTO vu_a VALUES (0, 'z');\nCOMMIT;\nVACUUM vu_a");
         skips(base + 5);
         assert_eq!(rows(&mut s, "SELECT reltuples FROM pg_class WHERE relname = 'vu_a'"), ["[Float4(6001.0)]"]);
+    });
+}
+
+/// A reload past the model limit must recover the previous layout on
+/// rollback, whether the old heap was modelled or estimated.
+#[test]
+fn truncate_reload_rollback_layout() {
+    with_max_versions(500, || {
+        for (old, blocks) in [(100, 2), (7000, 108)] {
+            let dir = tempfile::tempdir().unwrap();
+            let check = |s: &mut Session| {
+                run(s, "VACUUM dst");
+                let r = rows(s, "SELECT relpages, reltuples, relallvisible, pg_relation_size('dst'), (SELECT count(*) FROM dst)
+                    FROM pg_class WHERE relname = 'dst'");
+                assert_eq!(r, [format!("[Int4({blocks}), Float4({old}.0), Int4({blocks}), Int8({}), Int8({old})]", blocks * 8192)]);
+            };
+            let e = open(dir.path());
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, &format!("CREATE TABLE dst(i int NOT NULL, pad text) WITH (autovacuum_enabled=off);
+                CREATE TABLE other(i int);
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,{old}) i"));
+            check(&mut s);
+            run(&mut s, "BEGIN;
+                TRUNCATE dst;
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,12000) i");
+            // Another writer must not make the new file's estimate durable.
+            run(&mut e.connect(2, "postgres", "postgres", "t").unwrap(), "INSERT INTO other VALUES (1)");
+            run(&mut s, "ROLLBACK");
+            check(&mut s);
+            drop(s);
+            e.shutdown();
+            let e = open(dir.path());
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            // The first use after reopen may need to recover a cold estimate.
+            run(&mut s, "BEGIN;
+                SAVEPOINT p;
+                TRUNCATE dst;
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,12000) i;
+                ROLLBACK TO p;
+                COMMIT");
+            check(&mut s);
+        }
+    });
+}
+
+/// PostgreSQL 18.6 keeps 170 pages with TRUNCATE FALSE, then removes all
+/// of them. The next insert takes the first line pointer of page zero.
+#[test]
+fn vacuum_failed_load_removes_empty_tail() {
+    with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE dst(i int NOT NULL, pad text) WITH (autovacuum_enabled=off);
+            TRUNCATE dst");
+        let err = s.query("INSERT INTO dst SELECT nullif(i,11000),repeat('p',90) FROM generate_series(1,12000) i").unwrap_err();
+        assert_eq!(err.code, "23502");
+        let stats = "SELECT relpages, reltuples, relallvisible, pg_relation_size('dst') FROM pg_class WHERE relname = 'dst'";
+        let kept = ["[Int4(170), Float4(0.0), Int4(170), Int8(1392640)]"];
+        run(&mut s, "VACUUM (TRUNCATE false) dst");
+        assert_eq!(rows(&mut s, stats), kept);
+        let mut reader = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut reader, "BEGIN;\nLOCK TABLE dst IN ACCESS SHARE MODE");
+        run(&mut s, "VACUUM dst");
+        assert_eq!(rows(&mut s, stats), kept);
+        run(&mut reader, "COMMIT");
+        run(&mut s, "VACUUM dst");
+        assert_eq!(rows(&mut s, stats), ["[Int4(0), Float4(0.0), Int4(0), Int8(0)]"]);
+        drop(reader);
+        drop(s);
+        e.shutdown();
+        let e = open(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, "INSERT INTO dst VALUES (1,'x') RETURNING ctid"), ["[Tid(0, 1)]"]);
+        assert_eq!(rows(&mut s, "SELECT ctid FROM dst"), ["[Tid(0, 1)]"]);
     });
 }
 
