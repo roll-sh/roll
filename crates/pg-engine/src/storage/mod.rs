@@ -2261,8 +2261,8 @@ impl Store {
             if micros != 0 {
                 std::thread::sleep(std::time::Duration::from_micros(micros.into()));
             }
-            // (Every record appended so far written in one write, under the commit lock as
-            // the commits appending them are: the file's writes go in commit order.)
+            // Select the prefix under the commit lock. Direct I/O writes
+            // outside it, still serialized by sync_lock through fdatasync.
             let written = {
                 let mut c = self.commit.lock();
                 // A previous leader or a direct sync may have failed since the
@@ -2270,16 +2270,16 @@ impl Store {
                 if self.closed.load(Ordering::Acquire) {
                     continue;
                 }
-                c.wal.flush().map(|_| (c.wal.handle(), self.assigned.load(Ordering::Acquire)))
+                c.wal.group().map(|g| (g, self.assigned.load(Ordering::Acquire)))
             };
-            let (file, upto) = match written {
+            let (group, upto) = match written {
                 Ok(w) => w,
                 Err(e) => {
                     self.fence();
                     return Err(e.fatal());
                 }
             };
-            if let Err(e) = file.sync_data() {
+            if let Err(e) = group.sync() {
                 // The commits are in the memtable already and can't be taken back: the
                 // store stops (Postgres PANICs on a failed WAL fsync).
                 self.fence();
@@ -2448,6 +2448,12 @@ impl Store {
         let (ts, before, rotate);
         {
             let mut c = self.commit.lock();
+            if c.wal.direct() {
+                // Finish any detached direct write before append_now
+                // switches this WAL to buffered writes. Keep lock order.
+                drop(c);
+                c = self.commit_for_sync();
+            }
             if self.closed.load(Ordering::Acquire) {
                 return Err(self.closed_error());
             }
