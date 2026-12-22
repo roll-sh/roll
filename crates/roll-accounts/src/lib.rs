@@ -1478,10 +1478,14 @@ impl Accounts {
                 let url = zeroize::Zeroizing::new(format!("{}/signin?link={}", self.config.web_url, **t));
                 let text = format!("Sign in to roll with this link:\n\n{}\n\nOr enter this code where you asked for it: {}\n\n{foot}\n", *url, *code);
                 let lead = format!("Press the button to sign in as {email}.");
-                let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "Sign in to roll", lead: &lead, button: ("Sign in to roll", url.as_str()), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
+                let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "Sign in to roll", lead: &lead, button: Some(("Sign in to roll", url.as_str())), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
                 (text, Some(html))
             }
-            None => (format!("Your roll code is {}.\n\nIt works once, for the next 10 minutes. If you didn't ask for it, ignore this mail.\n", *code), None),
+            None => {
+                let foot = "It works once, for the next 10 minutes. If you didn't ask for it, ignore this mail.";
+                let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "Confirm it's you", lead: "Your roll account asks for a code before this change goes through.", button: None, code: Some((code.as_str(), "Enter it where you asked for it:")), foot });
+                (format!("Your roll code is {}.\n\n{foot}\n", *code), Some(html))
+            }
         };
         Ok(Some(Mail { to: email, subject: format!("{} is your roll sign-in code", *code), text, html }))
     }

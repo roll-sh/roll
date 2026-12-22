@@ -89,6 +89,17 @@ The hills come with the page as a still (`.stage-land`, 6 KB, preloaded) until t
 its first frame. After changing `DitherScape`'s valley, make it again with
 `apps/dashboard/scripts/marketing-shots/land.mjs`.
 
+## The sign-in page
+
+`/signin` (`components/signin.tsx`) is the hero's world around a form: a headline, then Pip, Nova and
+Kit at their laptops on the card's top edge (`components/signin-crew.tsx`), the hills to either side.
+The bots and the hills are the hero's own (`components/marketing/crew.tsx`), so change them there.
+
+Pip and Kit get on with their work while Nova follows the sign-in (`CrewStep`): it reads along with
+what's typed, looks out for the mail, and asks when something went wrong. All three type while roll
+checks, and look up once it's done. They only decorate, so they're hidden from assistive tech and the
+form says everything itself.
+
 ## The bento grid
 
 `Bento` (`components/marketing/bento.tsx`) lays products out four columns wide (two below `xl`). An

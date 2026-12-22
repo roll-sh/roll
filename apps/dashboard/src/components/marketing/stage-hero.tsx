@@ -1,34 +1,24 @@
-import { horizonBands, useReducedMotion } from "@roll/brand";
+import { useReducedMotion } from "@roll/brand";
 import { Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import stageLand from "@/assets/marketing/stage-land.webp";
 import { GitHubMark, type Glyph } from "@/components/agents/brand-icons";
 import { GeminiLogo, GrokLogo, MuseLogo } from "@/components/agents/provider-logos";
 import { ClaudeLogo, OpenAILogo } from "@/components/agents/provider-marks";
-import { BotAvatar } from "@/components/bots/bot-avatar";
 import { Link } from "@/components/link";
 import { useMarkActions, useMarkState } from "@/components/mark-state";
 import type { Activity } from "@/lib/bot-activity";
-import { colorVars } from "@/lib/bot-color";
 import { SANDBOX_RATE } from "@/lib/marketing";
 import { HOURS_A_MONTH } from "@/lib/sandbox-sizes";
 import { shown } from "@/lib/shown";
+import { CREW, CrewBot, CrewLand } from "./crew";
 import { SCENES, Screen } from "./deploy-demo";
-import { DitherScape } from "./dither-scape";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
 import { FOCUS } from "./nav-panels";
 import { PriceRow, SandboxPrice } from "./sandbox-price";
 
-/** The bots in the dashboard's own sidebar, in the seats `SCENES` gives their work in. */
-const CREW = [
-  { name: "Pip", seed: "shape_sprout_dot", color: "teal" },
-  { name: "Nova", seed: "shape_screen_dot", color: "blue" },
-  { name: "Kit", seed: "shape_lynx_dot", color: "violet" },
-] as const;
 const IDLE = SCENES.length - 1;
 const LIVE = IDLE - 1;
-const LID = horizonBands();
 
 /**
  * Subscriptions the model gateway signs in to (docs/code/gateway.md, "Subscriptions"), and where
@@ -79,27 +69,11 @@ const MONTH = `$${(SANDBOX_RATE.running.price_usd * HOURS_A_MONTH).toFixed(2)}`;
 
 /** A bot at its laptop in its own sandbox: an open box that stands on the dashboard's top edge. */
 function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Activity | null; asleep: boolean; paused: boolean }) {
-  const { name, seed, color } = CREW[seat];
-  const { fill } = colorVars(color);
-  const shade = `color-mix(in oklab, ${fill} 78%, var(--bg))`;
+  const { name } = CREW[seat];
   return (
     <li className="stage-box relative min-w-0 flex-1 sm:w-[10rem] sm:flex-none xl:w-[15.5rem]" style={{ animationDelay: `${250 + seat * 160}ms` }}>
-      <div aria-hidden className="relative mx-auto -mb-px aspect-[100/88] w-[72%] [clip-path:inset(-30%_-30%_0)] sm:w-[68%] xl:w-[58%]" data-typing={!asleep && (activity === "editing" || activity === "writing")}>
-        <div className="stage-bot absolute inset-0" style={{ animationDelay: `${650 + seat * 160}ms` }}>
-          <BotAvatar
-            owner="roll" handle={seed} avatar={{ kind: "generated", seed, color }} size={100}
-            className="absolute top-0 left-[11%] aspect-square w-[78%]"
-            state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={paused}
-          />
-          <svg viewBox="0 0 100 88" className="absolute inset-0 size-full">
-            <rect x="24" y="58" width="52" height="34" rx="4" className="fill-panel-2 stroke-line-2" />
-            <g transform="translate(42.5 65) scale(.15)" className="fill-fg">
-              {LID.map((band) => <path key={band.y1} d={band.d} />)}
-            </g>
-            <ellipse cx="19" cy="83" rx="8" ry="6.5" fill={shade} className="sandbox-hand" data-a="" />
-            <ellipse cx="81" cy="83" rx="8" ry="6.5" fill={shade} className="sandbox-hand" data-a="" style={{ animationDelay: "-0.2s" }} />
-          </svg>
-        </div>
+      <div aria-hidden className="relative mx-auto -mb-px aspect-[100/88] w-[72%] [clip-path:inset(-30%_-30%_0)] sm:w-[68%] xl:w-[58%]">
+        <CrewBot seat={seat} delay={650 + seat * 160} state={activity ? "working" : "done"} activity={activity} asleep={asleep} paused={paused} />
       </div>
       <div className="relative rounded-t-[10px] border border-b-0 border-line-2 bg-panel px-1.5 py-2 text-left text-[10.5px] leading-[1.5] whitespace-nowrap text-muted min-[380px]:px-2 sm:rounded-t-xl sm:px-3.5 sm:text-[12px]">
         <p className="items-baseline justify-between xl:flex">
@@ -159,8 +133,6 @@ export function StageHero() {
   const { state } = useMarkState();
   const [pricing, setPricing] = useState(false);
   const [at, setAt] = useState(0);
-  // The hills are there with the page, as a still, until the canvas has drawn them.
-  const [drawn, setDrawn] = useState(false);
   const running = demo.running && !pricing;
   const scene = SCENES[at];
 
@@ -182,8 +154,6 @@ export function StageHero() {
 
   return (
     <section ref={demo.scene} className="sandbox-demo relative isolate overflow-hidden" data-live={running}>
-      {/* A mask is fetched with CORS, so its preload is too, or it would load twice. */}
-      <link rel="preload" as="image" type="image/webp" href={stageLand} crossOrigin="anonymous" />
       <div className={`${WRAP} pt-9 pb-20 text-center sm:pt-[clamp(2.5rem,8svh,6rem)] sm:pb-28`}>
       <div className="relative">
       <Sky />
@@ -203,10 +173,7 @@ export function StageHero() {
       </div>
 
       <figure id="tour" className="relative mt-8 scroll-mt-20 sm:mt-9">
-        <div aria-hidden className="stage-sky absolute -top-64 left-1/2 -z-10 h-[34rem] w-screen -translate-x-1/2 opacity-70 [mask-image:linear-gradient(to_bottom,black_60%,transparent)] sm:-top-40">
-          {!drawn && <div className="stage-land absolute inset-0 bg-muted" />}
-          <DitherScape state={state} valley onDrawn={() => setDrawn(true)} />
-        </div>
+        <CrewLand state={state} className="-top-64 sm:-top-40" />
         <ul aria-label="Bots at work" className="flex items-end justify-center gap-1.5 px-2.5 [clip-path:inset(-30%_-30%_0)] sm:gap-6 lg:gap-9">
           {CREW.map((bot, seat) => (
             <Seat key={bot.name} seat={seat} activity={scene.motion[seat]} asleep={at === IDLE} paused={!running} />

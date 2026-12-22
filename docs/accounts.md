@@ -1196,11 +1196,13 @@ account has yet, is the operator's log only.
 
 ## Mail
 
-- A mail is plain text; the ones with something to press (the sign-in link, an invite) carry the
-  same thing as HTML too (`mail::page`): roll's logo, a heading, one button, the code. The logo
-  is the Horizon mark as a PNG the dashboard serves (`<web>/brand/horizon-dark.png`, exported
-  from the brand's geometry by `pnpm --filter @roll/brand export`, since mail programs don't
-  draw SVG) beside the name; a program that holds images back still shows the name.
+- A mail is plain text; the ones with something to press or type (the sign-in link, an invite, the
+  code that confirms it's you) carry the same thing as HTML too (`mail::page`): a banner, a heading,
+  one button, the code. It has a dark theme for the programs that follow the reader's. The banner
+  is roll's bots in front of Horizon with the logo over them, a PNG the dashboard serves
+  (`<web>/brand/mail-crew.png`), since mail programs draw neither SVG nor a canvas; one that holds
+  images back shows "roll" there. The picture is
+  `apps/dashboard/scripts/marketing-shots/mail-banner.tsx`; `mail-banner.mjs` beside it makes the PNG.
 - `ROLL_ACCOUNTS_MAIL_FROM` (e.g. `roll <noreply@roll.sh>`) turns on mail through SES v2
   (`ses:SendEmail`; the SDK's default credentials and `AWS_REGION`).
 - `ROLL_ACCOUNTS_OUTBOX=<dir>` writes each mail to `<dir>/<ms>-<id>.json`

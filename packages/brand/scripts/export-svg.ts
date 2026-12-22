@@ -26,9 +26,8 @@ for (const [name, svg] of Object.entries(files)) {
   writeFileSync(new URL(name, publicDir), svg + "\n");
 }
 
-// Mail programs don't draw SVG: the Horizon logo as a PNG (for a white page, shown at 30px, so
-// drawn at four times that), from the same geometry. roll-accounts' mails link it from the
-// dashboard (`/brand/horizon-dark.png`).
+// The Horizon logo as a PNG, from the same geometry, for what doesn't draw SVG. roll-accounts'
+// mails linked it (`/brand/horizon-dark.png`) before their banner had the logo on it.
 const pngs: Record<string, string> = { "horizon-dark.png": horizonSvg({ color: "#0a0a0a" }) };
 for (const [name, svg] of Object.entries(pngs)) {
   const png = new Resvg(svg, { fitTo: { mode: "width", value: 120 } }).render().asPng();
