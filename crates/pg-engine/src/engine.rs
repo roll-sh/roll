@@ -259,7 +259,6 @@ impl CancelKey {
 struct Backend {
     key: CancelKey,
     database: u32,
-    instance: Option<u64>,
     cancel: Option<Arc<AtomicBool>>,
     /// A client backend's socket, and whether its thread waits in a read for the client.
     socket: Option<(Arc<TcpStream>, Arc<AtomicBool>)>,
@@ -901,18 +900,7 @@ impl Engine {
             let mut open = self.open.lock();
             loop {
                 if let Some(db) = open.dbs.get(&entry.oid) {
-                    if !db.store.fenced() {
-                        return Ok(db.clone());
-                    }
-                    // A fenced store must be replayed, even with idle closing
-                    // disabled. Don't displace a session still winding down.
-                    if Arc::strong_count(db) != 1 || db.sessions.load(Ordering::Acquire) != 0 {
-                        return Err(Error::crash_shutdown());
-                    }
-                    drop(open);
-                    self.close_idle(Duration::MAX);
-                    open = self.open.lock();
-                    continue;
+                    return Ok(db.clone());
                 }
                 if !open.closing.contains(&entry.oid) && !open.opening.contains_key(&entry.oid) {
                     break;
@@ -948,22 +936,7 @@ impl Engine {
     fn open_closed(&self, entry: &DbEntry) -> Result<Arc<Database>> {
         hold_at(|| format!("open {}", entry.name));
         let store = Store::open(&self.db_dir(entry.oid), self.store_options(entry.oid))?;
-        self.xids.recovered(entry.oid, store.visible_ts());
         let db = Database::open(&entry.name, entry.oid, store, &entry.owner)?;
-        // Fence runs under storage locks. Do not take the backend table
-        // there, and don't signal a later incarnation of the same database.
-        let instance = db.instance;
-        let backends = self.backends.clone();
-        let _ = db.store.on_fence.set(Box::new(move || {
-            let backends = backends.clone();
-            if let Err(e) = std::thread::Builder::new().name("roll-fence".into()).spawn(move || {
-                for b in backends.lock().values().filter(|b| b.instance == Some(instance)) {
-                    Self::terminate(b);
-                }
-            }) {
-                warn!(error = %e, "could not signal sessions after a storage failure");
-            }
-        }));
         // CheckMyDatabase: its default collation must open (ICU rules may not).
         let locale = DbDefault::open(entry.locale()).map_err(Error::fatal)?;
         db.set_locale(Arc::new(locale));
@@ -1241,7 +1214,6 @@ impl Engine {
             Backend {
                 key,
                 database: 0,
-                instance: None,
                 cancel: None,
                 socket,
                 terminated: terminated.clone(),
@@ -1342,13 +1314,7 @@ impl Engine {
             session.notices.push(w);
         }
         if let Some(b) = self.backends.lock().get_mut(&pid) {
-            // Register under the same lock as the fence's walk, or
-            // reject a login that would otherwise miss that walk.
-            if session.state.db.store.fenced() {
-                return Err(Error::crash_shutdown());
-            }
             b.database = entry.oid;
-            b.instance = Some(session.state.db.instance);
             b.cancel = Some(session.cancel.clone());
             let mut a = b.activity.lock();
             a.progress = Some(session.state.progress.clone());
@@ -1456,7 +1422,7 @@ impl Engine {
                     // new hold needs this lock).
                     Arc::strong_count(db) == 1
                         && db.sessions.load(Ordering::Acquire) == 0
-                        && (db.store.fenced() || db.idle_for() >= idle)
+                        && db.idle_for() >= idle
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -1470,13 +1436,11 @@ impl Engine {
                 .collect()
         };
         for (db, _closing) in closing {
-            if !db.store.fenced() {
-                crate::exec::sizing::persist_estimates(&db);
-                if let Err(e) = db.persist_sequences() {
-                    warn!(database = %db.name, error = %e, "saving sequence positions failed");
-                }
-                crate::exec::sizing::kept::persist(&db);
+            crate::exec::sizing::persist_estimates(&db);
+            if let Err(e) = db.persist_sequences() {
+                warn!(database = %db.name, error = %e, "saving sequence positions failed");
             }
+            crate::exec::sizing::kept::persist(&db);
             match db.store.close() {
                 Ok(()) => info!(database = %db.name, "closed idle database"),
                 Err(e) => warn!(database = %db.name, error = %e, "closing idle database failed"),
@@ -2240,15 +2204,14 @@ impl Engine {
         let mut stats = Vec::new();
         for (db, _closing) in dbs {
             stats.push((db.oid, crate::exec::pgstat::for_file(&db)));
-            if !db.store.fenced() {
-                crate::exec::sizing::persist_estimates(&db);
-                if let Err(e) = db.persist_sequences() {
-                    warn!(database = %db.name, error = %e, "saving sequence positions failed");
-                }
-                // A terminated session may still commit. Rebuild as after a crash.
-                if db.sessions.load(Ordering::Acquire) == 0 {
-                    crate::exec::sizing::kept::persist(&db);
-                }
+            crate::exec::sizing::persist_estimates(&db);
+            if let Err(e) = db.persist_sequences() {
+                warn!(database = %db.name, error = %e, "saving sequence positions failed");
+            }
+            // (Not while a terminated session may still commit: its database's models are
+            // laid out from its rows at the next open, as after a crash.)
+            if db.sessions.load(Ordering::Acquire) == 0 {
+                crate::exec::sizing::kept::persist(&db);
             }
             if let Err(e) = db.store.close() {
                 warn!(database = %db.name, error = %e, "close failed");
@@ -2632,7 +2595,7 @@ impl Cluster for Engine {
                 ..Activity::default()
             };
             let terminated = Arc::new(AtomicBool::new(false));
-            backends.insert(pid, Backend { key: CancelKey::NONE, database, instance: None, cancel: None, socket: None, terminated, activity: Arc::new(Mutex::new(activity)), proc: Some(proc), reads: Default::default() });
+            backends.insert(pid, Backend { key: CancelKey::NONE, database, cancel: None, socket: None, terminated, activity: Arc::new(Mutex::new(activity)), proc: Some(proc), reads: Default::default() });
             pids.push(pid);
         }
         pids

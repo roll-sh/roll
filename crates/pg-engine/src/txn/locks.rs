@@ -1269,6 +1269,7 @@ impl LockManager {
             if let Some(d) = w.txn_deadline {
                 wake = wake.min(d);
             }
+            let _waiting = crate::server::lock_wait();
             cv.wait_until(&mut s, wake.max(now + Duration::from_millis(1)));
         }
     }

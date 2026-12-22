@@ -5366,13 +5366,6 @@ impl TxnState {
         if let Some(lsn) = sealed.get() {
             crate::repl::log::finish_sealed(&self.db, lsn, &result);
         }
-        // Roll back local state as usual, but keep the XIDs of a record
-        // recovery might replay. A rejected write has no such timestamp.
-        if let Err(e) = &result && e.uncertain_ts != 0 && self.xid != 0 {
-            let mut ids = self.committed_subxids();
-            ids.push(self.xid);
-            self.db.xids().uncertain(self.db.oid, e.uncertain_ts, ids);
-        }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those
         // of DDL that didn't commit.)

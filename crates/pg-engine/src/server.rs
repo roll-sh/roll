@@ -13,7 +13,7 @@ use bytes::{BufMut, BytesMut};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{debug, warn};
 
 const SSL_REQUEST: i32 = 80877103;
@@ -192,7 +192,7 @@ pub fn set_idle_hook(f: fn()) {
 /// sleeps in the read (`set_wait_spin`; zero: it sleeps at once).
 static WAIT_SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Connection threads at work (not waiting for their clients) and threads polling their
+/// Connection threads at work (neither reading nor parked on a lock) and threads polling their
 /// sockets, counted while a spin is set: a thread polls only while both together fit in a
 /// quarter of the cores the process may run on (on 4 cores: only while no other connection
 /// works or polls), so polling never takes the core a woken thread needs (it counts as
@@ -218,24 +218,36 @@ pub fn set_wait_spin(d: std::time::Duration) {
     WAIT_SPIN_NS.store(d.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 }
 
-/// A connection thread out of `WORKING` while it waits for its client.
-struct Waiting(bool);
+thread_local! {
+    /// Only connection threads counted at startup can give up a place
+    /// while parked. Workers and embedded sessions never count.
+    static CONNECTION_LOAD: std::cell::Cell<Option<&'static AtomicUsize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Take a connection out of the socket poller's load estimate while
+/// blocked. Otherwise a single lock holder with sleeping waiters can
+/// never poll for its client's next message, even on an idle machine.
+struct Waiting(Option<&'static AtomicUsize>);
 
 impl Waiting {
-    fn new(counted: bool) -> Waiting {
-        if counted {
-            WORKING.fetch_sub(1, Ordering::Relaxed);
+    fn new(load: Option<&'static AtomicUsize>) -> Waiting {
+        if let Some(n) = load {
+            n.fetch_sub(1, Ordering::Relaxed);
         }
-        Waiting(counted)
+        Waiting(load)
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if self.0 {
-            WORKING.fetch_add(1, Ordering::Relaxed);
+        if let Some(n) = self.0 {
+            n.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+pub(crate) fn lock_wait() -> impl Drop {
+    Waiting::new(CONNECTION_LOAD.get())
 }
 
 /// The client's next bytes if they come within `set_wait_spin`'s time while cores are free
@@ -353,7 +365,7 @@ impl IdleRead {
 
 impl Read for IdleRead {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let _waiting = Waiting::new(self.counted);
+        let _waiting = Waiting::new(self.counted.then_some(WORKING));
         if self.deadline.is_some() {
             self.s.set_read_timeout(self.wait_for())?;
         }
@@ -414,7 +426,6 @@ impl Read for IdleRead {
 // ── framing ──
 
 struct Conn {
-    store: std::sync::Weak<crate::storage::Store>,
     rd: BufReader<IdleRead>,
     /// The connection's one socket, which the reader, notices, notifications and the
     /// backend table share (PostgreSQL's backend has one descriptor per connection).
@@ -581,10 +592,6 @@ impl Conn {
     }
 
     fn error(&mut self, e: &Error) {
-        let fenced = self.store.upgrade().is_some_and(|s| s.fenced());
-        if fenced && matches!(e.code, code::QUERY_CANCELED | code::CONNECTION_EXCEPTION | code::ADMIN_SHUTDOWN) {
-            return self.error(&Error::crash_shutdown());
-        }
         // A statement interrupted by pg_terminate_backend ends the session (ProcessInterrupts:
         // ProcDiePending wins over QueryCancelPending).
         // (Or COPY FROM STDIN finding its input shut down by the termination.)
@@ -608,12 +615,7 @@ impl Conn {
             self.sent.push(e.clone());
         }
         self.errors += 1;
-        let severity = if fenced && e.code == code::IO_ERROR && e.severity == crate::error::Severity::Fatal {
-            "PANIC"
-        } else {
-            e.severity.as_str()
-        };
-        self.msg(b'E', |b| error_fields(b, e, severity));
+        self.msg(b'E', |b| error_fields(b, e, e.severity.as_str()));
     }
 
     fn notice(&mut self, e: &Error) {
@@ -1038,7 +1040,6 @@ fn handle(
     let _closing = Closing::new(stream.clone());
     let reading = Arc::new(AtomicBool::new(false));
     let mut c = Conn {
-        store: Default::default(),
         rd: BufReader::with_capacity(16 << 10, IdleRead::new(stream.clone(), reading.clone())?),
         wr: stream.clone(),
         out: BytesMut::with_capacity(8 << 10),
@@ -1079,10 +1080,12 @@ fn handle(
     struct NoSink;
     impl Drop for NoSink {
         fn drop(&mut self) {
+            CONNECTION_LOAD.set(None);
             crate::exec::set_notice_sink(None);
         }
     }
     let _no_sink = NoSink;
+    CONNECTION_LOAD.set(c.rd.get_ref().counted.then_some(WORKING));
 
     // Startup: SSL / GSS negotiation and cancel requests come first (ProcessStartupPacket).
     let (proto, params) = match startup_packet(&mut c, &engine)? {
@@ -1262,7 +1265,6 @@ fn handle(
             return c.flush();
         }
     };
-    c.store = Arc::downgrade(&s.state.db.store);
     s.reads_clear_cancel = true;
     s.state.settings.borrow_mut().tcp = !unix;
     if method != AuthMethod::Trust {
@@ -3412,83 +3414,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_sync_ends_idle_peers_and_replay_decides_the_xid() {
-        use super::{AuthMethod, Engine, ServerOptions};
-        use crate::engine::EngineOptions;
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::time::{Duration, Instant};
-
-        fn response(s: &mut TcpStream, want: u8) -> Vec<u8> {
-            loop {
-                let mut header = [0; 5];
-                s.read_exact(&mut header).unwrap();
-                let len = u32::from_be_bytes(header[1..].try_into().unwrap());
-                assert!((4..65536).contains(&len));
-                let mut data = vec![0; len as usize - 4];
-                s.read_exact(&mut data).unwrap();
-                if matches!(header[0], b'E' | b'Z') {
-                    assert_eq!(header[0], want, "{}", String::from_utf8_lossy(&data));
-                    return data;
-                }
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(EngineOptions {
-            data_dir: dir.path().into(), idle_close: Duration::MAX, ..Default::default()
-        }).unwrap();
-        let connect = || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let mut s = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let (socket, peer) = listener.accept().unwrap();
-            let e = engine.clone();
-            let worker = std::thread::Builder::new().stack_size(super::THREAD_STACK).spawn(move || {
-                let opts = ServerOptions { auth: AuthMethod::Trust };
-                super::handle(e, socket, Some(peer), &opts, Instant::now()).unwrap();
-            }).unwrap();
-            let login = b"\0\x03\0\0user\0postgres\0database\0postgres\0\0";
-            s.write_all(&(login.len() as u32 + 4).to_be_bytes()).unwrap();
-            s.write_all(login).unwrap();
-            response(&mut s, b'Z');
-            (s, worker)
-        };
-        let (pid, ..) = engine.register_backend(None, None, 4);
-        let mut setup = engine.connect(pid, "postgres", "postgres", "").unwrap();
-        setup.query("CREATE TABLE t(x xid8)").unwrap();
-        let (mut writer, w) = connect();
-        let (idle, i) = connect();
-        let query = |writer: &mut TcpStream, q: &[u8]| {
-            writer.write_all(b"Q").unwrap();
-            writer.write_all(&(q.len() as u32 + 4).to_be_bytes()).unwrap();
-            writer.write_all(q).unwrap();
-        };
-        query(&mut writer, b"BEGIN; INSERT INTO t VALUES(pg_current_xact_id())\0");
-        response(&mut writer, b'Z');
-        setup.state.db.store.fail_next_wal_sync();
-        drop(setup);
-        engine.unregister_backend(pid);
-        query(&mut writer, b"COMMIT\0");
-        for (mut socket, prefix) in [(writer, "SPANIC\0VPANIC\0C58030\0"), (idle, "SFATAL\0VFATAL\0C57P02\0")] {
-            let data = response(&mut socket, b'E');
-            assert!(data.starts_with(prefix.as_bytes()), "{}", String::from_utf8_lossy(&data));
-        }
-        w.join().unwrap();
-        i.join().unwrap();
-        // The WAL write survived this failed sync. Recovery observes the
-        // row and pg_xact_status must agree, even in this same process.
-        let (pid, ..) = engine.register_backend(None, None, 4);
-        let mut s = engine.connect(pid, "postgres", "postgres", "").unwrap();
-        let result = s.query("SELECT pg_xact_status(x) FROM t").unwrap();
-        assert_eq!(result[0].rows.len(), 1);
-        assert_eq!(result[0].rows[0][0], crate::types::Value::text("committed"));
-        drop(s);
-        engine.unregister_backend(pid);
-        engine.shutdown();
-    }
-
-    #[test]
     fn idle_read_parks_after_trimming_and_rearms_on_data() {
         use super::{IDLE_TRIM, IdleRead, IdleTimeout, set_idle_hook};
         use std::io::{Read, Write};
@@ -3520,6 +3445,36 @@ mod tests {
         reader.deadline = Some(Instant::now() + IDLE_TRIM + Duration::from_millis(50));
         let error = reader.read(&mut [0]).unwrap_err();
         assert!(error.get_ref().unwrap().is::<IdleTimeout>());
+    }
+
+    #[test]
+    fn sleeping_lock_waiter_leaves_the_socket_poll_budget() {
+        use crate::txn::locks::{LockManager, LockMode, WaitPolicy, Waits, xact_key};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        static LOAD: AtomicUsize = AtomicUsize::new(1);
+        let locks = LockManager::default();
+        let k = xact_key(1);
+        locks.hold_xact_lock(1, 1, 1, 745);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                super::CONNECTION_LOAD.set(Some(&LOAD));
+                let cancel = AtomicBool::new(false);
+                let mut w = Waits::new(WaitPolicy::Block, &cancel);
+                w.lock_timeout = Some(Duration::from_secs(10));
+                assert!(locks.acquire(&k, 2, 2, LockMode::Share, &w, &String::new).unwrap());
+                assert_eq!(LOAD.load(Ordering::Relaxed), 1);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while LOAD.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let parked = LOAD.load(Ordering::Relaxed) == 0;
+            locks.release(&k, 1, LockMode::Exclusive);
+            waiter.join().unwrap();
+            assert!(parked);
+        });
     }
 
     #[test]

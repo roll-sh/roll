@@ -25,8 +25,6 @@ pub struct ErrorData {
     pub objects: Option<Box<Objects>>,
     /// `context` already lists the frames it was raised in (`in_frames`).
     pub stacked: bool,
-    /// Appended commit whose outcome only WAL or MANIFEST recovery can decide.
-    pub(crate) uncertain_ts: u64,
 }
 
 /// What was running, for CONTEXT lines (an entry of `error_context_stack`).
@@ -298,7 +296,6 @@ impl Error {
             context: None,
             objects: None,
             stacked: false,
-            uncertain_ts: 0,
         }))
     }
     fn objects_mut(&mut self) -> &mut Objects {
@@ -426,15 +423,6 @@ impl Error {
         self.position = Some(p);
         self
     }
-    pub(crate) fn crash_shutdown() -> Self {
-        Self::new(code::CRASH_SHUTDOWN, "terminating connection because of crash of another server process").fatal()
-    }
-
-    pub(crate) fn uncertain(mut self, ts: u64) -> Self {
-        self.uncertain_ts = ts;
-        self
-    }
-
     pub fn fatal(mut self) -> Self {
         self.severity = Severity::Fatal;
         self
@@ -603,7 +591,6 @@ pub mod code {
     pub const UNSAFE_NEW_ENUM_VALUE_USAGE: &str = "55P04";
     pub const QUERY_CANCELED: &str = "57014";
     pub const ADMIN_SHUTDOWN: &str = "57P01";
-    pub const CRASH_SHUTDOWN: &str = "57P02";
     pub const CANNOT_CONNECT_NOW: &str = "57P03";
     pub const IO_ERROR: &str = "58030";
     pub const EXTERNAL_ROUTINE_EXCEPTION: &str = "38000";
