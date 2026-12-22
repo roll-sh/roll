@@ -272,6 +272,13 @@ impl Database {
                 c
             }
         };
+        for k in store.legacy_prefixes()? {
+            if let Some(gid) = k.strip_prefix(twophase::PREFIX).and_then(|b| std::str::from_utf8(b).ok()) {
+                tracing::warn!(database = ?name, ?gid, "legacy prefix key: verify prepared transaction outcome before finishing it");
+            } else if let Some((oid, relation)) = crate::catalog::stored_ix::relation_name_key(&k) {
+                tracing::warn!(database = ?name, schema = ?catalog.schema_name(oid), ?relation, "legacy prefix key: verify relation against backup");
+            }
+        }
         // Its own oid counter until it joins a cluster's (`set_oids`): like Postgres's, it
         // never goes back, so oids a failed statement took aren't handed out again.
         let mut catalog = catalog;

@@ -370,6 +370,12 @@ pub fn read_class(c: &Catalog) {
     });
 }
 
+/// Decode a relation-name index key for the storage upgrade warning.
+pub(crate) fn relation_name_key(k: &[u8]) -> Option<(u32, String)> {
+    let [NAMES, _, name @ ..] = k.strip_prefix(RECORD_PREFIX)? else { return None };
+    <(u32, String)>::decode(name)
+}
+
 /// A `PHash` entry's record key: the tag, the key's bucket, its bytes.
 fn hash_key<K: Key>(tag: u8, k: &K) -> Vec<u8> {
     let mut out = record_key(tag, 0);

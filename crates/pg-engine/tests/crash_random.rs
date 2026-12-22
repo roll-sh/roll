@@ -1742,7 +1742,9 @@ fn power_cut_keeps_a_prefix_of_concurrent_commits() {
                         let mut n = 0;
                         s.commit_grouped(Vec::new(), |_, w| {
                             n = seq.fetch_add(1, Ordering::Relaxed);
-                            w.push((format!("seq{n:08}").into_bytes(), Some(vec![7u8; 300].into())));
+                            // Unpadded 9, 90, 91, ... force prefix pairs in
+                            // the same memtable and across successive flushes.
+                            w.push((format!("seq{n}").into_bytes(), Some(vec![7u8; 300].into())));
                             Ok(())
                         }, |_| {}, |_| {}).unwrap();
                         println!("acked {n}");
@@ -1770,10 +1772,15 @@ fn power_cut_keeps_a_prefix_of_concurrent_commits() {
             let acked = whole.lines().filter_map(|l| l.strip_prefix("acked ")?.parse::<u64>().ok()).max();
             pg_engine::storage::powerloss::power_cut(&data, &shadow, keep).unwrap();
             let s = Store::open(&data.join("db"), opts()).unwrap();
-            let have: Vec<u64> = s
+            let mut have: Vec<u64> = s
                 .scan(b"seq", b"seq~", s.visible_ts())
                 .map(|r| String::from_utf8_lossy(&r.unwrap().0)[3..].parse::<u64>().unwrap())
                 .collect();
+            assert!(have.is_sorted_by_key(|n| n.to_string()), "keys out of order after power loss");
+            for n in &have {
+                assert_eq!(s.get(format!("seq{n}").as_bytes(), s.visible_ts()).unwrap().as_deref(), Some(&[7; 300][..]));
+            }
+            have.sort_unstable();
             let what = format!("cut after {us} us (keeping {keep:?}): {} commits there, {acked:?} the last acknowledged", have.len());
             assert!(have.iter().enumerate().all(|(i, &n)| i as u64 == n), "{what}: not a prefix: {:?}", have.iter().enumerate().find(|(i, n)| *i as u64 != **n));
             assert!(acked.is_none_or(|a| (have.len() as u64) > a), "{what}: an acknowledged commit is lost");

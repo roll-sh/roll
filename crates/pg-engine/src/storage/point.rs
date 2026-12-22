@@ -6,6 +6,7 @@
 //! loop's inner side, an index's row fetches, a batch of them) costs a seek in that block:
 //! no file search, bloom check, block index search or block cache lookup.
 
+use super::order;
 use super::sst::{BlockPos, SstReader, key_ts, user_key};
 use super::{Frozen, Memtable, View};
 use crate::error::Result;
@@ -31,7 +32,15 @@ impl Held {
     /// The block held, when `key` falls in it.
     fn holding(&mut self, key: &[u8]) -> Option<(&super::sst::Block, &mut BlockPos)> {
         let b = self.block.as_deref()?;
-        (self.from.as_slice() <= key && b.last_key().is_some_and(|l| key <= l)).then_some((b, &mut self.pos))
+        (!order::cmp(&self.from, key).is_gt() && b.last_key().is_some_and(|l| !order::cmp(key, l).is_gt())).then_some((b, &mut self.pos))
+    }
+
+    /// As `holding` for the first version of a user key.
+    fn holding_user(&mut self, from: &[u8]) -> Option<(&super::sst::Block, &mut BlockPos)> {
+        let b = self.block.as_deref()?;
+        let lo = user_key(&self.from);
+        let covered = lo < from || (lo == from && self.from[lo.len()..] == [0; 8]);
+        (covered && b.last_key().is_some_and(|l| user_key(l) >= from)).then_some((b, &mut self.pos))
     }
 
     /// Hold `block`, which `seek` found at `pos`.
@@ -199,14 +208,6 @@ impl PointReader {
             if !end.is_empty() && cand.as_slice() >= end {
                 break First::None;
             }
-            if cand.as_slice() < start {
-                // (A key `start` extends: its versions sort after `start`. No key starts with
-                // it, so none lies between `start` and past its versions.)
-                from.clear();
-                from.extend_from_slice(cand);
-                from.extend_from_slice(&[0xFF; 9]);
-                continue;
-            }
             from.clear();
             from.extend_from_slice(cand);
             from.extend_from_slice(&(!self.ts).to_be_bytes());
@@ -218,9 +219,9 @@ impl PointReader {
             if tries == FIRST_TRIES {
                 break First::Unknown;
             }
-            // (Past every version of this key: no other user key starts with it.)
+            // First possible user key after this one.
             from.truncate(cand.len());
-            from.extend_from_slice(&[0xFF; 9]);
+            from.push(0);
         })
     }
 
@@ -626,8 +627,8 @@ pub enum Found {
 fn l1_find_col(ssts: &[Arc<SstReader>], mut held: Option<&mut Held>, key: &[u8], seek: &[u8], pos: &mut BlockPos) -> Result<Option<Option<(Arc<super::sst::Block>, u32, u64)>>> {
     if let Some(h) = held.as_deref_mut()
         && let Some(blk) = h.block.as_ref()
-        && h.from.as_slice() <= seek
-        && blk.last_key().is_some_and(|l| seek <= l)
+        && !order::cmp(&h.from, seek).is_gt()
+        && blk.last_key().is_some_and(|l| !order::cmp(seek, l).is_gt())
         && blk.has_keys()
         && let Some((row, same, vts)) = blk.key_seek(seek)
     {
@@ -718,7 +719,7 @@ fn smallest_key(view: &View, from: &[u8], end: &[u8], held: &mut [Held], pos: &m
     // (A key past `end` is no answer: a memtable without keys of the range's relation isn't
     // read.)
     for m in view.memtables().filter(|m| m.may_hold_range(from, end)) {
-        if let Some(e) = m.map.range::<[u8], _>((Bound::Included(from), Bound::Unbounded)).next() {
+        if let Some(e) = m.map.range::<super::Version, _>((Bound::Included(super::Version::of(&super::order::first(from))), Bound::Unbounded)).next() {
             take(e.key());
         }
     }
@@ -752,31 +753,26 @@ fn file_first(
     pos: &mut BlockPos,
     f: &mut dyn FnMut(&super::sst::Block, &BlockPos),
 ) -> Result<()> {
-    if let Some((block, hpos)) = held.as_deref_mut().and_then(|h| h.holding(from)) {
+    if let Some((block, hpos)) = held.as_deref_mut().and_then(|h| h.holding_user(from)) {
         // (From where the last read in the block stopped.)
         block.seek_on(from, hpos);
+        while hpos.index() < block.len() && user_key(hpos.key()) < from {
+            block.step(hpos);
+        }
         if hpos.index() < block.len() {
             f(block, hpos);
         }
         return Ok(());
     }
-    // Most files end in another relation or index. Compare that fixed
-    // prefix first, leaving only ties and short keys to the full comparison.
-    let first_file = match from.first_chunk::<8>() {
-        Some(prefix) => ssts.partition_point(|s| {
-            let last = s.meta.last_key.as_slice();
-            match last.first_chunk::<8>() {
-                Some(p) if p != prefix => p < prefix,
-                _ => last < from,
-            }
-        }),
-        None => ssts.partition_point(|s| s.meta.last_key.as_slice() < from),
-    };
+    let first_file = ssts.partition_point(|s| user_key(&s.meta.last_key) < from);
     for sst in &ssts[first_file.min(ssts.len())..] {
-        let first = sst.find_block(from);
+        let first = sst.user_block(from);
         for b in first..sst.block_count() {
             let block = sst.block(b)?;
             block.seek_prefix(from, pos);
+            while pos.index() < block.len() && user_key(pos.key()) < from {
+                block.step(pos);
+            }
             if pos.index() >= block.len() {
                 continue;
             }
@@ -789,6 +785,7 @@ fn file_first(
                 slot.block = Some(block);
                 slot.from.clear();
                 slot.from.extend_from_slice(from);
+                slot.from.extend_from_slice(&[0; 8]);
                 std::mem::swap(&mut slot.pos, pos);
             }
             return Ok(());
@@ -835,6 +832,9 @@ pub(super) fn newest(
     }
     for s in &view.l0 {
         if let Some(hit) = above_get(s, held.get_mut(slot), key, seek, pos)? {
+            if s.meta.overlap {
+                return newest_overlapping(view, key, seek, pos);
+            }
             return Ok(Some(hit));
         }
         slot += 1;
@@ -868,6 +868,9 @@ pub(super) fn newest_after(view: &View, key: &[u8], seek: &[u8], ts: u64) -> Res
     }
     for s in view.l0.iter().filter(|s| newer(s)) {
         if let Some(hit) = above_get(s, None, key, seek, &mut pos)? {
+            if s.meta.overlap {
+                return newest_overlapping(view, key, seek, &mut pos);
+            }
             return Ok(Some(hit));
         }
     }
@@ -896,11 +899,30 @@ fn newest_above_l1(view: &View, key: &[u8], seek: &[u8], held: &mut [Held], pos:
     }
     for s in &view.l0 {
         if let Some(hit) = above_get(s, held.get_mut(slot), key, seek, pos)? {
+            if s.meta.overlap {
+                return newest_overlapping(view, key, seek, pos);
+            }
             return Ok(Some(hit));
         }
         slot += 1;
     }
     Ok(None)
+}
+
+/// Two legacy L1 files can contain versions of the same key if
+/// an earlier compaction missed one file's range. Compare the actual
+/// versions on a hit in an input detached from that level.
+#[cold]
+fn newest_overlapping(view: &View, key: &[u8], seek: &[u8], pos: &mut BlockPos) -> Result<Option<Version>> {
+    let mut newest = file_get(&view.l1, false, None, key, seek, pos)?;
+    for s in &view.l0 {
+        if let Some(hit) = above_get(s, None, key, seek, pos)?
+            && newest.as_ref().is_none_or(|v| v.0 < hit.0)
+        {
+            newest = Some(hit);
+        }
+    }
+    Ok(newest)
 }
 
 /// `file_get` of one file above the last level (a frozen source's, an L0 file): a key of a
@@ -940,7 +962,7 @@ fn mem_get(m: &Memtable, key: &[u8], seek: &[u8]) -> Option<Version> {
         return None;
     }
     m.map
-        .range::<[u8], _>((Bound::Included(seek), Bound::Unbounded))
+        .range::<super::Version, _>((Bound::Included(super::Version::of(seek)), Bound::Unbounded))
         .next()
         .filter(|e| user_key(e.key()) == key)
         .map(|e| (key_ts(e.key()), e.value().clone()))

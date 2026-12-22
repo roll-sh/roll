@@ -15,6 +15,8 @@ mod dirlock;
 pub mod durable;
 pub mod fileio;
 mod hot;
+mod order;
+use order::{MemKey, Version};
 pub mod keys;
 pub mod point;
 #[cfg(feature = "powerloss")]
@@ -264,6 +266,8 @@ impl Compacted<'_> {
     /// of an input is in its range, so `first` is past all of it.)
     fn end_before(&mut self, first: &[u8], uk: &[u8], end: bool) -> Result<()> {
         let end = end || self.would_end(first, uk);
+        #[cfg(test)]
+        let end = end || tests::split_pairs(self.writer.as_ref(), uk);
         while self.next_kept < self.kept.len() && sst::short_cmp(user_key(&self.kept[self.next_kept].meta.first_key), first).is_lt() {
             self.next_kept += 1;
         }
@@ -403,6 +407,7 @@ impl Copies {
                 let (a, b) = (user_key(&f.meta.first_key), user_key(&f.meta.last_key));
                 let meets = |s: &[u8], e: &[u8]| s <= b && a < e;
                 let ok = store.opts.copy_blocks
+                    && !f.legacy_order()
                     && store.opts.format >= 2
                     && clean.len() == f.block_count()
                     && clean.count() > 0
@@ -431,10 +436,10 @@ struct RunKeys<'a> {
 
 impl<'a> RunKeys<'a> {
     fn new(run: &'a SstReader, lo: &[u8]) -> Result<RunKeys<'a>> {
-        let mut r = RunKeys { run, b: run.find_block(lo), blk: None, pos: sst::BlockPos::default() };
+        let mut r = RunKeys { run, b: run.user_block(lo), blk: None, pos: sst::BlockPos::default() };
         if r.b < run.block_count() {
             let blk = run.raw_block(r.b)?;
-            blk.seek(lo, &mut r.pos);
+            blk.seek_user(lo, &mut r.pos);
             r.blk = Some(blk);
             r.settle()?;
         }
@@ -531,7 +536,7 @@ pub struct StoreOptions {
     /// A data directory made by this store writes its L1 blocks of rows as column blocks
     /// (storage format 5, `colblock`; off by default, `ROLL_COLBLOCKS=1` turns it on). Kept in
     /// the manifest when the directory is made: an existing directory keeps what it was made
-    /// with, and one made without it stays format 4, readable by builds before format 5.
+    /// with, independent of the manifest version.
     pub colblocks: bool,
     /// Near the L0 trigger, L0's files are merged into one L0 file while the L1 files they
     /// would be merged with are big beside them (`Store::merge_l0`; off: always into L1).
@@ -645,11 +650,6 @@ impl Default for StoreOptions {
     }
 }
 
-/// A memtable key: a user key with its version (`mvcc_key`), its bytes inline when short.
-/// A skiplist search compares the key of every node it passes; one held inline is in the
-/// node's own cache lines, not behind another pointer (and is no allocation of its own).
-type MemKey = smallvec::SmallVec<[u8; 40]>;
-
 /// Versions a commit's hot-chain trims marked removed from where its new version is
 /// (`Store::trim_after`), and those it searched for.
 #[cfg(test)]
@@ -745,7 +745,7 @@ impl Memtable {
     /// lie just after it (`Store::trim_after`).
     #[inline(always)]
     fn insert_entry(&self, user: &[u8], value: Option<Bytes>, ts: u64) -> crossbeam_skiplist::map::Entry<'_, MemKey, Option<Bytes>> {
-        let mut key = MemKey::with_capacity(user.len() + 8);
+        let mut key = smallvec::SmallVec::with_capacity(user.len() + 8);
         key.extend_from_slice(user);
         key.extend_from_slice(&(!ts).to_be_bytes());
         let n = key.len() + value.as_ref().map(|v| v.len()).unwrap_or(0) + 48;
@@ -753,7 +753,7 @@ impl Memtable {
         // its key.)
         self.prefixes.add(user);
         self.keys.add(sst::hash64_2(user));
-        let e = self.map.insert(key, value);
+        let e = self.map.insert(MemKey(key), value);
         self.size.fetch_add(n, Ordering::Relaxed);
         self.max_ts.fetch_max(ts, Ordering::Relaxed);
         e
@@ -789,9 +789,8 @@ impl Memtable {
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Manifest {
-    /// The newest file format among its files may be (`sst::FORMAT`; none: 1, a manifest of
-    /// a build before format 2). A build refuses a manifest of a format past its own; one
-    /// before format 2 ignores the field and refuses the files (their footer).
+    /// Minimum reader version. Through 5 this tracked the features of
+    /// the files. Version 6 gates user-key order even with older codecs.
     #[serde(default)]
     format: u32,
     next_id: u64,
@@ -799,7 +798,8 @@ struct Manifest {
     flushed_ts: u64,
     last_ts: u64,
     /// Newest first (by commit timestamp: each file holds one range of them, a flushed
-    /// memtable's or an ingested commit's, and the ranges don't overlap).
+    /// memtable's or an ingested commit's, apart from legacy L1
+    /// overlaps marked explicitly at upgrade).
     l0: Vec<SstMeta>,
     /// Sorted by key, non-overlapping.
     l1: Vec<SstMeta>,
@@ -1121,14 +1121,11 @@ const BULK_RATIO: u64 = 4;
 /// The most memtable entries `Store::range_at_least` walks before taking a range as big.
 const RANGE_WALK: usize = 4096;
 
-/// The newest store format this build reads: its files' (`sst::FORMAT`), 3 for a manifest
-/// naming dead-entry sets (`SstMeta::dv`), which builds before them would read past (their
-/// files' dead entries as live), and 4 for one naming a file with a dictionary
-/// (`sst::FORMAT_DICT`), whose blocks builds before it can't decompress. A manifest says 3
-/// or 4 while it names one, and 5 while it names a file with column blocks (`sst::FORMAT_COLS`,
-/// a store made with `StoreOptions::colblocks`).
-pub const STORE_FORMAT: u32 = sst::FORMAT_COLS;
-const DEAD_FORMAT: u32 = 3;
+/// Manifest 6 requires user-key order before the inverted timestamp.
+/// Even two individually prefix-free files can hold a prefix pair
+/// between them. Fence earlier readers on the first manifest write.
+/// This does not select a block codec or enable column blocks.
+pub const STORE_FORMAT: u32 = 6;
 
 /// Replace the manifest durably. The directory is fsynced first: the SSTs it names were
 /// renamed into it, and a power cut may otherwise keep the manifest's rename without theirs
@@ -1141,21 +1138,9 @@ fn write_manifest(store: &Store, m: &Manifest) -> std::result::Result<(), Unwrit
         return Err(Unwritten { error: store.closed_error(), old: true });
     }
     let dir = &store.dir;
-    let dead = m.l1.iter().chain(&m.l0).any(|s| s.dv.is_some());
-    let dict = m.l1.iter().chain(&m.l0).any(|s| s.dict);
-    let cols = m.l1.iter().chain(&m.l0).any(|s| s.cols);
-    let format = match (dict, dead) {
-        _ if cols => sst::FORMAT_COLS,
-        (true, _) => sst::FORMAT_DICT,
-        (false, true) => DEAD_FORMAT,
-        (false, false) => m.format.min(sst::FORMAT),
-    };
-    let data = if format == m.format {
-        serde_json::to_vec(m)
-    } else {
-        serde_json::to_vec(&Manifest { format, ..m.clone() })
-    }
-    .map_err(|e| Unwritten { error: internal(e.to_string()), old: true })?;
+    debug_assert_eq!(m.format, STORE_FORMAT);
+    let data = serde_json::to_vec(m)
+        .map_err(|e| Unwritten { error: internal(e.to_string()), old: true })?;
     fileio::sync(|| store.manifest_sync(|| durable::sync_dir(dir)))
         .map_err(|e| Unwritten { error: crate::error::Error::from(e).fatal(), old: true })?;
     // (`durable::replace`'s steps, one sync counted as before: the rename, then its directory.)
@@ -1188,11 +1173,20 @@ impl From<Unwritten> for crate::error::Error {
 }
 
 impl Store {
+    pub(crate) fn legacy_prefixes(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+        let mut keys = std::collections::BTreeSet::new();
+        let view = self.view();
+        for f in view.l0.iter().chain(&view.l1) {
+            if f.legacy_order() { f.affected_keys(&mut keys)?; }
+        }
+        Ok(keys)
+    }
+
     pub fn open(dir: &Path, opts: StoreOptions) -> Result<Arc<Store>> {
         durable::create_dir_all_synced(dir)?;
         // (A store of this process left open on the directory is closed first: `dirlock`.)
         let claim = dirlock::take_over(dir)?;
-        let manifest: Manifest = match std::fs::read(dir.join("MANIFEST")) {
+        let mut manifest: Manifest = match std::fs::read(dir.join("MANIFEST")) {
             Ok(b) => {
                 serde_json::from_slice(&b).map_err(|e| internal(format!("bad MANIFEST: {e}")))?
             }
@@ -1247,16 +1241,37 @@ impl Store {
                 let _ = durable::remove_file(&p);
             }
         }
-        let l0 = manifest
+        let mut l0 = manifest
             .l0
             .iter()
             .map(|m| SstReader::open(dir, m.clone(), opts.cache.clone()).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
-        let l1 = manifest
+        let mut l1 = manifest
             .l1
             .iter()
             .map(|m| SstReader::open(dir, m.clone(), opts.cache.clone()).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
+
+        // An older compaction may have cut a file between a key and
+        // its extensions. L1 requires disjoint *user* ranges. Treat an
+        // overlapping file as a separate merge source, below prior L0
+        // writes, until the next normal compaction.
+        if manifest.format < STORE_FORMAT || manifest.l0.iter().chain(&manifest.l1).any(|m| m.prefixes.is_none()) {
+            l1.sort_by(|a, b| user_key(&a.meta.first_key).cmp(user_key(&b.meta.first_key)));
+            let mut last = None;
+            l1.retain_mut(|f| {
+                if last.as_deref().is_some_and(|k| k >= user_key(&f.meta.first_key)) {
+                    Arc::get_mut(f).expect("reader not yet shared").meta.overlap = true;
+                    l0.push(f.clone());
+                    return false;
+                }
+                last = Some(user_key(&f.meta.last_key).to_vec());
+                true
+            });
+            l0.sort_by_key(|s| std::cmp::Reverse(s.meta.max_ts));
+            manifest.l0 = l0.iter().map(|f| f.meta.clone()).collect();
+            manifest.l1 = l1.iter().map(|f| f.meta.clone()).collect();
+        }
 
         // Replay WAL files on top of the SSTs. Commits ingested as SSTs (`ingest_locked`)
         // have no WAL records and split the others: those between two of them go to a
@@ -1303,10 +1318,6 @@ impl Store {
             .map(|g| Frozen::Mem(Arc::new(g)))
             .collect();
         let wal = WalWriter::create(dir, replay_seq, opts.sync)?;
-        // (From its next write on: the files this build writes are of its format. A manifest
-        // of format 3 has format 2's files: `write_manifest` says 3 while it names a
-        // dead-entry set.)
-        let format = manifest.format.min(sst::FORMAT).max(opts.format);
         let opts = StoreOptions { colblocks: manifest.colblocks, ..opts };
         let store = Arc::new(Store {
             dir: dir.to_path_buf(),
@@ -1314,7 +1325,7 @@ impl Store {
             view: crate::published::Published::new(Arc::new(View { mem, imm, l0, l1, rdels: Arc::default() })),
             commit: Padded(Mutex::new(CommitState { wal })),
             manifest: Mutex::new(Manifest {
-                format,
+                format: STORE_FORMAT,
                 next_id,
                 last_ts,
                 ..manifest
@@ -1607,12 +1618,12 @@ impl Store {
         }));
         let mut bytes = 0u64;
         for s in ssts {
-            if s.meta.last_key.as_slice() < start || (!end.is_empty() && s.meta.first_key.as_slice() >= end) {
+            if !s.overlaps(start, end) {
                 continue;
             }
             let last = s.block_count().saturating_sub(1);
-            let b = if end.is_empty() { last } else { s.find_block(end).min(last) };
-            bytes += s.stored_bytes(s.find_block(start), b);
+            let b = if end.is_empty() { last } else { s.user_block(end).min(last) };
+            bytes += s.stored_bytes(s.user_block(start), b);
         }
         bytes
     }
@@ -1631,12 +1642,12 @@ impl Store {
         }));
         let mut held = 0u64;
         for s in ssts {
-            if s.meta.last_key.as_slice() < start || (!end.is_empty() && s.meta.first_key.as_slice() >= end) {
+            if !s.overlaps(start, end) {
                 continue;
             }
             let last = s.block_count().saturating_sub(1);
-            let b = if end.is_empty() { last } else { s.find_block(end).min(last) };
-            held += s.stored_bytes(s.find_block(start), b).saturating_mul(BULK_RATIO);
+            let b = if end.is_empty() { last } else { s.user_block(end).min(last) };
+            held += s.stored_bytes(s.user_block(start), b).saturating_mul(BULK_RATIO);
             if held >= bytes {
                 return true;
             }
@@ -1645,10 +1656,11 @@ impl Store {
         if held + v.memtables().map(|m| m.bytes() as u64).sum::<u64>() < bytes {
             return false;
         }
-        let upper = if end.is_empty() { Bound::Unbounded } else { Bound::Excluded(end) };
+        let end_key = order::first(end);
+        let upper = if end.is_empty() { Bound::Unbounded } else { Bound::Excluded(Version::of(&end_key)) };
         let mut walked = 0;
         for m in v.memtables() {
-            for e in m.map.range::<[u8], _>((Bound::Included(start), upper)) {
+            for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), upper)) {
                 held += (e.key().len() + e.value().as_ref().map_or(0, |v| v.len())) as u64;
                 walked += 1;
                 if held >= bytes || walked >= RANGE_WALK {
@@ -1712,7 +1724,7 @@ impl Store {
         }
         for m in v.memtables() {
             if m.max_ts.load(Ordering::Acquire) > ts
-                && m.map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).any(|e| sst::key_ts(e.key()) > ts)
+                && m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), Bound::Excluded(Version::of(&order::first(end))))).any(|e| sst::key_ts(e.key()) > ts)
             {
                 return true;
             }
@@ -1721,7 +1733,7 @@ impl Store {
             Frozen::Sst(s) => Some(s),
             Frozen::Mem(_) => None,
         }));
-        ssts.filter(|s| s.meta.last_key.as_slice() >= start && s.meta.first_key.as_slice() < end)
+        ssts.filter(|s| s.overlaps(start, end))
             .any(|s| s.meta.commit_ts.unwrap_or(s.meta.max_ts) > ts)
     }
 
@@ -1734,7 +1746,7 @@ impl Store {
         let mut keys: Vec<Vec<u8>> = Vec::new();
         for m in v.memtables() {
             if m.max_ts.load(Ordering::Acquire) > ts {
-                for e in m.map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))) {
+                for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), Bound::Excluded(Version::of(&order::first(end))))) {
                     if sst::key_ts(e.key()) > ts {
                         keys.push(user_key(e.key()).to_vec());
                     }
@@ -1745,7 +1757,7 @@ impl Store {
             Frozen::Sst(s) => Some(s),
             Frozen::Mem(_) => None,
         }));
-        for s in ssts.filter(|s| s.meta.last_key.as_slice() >= start && s.meta.first_key.as_slice() < end) {
+        for s in ssts.filter(|s| s.overlaps(start, end)) {
             if s.meta.commit_ts.unwrap_or(s.meta.max_ts) <= ts {
                 continue;
             }
@@ -2087,7 +2099,7 @@ impl Store {
             }
             let key = mvcc_key(k, t);
             for m in view.memtables() {
-                m.map.remove(key.as_slice());
+                m.map.remove(Version::of(&key));
             }
         });
     }
@@ -2105,7 +2117,7 @@ impl Store {
         let mut cur = e.next();
         for _ in 0..HOPS {
             let Some(n) = cur else { break };
-            match n.key().as_slice().cmp(target.as_slice()) {
+            match order::cmp(n.key(), &target) {
                 std::cmp::Ordering::Equal => {
                     if n.mark_removed() {
                         #[cfg(test)]
@@ -2121,7 +2133,7 @@ impl Store {
         #[cfg(test)]
         TRIM_SEARCHED.fetch_add(1, Ordering::Relaxed);
         for m in view.memtables() {
-            m.map.remove(target.as_slice());
+            m.map.remove(Version::of(&target));
         }
     }
 
@@ -2405,7 +2417,7 @@ impl Store {
                                 if let Some((k, _)) = writes.get(i) {
                                     let key = mvcc_key(k, t);
                                     for m in view.memtables() {
-                                        m.map.remove(key.as_slice());
+                                        m.map.remove(Version::of(&key));
                                     }
                                 }
                             }
@@ -2807,7 +2819,7 @@ impl Store {
             for (f, b) in files.iter().zip(&bottom) {
                 if *b {
                     self.linked_bottom.store(true, Ordering::Release);
-                    let at = next.l1.partition_point(|s| s.last_key < f.meta.first_key);
+                    let at = next.l1.partition_point(|s| user_key(&s.last_key) < user_key(&f.meta.first_key));
                     next.l1.insert(at, f.meta.clone());
                 } else {
                     next.l0.insert(l0_place(&next.l0, &f.meta), f.meta.clone());
@@ -2833,7 +2845,7 @@ impl Store {
             let mut imm: Vec<Frozen> = Vec::new();
             for (f, b) in files.into_iter().zip(bottom) {
                 if b {
-                    let at = l1.partition_point(|s| s.meta.last_key < f.meta.first_key);
+                    let at = l1.partition_point(|s| user_key(&s.meta.last_key) < user_key(&f.meta.first_key));
                     l1.insert(at, f);
                 } else {
                     imm.push(Frozen::Sst(f));
@@ -2890,7 +2902,7 @@ impl Store {
             let mut next = m.clone();
             next.l0.retain(|x| !ids.contains(&x.id));
             for f in &moving {
-                let at = next.l1.partition_point(|x| x.last_key < f.meta.first_key);
+                let at = next.l1.partition_point(|x| user_key(&x.last_key) < user_key(&f.meta.first_key));
                 next.l1.insert(at, f.meta.clone());
             }
             next.next_id = self.next_id.load(Ordering::Relaxed);
@@ -2899,7 +2911,7 @@ impl Store {
             let mut v = self.view.write();
             let mut l1 = v.l1.clone();
             for f in &moving {
-                let at = l1.partition_point(|x| x.meta.last_key < f.meta.first_key);
+                let at = l1.partition_point(|x| user_key(&x.meta.last_key) < user_key(&f.meta.first_key));
                 l1.insert(at, f.clone());
             }
             debug_assert!(
@@ -2943,7 +2955,7 @@ impl Store {
         }
         Ok(!view.memtables().any(|m| {
             m.map
-                .range::<[u8], _>((Bound::Included(lo), Bound::Unbounded))
+                .range::<Version, _>((Bound::Included(Version::of(&order::first(lo))), Bound::Unbounded))
                 .next()
                 .is_some_and(|e| user_key(e.key()) <= hi)
         }))
@@ -3004,9 +3016,10 @@ impl Store {
         let ts = self.visible_ts();
         let end = keys::prefix_end(rdel::PREFIX);
         let mut list = Vec::new();
-        for e in self.scan(rdel::PREFIX, &end, ts) {
+        let mut records = self.view().scan(rdel::PREFIX, &end, ts);
+        while let Some(e) = records.next() {
             let (k, v) = e?;
-            let at = self.get_version(&k, ts)?.map_or(0, |x| x.0);
+            let at = records.decided_ts;
             list.push(rdel::RangeDel {
                 start: k[rdel::PREFIX.len()..].to_vec(),
                 end: v.to_vec(),
@@ -3433,7 +3446,7 @@ impl Store {
             return Ok(false);
         }
         let flushed = self.manifest.lock().flushed_ts;
-        if inputs.iter().any(|s| s.meta.commit_ts.is_some() || s.meta.max_ts > flushed) {
+        if inputs.iter().any(|s| s.meta.overlap || s.meta.commit_ts.is_some() || s.meta.max_ts > flushed) {
             return Ok(false);
         }
         let l0_bytes = self.l0_counted(&inputs);
@@ -3571,7 +3584,7 @@ impl Store {
             }
             inputs_l1 = rewrite;
             if kept.len() > n {
-                kept.sort_by(|a, b| a.meta.first_key.cmp(&b.meta.first_key));
+                kept.sort_by(|a, b| order::cmp(&a.meta.first_key, &b.meta.first_key));
             }
         }
         // (An L0 file of deletions alone, each one no snapshot reads past, that has no key in a
@@ -3613,7 +3626,7 @@ impl Store {
             .map(|s| match reach {
                 Some((lo, hi)) if only_deletions(s) => {
                     let mut end = hi.to_vec();
-                    end.extend_from_slice(&[0xFF; 9]);
+                    end.push(0);
                     let mut c = Cursor::level(vec![s.clone()], lo, &end);
                     if let Cursor::Level { fill, .. } = &mut c {
                         *fill = false;
@@ -3683,7 +3696,7 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         // (In key order with the files left in place between them.)
         readers.extend(kept);
-        readers.sort_by(|a, b| a.meta.first_key.cmp(&b.meta.first_key));
+        readers.sort_by(|a, b| order::cmp(&a.meta.first_key, &b.meta.first_key));
         {
             let mut m = self.manifest.lock();
             let input_ids: std::collections::HashSet<u64> = inputs_l0
@@ -3745,11 +3758,11 @@ impl Store {
         // (A small file is written again: its blocks are read whole by every scan anyway. A
         // file of format 1 or a linked run is marked as one of format 2: a set names a block's
         // entries as the file holds them.)
-        if f.meta.size < self.opts.target_file_bytes / 256 {
+        if f.meta.size < self.opts.target_file_bytes / 256 || f.legacy_order() || l0.iter().any(|l| l.meta.overlap || l.legacy_order()) {
             return Ok(Marked::Rewrite);
         }
         let mut end = hi.to_vec();
-        end.extend_from_slice(&[0xFF; 9]);
+        end.push(0);
         if view.rdels.iter().any(|r| r.overlaps(lo, &end))
             || self.discard.ranges().iter().any(|(s, e)| s.as_slice() < end.as_slice() && (e.is_empty() || lo < e.as_slice()))
         {
@@ -3802,8 +3815,8 @@ impl Store {
             // key isn't below (the keys come in order, and the key before was in it or before
             // it), else where the block index says.
             let mut b = match &cur {
-                Some((cb, _)) if f.block_holds(*cb, &uk) => *cb,
-                _ => f.find_block(&uk),
+                Some((cb, _)) if user_key(f.block_last_key(*cb)) >= uk.as_slice() => *cb,
+                _ => f.user_block(&uk),
             };
             if b >= f.block_count() {
                 continue;
@@ -3880,8 +3893,8 @@ impl Store {
             let mut min: Option<usize> = None;
             for (i, h) in heads.iter().enumerate() {
                 if let Some(k) = h.key()
-                    && sst::short_cmp(k, end).is_lt()
-                    && min.is_none_or(|m| heads[m].key().is_some_and(|x| sst::short_cmp(k, x).is_lt()))
+                    && sst::short_cmp(user_key(k), end).is_lt()
+                    && min.is_none_or(|m| heads[m].key().is_some_and(|x| order::cmp(k, x).is_lt()))
                 {
                     min = Some(i);
                 }
@@ -3901,8 +3914,8 @@ impl Store {
             // last when its last key isn't below (the keys come in order: every entry before
             // the place is below the key), else where the block index says.
             let mut b = match &cur {
-                Some((cb, _)) if f.block_holds(*cb, &uk) => *cb,
-                _ => f.find_block(&uk),
+                Some((cb, _)) if user_key(f.block_last_key(*cb)) >= uk.as_slice() => *cb,
+                _ => f.user_block(&uk),
             };
             if b >= f.block_count() {
                 continue;
@@ -4382,8 +4395,8 @@ impl Cursor {
         Cursor::Mem {
             mem,
             buf: MemBuf::default(),
-            from: Bound::Included(start.to_vec()),
-            end: end.to_vec(),
+            from: Bound::Included(order::first(start)),
+            end: order::limit(end),
             done: false,
             batch: MIN_BATCH,
         }
@@ -4398,7 +4411,7 @@ impl Cursor {
             block_idx: 0,
             pos: sst::BlockPos::default(),
             end: end.to_vec(),
-            start: start.to_vec(),
+            start: order::limit(start),
             started: false,
             fill: true,
             whole: false,
@@ -4412,9 +4425,8 @@ impl Cursor {
         match self {
             Cursor::Mem { buf, from, end: e, done, batch, .. } => {
                 buf.clear();
-                *from = Bound::Included(start.to_vec());
-                e.clear();
-                e.extend_from_slice(end);
+                *from = Bound::Included(order::first(start));
+                *e = order::limit(end);
                 *done = false;
                 *batch = MIN_BATCH;
             }
@@ -4427,16 +4439,15 @@ impl Cursor {
                 if *started
                     && *file < ssts.len()
                     && let Some(b) = block.as_ref()
-                    && b.last_key().is_some_and(|k| k >= start)
+                    && b.last_key().is_some_and(|k| user_key(k) >= start)
                 {
-                    b.seek_on(start, pos);
+                    b.seek_user(start, pos);
                     if pos.index() > 0 {
-                        *whole = end.is_empty() || b.last_key().is_none_or(|k| k < end);
+                        *whole = end.is_empty() || b.last_key().is_none_or(|k| user_key(k) < end);
                         return;
                     }
                 }
-                s.clear();
-                s.extend_from_slice(start);
+                *s = order::limit(start);
                 *started = false;
                 *block = None;
                 *file = 0;
@@ -4511,7 +4522,7 @@ impl Cursor {
                 if buf.is_empty()
                     && !*done
                     && let Bound::Included(k) | Bound::Excluded(k) = &*from
-                    && !mem.may_hold_range(k, end)
+                    && !mem.may_hold_range(user_key(k), user_key(end))
                 {
                     // (No key of the range's relation: the skip list isn't read.)
                     *done = true;
@@ -4527,7 +4538,7 @@ impl Cursor {
                         Bound::Excluded(k) => Bound::Excluded(k.as_slice()),
                         Bound::Unbounded => Bound::Unbounded,
                     };
-                    for e in mem.map.range::<[u8], _>((lower, upper)).take(*batch) {
+                    for e in mem.map.range::<Version, _>((lower.map(Version::of), upper.map(Version::of))).take(*batch) {
                         buf.push(e.key(), e.value().clone());
                     }
                     if buf.len() < *batch {
@@ -4560,7 +4571,7 @@ impl Cursor {
                     // Position at the first entry >= start.
                     if !start.is_empty() {
                         *file =
-                            ssts.partition_point(|s| s.meta.last_key.as_slice() < start.as_slice());
+                            ssts.partition_point(|s| order::cmp(&s.meta.last_key, start).is_lt());
                         if *file >= ssts.len() {
                             return Ok(());
                         }
@@ -4568,8 +4579,8 @@ impl Cursor {
                         *block_idx = sst.find_block(start);
                         if *block_idx < sst.block_count() {
                             let b = sst.block_with(*block_idx, *fill)?;
-                            b.seek(start, pos);
-                            *whole = end.is_empty() || b.last_key().is_none_or(|k| k < end.as_slice());
+                            b.seek_version(start, pos);
+                            *whole = end.is_empty() || b.last_key().is_none_or(|k| user_key(k) < end.as_slice());
                             *block = Some(b);
                         }
                     }
@@ -4583,7 +4594,7 @@ impl Cursor {
                     }
                     let b = sst.block_with(*block_idx, *fill)?;
                     b.at(0, pos);
-                    *whole = end.is_empty() || b.last_key().is_none_or(|k| k < end.as_slice());
+                    *whole = end.is_empty() || b.last_key().is_none_or(|k| user_key(k) < end.as_slice());
                     *block = Some(b);
                 }
                 if pos.index() >= block.as_ref().unwrap().len() {
@@ -4611,7 +4622,7 @@ impl Cursor {
         };
         let want = BATCH - buf.len();
         let had = buf.len();
-        for e in mem.map.range::<[u8], _>((lower, upper)).take(want) {
+        for e in mem.map.range::<Version, _>((lower.map(Version::of), upper.map(Version::of))).take(want) {
             buf.push(e.key(), e.value().clone());
         }
         if buf.len() - had < want {
@@ -4657,7 +4668,7 @@ impl Cursor {
                     return None;
                 }
                 let k = pos.key();
-                (*whole || end.is_empty() || sst::short_cmp(k, end).is_lt()).then(|| (k, b.value_ref(pos)))
+                (*whole || end.is_empty() || sst::short_cmp(user_key(k), end).is_lt()).then(|| (k, b.value_ref(pos)))
             }
         }
     }
@@ -4676,7 +4687,7 @@ impl Cursor {
                     return None;
                 }
                 let k = pos.key();
-                (*whole || end.is_empty() || k < end.as_slice()).then_some(k)
+                (*whole || end.is_empty() || user_key(k) < end.as_slice()).then_some(k)
             }
         }
     }
@@ -4696,7 +4707,7 @@ impl Cursor {
                     return None;
                 }
                 let k = pos.key();
-                (*whole || end.is_empty() || k < end.as_slice()).then(|| (k, b.has_value(pos).then(|| b.external(pos))))
+                (*whole || end.is_empty() || user_key(k) < end.as_slice()).then(|| (k, b.has_value(pos).then(|| b.external(pos))))
             }
         }
     }
@@ -4800,9 +4811,9 @@ impl Cursor {
         // a row at a time where a run stops.)
         // (No stop where every key of the block is below the other sources' heads: the run
         // ends with the block, without comparing each key.)
-        let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()));
+        let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| order::cmp(l, x).is_lt()));
         let stop = match bound {
-            Some(x) if !below => Some(x),
+            Some(x) if !below => Some(user_key(x)),
             _ if !*whole && !end.is_empty() => Some(end.as_slice()),
             _ => None,
         };
@@ -4829,7 +4840,7 @@ impl Cursor {
                 Some(o) => o.stop(),
                 None => bound,
             };
-            if (!*whole && !end.is_empty() && k >= end.as_slice()) || bound.is_some_and(|x| k >= x) || k.len() < 8 {
+            if (!*whole && !end.is_empty() && user_key(k) >= end.as_slice()) || bound.is_some_and(|x| !order::cmp(k, x).is_lt()) || k.len() < 8 {
                 break;
             }
             let (uk, kts) = (user_key(k), key_ts(k));
@@ -4881,9 +4892,9 @@ impl Cursor {
         // end) or, in a block the end falls in, the end, as `run_into`'s `Block::run_rows` takes
         // them; no stop where every key of the block is below the other sources' heads. Without
         // one, a source over the block (an L0 file, the memtable) put each row through here.)
-        let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()));
+        let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| order::cmp(l, x).is_lt()));
         match bound {
-            Some(x) if !below => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, x),
+            Some(x) if !below => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, user_key(x)),
             _ if !whole && !end.is_empty() => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, end),
             _ => Self::cols_run::<false>(b, pos, whole, end, ts, bound, batch, max, lazy, &[]),
         }
@@ -4911,7 +4922,7 @@ impl Cursor {
         let buf = lazy.buf_of(batch, b);
         while n < max && pos.index() < b.len() {
             let k = pos.key();
-            if (!whole && !end.is_empty() && k >= end) || ov.stop().is_some_and(|x| k >= x) || k.len() < 8 {
+            if (!whole && !end.is_empty() && user_key(k) >= end) || ov.stop().is_some_and(|x| !order::cmp(k, x).is_lt()) || k.len() < 8 {
                 break;
             }
             let (uk, kts) = (user_key(k), key_ts(k));
@@ -4958,7 +4969,7 @@ impl Cursor {
         let buf = lazy.buf_of(batch, b);
         while n < max && pos.index() < b.len() {
             let k = pos.key();
-            if (!whole && !end.is_empty() && k >= end) || bound.is_some_and(|x| k >= x) || k.len() < 8 {
+            if (!whole && !end.is_empty() && user_key(k) >= end) || bound.is_some_and(|x| !order::cmp(k, x).is_lt()) || k.len() < 8 {
                 break;
             }
             let (uk, kts) = (user_key(k), key_ts(k));
@@ -5000,7 +5011,7 @@ impl Cursor {
         let mut n = 0;
         while pos.index() < b.len() {
             let k = pos.key();
-            if (!*whole && !end.is_empty() && k >= end.as_slice()) || bound.is_some_and(|x| k >= x) || k.len() < 8 {
+            if (!*whole && !end.is_empty() && user_key(k) >= end.as_slice()) || bound.is_some_and(|x| !order::cmp(k, x).is_lt()) || k.len() < 8 {
                 break;
             }
             let (uk, kts) = (user_key(k), key_ts(k));
@@ -5043,7 +5054,7 @@ impl Cursor {
                 batch,
                 ..
             } => {
-                while buf.front().is_some_and(|e| e.0 < target) {
+                while buf.front().is_some_and(|e| order::cmp(e.0, target).is_lt()) {
                     buf.skip(1);
                 }
                 if buf.is_empty() && !*done {
@@ -5061,7 +5072,7 @@ impl Cursor {
                 ..
             } => {
                 if !*started {
-                    if target > start.as_slice() {
+                    if start.is_empty() || order::cmp(target, start).is_gt() {
                         *start = target.to_vec();
                     }
                     return;
@@ -5070,11 +5081,11 @@ impl Cursor {
                     return;
                 }
                 if let Some(b) = block.as_ref() {
-                    if pos.index() < b.len() && pos.key() >= target {
+                    if pos.index() < b.len() && !order::cmp(pos.key(), target).is_lt() {
                         return;
                     }
-                    if b.last_key().is_some_and(|k| k >= target) {
-                        b.seek_on(target, pos);
+                    if b.last_key().is_some_and(|k| !order::cmp(k, target).is_lt()) {
+                        b.seek_version(target, pos);
                         return;
                     }
                 }
@@ -5103,8 +5114,8 @@ fn pair_mut<T>(v: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
 /// merge with column blocks among its sources, whose heads' rows aren't made).
 fn rank_of<const C: bool>(sources: &[Cursor], rank: &[usize], k: &[u8]) -> usize {
     match C {
-        false => rank.iter().take_while(|&&j| sources[j].head().is_some_and(|(h, _)| h < k)).count(),
-        true => rank.iter().take_while(|&&j| sources[j].head_key().is_some_and(|h| h < k)).count(),
+        false => rank.iter().take_while(|&&j| sources[j].head().is_some_and(|(h, _)| order::cmp(h, k).is_lt())).count(),
+        true => rank.iter().take_while(|&&j| sources[j].head_key().is_some_and(|h| order::cmp(h, k).is_lt())).count(),
     }
 }
 
@@ -5160,7 +5171,7 @@ impl Merge {
             self.sources[i].fill()?;
             // (A source's entries stop at the end: `head`, the memtables' ranges.)
             match self.sources[i].head() {
-                Some((k, _)) if !self.bounded || k < self.bound.as_slice() => return Ok(Some(i)),
+                Some((k, _)) if !self.bounded || order::cmp(k, &self.bound).is_lt() => return Ok(Some(i)),
                 None if !self.bounded => return Ok(None),
                 _ => {}
             }
@@ -5188,7 +5199,7 @@ impl Merge {
             return Ok(None);
         };
         let (k, _) = self.sources[i].head().expect("a ranked head");
-        if !self.end.is_empty() && k >= self.end.as_slice() {
+        if !self.end.is_empty() && user_key(k) >= self.end.as_slice() {
             self.cur = None;
             return Ok(None);
         }
@@ -5209,7 +5220,7 @@ impl Merge {
             self.sources[i].fill()?;
             // (A source's entries stop at the end: `head`, the memtables' ranges.)
             match self.sources[i].head_key() {
-                Some(k) if !self.bounded || k < self.bound.as_slice() => return Ok(Some(i)),
+                Some(k) if !self.bounded || order::cmp(k, &self.bound).is_lt() => return Ok(Some(i)),
                 None if !self.bounded => return Ok(None),
                 _ => {}
             }
@@ -5237,7 +5248,7 @@ impl Merge {
             return Ok(None);
         };
         let k = self.sources[i].head_key().expect("a ranked head");
-        if !self.end.is_empty() && k >= self.end.as_slice() {
+        if !self.end.is_empty() && user_key(k) >= self.end.as_slice() {
             self.cur = None;
             return Ok(None);
         }
@@ -5632,11 +5643,10 @@ impl Scan {
             return;
         }
         let from = mvcc_key(uk, self.decided_ts);
-        let mut to = uk.to_vec();
-        to.extend_from_slice(&[0xFF; 9]);
+        let to = order::past(uk);
         for m in self._view.memtables() {
-            let range = (Bound::Excluded(from.as_slice()), Bound::Excluded(to.as_slice()));
-            for e in m.map.range::<[u8], _>(range) {
+            let range = (Bound::Excluded(Version::of(&from)), Bound::Excluded(Version::of(&to)));
+            for e in m.map.range::<Version, _>(range) {
                 e.remove();
             }
         }
@@ -5662,12 +5672,10 @@ impl Scan {
             let uk = user_key(k);
             if self.decided.as_deref() == Some(uk) {
                 // Another version of a key decided already. Past a second one, a seek past
-                // all of them (with the dead ones pruned): a row updated many times. (User
-                // keys are prefix-free, so no other key's entries lie before the target.)
+                // all of them (with the dead ones pruned): a row updated many times.
                 self.skipped += 1;
                 if self.skipped >= 2 {
-                    let mut target = uk.to_vec();
-                    target.extend_from_slice(&[0xFF; 9]);
+                    let target = order::past(uk);
                     self.merge.sources[i].advance();
                     self.prune(&target[..target.len() - 9]);
                     self.merge.seek(&target);
@@ -5721,7 +5729,7 @@ impl Scan {
                 if r.ts == rdel::ALL {
                     self.dead = None;
                     let end = r.end.clone();
-                    self.merge.seek(&end);
+                    self.merge.seek(&order::first(&end));
                 } else {
                     self.dead_run += 1;
                     self.merge.sources[i].advance();
@@ -6105,7 +6113,7 @@ impl Scan {
             if let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut self.merge.sources[i]
                 && !b.is_cols()
                 && (*whole || end.is_empty())
-                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| order::cmp(l, x).is_lt()))
             {
                 let d = self.decided.get_or_insert_with(Vec::new);
                 n += 1 + b.run_count(pos, self.ts, max - n - 1, d, &mut self.decided_ts);
@@ -6144,7 +6152,7 @@ impl Scan {
             let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
             if let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut self.merge.sources[i]
                 && (*whole || end.is_empty())
-                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| order::cmp(l, x).is_lt()))
             {
                 let d = self.decided.get_or_insert_with(Vec::new);
                 n += 1 + b.run_count(pos, self.ts, max - n - 1, d, &mut self.decided_ts);
@@ -6189,7 +6197,7 @@ impl Scan {
                 && !b.is_cols()
                 && !b.derived()
                 && (*whole || end.is_empty())
-                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| order::cmp(l, x).is_lt()))
             {
                 c.push_head::<false>(ulen, batch, None);
                 let Cursor::Level { block: Some(b), pos, .. } = c else { unreachable!("a level's block") };
@@ -6581,7 +6589,7 @@ impl Scan {
         let Some(last) = b.last_key() else { return Ok(false) };
         // (Not before the block the others' next entry is in: up to there the run needs no
         // stop.)
-        if b.derived() || sst::short_cmp(&m.bound, last).is_gt() {
+        if b.derived() || order::cmp(&m.bound, last).is_gt() {
             return Ok(false);
         }
         // (A memtable's buffer read on to its full size first: the list ends where it does.)
@@ -6595,7 +6603,7 @@ impl Scan {
         let (list, peeked) = (&mut ov.0, &mut ov.1);
         list.clear();
         let mut np = 0;
-        if !end.is_empty() && !list.limit_at(end) {
+        if !end.is_empty() && !list.limit_at(&order::first(end)) {
             return Ok(false);
         }
         for &j in &m.rank[1..] {
@@ -6891,8 +6899,8 @@ impl Scan {
             let kts = key_ts(ho);
             if kts > self.ts
                 || (resolve && toast::has_external(v))
-                || src.head().is_some_and(|(hc, _)| hc < ho)
-                || (!m.end.is_empty() && ho >= m.end.as_slice())
+                || src.head().is_some_and(|(hc, _)| order::cmp(hc, ho).is_lt())
+                || (!m.end.is_empty() && user_key(ho) >= m.end.as_slice())
             {
                 return Ok(());
             }
@@ -6918,7 +6926,7 @@ impl Scan {
         m.bound.clear();
         match (a, b) {
             (Some(a), Some(b)) => {
-                let (first, second, bk) = if a < b { (i, o, b) } else { (o, i, a) };
+                let (first, second, bk) = if order::cmp(a, b).is_lt() { (i, o, b) } else { (o, i, a) };
                 m.bound.extend_from_slice(bk);
                 m.rank.extend([first, second]);
             }
@@ -7058,7 +7066,7 @@ impl RevCursor {
                         None => Bound::Unbounded,
                     };
                     let lower = Bound::Included(start.as_slice());
-                    for e in mem.map.range::<[u8], _>((lower, upper)).rev().take(BATCH) {
+                    for e in mem.map.range::<Version, _>((lower.map(Version::of), upper.map(Version::of))).rev().take(BATCH) {
                         buf.push_back((e.key().to_vec(), e.value().clone()));
                     }
                     if buf.len() < BATCH {
@@ -7087,7 +7095,7 @@ impl RevCursor {
                     *file = if end.is_empty() {
                         ssts.len()
                     } else {
-                        ssts.partition_point(|s| s.meta.first_key.as_slice() < end.as_slice())
+                        ssts.partition_point(|s| user_key(&s.meta.first_key) < end.as_slice())
                     };
                     if *file == 0 {
                         return Ok(());
@@ -7097,7 +7105,7 @@ impl RevCursor {
                     *block_idx = if end.is_empty() {
                         n.saturating_sub(1)
                     } else {
-                        sst.find_block(end).min(n.saturating_sub(1))
+                        sst.user_block(end).min(n.saturating_sub(1))
                     };
                     if n == 0 {
                         *file -= 1;
@@ -7105,7 +7113,7 @@ impl RevCursor {
                         continue;
                     }
                     let b = sst.block(*block_idx)?.expand();
-                    *pos = if end.is_empty() { b.len() } else { b.seek(end) };
+                    *pos = if end.is_empty() { b.len() } else { b.seek_user(end) };
                     *block = Some(b);
                 }
                 if *file == 0 {
@@ -7134,7 +7142,7 @@ impl RevCursor {
                     *block = None;
                     continue;
                 }
-                if block.as_ref().unwrap().key(*pos - 1) < start.as_slice() {
+                if user_key(block.as_ref().unwrap().key(*pos - 1)) < start.as_slice() {
                     *file = 0;
                 }
                 return Ok(());
@@ -7156,7 +7164,7 @@ impl RevCursor {
                     return None;
                 }
                 let k = block.as_ref()?.key(*pos - 1);
-                (k >= start.as_slice()).then_some(k)
+                (user_key(k) >= start.as_slice()).then_some(k)
             }
         }
     }
@@ -7191,8 +7199,8 @@ impl RevScan {
         let mem = |m: &Arc<Memtable>| RevCursor::Mem {
             mem: m.clone(),
             buf: VecDeque::new(),
-            start: start.clone(),
-            to: (!end.is_empty()).then(|| end.clone()),
+            start: order::first(&start),
+            to: (!end.is_empty()).then(|| order::first(&end)),
             done: false,
         };
         let level = |ssts: Vec<Arc<SstReader>>| RevCursor::Level {
@@ -7243,7 +7251,7 @@ impl RevScan {
         let mut best: Option<(usize, &[u8])> = None;
         for (i, c) in self.sources.iter().enumerate() {
             let Some(k) = c.head() else { continue };
-            if best.is_none_or(|(_, b)| k > b) {
+            if best.is_none_or(|(_, b)| order::cmp(k, b).is_gt()) {
                 best = Some((i, k));
             }
         }
@@ -8880,7 +8888,7 @@ mod tests {
     /// (and the versions under them) dead instead of writing the file again: the same file,
     /// read as before at every snapshot, after a reopen too; a snapshot older than a deletion
     /// gets the file written again; a later write in its range writes it again without them,
-    /// as do deletions past half of it; the manifest says format 3 while it names a set.
+    /// as do deletions past half of it. The manifest keeps the sets across reopen.
     /// `mark_runs` marks the entries `mark_merged` does: a table's rows and an index's entries
     /// (their values derived from their keys), some keys with an older version a snapshot
     /// kept, deleted by two runs of a commit whose keys interleave (one of them with keys
@@ -9005,9 +9013,8 @@ mod tests {
             let got = s.get(&key(i), t1).unwrap();
             assert_eq!(got.is_some(), !(gone1(i) || i % 4 == 0), "{i}");
         }
-        // (4: its files have dictionaries; a store whose files have none says 3 while it names a
-        // set, 2 once it names none.)
-        assert_eq!(format(dir.path()), sst::FORMAT_DICT);
+        assert_eq!(format(dir.path()), STORE_FORMAT);
+        assert!(s.view().l1.iter().any(|f| f.format() == sst::FORMAT_DICT));
         // Reopened: the sets read from their files.
         s.close().unwrap();
         drop(s);
@@ -9033,9 +9040,8 @@ mod tests {
         assert!(s.view().l1.iter().all(|f| f.meta.dv.is_none() && !marked.contains(&f.meta.id)));
         assert!(bytes(&s) < b0, "{} {b0}", bytes(&s));
         assert_eq!(s.view().l1.iter().map(|f| f.meta.entries).sum::<u64>(), live);
-        // (No set named: format 2, or 4 for files with dictionaries; never 3.)
         assert_eq!(sets(), 0);
-        assert_ne!(format(dir.path()), 3);
+        assert_eq!(format(dir.path()), STORE_FORMAT);
         assert_eq!(rows(&s, s.visible_ts()), want);
         // A write in its range: written again, without its dead entries.
         s.commit(vec![(key(3), Some(val(3, 7)))], |_| Ok(())).unwrap();
@@ -9043,7 +9049,8 @@ mod tests {
         s.compact().unwrap();
         assert!(s.view().l1.iter().all(|f| f.meta.dv.is_none() && f.meta.dead == 0), "{:?}", s.view().l1.iter().map(|f| (f.meta.id, f.meta.dv, f.meta.entries, f.meta.dead)).collect::<Vec<_>>());
         assert_eq!(sets(), 0);
-        assert_eq!(format(dir.path()), sst::FORMAT_DICT);
+        assert_eq!(format(dir.path()), STORE_FORMAT);
+        assert!(s.view().l1.iter().any(|f| f.format() == sst::FORMAT_DICT));
         let mut want = want;
         want.iter_mut().find(|(k, _)| *k == key(3)).unwrap().1 = val(3, 7);
         assert_eq!(rows(&s, s.visible_ts()), want);
@@ -9083,9 +9090,8 @@ mod tests {
         assert_eq!(correct.by_ref().map(Result::unwrap).collect::<Vec<_>>(), expected);
         assert_eq!(s.get_version_raw(&key, ts).unwrap().map(|r| r.0), Some(ts));
         eprintln!("endpoint proof ts={ts} cold={cold:?} hot={hot:?} merging_before=true hot_after=true");
-        // User-key bounds with an appended zero exclude physical timestamp suffixes.
-        // prefix_end must work on both paths; the narrower range is a negative control.
-        assert!(cold.is_empty());
+        // The narrow user range includes every version on both paths.
+        assert_eq!(cold, expected);
     }
 
     /// A scan sought to other ranges (`Scan::reseek`), forward, backward, across files and
@@ -9224,6 +9230,321 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn upgrading_manifest_does_not_change_default_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || StoreOptions { sync: false, background: false, colblocks: false, ..Default::default() };
+        let open = || Store::open(dir.path(), opts()).unwrap();
+        let path = dir.path().join("MANIFEST");
+        let s = open();
+        put(&s, "a", Some("value"));
+        s.flush_memtables().unwrap();
+        s.close().unwrap();
+        drop(s);
+        let mut old: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.format = sst::FORMAT;
+        let f = old.l0.iter_mut().chain(&mut old.l1).next().unwrap();
+        f.prefixes = None;
+        let file = sst::sst_path(dir.path(), f.id);
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let s = open();
+        assert!(!s.colblocks());
+        put(&s, "b", Some("value"));
+        s.flush_memtables().unwrap();
+        let m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(m.format, 6);
+        assert!(!m.colblocks);
+        assert!(m.l0.iter().chain(&m.l1).all(|f| !f.cols && f.prefixes == Some(false)));
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        let sst = s.view().l0[0].clone();
+        assert_eq!(sst.format(), sst::FORMAT);
+        let mut reference = s.l0_writer(900, true).unwrap();
+        reference.add(&mvcc_key(b"b", s.visible_ts()), Some(b"value")).unwrap();
+        let m = reference.finish().unwrap();
+        let read = |id| std::fs::read(sst::sst_path(dir.path(), id)).unwrap();
+        assert_eq!(read(sst.meta.id), read(m.id));
+        s.close().unwrap();
+        assert!(!open().colblocks());
+    }
+
+    #[test]
+    fn old_prefix_files_are_read_in_user_order_without_rewriting() {
+        // Old flushes compared user || !ts. Put the short key last, as
+        // they did, both inside a block and across blocks / L1 files.
+        for split in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut keys: Vec<_> = (90..100).map(|i| format!("k0-{i}")).collect();
+            keys.push("k0-9".into());
+            let mut manifest = Manifest { format: 2, next_id: 4, flushed_ts: 1, last_ts: 1, ..Default::default() };
+            let mut original = Vec::new();
+            for (i, chunk) in keys.chunks(if split == 2 { 6 } else { keys.len() }).enumerate() {
+                let mut w = SstWriter::create(dir.path(), i as u64 + 1, true).unwrap();
+                if split == 1 {
+                    w.set_block_target(32);
+                }
+                for k in chunk {
+                    w.add(&mvcc_key(k.as_bytes(), 1), Some(k.as_bytes())).unwrap();
+                }
+                let mut meta = w.finish().unwrap();
+                meta.prefixes = None;
+                let path = sst::sst_path(dir.path(), meta.id);
+                original.push((path.clone(), std::fs::read(path).unwrap()));
+                manifest.l1.push(meta);
+            }
+            std::fs::write(dir.path().join("MANIFEST"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let s = Store::open(dir.path(), StoreOptions { background: false, sync: false, ..Default::default() }).unwrap();
+            keys.sort();
+            if split != 2 {
+                let affected: Vec<_> = s.legacy_prefixes().unwrap().into_iter().collect();
+                assert_eq!(affected, keys.iter().map(|k| k.as_bytes().to_vec()).collect::<Vec<_>>());
+            }
+            for k in &keys {
+                assert_eq!(s.get(k.as_bytes(), 1).unwrap().as_deref(), Some(k.as_bytes()));
+            }
+            assert_eq!(scan_all(&s, 1), keys.iter().map(|k| (k.clone(), k.clone())).collect::<Vec<_>>());
+            for (path, before) in original {
+                assert_eq!(std::fs::read(path).unwrap(), before);
+            }
+            put(&s, "k0-9", None);
+            s.flush_memtables().unwrap();
+            s.compact().unwrap();
+            assert_eq!(scan_all(&s, s.visible_ts()), keys[1..].iter().map(|k| (k.clone(), k.clone())).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn legacy_l1_overlap_reads_the_latest_surviving_version() {
+        // A past compaction skipped the reversed range, leaving two
+        // versions in different L1 files. Neither file is newer for
+        // every key. An exact lookup must agree with the merge.
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest { format: 2, next_id: 3, flushed_ts: 4, last_ts: 4, ..Default::default() };
+        for (i, rows) in [
+            vec![("k0-90", 4), ("k0-91", 2), ("k0-9", 1)],
+            vec![("k0-90", 1), ("k0-91", 3)],
+        ].into_iter().enumerate() {
+            let mut w = SstWriter::create(dir.path(), i as u64 + 1, true).unwrap();
+            for (k, t) in rows {
+                w.add(&mvcc_key(k.as_bytes(), t), Some(&[t as u8])).unwrap();
+            }
+            let mut meta = w.finish().unwrap();
+            meta.prefixes = None;
+            m.l1.push(meta);
+        }
+        std::fs::write(dir.path().join("MANIFEST"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, sync: false, ..Default::default() }).unwrap();
+        let keys = [b"k0-90", b"k0-91"];
+        for i in 0..2 {
+            if i == 1 { s.compact().unwrap(); }
+            let latest = [4, 3];
+            assert_eq!(s.get_sorted(&keys, 4, false).unwrap(), latest.map(|x| Some(Bytes::from(vec![x]))));
+            for (key, v) in keys.into_iter().zip(latest) {
+                assert_eq!(s.get(key, 4).unwrap().as_deref(), Some(&[v][..]));
+            }
+            let rows = s.scan(b"k0-90", b"", 4).map(|r| r.unwrap().1[0]).collect::<Vec<_>>();
+            assert_eq!(rows, latest);
+        }
+    }
+
+    #[test]
+    fn prefix_merges_across_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { sync: false, background: false, target_file_bytes: 4096, ..Default::default() }).unwrap();
+        let mut keys: Vec<_> = (0..512).map(|i| format!("table001-{i}").into_bytes()).collect();
+        keys.extend([b"table001-3\0".to_vec(), b"table001-3\xff\xff\xff\xff\xff\xff\xff\xff".to_vec()]);
+        keys.sort();
+        let mut model = BTreeMap::new();
+        for r in 0..5 {
+            let entries: Vec<_> = keys.iter().enumerate().filter(|(i, _)| i % 4 == r % 4 || i % 17 == 0).map(|(i,k)| {
+                let v = (r < 3 || i % 3 != 1).then(|| Bytes::from(format!("{i}/{r}")));
+                if let Some(value) = &v {
+                    model.insert(k.clone(), value.clone());
+                } else {
+                    model.remove(k);
+                }
+                (k.clone(), v)
+            }).collect();
+            let ts = s.commit(entries, |_| Ok(())).unwrap();
+            let mut reader = s.point_reader(ts, false);
+            let want: Vec<_> = keys.iter().map(|k| model.get(k).cloned()).collect();
+            assert_eq!(reader.get_sorted(&keys, false).unwrap(), want);
+            for k in keys.iter().rev() {
+                assert_eq!(reader.get_raw(k).unwrap().and_then(|v| v.1).as_ref(), model.get(k));
+            }
+            for (lo, hi) in [(0, 511), (2, 37), (118, 276), (11, 510)] {
+                let (a,b) = (&keys[lo], &keys[hi]);
+                let expected: Vec<_> = model.range(a.clone()..b.clone()).map(|(k,v)| (k.clone(),v.clone())).collect();
+                for n in [7, 256] {
+                    let mut sc = s.scan_raw(a, b, ts);
+                    let mut batch = batch::RowBatch::default();
+                    let mut got = Vec::new();
+                    loop {
+                        batch.clear();
+                        sc.fill_batch(&mut batch, n).unwrap();
+                        if batch.is_empty() { break; }
+                        got.extend((0..batch.len()).map(|i| (batch.key(i).to_vec(), batch.value_bytes(i))));
+                        assert!(got.len() <= expected.len());
+                    }
+                    assert_eq!(got, expected, "{lo} {hi} batch {n} round {r}");
+                }
+            }
+            s.flush_memtables().unwrap();
+            if r == 1 || r == 4 { s.compact().unwrap(); }
+        }
+    }
+
+    #[test]
+    fn prefix_keys_round_trip() {
+        let mut keys = vec![b"k0-9".to_vec()];
+        keys.extend((90..100).map(|i| format!("k0-{i}").into_bytes()));
+        keys.extend([b"k0-9\0".to_vec(), b"k0-9\xff\xff\xff\xff\xff\xff\xff\xff".to_vec()]);
+        keys.sort();
+        let check = |s: &Arc<Store>, ts: u64| {
+            let expected: Vec<_> = keys.iter().map(|k| (k.clone(), Bytes::copy_from_slice(k))).collect();
+            for (k, v) in &expected {
+                assert_eq!(s.get(k, ts).unwrap().as_ref(), Some(v), "{k:?}");
+                let mut past = k.clone();
+                past.push(0);
+                assert_eq!(s.scan(k, &past, ts).map(Result::unwrap).collect::<Vec<_>>(), [(k.clone(), v.clone())]);
+            }
+            assert_eq!(s.scan(&[], &[], ts).map(Result::unwrap).collect::<Vec<_>>(), expected);
+            let mut rev = s.scan_rev(&[], &[], ts).map(Result::unwrap).collect::<Vec<_>>();
+            rev.reverse();
+            assert_eq!(rev, expected);
+            let want: Vec<_> = expected.into_iter().map(|(_, v)| Some(v)).collect();
+            assert_eq!(s.get_sorted(&keys, ts, false).unwrap(), want);
+        };
+        for sorted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Store::open(dir.path(), StoreOptions { sync: false, background: false, ..Default::default() }).unwrap();
+            let s = open();
+            let mut entries = keys.iter().map(|k| Ok((k.clone(), Some(Bytes::copy_from_slice(k)))));
+            if sorted {
+                s.commit_sorted(keys.len(), &mut entries, |_, _| Ok(()), &|_, _| Ok(()), |_| {}, vec![]).unwrap();
+            } else {
+                for e in entries {
+                    s.commit(vec![e.unwrap()], |_| Ok(())).unwrap();
+                }
+            }
+            let ts = s.visible_ts();
+            check(&s, ts);
+            s.close().unwrap();
+            let s = open();
+            check(&s, ts);
+            let _pin = s.pin(ts);
+            for _ in 0..5 {
+                put(&s, "k0-9", Some("new"));
+            }
+            put(&s, "k0-9", None);
+            s.flush_memtables().unwrap();
+            s.compact().unwrap();
+            check(&s, ts);
+            let now = s.visible_ts();
+            assert_eq!(s.scan(&[], &[], now).map(|e| e.unwrap().0).collect::<Vec<_>>(), keys[1..]);
+        }
+    }
+
+    thread_local! {
+        static SPLIT_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Force an L1 file containing just the GID or name bucket at a
+    /// size boundary. Leave entry order and all L1 input selection to
+    /// the normal compaction.
+    pub(super) fn split_pairs(w: Option<&SstWriter>, next: &[u8]) -> bool {
+        let group = |k: &[u8]| match k.get(7) {
+            Some(32) => 1,
+            Some(3) if k.get(8..10) == Some(&[128, 99]) => 2,
+            _ => 0,
+        };
+        SPLIT_PAIRS.get() && w.is_some_and(|w| group(user_key(w.last_key())) != group(next))
+    }
+
+    fn prefix_sql(sql: &'static str, verify: fn(&mut crate::session::Session, &str)) {
+        use crate::engine::{Engine, EngineOptions};
+        std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            SPLIT_PAIRS.set(true);
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Engine::open(EngineOptions {
+                data_dir: dir.path().to_path_buf(),
+                cache_bytes: 8 << 20,
+                memtable_bytes: 1 << 20,
+                sync: false,
+                max_prepared_transactions: 8,
+                superuser: "postgres".into(),
+                ..Default::default()
+            }).unwrap();
+            let e = open();
+            let mut s = e.connect(1, "postgres", "postgres", "test").unwrap();
+            let store = s.state.db.store.clone();
+            let compact = || {
+                store.flush_memtables().unwrap();
+                store.compact().unwrap();
+            };
+            for q in ["CREATE TABLE t(i int)", "CREATE TABLE tbb(i int)", "INSERT INTO t VALUES (1)", "INSERT INTO tbb VALUES (2)"] {
+                s.query(q).unwrap();
+            }
+            compact();
+            if sql.contains("PREPARED") {
+                s.query("BEGIN; INSERT INTO t VALUES(3); PREPARE TRANSACTION 'x'").unwrap();
+                s.query("BEGIN; INSERT INTO tbb VALUES(4); PREPARE TRANSACTION 'xx'").unwrap();
+                compact();
+            }
+            s.query(sql).unwrap();
+            compact();
+            drop((s, store));
+            e.shutdown();
+            drop(e);
+            let e = open();
+            for pid in 1..=2 {
+                let mut s = e.connect(pid, "postgres", "postgres", "test").unwrap();
+                verify(&mut s, sql);
+            }
+            e.shutdown();
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn prefix_sql_finished_gids_stay_gone() {
+        use crate::types::Value;
+        for q in ["ROLLBACK PREPARED 'xx'", "COMMIT PREPARED 'xx'"] {
+            prefix_sql(q, |s, q| {
+                let rows = s.query("SELECT gid FROM pg_prepared_xacts ORDER BY gid").unwrap();
+                assert_eq!(rows[0].rows, [vec![Value::Text("x".into())]], "{q}");
+                for again in ["COMMIT PREPARED 'xx'", "ROLLBACK PREPARED 'xx'"] {
+                    let err = s.query(again).err().expect("finished twice");
+                    assert_eq!(err.code, "42704");
+                    assert_eq!(err.message, "prepared transaction with identifier \"xx\" does not exist");
+                }
+                let mut expected = vec![vec![Value::Int4(2)]];
+                if q.starts_with("COMMIT") { expected.push(vec![Value::Int4(4)]); }
+                assert_eq!(s.query("SELECT * FROM tbb ORDER BY i").unwrap()[0].rows, expected);
+            });
+        }
+    }
+
+    #[test]
+    fn prefix_sql_same_bucket_names_stay_current() {
+        use crate::types::Value;
+        for q in ["DROP TABLE tbb", "ALTER TABLE tbb RENAME TO gone", "ALTER TABLE tbb ADD COLUMN d int DEFAULT 6"] {
+            prefix_sql(q, |s, q| {
+                let mut names = vec![vec![Value::Text("t".into())]];
+                if q.contains("ADD") {
+                    names.push(vec![Value::Text("tbb".into())]);
+                    assert_eq!(s.query("SELECT * FROM tbb").unwrap()[0].rows, [vec![Value::Int4(2), Value::Int4(6)]]);
+                } else {
+                    if q.contains("RENAME") {
+                        names.insert(0, vec![Value::Text("gone".into())]);
+                        assert_eq!(s.query("SELECT * FROM gone").unwrap()[0].rows, [vec![Value::Int4(2)]]);
+                    }
+                    assert_eq!(s.query("SELECT * FROM tbb").err().expect("stale name").code, "42P01");
+                }
+                assert_eq!(s.query("SELECT relname FROM pg_class WHERE relname IN ('t','tbb','gone') ORDER BY 1").unwrap()[0].rows, names);
+            });
+        }
     }
 
     #[test]
@@ -9369,7 +9690,7 @@ mod tests {
         // A manifest of a newer format: refused.
         let m = dir.path().join("MANIFEST");
         let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
-        assert_eq!(j["format"], sst::FORMAT);
+        assert_eq!(j["format"], STORE_FORMAT);
         j["format"] = (STORE_FORMAT + 1).into();
         std::fs::write(&m, serde_json::to_vec(&j).unwrap()).unwrap();
         let e = Store::open(dir.path(), opts()).err().unwrap();
@@ -11175,7 +11496,8 @@ mod tests {
                 }
             }
             let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST")).unwrap()).unwrap();
-            assert_eq!(m["format"], if on { sst::FORMAT_COLS } else { sst::FORMAT_DICT }, "colblocks {on}");
+            assert_eq!(m["format"], STORE_FORMAT);
+            assert!(s.view().l1.iter().any(|f| f.format() == if on { sst::FORMAT_COLS } else { sst::FORMAT_DICT }));
             assert_eq!(s.view().l1.iter().any(|f| f.meta.cols), on);
             assert_eq!(s.view().l1.iter().any(|f| (0..f.block_count()).any(|b| f.block(b).unwrap().has_keys())), on, "key columns");
             assert_eq!(lazy_seen, on, "rows left unmade");

@@ -52,6 +52,52 @@ fn on_thread(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap();
 }
 
+/// Within the public namespace (2200), t and tbb hash to the same
+/// persistent map bucket (99), so the shorter catalog key is a prefix.
+/// The old directory was closed by 7a928238c8 after the same writes.
+#[test]
+fn prefix_catalog_keys_and_prepared_gids_survive_restart() {
+    on_thread(|| {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if legacy {
+                let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/prefix_keys.tar.gz");
+                assert!(std::process::Command::new("tar").arg("xzf").arg(fixture).arg("-C").arg(dir.path()).status().unwrap().success());
+            } else {
+                let e = engine(dir.path(), 5);
+                let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+                for sql in [
+                    "CREATE TABLE t (i int)",
+                    "CREATE TABLE tbb (i int)",
+                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO tbb VALUES (2)",
+                    "BEGIN; INSERT INTO t VALUES (3); PREPARE TRANSACTION 'x'",
+                    "BEGIN; INSERT INTO tbb VALUES (4); PREPARE TRANSACTION 'xx'",
+                ] {
+                    let out = run(&mut s, sql);
+                    assert!(!out.contains("ERROR"), "{out}");
+                }
+                drop(s);
+                e.shutdown();
+            }
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            assert_eq!(rows(&mut s, "SELECT gid FROM pg_prepared_xacts ORDER BY gid"), ["x", "xx"]);
+            assert_eq!(rows(&mut s, "SELECT * FROM t; SELECT * FROM tbb"), ["1", "2"]);
+            let out = run(&mut s, "COMMIT PREPARED 'x'; COMMIT PREPARED 'xx'");
+            assert!(!out.contains("ERROR"), "{out}");
+            drop(s);
+            e.shutdown();
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), ["0"]);
+            assert_eq!(rows(&mut s, "SELECT * FROM t ORDER BY i; SELECT * FROM tbb ORDER BY i"), ["1", "3", "2", "4"]);
+            drop(s);
+            e.shutdown();
+        }
+    });
+}
+
 #[test]
 fn prepared_transactions_survive_a_restart() {
     on_thread(|| {
