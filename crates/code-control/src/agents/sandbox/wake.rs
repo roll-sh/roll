@@ -107,7 +107,8 @@ impl Code {
             && self.sandboxes.backend.is_some()
             && let Some(Reply::Error(e)) = self.wake(m).await
         {
-            return Err(e.message);
+            // Who waits here sends no command of its own: it just tries again.
+            return Err(e.message.trim_end_matches(SEND_AGAIN).to_string());
         }
         Ok(())
     }
@@ -172,9 +173,12 @@ impl Code {
         if self.agents.linked(&m.id, stale, tokio::time::Instant::now() + wait).await {
             return None;
         }
-        offline(&format!("the sandbox is still waking up (it didn't connect within {} s); send the command again with the same id", wait.as_secs()))
+        offline(&format!("the sandbox is still waking up (it didn't connect within {} s){SEND_AGAIN}", wait.as_secs()))
     }
 }
+
+/// What a command's reply adds when the wake ran out: the same id is safe to send again.
+const SEND_AGAIN: &str = "; send the command again with the same id";
 
 /// Why a sandbox can't be woken, if it can't: it's being deleted, or it failed.
 fn unwakeable(s: &SandboxRow) -> Option<String> {

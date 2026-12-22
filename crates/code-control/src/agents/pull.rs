@@ -8,12 +8,14 @@
 //! something landed on a default branch (a hint; a dropped one loses nothing), every mirrored
 //! project with `auto_pull` and a `repo`, on a machine connected here, whose `git.head` isn't the
 //! repo's default-branch head is asked to pull. Once per head, and again after [`RETRY`] while it
-//! still isn't there (the checkout may have had local changes).
+//! still isn't there (the checkout may have had local changes). A pull that failed is asked again
+//! later each time ([`failed_wait`]), whatever lands meanwhile: a fetch that can't be kept downloads
+//! everything since the last good one, every time.
 
 use super::code::{Granted, VIA_OPERATOR, mint, repo_of};
 use super::store;
 use crate::Code;
-use agent_proto::{Command, Entity, Project, Reply};
+use agent_proto::{Command, Entity, ErrorCode, Project, PullOutcome, Reply};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -22,6 +24,33 @@ use std::time::{Duration, Instant};
 pub(crate) const PULL_EVERY: Duration = Duration::from_secs(30);
 /// How long before a project that didn't get to a head is asked again.
 const RETRY: Duration = Duration::from_secs(5 * 60);
+/// The longest a project whose pulls keep failing waits.
+const FAILED_MAX: Duration = Duration::from_secs(6 * 3600);
+
+/// The last ask of a project to pull.
+pub(crate) struct Asked {
+    head: String,
+    at: Instant,
+    /// Pulls that failed in a row.
+    failures: u32,
+}
+
+/// How long after `failures` failed pulls in a row a project is asked again.
+fn failed_wait(failures: u32) -> Duration {
+    RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(FAILED_MAX)
+}
+
+impl Asked {
+    /// Whether to leave the project alone for now, its repo at `head`.
+    fn waits(&self, head: &str) -> bool {
+        let since = self.at.elapsed();
+        match self.failures {
+            0 => self.head == head && since < RETRY,
+            n => since < failed_wait(n),
+        }
+    }
+}
+
 /// Who the daemon sees the command from.
 const BY: &str = "roll";
 
@@ -98,16 +127,19 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
             },
             _ => continue,
         };
+        let key = (machine_id.clone(), p.id.0.clone());
         if p.git.as_ref().and_then(|g| g.head.as_deref()) == Some(head.as_str()) {
+            code.agents.pulls.lock().remove(&key);
             continue;
         }
-        let key = (machine_id.clone(), p.id.0.clone());
         {
             let mut sent = code.agents.pulls.lock();
-            if sent.get(&key).is_some_and(|(h, at)| *h == head && at.elapsed() < RETRY) {
+            let last = sent.get(&key);
+            if last.is_some_and(|a| a.waits(&head)) {
                 continue;
             }
-            sent.insert(key, (head.clone(), Instant::now()));
+            let failures = last.map_or(0, |a| a.failures);
+            sent.insert(key.clone(), Asked { head: head.clone(), at: Instant::now(), failures });
         }
         let Ok(Some(m)) = store::machine(code.db.sql(), &machine_id) else { continue };
         let grant = match mint(code, &m, &granted, asked, None, None) {
@@ -122,8 +154,19 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
         let command = Command::ProjectPull { project: p.id.clone() };
         tokio::spawn(async move {
             let reply = code.agents.command(&m.id, id, BY.into(), command, Some(grant), code.agents.command_timeout()).await;
-            if let Reply::Error(e) = reply {
-                tracing::debug!(machine = %m.id, error = ?e, "agents: asking a project to pull");
+            // One that runs past the command's timeout may still finish: its head then says so.
+            let failed = match &reply {
+                Reply::Pulled(r) => matches!(r.outcome, PullOutcome::Failed { .. }),
+                Reply::Error(e) => e.code == ErrorCode::Timeout,
+                _ => false,
+            };
+            if let Some(a) = code.agents.pulls.lock().get_mut(&key) {
+                a.failures = if failed { a.failures.saturating_add(1) } else { 0 };
+            }
+            match reply {
+                Reply::Pulled(r) if failed => tracing::warn!(machine = %m.id, project = %key.1, outcome = ?r.outcome, "agents: a project's pull failed"),
+                Reply::Error(e) => tracing::debug!(machine = %m.id, error = ?e, "agents: asking a project to pull"),
+                _ => {}
             }
         });
     }
@@ -150,4 +193,21 @@ fn pullable(code: &Code, machine_id: &str, owner_id: &str, r: crate::model::Repo
     }
     let via = if via == VIA_OPERATOR { via } else { owner_id.to_string() };
     Ok(Granted { repo: r, via: Some(via) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failing pull waits longer each time even as its repo moves; any other is asked at once
+    /// for a new head.
+    #[test]
+    fn a_failing_pull_backs_off_whatever_lands() {
+        let asked = |failures, ago| Asked { head: "a".into(), at: Instant::now().checked_sub(ago).unwrap(), failures };
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        assert!(asked(0, minutes(4)).waits("a") && !asked(0, minutes(4)).waits("b") && !asked(0, minutes(6)).waits("a"));
+        assert!(asked(1, minutes(4)).waits("b") && !asked(1, minutes(6)).waits("b"));
+        assert!(asked(3, minutes(19)).waits("b") && !asked(3, minutes(21)).waits("b"));
+        assert_eq!((failed_wait(40), failed_wait(u32::MAX)), (FAILED_MAX, FAILED_MAX));
+    }
 }

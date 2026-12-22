@@ -233,8 +233,8 @@ function BotStep({ org, handle }: { org: string; handle: string }) {
   };
   return (
     <li className={step}>
-      <Check aria-hidden strokeWidth={1.5} className={`size-3.5 shrink-0 ${on ? "text-ok" : "text-subtle"}`} />
-      <span className="text-muted">{on ? `@${handle} works in ${org} for you: its members see only that your bot did something, never your chat.` : `Members' own bots, @${handle} too, don't work in ${org}.`}</span>
+      <Check aria-hidden strokeWidth={1.5} className={`mt-[3px] size-3.5 shrink-0 self-start ${on ? "text-ok" : "text-subtle"}`} />
+      <span className="min-w-0 flex-1 text-muted">{on ? `@${handle} works in ${org} for you: its members see only that your bot did something, never your chat.` : `Members' own bots, @${handle} too, don't work in ${org}.`}</span>
       <button type="button" disabled={busy} onClick={flip} className={`${quiet} ml-auto`}>
         {busy ? <Busy on>{on ? "Turning off" : "Turning on"}</Busy> : on ? "Turn off" : "Turn on"}
       </button>

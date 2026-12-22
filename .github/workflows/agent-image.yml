@@ -6,7 +6,9 @@
 #    (AgentImageRepo), which machines pull anonymously. `roll` is built outside Docker with the
 #    fleet deploy's compiler cache (sccache in the stack's build cache bucket) and `fleet` profile.
 #    A commit that changed none of it reuses the image tagged inputs-<hash>, built before.
-# 2. Only then is its digest published to the servers: releases/agent-image.json in the data
+# 2. It's started as roll's machines start it (deploy/agent/smoke.sh): one that doesn't stay up is
+#    never published, since every new, updated and restarted sandbox would boot it.
+# 3. Only then is its digest published to the servers: releases/agent-image.json in the data
 #    bucket, which every rolld reads again each minute (docs/code/agents.md, "The image"). The
 #    stack's MachinesImage (ROLL_MACHINES_IMAGE) stays the fallback; nothing needs a stack update.
 #
@@ -139,6 +141,12 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=agent-image
           cache-to: type=gha,mode=max,scope=agent-image
+      # Every sandbox boots what's published next, so first it starts as roll's machines start it. An
+      # image reused from an earlier run is checked too: that run may have failed here.
+      - name: Start it as the fleet does
+        env:
+          IMAGE: ${{ steps.plan.outputs.uri }}@${{ steps.build.outputs.digest || steps.plan.outputs.digest }}
+        run: deploy/agent/smoke.sh "$IMAGE"
       # After the push, never before. A run of an older commit (a re-run) doesn't replace a newer
       # commit's image.
       - name: Publish to the servers
@@ -168,8 +176,6 @@ jobs:
               exit 0
             fi
           fi
-          # two_users: this image lays a fresh home out for two users (deploy/agent/entry.c and
-          # agent_host::user): the servers give new sandboxes ROLL_AGENT_LAYOUT only then.
-          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs, two_users: true}' |
+          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs}' |
             aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$PIN_KEY"
           echo "published to s3://$BUCKET/$PIN_KEY: the servers boot it within a minute" | tee -a "$GITHUB_STEP_SUMMARY"

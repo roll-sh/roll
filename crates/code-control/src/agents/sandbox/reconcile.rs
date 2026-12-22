@@ -420,8 +420,10 @@ impl Code {
             s.observe_image(image);
         }
         // Only a confirmed cold start is safe. The public status combines sleep and stop,
-        // and a busy machine may still show its previous status.
-        let cold = state == BackendState::Stopped;
+        // and a busy machine may still show its previous status. One whose daemon never said hello
+        // has no memory worth keeping: an image that can't start there is left for the current one
+        // (machines shows a machine that exited and gave its host up as asleep).
+        let cold = state == BackendState::Stopped || (state == BackendState::Sleeping && self.never_connected(&s.machine_id));
         let (mut status, mut error) = observed(&s, state);
         // Its project moved into another namespace (or it's from before accounts): its machine
         // moves to the account that pays now, before it's started there.
@@ -480,6 +482,11 @@ impl Code {
             None => {}
         }
         self.note(&s, status, error.or(moved), None, false).await;
+    }
+
+    /// Whether a machine's daemon has never said hello (unknown is `false`).
+    fn never_connected(&self, machine: &str) -> bool {
+        matches!(crate::agents::store::machine(self.db.sql(), machine), Ok(Some(m)) if m.info.is_none())
     }
 
     /// Its machine is in `account` (where it's made on roll's machines): moved there (once roll

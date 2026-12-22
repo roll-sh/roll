@@ -93,8 +93,8 @@ pub struct Agents {
     expiring: std::sync::atomic::AtomicBool,
     /// How often it looks, in ms (0: [`roles::EXPIRY_EVERY`]).
     expiry_ms: AtomicU64,
-    /// The head each project was last asked to pull to, and when, by (machine, project).
-    pulls: Mutex<HashMap<(String, String), (String, std::time::Instant)>>,
+    /// Each project's last ask to pull, by (machine, project).
+    pulls: Mutex<HashMap<(String, String), pull::Asked>>,
     /// Integration lookups served lately and sources cooling off a rate limit (`lookup.rs`).
     pub(crate) lookups: lookup::Cache,
     /// Relay-forwarded streams (`tunnel.rs`).
