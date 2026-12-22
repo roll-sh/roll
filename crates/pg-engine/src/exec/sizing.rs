@@ -7842,6 +7842,11 @@ pub fn heap_scan_splits(t: &Table, tids_read: bool, ctx: &ExecCtx) -> bool {
     })
 }
 
+/// Can an ordered group scan take bitmap rows in physical tuple order?
+pub(super) fn bitmap_groups_in_heap_order(t: &Table, ctx: &ExecCtx) -> bool {
+    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::bitmap_groups_in_heap_order)
+}
+
 /// Whether no page of the table's modelled heap has a prunable xid: a scan reaching its
 /// pages prunes nothing (`heap_scan_splits`).
 pub fn heap_unprunable(t: &Table, ctx: &ExecCtx) -> bool {

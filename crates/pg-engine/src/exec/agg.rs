@@ -3519,19 +3519,25 @@ impl AggNode {
     /// through hash join probes in its workers, `pipe`): when the input is one that can and
     /// every key and aggregate can be: kernels for the keys and arguments, exact
     /// aggregates without DISTINCT, ORDER BY, FILTER or direct arguments.
-    fn partial_run(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
+    fn partial_run(
+        &self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool,
+        bitmap: bool, ctx: &ExecCtx,
+    ) -> Result<bool> {
         // (Refused once, refused again: a rescanned input (a correlated SubPlan's, run per
         // outer row: TPC-H q20's 8,332 runs) is the node that refused, its scan started. The
         // keys and aggregates were compiled again for each run, 1.3% of q20.)
         if self.no_parts.get() {
             return Ok(false);
         }
-        let r = self.partial_run_once(input, colls, seq, streamed, ctx)?;
+        let r = self.partial_run_once(input, colls, seq, streamed, bitmap, ctx)?;
         self.no_parts.set(!r);
         Ok(r)
     }
 
-    fn partial_run_once(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
+    fn partial_run_once(
+        &self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool,
+        bitmap: bool, ctx: &ExecCtx,
+    ) -> Result<bool> {
         use super::kernel::compile;
         if ctx.instrumented() || self.split(ctx) {
             return Ok(false);
@@ -3585,6 +3591,22 @@ impl AggNode {
         let unordered = !seq && !streamed && self.parts_unordered(&aggs, ctx);
         let mut spec = super::partial::Spec::new(keys, trim, aggs, seq, unordered, &key_types);
         spec.whole_stream = streamed && self.whole;
+        // A direct bitmap can be replayed if a group crosses the real
+        // memory limit. Keep fallible expressions on the row path.
+        if bitmap {
+            if proj.is_some()
+                || !matches!(key_types.as_slice(), [T::Int2 | T::Int4 | T::Int8])
+                || !matches!(spec.keys.as_slice(), [super::kernel::K::Col(_)])
+                || !spec.aggs.iter().zip(&self.aggs).all(|((arg, _, state), a)| match (arg, state) {
+                    (None | Some(super::kernel::K::Col(_)), Partial::Count(_)) => true,
+                    (Some(_), Partial::SumNum(_)) => Self::bounded_numeric(&a.args[0], 2),
+                    _ => false,
+                })
+            {
+                return Ok(false);
+            }
+            spec.bitmap_groups = true;
+        }
         let spec = Arc::new(spec);
         Ok(match proj {
             Some(_) => input.pipeline_projected(spec, ctx)?,
@@ -3992,15 +4014,23 @@ impl AggNode {
                 true => self.hash_spill(ctx),
                 false => None,
             };
-            let may_spill =
-                spill.as_ref().is_some_and(|s| s.entry_size * self.estimated_groups(ctx) > s.mem.mem_limit as f64 / 2.0);
+            // Charge the planner's groups, not the rows the bitmap selects.
+            // Only a modelled bitmap can replay the scan, so other paths
+            // keep their original safety margin.
+            let bitmap = spill.is_some() && hashed.slots() > 0 && input.pending_bitmap(ctx);
+            let may_spill = spill.as_ref().is_some_and(|s| {
+                let limit = s.mem.mem_limit as f64;
+                s.entry_size * self.estimated_groups(ctx) > if bitmap { limit } else { limit / 2.0 }
+            });
             let parts = presorted_agg.is_none()
                 && trims_only
                 && !may_spill
-                && self.partial_run(&mut input, &colls, hash_order, false, ctx)?;
+                && self.partial_run(&mut input, &colls, hash_order, false, bitmap, ctx)?;
             let mut narrow: Option<(std::rc::Rc<NarrowIn>, bool)> = None;
             if parts {
-                spill = None;
+                if !bitmap {
+                    spill = None;
+                }
             } else {
                 // (Every row of the input is read before a group goes out: an index scan run
                 // again for each enclosing row reads its later runs as a lookup, `WholeScan`.)
@@ -4140,6 +4170,9 @@ impl AggNode {
                     if found.is_none() && let Some(sp) = &mut spill {
                         let len = super::workmem::minimal_tuple_len(&groups[gi].0, &group_types, ctx);
                         sp.new_group(len, hashed.slots());
+                        if parts && sp.spilling {
+                            break;
+                        }
                     }
                     last = Some(gi);
                     let states = &mut groups[gi].1;
@@ -4250,7 +4283,24 @@ impl AggNode {
                                     map.push(gi);
                                 }
                             }
-                            if hash_order {
+                            if let Some(sp) = &mut spill {
+                                // Replay in first-seen order, including lookups
+                                // that grow simplehash before finding an old key.
+                                for &l in &p.seq {
+                                    let g = map[l as usize];
+                                    hashed.lookup(ghash[g], g);
+                                    if g as u64 >= sp.mem.ngroups {
+                                        let len = super::workmem::minimal_tuple_len(&groups[g].0, &group_types, ctx);
+                                        sp.new_group(len, hashed.slots());
+                                        if sp.spilling {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if sp.spilling {
+                                    break;
+                                }
+                            } else if hash_order {
                                 for &l in &p.seq {
                                     let g = map[l as usize];
                                     hashed.lookup(ghash[g], g);
@@ -4272,6 +4322,16 @@ impl AggNode {
                 };
                 turn!(&row, &self.groups, key_kernels, &self.aggs, None);
             }
+            }
+            if parts && spill.as_ref().is_some_and(|sp| sp.spilling) {
+                // Only a bitmap with a saved key set keeps the spill
+                // tracker while consuming parts. Retry once without parts,
+                // letting the ordinary aggregate partition the original rows.
+                input.replay_bitmap(ctx)?;
+                self.no_parts.set(true);
+                self.input = Some(input);
+                drop((groups, index, ints, counts, hashed, ghash));
+                return self.run(ctx);
             }
             for (i, n) in std::mem::take(&mut counts).into_iter().enumerate() {
                 if n != 0 {
@@ -4770,7 +4830,7 @@ impl AggNode {
             None => return Ok(None),
         }
         let mut input = self.input.take().unwrap();
-        let parts = self.partial_run(&mut input, &colls, false, true, ctx)?;
+        let parts = self.partial_run(&mut input, &colls, false, true, false, ctx)?;
         Ok(Some(Stream {
             input,
             parts,
@@ -4904,7 +4964,7 @@ impl AggNode {
         if colls.iter().any(Option::is_some) {
             return Ok(Err(input));
         }
-        if !node.partial_run(&mut input, &colls, false, true, ctx)? {
+        if !node.partial_run(&mut input, &colls, false, true, false, ctx)? {
             return Ok(Err(input));
         }
         node.stream = Some(Box::new(Stream {

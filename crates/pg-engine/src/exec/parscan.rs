@@ -842,6 +842,17 @@ impl KeySet {
         self.words.is_empty()
     }
 
+    /// Undo `word` for a bitmap whose aggregate must spill the original
+    /// rows. The prefix was stored in native order, the suffix left-aligned.
+    pub(super) fn data_keys(&self) -> Vec<Vec<u8>> {
+        self.words.iter().map(|word| {
+            let mut k = Vec::with_capacity(self.len);
+            k.extend_from_slice(&self.prefix.to_ne_bytes());
+            k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
+            k
+        }).collect()
+    }
+
     /// Whether `key` is one of the set's. `at`: the first of its words not below the last
     /// key asked about (`usize::MAX`: none asked yet): keys asked in ascending order, a
     /// chunk's rows, step it forward; another one searches the set.

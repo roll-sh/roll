@@ -2829,6 +2829,14 @@ fn dense_bitmap_scan(
     if tuples <= 0.0 {
         return Ok(None);
     }
+    // An exact scan needs an exact kernel for any remaining filter.
+    // Check this before walking the index.
+    let rest = if exact { s.filter.as_ref().and_then(|f| bitmap_filter(f, q, &[])) } else { None };
+    if let Some(f) = &rest
+        && !super::kernel::compile(f).as_ref().and_then(super::kernel::StoredCmps::of).is_some_and(|c| c.exact())
+    {
+        return Ok(None);
+    }
     // The bitmap's entries (index keys only, no rows read) and its condition.
     // (`keys`: the data keys of the entries that pass, while it is Some: `KeySet`.)
     fn entries(
@@ -2984,7 +2992,7 @@ fn dense_bitmap_scan(
     let mut plan = s.clone();
     plan.access = Access::Seq;
     plan.filter = if exact {
-        s.filter.as_ref().and_then(|f| bitmap_filter(f, q, &[]))
+        rest
     } else {
         Some(match s.filter.clone() {
             Some(f) => Expr::And(vec![cond, f]),
@@ -3275,7 +3283,13 @@ fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, cols: Option<&[bool]>, notes: &mut 
         over: false,
         entries: s.mark.is_none() && !ctx.instrumented(),
     });
-    let mut keys = bitmap_keys(&s.table, q, cols, &mut kept, notes, ctx)?;
+    let keys = bitmap_keys(&s.table, q, cols, &mut kept, notes, ctx)?;
+    let keys = bitmap_order(s, keys, ctx);
+    let rows = kept.filter(|_| !keys.is_empty()).and_then(|k| k.take(&keys));
+    Ok((keys, rows))
+}
+
+fn bitmap_order(s: &ScanPlan, mut keys: Vec<Vec<u8>>, ctx: &ExecCtx) -> Vec<Vec<u8>> {
     // (Rows stored in heap order are in it by key already, as the bitmap's keys come:
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
     let in_order = !ctx.instrumented() && super::sizing::heap_in_key_order(&s.table, ctx);
@@ -3293,8 +3307,7 @@ fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, cols: Option<&[bool]>, notes: &mut 
         ctx.count(s as *const ScanPlan as usize, |st| st.pages += n);
         keys = pairs.into_iter().map(|p| p.1).collect();
     }
-    let rows = kept.filter(|_| !keys.is_empty()).and_then(|k| k.take(&keys));
-    Ok((keys, rows))
+    keys
 }
 
 /// A TID scan's rows as keys to fetch (TidListEval: the TIDs its conditions give, NULLs
@@ -7603,6 +7616,15 @@ impl ScanNode {
             let fixed = (p.table.has_rowid() && lo.len() == hi.len()).then_some(lo.len());
             let n = if inline {
                 INLINE_CHUNKS
+            } else if let Some(keys) = &self.keyset
+                && let Some(s) = &spec
+                && s.bitmap_groups
+                && let [super::kernel::K::Col(c)] = s.keys.as_slice()
+                && let Some(st) = crate::sql::costs::col_stats(&ctx.catalog(), p.table.oid, *c)
+            {
+                // Only selected rows enter the partial hash tables. Size
+                // their chunks from the bitmap, even with displaced rows.
+                ParScan::grouped_chunks(workers, keys.len() as u64, st.distinct)
             } else if fixed.is_some() && displaced.is_none() && stages.is_empty() && p.filter.is_none()
                 && let Some(c) = spec.as_ref().and_then(|s| s.ordered_group_column())
                 && let Some(st) = crate::sql::costs::col_stats(&ctx.catalog(), p.table.oid, c)
@@ -7949,14 +7971,14 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 
 impl ScanNode {
     /// Both a whole prefix join and an exact aggregate can consume
-    /// an exact bitmap in chunks. Only the aggregate can ignore heap order.
+    /// an exact bitmap in chunks. Only a global aggregate can ignore heap order.
     fn pipeline_bitmap(
         &mut self,
         spec: Option<&Arc<super::partial::Spec>>,
         stages: &[Arc<super::pipe::Stage>],
         ctx: &ExecCtx,
     ) -> Result<Option<super::parscan::ParScan>> {
-        use super::kernel::{K, StoredCmps};
+        use super::kernel::K;
         use super::partial::Partial;
         let Some(Keys::Pending(run)) = &self.keys else { return Ok(None) };
         let Run::Bitmap(b) = &**run else { return Ok(None) };
@@ -7964,8 +7986,20 @@ impl ScanNode {
         let Access::Bitmap(q, _) = &s.access else { return Ok(None) };
         let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
         let aggregate = stages.is_empty();
+        let groups = spec.is_some_and(|s| s.bitmap_groups);
         if aggregate {
-            if spec.is_none_or(|a| !a.keys.is_empty() || !a.unordered) {
+            let Some(spec) = spec else { return Ok(None) };
+            if groups {
+                // Reject a sparse range before collecting its entries.
+                if super::sizing::reads_tracked(&s.table)
+                    || s.est.1 > super::parscan::KeySet::MAX as f64
+                    || super::sizing::modelled_blocks(s.table.oid, ctx).is_none_or(|n| n < INLINE_MIN_PAGES)
+                    || (s.est.1 > 0.0 && ctx.catalog().relstats.get(&s.table.oid).is_some_and(|r| s.est.1 * 32.0 < r.tuples))
+                    || !super::sizing::bitmap_groups_in_heap_order(&s.table, ctx)
+                {
+                    return Ok(None);
+                }
+            } else if !spec.keys.is_empty() || !spec.unordered {
                 return Ok(None);
             }
         } else if !stages.iter().any(|st| matches!(&**st, super::pipe::Stage::Lookup(l) if l.distinct_prefix))
@@ -7986,23 +8020,20 @@ impl ScanNode {
         // numerics. Leave checked integer sums and fallible expressions serial.
         let bounded = |k: &K| matches!(k, K::Col(i) if matches!(s.table.columns.get(*i).map(|c| &c.ty),
             Some(crate::types::DataType::Numeric(m)) if *m >= 0));
-        if aggregate && let Some(spec) = spec && !spec.aggs.iter().all(|(arg, _, state)| match arg {
-            None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
-            Some(K::Num { args, .. }) => args.iter().all(bounded),
-            _ => false,
-        }) {
+        if aggregate && !groups && let Some(spec) = spec
+            && !spec.aggs.iter().all(|(arg, _, state)| match arg {
+                None | Some(K::Col(_)) => !matches!(state, Partial::SumInt(_)),
+                Some(K::Num { args, .. }) => args.iter().all(bounded),
+                _ => false,
+            }) {
             return Ok(None);
         }
         let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, ctx)? else { return Ok(None) };
-        if let Some(f) = &dense.plan.filter
-            && !super::kernel::compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact())
-        {
-            return Ok(None);
-        }
         // Keep the pending bitmap and its counts intact until the chunks have
-        // started. A join keeps heap order even for displaced inserts.
+        // started. Both joins and hash groups replay the bitmap in heap
+        // order, including inserts displaced into earlier pages.
         let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
-        let computed = super::Computed { any_order: aggregate, ..Default::default() };
+        let computed = super::Computed { any_order: aggregate && !groups, ..Default::default() };
         let Some(par) = dense.start_parallel(spec.cloned(), stages.to_vec(), computed, ctx)? else {
             return Ok(None);
         };
@@ -8011,6 +8042,9 @@ impl ScanNode {
         }
         self.stat = StatTarget::Off;
         self.keys = Some(Keys::List(Vec::new().into_iter()));
+        if groups {
+            self.keyset = dense.keyset.take();
+        }
         std::mem::swap(&mut self.plan, &mut dense.plan);
         Ok(Some(par))
     }
@@ -8031,8 +8065,10 @@ impl ScanNode {
             0 => MIN_KEYS,
             n => n,
         };
-        if let Some(par) = self.pipeline_bitmap(spec.as_ref(), &stages, ctx)? {
-            return Ok(Some(par));
+        let par = self.pipeline_bitmap(spec.as_ref(), &stages, ctx)?;
+        // Grouped parts require the exact bitmap and its saved keys.
+        if par.is_some() || spec.as_ref().is_some_and(|s| s.bitmap_groups) {
+            return Ok(par);
         }
         let begun = self.begin(ctx)?;
         let p = &self.plan;
@@ -8973,6 +9009,21 @@ impl Node for ScanNode {
                 Ok(None)
             }
         }
+    }
+
+    fn pending_bitmap(&self, ctx: &ExecCtx) -> bool {
+        matches!(&self.keys, Some(Keys::Pending(run)) if matches!(&**run, Run::Bitmap(_)))
+            && super::sizing::heap_modelled(&self.plan.table, ctx)
+    }
+
+    fn replay_bitmap(&mut self, ctx: &ExecCtx) -> Result<()> {
+        let Some(keys) = self.keyset.take() else { return Err(crate::error::internal("missing bitmap keys")) };
+        // The parallel scan has its own iterators. This scan has not
+        // fetched a row, and its filter already excludes the index quals.
+        self.par = None;
+        self.emitted = 0;
+        self.keys = Some(Keys::List(bitmap_order(&self.plan, keys.data_keys(), ctx).into_iter()));
+        Ok(())
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {

@@ -2294,6 +2294,84 @@ fn modelled_bitmap_aggregate() {
     });
 }
 
+/// The bitmap visits rows in heap order even when inserts fill earlier
+/// pages. Compare the hash groups in output order with a serial run.
+#[test]
+fn modelled_bitmap_groups() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::{inline_started, started_here};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t(k int, d int, v numeric(15,2), pad text) WITH (fillfactor=70); \
+             INSERT INTO t SELECT CASE WHEN i%11<>0 THEN i%67 END, i%100, \
+             CASE WHEN i%19<>0 THEN (i%37)*0.01 END, CASE WHEN i%460<400 THEN repeat('x',760) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX t_pkey ON t(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("SET enable_seqscan=off; SET enable_indexscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+        let q = "SELECT k, count(*), sum(v*(1-v)) FROM t WHERE d>=10 AND d<25 GROUP BY k";
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan") && plan.contains("HashAggregate"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        assert_eq!(serial.len(), 68);
+        let before = ios_stats(&mut s);
+        let started = inline_started();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(inline_started() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 1800, 0, 1800]);
+
+        s.query("SET max_parallel_workers_per_gather=2").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+
+        // A failing argument cannot precharge every selected row.
+        let started = started_here();
+        for (expr, code) in [("1/(d-10)", "22012"), ("d::numeric(1,0)", "22003")] {
+            let bad = format!("SELECT k, sum({expr}) FROM t WHERE d>=10 AND d<25 GROUP BY k");
+            let before = ios_stats(&mut s);
+            assert_eq!(s.query(&bad).unwrap_err().code, code);
+            assert_eq!(started_here(), started);
+            assert_eq!(delta(before, ios_stats(&mut s)), [1, 1800, 0, 1]);
+        }
+
+        // The groups fit even when a group per selected row would not.
+        s.query("SET work_mem='64kB'").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+
+        // Leave the distinct count stale. The hash table spills after
+        // parts have started. Keep serial spill order and charge one scan.
+        s.query("INSERT INTO t SELECT i, i%100, i*0.01, '' FROM generate_series(12001,24000) i").unwrap();
+        s.query("VACUUM t").unwrap();
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        assert_eq!(serial.len(), 1868);
+        let before = ios_stats(&mut s);
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 3600, 0, 3600]);
+
+        // A HOT successor is visited at its chain root. Compare at the
+        // new work_mem and in the new heap order after the update.
+        s.query("RESET work_mem; UPDATE t SET pad=pad||'' WHERE d=10").unwrap();
+        s.query("VACUUM t").unwrap();
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert_eq!(started_here(), started);
+    });
+}
+
 /// A bitmap whose quals read only index columns of fixed-width types checks them on the
 /// index entries instead of reading each row (`scan::entry_columns`): the same rows as a
 /// sequential scan, deleted rows (committed, and the transaction's own) left out, a

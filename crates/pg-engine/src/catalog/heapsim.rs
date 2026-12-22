@@ -1291,6 +1291,15 @@ impl Heap {
         self.pages[self.all_visible_pages() as usize..].iter().all(|p| !p.all_visible && p.lps.is_empty())
     }
 
+    /// A bitmap visits HOT successors at their roots. When all occupied
+    /// pages are visible, each such chain has a redirect. Require only
+    /// normal line pointers and account for every missing visibility bit
+    /// in an empty tail left by bulk extension.
+    pub(crate) fn bitmap_groups_in_heap_order(&self) -> bool {
+        self.lookup_pages_visible()
+            && self.pages.iter().map(|p| p.lps.len()).sum::<usize>() == self.versions
+    }
+
     /// The pages' prune hints, and whether the TIDs stored with rows are the model's (a
     /// reader can then name a row's page by its stored TID).
     pub fn prune_hints(&self) -> (std::sync::Arc<PruneHints>, bool) {

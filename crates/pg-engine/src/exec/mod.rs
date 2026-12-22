@@ -403,6 +403,18 @@ pub trait Node {
         0
     }
 
+    /// Grouped parts of an exact bitmap keep its selected keys until
+    /// the hash aggregate knows it will not spill.
+    fn pending_bitmap(&self, _ctx: &ExecCtx) -> bool {
+        false
+    }
+
+    /// Discard the partial aggregates and read the selected rows from
+    /// the start, without reading or charging the bitmap index again.
+    fn replay_bitmap(&mut self, _ctx: &ExecCtx) -> Result<()> {
+        Err(crate::error::internal("a scan without a bitmap to replay"))
+    }
+
     /// The next row, with the stages it has been through, or part (after `pipeline`).
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<pipe::Item>> {
         Ok(self.next(ctx)?.map(|r| pipe::Item::Row(r, pipe::ALL)))
