@@ -118,6 +118,9 @@ pub struct Xids {
     /// `xmin_now` as of the state's last change (`publish`), stored before `completions`
     /// counts it: what a session registers in its slot (`register_snapshot_in`).
     run_now: std::sync::atomic::AtomicU64,
+    /// Past startup, recovery gaps and the highest abort, even if it
+    /// was forgotten. Below run_now these ids must have committed.
+    committed_from: std::sync::atomic::AtomicU64,
     /// The sessions' slots of registered xmins (`xmin_slot`), which `publish` reads.
     slots: Mutex<Vec<std::sync::Arc<XminShared>>>,
 }
@@ -288,6 +291,7 @@ impl Xids {
             horizon_now: std::sync::atomic::AtomicU64::new(next),
             completions: std::sync::atomic::AtomicU64::new(0),
             run_now: std::sync::atomic::AtomicU64::new(next),
+            committed_from: std::sync::atomic::AtomicU64::new(next),
             slots: Mutex::new(Vec::new()),
         }
     }
@@ -413,6 +417,9 @@ impl Xids {
             r.set(xid, if committed { Recent::COMMITTED } else { Recent::ABORTED });
         }
         if !committed {
+            // Aborts need not finish in xid order. Move the floor
+            // before publish lets run_now advance past this xid.
+            self.committed_from.fetch_max(xid + 1, std::sync::atomic::Ordering::Relaxed);
             s.aborted.insert(xid);
             if s.aborted.len() > ABORTED_KEPT && let Some(lost) = s.aborted.pop_first() {
                 // A long-running transaction can abort out of xid order.
@@ -438,6 +445,7 @@ impl Xids {
             if x > s.next {
                 // Recovery skipped ids this instance never assigned.
                 s.complete_from = x;
+                self.committed_from.fetch_max(x, std::sync::atomic::Ordering::Relaxed);
             }
             s.next = s.next.max(x + 1);
         }
@@ -693,6 +701,14 @@ impl Xids {
             .retain(|_, e| !(e.db == db && e.owner == owner));
     }
 
+    /// Acquire run_now first. Its publication under the mutex includes
+    /// every floor increase up to that point. A newer floor can only
+    /// shorten this interval, possibly to empty.
+    fn committed_suffix(&self) -> std::ops::Range<u64> {
+        let end = self.current_xmin();
+        self.committed_from.load(std::sync::atomic::Ordering::Relaxed)..end
+    }
+
     /// Consecutive ids known to have committed, starting at `xid`. An
     /// empty range gives no permission to reuse a heap slot. Unlike
     /// pg_xact_status, never assume a forgotten abort committed.
@@ -700,6 +716,10 @@ impl Xids {
         let Some(recent) = &self.recent else { return xid..xid };
         if let Some(status) = recent.get(xid) {
             return xid..xid + u64::from(status == "committed");
+        }
+        let committed = self.committed_suffix();
+        if committed.contains(&xid) {
+            return xid..committed.end;
         }
         let s = self.state.lock();
         if !(s.complete_from..s.next).contains(&xid) {
@@ -739,6 +759,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn committed_suffix_stops_at_running_ids_and_excludes_gaps_and_aborts() {
+        let ids = Xids::new(100, |_| {});
+        ids.recover_running(110, &[111]);
+        let older = ids.assign();
+        let newer = ids.assign_sub();
+        ids.finish(newer, false);
+        ids.finish(older, false);
+        let first = ids.assign();
+        ids.finish(first, true);
+        let running = ids.assign();
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(ids.committed_suffix().is_empty());
+        ids.finish(110, true);
+        ids.finish(111, true);
+        assert_eq!(ids.committed_suffix(), first..running);
+        assert_eq!(ids.committed_run(first), first..running);
+        assert!(ids.committed_run(newer).is_empty());
+        ids.finish(running, true);
+        assert_eq!(ids.committed_suffix(), first..ids.next());
+    }
+
+    #[test]
     fn old_slot_reuse_requires_complete_history() {
         let ids = Xids::new(100, |_| {});
         let early = ids.assign();
@@ -774,6 +818,7 @@ mod tests {
     fn recovery_does_not_certify_skipped_ids() {
         let ids = Xids::new(100, |_| {});
         ids.recover_running(110, &[111]);
+        assert_eq!(ids.committed_suffix().start, 110);
         let writer = ids.assign();
         ids.uncertain(1, 7, vec![writer]);
         ids.finish(writer, false);
