@@ -122,8 +122,8 @@ picked in a menu. Resources pinned from an org's canvas are under "From your org
 (`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`), pinned from a resource's "…" menu or its
 sheet's More. The API's `org` and `project` shortcuts have no control in the dashboard: everything
 they would show already shows. Opening an org's project keeps the person where they are. Their own
-Home has every one of these projects and says what in them is failing, waits on the person or has a
-secret to fix; an org's Home has the org's alone. `/dashboard/code` lists every repository they
+Home counts every one of these: what runs in them and costs, and what in them is failing, waits on
+the person or has a secret to fix; an org's Home has the org's alone. `/dashboard/code` lists every repository they
 reach. The month's spend stays each context's own.
 
 ## Tables

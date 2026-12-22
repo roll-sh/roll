@@ -1,9 +1,10 @@
-import { ArrowUpRight, Check, Plus } from "lucide-react";
+import { ArrowUpRight, Check } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { KIND_HOME, fleet, mapBox, spendByKind, tally, viewsOf, type Step, type Tally } from "@/lib/home-overview";
-import type { Waiting } from "@/lib/home-waiting";
-import type { Whose } from "@/lib/org-scope";
+import { Skeleton } from "../loading";
+import { NOTHING, type Waiting } from "@/lib/home-waiting";
+import type { ListedProject } from "@/lib/project-list";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
@@ -11,10 +12,7 @@ import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
 import { isInternal, monthView, planLabel, usdOf } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
-import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
-import { openNewProject } from "./new-project-open";
-import { OwnerMark } from "./owner-mark";
 import { ProjectIcon } from "./project-icon";
 import { ProjectState } from "./project-row";
 
@@ -87,95 +85,39 @@ export function MiniMap({ project, ws, className = "relative h-[108px] rounded-l
   );
 }
 
-/** The project cards' grid: as many across as the page has room for, beside a bot's panel too. */
-export const PROJECT_GRID = "grid gap-2.5 @xl:grid-cols-2 @5xl:grid-cols-3";
-const PROJECT_CARD = "h-[112px] rounded-xl border border-line-2";
-
 /**
- * A project on Home: who it is and whose, how it's doing, and its canvas small behind the right
- * side of the card. A figure shows only when there is one.
+ * What each project runs and costs this month, the dearest first. A project with nothing in it has
+ * no numbers: it's in the sidebar, as they all are.
  */
-export function ProjectCard({ project: p, whose, waits, ws }: { project: WorkspaceProject; whose: Whose | null; waits: Waiting; ws: WorkspaceState }) {
-  const s = spendOf(ws, p.resources);
-  const views = viewsOf(p, ws.inventory);
-  const t = tally(views);
-  // Services with changes waiting for a redeploy (Railway's staged changes).
-  const changes = views.reduce((n, v) => n + (v.toDeploy?.length ?? 0), 0);
-  const line = whose?.label || p.description;
+export function ProjectsPanel({ listed, needs, ws }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState }) {
+  const rows = listed
+    .filter((r) => r.project.resources.length > 0)
+    .map((r) => ({ ...r, spend: spendOf(ws, r.project.resources), tally: tally(viewsOf(r.project, ws.inventory)) }))
+    .sort((a, b) => cents(b.spend.usd) - cents(a.spend.usd));
+  if (!rows.length) return null;
   return (
-    <Link
-      href={`/dashboard/projects/${p.id}`}
-      className={`${PROJECT_CARD} group relative flex overflow-hidden bg-sheet shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover ${ws.fresh?.has(p.id) ? "rise" : ""}`}
-    >
-      <MiniMap
-        project={p}
-        ws={ws}
-        className="absolute inset-y-0 right-0 w-[56%] opacity-80 transition-opacity duration-200 [mask-image:linear-gradient(to_right,transparent,black_45%)] group-hover:opacity-100"
-      />
-      <div className="relative flex min-w-0 flex-1 flex-col p-3.5">
-        <div className="flex max-w-[72%] items-center gap-3">
-          <span className="relative shrink-0">
-            <ProjectIcon project={p} className="size-8" />
-            {whose && (
-              <span className={`absolute -right-1 -bottom-1 bg-sheet ring-2 ring-sheet ${whose.kind === "org" ? "rounded-[24%]" : "rounded-full"}`}>
-                <OwnerMark whose={whose} size={15} />
+    <Panel title="Projects" aside="this month">
+      <ul className="border-t border-line p-1.5">
+        {rows.map(({ project: p, whose, spend: s, tally: t }) => (
+          <li key={p.id}>
+            <Link href={`/dashboard/projects/${p.id}`} className="flex h-9 items-center gap-2.5 rounded-lg px-2 text-[12.5px] transition-colors duration-150 hover:bg-fg/[0.04]">
+              <ProjectIcon project={p} className="size-[22px]" />
+              <span className="min-w-0 flex-1 truncate">
+                <span className="font-medium">{p.name}</span>
+                {whose && <span className="ml-1.5 text-[11.5px] text-subtle">{whose.label}</span>}
               </span>
-            )}
-          </span>
-          <span className="min-w-0 leading-tight">
-            <span title={p.name} className="block truncate text-[13.5px] font-semibold tracking-[-0.02em]">{p.name}</span>
-            {line && <span title={line} className="mt-0.5 block truncate text-[11.5px] text-subtle">{line}</span>}
-          </span>
-        </div>
-        <div className="mt-auto flex items-center gap-3 text-[11.5px] text-muted">
-          {t.total ? <TallyWords t={t} short /> : <span className="text-subtle">{p.resources.length ? `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}` : "Empty"}</span>}
-          {changes > 0 && (
-            <span className="flex items-center gap-1.5 text-accent">
-              <i aria-hidden className="size-1.5 rounded-full bg-accent" />
-              {changes} to deploy
-            </span>
-          )}
-          <span className="flex items-center gap-1.5 empty:hidden">
-            <ProjectState project={p} staged={(ws.staged[p.id] ?? []).length} waits={waits} />
-          </span>
-          {cents(s.usd) > 0 && (
-            <span title={s.unread ? "This month. Some of its resources' spend couldn't be read: at least this" : "This month"} className="rounded-md bg-sheet/80 px-1 font-mono text-[11px]">
-              {s.unread ? "≥ " : ""}
-              {usd(s.usd)}
-            </span>
-          )}
-        </div>
-      </div>
-    </Link>
-  );
-}
-
-/** The cards' places while the workspace loads. */
-export function ProjectCardsSkeleton() {
-  return (
-    <div aria-hidden className={PROJECT_GRID}>
-      {[46, 34, 40].map((w) => (
-        <div key={w} className={`${PROJECT_CARD} flex items-start gap-3 bg-sheet p-3.5`}>
-          <Skeleton className="size-8 rounded-lg" />
-          <Skeleton className="mt-2.5 h-2.5" style={{ width: `${w}%` }} />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** The place after the last project: make another (or the first). */
-export function NewProjectCard({ first }: { first: boolean }) {
-  return (
-    <button onClick={openNewProject} className={`${PROJECT_CARD} group flex items-center gap-3 border-dashed p-3.5 text-left text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg`}>
-      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-raised text-fg inset-shadow-highlight">
-        <Plus className="size-4" />
-      </span>
-      <span className="min-w-0 leading-tight">
-        <b className="block text-[13px] font-medium">{first ? "Make your first project" : "New project"}</b>
-        {first && <span className="mt-1 block text-[11.5px] text-pretty text-subtle">A canvas for one app: its services, databases, caches and buckets.</span>}
-      </span>
-    </button>
+              <span className="flex shrink-0 items-center gap-3 text-[11.5px] whitespace-nowrap text-muted">
+                <ProjectState project={p} staged={(ws.staged[p.id] ?? []).length} waits={needs.get(p.id) ?? NOTHING} />
+                <span className="max-sm:hidden">{t.total > 0 ? <TallyWords t={t} short /> : <span className="text-subtle">{p.resources.length} {p.resources.length === 1 ? "resource" : "resources"}</span>}</span>
+              </span>
+              <span title={s.unread ? "Some of its resources' spend couldn't be read: at least this" : undefined} className="w-14 shrink-0 text-right tabular-nums">
+                {cents(s.usd) > 0 ? `${s.unread ? "≥ " : ""}${usd(s.usd)}` : ""}
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </Panel>
   );
 }
 
@@ -194,6 +136,24 @@ function MonthTicks({ elapsed, days }: { elapsed: number; days: number }) {
 
 /** An amount as its figure reads, in cents: a bar is drawn from this, so "$0.00" never has one. */
 const cents = (v: number) => Math.round(v * 100);
+
+export const NUMBERS_FRAME = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+
+/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read. */
+export function NumbersSkeleton() {
+  return (
+    <div aria-hidden className={`${NUMBERS_FRAME} h-[318px] p-4`}>
+      <div className="flex gap-10">
+        {[64, 72, 80].map((w) => (
+          <div key={w} className="space-y-3">
+            <Skeleton className="h-2.5" style={{ width: w }} />
+            <Skeleton className="h-5 w-14" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 /**
  * The month's spend: so far and where it's heading, how far through the month it is, then where
@@ -240,10 +200,12 @@ function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: st
         </div>
         {!internal && <UsageMeter v={v} capped={summary.capped} />}
         <dl className="mt-3 grid grid-cols-2 gap-2 text-[11.5px]">
-          <div>
-            <dt className="text-subtle">{internal ? "Due" : "Overage so far"}</dt>
-            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(internal ? "0" : summary.overage_usd)}</dd>
-          </div>
+          {!internal && Number(summary.overage_usd) > 0 && (
+            <div>
+              <dt className="text-subtle">Overage so far</dt>
+              <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(summary.overage_usd)}</dd>
+            </div>
+          )}
           <div>
             <dt className="text-subtle">By {month.end}</dt>
             <dd className="font-mono text-[12.5px] text-fg tabular-nums">≈ {formatUsd(usdOf(v.projected))}</dd>

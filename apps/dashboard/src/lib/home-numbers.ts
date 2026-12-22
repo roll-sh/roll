@@ -1,0 +1,129 @@
+/**
+ * What Home's numbers are made of: an owner's agent runs and tokens a day (30 days) and what the
+ * viewer landed (a year), from the owners' profiles, and each bot's month. Only what roll counted:
+ * an owner whose usage the viewer can't read adds nothing.
+ */
+import { useEffect, useRef, useState } from "react";
+import type { BotUsage } from "./bots-api";
+import type { TeamRow } from "./bots-team";
+import type { OwnerProfile } from "./code-api";
+
+/** The days the numbers cover. */
+export const SPAN = 30;
+
+export interface NumbersDay {
+  /** Unix day, UTC. */
+  day: number;
+  runs: number;
+  tokens: number;
+  /** Landed by the viewer. */
+  landed: number;
+  /** Landed for them by an agent. */
+  byAgents: number;
+}
+export interface Numbers {
+  /** Oldest first, ending today. */
+  days: NumbersDay[];
+  models: { model: string; tokens: number }[];
+}
+
+export type Metric = "runs" | "tokens" | "landed";
+export const METRICS: { key: Metric; label: string }[] = [
+  { key: "runs", label: "Agent runs" },
+  { key: "tokens", label: "Tokens" },
+  { key: "landed", label: "Changes landed" },
+];
+export const valueOf = (d: NumbersDay, m: Metric) => (m === "landed" ? d.landed + d.byAgents : d[m]);
+
+/** The profiles as one set of days; `mine` is the viewer's own, whose landings count. */
+export function numbersOf(profiles: readonly OwnerProfile[], mine: OwnerProfile | null, today: number): Numbers {
+  const days = Array.from({ length: SPAN }, (_, i): NumbersDay => ({ day: today - SPAN + 1 + i, runs: 0, tokens: 0, landed: 0, byAgents: 0 }));
+  const models = new Map<string, number>();
+  for (const p of profiles) {
+    if (!p.usage) continue;
+    // Both end today.
+    const from = p.usage.days.length - SPAN;
+    days.forEach((d, i) => {
+      const u = p.usage!.days[from + i];
+      if (!u) return;
+      d.runs += u.runs;
+      d.tokens += u.input_tokens + u.output_tokens + u.cached_tokens;
+    });
+    for (const m of p.usage.models) models.set(m.model, (models.get(m.model) ?? 0) + m.tokens);
+  }
+  if (mine)
+    for (const d of days) {
+      const i = d.day - mine.contributions.start;
+      d.landed = mine.contributions.landings[i] ?? 0;
+      d.byAgents = mine.contributions.agent_landings[i] ?? 0;
+    }
+  return { days, models: [...models].map(([model, tokens]) => ({ model, tokens })).sort((a, b) => b.tokens - a.tokens) };
+}
+
+export const totalOf = (n: Numbers, m: Metric) => n.days.reduce((s, d) => s + valueOf(d, m), 0);
+
+/** The last 7 days against the 7 before, in whole percent; null with nothing to compare with. */
+export function weekChange(n: Numbers, m: Metric): number | null {
+  const sum = (from: number, to?: number) => n.days.slice(from, to).reduce((s, d) => s + valueOf(d, m), 0);
+  const before = sum(-14, -7);
+  return before > 0 ? Math.round(((sum(-7) - before) / before) * 100) : null;
+}
+
+/** An axis for values up to `max`: whole, round steps, at most four, the last at or over it. */
+export function axis(max: number): number[] {
+  const raw = Math.max(1, max) / 3;
+  const unit = 10 ** Math.floor(Math.log10(raw));
+  const step = Math.max(1, [1, 2, 2.5, 5, 10].map((k) => k * unit).find((s) => s >= raw && Number.isInteger(s)) ?? Math.ceil(raw));
+  return Array.from({ length: Math.ceil(Math.max(1, max) / step) + 1 }, (_, i) => i * step);
+}
+
+/** `undefined` while it's read. An owner that can't be read is left out; `null` when none could be. */
+export function useNumbers(owners: readonly string[], me: string | null): Numbers | null | undefined {
+  const [got, setGot] = useState<{ key: string; numbers: Numbers | null }>();
+  const key = `${owners.join()}|${me ?? ""}`;
+  useEffect(() => {
+    if (!owners.length) return;
+    let live = true;
+    void (async () => {
+      const { codeApi } = await import("./code-api");
+      const read = await Promise.all(owners.map((o) => codeApi.ownerProfile(o).catch(() => null)));
+      if (!live) return;
+      const ok = read.filter((p) => p !== null);
+      setGot({ key, numbers: ok.length ? numbersOf(ok, read[owners.indexOf(me ?? "")] ?? null, Math.floor(Date.now() / 86_400_000)) : null });
+    })().catch(() => live && setGot({ key, numbers: null }));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return got?.key === key ? got.numbers : undefined;
+}
+
+export interface BotMonth {
+  row: TeamRow;
+  usage: BotUsage;
+}
+
+/** The bots that did something this month, the busiest first. */
+export function useBotMonths(rows: readonly TeamRow[]): BotMonth[] {
+  const [usage, setUsage] = useState<ReadonlyMap<string, BotUsage>>(new Map());
+  const asked = useRef(new Set<string>());
+  const key = rows.map((r) => r.bot.id).join();
+  useEffect(() => {
+    const next = rows.filter((r) => !asked.current.has(r.bot.id));
+    if (!next.length) return;
+    for (const r of next) asked.current.add(r.bot.id);
+    void (async () => {
+      const { viewerBots } = await import("./bots-api");
+      const read = await Promise.all(next.map((r) => viewerBots.usage(r.bot.owner, r.bot.handle).then((u) => [r.bot.id, u] as const, () => null)));
+      setUsage((had) => new Map([...had, ...read.filter((x) => x !== null)]));
+    })().catch(() => null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return rows
+    .flatMap((row) => {
+      const u = usage.get(row.bot.id);
+      return u && u.turns > 0 ? [{ row, usage: u }] : [];
+    })
+    .sort((a, b) => b.usage.turns - a.usage.turns);
+}

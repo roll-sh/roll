@@ -11,7 +11,7 @@ export interface ListedProject {
 }
 
 /**
- * Every project the viewer reaches, in the order the sidebar and Home both show: where they dragged
+ * Every project the viewer reaches, in the order the sidebar shows: where they dragged
  * each one, and until they do, the context's own first and then the rest. `list` names the order
  * (`arrange`), one for each context.
  */

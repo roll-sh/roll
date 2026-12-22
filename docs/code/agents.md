@@ -2601,8 +2601,8 @@ The surface has three views:
   row (the footer says so). One word alone is never a goal on Enter. A conflicting change's
   conversation has "Ask to rebase #N" (the header's message to its agent), and the open
   conversation has its publish ("Publish as a change", "Publish again (#N)"). The same goal can be typed in the prompt bar at the bottom of the canvas ("What should
-  the agents get done?", Orchestrate or One agent). Home (`/dashboard`) has the same
-  question at its top (`workspace/home-prompt.tsx`): sending it there puts the goal in the prompt
+  the agents get done?", Orchestrate or One agent). A goal
+  asked in the palette (⌘K, `palette-ask.tsx`) goes in the prompt
   bar as its draft and opens the agents (`composeGoal` in `lib/agents-compose.ts`; the bar takes
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
   draft changing when it's in another window). Nothing starts until it's sent from the bar, where

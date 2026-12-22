@@ -18,7 +18,7 @@ function settledTalk(rows: readonly TeamRow[]): ReadonlyMap<string, number> {
   return settled.talked;
 }
 
-/** The viewer's bots as the sidebar and Home both order them: where they dragged each one, else `rosterOrder`. */
+/** The viewer's bots as the sidebar orders them: where they dragged each one, else `rosterOrder`. */
 export function useRoster(): { bots: TeamRow[]; placed: boolean } {
   const viewer = useViewer();
   const team = useTeam();

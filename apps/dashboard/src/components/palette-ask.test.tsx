@@ -33,7 +33,7 @@ beforeEach(() => {
   bots.say.mockReset().mockResolvedValue({ id: "btn_1", session: "bss_9", state: "queued" });
 });
 
-/** What matches no place is said so, and Enter sends it to the agents as a goal (Home's prompt):
+/** What matches no place is said so, and Enter sends it to the agents as a goal (their prompt bar):
  *  never a scripted answer (the palette's "Ask roll" had answered from the landing page's demo). */
 it("says no place matches and sends the line to the agents", async () => {
   const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
