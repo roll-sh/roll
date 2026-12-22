@@ -244,8 +244,10 @@ The dashboard treats a 401 as signed out only when the session, asked again, say
 signed in: a signed-in person refused by one route stays where they are (a background call, the
 tasks tenants for one, answers "none for you" quietly). It acts as one caller at a time: a
 person's own sign-in (on `/signin`, or before it leaves for GitHub, Google or SSO) forgets an
-operator token the browser kept, and a sign-in with the admin token goes on to `return_to`, a path
-on the dashboard's own origin (anything a browser would read as another host goes to `/dashboard`).
+operator token the browser kept. `/signin` takes the operator token only on a roll with no sign-in
+set up yet (no email, provider, passkey or SSO), where it's the only way in; a public page's token
+prompt always does. Either way in goes on to `return_to`, a path on the dashboard's own origin
+(anything a browser would read as another host goes to `/dashboard`).
 
 Every user gets a roll code owner of kind `user` named after their handle, created when the
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
