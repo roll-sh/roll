@@ -301,6 +301,12 @@ struct EstHeap {
     items: u16,
     /// Free bytes in the pages before it.
     reusable: usize,
+    /// The pages record may have slots from VACUUM. After reopen try
+    /// the restored map once, then stop looking when it is exhausted.
+    search_fsm: bool,
+    /// The last inserter's cached FSM page (session, block). A new
+    /// session or a relcache invalidation resumes at the next page.
+    fsm_target: Option<(u64, u32)>,
     /// The pages a bulk extension added at the end and nothing used yet: filled before the
     /// file grows (the free space map has them), as new pages, not as space a VACUUM freed.
     fresh: u32,
@@ -445,8 +451,8 @@ pub enum EstOrder {
     /// Not: a version went in out of key order (an update's new one at the end), and the
     /// estimate places every row (`EstHeap::rank`). A scan in heap order sorts by it.
     Placed,
-    /// Some version's place isn't known (space a VACUUM freed, a rewrite, a restart: the
-    /// places are kept in memory only): rows come as stored.
+    /// Some version's place isn't known (e.g. the estimate reached
+    /// its limit on moved versions). Rows come as stored.
     #[default]
     Unplaced,
 }
@@ -482,6 +488,8 @@ impl EstHeap {
             room,
             items,
             reusable: 0,
+            search_fsm: false,
+            fsm_target: None,
             fresh,
             order,
             writes: 0,
@@ -504,9 +512,8 @@ impl EstHeap {
     }
 
     /// A tuple of `len` bytes written (RelationGetBufferForTuple keeps a page's fillfactor
-    /// free for updates; a new page takes any tuple): its TID, or None when it went in space
-    /// a VACUUM found free (where an update's new version can stay on its old one's page),
-    /// which this doesn't place.
+    /// free for updates; a new page takes any tuple). None if an already
+    /// unplaced heap drew on its estimate of free space.
     fn add(&mut self, len: usize, fillfactor: usize) -> Option<Tid> {
         self.add_in(len, fillfactor, None, Put::Row(None))
     }
@@ -521,9 +528,8 @@ impl EstHeap {
         // The space measured by packing live rows afresh can be split
         // over many pages. Once the actual page search failed, place the
         // version at the end instead of losing every row's known TID.
-        if self.reusable >= need && (self.order == EstOrder::Unplaced || !matches!(put, Put::Moved)) {
+        if self.reusable >= need && self.order == EstOrder::Unplaced {
             self.reusable -= need;
-            self.order = EstOrder::Unplaced;
             return None;
         }
         let full = |items: u16| items as usize >= relsize::MAX_HEAP_TUPLES;
@@ -612,18 +618,37 @@ impl EstHeap {
         Some((self.fill, self.items))
     }
 
-    /// The version of the row under `key` went in at `tid` (None: not placed), with a key
-    /// past every other's (`appended`) or not: kept for heap order (`runs`, `moved`).
-    /// True: a run began with a key not given (`key` None), for the caller to give it.
-    fn placed(&mut self, key: Option<&[u8]>, tid: Option<Tid>, appended: bool) -> bool {
+    /// Reusing a line pointer puts the new row out of key order. Record
+    /// its own TID, and start a new run at the next append because this
+    /// row consumed a row id without extending the previous run.
+    fn insert(&mut self, db: &Database, bulk: BulkOf<'_>, key: &[u8], len: usize, fillfactor: usize, rowid: bool) {
+        if self.search_fsm && self.order != EstOrder::Unplaced {
+            let (_, (table, _)) = bulk;
+            let tid = db.relfiles.pages.lock().fsm_page(self, table, len, fillfactor, None);
+            if let Some(tid) = tid {
+                self.reusable = self.reusable.saturating_sub(heapsim::maxalign(len) + heapsim::ITEM_ID);
+                self.run_next = None;
+                self.in_place = false;
+                self.placed(key, Some(tid), false);
+                return;
+            }
+            self.search_fsm = false;
+        }
+        let tid = self.add_in(len, fillfactor, Some(bulk), Put::Row(Some(key)));
+        self.placed(key, tid, rowid);
+    }
+
+    /// The version under `key` went in at `tid` (None: not placed).
+    /// Appends extend the current run. Other writes have their own TID.
+    fn placed(&mut self, key: &[u8], tid: Option<Tid>, appended: bool) {
         self.writes += 1;
         self.vm = false;
         let Some(tid) = tid else {
             self.unplace();
-            return false;
+            return;
         };
         if self.order == EstOrder::Unplaced {
-            return false;
+            return;
         }
         // (A key past every other's at the end of the file: the run's next row, counted on,
         // when it went in at the run's next line pointer.)
@@ -634,26 +659,20 @@ impl EstHeap {
                 // (As many as `moved` keeps at most: past them the rows come as stored.)
                 if self.runs.len() >= moved_max() {
                     self.unplace();
-                    return false;
+                    return;
                 }
-                self.runs.push((key.map_or_else(Vec::new, <[u8]>::to_vec), tid.0, tid.1));
-                return key.is_none();
+                self.runs.push((key.to_vec(), tid.0, tid.1));
             }
-            return false;
+            return;
         }
-        let Some(key) = key else {
-            self.unplace();
-            return false;
-        };
         self.order = EstOrder::Placed;
         if self.moved.len() >= moved_max() {
             self.unplace();
-            return false;
+            return;
         }
         let h = key_hash(key);
         self.moved.insert(h, tid);
         self.log.moved.push((h, tid));
-        false
     }
 
     /// Page `page` was left with `items` line pointers and `room` free bytes (`left`).
@@ -690,28 +709,37 @@ impl EstHeap {
         self.log = estkeep::Log { reset: true, ..Default::default() };
     }
 
-    /// The heap-order rank (`heaporder::tid_rank`) of the row under `key` without a stored
-    /// TID, `last`: the previous such row's (page, offset) in storage order (None: the rows
-    /// before it had a TID or none came yet), so a run's rows count their offsets on.
-    fn rank(&self, key: &[u8], last: &mut Option<Tid>) -> Option<Tid> {
+    /// Reused offsets interleave with the original rows. Counting just
+    /// the surviving rows would move each one past a hole up a slot.
+    fn rank_in_run(&self, key: &[u8], i: usize, last: &mut Option<Tid>, rowid: bool) -> Tid {
+        let (_, page, off) = &self.runs[i];
+        let tid = if rowid && let Some(tid) = self.offset_in_run(key, i) {
+            tid
+        } else {
+            match *last {
+                Some((p, o)) if p == *page && o >= *off => (p, o + 1),
+                _ => (*page, *off),
+            }
+        };
+        *last = Some(tid);
+        tid
+    }
+
+    /// The place of a row without a stored TID. For a table without
+    /// row ids, count offsets from the previous row of the same run.
+    fn rank(&self, key: &[u8], last: &mut Option<Tid>, rowid: bool) -> Option<Tid> {
         if let Some(t) = self.moved.get(&key_hash(key)) {
             return Some(*t);
         }
         let i = self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?;
-        let (_, page, off) = &self.runs[i];
-        let tid = match *last {
-            Some((p, o)) if p == *page && o >= *off => (p, o + 1),
-            _ => (*page, *off),
-        };
-        *last = Some(tid);
-        Some(tid)
+        Some(self.rank_in_run(key, i, last, rowid))
     }
 
     /// `rank` for rows that come one after another in storage order (`estimated_ranks`):
     /// `run` is the run the row before was found in (any number past them: none yet), and
     /// the row's own is looked for from there on, its key being at or after that row's. A
     /// key before that run's (rows not in key order) is searched for as `rank` does.
-    fn rank_on(&self, key: &[u8], last: &mut Option<Tid>, run: &mut usize) -> Option<Tid> {
+    fn rank_on(&self, key: &[u8], last: &mut Option<Tid>, run: &mut usize, rowid: bool) -> Option<Tid> {
         if !self.moved.is_empty()
             && let Some(t) = self.moved.get(&key_hash(key))
         {
@@ -726,24 +754,22 @@ impl EstHeap {
             }
         }
         *run = i;
-        let (_, page, off) = &self.runs[i];
-        let tid = match *last {
-            Some((p, o)) if p == *page && o >= *off => (p, o + 1),
-            _ => (*page, *off),
-        };
-        *last = Some(tid);
-        Some(tid)
+        Some(self.rank_in_run(key, i, last, rowid))
     }
-}
 
-impl EstHeap {
+    fn offset_in_run(&self, key: &[u8], i: usize) -> Option<Tid> {
+        use crate::storage::keys::rowid_of as rowid;
+        let (first, page, off) = &self.runs[i];
+        let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
+        (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+    }
+
     /// The TID of row `key` of a table keyed by row ids (its key the table's prefix and an
     /// int8): a version put out of key order has its own (`moved`); a row of a run is at the
     /// run's first line pointer plus the row ids between them, as the ids were given in the
     /// order the rows went in (one sequence a table, no cache) and PostgreSQL never moves a
     /// line pointer (deleted rows' stay used or unused in place). None: not placed.
     fn rowid_tid(&self, key: &[u8]) -> Option<Tid> {
-        use crate::storage::keys::rowid_of as rowid;
         if self.order == EstOrder::Unplaced {
             return None;
         }
@@ -751,16 +777,13 @@ impl EstHeap {
             return Some(*t);
         }
         let i = self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?;
-        let (first, page, off) = &self.runs[i];
-        let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
-        (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+        self.offset_in_run(key, i)
     }
 
     /// `rowid_tid` of a row the caller found not in `moved`, its run looked for at `hint` and
     /// the one after first (the previous row's: a bulk DELETE's rows come in key order), then
     /// searched; `hint` is left at the row's run.
     fn run_tid(&self, key: &[u8], hint: &mut usize) -> Option<Tid> {
-        use crate::storage::keys::rowid_of as rowid;
         if self.order == EstOrder::Unplaced {
             return None;
         }
@@ -773,9 +796,7 @@ impl EstHeap {
             _ => self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?,
         };
         *hint = i;
-        let (first, page, off) = &self.runs[i];
-        let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
-        (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+        self.offset_in_run(key, i)
     }
 }
 
@@ -909,8 +930,7 @@ fn place_past(db: &Database, table: u32, txn: u64, past: &mut Past) {
         for &(end, len, _) in &past.rows {
             let key = &past.keys[at..end as usize];
             at = end as usize;
-            let tid = e.add_in(len as usize, past.fillfactor, Some((&mut *bulk, (table, txn))), Put::Row(Some(key)));
-            e.placed(Some(key), tid, past.rowid);
+            e.insert(db, (bulk, (table, txn)), key, len as usize, past.fillfactor, past.rowid);
         }
         estkeep::touched(db, table, e);
     }
@@ -2836,42 +2856,13 @@ fn may_toast(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Float8(_) | Value::Oid(_))
 }
 
-/// An untracked table's row version of `row` is being written: its TOAST table locked when
-/// a value goes out of line (toast_save_datum; a value an update keeps from `old`, the
-/// version it replaces, stays where it is) or one of `old`'s goes (toast_delete_datum), and
-/// the estimate grown by its tuple (one layout of the row for both).
-/// A row of a table too big to model (`is_estimated`) goes in as stored bytes (an INSERT …
-/// SELECT copying them, `dml::StoredInsert`): its heap estimate grows by the tuple's length
-/// `len` (its `row_len`, by `storage::row::stored_tuple_len`), as `inserted_with` grows it
-/// for a row short enough to keep its values in line. False: the table is modelled, or the
-/// row long (nothing done: the row goes in decoded). Some(true): the row begins a run of the
-/// heap order's places (`EstHeap::runs`), its key to be given (`stored_run_key`).
-pub fn inserted_stored(t: &Table, len: usize, ctx: &ExecCtx) -> Option<bool> {
-    if len > TOAST_THRESHOLD {
-        return None;
-    }
-    let txn = ctx.txn.borrow().id;
-    let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
-    if !rf.untracked.contains(&t.oid) {
-        return None;
-    }
-    let RelFiles { estimated, bulk, .. } = &mut *rf;
-    let Some(e) = estimated.get_mut(&t.oid) else {
-        return Some(false);
-    };
-    let tid = e.add_in(len, heap_fillfactor(t), Some((bulk, (t.oid, txn))), Put::Row(None));
-    let r = e.placed(None, tid, t.has_rowid());
-    estkeep::touched(&ctx.sess.db, t.oid, e);
-    Some(r)
-}
-
 /// What `inserted_stored_modelled` did with a row.
 pub enum StoredPlace {
     /// Placed in the model: its TID (None: as `inserted_with` leaves a row whose table's heap
     /// went just then, stored without one).
     Modelled(Option<Tid>),
     /// The table is past the model's size: nothing placed, for the caller to place the row
-    /// in the estimate (`inserted_stored`).
+    /// in the estimate (`inserted_stored_past`).
     Estimated,
 }
 
@@ -3007,10 +2998,9 @@ pub fn inserted_stored_run(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx, ti
     Ok(Some(n))
 }
 
-/// `inserted_stored` of a run of rows (`rows`: keys and tuple lengths, each at most
-/// `TOAST_THRESHOLD`) into table `t`'s estimate under one lock, each row that begins a run
-/// of the heap order's places keyed as `stored_run_key` keys it. False: the table is
-/// modelled (nothing done).
+/// Place stored INSERT or COPY rows under one lock, with their keys
+/// available even for a single row reusing an earlier page. False when
+/// the table is modelled (nothing done).
 pub fn inserted_stored_past(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx) -> bool {
     let txn = ctx.txn.borrow().id;
     let fillfactor = heap_fillfactor(t);
@@ -3024,35 +3014,17 @@ pub fn inserted_stored_past(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx) -
     };
     for &(key, len) in rows {
         debug_assert!(len <= TOAST_THRESHOLD);
-        let tid = e.add_in(len, fillfactor, Some((&mut *bulk, (t.oid, txn))), Put::Row(None));
-        if e.placed(None, tid, t.has_rowid())
-            && let Some(r) = e.runs.last_mut()
-            && r.0.is_empty()
-        {
-            r.0 = key.to_vec();
-        }
+        e.insert(&ctx.sess.db, (bulk, (t.oid, txn)), key, len, fillfactor, t.has_rowid());
     }
     estkeep::touched(&ctx.sess.db, t.oid, e);
     true
-}
-
-/// The row `inserted_stored` took, which began a run of the heap order's places, went in
-/// under `key`.
-pub fn stored_run_key(t: &Table, key: &[u8], db: &Database) {
-    if let Some(e) = db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid)
-        && let Some(r) = e.runs.last_mut()
-        && r.0.is_empty()
-    {
-        r.0 = key.to_vec();
-        estkeep::touched(db, t.oid, e);
-    }
 }
 
 /// `untracked_write` of an insert. A multi-insert COPY's row (its batch open, `CopyLoad`)
 /// into a table with indexes, with nothing out of line, waits in the batch's `Past` with the
 /// rows before it, and they go into the estimates together, in their order, as each would
 /// have (`place_past`); any other row goes in at once, after those waiting. (A table without
-/// indexes takes its rows as stored, `inserted_stored`, which goes in at once: none of its
+/// indexes takes its rows as stored, `inserted_stored_past`, which goes in at once: none of its
 /// rows waits.)
 fn untracked_insert(
     t: &Table,
@@ -3158,19 +3130,14 @@ fn untracked_write(
     let db = &ctx.sess.db;
     let mut rf = db.relfiles.of(t.oid).write();
     let RelFiles { estimated, bulk, est_btrees, .. } = &mut *rf;
-    let mut tid = None;
     let mut reused = false;
     let mut stats = Updated::default();
     let mut reclaimed = 0;
     if let Some(e) = estimated.get_mut(&t.oid) {
         let ff = heap_fillfactor(t);
-        // (A bulk load's, COPY's, extends the file as its model did: `add_in`.)
-        let put = match old_key {
-            Some(k) => Put::Update(k),
-            None => Put::Row(Some(key)),
-        };
         match upd {
             Some((k, h, stored, xid, horizon, hot_ok)) => {
+                let tid;
                 let mut rec = db.relfiles.pages.lock();
                 // Only a known offset can be reused. The row cache
                 // alone says which page to try, never which slot to free.
@@ -3186,7 +3153,7 @@ fn untracked_write(
                                 stats.hot = hot_ok;
                             }
                             None => {
-                                tid = match rec.fsm_page(e, t.oid, len, ff, page) {
+                                tid = match rec.fsm_page(e, t.oid, len, ff, Some(page)) {
                                     Some(at) => Some(at),
                                     None => e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Moved),
                                 };
@@ -3195,15 +3162,15 @@ fn untracked_write(
                             }
                         }
                     }
-                    None => tid = e.add_in(len, ff, Some((bulk, (t.oid, txn))), put),
+                    None => tid = e.add_in(len, ff, Some((bulk, (t.oid, txn))), Put::Update(k)),
                 }
                 rec.row_moved(if k == key { h } else { key_hash(key) }, tid, stats.hot);
+                drop(rec);
+                reused = tid.is_none() || e.in_place;
+                e.placed(key, tid, false);
             }
-            None => tid = e.add_in(len, ff, Some((bulk, (t.oid, txn))), put),
+            None => e.insert(db, (bulk, (t.oid, txn)), key, len, ff, t.has_rowid()),
         }
-        reused = tid.is_none() || e.in_place;
-        // (A new row of a table keyed by row ids has a key past every other's.)
-        e.placed(Some(key), tid, old.is_none() && t.has_rowid());
         estkeep::touched(db, t.oid, e);
     }
     let hot = reused && old.is_some() && entries.iter().all(|e| e.3);
@@ -3215,9 +3182,6 @@ fn untracked_write(
         }
     }
     drop(rf);
-    // (The TID isn't stored with the row: a scan in heap order asks the estimate for it,
-    // `estimated_rank`, and the rows' bytes stay as they were.)
-    let _ = tid;
     // (pgstat_update_heap_dead_tuples: what the update's prune reclaimed.)
     super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
     Ok(stats)
@@ -6004,8 +5968,11 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
 /// PostgreSQL's backends drop their SMgrRelation's smgr_targblock when they take the
 /// invalidation.
 pub fn invalidated(table: u32, db: &Database) {
-    if let Some(h) = db.relfiles.of(table).write().heaps.get_mut(&table) {
+    let mut rf = db.relfiles.of(table).write();
+    if let Some(h) = rf.heaps.get_mut(&table) {
         h.invalidate();
+    } else if let Some(e) = rf.estimated.get_mut(&table) {
+        e.fsm_target = None;
     }
 }
 
@@ -6013,8 +5980,13 @@ pub fn invalidated(table: u32, db: &Database) {
 /// command's end; or its transaction's end, an abort's): this session's insertion target is
 /// forgotten; the others keep theirs until the change commits.
 pub fn forget_own_target(table: u32, db: &Database) {
-    if let Some(h) = db.relfiles.of(table).write().heaps.get_mut(&table) {
+    let mut rf = db.relfiles.of(table).write();
+    if let Some(h) = rf.heaps.get_mut(&table) {
         h.forget_target();
+    } else if let Some(e) = rf.estimated.get_mut(&table)
+        && e.fsm_target.is_some_and(|(owner, _)| owner == heapsim::session_key())
+    {
+        e.fsm_target = None;
     }
 }
 
@@ -7113,6 +7085,8 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);
             e.vm = true;
+            e.search_fsm = true;
+            e.fsm_target = None;
         }
         return Ok(None);
     }
@@ -7681,7 +7655,7 @@ pub fn estimated_rank(t: &Table, key: &[u8], bytes: &[u8], last: &mut Option<Tid
         return Some(super::heaporder::tid_rank(tid));
     }
     let rf = db.relfiles.of(t.oid).read();
-    rf.estimated.get(&t.oid).and_then(|e| e.rank(key, last)).map(super::heaporder::tid_rank)
+    rf.estimated.get(&t.oid).and_then(|e| e.rank(key, last, t.has_rowid())).map(super::heaporder::tid_rank)
 }
 
 /// The rows `estimated_ranks` ranks under one hold of the files' lock: a commit that wrote
@@ -7713,7 +7687,7 @@ pub fn estimated_ranks(t: &Table, batch: &crate::storage::batch::RowBatch, last:
                 out.push(super::heaporder::tid_rank(tid));
                 continue;
             }
-            let Some(tid) = est.and_then(|e| e.rank_on(key, last, &mut run)) else {
+            let Some(tid) = est.and_then(|e| e.rank_on(key, last, &mut run, t.has_rowid())) else {
                 return false;
             };
             out.push(super::heaporder::tid_rank(tid));
@@ -8239,7 +8213,7 @@ fn past_model(heap: &mut Heap, btrees: &FastMap<u32, Btree>, d: &mut Defer, mode
     let mut est = EstHeap::from_heap(heap);
     for (key, tid) in &placed {
         let appended = est.runs.last().is_none_or(|r| r.0.as_slice() < key.as_slice());
-        est.placed(Some(key), Some(*tid), appended);
+        est.placed(key, Some(*tid), appended);
     }
     est.writes = 0;
     (est, entries)
@@ -9007,19 +8981,19 @@ mod rank_tests {
         e.moved.insert(key_hash(&key(203)), (901, 1));
         let (mut by_rank, mut by_run, mut run) = (None, None, usize::MAX);
         for i in (10..400u32).filter(|i| i % 97 != 0 && !(300..340).contains(i)) {
-            assert_eq!(e.rank_on(&key(i), &mut by_run, &mut run), e.rank(&key(i), &mut by_rank), "row {i}");
+            assert_eq!(e.rank_on(&key(i), &mut by_run, &mut run, false), e.rank(&key(i), &mut by_rank, false), "row {i}");
             assert_eq!(by_run, by_rank, "after row {i}");
         }
         for (i, from) in [(395u32, 0usize), (13, 38), (120, 12), (121, 10), (15, usize::MAX), (399, 39), (399, 500), (57, 3)] {
             for last in [None, Some(((from as u32).wrapping_add(1), 2u16)), Some((1, 60))] {
                 let (mut a, mut b, mut run) = (last, last, from);
-                assert_eq!(e.rank_on(&key(i), &mut b, &mut run), e.rank(&key(i), &mut a), "row {i} from run {from}, last {last:?}");
+                assert_eq!(e.rank_on(&key(i), &mut b, &mut run, false), e.rank(&key(i), &mut a, false), "row {i} from run {from}, last {last:?}");
                 assert_eq!(b, a, "row {i} from run {from}, last {last:?}");
             }
         }
         for from in [usize::MAX, 0, 5] {
-            assert_eq!(e.rank_on(&key(3), &mut None, &mut { from }), None, "before the first run, from {from}");
-            assert_eq!(e.rank(&key(3), &mut None), None);
+            assert_eq!(e.rank_on(&key(3), &mut None, &mut { from }, false), None, "before the first run, from {from}");
+            assert_eq!(e.rank(&key(3), &mut None, false), None);
         }
     }
 }

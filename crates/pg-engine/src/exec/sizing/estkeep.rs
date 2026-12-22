@@ -420,7 +420,6 @@ fn encode_heap_changes(e: &mut Enc, h: &EstHeap, sent: &mut Sent) {
     }
     let tail_now = h.tail.as_ref().map(|t| (t.page, t.room, t.items, &t.key[..]));
     let tail_was = sent.tail.as_ref().map(|t| (t.0, t.1, t.2, &t.3[..]));
-    // (The last run kept may have changed: its key may have come after it, `stored_run_key`.)
     let runs = h.log.reset || h.runs.len() != h.log.runs_saved || h.runs.last() != sent.last_run.as_ref();
     mask |= ((h.fill_key != sent.fill_key) as u64) << 9
         | ((tail_now != tail_was) as u64) << 10
@@ -956,6 +955,7 @@ pub(super) fn restore(t: &Table, ctx: &ExecCtx) -> Option<(EstHeap, Vec<(u32, bt
     }
     h.log = Log { moved: Vec::new(), runs_saved: h.runs.len(), reset: false, left: Vec::new() };
     h.sent = Some(Sent::of(&h));
+    h.search_fsm = true;
     let btrees = btrees.into_iter().filter(|(i, _)| ixs.contains(i)).collect();
     Some((h, btrees, saved))
 }

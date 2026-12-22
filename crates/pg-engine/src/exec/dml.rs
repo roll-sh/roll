@@ -4376,29 +4376,18 @@ impl StoredInsert {
         }
         // A modelled target places the row in its model as `plain_row` would (`inserted_with`),
         // the row stored with its TID; one past the model, in its estimate.
-        let (dkey, tid) = if self.estimated.get() {
-            let Some(run) = super::sizing::inserted_stored(t, len, ctx) else {
-                return Ok(false);
-            };
-            let rowid = ctx.sess.db.nextval_by_one(t.oid, || crate::session::ddl::rowid_sequence(t))?;
-            let dkey = data_key(t, &[], Some(rowid));
-            if run {
-                super::sizing::stored_run_key(t, &dkey, &ctx.sess.db);
-            }
-            (dkey, None)
+        let rowid = ctx.sess.db.nextval_by_one(t.oid, || crate::session::ddl::rowid_sequence(t))?;
+        let dkey = data_key(t, &[], Some(rowid));
+        let one = [(dkey.as_slice(), len)];
+        let tid = if self.estimated.get() && super::sizing::inserted_stored_past(t, &one, ctx) {
+            None
         } else {
-            let rowid = ctx.sess.db.nextval_by_one(t.oid, || crate::session::ddl::rowid_sequence(t))?;
-            let dkey = data_key(t, &[], Some(rowid));
             match super::sizing::inserted_stored_modelled(t, &dkey, len, ctx)? {
-                super::sizing::StoredPlace::Modelled(tid) => (dkey, tid),
-                // (It went past the model with the row before: placed in the estimate, as
-                // `plain_row`'s `untracked_write` places it.)
+                super::sizing::StoredPlace::Modelled(tid) => tid,
                 super::sizing::StoredPlace::Estimated => {
                     self.estimated.set(true);
-                    if super::sizing::inserted_stored(t, len, ctx) == Some(true) {
-                        super::sizing::stored_run_key(t, &dkey, &ctx.sess.db);
-                    }
-                    (dkey, None)
+                    super::sizing::inserted_stored_past(t, &one, ctx);
+                    None
                 }
             }
         };
@@ -4577,9 +4566,7 @@ impl StoredInsert {
                             super::sizing::StoredPlace::Modelled(tid) => tid,
                             super::sizing::StoredPlace::Estimated => {
                                 self.estimated.set(true);
-                                if super::sizing::inserted_stored(t, runs[i].1, ctx) == Some(true) {
-                                    super::sizing::stored_run_key(t, runs[i].0, db);
-                                }
+                                super::sizing::inserted_stored_past(t, &runs[i..=i], ctx);
                                 None
                             }
                         };
