@@ -81,18 +81,17 @@ struct Change {
 }
 
 impl Change {
-    /// Consecutive changes by a bulk writer need only one lookup
-    /// when its xid is old enough to need the transaction table lock.
-    fn committed(&self, xids: &Xids, last: &mut Option<(u64, bool)>) -> bool {
+    /// Share a single history lookup across adjacent changes whose
+    /// writers all belong to the same committed interval.
+    fn committed(&self, xids: &Xids, known: &mut std::ops::Range<u64>) -> bool {
         if self.confirmed {
             return true;
         }
-        if let Some((xid, committed)) = *last && xid == self.xid {
-            return committed;
+        // An empty range at this xid also answers a repeated lookup.
+        if self.xid != known.start && !known.contains(&self.xid) {
+            *known = xids.committed_run(self.xid);
         }
-        let committed = xids.known_committed(self.xid);
-        *last = Some((self.xid, committed));
-        committed
+        !known.is_empty()
     }
 }
 
@@ -120,9 +119,9 @@ impl Lines {
     fn prune(&mut self, horizon: u64, xids: &Xids) {
         // Replay in heap order even when writers acquired xids out of order.
         let n = self.pending.iter().position(|c| c.xid >= horizon).unwrap_or(self.pending.len());
-        let mut last = None;
+        let mut known = 0..0;
         for c in self.pending.drain(..n) {
-            if !c.committed(xids, &mut last) {
+            if !c.committed(xids, &mut known) {
                 continue;
             }
             let old = &mut self.state[c.old as usize];
@@ -580,7 +579,7 @@ impl Record {
         let pages: Vec<(usize, &Page)> = self.pages.iter().enumerate().filter(|(_, p)| p.table != 0).collect();
         put(&mut b, pages.len() as u64);
         let mut prev = 0;
-        let mut last = None;
+        let mut known = 0..0;
         for (i, p) in pages {
             put(&mut b, (i - prev) as u64);
             prev = i;
@@ -590,7 +589,7 @@ impl Record {
             // A clean reopen has no abort history. Keep pending offsets
             // only with positive commit evidence, still subject to the horizon.
             let state = p.lines.iter().flat_map(|l| l.state.iter().enumerate()).filter(|(_, s)| **s != 0);
-            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids, &mut last)).collect();
+            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids, &mut known)).collect();
             for v in [p.free, p.lps, state.clone().count() as u16, pending.len() as u16] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
