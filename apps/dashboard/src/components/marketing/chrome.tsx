@@ -166,7 +166,7 @@ export function MarketingHeader() {
         onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && close()}
         className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ${surface}`}
       >
-        <div className={`${WRAP} flex h-16 items-center`}>
+        <div data-titlebar="page" className={`${WRAP} flex h-16 items-center`}>
           <Link href="/" aria-label="roll home" className={`-ml-1 shrink-0 rounded-md p-1 ${FOCUS}`} onPointerEnter={leave}>
             <RollLogo state={state} size={20} />
           </Link>

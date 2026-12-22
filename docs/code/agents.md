@@ -2684,15 +2684,31 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   is one of it, opened from the dashboard header's agents control (`openAgents`), `roll://`
   links, notifications, the tray and the menu ("Open agents", "Open roll"). The dock icon shows
   the main window. Closing the Agents window only closes it; the agents keep running. Closing
-  the main window keeps roll in the tray. On macOS the Agents window has no title bar (inset
-  traffic lights at 16,16), so the canvas draws its own 48 px bar. The page pads it and makes it
-  a drag region when `rollDesktop.window` is `"agents"`. Each window remembers its own bounds. In
+  the main window keeps roll in the tray. On macOS neither window has a title bar: the pages are
+  it (see "The frame"). Each window remembers its own bounds. In
   both windows a trackpad pinch reaches the page as ctrl+wheel, so the canvas zooms itself and
   the page doesn't. Both renderers are sandboxed and context-isolated, with no Node and no
   webviews. Only the app's origin (plus `extraOrigins`, for a sign-in provider) loads in them.
-  Other web links open in the system browser, new windows are never opened by a page, and every
+  Other web links open in the system browser, a page never opens a window itself, and every
   web permission is denied except notifications, clipboard writes and fullscreen for the app's
-  own top frame.
+  own top frame. A right click shows the system's menu (editing, spelling, a link's address)
+  where the page has none of its own.
+- **The frame.** The page's first script marks the document (`html[data-desktop]`, `data-window`;
+  `DESKTOP_MARK` in `lib/desktop-frame.ts`), and `globals.css`, "The desktop app's windows", does the
+  rest, so it's native from the first paint. Bars marked `data-titlebar` move the window and leave
+  room for the traffic lights (`env(titlebar-area-x)`: right at any zoom, none in full screen).
+  Beside the lights are the sidebar's toggle (⌘B), Back and Forward (`window-controls.tsx`). The
+  main window's sidebar is macOS's own translucent material under the base colour, and the
+  dashboard's page scrolls inside its panel, never the window. What opens over a bar must be
+  `no-drag`, or a click on it moves the window: dialogs, menus and `pop` already are. On Windows
+  and Linux the windows keep the system's title bar, with the same controls in the page.
+- **Trips.** Signing in with GitHub or a company's provider, installing the GitHub App and
+  connecting Linear or Slack leave roll and come back, and roll ties each to a cookie of the
+  browser that started it, so they can't finish in the system browser. A page leaving for one
+  (`isTrip` in `policy.ts`: a `state`, and a `redirect_uri` on roll's own origins or GitHub's App
+  install) opens in a window over the one it left: the app's session, no bridge, its title always
+  the site's host. Back at roll it closes, and the window it left goes where the trip came back to.
+- **Offline.** When roll can't be reached the window says so and loads the page once roll answers.
 - **This machine.** It ships the `roll` CLI (`<resources>/bin/roll`; in development
   `target/release/roll` or `ROLL_BIN`) and supervises `roll agent up`, which takes the API and
   token from `agent.json`. If the daemon exits, the app restarts it after 1 s, doubling up to
@@ -2704,7 +2720,8 @@ web app: the backend stays the Rust daemon, and the UI stays the dashboard. It d
   `~/.config/roll/agent.json`), the app runs `roll agent login --json --api <api>`. It reads the
   `verification_uri` (`/dashboard/agents/connect?code=…`) from the output and opens it in the
   main window, where the user is already signed in, so approving is one click. When the CLI exits
-  with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`).
+  with the token saved, the daemon starts. The API is `api` in settings (`ROLL_DESKTOP_API`). For development, `ROLL_DESKTOP_DATA=<dir>` is
+  a profile of its own (settings, session, logs), which never takes over `roll://` links.
   Unset, it is api.roll.sh for roll.sh and the web origin anywhere else. If `agent.json`
   disappears (`roll agent logout`, a revoked machine), the app stops retrying and offers
   "Connect this machine…" again. "Pause agents" stops the daemon and stays paused across

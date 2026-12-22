@@ -2674,7 +2674,7 @@ login tests drive a fake `roll` process (`apps/desktop/test/fake-roll.mjs`).
 
 | Behaviour | Tests |
 | --- | --- |
-| navigation: the app's origin (and configured extras) stay in the window; other http(s) and mailto go to the system browser; new windows never open; file/javascript/data/custom schemes and credentialed URLs are dropped | `src/main/policy.test.ts` (`navigation policy`) |
+| navigation: the app's origin (and configured extras) stay in the window; other http(s) and mailto go to the system browser; new windows never open; a trip that comes back to roll (a provider's sign-in, the GitHub App's install) stays in the app and ends back at roll, someone else's sign-in doesn't; file/javascript/data/custom schemes and credentialed URLs are dropped | `src/main/policy.test.ts` (`navigation policy`) |
 | permissions: only notifications, sanitized clipboard writes and fullscreen, only for the app's top frame | `src/main/policy.test.ts` (`permissions`) |
 | deep links: `roll://agents`, `…/thread/<id>`, `…/new`, `…/connect?code=`; everything else (other hosts, extra segments, encoded traversal, bad codes, credentials, overlong) refused; dashboard paths; links in a second instance's argv | `src/main/policy.test.ts` (`deep links`) |
 | two windows: agents, thread and new links go to the Agents window, connect links to the main window; the Agents window opens on `/dashboard/agents`, `/dashboard/agents/<id>`, `/dashboard/agents/settings/owner` or `/dashboard/agents/new`; an open one gets the link sent (listening page), queued (loading page) or loaded (a page that doesn't listen); `openAgents` targets from a page parsed exactly; the preload's `window` from its argument | `src/main/windows.test.ts` |
@@ -2685,6 +2685,9 @@ login tests drive a fake `roll` process (`apps/desktop/test/fake-roll.mjs`).
 | status from the page: parsed and bounded (counts, lengths, ids); each pending request notifies once and the backlog at launch doesn't; notification wording links to the thread | `src/main/status.test.ts` (`status from the page`) |
 | tray and menus: every machine state (connected from the daemon's log or the page, connecting, reconnecting, retrying countdown, offline, paused, signed out, signing in with code, CLI missing, managed outside), running and waiting counts, pause/resume/connect enabled only when they apply; "Open agents" and "Open roll" in the tray and app menu; app menu roles and shortcuts per platform | `src/main/status.test.ts` (`tray`, `daemon output`) |
 | first-run login: the code and approve URL from `--json` or text output, bounded line reading, `roll agent login --json --api` run to approval (agent.json written), denial reported | `src/main/status.test.ts` (`first-run login`) |
+| the right-click menu: nothing on a bare page, copy for a selection, editing and spelling in a field, a web link's address | `src/main/context-menu.test.ts` |
+| roll out of reach: the offline page links back and escapes its address; a superseded navigation isn't a failure | `src/main/offline.test.ts` |
+| the frame: the document is marked before the first paint (never in a browser), a hidden sidebar stays hidden | `apps/dashboard/src/lib/desktop.test.tsx` |
 | bridge types identical in the desktop app and the dashboard | `src/main/bridge-parity.test.ts` |
 
 ## Agents (daemon) (`crates/agent-host`)

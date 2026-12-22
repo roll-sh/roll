@@ -8,6 +8,8 @@
 export interface Origins {
   app: string;
   extra: readonly string[];
+  /** The API's origin: where a provider sends the browser back to (never shown in the two windows). */
+  api: string;
 }
 
 /** `scheme://host[:port]` of an http(s) URL, or null. */
@@ -40,16 +42,40 @@ export function externalUrl(raw: string): string | null {
   }
 }
 
-export type NavigationDecision = { action: "allow" } | { action: "main"; url: string } | { action: "external"; url: string } | { action: "deny" };
+/** roll's GitHub App being installed or changed: GitHub comes back with the `state` it was given. */
+const APP_INSTALL = /^\/apps\/[^/]+\/installations\//;
 
 /**
- * For `will-navigate`, `will-redirect` and `setWindowOpenHandler`. New windows are never opened:
+ * True for a trip: a page elsewhere that sends the browser back to roll when it's done (signing in
+ * with GitHub or a company's provider, installing the GitHub App, connecting Linear or Slack).
+ * roll ties each to a cookie of the browser that started it, so it can't finish in the system
+ * browser: it needs this app's session.
+ */
+export function isTrip(origins: Origins, target: string): boolean {
+  if (!httpOrigin(target)) return false;
+  const url = new URL(target);
+  if (!url.searchParams.get("state")) return false;
+  const back = httpOrigin(url.searchParams.get("redirect_uri") ?? "");
+  return back !== null ? back === origins.app || back === origins.api : APP_INSTALL.test(url.pathname);
+}
+
+export type NavigationDecision =
+  | { action: "allow" }
+  | { action: "main"; url: string }
+  | { action: "trip"; url: string }
+  | { action: "external"; url: string }
+  | { action: "deny" };
+
+/**
+ * For `will-navigate`, `will-redirect` and `setWindowOpenHandler`. A page never opens windows:
  * one of the app's own pages asked for in a new window (a change's link in the Agents window)
- * shows in the main window, anything else goes to the system browser.
+ * shows in the main window, a trip gets a window of its own (trip.ts), and anything else goes to
+ * the system browser.
  */
 export function decideNavigation(origins: Origins, target: string, newWindow: boolean): NavigationDecision {
   if (!newWindow && isInApp(origins, target)) return { action: "allow" };
   if (newWindow && httpOrigin(target) === origins.app) return { action: "main", url: new URL(target).href };
+  if (!newWindow && isTrip(origins, target)) return { action: "trip", url: new URL(target).href };
   const url = externalUrl(target);
   return url ? { action: "external", url } : { action: "deny" };
 }
@@ -63,4 +89,11 @@ const GRANTED = new Set(["notifications", "clipboard-sanitized-write", "fullscre
 
 export function permissionAllowed(origins: Origins, permission: string, requestingUrl: string, isMainFrame: boolean): boolean {
   return isMainFrame && GRANTED.has(permission) && httpOrigin(requestingUrl) === origins.app;
+}
+
+/** What a trip's window does with a navigation: back at roll ends it, the web goes on, the rest stops. */
+export function decideTrip(origins: Origins, target: string): "back" | "allow" | "deny" {
+  const origin = httpOrigin(target);
+  if (origin === null) return "deny";
+  return origin === origins.app ? "back" : "allow";
 }

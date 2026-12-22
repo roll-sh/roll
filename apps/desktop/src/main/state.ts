@@ -25,7 +25,8 @@ export interface AppState extends WindowState {
   paused: boolean;
 }
 
-export const MIN_SIZE = { width: 720, height: 480 };
+/** Wide enough for the dashboard's sidebar (768 px), which holds the window's controls. */
+export const MIN_SIZE = { width: 800, height: 520 };
 export const DEFAULT_SIZE = { width: 1280, height: 820 };
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);

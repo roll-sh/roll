@@ -130,23 +130,27 @@ export function AppShell({
     <InShell.Provider value={true}>
     <LucideProvider strokeWidth={1.5}>
       <PanelLinks.Provider value={true}>
-      <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
+      <div data-agents data-shell className={`flex w-full desktop:h-svh desktop:overflow-hidden ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
         {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
           Skip to content
         </a>
-        <aside className="sticky top-0 hidden h-svh w-56 shrink-0 md:block">{sidebar}</aside>
+        <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-56 shrink-0 md:block">
+          {sidebar}
+        </aside>
 
-        <div className={`flex min-w-0 flex-1 flex-col md:py-2 md:pr-2 ${bleed ? "h-svh" : ""}`}>
+        <div className={`flex min-w-0 flex-1 flex-col md:py-2 md:pr-2 desktop:h-svh sidebar-hidden:pl-2 ${bleed ? "h-svh" : ""}`}>
           <div
             ref={content}
+            // In the desktop app the page scrolls in its panel: the window's frame never moves.
+            data-scroll-restoration-id="page"
             className={`relative flex min-w-0 flex-1 flex-col bg-canvas md:rounded-xl md:border md:border-line-2 md:inset-shadow-highlight ${
-              bleed ? "overflow-hidden" : ""
+              bleed ? "overflow-hidden" : "desktop:overflow-y-auto"
             }`}
           >
             <AgentsControl pill={false} />
             {!ownHeader && (
-              <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
+              <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
                 {/* The bar's contents sit on the page's own column (the same width and gutters as
                     `main` below), so the crumb starts where the content starts and the buttons end
                     where it ends; a page that bleeds has the whole bar. */}
