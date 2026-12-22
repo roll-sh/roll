@@ -273,6 +273,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
             <Start
               providers={unreachable ? "unreachable" : providers}
               onRetry={readProviders}
+              onToken={() => window.location.assign(to)}
               busy={busy}
               defaultEmail={invited && invited !== "invalid" ? invited.email : ""}
               onOauth={oauth}
@@ -392,13 +393,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           </AnimatedHeight>
         </div>
 
-        <div className="mt-3 flex items-center justify-between gap-4 rounded-2xl border border-line-2 bg-panel py-2.5 pr-2.5 pl-5 text-[12px] text-subtle">
-          roll is invite-only for now.
-          {/* Signed in by token: on to where they were going, as a person's sign-in goes. */}
-          <TokenButton label="Use an admin token" onSignedIn={() => window.location.assign(to)} />
-        </div>
-        <p className="mt-4 px-5 text-center text-[12px] leading-relaxed text-subtle">
-          By signing in you agree to the{" "}
+        <p className="mx-auto mt-4 w-fit rounded-2xl bg-bg px-3 py-1 text-center text-[12px] leading-relaxed text-balance text-subtle">
+          roll is invite-only for now. By signing in you agree to the{" "}
           <Link href="/legal/terms" className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg">
             terms
           </Link>
@@ -466,9 +462,12 @@ function Start({
   onEmail,
   onPasskey,
   onRetry,
+  onToken,
 }: {
   providers: Providers | "unreachable" | null;
   onRetry: () => void;
+  /** Signed in by token: on to where they were going, as a person's sign-in goes. */
+  onToken: () => void;
   busy: boolean;
   defaultEmail: string;
   onOauth: (p: Provider) => void;
@@ -499,7 +498,14 @@ function Start({
   const social = providers.github || providers.google || withPasskey;
   // The email box serves a code, a company's SSO, or both.
   const byEmail = providers.email || Boolean(providers.sso);
-  if (!social && !byEmail) return <p className="text-[12.5px] leading-relaxed text-muted">Sign-in isn't set up on this roll yet. An admin can still use their token below.</p>;
+  // A new install, where the token its operator started it with is the only way in.
+  if (!social && !byEmail)
+    return (
+      <div className="space-y-3">
+        <p className="text-[12.5px] leading-relaxed text-muted">Sign-in isn&apos;t set up on this roll yet. Until it is, whoever runs it signs in with its token.</p>
+        <TokenButton label="Use the token" onSignedIn={onToken} />
+      </div>
+    );
   return (
     <div className="space-y-2.5">
       {providers.google && (
