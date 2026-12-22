@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Heap model memory and matched connections (cand/a367-22, 2026-12-22)
+
+- Fresh matched SCRAM connect 100 took 4.44 s vs PostgreSQL 18.6's 7.25 s (1.63×).
+- Kept the default idle policy. Closing the whole database after 1 s saved 74 MiB while idle
+  but cost 0.73 CPU s in the gap, 45% more instructions and 7.9% more time on the next TPC-H pass.
+- VACUUM and restore pack consecutive 17-byte keys (including hidden rowids) into a range.
+  KeyMap checks the endpoints of strictly ascending keys. It keeps every TID and presence bit.
+  A gap on append restores ordinary keys. A caller borrowing key slices materializes the range
+  once. A scan looking for displaced rows compares ascending row numbers and copies only the
+  keys it needs. This kept the model at 29.7 MiB through all 22 queries, down from 41.4 MiB.
+- Plain dist after the repeated pass used 157.59 → 150.05 MiB. Repeat instructions fell 1.0%
+  and cycles 2.4%. Wall rose 1.9% once and fell 8.0% with three repetitions per query.
+  No general latency claim. No eviction timer, budget change or on-disk change.
+- Still open past the model limit, TRUNCATE rollback and VACUUM of a failed load's empty tail.
+
 ## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
 
 The scoreboard sets initdb host authentication to SCRAM and verifies SYSTEM_USER
