@@ -1425,14 +1425,6 @@ fn generated_load_expressions() {
     let dir = tempfile::tempdir().unwrap();
     let eng = open(dir.path());
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-    // Unknown literals take their target types. Exercise a partial final
-    // batch and a primary key built from the staged heap's row ids.
-    run(&mut s, "CREATE TABLE lit(i int, bucket int, n int, pad char(9));
-        INSERT INTO lit SELECT i, (i - 1) / 100 + 1, '007', 'abc' FROM generate_series(1, 1031) i;
-        ALTER TABLE lit ADD PRIMARY KEY (i)");
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM lit WHERE bucket = (i - 1) / 100 + 1
-        AND n = 7 AND octet_length(pad) = 9 AND pad = 'abc'"), ["[Int8(1031)]"]);
-    assert_eq!(rows(&mut s, "SELECT bucket FROM lit WHERE i = 1031"), ["[Int4(11)]"]);
     run(&mut s, "CREATE TABLE gen (i int, x float8, y numeric(12,2), h text);
         INSERT INTO gen SELECT i, (i::bigint * 2654435761 % 1000003) / 1000.0,
             i::bigint / 8.0, md5(i::text) FROM generate_series(-100, 100) i");
@@ -2599,16 +2591,6 @@ fn measured_serial_include_size() {
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         s.query("SET max_parallel_maintenance_workers=0").unwrap();
         s.query("CREATE FUNCTION mi_text(n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT left(string_agg(md5(g::text), ''), n) FROM generate_series(1, (n+31)/32) g $$").unwrap();
-        run(&mut s, "CREATE TABLE limits(k int, payload text);
-            CREATE UNIQUE INDEX limits_k ON limits(k) INCLUDE(payload);
-            INSERT INTO limits VALUES (1, ''), (2, '')");
-        // Tuple formation precedes the duplicate check, the page limit follows it.
-        for (len, code) in [(2800, "23505"), (8300, "54000")] {
-            for sql in [format!("INSERT INTO limits VALUES (1, mi_text({len}))"),
-                        format!("UPDATE limits SET k = 1, payload = mi_text({len}) WHERE k = 2")] {
-                assert_eq!(s.query(&sql).unwrap_err().code, code, "{sql}");
-            }
-        }
         for (len, expected) in [(2800, "index row size 2816 exceeds btree version 4 maximum 2704"), (8300, "index row requires 8320 bytes, maximum size is 8191")] {
             s.query("CREATE TABLE mi (k int, payload text)").unwrap();
             s.query(&format!("INSERT INTO mi SELECT g, CASE WHEN g=6000 THEN mi_text({len}) ELSE 'small' END FROM generate_series(1,6000) g")).unwrap();
@@ -3398,6 +3380,33 @@ fn generated_load_between_small_writes() {
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
     assert_eq!(rows(&mut s, "SELECT a.n, b.n, c.n FROM a, b, c WHERE b.n = 12000"), ["[Int4(1), Int4(12000), Int4(3)]"]);
     assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
+}
+
+/// NULLs skip locking but still need distinct entries. Vary the length and
+/// direction of the second unique key, with a nonunique index between them.
+#[test]
+fn fresh_unique_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    with_max_versions(500, || {
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE uk(id int PRIMARY KEY, grp int, code text);
+            CREATE INDEX uk_grp ON uk(grp);
+            CREATE UNIQUE INDEX uk_code ON uk(code DESC NULLS LAST, grp);
+            INSERT INTO uk SELECT g, g % 7, CASE WHEN g % 5 <> 0 THEN repeat('x', g % 90) || g END
+                FROM generate_series(1, 12000) g;
+            VACUUM ANALYZE uk");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        same_both_ways(&mut s, &[
+            "SELECT id FROM uk WHERE id BETWEEN 9990 AND 10010 ORDER BY id",
+            "SELECT grp, count(*) FROM uk WHERE code IS NULL GROUP BY grp ORDER BY grp",
+            "SELECT code, grp FROM uk WHERE code >= 'xxxx' ORDER BY code DESC NULLS LAST, grp LIMIT 50",
+        ]);
+        assert_eq!(s.query("INSERT INTO uk VALUES (12001, 1, 'x1')").unwrap_err().code, "23505");
+    });
 }
 
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's

@@ -795,9 +795,8 @@ pub struct Entering<'a> {
     pub row: Option<&'a Arc<Vec<Value>>>,
     /// The row's storage key (its heap tuple, named by a wait's CONTEXT).
     pub key: Option<&'a [u8]>,
-    /// A multi-insert COPY's keys of an index that was empty when it started
-    /// (`FreshUnique`): what the check reads instead of the index.
-    pub fresh: Option<&'a FreshUnique>,
+    /// A load's checks of an initially empty index, with this row's lock key.
+    pub fresh: Option<(&'a FreshUnique, &'a [u8])>,
 }
 
 /// The lock of a unique key (`locks::UNIQUE_KEY`): per key value, or the whole index under a
@@ -810,9 +809,14 @@ fn unique_lock_key(t: &Table, bix: &BoundIndex, vals: &[Value], nondet: bool) ->
     }
     // (The tag, then the key's prefix made in place: one allocation.)
     let mut lock_key = Vec::with_capacity(48);
-    lock_key.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, crate::txn::locks::UNIQUE_KEY]);
-    super::scan::index_value_prefix_into(&mut lock_key, t, &bix.index, vals, &bix.colls);
+    encode_unique_key(&mut lock_key, t, bix, vals);
     lock_key
+}
+
+fn encode_unique_key(out: &mut Vec<u8>, t: &Table, bix: &BoundIndex, vals: &[Value]) {
+    out.clear();
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, crate::txn::locks::UNIQUE_KEY]);
+    super::scan::index_value_prefix_into(out, t, &bix.index, vals, &bix.colls);
 }
 
 /// The nondeterministic collations of an index's keys whose entries aren't keyed under
@@ -851,16 +855,22 @@ fn find_conflict(
         return Ok(None);
     }
     let nondet = unkeyed_nondet(t, bix, ctx);
-    let lock_key = unique_lock_key(t, bix, vals, !nondet.is_empty());
+    let owned;
+    let (fresh, lock_key) = match entering.and_then(|e| e.fresh) {
+        Some((f, key)) => (Some(f), key),
+        None => {
+            owned = unique_lock_key(t, bix, vals, !nondet.is_empty());
+            (None, owned.as_slice())
+        }
+    };
     let exprs = form_existing && index_has_exprs(bix);
     let what = || format!("unique key in \"{}\"", t.name);
-    let fresh = entering.and_then(|e| e.fresh).filter(|f| f.covers(bix));
     let report = fresh.is_some_and(|f| f.exact);
     loop {
         ctx.check()?;
         let mut taken = match entering {
             Some(e) => ctx.txn.borrow_mut().lock_unique_key_as(
-                &lock_key,
+                lock_key,
                 e.token,
                 e.row.cloned(),
                 WaitPolicy::SkipLocked,
@@ -871,7 +881,7 @@ fn find_conflict(
             None => Taken::No,
         };
         if taken == Taken::No {
-            let holder = ctx.txn.borrow().unique_key_holder(&lock_key);
+            let holder = ctx.txn.borrow().unique_key_holder(lock_key);
             if let Some(kh) = holder {
                 if exprs && let Some(r) = &kh.row {
                     index_values(bix, r, ctx)?;
@@ -886,7 +896,7 @@ fn find_conflict(
             if let Some(e) = entering {
                 // Free, but others are queued for it: wait in line.
                 taken = ctx.txn.borrow_mut().lock_unique_key_as(
-                    &lock_key,
+                    lock_key,
                     e.token,
                     e.row.cloned(),
                     WaitPolicy::Block,
@@ -910,16 +920,16 @@ fn find_conflict(
                 }
             } else {
                 if !f.others_ended(ctx) {
-                    return Ok(f.enter(&lock_key).then(Vec::new));
+                    return Ok(f.enter(lock_key).then(Vec::new));
                 }
-                if f.holds(&lock_key) {
+                if f.holds(lock_key) {
                     return Ok(Some(Vec::new()));
                 }
             }
         }
         let Some(dkey) = committed_conflict(t, bix, vals, own, &nondet, ctx)? else {
             if let Some(f) = fresh.filter(|f| !f.exact) {
-                f.add(&lock_key);
+                f.add(lock_key);
             }
             return Ok(None);
         };
@@ -1533,7 +1543,7 @@ pub fn put_index_entries(
         .iter()
         .map(|bix| if bix.index.id == 0 { Ok(None) } else { index_values(bix, row, ctx) })
         .collect::<Result<Vec<_>>>()?;
-    put_index_entries_with(t, indexes, &vals, dkey, false, ctx)
+    put_index_entries_with(t, indexes, &vals, dkey, false, None, ctx)
 }
 
 /// Write a row's index entries from its index values (one per index). `fresh`: the row's
@@ -1544,9 +1554,10 @@ fn put_index_entries_with(
     vals: &[Option<Vec<Value>>],
     dkey: &[u8],
     fresh: bool,
+    mut prepared: Option<&mut FreshUnique>,
     ctx: &ExecCtx,
 ) -> Result<()> {
-    for (bix, vals) in indexes.iter().zip(vals) {
+    for (i, (bix, vals)) in indexes.iter().zip(vals).enumerate() {
         if bix.index.id == 0 {
             continue;
         }
@@ -1557,6 +1568,16 @@ fn put_index_entries_with(
             let tracked = ctx.txn.borrow().serializable_tracked();
             let stored = super::scan::stores_entries(bix);
             if !stored && !tracked {
+                continue;
+            }
+            if fresh && !tracked
+                && let Some(key) = prepared.as_deref_mut().and_then(|f| f.prefixes[i].as_mut())
+            {
+                // After the lock tag comes the entry prefix. Finish it with
+                // the row id, then let the sink copy both slices directly.
+                key.extend_from_slice(&dkey[8..]);
+                debug_assert_eq!(key[8..], index_entry_key(t, &bix.index, vals, dkey, &bix.colls));
+                ctx.txn.borrow_mut().put_fresh_parts(&key[8..], dkey, &[])?;
                 continue;
             }
             let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
@@ -3289,16 +3310,17 @@ pub fn update_row_rls(
         false => None,
     };
     // Indexes whose key changed: an entry's size as it is formed, a unique or exclusion
-    // index's check, then the btree page limit (ExecInsertIndexTuples, index by index).
+    // index's check, then a btree entry's size again (ExecInsertIndexTuples, index by index).
     for (i, bix) in rules.indexes.iter().enumerate() {
         if !changed[i] {
             continue;
         }
         let nv = index_values(bix, &new, ctx)?;
         new_vals[i] = Some(nv.clone());
-        let oversized = super::rowsize::on_form(t, bix, nv.as_deref(), &new, ctx).inspect_err(|_| {
+        if let Err(e) = super::rowsize::on_form(t, bix, nv.as_deref(), &new, ctx) {
             dead();
-        })?;
+            return Err(e);
+        }
         'unique: {
             if !checks_rows(bix) {
                 break 'unique;
@@ -3327,10 +3349,8 @@ pub fn update_row_rls(
                 return Err(index_violation(t, bix, nv, other.as_deref(), ctx));
             }
         }
-        if let Some(size) = oversized {
-            let tid = dead().unwrap_or_else(|| row_tid(t, &new_key, ctx));
-            return Err(super::rowsize::btree_error(t, bix, size, tid, ctx));
-        }
+        let tid = || dead().unwrap_or_else(|| row_tid(t, &new_key, ctx));
+        super::rowsize::on_insert(t, bix, nv.as_deref(), &new, tid, ctx)?;
     }
     let upd = super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, ctx)?;
     let tid = upd.tid;
@@ -3753,7 +3773,7 @@ pub fn insert_prepared(
 
 /// A row's index values, one per index, with what its unique checks did.
 struct CheckedEntries {
-    vals: smallvec::SmallVec<[Option<Vec<Value>>; 1]>,
+    vals: Vec<Option<Vec<Value>>>,
     /// A speculative insertion's arbiter found a (possible) conflict.
     conflict: bool,
     /// Unique key locks this attempt took, and every one its arbiter entries hold.
@@ -3774,12 +3794,12 @@ fn index_entries_checked(
     p: &Prepared,
     spec: Option<(u32, &dyn Fn(&BoundIndex) -> bool)>,
     shared: Option<&Arc<Vec<Value>>>,
-    fresh: Option<&FreshUnique>,
+    mut fresh: Option<&mut FreshUnique>,
     ctx: &ExecCtx,
 ) -> Result<CheckedEntries> {
     let t = &rules.table;
     let mut out = CheckedEntries {
-        vals: smallvec::SmallVec::with_capacity(rules.indexes.len()),
+        vals: Vec::with_capacity(rules.indexes.len()),
         conflict: false,
         taken: Vec::new(),
         entered: Vec::new(),
@@ -3790,16 +3810,15 @@ fn index_entries_checked(
     // unique violation.)
     let dead = |out: &CheckedEntries| {
         if t.has_rowid() {
-            super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx).ok().flatten()
-        } else {
-            None
+            let _ = super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx);
         }
     };
     for bix in &rules.indexes {
         let vals = index_values(bix, &p.row, ctx)?;
-        let oversized = super::rowsize::on_form(t, bix, vals.as_deref(), &p.row, ctx).inspect_err(|_| {
+        if let Err(e) = super::rowsize::on_form(t, bix, vals.as_deref(), &p.row, ctx) {
             dead(&out);
-        })?;
+            return Err(e);
+        }
         if let Some(v) = &vals
             && checks_rows(bix)
         {
@@ -3836,6 +3855,9 @@ fn index_entries_checked(
                 _ => {
                     check_without_overlaps(t, bix, v)?;
                     if !defer_recheck(t, bix, v, &p.dkey, None, ctx)? {
+                        // Prepare even a NULL-distinct key. It needs an entry
+                        // although find_conflict will skip taking its lock.
+                        let fresh = fresh.as_deref_mut().and_then(|f| f.prepare(out.vals.len(), t, bix, v));
                         let entering = Entering { key: Some(p.dkey.as_slice()), token: None, row: shared, fresh };
                         if let Some((_, other)) =
                             index_conflict(t, bix, v, None, Some(&entering), Dirty::Wait, false, ctx)?
@@ -3846,7 +3868,16 @@ fn index_entries_checked(
                             // The heap tuple went in before its index entries found the
                             // clash (ExecInsertIndexTuples): it stays, dead, where it was
                             // put, with the entries made so far.
-                            dead(&out);
+                            if t.has_rowid() {
+                                let _ = super::sizing::inserted_with(
+                                    t,
+                                    &rules.indexes,
+                                    &p.dkey,
+                                    &p.row,
+                                    Some(&out.vals),
+                                    ctx,
+                                );
+                            }
                             // heap_insert counted it (pgstat_count_heap_insert); the abort
                             // makes it a dead tuple.
                             super::pgstat::count_failed_insert(ctx, t);
@@ -3857,10 +3888,14 @@ fn index_entries_checked(
             }
         }
         // (The dead tuple's TID is the error's.)
-        if let Some(size) = oversized {
-            let tid = dead(&out).unwrap_or_else(|| row_tid(t, &p.dkey, ctx));
-            return Err(super::rowsize::btree_error(t, bix, size, tid, ctx));
-        }
+        let tid = || {
+            let placed = t.has_rowid().then(|| super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx));
+            match placed {
+                Some(Ok(Some(tid))) => tid,
+                _ => row_tid(t, &p.dkey, ctx),
+            }
+        };
+        super::rowsize::on_insert(t, bix, vals.as_deref(), &p.row, tid, ctx)?;
         out.vals.push(vals);
     }
     Ok(out)
@@ -3881,8 +3916,9 @@ pub static CTAS_STORED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub static SELECT_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct FreshUnique {
-    /// The indexes it answers for (oids).
-    indexes: Vec<u32>,
+    /// The current row's lock keys in TableRules index order. None for
+    /// indexes whose checks this load cannot answer.
+    prefixes: Vec<Option<Vec<u8>>>,
     /// `Xids::completions` when they were found empty.
     completions: u64,
     /// The transaction held no unique key's lock as it started: the keys this statement
@@ -3907,11 +3943,11 @@ impl FreshUnique {
     /// those of them holding no entry now (None if none).
     fn start(rules: &TableRules, ctx: &ExecCtx) -> Result<Option<FreshUnique>> {
         let t = &rules.table;
-        let checked: Vec<&BoundIndex> = rules.indexes.iter().filter(|b| checks_rows(b)).collect();
+        let checked: Vec<_> = rules.indexes.iter().enumerate().filter(|(_, b)| checks_rows(b)).collect();
         if checked.is_empty()
             || !t.has_rowid()
             || ctx.txn.borrow().serializable_tracked()
-            || !checked.iter().all(|b| {
+            || !checked.iter().all(|(_, b)| {
                 b.index.unique
                     && b.index.id != 0
                     && b.index.method == "btree"
@@ -3924,19 +3960,22 @@ impl FreshUnique {
         }
         // (The count before the reads: a transaction storing rows meanwhile ends after.)
         let completions = ctx.sess.db.xids().completions();
-        let mut indexes = Vec::new();
-        for b in checked {
+        let mut prefixes = vec![None; rules.indexes.len()];
+        for (i, b) in checked {
             let start = index_prefix(t.oid, b.index.id);
             if ctx.txn.borrow().scan_latest(&start, &prefix_end(&start)).next().transpose()?.is_none() {
-                indexes.push(b.index.oid);
+                prefixes[i] = Some(Vec::with_capacity(48));
             }
         }
         let exact = ctx.txn.borrow().unique_keys_taken() == 0;
-        Ok((!indexes.is_empty()).then(|| FreshUnique { indexes, completions, exact, keys: Default::default() }))
+        Ok(prefixes.iter().any(Option::is_some).then(|| FreshUnique { prefixes, completions, exact, keys: Default::default() }))
     }
 
-    fn covers(&self, bix: &BoundIndex) -> bool {
-        self.indexes.contains(&bix.index.oid)
+    /// All covered indexes have their own storage keys, including under
+    /// nondeterministic collations. Their locks always use the full prefix.
+    fn prepare(&mut self, i: usize, t: &Table, bix: &BoundIndex, vals: &[Value]) -> Option<(&Self, &[u8])> {
+        encode_unique_key(self.prefixes[i].as_mut()?, t, bix, vals);
+        Some((self, self.prefixes[i].as_deref()?))
     }
 
     /// Whether a transaction has ended since the indexes were found empty.
@@ -4019,7 +4058,7 @@ fn store_inserted(
         super::toast::put_row(t, dkey.clone(), &row, xid, tid, &mut ctx.txn.borrow_mut())?;
     }
     crate::repl::log::insert(t, &row, ctx)?;
-    put_index_entries_with(t, &rules.indexes, &vals.vals, &dkey, fresh, ctx)?;
+    put_index_entries_with(t, &rules.indexes, &vals.vals, &dkey, fresh, None, ctx)?;
     if trigger::wants_after(&rules.triggers, tt::INSERT, ctx) {
         after.push(AfterRow {
             event: tt::INSERT,
@@ -4492,17 +4531,14 @@ impl StoredInsert {
         ids.clear();
         db.nextval_by_one_n(t.oid, n, || crate::session::ddl::rowid_sequence(t), ids)?;
         let prefix = index_prefix(t.oid, 0);
-        // Every key is an eight-byte heap prefix and a tagged int8 row id.
-        // Keep them at a fixed stride rather than recording each end.
-        const KEY_LEN: usize = 8 + 9;
+        let mut ends = Vec::with_capacity(n);
         keys.clear();
-        keys.reserve(n * KEY_LEN);
         for &id in ids.iter() {
             keys.extend_from_slice(&prefix);
-            crate::storage::keys::put_int_key(keys, id);
+            encode_value(keys, &Value::Int8(id), false);
+            ends.push(keys.len());
         }
-        debug_assert_eq!(keys.len(), n * KEY_LEN);
-        let key = |i: usize| &keys[i * KEY_LEN..][..KEY_LEN];
+        let key = |i: usize| &keys[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
         let value = |i: usize| &data[if i == 0 { 0 } else { rows[i - 1].0 as usize }..rows[i].0 as usize];
         let runs: Vec<(&[u8], usize)> = (0..n).map(|i| (key(i), rows[i].1 as usize)).collect();
         // (Each row's TID, None: stored without one.)
@@ -4757,7 +4793,7 @@ impl InsertNode {
             None
         };
         let plain = simple && (deferrable || multi && rules.triggers.is_empty())
-            && rules.indexes.iter().all(|b| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b)));
+            && rules.indexes.iter().enumerate().all(|(i, b)| !checks_rows(b) || fresh.as_ref().is_some_and(|f| f.prefixes[i].is_some()));
         // COPY holds its rows until their multi-insert batch has TIDs.
         // INSERT … SELECT stores each row with its TID as it goes.
         let bulk = (multi || select) && deferrable && plain && rules.table.has_rowid() && !ctx.txn.borrow().sink_open();
@@ -5113,7 +5149,7 @@ impl InsertNode {
     /// `plain_row` of this insert's row.
     fn insert_plain(&mut self, src: Row, ctx: &ExecCtx) -> Result<Option<(Row, Vec<u8>, Option<Row>)>> {
         let open = self.sink == Some(false) && self.plan.copy.is_none() && ctx.processed.get() >= self.sink_after;
-        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_ref(), src, open.then_some(&mut self.sink), ctx)
+        Self::plain_row(&self.plan, &self.plain_counts, self.fresh.as_mut(), src, open.then_some(&mut self.sink), ctx)
     }
 
     /// A plain COPY's stored row (`CopyRow::Stored`): whether the COPY's `StoredInsert` took
@@ -5196,7 +5232,7 @@ impl InsertNode {
     fn plain_row(
         plan: &InsertPlan,
         plain_counts: &std::cell::Cell<i64>,
-        fresh: Option<&FreshUnique>,
+        mut prepared: Option<&mut FreshUnique>,
         src: Row,
         open: Option<&mut Option<bool>>,
         ctx: &ExecCtx,
@@ -5220,7 +5256,7 @@ impl InsertNode {
         let dkey = data_key(t, &row, rowid);
         let p = Prepared { row, dkey };
         ssi_insert(t, &rules.indexes, &p.dkey, &p.row, ctx)?;
-        let vals = index_entries_checked(rules, &p, None, None, fresh, ctx)?;
+        let vals = index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?;
         let Prepared { row, dkey } = p;
         let tid = super::sizing::inserted_with(t, &rules.indexes, &dkey, &row, Some(&vals.vals), ctx)?;
         if !t.temporary && (plan.copy.is_some() || rules.checks.is_empty()) {
@@ -5239,7 +5275,7 @@ impl InsertNode {
             super::toast::put_row(t, dkey, &row, xid, tid, &mut ctx.txn.borrow_mut())?;
         }
         crate::repl::log::insert(t, &row, ctx)?;
-        put_index_entries_with(t, &rules.indexes, &vals.vals, &kept, fresh, ctx)?;
+        put_index_entries_with(t, &rules.indexes, &vals.vals, &kept, fresh, prepared, ctx)?;
         Ok(Some((row, kept, None)))
     }
 
