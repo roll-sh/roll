@@ -29,7 +29,7 @@ if [ -z "$runtime" ] && [ "$(uname -sm)" = "Linux x86_64" ] && sudo -n true 2>/d
 fi
 
 name=roll-agent-smoke-$$
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
 # Nothing listens at the API's address: the daemon keeps retrying, which is all this looks for.
 docker run -d --name "$name" --platform linux/amd64 --runtime "${runtime:-runc}" --user 1000:1000 --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /home/roll:uid=1000,gid=1000,mode=0755 -e HOME=/home/roll \
