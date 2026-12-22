@@ -56,7 +56,8 @@ start_dynamodb || echo "redis: no Docker; the cluster tests' DynamoDB runs skip 
 
 # Everything except the Docker compat suite.
 cargo test "${CRATES[@]}" --lib --bins
-cargo test -p redis-server --test http --test persist --test node --test repl --test migrate
+cargo test -p redis-server --test http --test persist --test node --test repl --test migrate --test client_limits
+cargo test -p redis-engine --test rdb_fixture
 # The control plane, and three nodes in one process (redis_control::cluster).
 cargo test -p redis-control --tests
 

@@ -22,8 +22,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use redis_engine::commands::replication::{ReplicaConf, replconf};
 
-/// Backlog kept for replicas attached with Redis' protocol (`repl-backlog-size`).
-pub const BACKLOG_SIZE: usize = 1 << 20;
+/// The most a database keeps as backlog for replicas attached with Redis' protocol, whatever its
+/// `repl-backlog-size` (that's its default): databases share the node's memory.
+const BACKLOG_MAX: usize = 10 << 20;
+
+fn backlog_size(db: &Database) -> usize {
+    let size = db.engine(0).cfg.get(b"repl-backlog-size").first().and_then(|(_, v)| v.parse().ok());
+    size.map_or(BACKLOG_MAX, |n: usize| n.min(BACKLOG_MAX))
+}
 
 /// Seconds between the PINGs a primary puts in the stream (`repl-ping-replica-period`).
 pub const PING_PERIOD_S: u64 = 10;
@@ -54,7 +60,7 @@ pub fn ensure_backlog(db: &Database) -> Arc<Backlog> {
     if let Some(b) = db.backlog.lock().clone() {
         return b;
     }
-    Backlog::attach(db, BACKLOG_SIZE)
+    Backlog::attach(db, backlog_size(db))
 }
 
 /// A primary's backlog for its first replica (`createReplicationBacklogIfNeeded`): created from
@@ -67,7 +73,7 @@ pub fn ensure_primary_backlog(db: &Database) -> Arc<Backlog> {
         *db.replid.lock() = new_replid();
         *db.replid2.lock() = None;
     }
-    let b = Backlog::attach(db, BACKLOG_SIZE);
+    let b = Backlog::attach(db, backlog_size(db));
     b.for_redis.store(true, Ordering::Relaxed);
     b
 }

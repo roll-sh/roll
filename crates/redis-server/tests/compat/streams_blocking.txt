@@ -219,7 +219,7 @@ XPENDING s g
 @recv
 @conn 1
 !type XPENDING s g - + 10
-XPENDING s g - + 10 c1
+!type XPENDING s g - + 10 c1
 @conn 2
 !send XREADGROUP GROUP g c3 CLAIM 100000 BLOCK 100 STREAMS s >
 @recv

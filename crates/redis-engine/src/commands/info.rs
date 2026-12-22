@@ -808,7 +808,10 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let replid = if r.replid.is_empty() { run_id().to_string() } else { r.replid.clone() };
         let (active, size, first, hist) = match r.backlog {
             Some((size, first, hist)) => (1, size, first, hist),
-            None => (0, 1048576, 0, 0),
+            None => {
+                let size = eng.cfg.get(b"repl-backlog-size").first().and_then(|(_, v)| v.parse().ok());
+                (0, size.unwrap_or(0), 0, 0)
+            }
         };
         let _ = write!(
             s,

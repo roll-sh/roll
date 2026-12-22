@@ -172,9 +172,8 @@ async fn redis_replication_protocol() {
     assert_eq!(ctr.cli(&["-p", "6390", "GET", "c"]), "3");
     assert_eq!(ctr.cli(&["-p", "6390", "EXISTS", "a"]), "0");
     assert_eq!(ctr.cli(&["-p", "6390", "-n", "2", "EXISTS", "b"]), "0");
-    // Lazily expired hash fields (active expiry off): reads that only hide them propagate
-    // nothing, the ones that delete them propagate HDELs (several in one MULTI/EXEC), and the
-    // last field's HDEL takes the key on the replica too.
+    // Expired hash fields: reads only hide them and propagate nothing; active expiry deletes
+    // them, as HDELs, and the last field's takes the key on the replica too.
     assert_eq!(text(&cmd(&mut r, &["DEBUG", "SET-ACTIVE-EXPIRE", "0"]).await), "OK");
     cmd(&mut r, &["HSET", "hx", "a", "1", "b", "2", "c", "3", "d", "4"]).await;
     cmd(&mut r, &["HPEXPIRE", "hx", "50", "FIELDS", "3", "a", "b", "c"]).await;
@@ -182,18 +181,15 @@ async fn redis_replication_protocol() {
     cmd(&mut r, &["HPEXPIRE", "hy", "50", "FIELDS", "1", "a"]).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     cmd(&mut r, &["HGETALL", "hx"]).await;
+    assert_eq!(cmd(&mut r, &["HGET", "hy", "a"]).await, Reply::Nil);
     cmd(&mut r, &["INCR", "hfe"]).await;
-    eventually("the HFE marker", || ctr.cli(&["-p", "6390", "GET", "hfe"]) == "1").await;
+    eventually("the expired fields' marker", || ctr.cli(&["-p", "6390", "GET", "hfe"]) == "1").await;
     // (HLEN counts the fields a replica stores, expired or not.)
     assert_eq!(ctr.cli(&["-p", "6390", "HLEN", "hx"]), "4");
-    cmd(&mut r, &["HGET", "hx", "a"]).await;
-    cmd(&mut r, &["HMGET", "hx", "b", "c", "d"]).await;
-    cmd(&mut r, &["HGET", "hy", "a"]).await;
-    cmd(&mut r, &["INCR", "hfe"]).await;
-    eventually("the HFE HDELs", || ctr.cli(&["-p", "6390", "GET", "hfe"]) == "2").await;
-    assert_eq!(ctr.cli(&["-p", "6390", "HLEN", "hx"]), "1");
-    assert_eq!(ctr.cli(&["-p", "6390", "EXISTS", "hy"]), "0");
+    assert_eq!(ctr.cli(&["-p", "6390", "HLEN", "hy"]), "1");
     cmd(&mut r, &["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).await;
+    eventually("the expired fields' HDELs", || ctr.cli(&["-p", "6390", "HLEN", "hx"]) == "1").await;
+    eventually("the last field's key to go", || ctr.cli(&["-p", "6390", "EXISTS", "hy"]) == "0").await;
     // The primary's view of it.
     let i = info(&mut r, "replication").await;
     assert_eq!(field(&i, "connected_slaves").as_deref(), Some("1"), "{i}");
@@ -220,8 +216,6 @@ async fn redis_replication_protocol() {
     eventually("writes after the resync", || ctr.cli(&["-p", "6390", "GET", "after"]) == "resume").await;
     assert_eq!(field(&info(&mut r, "stats").await, "sync_full").as_deref(), Some("1"));
     ctr.cli(&["-p", "6390", "SHUTDOWN", "NOSAVE"]);
-    // (valkey-check-rdb has no modules: keep module values out of the snapshot it checks.)
-    cmd(&mut r, &["DEL", "tsrc", "tdst"]).await;
 
     // ---- valkey-cli --rdb: a snapshot Valkey's own checker accepts ----
     let out = ctr.sh(&format!("valkey-cli -h host.docker.internal -p {rport} --rdb /tmp/roll.rdb && valkey-check-rdb /tmp/roll.rdb"));

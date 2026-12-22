@@ -6,7 +6,8 @@ networking, tenancy, persistence and replication.
 
 The reference is **Valkey 9.2**, and the goal is byte-for-byte reply compatibility with it. Every
 reply, error message, encoding name (`OBJECT ENCODING`), keyspace notification and edge case should
-match. When in doubt, ask a real Valkey (see Testing) or read its source (BSD-3-Clause).
+match. When in doubt, ask a real Valkey (see Testing) or read its source (BSD-3-Clause,
+`LICENSE-BSD-VALKEY`).
 
 ## Layout
 
