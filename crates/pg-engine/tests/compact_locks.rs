@@ -239,3 +239,80 @@ fn cancel_first_waiter_then_release_compact_holder() {
         ok(&mut owner, "SELECT 1 FROM t WHERE id = 4500 FOR UPDATE NOWAIT");
     });
 }
+
+#[test]
+fn first_tuple_waiter_follows_new_holder_until_cancel_deadlock_or_commit() {
+    use pg_engine::txn::locks::{LockMode, Tag};
+    on_thread(|| {
+        for outcome in ["cancel", "deadlock", "commit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let (mut owner, observer) = setup(&e);
+            ok(&mut owner, "BEGIN; UPDATE t SET v = 10 WHERE id = 1");
+            let (ready, grant) = std::sync::mpsc::channel();
+            let (go, pause) = std::sync::mpsc::channel();
+            let e2 = e.clone();
+            let first = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+                let mut s = e2.connect(3, "postgres", "postgres", "first").unwrap();
+                ok(&mut s, "SET deadlock_timeout = '4s'; BEGIN; UPDATE t SET v = v + 1 WHERE id = 1");
+                ready.send(()).unwrap();
+                pause.recv_timeout(Duration::from_secs(8)).unwrap();
+                if outcome == "deadlock" {
+                    ok(&mut s, "UPDATE t SET v = v + 1 WHERE id = 2");
+                }
+                ok(&mut s, "COMMIT");
+            }).unwrap();
+            let wait = |pid, holder| {
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while !observer.state.db.locks.blocking_pids(pid).contains(&holder) {
+                    assert!(std::time::Instant::now() < until, "{pid} did not block on {holder}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            wait(3, 1);
+            let e2 = e.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            let next = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+                let mut s = e2.connect(4, "postgres", "postgres", "next").unwrap();
+                ok(&mut s, "SET deadlock_timeout = '500ms'; BEGIN; UPDATE t SET v = 100 WHERE id = 2");
+                send.send(s.cancel.clone()).unwrap();
+                let result = q(&mut s, "UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v");
+                ok(&mut s, if result.is_err() { "ROLLBACK" } else { "COMMIT" });
+                result
+            }).unwrap();
+            let cancel = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait(4, 3);
+            ok(&mut owner, "ROLLBACK");
+            grant.recv_timeout(Duration::from_secs(5)).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let locks = observer.state.db.locks.snapshot();
+                if locks.iter().any(|l| l.pid == Some(4) && matches!(l.tag, Tag::Tuple { .. }) && l.granted) {
+                    assert!(locks.iter().any(|l| l.pid == Some(4) && matches!(l.tag, Tag::Transaction { .. })
+                        && !l.granted && l.mode == LockMode::Share));
+                    break;
+                }
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            wait(4, 3);
+            if outcome == "cancel" {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                pg_engine::txn::locks::interrupt(&cancel);
+                assert_eq!(next.join().unwrap(), Err("57014".into()));
+                go.send(()).unwrap();
+            } else {
+                go.send(()).unwrap();
+                let result = next.join().unwrap();
+                match outcome {
+                    "commit" => assert_eq!(result.unwrap(), ["[Int4(2)]"]),
+                    _ => assert_eq!(result, Err("40P01".into())),
+                }
+            }
+            first.join().unwrap();
+            assert!(!observer.state.db.locks.snapshot().iter().any(|l|
+                matches!(l.tag, Tag::Tuple { .. }) || matches!(l.tag, Tag::Transaction { .. }) && l.mode == LockMode::Share));
+            ok(&mut owner, "SELECT * FROM t FOR UPDATE NOWAIT");
+        }
+    });
+}
