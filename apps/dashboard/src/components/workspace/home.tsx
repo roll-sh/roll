@@ -7,6 +7,7 @@ import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, u
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
+import type { WorkspaceProject } from "@/lib/workspace-api";
 import type { ResourceView } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { inContext, scopedOrg, useOrgs } from "@/lib/org-scope";
@@ -19,7 +20,7 @@ import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, P
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { useShortcuts } from "@/lib/shortcuts";
+import { inOwnView, useShortcuts } from "@/lib/shortcuts";
 import { takeReturn } from "@/lib/return-to";
 
 /**
@@ -42,6 +43,10 @@ export function Home() {
   // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
   const { projects, inventory, loose, branches, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
   const inOrg = scopedOrg(orgs);
+  // The orgs' projects the person shows in their own view: what they want is said here too.
+  const kept = useShortcuts([ws.projects, orgs.orgs]);
+  const shown = orgs.scope === "personal" ? ws.projects.filter((p) => p.owner?.startsWith("org_") && inOwnView(p, kept.list)) : [];
+  const showsHere = (project: string) => shows(project) || shown.some((p) => p.id === project);
   const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
   const personal = orgs.scope === "personal";
@@ -50,9 +55,9 @@ export function Home() {
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();
-  const waitingOn = known ? [...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)), ...reviewPills(reviews), ...invitePills(invites)] : [];
+  const waitingOn = known ? [...projects, ...shown].flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
   // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
-  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
+  const wants = known ? [...attention([...projects, ...shown], shown.length ? ws.inventory : inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
@@ -107,7 +112,7 @@ export function Home() {
             )}
           </section>
 
-          {!inOrg && <PinnedProjects />}
+          {shown.length > 0 && <FromOrgs projects={shown} />}
 
           {threads.length > 0 && (
             <Panel title="Agents" aside={threads.length}>
@@ -140,7 +145,7 @@ export function Home() {
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix shows={shows} />
+      <SecretsToFix shows={showsHere} />
       <RecentlyDeleted shows={shows} />
     </AppShell>
   );
@@ -271,27 +276,22 @@ function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
 }
 
 /**
- * In the person's own Home: the projects they pinned from their orgs (docs/workspace.md,
- * "Shortcuts"), each with the org it lives in. Nothing when there are none.
+ * In the person's own Home: the projects of their orgs they show there (docs/workspace.md,
+ * "Shortcuts"), each with the org it lives in.
  */
-function PinnedProjects() {
+function FromOrgs({ projects }: { projects: WorkspaceProject[] }) {
   const ws = useWorkspace();
-  const orgs = useOrgs();
-  const s = useShortcuts([ws.projects, orgs.orgs]);
-  const pinned = s.list.flatMap((x) => {
-    const p = x.kind === "project" ? ws.projects.find((p) => p.id === x.ref) : undefined;
-    return p ? [{ p, org: x.org }] : [];
-  });
-  if (!pinned.length) return null;
+  const { orgs } = useOrgs();
   return (
-    <section aria-label="Pinned from your organisations">
+    <section aria-label="From your organisations">
       <div className="flex h-9 items-center gap-2 px-0.5">
         <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
-        <span className="text-[11px] text-subtle">pinned · they stay the organisations&apos;</span>
+        <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>
+        <span className="text-[11px] text-subtle">they stay the organisations&apos;</span>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
-        {pinned.map(({ p, org }) => (
-          <ProjectCard key={p.id} project={p} ws={ws} lives={org} />
+        {projects.map((p) => (
+          <ProjectCard key={p.id} project={p} ws={ws} lives={orgs.find((o) => o.id === p.owner)} />
         ))}
       </div>
     </section>
