@@ -1056,9 +1056,14 @@ impl Engine {
         }
         self.stats.commands += 1;
         if mode != Mode::Replay && !cmd.has(commands::SKIP_COMMANDLOG) {
-            let on = |i: usize| self.cfg.commandlog_threshold[i] >= 0;
-            let sizes = [micros, if on(1) { redis_proto::command_len(args) as u64 } else { 0 }, if on(2) { reply.encoded_len(client.resp) as u64 } else { 0 }];
-            if (0..3).any(|i| on(i) && sizes[i] >= self.cfg.commandlog_threshold[i] as u64) {
+            // Every command comes through here: bounds first, the exact sizes for one that's logged.
+            let [slow, request, answer] = self.cfg.commandlog_threshold;
+            let reached = |threshold: i64, value: u64| threshold >= 0 && value >= threshold as u64;
+            if reached(slow, micros)
+                || (request >= 0 && reached(request, redis_proto::command_len(args) as u64))
+                || (answer >= 0 && reached(answer, reply.encoded_len_bound(client.resp) as u64))
+            {
+                let sizes = [micros, redis_proto::command_len(args) as u64, reply.encoded_len(client.resp) as u64];
                 self.log_command(client, &redacted(full, args), sizes, now);
             }
         }
