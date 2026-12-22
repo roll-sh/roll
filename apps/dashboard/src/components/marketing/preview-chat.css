@@ -1,0 +1,152 @@
+/* The preview's browser and the chat beside it (preview-chat.tsx), as two windows, with bots
+   looking over the top of the browser. */
+.preview-scene {
+  display: grid;
+  gap: 0.75rem;
+}
+/* From edge to edge of the screen, its waterline just over the windows. */
+.preview-shore {
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  width: 100vw;
+  height: 30rem;
+  translate: -50% 0;
+  pointer-events: none;
+}
+/* Behind the windows, which come after it. */
+.preview-watchers {
+  --watcher: 5rem;
+  position: absolute;
+  right: 0.5rem;
+  bottom: 100%;
+  display: flex;
+  gap: 0.75rem;
+  translate: 0 24%;
+}
+.preview-watchers > :first-child {
+  display: none;
+}
+.preview-page {
+  aspect-ratio: 390 / 560;
+}
+.preview-chat {
+  height: 27rem;
+}
+.preview-mark {
+  left: var(--phone-x);
+  top: var(--phone-y);
+  width: var(--phone-w);
+  height: var(--phone-h);
+}
+@media (min-width: 40rem) {
+  .preview-page {
+    aspect-ratio: 960 / 680;
+  }
+  .preview-mark {
+    left: var(--wide-x);
+    top: var(--wide-y);
+    width: var(--wide-w);
+    height: var(--wide-h);
+  }
+}
+@media (min-width: 40rem) {
+  .preview-shore {
+    top: -10rem;
+    height: 40rem;
+  }
+  .preview-watchers {
+    --watcher: 8.5rem;
+    right: 2.5rem;
+    gap: 1.75rem;
+  }
+  .preview-watchers > :first-child {
+    display: block;
+  }
+}
+@media (min-width: 64rem) {
+  /* Two over the browser and one over the chat, none over the gap. */
+  .preview-watchers {
+    right: 6.25rem;
+  }
+  .preview-watchers > :last-child {
+    margin-left: 6.5rem;
+  }
+  .preview-scene {
+    grid-template-columns: minmax(0, 1fr) 21rem;
+    gap: 1.25rem;
+  }
+  /* As tall as the browser, whatever it says. */
+  .preview-chat {
+    height: 0;
+    min-height: 100%;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .preview-watchers > * {
+    transition: transform 700ms var(--ease-out-soft);
+  }
+  .preview-watchers > :nth-child(2) {
+    transition-delay: 160ms;
+  }
+  .preview-watchers > :nth-child(3) {
+    transition-delay: 320ms;
+  }
+  .preview-watchers:not([data-up]) > * {
+    transform: translateY(75%);
+  }
+  .preview-watchers[data-landed] > * {
+    animation: preview-hop 420ms var(--ease-out-soft) 2 alternate;
+  }
+  .preview-watchers[data-landed] > :nth-child(2) {
+    animation-delay: 120ms;
+  }
+  .preview-watchers[data-landed] > :nth-child(3) {
+    animation-delay: 240ms;
+  }
+  .preview-mark {
+    animation: preview-mark 320ms var(--ease-out-soft) both;
+  }
+  .preview-loading {
+    animation: preview-loading 900ms var(--ease-out-soft) both;
+    transform-origin: left;
+  }
+  .preview-reload {
+    animation: preview-reload 700ms var(--ease-out-soft) both;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .preview-loading {
+    display: none;
+  }
+}
+@keyframes preview-mark {
+  from {
+    opacity: 0;
+    scale: 1.04;
+  }
+}
+@keyframes preview-loading {
+  from {
+    scale: 0 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes preview-reload {
+  from {
+    rotate: 0deg;
+  }
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes preview-hop {
+  to {
+    translate: 0 -1.25rem;
+  }
+}

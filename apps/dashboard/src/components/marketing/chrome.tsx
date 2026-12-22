@@ -10,7 +10,7 @@ import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { FOOTER, LEGAL_LINKS, PINNED } from "./nav";
+import { FOOTER, LEGAL_LINKS, PINNED, revisitSection } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
 import { SourceLinks, useOwnStars } from "./source-links";
 
@@ -308,7 +308,7 @@ function Deployed() {
 }
 
 /** The marketing pages' footer: Horizon and the install line, every product by family, and the rest of the site. */
-export function MarketingFooter() {
+export function MarketingFooter({ showInstall = true }: { showInstall?: boolean }) {
   const { state } = useMarkState();
   return (
     <footer className="border-t border-line">
@@ -320,7 +320,7 @@ export function MarketingFooter() {
           <p className="mt-4 max-w-sm text-[13.5px] leading-relaxed text-muted text-pretty">
             Serverless infrastructure for everything. One daemon, every primitive, nothing running when nothing's asked.
           </p>
-          <InstallCommand className="mt-6 max-w-[26rem]" />
+          {showInstall && <InstallCommand className="mt-6 max-w-[26rem]" />}
         </div>
         <div className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-6">
           {GROUPS.map((g) => (
@@ -344,7 +344,7 @@ export function MarketingFooter() {
                       <ArrowUpRight className="size-3 text-subtle" strokeWidth={1.5} />
                     </a>
                   ) : (
-                    <Link href={l.href} className={FOOT_LINK}>
+                    <Link href={l.href} onClick={revisitSection} className={FOOT_LINK}>
                       {l.title}
                     </Link>
                   )}

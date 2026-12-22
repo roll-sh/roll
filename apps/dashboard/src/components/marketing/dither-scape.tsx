@@ -5,7 +5,7 @@ import { inksOf, onSchemeChange, type Rgb } from "./in-view";
 /** The dither's cell, in CSS pixels: one dot, on or off. */
 const CELL = 2;
 /** The 4×4 Bayer matrix: a cell is on when the picture there is brighter than its threshold. */
-const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16);
+export const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16);
 /** Seconds Horizon takes to rise the first time the scene is seen. */
 const RISE = 3.2;
 
@@ -26,7 +26,7 @@ const HILLS = [
 ];
 
 /** Smooth 1-D value noise, a few octaves of it. */
-function ridge(x: number, seed: number) {
+export function ridge(x: number, seed: number) {
   let v = 0;
   let amp = 0.5;
   let f = 1;
@@ -57,8 +57,8 @@ function ridge(x: number, seed: number) {
  * offscreen, and under reduced motion it's the finished still. Fills its positioned parent.
  *
  * `valley` is the hero's land: no sun, and the mountains stand to
- * either side of what's in front. Its sky stays empty: the light, the rings and the sweep fall on
- * the land only, so nothing shows behind the words.
+ * either side of what's in front. In both the light, the rings and the sweep fall on the land and
+ * Horizon only, so the sky stays empty.
  */
 export function DitherScape({ state = "idle", valley = false, onDrawn, className }: { state?: MarkState; valley?: boolean; /** The first frame is on the canvas: whatever stood in for it can go. */ onDrawn?: () => void; className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -251,6 +251,8 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
         for (let b = 0; b < bands.length; b++) if (ly >= bands[b].y1 && ly < bands[b].y2) band = b;
         const half = band < 0 ? 0 : (bands[band].halfWidth(ly) / 44) * R;
         const dy = y - pointer.y;
+        // The ground thins out before the canvas ends (the hero masks its own).
+        const fade = valley ? 1 : Math.min(1, (h - y) / 110);
         const nearPointer = lit && Math.abs(dy) < pr * 2.2;
         for (let cx = 0; cx < cols; cx++) {
           const i = cy * cols + cx;
@@ -264,7 +266,8 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
           } else if (k === GROUND) v += rowAdd[cy];
           else v += hazeX[cx] * rowAdd[cy];
           let hot = 0;
-          const dark = valley && k === SKY;
+          // The empty sky never lights up: what fell on it would be cut off where the canvas ends.
+          const dark = k === SKY && !sun;
           if (nearPointer && !dark) {
             const dx = x - pointer.x;
             if (Math.abs(dx) < pr * 2.2) {
@@ -285,6 +288,7 @@ export function DitherScape({ state = "idle", valley = false, onDrawn, className
             const d = (x - sweepX) / 90;
             if (d > -3 && d < 3) v += Math.exp(-d * d) * 0.22 * busy;
           }
+          if (fade < 1) v *= fade;
           const o = i * 4;
           if (v * dim > BAYER[(cy & 3) * 4 + (cx & 3)]) {
             const a = hot > 0.25 ? Math.min(1, (hot - 0.25) * 2) : 0;

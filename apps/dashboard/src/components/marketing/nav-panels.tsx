@@ -9,7 +9,7 @@ import { QueuesArt, StreamsArt, TasksArt } from "./art/messaging";
 import { AccessArt, GatewayArt, SecretsArt } from "./art/platform";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { DEVELOPERS, FEATURED, GITHUB, SOURCE, transcript, type NavLink } from "./nav";
+import { DEVELOPERS, FEATURED, GITHUB, revisitSection, SOURCE, transcript, type NavLink } from "./nav";
 import { StarCount } from "./source-links";
 
 /** Each product's drawing, the bento's own (art/), for the Products menu's tile. */
@@ -61,7 +61,7 @@ function Row({ icon: Icon, title, body, href, external, onPoint }: Omit<NavLink,
       {inner}
     </a>
   ) : (
-    <Link href={href} className={ROW} onPointerEnter={onPoint} onFocus={onPoint}>
+    <Link href={href} onClick={revisitSection} className={ROW} onPointerEnter={onPoint} onFocus={onPoint}>
       {inner}
     </Link>
   );
@@ -237,7 +237,7 @@ export function MobileSheet({ open, id, stars, onNavigate }: { open: boolean; id
                       {l.href === GITHUB && <StarCount stars={stars.github} />}
                     </a>
                   ) : (
-                    <Link href={l.href} className={item}>
+                    <Link href={l.href} onClick={revisitSection} className={item}>
                       {l.title}
                       {l.href === SOURCE && <StarCount stars={stars.roll} />}
                     </Link>

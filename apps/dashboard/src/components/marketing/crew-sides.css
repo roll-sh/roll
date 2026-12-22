@@ -1,0 +1,132 @@
+/* Bots leaning in from the edges of the screen (crew-sides.tsx): six around their section's text,
+   one (`Peek`) beside another section.
+   On a phone they lean in from alternate sides under it. */
+.crew-sides {
+  --head: 7rem;
+}
+.crew-text {
+  max-width: 34rem;
+}
+.crew-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding-block: 3rem 4rem;
+}
+.crew-member {
+  --away: -1;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-left: calc(var(--inset) * var(--head));
+}
+.crew-member:nth-child(even) {
+  --away: 1;
+  flex-direction: row-reverse;
+  margin-right: calc(var(--inset) * var(--head));
+  margin-left: 0;
+}
+.crew-member:nth-child(n + 5) {
+  display: none;
+}
+@media (min-width: 64rem) {
+  .crew-sides {
+    --head: clamp(6.5rem, 12.5vw, 15rem);
+  }
+  .crew-text {
+    max-width: min(34rem, 38vw);
+  }
+  .crew-stage {
+    display: contents;
+  }
+  .crew-member,
+  .crew-member:nth-child(n) {
+    position: absolute;
+    top: calc(20% + var(--row) * 30%);
+    display: flex;
+    margin: 0;
+    translate: 0 -50%;
+  }
+  .crew-bubble {
+    max-width: 13vw;
+    text-align: left;
+  }
+  .crew-member[data-side="left"] {
+    --away: -1;
+    left: calc(var(--inset) * var(--head));
+    flex-direction: row;
+  }
+  .crew-member[data-side="right"] {
+    --away: 1;
+    right: calc(var(--inset) * var(--head));
+    flex-direction: row-reverse;
+  }
+}
+@media (min-width: 90rem) {
+  .crew-bubble {
+    max-width: 15rem;
+  }
+}
+/* The box stays put, so it's seen before the bot in it is. */
+.crew-peek {
+  --lean: -48%;
+}
+.crew-peek[data-side="right"] {
+  --lean: 48%;
+}
+.crew-lean {
+  transform: translateX(var(--lean));
+}
+.crew-z {
+  position: absolute;
+  top: calc(56% - var(--z) * 1.15rem);
+  left: calc(54% + var(--z) * 0.7rem);
+  font-size: calc(1rem + var(--z) * 0.25rem);
+}
+.crew-peek[data-side="right"] .crew-z {
+  right: calc(54% + var(--z) * 0.7rem);
+  left: auto;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .crew-member > [data-bot-avatar],
+  .crew-peek {
+    animation: crew-bob 5s ease-in-out calc(var(--order, 2) * -1.3s) infinite;
+  }
+  .crew-z {
+    animation: crew-z 2.7s ease-in-out calc(var(--z) * 0.45s) infinite both;
+  }
+  [data-still] .crew-member > [data-bot-avatar],
+  .crew-peek[data-still],
+  .crew-peek[data-still] .crew-z {
+    animation-play-state: paused;
+  }
+  .crew-lean {
+    transition: transform 900ms var(--ease-out-soft) 200ms;
+  }
+  .crew-peek:not([data-in]) .crew-lean {
+    transform: translateX(calc(var(--lean) * 2.2));
+  }
+  .crew-member {
+    transition: transform 900ms var(--ease-out-soft) calc(var(--order) * 90ms);
+  }
+  .crew-sides:not([data-in]) .crew-member {
+    transform: translateX(calc(var(--away) * 26rem));
+  }
+}
+@keyframes crew-bob {
+  50% {
+    translate: 0 -0.6rem;
+  }
+}
+@keyframes crew-z {
+  0%,
+  100% {
+    opacity: 0;
+    translate: 0 0.4rem;
+  }
+  40%,
+  70% {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
