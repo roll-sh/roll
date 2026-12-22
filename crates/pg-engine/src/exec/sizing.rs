@@ -4213,6 +4213,25 @@ pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
     rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks())
 }
 
+/// Restore a forward btree scan's order within one equal key. On an
+/// all-visible heap the current TID identifies the visible version. As in
+/// `row_roots`, HOT updates keep the index entry at its chain's root.
+/// Leave the scan to the executor if the model changed or lacks a row.
+pub(super) fn order_lookup(db: &Database, table: u32, keys: &[u8], spans: &mut [(u32, u32)]) -> bool {
+    let rf = db.relfiles.of(table).read();
+    let Some(h) = rf.heaps.get(&table) else { return false };
+    if h.all_visible_pages() < h.nblocks() {
+        return false;
+    }
+    let mut placed = true;
+    spans.sort_by_cached_key(|&(a, b)| {
+        let tid = h.tid_of(&keys[a as usize..b as usize]);
+        placed &= tid.is_some();
+        tid.map(|t| h.hot_root(t))
+    });
+    placed
+}
+
 /// What an index or bitmap heap scan needs to note its fetches (`Fetcher::fetched`),
 /// taken once per scan: whether the relation is a temporary one (its pruning horizon), and
 /// a watch on every page being all-visible, when they are (nothing to prune then: no lock,

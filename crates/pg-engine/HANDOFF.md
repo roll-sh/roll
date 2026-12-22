@@ -13903,6 +13903,21 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Reusing tuple lengths during a reload (cand/a367-16, 2026-12-22)
+
+INSERT SELECT into a truncated heap already knows each staged row's
+length and xmin. The sink now records those for VACUUM without copying
+the key and row or decoding them again. Held and journaled writes still
+use put_fresh. With 64 KiB spills, a 64-byte sizing error made the new
+test report 224 pages instead of 129. The correct sizes matched a scan.
+Plain dist pgbench init saved 7.5% of instructions and 5.5% of cycles,
+winning both wall orders. OLTP cycles rose 1.1% and analytic wall and
+peak memory rose 2.0% and 3.5%. None persisted without preceding init.
+Both heaps and their indexes linked directly into L1. Codecs and run
+work took about 28% of init and 22% of OLTP instruction samples.
+Nothing dropped. Remaining gaps to 18.6 in G instructions are 0.111
+for init and 0.218 for OLTP. Check projection and index key reuse next.
+
 ## Stored column compression and grouping (cand/a367-15, 2026-12-22)
 
 Short rows can hold values compressed in another table. Use the exact
@@ -13916,6 +13931,21 @@ Checked goldens passed in process and over wire. Nothing dropped.
 BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
+
+## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
+
+Generated rows take typed literals in one projection. Staged row IDs use fixed-stride keys.
+One checked index fits inline. Btree sizing runs once, with the tuple mask checked before
+uniqueness and the page limit after it. INSERT and UPDATE matched PostgreSQL 18.6 on both
+limits and dead TIDs. Checks included 10,001 rows with two nextval calls and 64 KiB spills.
+Plain dist against 2e0e07b0d0, independent of a367-16. Instructions fell 5.9% for pgbench
+init, 1.3% for OLTP and 0.7% for analytic. Cycles fell in both orders for all three.
+The slower reverse-order init wall did not repeat in isolation (203.1 → 180.6 ms overall).
+Analytic peak rose 3 MiB after both loads, flat in isolation. Nothing dropped. Next try
+reusing the unique key prefix for OLTP index entries (0.188 G instructions above PG).
+a367-16 changes INSERT … SELECT only. Its reviewer found two older gaps past the model.
+After 100 rows, TRUNCATE and 12k new rows rolled back, VACUUM reports 184 pages vs PG 2.
+After TRUNCATE and an autocommit load failing NOT NULL on row 11k, VACUUM leaves 169 vs 0.
 
 ## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
 
@@ -41555,6 +41585,22 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
+
+SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
+ungrouped, order-independent aggregate over an unprunable heap, check a single
+btree bitmap on its entries and feed the exact row keys to the scan chunks.
+Keep the serial path and its statistics intact until the chunks start.
+q09 spent 79.8% in nested loops. Batch full equality probes on all-visible heaps
+and sort equal keys by HOT root before the multi-get. The order test starts at
+5533 without the sort and 12901 with it, matching PostgreSQL 18.6.
+At SF 0.05, merged PGO cut q06 to 119.5 M instructions, 22.9 M above PG despite
+13.45 vs 15.1 ms. q09 reached 515.9 M vs PG's 517.4 M but took 103 vs 70 ms.
+See BENCH "TPC-H bitmap aggregates and full-key joins". All 22 SF1 hashes match.
+SF1 PGO cycles +0.09%, elapsed −0.68%. Watch q03 and q13. In a separate 16-run
+counter pair cycles rose 1.62% and 2.12%. Both fell under sampling. q13's two
+counter deltas were −8.77% and +15.74%. Follow up on q06 key selection and q09 probes.
 
 ## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
 

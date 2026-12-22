@@ -243,7 +243,7 @@ impl WholeScan {
             k.resize(nleft + self.width, false);
             k.into_boxed_slice()
         });
-        let lk = super::lookup::Lookup::new(JoinKind::Inner, &self.plan, &params, None, nleft, self.width, keep, ctx)?;
+        let lk = super::lookup::Lookup::new(JoinKind::Inner, &self.plan, &params, None, nleft, self.width, keep, false, ctx)?;
         Ok(lk.filter(|l| l.batches()).map(|l| {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
@@ -2928,8 +2928,20 @@ fn merge_moves<'p>(mut input: &'p Arc<Plan>, exprs: &[Expr], ctx: &ExecCtx) -> (
     if !exprs.iter().all(plain) {
         return (input, exprs);
     }
+    // INSERT SELECT can add a projection just to give unknown literals
+    // their target types. Apply those replacements to the generated row
+    // itself. Every other expression must still run once, in its position.
+    let assigns_literals = |outputs: &[Expr], generated: &[Expr]| {
+        generated.len() == outputs.len()
+            && outputs.iter().zip(generated).enumerate().all(|(i, (out, src))| match out {
+                Expr::Col(j, _) => *j == i && plain(src),
+                Expr::Const(..) => matches!(src, Expr::Const(..)),
+                _ => false,
+            })
+    };
     while let Plan::Project { input: below, exprs: moves } = &**input
-        && moves.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+        && (moves.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+            || matches!(&**below, Plan::FunctionScan { .. }) && assigns_literals(&exprs, moves))
         && let Some(merged) = exprs.iter().map(|e| super::agg::through_projection(e, moves)).collect::<Option<Vec<_>>>()
     {
         exprs = merged;
@@ -8329,6 +8341,7 @@ impl NestLoopNode {
             self.nleft,
             self.nright,
             self.keep.clone(),
+            self.whole,
             ctx,
         )?;
         let st = lk.map(|l| Arc::new(super::pipe::Stage::Lookup(Box::new(l))));
@@ -8602,6 +8615,7 @@ impl NestLoopNode {
             self.nleft,
             self.nright,
             self.keep.clone(),
+            true,
             ctx,
         )?;
         // (The inner rows a batch's values hold: the scan's own columns.)
@@ -10728,6 +10742,16 @@ impl HashJoinNode {
 }
 
 impl Node for HashJoinNode {
+    /// A fully consumed hash join reads every probe once the build succeeds.
+    /// Leave early outer reads and merge joins on the demand-driven path.
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        if !self.merge && self.kind == JoinKind::Inner && !ctx.instrumented() && !self.build_waits(ctx)
+            && matches!(&*self.left_plan, Plan::Join { .. })
+        {
+            self.left.read_whole(ctx);
+        }
+    }
+
     /// A merge join's rows come in its outer side's order (the engine reads the outer side
     /// a row at a time and looks its matches up among the inner rows): an inner, left, semi
     /// or anti join run in one batch, before its first row.

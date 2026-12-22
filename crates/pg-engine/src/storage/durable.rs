@@ -15,6 +15,8 @@ use super::powerloss as pl;
 /// A file written through here.
 pub struct DFile {
     file: File,
+    #[cfg(test)]
+    pub(super) fail_next_sync_data: std::sync::atomic::AtomicBool,
     #[cfg(feature = "powerloss")]
     id: Option<u64>,
 }
@@ -33,12 +35,16 @@ impl DFile {
     fn open(path: &Path, truncate: bool) -> io::Result<DFile> {
         let open = || OpenOptions::new().write(true).create(true).truncate(truncate).open(path);
         #[cfg(feature = "powerloss")]
-        {
-            let (file, id) = pl::open(path, truncate, open)?;
-            Ok(DFile { file, id })
-        }
+        let (file, id) = pl::open(path, truncate, open)?;
         #[cfg(not(feature = "powerloss"))]
-        Ok(DFile { file: open()? })
+        let file = open()?;
+        Ok(DFile {
+            file,
+            #[cfg(feature = "powerloss")]
+            id,
+            #[cfg(test)]
+            fail_next_sync_data: Default::default(),
+        })
     }
 
     pub fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
@@ -61,6 +67,10 @@ impl DFile {
 
     /// fdatasync: the data, and the metadata needed to read it back (the length).
     pub fn sync_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_next_sync_data.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         self.sync(|| self.file.sync_data())
     }
 
