@@ -198,6 +198,24 @@ impl Code {
         }
     }
 
+    /// The sleeping disk owner `owner_id`'s plan has for free, in GB kept all month (roll billing's
+    /// `asleep_free_gb`). `None` where roll billing doesn't charge for sandboxes (another backend,
+    /// no billing, roll's own account), or the plan has none.
+    pub(crate) fn asleep_free_gb(&self, owner_id: &str) -> Option<u32> {
+        let billing = self.sandboxes.billing.get()?;
+        if !self.sandboxes.backend.as_ref()?.bills_accounts() {
+            return None;
+        }
+        let terms = self.sandbox_account(owner_id, None).and_then(|a| billing.terms_of(&a).map_err(|e| e.to_string()));
+        match terms {
+            Ok(t) => Some(t.asleep_free_gb).filter(|gb| *gb > 0),
+            Err(e) => {
+                tracing::warn!(owner = owner_id, error = %e, "asking roll billing for a plan's free sleeping disk");
+                None
+            }
+        }
+    }
+
     /// Roll billing makes `account` (on `free`) and sets its quotas at machines, if it hasn't yet:
     /// before a machine is made or moved there.
     pub(crate) async fn ensure_account(&self, account: &str) -> Result<(), String> {

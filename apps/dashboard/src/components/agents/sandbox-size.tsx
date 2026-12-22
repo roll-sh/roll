@@ -80,9 +80,10 @@ export function SandboxSizePicker({ sizes, value, onChange, aside }: { sizes: re
 
 /**
  * What the chosen sandbox costs, with the button that rents it: an hour while it works, a month if
- * it never slept, and asleep (only its disk). `aria-label="Price"` holds the sentence.
+ * it never slept, and asleep: free up to the plan's disk (`freeGb`), else only its disk.
+ * `aria-label="Price"` holds the sentence.
  */
-export function SandboxCheckout({ size, children }: { size: SandboxOffer; children: ReactNode }) {
+export function SandboxCheckout({ size, freeGb, children }: { size: SandboxOffer; freeGb?: number | null; children: ReactNode }) {
   const running = size.hourly.running.price_usd;
   const asleep = size.hourly.stopped.price_usd;
   return (
@@ -94,8 +95,9 @@ export function SandboxCheckout({ size, children }: { size: SandboxOffer; childr
               <span className="font-mono text-[17px] font-medium tracking-[-0.02em]">{formatRate(running)}</span>
               <span className="text-[12px] text-muted">an hour while it works</span>
             </p>
-            <p className="truncate text-[11.5px] text-subtle">
-              {formatMonthly(running)} a month if it never sleeps · asleep {asleep > 0 ? `${formatRate(asleep)} an hour` : "free"}
+            <p className="text-[11.5px] text-pretty text-subtle">
+              {formatMonthly(running)} a month if it never sleeps · asleep {asleep > 0 && !freeGb ? `${formatRate(asleep)} an hour` : "free"}
+              {asleep > 0 && freeGb ? `, up to ${freeGb.toLocaleString("en-US")} GB of disk on your plan` : ""}
             </p>
           </>
         ) : (

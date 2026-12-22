@@ -64,7 +64,6 @@ const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14
 
 /** The hourly rate leads, since a month's price alone reads as rent. */
 const AWAKE = `$${SANDBOX_RATE.running.price_usd.toFixed(4)}`;
-const ASLEEP = `$${SANDBOX_RATE.stopped.price_usd.toFixed(4)}`;
 const MONTH = `$${(SANDBOX_RATE.running.price_usd * HOURS_A_MONTH).toFixed(2)}`;
 
 /** A bot at its laptop in its own sandbox: an open box that stands on the dashboard's top edge. */
@@ -84,8 +83,11 @@ function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Acti
           <span>2 vCPU · 4 GB<span className="max-sm:hidden"> RAM</span></span>
         </p>
         <p className="items-baseline justify-between xl:flex">
-          <span><span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? ASLEEP : AWAKE}</span>/h<span className="max-[379px]:hidden">ou</span>r</span>
-          <span className="hidden xl:inline">{asleep ? "while asleep" : `${MONTH}/mo if 24/7`}</span>
+          <span>
+            <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : AWAKE}</span>
+            {asleep ? " asleep" : <>/h<span className="max-[379px]:hidden">ou</span>r</>}
+          </span>
+          {!asleep && <span className="hidden xl:inline">{MONTH}/mo if 24/7</span>}
         </p>
       </div>
     </li>

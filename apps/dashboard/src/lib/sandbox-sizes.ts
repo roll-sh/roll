@@ -21,7 +21,7 @@ export const WORK_HOURS_A_MONTH = Math.round((HOURS_A_MONTH * 40) / 168);
 
 /**
  * roll's machines' list price for an hour of a size: shared $0.0007 a vCPU and $0.0011 a GB of
- * memory, a VM $0.0017 and $0.003, $0.0001 a GB of disk either way (asleep, the disk alone).
+ * memory, a VM $0.0017 and $0.003, $0.0001 a GB of disk either way (asleep, the disk alone, some of it free on every plan).
  */
 export function demoSandboxPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
   const hour = (usd: number) => ({ price_usd: Math.round(usd * 1e6) / 1e6 });

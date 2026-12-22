@@ -82,10 +82,10 @@ describe("AddMachinePaths", () => {
   it("shows a price an hour, a month never asleep and asleep, never what it's made of, and makes it dedicated with one switch", async () => {
     const shared = { ...SIZE, hourly: { running: { price_usd: 0.008416 }, stopped: { price_usd: 0.001184 } } };
     const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.0162 }, stopped: { price_usd: 0.0008 } } };
-    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, unlimited: false, enabled: true, local: false } }) } });
+    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, unlimited: false, asleep_free_gb: 40, enabled: true, local: false } }) } });
     const { container } = renderAgents(<AddMachinePaths />, h);
     expect(screen.getByRole("radio", { name: /^Standard/ })).toHaveTextContent("$0.0084/h");
-    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084an hour while it works$6.14 a month if it never sleeps · asleep $0.0012 an hour");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084an hour while it works$6.14 a month if it never sleeps · asleep free, up to 40 GB of disk on your plan");
     // No supplier, cost or markup anywhere on it (the person's request).
     expect(container.textContent).not.toMatch(/%|\+ |agent37|markup|list price|provider's/i);
     // Never "VM" or "shared": the one question is whether it gets a machine of its own.

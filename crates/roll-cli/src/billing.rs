@@ -100,6 +100,9 @@ fn print_summary(v: &Value) {
         c => format!("cap {}{}", usd(c), if v["cap_default"].as_bool() == Some(true) { " (default)" } else { "" }),
     };
     println!("{}: {} used of {} included, overage {}, {cap}", s(&v["period"]), usd(&v["usage_usd"]), usd(&v["included_usd"]), usd(&v["overage_usd"]));
+    if let Some(gb) = v["asleep_free_gb"].as_u64().filter(|gb| *gb > 0) {
+        println!("sleeping machines are free up to {gb} GB of disk");
+    }
     if v["capped"].as_bool() == Some(true) {
         println!("spend cap reached: machines are suspended and new paid usage is refused until the cap is raised or the month turns");
     }
@@ -110,6 +113,9 @@ fn print_statement(v: &Value) {
     for l in v["lines"].as_array().into_iter().flatten() {
         let q = l["quantity"].as_f64().unwrap_or(0.0);
         println!("  {:<10} {:<24} {:<52} {:>10.3} {:<6} {:>12}", s(&l["product"]), s(&l["resource"]), s(&l["description"]), q, s(&l["unit"]), s(&l["amount_usd"]));
+    }
+    if v["asleep_free_gb"].as_u64().unwrap_or(0) > 0 {
+        println!("sleeping disk: {} free, taken off above (the plan's {} GB)", s(&v["asleep_free_usd"]), v["asleep_free_gb"]);
     }
     println!("usage {}  included {} (applied {})  overage {}  cap {}", s(&v["usage_usd"]), s(&v["included_usd"]), s(&v["included_applied_usd"]), s(&v["overage_usd"]), s(&v["cap_usd"]));
     println!("due: plan {} + overage {} = {}", usd(&v["price_usd"]), usd(&v["overage_due_usd"]), usd(&v["total_due_usd"]));
@@ -138,7 +144,7 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             if !as_json {
                 for p in v["plans"].as_array().into_iter().flatten() {
                     let q = &p["quotas"];
-                    println!("{:<12} {:>9}/month  included {:>9}  awake {:<4} machines {:<6} {}", s(&p["id"]), usd(&p["price_usd"]), usd(&p["included_usd"]), s(&q["awake"]), s(&q["machines"]), if p["checkout"].as_bool() == Some(true) { "" } else { "(the operator's)" });
+                    println!("{:<12} {:>9}/month  included {:>9}  asleep free {:>7}  awake {:<4} machines {:<6} {}", s(&p["id"]), usd(&p["price_usd"]), usd(&p["included_usd"]), format!("{} GB", p["asleep_free_gb"]), s(&q["awake"]), s(&q["machines"]), if p["checkout"].as_bool() == Some(true) { "" } else { "(the operator's)" });
                 }
                 let m = &v["machines"];
                 for t in ["shared", "vm"] {

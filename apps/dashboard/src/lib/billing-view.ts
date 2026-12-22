@@ -138,7 +138,7 @@ export interface SpendRow {
   product: string;
   /** The resource, or `null` for a product's total. */
   resource: string | null;
-  /** What its lines say (the first one's), for a resource. */
+  /** What its costliest line says, for a resource. */
   description: string;
   amount: bigint;
 }
@@ -147,6 +147,8 @@ export interface SpendRow {
 export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resources: SpendRow[] } {
   const products = new Map<string, SpendRow>();
   const resources = new Map<string, SpendRow>();
+  // A machine is said by the line that cost most, not by its free hours asleep.
+  const most = new Map<string, bigint>();
   for (const l of lines) {
     const amount = nanos(l.amount_usd);
     const p = products.get(l.product) ?? { key: l.product, product: l.product, resource: null, description: l.product, amount: 0n };
@@ -155,6 +157,10 @@ export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resourc
     const key = `${l.product}/${l.resource}`;
     const r = resources.get(key) ?? { key, product: l.product, resource: l.resource, description: l.description.replace(/ \(late\)$/, ""), amount: 0n };
     r.amount += amount;
+    if (amount > (most.get(key) ?? 0n)) {
+      most.set(key, amount);
+      r.description = l.description.replace(/ \(late\)$/, "");
+    }
     resources.set(key, r);
   }
   const machinesFirst = (a: SpendRow, b: SpendRow) =>
@@ -230,6 +236,9 @@ export function capWords(p: Pick<Plan, "cap" | "price_usd">): string {
   return formatUsd(usdOf(nanos(p.price_usd) * 2n));
 }
 
+/** What asleep or stopped machines keep for free: `40 GB of disk`. */
+const asleepFree = (p: Pick<Plan, "asleep_free_gb">) => (p.asleep_free_gb > 0 ? `${count(p.asleep_free_gb)} GB of disk` : "—");
+
 /** Enterprise's terms are the operator's, per contract: shown as words, not its placeholder numbers. */
 export const contract = (p: Pick<Plan, "id" | "checkout">) => p.id === "enterprise";
 
@@ -239,6 +248,7 @@ export function planRows(plans: Plan[]): PlanRow[] {
   return [
     { label: "Price", values: plans.map((p) => (contract(p) ? "Talk to us" : `${formatUsd(p.price_usd)} / month`)) },
     { label: "Included usage", values: plans.map((p) => (contract(p) ? "Per contract" : formatUsd(p.included_usd))) },
+    { label: "Free while asleep", values: plans.map((p) => (contract(p) ? "Per contract" : asleepFree(p))) },
     { label: "Spend cap by default", values: plans.map((p) => (contract(p) ? "None unless set" : capWords(p))) },
     { label: "Machines awake", values: q((x) => count(x.awake)) },
     { label: "Machines", values: q((x) => count(x.machines)) },

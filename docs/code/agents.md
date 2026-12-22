@@ -1875,7 +1875,9 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   once). The API, the canvas and MCP show only the price (`SandboxPrice`: `running`, `stopped`):
   - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
     asked through `machines::list_price` (a size's month added up, then made an hour once); no
-    price is kept in the backend. Asleep or stopped it's the disk alone. What's charged is roll
+    price is kept in the backend. Asleep or stopped it's the disk alone, which the plan has some of
+    for free: the list says how much (`asleep_free_gb`), and a month's `price_usd` leaves it out by
+    billing's own rule (`roll_billing::machines::asleep_free`). What's charged is roll
     billing's, from machines' own usage feed (per millisecond, to the account); the backend's
     figures are what the canvas shows. `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
     size's cost with this backend is a config error.

@@ -36,15 +36,15 @@ test("asking the bot changes the preview once it has pushed, and it lands when y
   expect(screen.getByText("shop.acme.com")).toBeVisible();
 });
 
-test("sandbox estimates include sleeping disk and track the selected running hours", () => {
+test("sandbox estimates charge the selected running hours, and nothing asleep", () => {
   render(<SandboxPrice />);
   const estimate = screen.getByLabelText("Estimated monthly cost");
   const presets = within(screen.getByRole("group", { name: "Hours running per month" }));
-  expect(estimate).toHaveTextContent("$1.59");
+  expect(estimate).toHaveTextContent("$1.15");
   fireEvent.click(presets.getByText("Asleep"));
-  expect(estimate).toHaveTextContent("$0.58");
+  expect(estimate).toHaveTextContent("$0.00");
   fireEvent.click(presets.getByText("24/7"));
   expect(estimate).toHaveTextContent("$4.82");
   fireEvent.change(screen.getByRole("slider"), { target: { value: "100" } });
-  expect(estimate).toHaveTextContent("$1.16");
+  expect(estimate).toHaveTextContent("$0.66");
 });

@@ -1,8 +1,8 @@
 import { ArrowUpRight } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
 import { useEffect, useRef, useState } from "react";
-import { SANDBOX_RATE } from "@/lib/marketing";
-import { HOURS_A_MONTH, WORK_HOURS_A_MONTH } from "@/lib/sandbox-sizes";
+import { ASLEEP_FREE_GB, SANDBOX_RATE } from "@/lib/marketing";
+import { formatMonthly, HOURS_A_MONTH, WORK_HOURS_A_MONTH } from "@/lib/sandbox-sizes";
 import { BOTS } from "./bots";
 import { Peek } from "./crew-sides";
 import { useInView } from "./in-view";
@@ -15,10 +15,11 @@ const OTHERS = [
   { name: "Daytona", hourly: 2 * 0.0504 + 4 * 0.0162, url: "https://www.daytona.io/pricing" },
 ];
 const running = SANDBOX_RATE.running.price_usd;
-const sleeping = SANDBOX_RATE.stopped.price_usd;
+/** A GB of disk for a month: what sleep costs past the plan's free disk. */
+const diskGb = formatMonthly(SANDBOX_RATE.stopped.price_usd / 8);
 const usd = (price: number) => `$${price.toFixed(2)}`;
-/** A month that runs for `hours` and sleeps the rest. */
-const month = (hours: number) => hours * running + (HOURS_A_MONTH - hours) * sleeping;
+/** A month that runs for `hours` and sleeps the rest, which is free: its 8 GB is within every plan's. */
+const month = (hours: number) => hours * running;
 
 const PRESETS = [["Asleep", 0], ["40 h a week", WORK_HOURS_A_MONTH], ["24/7", HOURS_A_MONTH]] as const;
 
@@ -45,7 +46,8 @@ export function SandboxPrice() {
     { name: "roll", amount: price, url: null },
     ...OTHERS.map(({ name, hourly, url }) => ({ name, amount: hourly * hours, url })),
   ];
-  const highest = Math.max(...comparison.map((r) => r.amount));
+  // Asleep all month, every price is 0: the bars are empty.
+  const highest = Math.max(...comparison.map((r) => r.amount)) || 1;
 
   return (
     <section ref={section} id="pricing" className="relative scroll-mt-16 overflow-hidden border-t border-line">
@@ -55,7 +57,7 @@ export function SandboxPrice() {
           <h2 className={`${H2} max-w-lg`}>Stop paying for idle compute.</h2>
           <p className="mt-5 max-w-lg text-[16px] leading-relaxed text-pretty text-muted sm:text-[18px]">
             A sandbox costs ${running.toFixed(4)} per hour while it runs, billed by the millisecond.
-            When it sleeps, you pay only for disk.
+            When it sleeps, it’s free.
           </p>
           <div className="mt-10 flex items-baseline gap-3">
             <output className="text-6xl font-semibold tracking-[-0.05em] tabular-nums sm:text-7xl" aria-label="Estimated monthly cost">{usd(price)}</output>
@@ -119,6 +121,9 @@ export function SandboxPrice() {
           </dl>
           <div className="space-y-2 border-t border-line pt-5 text-[12.5px] leading-relaxed text-muted">
             <p>USD list prices on Dec 22, 2026, before credits or plan fees. E2B and Daytona show compute only, before disk. CPU sharing and isolation vary.</p>
+            <p>
+              Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
+            </p>
             <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. Apps, databases and models are separate.</p>
           </div>
         </div>

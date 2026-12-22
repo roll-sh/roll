@@ -63,9 +63,13 @@ impl Action {
         };
         let price = code.sandboxes.rates(&size).info();
         let facts = json!([o.id, o.name, target, size_json(code, &size), backend.name(), backend.image(), state]);
+        let stopped = match code.asleep_free_gb(&o.id) {
+            Some(gb) => format!("asleep free up to the plan's {gb} GB of disk, then ${}/hour", price.stopped.price_usd),
+            None => format!("${}/hour stopped", price.stopped.price_usd),
+        };
         let body = format!(
-            "{} · {} · {} vCPU · {} GB memory · {} GB disk\n${}/hour running · ${}/hour stopped\n{warning}",
-            o.name, size.name, size.cpu, size.memory_gb, size.disk_gb, price.running.price_usd, price.stopped.price_usd
+            "{} · {} · {} vCPU · {} GB memory · {} GB disk\n${}/hour running · {stopped}\n{warning}",
+            o.name, size.name, size.cpu, size.memory_gb, size.disk_gb, price.running.price_usd
         );
         Ok(json!({
             "title": format!("{verb} sandbox {target}?"),

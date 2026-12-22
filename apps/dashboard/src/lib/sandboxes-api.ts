@@ -90,6 +90,8 @@ export interface SandboxList {
   max: number;
   /** roll's own account: no limit worth showing (`max` is only what an owner may have of machines). */
   unlimited: boolean;
+  /** Sleeping disk the owner's plan has for free, in GB kept all month (past it, `hourly.stopped`); none where roll billing doesn't charge for sandboxes. */
+  asleep_free_gb?: number | null;
   /** `false`: sandboxes are off on this server (creating one is a 503). */
   enabled: boolean;
   /** They run in this server's own Docker, so they reach its network (a gateway there). */
@@ -189,6 +191,7 @@ export const sandboxListD = obj<SandboxList>({
   sizes: array(offerD),
   max: int,
   unlimited: withDefault(bool, () => false),
+  asleep_free_gb: withDefault(nullable(int), () => null),
   enabled: withDefault(bool, () => false),
   local: withDefault(bool, () => false),
 });
