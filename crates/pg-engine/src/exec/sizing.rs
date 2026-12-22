@@ -1120,15 +1120,17 @@ fn methods_db() -> u64 {
 /// Which stored row a value is in: the version's xmin and, when known, the row's key.
 type RowId = (u64, Option<Arc<[u8]>>);
 
-/// A keyed read identifies the exact row version. Even the same bytes
-/// written by the same transaction can be plain in one row and compressed
-/// in another. Only reads without a key need the fallback by xmin.
+/// The method of the entries `e` for the row `at` (else one of its version, else the
+/// latest stored).
 fn method_of(e: &[(RowId, char)], at: Option<&RowId>) -> Option<char> {
-    if let Some(id @ (_, Some(_))) = at {
-        return e.iter().rev().find(|(row, _)| row == id).map(|(_, c)| *c);
-    }
-    let by_xmin = at.and_then(|(x, _)| e.iter().rev().find(|((m, _), _)| m == x));
-    by_xmin.or(e.last()).map(|(_, c)| *c)
+    let by_key = at.and_then(|(x, k)| {
+        let k = k.as_ref()?;
+        e.iter()
+            .rev()
+            .find(|((m, l), _)| m == x && l.as_ref() == Some(k))
+    });
+    let by_xmin = || at.and_then(|(x, _)| e.iter().rev().find(|((m, _), _)| m == x));
+    by_key.or_else(by_xmin).or(e.last()).map(|(_, c)| *c)
 }
 
 /// Record `method` for the row `at` (`replace`: over one recorded for it before).
@@ -1922,20 +1924,8 @@ pub fn stored_datum(
         .zip(row)
         .map(|(c, v)| if c.virtual_gen || c.dropped { Value::Null } else { v.clone() })
         .collect();
-    // A copied compressed datum keeps its header even if the destination
-    // tuple never needed TOAST. For a short row require the actual read,
-    // since matching by content alone would compress fresh values too.
-    let inline = |method: char| {
-        let raw = raw_bytes(&row[col], &types[col])?;
-        let len = if method == 'l' {
-            crate::catalog::lz4::compressed_len(&raw)?
-        } else {
-            crate::catalog::pglz::compressed_len(&raw)?
-        };
-        Some((len + 8, Some(method)))
-    };
     if relsize::heap_tuple_len(&types, &row, &text) <= TOAST_THRESHOLD {
-        return inline(compressed_with(&row[col])?);
+        return None;
     }
     let lz4 = ctx
         .sess
@@ -1952,7 +1942,16 @@ pub fn stored_datum(
         None => 'p',
     };
     match st[col] {
-        St::Inline if t.columns[col].storage != Some('p') => inline(known?),
+        // A compressed datum copied here stays compressed.
+        St::Inline if known.is_some() && t.columns[col].storage != Some('p') => {
+            let raw = raw_bytes(&row[col], &types[col])?;
+            let len = if known == Some('l') {
+                crate::catalog::lz4::compressed_len(&raw)?
+            } else {
+                crate::catalog::pglz::compressed_len(&raw)?
+            };
+            Some((len + 8, known))
+        }
         St::Inline => None,
         St::Compressed(sz) => Some((sz, Some(method()))),
         St::External => {

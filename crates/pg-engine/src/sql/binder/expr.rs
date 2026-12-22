@@ -5096,32 +5096,11 @@ impl Binder<'_, '_> {
         if self.deparse
             || args.len() != 1
             || !matches!(def.name, "pg_column_size" | "pg_column_compression")
+            || !self.level().st.group_exprs.is_empty()
         {
             return e;
         }
         let Expr::Col(i, _) = &args[0] else { return e };
-        // GROUP BY binds before the select list. Reuse its stored-column
-        // call, even inside a larger key, so post_agg sees the same row
-        // arguments. Outside an aggregate a grouped value alone cannot
-        // supply the rest of its input row.
-        let st = &self.level().st;
-        if !st.in_agg && !st.group_exprs.is_empty() {
-            for group in &st.group_exprs {
-                let mut found = None;
-                group.walk(&mut |g| {
-                    if let Expr::Call(f, a, _) = g
-                        && f.oid == def.oid && f.name == def.name
-                        && matches!(a.as_slice(), [Expr::Col(j, _), _, _, _] if j == i)
-                    {
-                        found = Some(g);
-                    }
-                });
-                if let Some(call) = found {
-                    return call.clone();
-                }
-            }
-            return e;
-        }
         let found = self.level().scope.rels.iter().find_map(|r| {
             let t = r.table.as_ref()?;
             let c = r.cols.iter().find(|c| matches!(&c.expr, Expr::Col(j, _) if j == i))?;

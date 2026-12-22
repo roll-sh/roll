@@ -4574,7 +4574,7 @@ impl StoredInsert {
                     crate::storage::sst::put_varint(&mut head, xid);
                 }
             }
-            txn.put_fresh_parts(key(i), &head, value(i))?;
+            txn.put_fresh_parts_measured(key(i), &head, value(i), Some((runs[i].1, xid)))?;
         }
         drop(txn);
         plain_counts.set(plain_counts.get() + tids.len() as i64);
