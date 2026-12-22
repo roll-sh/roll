@@ -392,8 +392,6 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           </div>
           </AnimatedHeight>
         </div>
-
-        <p className="mx-auto mt-4 w-fit rounded-full bg-bg px-3 py-1 text-[12px] text-subtle">roll is invite-only for now.</p>
       </div>
     </main>
   );
