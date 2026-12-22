@@ -28,3 +28,10 @@ export const LEGAL = [
 export type LegalSlug = (typeof LEGAL)[number]["slug"];
 
 export const legalHref = (slug: LegalSlug) => `/legal/${slug}`;
+
+/** The page at `/legal` (no slug) or `/legal/<slug>`: its slug, title and description; none if there's no such page. */
+export function legalPage(slug?: string): { slug?: LegalSlug; title: string; description: string } | undefined {
+  if (!slug) return { title: "Company", description: "The company behind roll, how to reach it, and how to report something or complain." };
+  const doc = LEGAL.find((l) => l.slug === slug);
+  return doc && { slug: doc.slug, title: doc.title, description: doc.body };
+}
