@@ -13932,6 +13932,19 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
+
+Check the retained page when the scan reaches it, before filtering.
+The heap-order merge already has its page numbers. Completed parallel
+heap scans check the retained pages at exhaustion. A direct update
+without a scanned tuple still checks its old page during placement.
+On 204 rows the first UPDATE crossed the free-space threshold. The base
+then pruned mid-page, keeping row 23 at (0,227). PostgreSQL 18.6 and
+roll now move it to (1,1) and reclaim space on the next visit.
+A SELECT before INSERT changes the last CTID from (1,4) to (0,230).
+The table must still have retained positions and a free cleanup lock.
+The 4096-XID history limit remains. BENCH has the plain dist costs.
+
 ## INSERT after VACUUM on estimated heaps (cand/a367-25b, 2026-12-22)
 
 INSERT and COPY now try the pages VACUUM recorded. If no page fits, they
