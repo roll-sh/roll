@@ -13746,6 +13746,17 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H prefix and tie probes after the outer error correction (agent 365, 2026-12-22)
+
+| SF 0.05, plain dist, a314ef41a3 → 328c79104f | M user instructions | Δ | M cycles | Δ | Wall ms, mean of four five-run medians | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 198.07 → 198.07 | -0.002% | 137.58 → 149.91 | +8.96% | 21.25 → 22.90 | +7.76% |
+| q05 | 158.16 → 158.13 | -0.02% | 128.81 → 131.82 | +2.34% | 22.25 → 22.25 | +0.000% |
+| q07 | 189.76 → 189.79 | +0.01% | 146.72 → 148.90 | +1.48% | 36.55 → 38.25 | +4.65% |
+| q09 | 481.08 → 481.30 | +0.05% | 397.76 → 424.32 | +6.68% | 96.92 → 104.65 | +7.97% |
+| q13 | 240.86 → 240.77 | -0.04% | 188.88 → 187.83 | -0.56% | 25.85 → 25.77 | -0.29% |
+| all | 4984.86 → 4984.73 | -0.002% | 3592.65 → 3598.66 | +0.17% | 657.83 → 668.40 | +1.61% |
+
 ## TPC-H bitmap prefix joins after the outer fetch correction (agent 365, 2026-12-22)
 
 | SF 0.05, merged PGO, 2a94e850cb → e1b2e7bc8e | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
