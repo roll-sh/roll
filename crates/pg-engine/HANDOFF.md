@@ -47187,6 +47187,20 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
+**Fence failed WAL syncs** (cand/a364-28, 2026-12-22).
+After EIO, Linux can report success on a second fdatasync despite lost
+writes. Group followers now check for closure before electing a leader
+and the leader checks again under the commit lock. A closed store can
+acknowledge only the prefix that was already durable.
+Direct commits, rotations and final shutdown wait for an outstanding
+group sync before taking the commit lock, so none can race a retry.
+A failed rotation sync also closes the store. A failed allocation of
+the next WAL still leaves the old one usable.
+One-shot file-local EIO on the base let a follower acknowledge a failed
+group and a failed rotation advance on retry. Both regressions now pass.
+No format or grouping policy change. The earlier delay proposal (27)
+is held for the mixed readers and writers latency issue.
+
 **Single-row integer groups in a batch** (cand/a364-26, 2026-12-21).
 For one int4 key, check for distinct, non-NULL slots before touching
 any state. Each group's single row supplies its sums and extrema.
