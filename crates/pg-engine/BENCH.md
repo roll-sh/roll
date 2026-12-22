@@ -3424,6 +3424,31 @@ cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts on
 `cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
 G (-21.7%).
 
+## Load gaps after heap sizing (cand/a367-15, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 | PG mean | roll mean | roll vs PG |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.055 | 1.259 | 1.259 | 1.054 | 1.054 | 1.259 | +19.5% |
+| pgbench init s1, G cycles | 0.532 | 0.490 | 0.504 | 0.549 | 0.541 | 0.497 | −8.1% |
+| pgbench init s1, client ms | 205.4 | 182.3 | 215.9 | 208.4 | 206.9 | 199.1 | −3.8% |
+| pgbench init s1, peak anon + shmem, MiB | 111.2 | 49.2 | 48.8 | 113.7 | 112.5 | 49.0 | −56.4% |
+| OLTP 100k, G instructions | 2.049 | 2.267 | 2.267 | 2.048 | 2.049 | 2.267 | +10.7% |
+| OLTP 100k, G cycles | 0.973 | 0.960 | 0.966 | 0.948 | 0.961 | 0.963 | +0.2% |
+| OLTP 100k, client ms | 335.9 | 298.1 | 306.3 | 292.0 | 314.0 | 302.2 | −3.7% |
+| OLTP 100k, peak anon + shmem, MiB | 115.9 | 64.4 | 66.0 | 115.9 | 115.9 | 65.2 | −43.7% |
+| Analytic 200k, G instructions | 6.398 | 6.464 | 6.464 | 6.400 | 6.399 | 6.464 | +1.0% |
+| Analytic 200k, G cycles | 3.201 | 2.636 | 2.686 | 3.379 | 3.290 | 2.661 | −19.1% |
+| Analytic 200k, client ms | 906.2 | 733.4 | 742.8 | 971.8 | 939.0 | 738.1 | −21.4% |
+| Analytic 200k, peak anon + shmem, MiB | 141.6 | 97.1 | 96.2 | 140.6 | 141.1 | 96.6 | −31.5% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Stock PostgreSQL 18.6 Alpine and plain dist on origin `5f25933ce5`, before the stored-column reporting fixes. |
+| Lane A | Foreign cores 0.23 for PostgreSQL then roll, 0.23 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server cgroup user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
+
 ## Heap sizing and copied compression in one pass (cand/a367-14, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
@@ -35647,6 +35672,40 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Single-row integer groups in a batch (cand/a364-26, 2026-12-21)
+
+| 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |
+|---|---|---:|---:|---:|
+| Mixed groups | 0.4071 / 0.2998 / 0.2998 / 0.4071 | 0.4071 | 0.2998 | -26.36% |
+| Float sums | 0.2187 / 0.1489 / 0.1490 / 0.2187 | 0.2187 | 0.1489 | -31.91% |
+| Text extrema | 0.3129 / 0.2331 / 0.2331 / 0.3129 | 0.3129 | 0.2331 | -25.50% |
+| Ungrouped extrema | 0.1236 / 0.1237 / 0.1237 / 0.1236 | 0.1236 | 0.1237 | +0.04% |
+| 100k groups | 0.9081 / 0.9069 / 0.9070 / 0.9070 | 0.9075 | 0.9070 | -0.06% |
+| Numeric sums and float maximum | 0.3095 / 0.2190 / 0.2190 / 0.3095 | 0.3095 | 0.2190 | -29.24% |
+| Filtered mixed groups | 1.0635 / 0.7769 / 0.7775 / 1.0634 | 1.0634 | 0.7772 | -26.92% |
+| Integer sums and text extrema | 1.0660 / 1.0741 / 1.0743 / 1.0656 | 1.0658 | 1.0742 | +0.79% |
+
+| 200k facts | G instructions | G cycles | CPU ms | Wall ms | Peak anon + shmem MiB | VmHWM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Mixed groups base | 0.4071 | 0.2754 | 88.9 | 30.7 | 61.6 | 97.5 |
+| Mixed groups candidate | 0.2998 | 0.2082 | 73.9 | 25.4 | 61.1 | 96.9 |
+| Mixed groups earlier PostgreSQL 18.6 | 0.4597 | 0.1997 | 67.1 | 35.7 | 145.4 | — |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `tools/dist.sh`, format 4, measured `34619aade4` and `17cac85e94` |
+| Method | Lane B, warm analytic fact table, one snapshot copied per arm, 4 executions per cell including one connection, server cgroup |
+| Memory | Maximum per arm, 10 ms sampling. Mixed groups ran first in the pair and in the earlier PostgreSQL profile. |
+| Settings | 2 GiB cache, 4 MiB work_mem, up to 2 workers per Gather, 8 total, fsync and synchronous_commit on |
+| Foreign cores | 0.35, earlier PostgreSQL 0.21 |
+| Results | Mixed groups matched serial PostgreSQL 18.6. Controls matched base. |
+| Profile | Earlier roll base at `8ae2192bec`, 9 warm executions, cycles:upp, LBR, period 4,000,003. Mixed aggregates spent 28.9% in batch_run itself and about 6% in packed_miss. |
+| Candidate profile | 0.15 foreign cores. Best::add_batch took 40.7% inclusive across workers, including 16.3% in changed_by. |
+| 100k groups | B/N/N/B wall 169.2 / 151.7 / 221.5 / 156.8 ms. The two candidate readings disagreed. |
+| Isolated 100k groups | N/B/B/N on 0.42 foreign cores. Both 0.9077 G instructions. CPU 140.7 to 152.5 ms (+8.4%), cycles 0.5564 to 0.5913 G. |
+| 100k group plan | Five batches, 7,416 kB disk. The profile on 0.20 foreign cores showed serial HashSpill and no batch_run samples. The timing difference remains unexplained. |
+| Differential check | 23,828 lines matched base, including EXPLAIN, negative and extreme int4 keys, NULLs, decimal scales, NaNs, signed zeros and low work_mem. |
 
 ## Repeated text groups in a hash join (cand/a364-25, 2026-12-21)
 
