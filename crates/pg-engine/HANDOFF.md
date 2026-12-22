@@ -41729,6 +41729,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Batched composite key prefixes (agent 365, cand/a365-12, 2026-12-22)
+
+At SF 0.05 the connection thread spent 182 ms of CPU on q03/q05/q07 against 54 ms in
+PostgreSQL 18.6. Whole inner and left joins can now batch probes of a modelled btree
+prefix when the complete keys are distinct. Keep index order within each probe and
+charge serial fetches as consumed. On an exact bitmap input select displaced rows
+before restoring heap order. The first attempt saved nothing because lineitem had
+13 initialized empty pages past 5,643 visible pages. For multirow lookups only,
+every missing visibility bit may be accounted for by that empty, unmarked tail.
+The timing probe now finds 62 ms of leader CPU on those three. Full-key q09 also
+benefits from the empty-tail check. See BENCH for the alternating pairs.
+Merged PGO cut total wall 17.41% at SF 0.05 and 1.32% at SF1. Watch SF1 q13
+(+1.87% wall, +0.68% cycles). Its cache-miss excess disappeared with both servers
+warm. Next gaps include q21's semi and anti probes and q15's grouped bitmap.
+
 ## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
 
 A cast error on the third match charged all 16 ties of the first probe.
