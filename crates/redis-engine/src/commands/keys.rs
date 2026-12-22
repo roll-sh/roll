@@ -437,33 +437,15 @@ pub fn copy(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Ok(Reply::Int(0));
     }
     let old_kind = cx.eng.dbs[to].keys.get(dst).map(|e| e.value().kind());
-    // Module types without a copy callback: the error comes before REPLACE deletes the
-    // destination (an expired one is gone already, by `lookupKeyWrite`).
-    let uncopyable = matches!(entry.value, crate::value::Value::Sketch(_) | crate::value::Value::VSet(_) | crate::value::Value::Sug(_));
-    if old_kind.is_some() && !(uncopyable && exists) {
+    if old_kind.is_some() {
         cx.eng.dbs[to].remove(dst);
         cx.eng.sig.touch(to as u16, dst);
     }
-    if uncopyable {
-        return Err(Error::new("ERR not supported for this module key"));
-    }
     let mut entry = entry;
-    // RedisTimeSeries' `CopySeries`: no links to other series, named after the copy, indexed.
-    let ts_labels = match &mut entry.value {
-        crate::value::Value::Ts(t) => {
-            **t = crate::commands::ts::copy_series(t, dst);
-            Some(t.labels.clone())
-        }
-        _ => None,
-    };
     entry.lru = cx.eng.new_lru(now);
     entry.rekey(src.len(), dst.len(), true);
     let new_kind = entry.value.kind();
     cx.put_entry(to, dst, entry);
-    if let Some(labels) = ts_labels {
-        cx.eng.ts.index.remove(dst);
-        cx.eng.ts.index.add(dst, &labels);
-    }
     cx.changes(1);
     cx.eng.sig.notify(notify::GENERIC, "copy_to", to as u16, dst);
     if let Some(k) = old_kind.filter(|_| exists) {
@@ -489,11 +471,8 @@ pub fn dump(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Ok(Reply::Nil);
     }
     let db = cx.db_index();
-    let mut e = cx.eng.dbs[db].keys.get_mut(&args[1]).expect("found");
-    if let Some(v) = e.aggregate_mut() {
-        v.prepare_save();
-    }
-    Ok(Reply::Bulk(Bytes::from(crate::rdb::dump(e.as_ref().value(), now))))
+    let e = cx.eng.dbs[db].keys.get(&args[1]).expect("found");
+    Ok(Reply::Bulk(Bytes::from(crate::rdb::dump(e.value(), now))))
 }
 
 /// `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME s] [FREQ f]` (`restoreCommand`).
@@ -535,18 +514,13 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(Error::new("ERR Invalid TTL value, must be >= 0"));
     }
     let now = cx.now;
-    let reg = cx.eng.hub.templates.clone();
-    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), &reg, now, cx.eng.debug.skip_checksum) {
+    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), now, cx.eng.debug.skip_checksum) {
         Ok(v) => v,
         Err(crate::rdb::RdbError::Version(_) | crate::rdb::RdbError::Checksum) => {
             return Err(Error::new("ERR DUMP payload version or checksum are wrong"));
         }
         Err(_) => return Err(Error::new("ERR Bad data format")),
     };
-    if matches!(value, crate::value::Value::Ts(_)) {
-        // Loading a series subscribes RedisTimeSeries to keyspace events (`NewSeries`).
-        cx.eng.sig.ts_hook = true;
-    }
     let at = if ttl != 0 && !absttl { ttl.wrapping_add(now) } else { ttl };
     let old_kind = cx.peek(key).map(|e| e.value().kind()).filter(|_| replace);
     let deleted = replace && cx.delete(key);
@@ -582,7 +556,7 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 /// The `overwritten` (and on a type change `type_changed`) events of a replaced key.
 fn overwritten(cx: &mut Cx, db: usize, key: &[u8], old: crate::value::Kind, new: crate::value::Kind) {
     cx.eng.sig.notify(notify::OVERWRITTEN, "overwritten", db as u16, key);
-    if old.obj_type_changed(new) {
+    if old != new {
         cx.eng.sig.notify(notify::TYPE_CHANGED, "type_changed", db as u16, key);
     }
 }

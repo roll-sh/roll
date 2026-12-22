@@ -445,7 +445,6 @@ pub struct MemOverhead {
     pub overhead: u64,
     pub dataset: u64,
     pub clients_mem: u64,
-    pub tmpl_mem: u64,
     pub vm_eval: u64,
     pub vm_functions: u64,
     pub scripts_eval: u64,
@@ -492,7 +491,6 @@ pub fn mem_overhead(eng: &mut Engine, now: i64) -> MemOverhead {
         overhead,
         dataset: used.saturating_sub(overhead),
         clients_mem,
-        tmpl_mem: eng.hub.templates.stats().mem as u64,
         vm_eval,
         vm_functions,
         scripts_eval,
@@ -622,7 +620,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
     if want.has("memory") {
         begin(&mut s, "# Memory");
         let mh = mem_overhead(eng, now);
-        let MemOverhead { used, rss, peak, startup, overhead, dataset, clients_mem, tmpl_mem, vm_eval, vm_functions, scripts_eval, functions, .. } = mh;
+        let MemOverhead { used, rss, peak, startup, overhead, dataset, clients_mem, vm_eval, vm_functions, scripts_eval, functions, .. } = mh;
         let sc = &eng.scripting;
         let net = used.saturating_sub(startup);
         let pct = |a: u64, b: u64| if b > 0 { a as f64 * 100.0 / b as f64 } else { 0.0 };
@@ -635,7 +633,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
              used_memory_dataset_perc:{:.2}%\r\nallocator_allocated:{used}\r\nallocator_active:{used}\r\nallocator_resident:{rss}\r\nallocator_muzzy:0\r\n\
              total_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
              used_memory_scripts_eval:{scripts_eval}\r\nnumber_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\nused_memory_vm_functions:{vm_functions}\r\n\
-             used_memory_vm_total:{}\r\nused_memory_vm_total_human:{}\r\nused_memory_functions:{functions}\r\nused_memory_hash_templates:{tmpl_mem}\r\nused_memory_scripts:{}\r\n\
+             used_memory_vm_total:{}\r\nused_memory_vm_total_human:{}\r\nused_memory_functions:{functions}\r\nused_memory_scripts:{}\r\n\
              used_memory_scripts_human:{}\r\nmaxmemory:{}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:1.00\r\nallocator_frag_bytes:0\r\n\
              allocator_rss_ratio:{:.2}\r\nallocator_rss_bytes:{}\r\nrss_overhead_ratio:1.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:{:.2}\r\nmem_fragmentation_bytes:{}\r\n\
              mem_not_counted_for_evict:0\r\nmem_replication_backlog:{}\r\nmem_total_replication_buffers:0\r\nmem_replica_full_sync_buffer:0\r\nmem_clients_slaves:0\r\n\
@@ -735,7 +733,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
              client_query_buffer_limit_disconnections:{qbuf_disconnections}\r\nclient_output_buffer_limit_disconnections:{obuf_disconnections}\r\nreply_buffer_shrinks:{}\r\nreply_buffer_expands:{}\r\n\
              eventloop_cycles:{}\r\neventloop_duration_sum:{}\r\neventloop_duration_cmd_sum:{}\r\ninstantaneous_eventloop_cycles_per_sec:{}\r\ninstantaneous_eventloop_duration_usec:{}\r\n\
              eventloop_cycles_with_clients_processing:{}\r\ntotal_client_processing_events:{}\r\navg_pipeline_length_sum:{}\r\navg_pipeline_length_cnt:{}\r\navg_pipeline_length:{:.2}\r\n\
-             slowlog_commands_count:{}\r\nslowlog_commands_time_ms_max:{:.2}\r\nslowlog_commands_time_ms_sum:{:.2}\r\nhash_templates:{}\r\nhash_template_keys:{}\r\n\
+             slowlog_commands_count:{}\r\nslowlog_commands_time_ms_max:{:.2}\r\nslowlog_commands_time_ms_sum:{:.2}\r\n\
              acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\n",
             counters.connections,
             st.commands,
@@ -793,8 +791,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             st.slowlog_count,
             st.slowlog_us_max as f64 / 1000.0,
             st.slowlog_us_sum as f64 / 1000.0,
-            eng.hub.templates.stats().templates,
-            eng.hub.templates.stats().keys,
             acl[0],
             acl[1],
             acl[2],
@@ -862,16 +858,9 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(s, "used_cpu_sys_main_thread:{tsys}\r\nused_cpu_user_main_thread:{tuser}\r\n");
     }
 
-    if want.has("hotkeys") {
-        begin(&mut s, "# Hotkeys");
-        if let Some(h) = &eng.hotkeys {
-            let _ = write!(s, "hotkeys-tracking-active:{}\r\nhotkeys-cmd-cpu-time:{}\r\n", h.active as i32, h.cpu_time);
-        }
-    }
-
     if want.has("module_list") || want.names.contains("modules") {
         begin(&mut s, "# Modules");
-        for m in eng.modules.modules() {
+        for m in crate::modules::LIST {
             let _ = write!(
                 s,
                 "module:name={},ver={},api=1,filters=0,usedby=[{}],using=[{}],options=[{}]\r\n",
@@ -971,18 +960,6 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
                     s.push_str(&line);
                     s.push_str("\r\n");
                 }
-            }
-        }
-    }
-
-    // The modules' own sections (`modulesCollectInfo`): only search registers an INFO callback.
-    // Given for "everything" and "modules", else for the sections named (or the module's name).
-    let pick = want.everything || want.names.contains("modules");
-    if pick || want.names.iter().any(|n| n.starts_with("search")) {
-        for (name, body) in crate::search::info::sections(eng) {
-            if pick || want.names.contains(name) || want.names.contains("search") {
-                begin(&mut s, &format!("# {name}"));
-                s.push_str(&body);
             }
         }
     }

@@ -13,7 +13,7 @@ use crate::commands::{Command, Error, WRONGTYPE};
 use crate::db::Db;
 use crate::engine::{BlockReq, Effect, Engine, Mode, Signals};
 use crate::notify;
-use crate::types::{Array, Hash, List, Set, Stream, ZSet};
+use crate::types::{Hash, List, Set, Stream, ZSet};
 use crate::keyspace::{Fields, FieldsMut, KvMut, KvRef};
 use crate::object::{Object, ObjectMut};
 use crate::value::{Entry, Kind, Str, Value, ValueRef};
@@ -253,52 +253,15 @@ impl<'a> KeyMut<'a> {
         }
     }
 
-    pub fn array(&mut self) -> &mut Array {
-        match self.settled().aggregate_mut() {
-            Some(Value::Array(x)) => x,
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
-
-    pub fn json(&mut self) -> &mut crate::json::Json {
-        match self.settled().aggregate_mut() {
-            Some(Value::Json(x)) => x,
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
-
-    pub fn sketch(&mut self) -> &mut crate::bloom::Sketch {
-        match self.settled().aggregate_mut() {
-            Some(Value::Sketch(x)) => x,
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
-
-    pub fn vset(&mut self) -> &mut crate::vset::VSet {
-        match self.settled().aggregate_mut() {
-            Some(Value::VSet(x)) => x,
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
-
-    pub fn sug(&mut self) -> &mut crate::search::trie::Trie {
-        match self.settled().aggregate_mut() {
-            Some(Value::Sug(x)) => x,
-            _ => unreachable!("type checked by lookup"),
-        }
-    }
 }
 
 impl Drop for KeyMut<'_> {
     fn drop(&mut self) {
         // One look at what the change left.
-        let (json, slot, empty) = {
+        let (slot, empty) = {
             let v = self.settled().as_ref().value();
-            (matches!(v, ValueRef::Json(_)), v.size_slot(), v.is_empty_aggregate())
+            (v.size_slot(), v.is_empty_aggregate())
         };
-        if json && let Some(Value::Json(j)) = self.entry.aggregate_mut() {
-            j.refresh();
-        }
         let new = self.entry.value_mem();
         *self.mem = (*self.mem + new).saturating_sub(self.old);
         if self.changed {
@@ -416,7 +379,6 @@ impl<'a> Cx<'a> {
     typed_get!(get_set, Set, Set);
     typed_get!(get_zset, ZSet, ZSet);
     typed_get!(get_stream, Stream, Stream);
-    typed_get!(get_array, Array, Array);
 
     /// Mutable access to an existing key (any type).
     pub fn get_mut(&mut self, key: &[u8]) -> Option<KeyMut<'_>> {
@@ -559,7 +521,7 @@ impl<'a> Cx<'a> {
                 }
                 if events {
                     self.eng.sig.notify(notify::OVERWRITTEN, "overwritten", db as u16, key);
-                    if old_kind.obj_type_changed(new_kind) {
+                    if old_kind != new_kind {
                         self.eng.sig.notify(notify::TYPE_CHANGED, "type_changed", db as u16, key);
                     }
                 }

@@ -1,10 +1,6 @@
 //! Values stored in the keyspace.
 
-use crate::bloom::{Sketch, SketchKind};
-use crate::json::Json;
-use crate::types::{Array, Hash, List, Set, Stream, ZSet};
-use crate::ts::Series;
-use crate::vset::VSet;
+use crate::types::{Hash, List, Set, Stream, ZSet};
 
 /// A byte string with up to 23 bytes stored inline (no allocation): keys, small values, members.
 pub type Str = crate::bytestr::Str;
@@ -22,26 +18,9 @@ pub enum Kind {
     Set,
     ZSet,
     Stream,
-    Array,
-    /// RedisJSON documents (a module type).
-    Json,
-    /// RedisBloom's module types.
-    Sketch(SketchKind),
-    /// Vector sets (a module type).
-    VSet,
-    Ts,
-    /// RediSearch's suggestion dictionaries (FT.SUGADD), a module type.
-    Sug,
 }
 
 impl Kind {
-    /// Whether Redis' object types (`o->type`) differ: `type_changed` fires on that, and every
-    /// module type is `OBJ_MODULE` (a TS key replaced by a JSON document doesn't fire it).
-    pub fn obj_type_changed(self, other: Kind) -> bool {
-        let module = |k: Kind| matches!(k, Kind::Json | Kind::Sketch(_) | Kind::VSet | Kind::Ts | Kind::Sug);
-        if module(self) && module(other) { false } else { self != other }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Kind::String => "string",
@@ -50,20 +29,11 @@ impl Kind {
             Kind::Set => "set",
             Kind::ZSet => "zset",
             Kind::Stream => "stream",
-            Kind::Array => "array",
-            Kind::Json => "ReJSON-RL",
-            Kind::Sketch(k) => k.name(),
-            Kind::VSet => crate::vset::TYPE_NAME,
-            Kind::Ts => crate::ts::TYPE_NAME,
-            Kind::Sug => crate::search::trie::TYPE_NAME,
         }
     }
 
     pub fn parse(s: &[u8]) -> Option<Kind> {
         let lower = s.to_ascii_lowercase();
-        if let Some(k) = SketchKind::parse(&lower) {
-            return Some(Kind::Sketch(k));
-        }
         Some(match lower.as_slice() {
             b"string" => Kind::String,
             b"list" => Kind::List,
@@ -71,11 +41,6 @@ impl Kind {
             b"set" => Kind::Set,
             b"zset" => Kind::ZSet,
             b"stream" => Kind::Stream,
-            b"array" => Kind::Array,
-            b"rejson-rl" => Kind::Json,
-            b"vectorset" => Kind::VSet,
-            b"tsdb-type" => Kind::Ts,
-            b"trietype0" => Kind::Sug,
             _ => return None,
         })
     }
@@ -89,25 +54,9 @@ pub enum Value {
     Set(Box<Set>),
     ZSet(Box<ZSet>),
     Stream(Box<Stream>),
-    Array(Box<Array>),
-    Json(Box<Json>),
-    Sketch(Box<Sketch>),
-    VSet(Box<VSet>),
-    Ts(Box<Series>),
-    Sug(Box<crate::search::trie::Trie>),
 }
 
 impl Value {
-    /// What a module's `rdb_save` does to the value it serializes: a t-digest compresses its
-    /// buffered samples (DUMP, DEBUG OBJECT, MIGRATE, SAVE; not forked saves).
-    pub fn prepare_save(&mut self) {
-        if let Value::Sketch(x) = self
-            && let crate::bloom::Sketch::TDigest(t) = &mut **x
-        {
-            let _ = t.compress();
-        }
-    }
-
     pub fn str(b: &[u8]) -> Self {
         Value::Str(Str::from_slice(b))
     }
@@ -148,12 +97,6 @@ impl Value {
             Value::Set(x) => ValueRef::Set(x),
             Value::ZSet(x) => ValueRef::ZSet(x),
             Value::Stream(x) => ValueRef::Stream(x),
-            Value::Array(x) => ValueRef::Array(x),
-            Value::Json(x) => ValueRef::Json(x),
-            Value::Sketch(x) => ValueRef::Sketch(x),
-            Value::VSet(x) => ValueRef::VSet(x),
-            Value::Ts(x) => ValueRef::Ts(x),
-            Value::Sug(x) => ValueRef::Sug(x),
         }
     }
 
@@ -165,9 +108,6 @@ impl Value {
             Kind::Set => Value::Set(Box::default()),
             Kind::ZSet => Value::ZSet(Box::default()),
             Kind::Stream => Value::Stream(Box::default()),
-            Kind::Array => Value::Array(Box::default()),
-            Kind::Json => Value::Json(Box::default()),
-            Kind::Sketch(_) | Kind::VSet | Kind::Ts | Kind::Sug => unreachable!("module values are created by their commands"),
         }
     }
 
@@ -186,12 +126,6 @@ impl Value {
             Value::Set(x) => std::mem::size_of::<Set>() + x.mem(),
             Value::ZSet(z) => std::mem::size_of::<ZSet>() + z.mem(),
             Value::Stream(x) => std::mem::size_of::<Stream>() + x.mem(),
-            Value::Array(x) => std::mem::size_of::<Array>() + x.mem(),
-            Value::Json(j) => std::mem::size_of::<Json>() + j.mem(),
-            Value::Sketch(s) => std::mem::size_of::<Sketch>() + s.mem(),
-            Value::VSet(v) => v.mem_usage() as usize,
-            Value::Ts(t) => t.approx_mem(),
-            Value::Sug(t) => t.mem_usage(),
         }
     }
 
@@ -207,12 +141,6 @@ pub enum ValueRef<'a> {
     Set(&'a Set),
     ZSet(&'a ZSet),
     Stream(&'a Stream),
-    Array(&'a Array),
-    Json(&'a Json),
-    Sketch(&'a Sketch),
-    VSet(&'a VSet),
-    Ts(&'a Series),
-    Sug(&'a crate::search::trie::Trie),
 }
 
 impl<'a> ValueRef<'a> {
@@ -225,12 +153,6 @@ impl<'a> ValueRef<'a> {
             ValueRef::Set(_) => Kind::Set,
             ValueRef::ZSet(_) => Kind::ZSet,
             ValueRef::Stream(_) => Kind::Stream,
-            ValueRef::Array(_) => Kind::Array,
-            ValueRef::Json(_) => Kind::Json,
-            ValueRef::Sketch(s) => Kind::Sketch(s.kind()),
-            ValueRef::VSet(_) => Kind::VSet,
-            ValueRef::Ts(_) => Kind::Ts,
-            ValueRef::Sug(_) => Kind::Sug,
         }
     }
 
@@ -244,12 +166,6 @@ impl<'a> ValueRef<'a> {
             ValueRef::Set(x) => x.alloc_size(),
             ValueRef::ZSet(z) => z.alloc_size(),
             ValueRef::Stream(x) => x.alloc_size(),
-            ValueRef::Array(x) => x.mem(),
-            ValueRef::Json(j) => j.usage(),
-            ValueRef::Sketch(s) => s.mem_usage() as usize,
-            ValueRef::VSet(v) => v.mem_usage() as usize,
-            ValueRef::Ts(t) => t.mem_usage(0),
-            ValueRef::Sug(t) => t.mem_usage(),
         }
     }
 
@@ -257,12 +173,11 @@ impl<'a> ValueRef<'a> {
     #[inline]
     pub fn is_empty_aggregate(self) -> bool {
         match self {
-            ValueRef::Str(_) | ValueRef::Stream(_) | ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => false,
+            ValueRef::Str(_) | ValueRef::Stream(_) => false,
             ValueRef::List(l) => l.is_empty(),
             ValueRef::Hash(h) => h.is_empty(),
             ValueRef::Set(x) => x.is_empty(),
             ValueRef::ZSet(z) => z.is_empty(),
-            ValueRef::Array(a) => a.is_empty(),
         }
     }
 
@@ -283,8 +198,6 @@ impl<'a> ValueRef<'a> {
             ValueRef::Set(x) => x.encoding(),
             ValueRef::ZSet(z) => z.encoding(),
             ValueRef::Stream(_) => "stream",
-            ValueRef::Array(_) => "sliced-array",
-            ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => "raw",
         }
     }
 
@@ -297,7 +210,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::Set(s) => (2, s.len()),
             ValueRef::ZSet(z) => (3, z.len()),
             ValueRef::Hash(h) => (4, h.len()),
-            ValueRef::Stream(_) | ValueRef::Array(_) | ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => return NO_SIZE,
+            ValueRef::Stream(_) => return NO_SIZE,
         };
         let bin = (usize::BITS - n.leading_zeros()) as usize;
         (t * SIZE_BINS + bin.min(SIZE_BINS - 1)) as u16
@@ -312,12 +225,6 @@ impl<'a> ValueRef<'a> {
             ValueRef::Set(x) => Value::Set(Box::new(x.clone())),
             ValueRef::ZSet(x) => Value::ZSet(Box::new(x.clone())),
             ValueRef::Stream(x) => Value::Stream(Box::new(x.clone())),
-            ValueRef::Array(x) => Value::Array(Box::new(x.clone())),
-            ValueRef::Json(x) => Value::Json(Box::new(x.clone())),
-            ValueRef::Sketch(x) => Value::Sketch(Box::new(x.clone())),
-            ValueRef::VSet(x) => Value::VSet(Box::new(x.clone())),
-            ValueRef::Ts(x) => Value::Ts(Box::new(x.clone())),
-            ValueRef::Sug(x) => Value::Sug(Box::new(x.clone())),
         }
     }
 }
@@ -355,7 +262,7 @@ impl Entry {
     }
 }
 
-/// Not counted in the keysizes histogram (streams, arrays).
+/// Not counted in the keysizes histogram (streams).
 pub const NO_SIZE: u16 = u16::MAX;
 /// Keysizes histogram dimensions: strings, lists, sets, zsets, hashes × power-of-two bins.
 pub const SIZE_TYPES: usize = 5;

@@ -142,22 +142,11 @@ async fn redis_replication_protocol() {
     cmd(&mut r, &["HSET", "h", "f", "v"]).await;
     cmd(&mut r, &["RPUSH", "l", "x", "y"]).await;
     cmd(&mut r, &["SET", "exp", "v", "EX", "1000"]).await;
-    // Template hashes: the snapshot has template records and keys referencing them.
-    cmd(&mut r, &["HIMPORT", "PREPARE", "fs", "b", "a", "ccc"]).await;
-    cmd(&mut r, &["HIMPORT", "SET", "t1", "fs", "1", "2", "3"]).await;
-    cmd(&mut r, &["HIMPORT", "SET", "t2", "fs", "1", &"v".repeat(100), "3"]).await;
     cmd(&mut r, &["FUNCTION", "LOAD", "#!lua name=rlib\nredis.register_function('rf', function() return 1 end)"]).await;
     cmd(&mut r, &["SELECT", "2"]).await;
     cmd(&mut r, &["SET", "b", "2"]).await;
     cmd(&mut r, &["SELECT", "0"]).await;
-    // Time series: a compaction rule (its links travel in the snapshot), labels to reindex.
-    cmd(&mut r, &["TS.CREATE", "tsrc", "LABELS", "k", "v"]).await;
-    cmd(&mut r, &["TS.CREATE", "tdst"]).await;
-    cmd(&mut r, &["TS.CREATERULE", "tsrc", "tdst", "AGGREGATION", "sum", "10"]).await;
-    cmd(&mut r, &["TS.MADD", "tsrc", "1", "1", "tsrc", "5", "2", "tsrc", "12", "3"]).await;
-    // The image's modules (its entrypoint loads them for the main server), for the module values.
-    let modules = "$(for m in /usr/local/lib/redis/modules/*.so; do printf -- '--loadmodule %s ' \"$m\"; done)";
-    let started = ctr.sh(&format!("redis-server --port 6390 {modules} --replicaof host.docker.internal {rport} --daemonize yes --save '' --logfile /tmp/r.log"));
+    let started = ctr.sh(&format!("redis-server --port 6390 --replicaof host.docker.internal {rport} --daemonize yes --save '' --logfile /tmp/r.log"));
     let synced = || ctr.cli(&["-p", "6390", "INFO", "replication"]).contains("master_link_status:up");
     for _ in 0..300 {
         if synced() {
@@ -172,19 +161,8 @@ async fn redis_replication_protocol() {
     assert_eq!(ctr.cli(&["-p", "6390", "-n", "2", "GET", "b"]), "2");
     assert!(ctr.cli(&["-p", "6390", "TTL", "exp"]).parse::<i64>().unwrap() > 900);
     assert!(ctr.cli(&["-p", "6390", "FUNCTION", "LIST"]).contains("rlib"));
-    assert_eq!(ctr.cli(&["-p", "6390", "OBJECT", "ENCODING", "t1"]), "template-listpack");
-    assert_eq!(ctr.cli(&["-p", "6390", "HGETALL", "t1"]), "a\n2\nb\n1\nccc\n3");
-    assert_eq!(ctr.cli(&["-p", "6390", "OBJECT", "ENCODING", "t2"]), "template-array");
-    assert_eq!(field(&ctr.cli(&["-p", "6390", "INFO", "stats"]), "hash_template_keys").as_deref(), Some("2"));
-    assert_eq!(ctr.cli(&["-p", "6390", "TS.RANGE", "tdst", "-", "+"]), "0\n3");
-    assert_eq!(ctr.cli(&["-p", "6390", "TS.RANGE", "tdst", "-", "+", "LATEST"]), "0\n3\n10\n3");
-    assert_eq!(ctr.cli(&["-p", "6390", "TS.QUERYINDEX", "k=v"]), "tsrc");
-    // The stream after the snapshot (HIMPORT SET goes as a RESTORE).
-    cmd(&mut r, &["HIMPORT", "SET", "t3", "fs", "4", "5", "6"]).await;
     cmd(&mut r, &["SET", "c", "3"]).await;
     cmd(&mut r, &["DEL", "a"]).await;
-    cmd(&mut r, &["TS.ADD", "tsrc", "25", "4"]).await;
-    cmd(&mut r, &["TS.INCRBY", "tsrc", "1", "TIMESTAMP", "26"]).await;
     cmd(&mut r, &["INCR", "n"]).await;
     cmd(&mut r, &["INCR", "n"]).await;
     cmd(&mut r, &["SELECT", "2"]).await;
@@ -192,12 +170,8 @@ async fn redis_replication_protocol() {
     cmd(&mut r, &["SELECT", "0"]).await;
     eventually("writes to reach the Redis replica", || ctr.cli(&["-p", "6390", "GET", "n"]) == "2").await;
     assert_eq!(ctr.cli(&["-p", "6390", "GET", "c"]), "3");
-    assert_eq!(ctr.cli(&["-p", "6390", "OBJECT", "ENCODING", "t3"]), "template-listpack");
-    assert_eq!(ctr.cli(&["-p", "6390", "HGETALL", "t3"]), "a\n5\nb\n4\nccc\n6");
     assert_eq!(ctr.cli(&["-p", "6390", "EXISTS", "a"]), "0");
     assert_eq!(ctr.cli(&["-p", "6390", "-n", "2", "EXISTS", "b"]), "0");
-    assert_eq!(ctr.cli(&["-p", "6390", "TS.RANGE", "tdst", "-", "+"]), "0\n3\n10\n3");
-    assert_eq!(ctr.cli(&["-p", "6390", "TS.GET", "tsrc"]), "26\n5");
     // Lazily expired hash fields (active expiry off): reads that only hide them propagate
     // nothing, the ones that delete them propagate HDELs (several in one MULTI/EXEC), and the
     // last field's HDEL takes the key on the replica too.
@@ -262,12 +236,6 @@ async fn redis_replication_protocol() {
     cmd(&mut m, &["ZADD", "mz", "1", "a", "2", "b"]).await;
     cmd(&mut m, &["XADD", "ms", "1-1", "f", "v"]).await;
     cmd(&mut m, &["SET", "mexp", "v", "EX", "1000"]).await;
-    cmd(&mut m, &["HIMPORT", "PREPARE", "fs", "y", "x"]).await;
-    cmd(&mut m, &["HIMPORT", "SET", "mt", "fs", "1", "2"]).await;
-    cmd(&mut m, &["TS.CREATE", "msrc", "LABELS", "q", "1"]).await;
-    cmd(&mut m, &["TS.CREATE", "mdst"]).await;
-    cmd(&mut m, &["TS.CREATERULE", "msrc", "mdst", "AGGREGATION", "max", "10"]).await;
-    cmd(&mut m, &["TS.MADD", "msrc", "1", "7", "msrc", "11", "2"]).await;
     cmd(&mut m, &["FUNCTION", "LOAD", "REPLACE", "#!lua name=mlib\nredis.register_function{function_name='mf', callback=function() return 2 end, flags={'no-writes'}}"]).await;
     let (r2_addr, mut r2) = roll_server().await;
     let mport = master_addr.rsplit(':').next().unwrap().to_string();
@@ -287,11 +255,7 @@ async fn redis_replication_protocol() {
     assert_eq!(text(&cmd(&mut r2, &["HGET", "mh", "b"]).await), "2");
     assert_eq!(text(&cmd(&mut r2, &["ZSCORE", "mz", "b"]).await), "2");
     assert_eq!(cmd(&mut r2, &["XLEN", "ms"]).await, Reply::Int(1));
-    assert_eq!(text(&cmd(&mut r2, &["OBJECT", "ENCODING", "mt"]).await), "template-listpack");
-    assert_eq!(text(&cmd(&mut r2, &["HGET", "mt", "y"]).await), "1");
     assert_eq!(cmd(&mut r2, &["FCALL_RO", "mf", "0"]).await, Reply::Int(2));
-    assert_eq!(format!("{:?}", cmd(&mut r2, &["TS.RANGE", "mdst", "-", "+"]).await), "Array([Array([Int(0), Status(\"7\")])])");
-    assert_eq!(format!("{:?}", cmd(&mut r2, &["TS.QUERYINDEX", "q=1"]).await), "Array([Bulk(b\"msrc\")])");
     assert!(text(&cmd(&mut r2, &["SET", "x", "1"]).await).starts_with("READONLY"));
     let i = info(&mut r2, "replication").await;
     assert_eq!(field(&i, "role").as_deref(), Some("slave"), "{i}");
@@ -301,7 +265,6 @@ async fn redis_replication_protocol() {
     assert_eq!(field(&i, "master_replid"), field(&mi, "master_replid"));
     // The stream: plain writes, a transaction, a script's effects, expiry.
     cmd(&mut m, &["SET", "m2", "w"]).await;
-    cmd(&mut m, &["HIMPORT", "SET", "mt2", "fs", "3", "4"]).await;
     cmd(&mut m, &["DEL", "m1"]).await;
     cmd(&mut m, &["MULTI"]).await;
     cmd(&mut m, &["INCR", "tx"]).await;
@@ -309,7 +272,6 @@ async fn redis_replication_protocol() {
     cmd(&mut m, &["EXEC"]).await;
     cmd(&mut m, &["EVAL", "redis.call('SET', 'ev', 'x') return 1", "0"]).await;
     cmd(&mut m, &["SET", "gone", "v", "PX", "50"]).await;
-    cmd(&mut m, &["TS.ADD", "msrc", "21", "9"]).await;
     eventually_async("the stream from Redis", || {
         let addr = r2_addr;
         async move {
@@ -319,11 +281,8 @@ async fn redis_replication_protocol() {
     })
     .await;
     assert_eq!(text(&cmd(&mut r2, &["GET", "m2"]).await), "w");
-    assert_eq!(text(&cmd(&mut r2, &["OBJECT", "ENCODING", "mt2"]).await), "template-listpack");
-    assert_eq!(text(&cmd(&mut r2, &["HGET", "mt2", "x"]).await), "4");
     assert_eq!(cmd(&mut r2, &["EXISTS", "m1"]).await, Reply::Int(0));
     assert_eq!(text(&cmd(&mut r2, &["GET", "tx"]).await), "2");
-    assert_eq!(format!("{:?}", cmd(&mut r2, &["TS.RANGE", "mdst", "-", "+"]).await), "Array([Array([Int(0), Status(\"7\")]), Array([Int(10), Status(\"2\")])])");
     let role = format!("{:?}", cmd(&mut r2, &["ROLE"]).await);
     assert!(role.contains("slave") && role.contains("connected"), "{role}");
     // Redis' WAIT is answered through our ACKs.

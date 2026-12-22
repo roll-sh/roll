@@ -5,9 +5,7 @@
 //! `COMMAND GETKEYS`), its group (ACL categories, `COMMAND DOCS`) and optional subcommands.
 
 pub mod acl;
-pub mod arrays;
 pub mod bitmaps;
-pub mod bloom;
 pub mod debug;
 pub mod geo;
 pub mod hashes;
@@ -15,9 +13,7 @@ pub mod hll;
 pub mod keys;
 pub mod meta;
 pub mod client;
-pub mod hotkeys;
 pub mod info;
-pub mod json;
 pub mod lolwut;
 pub mod persist;
 pub mod replication;
@@ -28,23 +24,11 @@ pub mod multi;
 pub mod order;
 pub mod pubsub;
 pub mod scripting;
-pub mod ft;
-pub mod ft_admin;
-pub mod ft_aggregate;
-pub mod ft_debug;
-pub mod ft_doc;
-pub mod ft_query;
-pub mod ft_spell;
-pub mod ft_sug;
-pub mod search;
 pub mod server;
 pub mod sets;
-pub mod sketch;
 pub mod sort;
 pub mod streams;
 pub mod strings;
-pub mod ts;
-pub mod vset;
 pub mod zsets;
 
 use crate::cx::Cx;
@@ -156,7 +140,6 @@ pub enum Group {
     Stream,
     Bitmap,
     Array,
-    Module,
 }
 
 impl Group {
@@ -179,7 +162,6 @@ impl Group {
             Group::Stream => "stream",
             Group::Bitmap => "bitmap",
             Group::Array => "array",
-            Group::Module => "module",
         }
     }
 }
@@ -380,19 +362,11 @@ pub fn table() -> &'static Table {
             sort::COMMANDS,
             zsets::COMMANDS,
             streams::COMMANDS,
-            arrays::COMMANDS,
             bitmaps::COMMANDS,
             hll::COMMANDS,
             geo::COMMANDS,
             scripting::COMMANDS,
             migrate::COMMANDS,
-            hotkeys::COMMANDS,
-            json::COMMANDS,
-            bloom::COMMANDS,
-            sketch::COMMANDS,
-            vset::COMMANDS,
-            ts::COMMANDS,
-            search::COMMANDS,
         ] {
             for c in family {
                 // Modules may register uppercase names (VADD): lookups are by lowercase name.
@@ -437,25 +411,6 @@ fn lookup_uncached(name: &[u8]) -> Option<&'static Command> {
     lower.copy_from_slice(name);
     lower.make_ascii_lowercase();
     table().by_name.get(std::str::from_utf8(lower).ok()?).copied()
-}
-
-/// The module a command belongs to (`MODULE LIST` names), `None` for core commands.
-pub fn module_of(c: &Command) -> Option<&'static str> {
-    if c.group != Group::Module {
-        return None;
-    }
-    let n = c.name.to_ascii_lowercase();
-    Some(if n.starts_with("json.") {
-        "ReJSON"
-    } else if ["bf.", "cf.", "cms.", "topk.", "tdigest."].iter().any(|p| n.starts_with(p)) {
-        "bf"
-    } else if n.starts_with("ts.") || n.starts_with("timeseries.") {
-        "timeseries"
-    } else if n.starts_with("ft.") || n.starts_with("_ft.") || n.starts_with("search.") {
-        "search"
-    } else {
-        crate::vset::TYPE_NAME
-    })
 }
 
 /// What CLIENT LIST shows as the command of `args` (Redis' `lastcmd`, set before checks):

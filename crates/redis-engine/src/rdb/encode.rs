@@ -1,10 +1,8 @@
 //! Value → RDB, byte-identical to Redis 8 (`rdbSaveObject` and friends).
 
 use super::listpack::LpWriter;
-use crate::bloom::{ModuleOut, Sketch};
 use super::{RDB_VERSION, crc64, lzf, op, ty};
 use crate::types::stream::{Stream, StreamId};
-use crate::types::array::{self, Array, Decoded};
 use crate::types::{Hash, List, Set, ZSet};
 use crate::util::parse_i64;
 use crate::value::ValueRef;
@@ -68,16 +66,9 @@ pub(crate) fn double2ll(d: f64) -> Option<i64> {
     (l as f64 == d).then_some(l)
 }
 
-/// `rdbSaveObjectType`: the type byte, which depends on the encoding. Template hashes are
-/// self-contained in a `dump` payload and reference their template record in a file.
-pub(crate) fn type_of(v: ValueRef<'_>, dump: bool) -> u8 {
+/// `rdbSaveObjectType`: the type byte, which depends on the encoding.
+pub(crate) fn type_of(v: ValueRef<'_>) -> u8 {
     match v {
-        ValueRef::Hash(h) if h.is_template() => match (h.is_template_listpack(), dump) {
-            (true, true) => ty::HASH_TMPL_LP,
-            (true, false) => ty::HASH_TMPL_LP_REF,
-            (false, true) => ty::HASH_TMPL_ARRAY,
-            (false, false) => ty::HASH_TMPL_ARRAY_REF,
-        },
         ValueRef::Str(_) => ty::STRING,
         ValueRef::List(_) => ty::LIST_QUICKLIST_2,
         ValueRef::Set(s) if s.is_intset() => ty::SET_INTSET,
@@ -90,8 +81,6 @@ pub(crate) fn type_of(v: ValueRef<'_>, dump: bool) -> u8 {
         ValueRef::Hash(h) if h.min_expire() != 0 => ty::HASH_METADATA,
         ValueRef::Hash(_) => ty::HASH,
         ValueRef::Stream(_) => ty::STREAM_LISTPACKS_5,
-        ValueRef::Array(_) => ty::ARRAY,
-        ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => ty::MODULE_2,
     }
 }
 
@@ -103,38 +92,6 @@ pub(crate) struct Encoder {
     now: i64,
     /// Writing a `DUMP` payload (self-contained) rather than a file.
     pub dump: bool,
-}
-
-impl ModuleOut for Encoder {
-    fn uint(&mut self, v: u64) {
-        self.len(super::MODULE_OPCODE_UINT);
-        self.len(v);
-    }
-
-    fn double(&mut self, v: f64) {
-        self.len(super::MODULE_OPCODE_DOUBLE);
-        self.out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn buffer(&mut self, b: &[u8]) {
-        self.len(super::MODULE_OPCODE_STRING);
-        self.string(b);
-    }
-}
-
-/// `RM_SaveDataTypeToString`: what a module's `rdb_save` wrote, each item behind its opcode,
-/// with no EOF marker.
-pub fn module_items(items: &[crate::search::trie::RdbItem]) -> Vec<u8> {
-    use crate::search::trie::RdbItem;
-    let mut enc = Encoder::new(0);
-    for it in items {
-        match it {
-            RdbItem::Unsigned(v) => enc.uint(*v),
-            RdbItem::Double(v) => enc.double(*v),
-            RdbItem::StringBuffer(b) => enc.buffer(b),
-        }
-    }
-    enc.out
 }
 
 impl Encoder {
@@ -170,7 +127,7 @@ impl Encoder {
 
     /// `rdbSaveObjectType` + `rdbSaveObject`.
     pub fn object(&mut self, v: ValueRef<'_>) {
-        self.out.push(type_of(v, self.dump));
+        self.out.push(type_of(v));
         self.body(v);
     }
 
@@ -183,83 +140,6 @@ impl Encoder {
             ValueRef::ZSet(z) => self.zset(z),
             ValueRef::Hash(h) => self.hash(h),
             ValueRef::Stream(s) => self.stream(s),
-            ValueRef::Array(a) => self.array(a),
-            ValueRef::Json(j) => self.json(j),
-            ValueRef::Sketch(x) => self.sketch(x),
-            ValueRef::VSet(v) => {
-                self.len(crate::bloom::type_id(crate::vset::TYPE_NAME, crate::vset::ENCVER));
-                v.save(self);
-                self.len(super::MODULE_OPCODE_EOF);
-            }
-            // A series' links to other keys are kept by a save, not by a DUMP payload.
-            ValueRef::Ts(t) => {
-                self.len(crate::bloom::type_id(crate::ts::TYPE_NAME, crate::ts::ENCVER as u64));
-                let persist = !self.dump;
-                crate::ts::rdb::save(t, self, persist);
-                self.len(super::MODULE_OPCODE_EOF);
-            }
-            ValueRef::Sug(t) => {
-                self.len(crate::bloom::type_id(crate::search::trie::TYPE_NAME, crate::search::trie::TRIE_ENCVER_CURRENT as u64));
-                t.rdb_save(&mut crate::search::trie::ModuleSink(self));
-                self.len(super::MODULE_OPCODE_EOF);
-            }
-        }
-    }
-
-    /// A RedisBloom value: the type's id, what the module saves, the EOF opcode. A t-digest is
-    /// saved compressed (its `rdb_save` compresses first).
-    fn sketch(&mut self, x: &Sketch) {
-        self.len(x.kind().type_id());
-        match x {
-            Sketch::TDigest(t) if t.unmerged_nodes > 0 => {
-                let mut t = t.clone();
-                let _ = t.compress();
-                Sketch::TDigest(t).save(self);
-            }
-            _ => x.save(self),
-        }
-        self.len(super::MODULE_OPCODE_EOF);
-    }
-
-    /// A module value: the type's id, what the module saves (`RM_SaveStringBuffer` of the
-    /// document's CBOR), then the EOF opcode.
-    fn json(&mut self, j: &crate::json::Json) {
-        self.len(crate::json::TYPE_ID);
-        self.len(super::MODULE_OPCODE_STRING);
-        let cbor = crate::json::cbor::encode(j.root());
-        self.string(&cbor);
-        self.len(super::MODULE_OPCODE_EOF);
-    }
-
-    /// Count, the insert cursor (flag 0, or 1 and the index), then index-tagged elements.
-    fn array(&mut self, a: &Array) {
-        self.len(a.count());
-        if a.insert_idx() == array::INSERT_NONE {
-            self.len(0);
-        } else {
-            self.len(1);
-            self.len(a.insert_idx());
-        }
-        for (idx, v) in a.iter() {
-            self.len(idx);
-            match v.decoded() {
-                Decoded::Int(i) => {
-                    self.len(array::RDB_TAG_INT);
-                    self.out.extend_from_slice(&i.to_le_bytes());
-                }
-                Decoded::Float(d) => {
-                    self.len(array::RDB_TAG_FLOAT);
-                    self.out.extend_from_slice(&d.to_le_bytes());
-                }
-                Decoded::Small(s) => {
-                    self.len(array::RDB_TAG_SMALLSTR);
-                    self.string(s);
-                }
-                Decoded::Heap(s) => {
-                    self.len(array::RDB_TAG_SDS);
-                    self.string(s);
-                }
-            }
         }
     }
 
@@ -334,9 +214,6 @@ impl Encoder {
     }
 
     fn hash(&mut self, h: &Hash) {
-        if let Some(t) = h.template() {
-            return self.template_hash(h, t);
-        }
         if h.is_listpack_ex() {
             // The registered next expiry (`ExpireMeta`), 0 when not registered.
             self.ms(h.subexpiry());
@@ -368,52 +245,6 @@ impl Encoder {
                     self.len(if at == 0 { 0 } else { (at - min) as u64 + 1 });
                 }
                 self.string(f);
-                self.string(v);
-            }
-        }
-    }
-
-    /// A template hash. In a file: the values, after the template id. In a `DUMP` payload: the
-    /// field names (one listpack when they fit, else counted strings), then the values.
-    fn template_hash(&mut self, h: &Hash, t: &crate::types::template::KeyRef) {
-        if self.dump {
-            if t.fits_lp() {
-                self.len(0);
-                let build = |fields: &[crate::value::Str]| {
-                    let mut buf = Vec::new();
-                    let mut w = LpWriter::new(&mut buf);
-                    for f in fields {
-                        w.str(f);
-                    }
-                    w.finish();
-                    buf
-                };
-                let blob = match t.registry() {
-                    Some(r) => r.fields_lp(t, self.now, true, build),
-                    None => build(t.fields()),
-                };
-                put_string(&mut self.out, &blob, &mut self.z);
-            } else {
-                self.len(1);
-                self.len(t.len() as u64);
-                for f in t.fields() {
-                    self.string(f);
-                }
-            }
-        }
-        if h.is_template_listpack() {
-            let mut w = LpWriter::new(&mut self.lp);
-            w.int(t.id() as i64);
-            for (_, v, _) in h.iter() {
-                w.str(v);
-            }
-            w.finish();
-            self.flush_lp();
-        } else {
-            if !self.dump {
-                self.len(t.id());
-            }
-            for (_, v, _) in h.iter() {
                 self.string(v);
             }
         }
@@ -553,45 +384,6 @@ impl<W: Write> RdbWriter<W> {
         Ok(())
     }
 
-    /// The templates of the hashes that follow (`rdbSaveHashTemplates`), written before the
-    /// databases: one `HASH_TEMPLATE` record (id, field count, fields) each.
-    pub fn templates(&mut self, reg: &crate::types::template::Registry) -> io::Result<()> {
-        self.template_records(reg.with_keys().iter().map(|t| &**t))
-    }
-
-    /// One `HASH_TEMPLATE` record per template.
-    pub fn template_records<'t>(&mut self, tmpls: impl Iterator<Item = &'t crate::types::template::Template>) -> io::Result<()> {
-        for t in tmpls {
-            self.enc.out.push(op::HASH_TEMPLATE);
-            self.enc.len(t.id());
-            self.enc.len(t.len() as u64);
-            for f in t.fields() {
-                self.enc.string(f);
-            }
-        }
-        self.flush()
-    }
-
-    /// A module's aux data (`rdbSaveSingleModuleAux`): `MODULE_AUX`, the type id, `when` behind
-    /// a UINT opcode, what the module saved, the EOF opcode.
-    pub fn module_aux(&mut self, id: u64, when: u64, items: &[crate::search::trie::RdbItem]) -> io::Result<()> {
-        use crate::bloom::ModuleOut;
-        use crate::search::trie::RdbItem;
-        self.enc.out.push(op::MODULE_AUX);
-        self.enc.len(id);
-        self.enc.len(super::MODULE_OPCODE_UINT);
-        self.enc.len(when);
-        for it in items {
-            match it {
-                RdbItem::Unsigned(v) => self.enc.uint(*v),
-                RdbItem::Double(v) => self.enc.double(*v),
-                RdbItem::StringBuffer(b) => self.enc.buffer(b),
-            }
-        }
-        self.enc.len(super::MODULE_OPCODE_EOF);
-        self.flush()
-    }
-
     /// A function library (`FUNCTION2`): its source code.
     pub fn function(&mut self, code: &[u8]) -> io::Result<()> {
         self.enc.out.push(op::FUNCTION2);
@@ -623,7 +415,7 @@ impl<W: Write> RdbWriter<W> {
             }
             Lru::Freq(f) => self.enc.out.extend_from_slice(&[op::FREQ, f]),
         }
-        self.enc.out.push(type_of(e.value(), false));
+        self.enc.out.push(type_of(e.value()));
         self.enc.string(key);
         self.enc.body(e.value());
         self.flush()

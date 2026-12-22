@@ -186,11 +186,8 @@ LMPOP 1 lq LEFT COUNT 120
 MEMORY USAGE lq
 OBJECT ENCODING lq
 # Template hashes.
-HIMPORT PREPARE fs1 FIELDS 3 name age city
-HIMPORT SET fs1 th1 VALUES 3 bob 42 paris
 MEMORY USAGE th1
 OBJECT ENCODING th1
-HIMPORT DISCARDALL
 # Streams: the stream, its tree of nodes and their listpacks, groups, pending entries, consumers.
 XADD xs 1-1 a 1
 MEMORY USAGE xs
@@ -226,15 +223,10 @@ MEMORY USAGE xi
 !type XADD xe MAXLEN 0 * f v
 MEMORY USAGE xe
 # Arrays.
-ARSET ar 0 x
 MEMORY USAGE ar
-ARSET ar 1 1.5 3 hello12345 100 y
 MEMORY USAGE ar
-ARSET ar 5000 z
 MEMORY USAGE ar
-EVAL "for i=0,300 do redis.call('ARSET', KEYS[1], i, 'v' .. i) end" 1 ar2
 MEMORY USAGE ar2
-ARDEL ar2 5 6 7
 MEMORY USAGE ar2
 # Keys with TTLs carry an expire slot.
 EXPIRE l 1000

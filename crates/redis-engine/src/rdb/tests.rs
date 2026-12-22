@@ -165,12 +165,6 @@ fn contents(v: &Value) -> String {
         Value::ZSet(z) => return format!("{:?}", z.iter().collect::<Vec<_>>()),
         Value::Hash(h) => h.iter().map(|(f, v, at)| format!("{f:?}={v:?}@{at}")).collect(),
         Value::Stream(_) => return format!("{:?}", dump(v.view(), CAPTURED_AT)),
-        Value::Array(a) => return format!("{} {:?}", a.insert_idx(), a.iter().collect::<Vec<_>>()),
-        Value::Json(j) => return crate::json::ser::compact(j.root()),
-        Value::Sketch(x) => return format!("{x:?}"),
-        Value::VSet(v) => return format!("{:?}", v.dict.keys().collect::<Vec<_>>()),
-        Value::Ts(t) => return format!("{:?}", crate::ts::iter::Samples::new(t, &crate::ts::iter::Range::span(0, u64::MAX), false, false, None).collect::<Vec<_>>()),
-        Value::Sug(t) => return format!("{t:?}"),
     };
     parts.sort();
     format!("{} {}", v.encoding(), parts.join(","))
@@ -485,20 +479,10 @@ fn rejects_bad_payloads() {
     p[n - 8..].fill(0);
     assert!(restore(&p, &c).is_ok());
     // Modules and other things this engine can't hold.
-    for t in [ty::MODULE_PRE_GA, ty::GCRA] {
+    for t in [ty::MODULE_PRE_GA, ty::MODULE_2] {
         assert!(matches!(restore(&payload(&[t, 0]), &c), Err(RdbError::Unsupported(_))), "type {t}");
     }
-    // Template hashes referencing a file's template record can't be in a DUMP payload.
-    for t in [ty::HASH_TMPL_LP_REF, ty::HASH_TMPL_ARRAY_REF] {
-        assert!(matches!(restore(&payload(&[t, 0]), &c), Err(RdbError::Corrupt(_))), "type {t}");
-    }
     assert!(matches!(restore(&payload(&[8, 0]), &c), Err(RdbError::Corrupt(_))));
-    // An empty array is corrupt (not an empty key), as is a bad cursor flag or element tag.
-    assert!(matches!(restore(&payload(&[ty::ARRAY, 0]), &c), Err(RdbError::Corrupt(_))));
-    assert!(matches!(restore(&payload(&[ty::ARRAY, 1, 2]), &c), Err(RdbError::Corrupt(_))));
-    assert!(matches!(restore(&payload(&[ty::ARRAY, 1, 0, 0, 9]), &c), Err(RdbError::Corrupt(_))));
-    let Value::Array(a) = restore(&payload(&[ty::ARRAY, 1, 1, 7, 3, 3, 2, b'h', b'i']), &c).unwrap() else { panic!() };
-    assert_eq!((a.count(), a.insert_idx(), a.get(3).map(|v| v.text().into_owned())), (1, 7, Some(b"hi".to_vec())));
     // Empty aggregates.
     for t in [ty::LIST, ty::SET, ty::ZSET_2, ty::HASH, ty::LIST_QUICKLIST_2] {
         assert!(matches!(restore(&payload(&[t, 0]), &c), Err(RdbError::EmptyKey)), "type {t}");
@@ -580,7 +564,7 @@ fn save_and_load_multiple_dbs() {
             LoadItem::Entry { db, key, entry } => got.push((db, key.to_vec(), entry.expire, dump(entry.value.view(), 0))),
             LoadItem::Aux { key, value } => aux.push((String::from_utf8_lossy(key).into_owned(), String::from_utf8_lossy(value).into_owned())),
             LoadItem::Function(f) => fns.push(f),
-            LoadItem::ResizeDb { .. } | LoadItem::Untemplate { .. } | LoadItem::ModuleAux { .. } => {}
+            LoadItem::ResizeDb { .. } => {}
         }
         Ok(())
     })
@@ -684,59 +668,3 @@ fn restore_command() {
     assert!((1000..1003).contains(&idle), "{idle}");
 }
 
-/// A vector set DUMPed by Redis 8.10 (three Q8 elements, one with attributes, all at level 0):
-/// loads with its links and vectors, answers like Redis did, and saves back the same bytes once
-/// the list order (reversed by a load) is reversed again, links sorted by id as a load leaves
-/// them.
-#[test]
-fn vector_set_payload_from_redis() {
-    const P: &str = "0781bde72da2bb1eb40002030203025001020205016305000503c1207f02080203028001000000020202200202020102813f8b9d850000000102813f5f74823f6aa0bd050162050005030e7f2a02080202028001000000020202200201020302813f10b03d0000000102813f71865b3f74355c05016105077b2278223a317d05037f3f2002080201028001000000020202200202020302813f8b9d850000000102813f5f74823f92a476000f0081e62de6bd62de68";
-    let p = unhex(P);
-    let (mut e, mut c) = engine();
-    assert_eq!(call(&mut e, &mut c, &[b"RESTORE", b"v", b"0", &p]), Reply::Ok);
-    assert_eq!(run(&mut e, &mut c, "VCARD v"), Reply::Int(3));
-    assert_eq!(run(&mut e, &mut c, "VGETATTR v a"), Reply::bulk("{\"x\":1}"));
-    assert_eq!(
-        run(&mut e, &mut c, "VSIM v ELE a WITHSCORES"),
-        Reply::Array(vec![
-            Reply::bulk("a"),
-            // arm64's build fuses the Q8 distance's `1 - dot * scale`
-            Reply::Double(if cfg!(target_arch = "aarch64") { 0.999440977233462 } else { 0.9994409680366516 }),
-            Reply::bulk("b"),
-            Reply::Double(0.7842775285243988),
-            Reply::bulk("c"),
-            Reply::Double(0.45457690954208374),
-        ])
-    );
-    let Reply::Array(raw) = run(&mut e, &mut c, "VEMB v c RAW") else { panic!() };
-    assert_eq!(raw[2], Reply::Double(0.9165151715278625));
-    assert_eq!(raw[3], Reply::Double(0.8728715181350708));
-    let Reply::Array(links) = run(&mut e, &mut c, "VLINKS v a") else { panic!() };
-    assert_eq!(links, vec![Reply::Array(vec![Reply::bulk("b"), Reply::bulk("c")])]);
-    let Value::VSet(v) = restore(&p, &cfg()).unwrap() else { panic!() };
-    let again = restore(&dump(Value::VSet(v).view(), 0), &cfg()).unwrap();
-    // Element c's links were saved as ids [2, 1].
-    let mut sorted = p[..p.len() - 10].to_vec();
-    let at = sorted.windows(4).position(|w| w == [2, 2, 2, 1]).unwrap();
-    sorted[at..at + 4].copy_from_slice(&[2, 1, 2, 2]);
-    assert_eq!(dump(again.view(), 0), payload(&sorted));
-}
-
-/// A suggestion dictionary (FT.SUGADD b 1, ba 2.5, 日本 3) as Redis 8.10's RediSearch dumps it:
-/// trietype0 encver 2, the entries in score order, each with its empty payload and numDocs.
-#[test]
-fn sug_trie_dump_matches_redis_bytes() {
-    let redis: &[u8] = &[
-        7, 129, 182, 184, 158, 183, 42, 94, 208, 2, 2, 3, 5, 7, 230, 151, 165, 230, 156, 172, 0, 4, 0, 0, 0, 0, 0, 0, 8, 64, 5, 1, 0, 2, 0, 5, 2, 98, 0, 4, 0,
-        0, 0, 0, 0, 0, 240, 63, 5, 1, 0, 2, 0, 5, 3, 98, 97, 0, 4, 0, 0, 0, 0, 0, 0, 4, 64, 5, 1, 0, 2, 0, 0, 15, 0, 150, 192, 25, 12, 119, 91, 158, 206,
-    ];
-    let (mut e, mut c) = engine();
-    for line in ["FT.SUGADD s b 1", "FT.SUGADD s ba 2.5", "FT.SUGADD s 日本 3"] {
-        run(&mut e, &mut c, line);
-    }
-    assert_eq!(run(&mut e, &mut c, "DUMP s"), Reply::bulk(redis));
-    let v = restore(redis, &cfg()).unwrap();
-    let Value::Sug(t) = &v else { panic!("not a trie") };
-    assert_eq!(t.size(), 3);
-    assert_eq!(dump(v.view(), 0), redis);
-}

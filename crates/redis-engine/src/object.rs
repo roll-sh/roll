@@ -298,13 +298,6 @@ const EMBED_VALUE_MAX: usize = 128;
 pub fn usage(e: &(impl Fields + ?Sized), key_len: usize) -> usize {
     match e.value() {
         ValueRef::Str(s) => string_usage(e, key_len, s),
-        // kvobjComputeSize takes zmalloc_size of a module value's object.
-        ValueRef::Json(j) => jemalloc_size(header(e, key_len)) + j.usage(),
-        ValueRef::Sketch(x) => jemalloc_size(header(e, key_len)) + x.mem_usage() as usize,
-        ValueRef::VSet(x) => jemalloc_size(header(e, key_len)) + x.mem_usage() as usize,
-        // The series' share of the label index is added by the caller, which has the index.
-        ValueRef::Ts(x) => jemalloc_size(header(e, key_len)) + x.mem_usage(0),
-        ValueRef::Sug(x) => jemalloc_size(header(e, key_len)) + x.mem_usage(),
         v => header(e, key_len) + v.alloc_size(),
     }
 }

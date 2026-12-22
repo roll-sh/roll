@@ -178,8 +178,6 @@ CONFIG SET repl-backlog-size 2mb
 CONFIG GET repl-backlog-size
 CONFIG SET repl-backlog-size 1mb
 CONFIG SET lookahead 0
-CONFIG SET slowlog-entry-max-argc 1
-CONFIG SET array-slice-size 300
 CONFIG SET stream-idmp-duration 0
 CONFIG SET auto-aof-rewrite-min-size 1g
 CONFIG GET auto-aof-rewrite-min-size
@@ -254,12 +252,6 @@ CONFIG SET timeout 5 maxmemory-samples 7
 CONFIG SET timeout 0 maxmemory-samples 5
 CONFIG SET timeout
 CONFIG SET timeout 1 maxmemory
-CONFIG SET array-sparse-kmin 20 array-sparse-kmax 30
-CONFIG SET array-sparse-kmax 30 array-sparse-kmin 20
-!sort CONFIG GET array-sparse-*
-CONFIG SET array-sparse-kmin 5 array-sparse-kmax 10
-CONFIG SET array-sparse-kmax 10 array-sparse-kmin 5
-!sort CONFIG GET array-sparse-*
 
 # Effects: appendonly starts a rewrite; slowlog limits; requirepass
 CONFIG SET appendonly yes
@@ -268,12 +260,10 @@ CONFIG GET appendonly
 CONFIG SET appendonly no
 !info aof_enabled INFO persistence
 CONFIG SET slowlog-log-slower-than 0
-CONFIG SET slowlog-entry-max-argc 3 slowlog-entry-max-string-len 4
 SLOWLOG RESET
 ECHO abcdefgh
 RPUSH sl a b c d e
 EVAL "local e = redis.call('slowlog', 'get', 2) return {e[1][4], e[1][7], e[2][4], e[2][7], #e[1]}" 0
-CONFIG SET slowlog-entry-max-argc 32 slowlog-entry-max-string-len 128 slowlog-log-slower-than 10000
 DEL sl
 CONFIG SET requirepass secret
 CONFIG GET requirepass

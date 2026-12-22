@@ -111,12 +111,6 @@ pub struct Config {
     pub notify: u32,
     pub hash_max_listpack_entries: usize,
     pub hash_max_listpack_value: usize,
-    /// Hash templates: field counts that make hashes share a field layout.
-    pub hash_min_template_entries: usize,
-    pub hash_max_template_entries: usize,
-    pub hash_rdb_load_min_template_entries: usize,
-    pub hash_rdb_load_max_template_entries: usize,
-    pub hash_rdb_load_template_disassembly_threshold: usize,
     pub set_max_intset_entries: usize,
     pub set_max_listpack_entries: usize,
     pub set_max_listpack_value: usize,
@@ -130,10 +124,6 @@ pub struct Config {
     pub stream_idmp_duration: u64,
     pub stream_idmp_maxsize: u64,
     pub hll_sparse_max_bytes: usize,
-    /// Arrays: slice size of new arrays (a power of two), and the sparse-slice thresholds.
-    pub array_slice_size: u32,
-    pub array_sparse_kmax: u32,
-    pub array_sparse_kmin: u32,
     /// Lua/function busy threshold in milliseconds (`busy-reply-threshold`, alias `lua-time-limit`).
     pub busy_reply_threshold: u64,
     pub proto_max_bulk_len: u64,
@@ -154,9 +144,6 @@ pub struct Config {
     pub lazyfree_lazy_eviction: bool,
     pub lazyfree_lazy_expire: bool,
     pub lazyfree_lazy_server_del: bool,
-    /// RediSearch's `search-partial-indexed-docs` (checked by its command filter on every H*
-    /// write).
-    pub search_partial_indexed_docs: bool,
     pub lazyfree_lazy_user_del: bool,
     pub lazyfree_lazy_user_flush: bool,
     pub replica_lazy_flush: bool,
@@ -197,11 +184,6 @@ impl Default for Config {
             notify: 0,
             hash_max_listpack_entries: 512,
             hash_max_listpack_value: 64,
-            hash_min_template_entries: 0,
-            hash_max_template_entries: 0,
-            hash_rdb_load_min_template_entries: 0,
-            hash_rdb_load_max_template_entries: 0,
-            hash_rdb_load_template_disassembly_threshold: 0,
             set_max_intset_entries: 512,
             set_max_listpack_entries: 128,
             set_max_listpack_value: 64,
@@ -214,9 +196,6 @@ impl Default for Config {
             stream_idmp_duration: 100,
             stream_idmp_maxsize: 100,
             hll_sparse_max_bytes: 3000,
-            array_slice_size: crate::types::array::SLICE_SIZE_DEFAULT,
-            array_sparse_kmax: crate::types::array::KMAX_DEFAULT,
-            array_sparse_kmin: crate::types::array::KMIN_DEFAULT,
             busy_reply_threshold: 5000,
             proto_max_bulk_len: 512 * 1024 * 1024,
             slowlog_log_slower_than: 10_000,
@@ -234,7 +213,6 @@ impl Default for Config {
             lazyfree_lazy_eviction: false,
             lazyfree_lazy_expire: false,
             lazyfree_lazy_server_del: false,
-            search_partial_indexed_docs: false,
             lazyfree_lazy_user_del: false,
             lazyfree_lazy_user_flush: false,
             replica_lazy_flush: false,
@@ -256,10 +234,7 @@ impl Default for Config {
             masterauth: String::new(),
             masteruser: String::new(),
             requirepass: None,
-            extra: BTreeMap::from([
-                ("search-workers", Val::Num(std::thread::available_parallelism().map_or(16, |n| n.get().min(16)) as i128)),
-                ("search-default-scorer:value", Val::Str(Some("BM25STD".into()))),
-            ]),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -324,9 +299,6 @@ type Get = fn(&Config) -> Val;
 type Put = fn(&mut Config, Val);
 type Check = fn(&Config, &Val) -> Result<(), String>;
 type Apply = fn(&mut Config) -> Result<(), String>;
-/// A module setter that stores a different value than it was given (clamping, translating) or
-/// refuses it.
-type Conv = fn(&Config, Val) -> Result<Val, String>;
 type SpecialGet = fn(&Config) -> String;
 /// Returns whether the value changed.
 type SpecialSet = fn(&mut Config, &[&str]) -> Result<bool, String>;
@@ -347,12 +319,11 @@ pub struct Param {
     field: Option<(Get, Put)>,
     check: Option<Check>,
     apply: Option<Apply>,
-    conv: Option<Conv>,
 }
 
 impl Param {
     const fn new(name: &'static str, alias: Option<&'static str>, flags: u16, ty: Ty) -> Self {
-        Param { name, alias, flags, ty, field: None, check: None, apply: None, conv: None }
+        Param { name, alias, flags, ty, field: None, check: None, apply: None }
     }
 
     const fn at(mut self, get: Get, put: Put) -> Self {
@@ -367,11 +338,6 @@ impl Param {
 
     const fn apply(mut self, f: Apply) -> Self {
         self.apply = Some(f);
-        self
-    }
-
-    const fn conv(mut self, f: Conv) -> Self {
-        self.conv = Some(f);
         self
     }
 
@@ -452,10 +418,6 @@ impl Param {
                 let ll = parse_numeric(value, *nf)?;
                 Val::Num(bound_check(ll, *min, *max, *unsigned, *nf)?)
             }
-        };
-        let new = match self.conv {
-            Some(conv) => conv(c, new).map_err(module_err)?,
-            None => new,
         };
         if let Some(check) = self.check {
             check(c, &new)?;
@@ -853,24 +815,6 @@ pub static PARAMS: &[Param] = &[
     unsigned("socket-mark-id", None, IMMUTABLE, 0, UINT_MAX, 0, INTEGER),
     unsigned("max-new-connections-per-cycle", None, MODIFIABLE, 1, 1000, 10, INTEGER),
     unsigned("max-new-tls-connections-per-cycle", None, MODIFIABLE, 1, 1000, 1, INTEGER),
-    at!(unsigned("array-slice-size", None, MODIFIABLE, 256, 65536, 4096, INTEGER), n!(array_slice_size)).check(|_, v| {
-        let n = v.num();
-        if n <= 0 || n & (n - 1) != 0 { Err("array-slice-size must be a power of two".into()) } else { Ok(()) }
-    }),
-    at!(unsigned("array-sparse-kmax", None, MODIFIABLE, 0, 256, 10, INTEGER), n!(array_sparse_kmax)).check(|c, v| {
-        if v.num() > 0 && v.num() <= c.array_sparse_kmin as i128 {
-            Err("array-sparse-kmax must be greater than array-sparse-kmin when non-zero".into())
-        } else {
-            Ok(())
-        }
-    }),
-    at!(unsigned("array-sparse-kmin", None, MODIFIABLE, 0, 256, 5, INTEGER), n!(array_sparse_kmin)).check(|c, v| {
-        if c.array_sparse_kmax > 0 && v.num() >= c.array_sparse_kmax as i128 {
-            Err("array-sparse-kmin must be less than array-sparse-kmax".into())
-        } else {
-            Ok(())
-        }
-    }),
     // Unsigned long configs
     signed("active-defrag-max-scan-fields", None, MODIFIABLE, 1, LONG_MAX, 1000, INTEGER),
     at!(signed("slowlog-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(slowlog_max_len)),
@@ -905,14 +849,6 @@ pub static PARAMS: &[Param] = &[
     unsigned("cluster-link-sendbuf-limit", None, MODIFIABLE, 0, ULLONG_MAX, 0, MEMORY),
     // Size_t configs
     at!(unsigned("hash-max-listpack-entries", Some("hash-max-ziplist-entries"), MODIFIABLE, 0, LONG_MAX, 512, INTEGER), n!(hash_max_listpack_entries)),
-    at!(unsigned("hash-min-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_min_template_entries)),
-    at!(unsigned("hash-max-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_max_template_entries)),
-    at!(unsigned("hash-rdb-load-min-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_rdb_load_min_template_entries)),
-    at!(unsigned("hash-rdb-load-max-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_rdb_load_max_template_entries)),
-    at!(
-        unsigned("hash-rdb-load-template-disassembly-threshold", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER),
-        n!(hash_rdb_load_template_disassembly_threshold)
-    ),
     at!(unsigned("set-max-intset-entries", None, MODIFIABLE, 0, LONG_MAX, 512, INTEGER), n!(set_max_intset_entries)),
     at!(unsigned("set-max-listpack-entries", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(set_max_listpack_entries)),
     at!(unsigned("set-max-listpack-value", None, MODIFIABLE, 0, LONG_MAX, 64, INTEGER), n!(set_max_listpack_value)),
@@ -979,360 +915,8 @@ pub static PARAMS: &[Param] = &[
     .apply(|c| if get_bind(c) != BIND { Err("Failed to bind to specified addresses.".into()) } else { Ok(()) }),
     special("replicaof", Some("slaveof"), IMMUTABLE | MULTI_ARG, |_| String::new(), |_, _| Ok(true)),
     special("latency-tracking-info-percentiles", None, MODIFIABLE | MULTI_ARG, get_percentiles, set_percentiles),
-    // The vectorset module's (unprefixed) config: searches here never run on threads anyway.
-    boolean("vset-force-single-threaded-execution", None, MODIFIABLE, false),
-    // RedisBloom's module configs (unprefixed string configs)
-    special("bf-error-rate", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::ErrorRate), |c, a| bloom_set(c, BloomOpt::ErrorRate, a)),
-    special("bf-initial-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::BfInitialSize), |c, a| bloom_set(c, BloomOpt::BfInitialSize, a)),
-    special("bf-expansion-factor", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::BfExpansion), |c, a| bloom_set(c, BloomOpt::BfExpansion, a)),
-    special("cf-bucket-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfBucketSize), |c, a| bloom_set(c, BloomOpt::CfBucketSize, a)),
-    special("cf-initial-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfInitialSize), |c, a| bloom_set(c, BloomOpt::CfInitialSize, a)),
-    special("cf-max-iterations", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfMaxIterations), |c, a| bloom_set(c, BloomOpt::CfMaxIterations, a)),
-    special("cf-expansion-factor", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfExpansion), |c, a| bloom_set(c, BloomOpt::CfExpansion, a)),
-    special("cf-max-expansions", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfMaxExpansions), |c, a| bloom_set(c, BloomOpt::CfMaxExpansions, a)),
-    // RedisTimeSeries' module configs (unprefixed)
-    special("ts-compaction-policy", None, MODIFIABLE, |c| crate::ts::policy_string(&ts_cfg(c).rules), ts_set_policy),
-    signed("ts-num-threads", None, MODIFIABLE, 1, 16, 3, INTEGER),
-    string("ts-libmr-protocol", None, IMMUTABLE, false, Some("INTERNAL")),
-    signed("ts-retention-policy", None, MODIFIABLE, 0, i64::MAX as i128, 0, INTEGER),
-    special("ts-duplicate-policy", None, MODIFIABLE, |c| ts_cfg(c).dup.name().into(), |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        crate::ts::chunk::Dp::parse(text.as_bytes()).ok_or_else(|| module_err(format!("Invalid duplicate policy: {}", c_text(text))))?;
-        c.extra.insert("ts-duplicate-policy", Val::Str(Some(text.to_string())));
-        Ok(true)
-    }),
-    signed("ts-chunk-size-bytes", None, MODIFIABLE, 48, 1048576, 4096, INTEGER)
-        .check(|_, v| if v.num() % 8 == 0 { Ok(()) } else { Err("TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]".into()) }),
-    special("ts-encoding", None, MODIFIABLE, |c| if ts_cfg(c).uncompressed { "uncompressed".into() } else { "compressed".into() }, |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        let t = c_text(text);
-        let v = if t.eq_ignore_ascii_case("uncompressed") {
-            "uncompressed"
-        } else if t.eq_ignore_ascii_case("compressed") {
-            // The module only clears the compressed bit before setting it: once uncompressed,
-            // the uncompressed bit stays and wins.
-            if ts_cfg(c).uncompressed { "uncompressed" } else { "compressed" }
-        } else {
-            return Err(module_err(format!("Invalid encoding: {t}")));
-        };
-        c.extra.insert("ts-encoding", Val::Str(Some(v.into())));
-        Ok(true)
-    }),
-    signed("ts-ignore-max-time-diff", None, MODIFIABLE, 0, i64::MAX as i128, 0, INTEGER),
-    special("ts-ignore-max-val-diff", None, MODIFIABLE, |c| format!("{:.6}", ts_cfg(c).ignore_val), |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        let name = "ts-ignore-max-val-diff";
-        // `stringToDouble`: an integer, else a double; then the range.
-        let mut err = None;
-        let v = match crate::util::parse_i64(text.as_bytes()) {
-            Some(n) => n as f64,
-            None => crate::commands::zsets::zfloat(text.as_bytes()).unwrap_or_else(|| {
-                err = Some(format!("Invalid value for `{name}`"));
-                0.0
-            }),
-        };
-        if !(0.0..=f64::MAX).contains(&v) {
-            err = Some(format!("Invalid value for `{name}`. Value must be in the range [{:.6} .. {:.6}]", 0.0, f64::MAX));
-        }
-        if let Some(e) = err {
-            return Err(module_err(e));
-        }
-        c.extra.insert(name, Val::Str(Some(v.to_bits().to_string())));
-        Ok(true)
-    }),
-    boolean("ts-topology-events", None, IMMUTABLE, true),
-    // RediSearch's module configs (unprefixed; `RegisterModuleConfig_Local`)
-    signed("search-_numeric-ranges-parents", None, MODIFIABLE, 0, 2, 0, INTEGER),
-    signed("search-bg-index-sleep-gap", None, IMMUTABLE, 1, UINT_MAX, 100, INTEGER),
-    signed("search-default-dialect", None, MODIFIABLE, 1, 4, 1, INTEGER),
-    signed("search-fork-gc-clean-threshold", None, MODIFIABLE, 0, LLONG_MAX, 100, INTEGER),
-    signed("search-fork-gc-retry-interval", None, MODIFIABLE, 1, LLONG_MAX, 5, INTEGER),
-    signed("search-fork-gc-run-interval", None, MODIFIABLE, 1, LLONG_MAX, 30, INTEGER),
-    signed("search-fork-gc-sleep-before-exit", None, MODIFIABLE, 0, LLONG_MAX, 0, INTEGER),
-    signed("search-gc-scan-size", None, IMMUTABLE, 1, LLONG_MAX, 100, INTEGER),
-    signed("search-index-cursor-limit", None, MODIFIABLE, 0, LLONG_MAX, 128, INTEGER),
-    signed("search-max-aggregate-results", None, MODIFIABLE, LLONG_MIN, LLONG_MAX, 1 << 31, INTEGER)
-        .conv(|_, v| search_max_results("search-max-aggregate-results", v)),
-    signed("search-max-aggregate-groups", None, MODIFIABLE, 1, 1 << 26, 1_000_000, INTEGER),
-    signed("search-max-prefix-expansions", None, MODIFIABLE, 1, LLONG_MAX, 200, INTEGER).conv(clamp_uint),
-    signed("search-max-doctablesize", None, IMMUTABLE, 1, 100_000_000, 1_000_000, INTEGER),
-    signed("search-cursor-max-idle", None, MODIFIABLE, 1, LLONG_MAX, 300_000, INTEGER),
-    signed("search-max-search-results", None, MODIFIABLE, LLONG_MIN, LLONG_MAX, 1_000_000, INTEGER)
-        .conv(|_, v| search_max_results("search-max-search-results", v)),
-    signed("search-min-operation-workers", None, MODIFIABLE, 0, 16, 4, INTEGER),
-    signed("search-min-phonetic-term-len", None, MODIFIABLE, 1, LLONG_MAX, 3, INTEGER),
-    signed("search-min-prefix", None, MODIFIABLE, 1, LLONG_MAX, 2, INTEGER).conv(clamp_uint),
-    signed("search-min-stem-len", None, MODIFIABLE, 2, UINT_MAX, 4, INTEGER),
-    signed("search-multi-text-slop", None, IMMUTABLE, 0, UINT_MAX, 100, INTEGER),
-    signed("search-tiered-hnsw-buffer-limit", None, IMMUTABLE, 0, LLONG_MAX, 1024, INTEGER),
-    signed("search-timeout", None, MODIFIABLE, 0, LLONG_MAX, 500, INTEGER),
-    signed("search-_max-foreground-timeout-limit", None, MODIFIABLE, 0, LLONG_MAX, 60_000, INTEGER),
-    signed("search-union-iterator-heap", None, MODIFIABLE, 1, LLONG_MAX, 20, INTEGER).conv(clamp_uint),
-    signed("search-vss-max-resize", None, MODIFIABLE, 0, UINT_MAX, 0, INTEGER),
-    // The default is min(16, CPUs) (`GetDefaultWorkerThreads`), set in `Config::default`.
-    signed("search-workers", None, MODIFIABLE, 0, 16, 16, INTEGER),
-    signed("search-workers-priority-bias-threshold", None, IMMUTABLE, 0, LLONG_MAX, 1, INTEGER),
-    signed("search-_bg-index-mem-pct-thr", None, MODIFIABLE, 0, 100, 100, INTEGER),
-    signed("search-bm25std-tanh-factor", None, MODIFIABLE, 1, 10_000, 4, INTEGER),
-    signed("search-_bg-index-oom-pause-time", None, MODIFIABLE, 0, UINT_MAX, 0, INTEGER),
-    signed("search-indexer-yield-every-ops", None, MODIFIABLE, 1, UINT_MAX, 1000, INTEGER),
-    signed("search-bg-index-sleep-duration-us", None, MODIFIABLE, 1, 999_999, 1, INTEGER),
-    signed("search-_min-trim-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 2000, INTEGER).conv(|c, v| {
-        let max = c.num("search-_max-trim-delay-ms");
-        if v.num() >= max {
-            return Err(format!("search-_min-trim-delay-ms ({}) must be less than search-_max-trim-delay-ms ({max})", v.num()));
-        }
-        Ok(v)
-    }),
-    signed("search-_max-trim-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 5000, INTEGER).conv(|c, v| {
-        let min = c.num("search-_min-trim-delay-ms");
-        if v.num() <= min {
-            return Err(format!("search-_max-trim-delay-ms ({}) must be greater than search-_min-trim-delay-ms ({min})", v.num()));
-        }
-        Ok(v)
-    }),
-    signed("search-_trimming-state-check-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 100, INTEGER),
-    string("search-ext-load", None, IMMUTABLE, false, Some("")),
-    string("search-friso-ini", None, IMMUTABLE, false, Some("")),
-    special("search-default-scorer", None, MODIFIABLE, |c| c.text("search-default-scorer:value"), |c, a| {
-        let text = c_text(a.first().copied().unwrap_or(""));
-        if !crate::search::scorer_exists(text) {
-            return Err(module_err("Invalid default scorer value".into()));
-        }
-        c.extra.insert("search-default-scorer:value", Val::Str(Some(text.to_string())));
-        Ok(true)
-    }),
-    enumeration("search-on-timeout", None, MODIFIABLE, SEARCH_ON_TIMEOUT, 0),
-    enumeration("search-on-oom", None, MODIFIABLE, SEARCH_ON_OOM, 0),
-    boolean("search-_free-resource-on-thread", None, MODIFIABLE, true),
-    boolean("search-_numeric-compress", None, MODIFIABLE, false),
-    boolean("search-_print-profile-clock", None, MODIFIABLE, true),
-    boolean("search-_prioritize-intersect-union-children", None, MODIFIABLE, false),
-    boolean("search-no-mem-pools", None, IMMUTABLE, false),
-    boolean("search-no-gc", None, IMMUTABLE, false),
-    at!(boolean("search-partial-indexed-docs", None, IMMUTABLE, false), b!(search_partial_indexed_docs)),
-    boolean("search-raw-docid-encoding", None, IMMUTABLE, false),
-    boolean("search-enable-unstable-features", None, MODIFIABLE, false),
-    boolean("search-_simulate-in-flex", None, IMMUTABLE, false),
-    boolean("search-_info-on-zero-indexes", None, MODIFIABLE, false),
-    boolean("search-monitor-expiration", None, MODIFIABLE, true),
-    signed("search-disk-buffer-percentage", None, MODIFIABLE, 0, 100, 20, INTEGER),
-    signed("search-disk-max-open-files", None, MODIFIABLE, -1, INT_MAX, 1024, INTEGER).conv(|_, v| {
-        if v.num() != -1 && v.num() < 11 {
-            return Err("search-disk-max-open-files must be -1 (unlimited) or >= 11".into());
-        }
-        Ok(v)
-    }),
-    boolean("search-disk-drop-read-cache", None, IMMUTABLE, false),
-    boolean("search-disk-use-direct-reads", None, IMMUTABLE, false),
-    boolean("search-_fallback-to-main-thread-when-block-client-unavailable", None, MODIFIABLE, true),
 ];
 
-const LLONG_MAX: i128 = i64::MAX as i128;
-const LLONG_MIN: i128 = i64::MIN as i128;
-static SEARCH_ON_TIMEOUT: &[(&str, i64)] = &[("return", 0), ("fail", 1), ("return-strict", 2)];
-static SEARCH_ON_OOM: &[(&str, i64)] = &[("return", 0), ("fail", 1), ("ignore", 2)];
-
-/// `set_uint_clamped_numeric_config`: values past `UINT32_MAX` are clamped.
-fn clamp_uint(_: &Config, v: Val) -> Result<Val, String> {
-    Ok(Val::Num(v.num().min(u32::MAX as i128)))
-}
-
-/// `set_max_search_results_config` / `set_max_aggregate_results_config`: -1 is unlimited (the
-/// cap, 2^31), other negatives are refused, larger values clamped.
-fn search_max_results(name: &str, v: Val) -> Result<Val, String> {
-    let n = v.num();
-    if n < -1 {
-        return Err(format!("{name}: value {n} is out of range"));
-    }
-    Ok(Val::Num(if n < 0 { 1 << 31 } else { n.min(1 << 31) }))
-}
-
-/// A module config setter's error as Redis passes it on (`propagateErrorString` copies it into
-/// a 256-byte buffer).
-fn module_err(mut e: String) -> String {
-    if e.len() > 255 {
-        let mut n = 255;
-        while !e.is_char_boundary(n) {
-            n -= 1;
-        }
-        e.truncate(n);
-    }
-    e
-}
-
-/// A module string config's text as C sees it (up to a NUL).
-fn c_text(s: &str) -> &str {
-    s.split('\0').next().unwrap_or("")
-}
-
-fn ts_set_policy(c: &mut Config, a: &[&str]) -> Result<bool, String> {
-    let text = a.first().copied().unwrap_or("");
-    if !text.is_empty() && crate::ts::parse_policy(text.as_bytes()).is_none() {
-        return Err(module_err(format!("Invalid compaction policy: {}", c_text(text))));
-    }
-    c.extra.insert("ts-compaction-policy", Val::Str(Some(text.to_string())));
-    Ok(true)
-}
-
-/// RedisTimeSeries' global settings (`TSGlobalConfig`).
-pub struct TsCfg {
-    pub retention: u64,
-    pub chunk_size: u64,
-    pub dup: crate::ts::chunk::Dp,
-    pub ignore_time: i64,
-    pub ignore_val: f64,
-    /// `ts-encoding uncompressed` (only the compactions the global policy creates use it).
-    pub uncompressed: bool,
-    pub rules: Vec<crate::ts::PolicyRule>,
-}
-
-pub fn ts_cfg(c: &Config) -> TsCfg {
-    let num = |name: &str, d: i128| c.extra.get(name).map_or(d, |v| v.num()) as i64;
-    let text = |name: &str| c.extra.get(name).cloned().and_then(Val::string);
-    TsCfg {
-        retention: num("ts-retention-policy", 0) as u64,
-        chunk_size: num("ts-chunk-size-bytes", 4096) as u64,
-        dup: text("ts-duplicate-policy").and_then(|t| crate::ts::chunk::Dp::parse(t.as_bytes())).unwrap_or(crate::ts::chunk::Dp::Block),
-        ignore_time: num("ts-ignore-max-time-diff", 0),
-        ignore_val: text("ts-ignore-max-val-diff").and_then(|t| t.parse::<u64>().ok()).map_or(0.0, f64::from_bits),
-        uncompressed: text("ts-encoding").is_some_and(|t| t == "uncompressed"),
-        rules: text("ts-compaction-policy").filter(|t| !t.is_empty()).and_then(|t| crate::ts::parse_policy(t.as_bytes())).unwrap_or_default(),
-    }
-}
-
-/// A RedisBloom setting. The module keeps the text it was set with (CONFIG GET answers it) and
-/// the parsed value; two of the ranges move with the other cuckoo setting.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BloomOpt {
-    ErrorRate,
-    BfInitialSize,
-    BfExpansion,
-    CfBucketSize,
-    CfInitialSize,
-    CfMaxIterations,
-    CfExpansion,
-    CfMaxExpansions,
-}
-
-impl BloomOpt {
-    pub fn name(self) -> &'static str {
-        match self {
-            BloomOpt::ErrorRate => "bf-error-rate",
-            BloomOpt::BfInitialSize => "bf-initial-size",
-            BloomOpt::BfExpansion => "bf-expansion-factor",
-            BloomOpt::CfBucketSize => "cf-bucket-size",
-            BloomOpt::CfInitialSize => "cf-initial-size",
-            BloomOpt::CfMaxIterations => "cf-max-iterations",
-            BloomOpt::CfExpansion => "cf-expansion-factor",
-            BloomOpt::CfMaxExpansions => "cf-max-expansions",
-        }
-    }
-
-    /// The default value's text (`RedisModule_CreateStringFromLongLong` / `…FromDouble`).
-    fn default_text(self) -> &'static str {
-        match self {
-            BloomOpt::ErrorRate => "0.01",
-            BloomOpt::BfInitialSize => "100",
-            BloomOpt::BfExpansion => "2",
-            BloomOpt::CfBucketSize => "2",
-            BloomOpt::CfInitialSize => "1024",
-            BloomOpt::CfMaxIterations => "20",
-            BloomOpt::CfExpansion => "1",
-            BloomOpt::CfMaxExpansions => "32",
-        }
-    }
-
-    /// Where a moved bound is kept.
-    fn bound_key(self) -> Option<&'static str> {
-        match self {
-            BloomOpt::CfInitialSize => Some("cf-initial-size min"),
-            BloomOpt::CfBucketSize => Some("cf-bucket-size max"),
-            _ => None,
-        }
-    }
-}
-
-/// An integer RedisBloom setting with its current range (`RM_ConfigInteger`).
-#[derive(Clone, Copy, Debug)]
-pub struct BloomInt {
-    pub value: i64,
-    pub min: i64,
-    pub max: i64,
-}
-
-impl BloomInt {
-    pub fn valid(&self, v: i64) -> bool {
-        v >= self.min && v <= self.max
-    }
-}
-
-pub fn bloom_text(c: &Config, o: BloomOpt) -> String {
-    extra_str(c, o.name(), o.default_text())
-}
-
-/// `rm_config.bf_error_rate.value` (its range is (0, 1)).
-pub fn bloom_error_rate(c: &Config) -> f64 {
-    crate::commands::zsets::zfloat(bloom_text(c, BloomOpt::ErrorRate).as_bytes()).unwrap_or(0.01)
-}
-
-pub fn bloom_int(c: &Config, o: BloomOpt) -> BloomInt {
-    let value = crate::util::parse_i64(bloom_text(c, o).as_bytes()).unwrap_or(0);
-    let (min, max) = match o {
-        BloomOpt::ErrorRate => (0, 1),
-        BloomOpt::BfInitialSize => (1, 1 << 30),
-        BloomOpt::BfExpansion => (0, 32768),
-        BloomOpt::CfBucketSize => (1, 255),
-        BloomOpt::CfInitialSize => (4, 1 << 30),
-        BloomOpt::CfMaxIterations => (1, 65535),
-        BloomOpt::CfExpansion => (0, 32768),
-        BloomOpt::CfMaxExpansions => (1, 65536),
-    };
-    let moved = o.bound_key().and_then(|k| c.extra.get(k)).map(|v| v.num() as i64);
-    match o {
-        BloomOpt::CfInitialSize => BloomInt { value, min: moved.unwrap_or(min), max },
-        BloomOpt::CfBucketSize => BloomInt { value, min, max: moved.unwrap_or(max) },
-        _ => BloomInt { value, min, max },
-    }
-}
-
-/// The module's `setFloatValue` / `setIntegerValue`.
-fn bloom_set(c: &mut Config, o: BloomOpt, argv: &[&str]) -> Result<bool, String> {
-    bloom_set_inner(c, o, argv).map_err(module_err)
-}
-
-fn bloom_set_inner(c: &mut Config, o: BloomOpt, argv: &[&str]) -> Result<bool, String> {
-    let name = o.name();
-    let text = argv.first().copied().unwrap_or("");
-    if o == BloomOpt::ErrorRate {
-        let v = crate::commands::zsets::zfloat(text.as_bytes()).ok_or_else(|| format!("Invalid value for `{name}`"))?;
-        if !(v > 0.0 && v < 1.0) {
-            return Err(format!("Value for `{name}` must be in the range ({:.6}, {:.6})", 0.0, 1.0));
-        }
-        // Rates above the cap are kept as the cap, spelled `%.17g`.
-        let text = if v > 0.25 { "0.25" } else { text };
-        c.extra.insert(name, Val::Str(Some(text.to_string())));
-        return Ok(true);
-    }
-    let v = crate::util::parse_i64(text.as_bytes()).ok_or_else(|| format!("Invalid value for `{name}`"))?;
-    let r = bloom_int(c, o);
-    if !r.valid(v) {
-        return Err(format!("Value for `{name}` must be in the range [{}, {}]", r.min, r.max));
-    }
-    c.extra.insert(name, Val::Str(Some(text.to_string())));
-    match o {
-        BloomOpt::CfBucketSize => {
-            c.extra.insert("cf-initial-size min", Val::Num(v as i128 * 2));
-        }
-        BloomOpt::CfInitialSize => {
-            c.extra.insert("cf-bucket-size max", Val::Num((v / 2).min(255) as i128));
-        }
-        _ => {}
-    }
-    Ok(true)
-}
-
-/// The working directory files are named relative to (`dir`).
 pub const DIR: &str = "/data";
 
 fn extra_str(c: &Config, name: &str, default: &str) -> String {

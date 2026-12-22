@@ -90,17 +90,6 @@ impl Db {
         self.keys.insert_new(key, entry)
     }
 
-    /// Make the template hash at `key` a plain hash (`LoadItem::Untemplate`).
-    pub fn untemplate(&mut self, key: &[u8], lim: crate::types::hash::Limits) {
-        if let Some(mut e) = self.keys.get_mut(key)
-            && let Some(Value::Hash(h)) = e.aggregate_mut()
-        {
-            let old = h.mem();
-            h.untemplate(false, lim);
-            self.mem = (self.mem + h.mem()).saturating_sub(old);
-        }
-    }
-
     /// Remove a key, returning its entry.
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let (k, e) = self.keys.remove_entry(key)?;

@@ -4,16 +4,12 @@
 # scripts, CLIENT PAUSE (expired fields hidden, never deleted) and
 # DEBUG SET-ALLOW-ACCESS-EXPIRED. Both encodings: listpackex, then hashtable.
 # Both sides' RediSearch/RedisTimeSeries keyspace hooks on (their key lookups count as hits/misses).
-FT.CREATE compat-subscribe ON HASH PREFIX 1 compat-subscribe: SCHEMA t TEXT
-FT.DROPINDEX compat-subscribe
-TS.CREATE compat-subscribe
 DEL compat-subscribe
 FLUSHALL
 CONFIG SET hash-max-listpack-entries 512
 CONFIG RESETSTAT
 DEBUG SET-ACTIVE-EXPIRE 0
 FUNCTION FLUSH
-FUNCTION LOAD "#!lua name=hfelib\nredis.register_function('lazyget', function(keys, args) return redis.call('hget', keys[1], 'a') end)"
 RPUSH l h
 # ---- listpackex ----
 DEL h h2 h3

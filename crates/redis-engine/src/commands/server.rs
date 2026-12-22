@@ -280,32 +280,13 @@ fn flush_mode(args: &[Bytes]) -> Result<(), Error> {
     }
 }
 
-/// Does this flush free the data in Redis' lazyfree thread (ASYNC, or a SYNC flush run as a
-/// blocking async one outside MULTI and scripts)? Hash template references are then
-/// released by the next cron.
-fn flush_in_background(cx: &Cx, args: &[Bytes]) -> bool {
-    let sync = match args.get(1) {
-        Some(a) => eq(a, "sync"),
-        None => !cx.cfg().lazyfree_lazy_user_flush,
-    };
-    !sync || cx.can_block()
-}
-
 pub fn flushdb(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     flush_mode(args)?;
     let db = cx.db_index();
     cx.eng.touch_all_watched(Some(db as u16));
     cx.eng.clients.flushed();
-    // RedisTimeSeries forgets every indexed series on any flush, RediSearch every index.
-    cx.eng.ts.index.clear();
-    cx.eng.search.flush();
     let removed = cx.eng.dbs[db].len() as u64;
-    let reg = cx.eng.hub.templates.clone();
-    if flush_in_background(cx, args) {
-        reg.deferred(|| cx.eng.dbs[db].clear());
-    } else {
-        cx.eng.dbs[db].clear();
-    }
+    cx.eng.dbs[db].clear();
     cx.eng.sig.dirty += removed;
     cx.force_propagate();
     Ok(Reply::Ok)
@@ -314,14 +295,7 @@ pub fn flushdb(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 pub fn flushall(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     flush_mode(args)?;
     let removed: u64 = cx.eng.dbs.iter().map(|d| d.len() as u64).sum();
-    // RediSearch's `onFlush`: every index and dictionary goes.
-    cx.eng.search.flush();
-    let reg = cx.eng.hub.templates.clone();
-    if flush_in_background(cx, args) {
-        reg.deferred(|| cx.eng.flush_all());
-    } else {
-        cx.eng.flush_all();
-    }
+    cx.eng.flush_all();
     cx.eng.sig.dirty += removed;
     cx.eng.persist.kill_rdb(cx.now);
     // With save points configured the empty dataset is saved right away (`rdbSave`).
@@ -459,13 +433,12 @@ pub fn hello(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         (Reply::bulk("id"), Reply::Int(cx.client.id as i64)),
         (Reply::bulk("mode"), Reply::bulk("standalone")),
         (Reply::bulk("role"), Reply::bulk(if cx.eng.replica { "replica" } else { "master" })),
-        (Reply::bulk("modules"), loaded_modules(cx.eng)),
+        (Reply::bulk("modules"), loaded_modules()),
     ]))
 }
 
 pub fn reset(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     cx.client.multi = None;
-    cx.client.himport = None;
     let id = cx.client.id;
     cx.eng.unwatch_all(id);
     super::pubsub::unsubscribe_all(cx);
@@ -556,10 +529,6 @@ pub fn config_set(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             }
             "acllog-max-len" => cx.eng.acl.read().log.lock().max_len = cx.eng.cfg.acllog_max_len as usize,
             "appendonly" if cx.eng.cfg.appendonly != before.appendonly => cx.eng.set_appendonly(cx.eng.cfg.appendonly, cx.now, cx.mode == crate::engine::Mode::Exec),
-            "search-workers" => {
-                let n = cx.eng.cfg.num("search-workers");
-                cx.eng.search.set_vec_mode(n);
-            }
             _ => {}
         }
     }
@@ -611,12 +580,6 @@ pub fn command_list(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     } else {
         return Err(SYNTAX);
     };
-    if let Some((by, v)) = &filter
-        && eq(by, "module")
-    {
-        // `moduleGetHandleByName`, once per listing.
-        cx.eng.modules.find(v);
-    }
     let mut out = Vec::new();
     for e in super::order::commands() {
         let c = e.cmd;
@@ -633,7 +596,10 @@ pub fn command_list(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
                     let cat = String::from_utf8_lossy(v).to_lowercase();
                     cmd.categories().contains(&cat.as_str())
                 }
-                Some((by, v)) if eq(by, "module") => super::module_of(c).is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(v)),
+                Some((by, v)) if eq(by, "module") => {
+                    let _ = v;
+                    false
+                },
                 Some(_) => return Err(SYNTAX),
             };
             if keep {
@@ -822,17 +788,7 @@ pub fn memory_usage(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let key = &args[2];
     let Some(e) = cx.eng.dbs[cx.client.db].keys.get(key) else { return Ok(Reply::Nil) };
-    // A template hash also carries its share of the template.
-    let share = match e.value() {
-        crate::value::ValueRef::Hash(h) => h.template().map_or(0, |t| {
-            let keys = t.registry().map_or(1, |r| r.keys_of(t).max(1));
-            t.mem() / keys as usize
-        }),
-        // A series also carries its share of the label index (`IndexMemUsage`).
-        crate::value::ValueRef::Ts(t) => cx.eng.ts.index.mem_usage(&t.key.b),
-        _ => 0,
-    };
-    Ok(Reply::Int((crate::object::usage(&e, key.len()) + share) as i64))
+    Ok(Reply::Int(crate::object::usage(&e, key.len()) as i64))
 }
 
 /// MEMORY STATS: `getMemoryOverheadData` in Redis' order. roll's allocator reports exactly
@@ -860,7 +816,6 @@ pub fn memory_stats(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         (Reply::bulk("lua.caches"), int(mh.scripts_eval)),
         (Reply::bulk("functions.caches"), int(mh.functions)),
         (Reply::bulk("script.VMs"), int(mh.vm_eval + mh.vm_functions)),
-        (Reply::bulk("hash.templates"), int(mh.tmpl_mem)),
     ];
     let mut lut = 0u64;
     for (i, d) in cx.eng.dbs.iter().enumerate() {
@@ -1144,10 +1099,10 @@ pub fn latency_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 }
 
 /// `addReplyLoadedModules`.
-fn loaded_modules(eng: &crate::engine::Engine) -> Reply {
+fn loaded_modules() -> Reply {
     Reply::Array(
-        eng.modules
-            .modules()
+        crate::modules::LIST
+            .iter()
             .map(|m| {
                 Reply::Map(vec![
                     (Reply::bulk("name"), Reply::bulk(m.name)),
@@ -1160,8 +1115,8 @@ fn loaded_modules(eng: &crate::engine::Engine) -> Reply {
     )
 }
 
-pub fn module_list(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    Ok(loaded_modules(cx.eng))
+pub fn module_list(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
+    Ok(loaded_modules())
 }
 
 pub fn module_denied(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {

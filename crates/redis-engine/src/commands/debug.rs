@@ -450,10 +450,7 @@ fn kvstore_stats(len: usize, stats: Vec<DictStats>, full: bool) -> String {
 /// DEBUG OBJECT key
 fn object(cx: &mut Cx, key: &[u8]) -> CmdResult {
     let now = cx.now;
-    let Some(mut e) = cx.eng.dbs[cx.client.db].keys.get_mut(key) else { return Err(NO_KEY) };
-    if let Some(v) = e.aggregate_mut() {
-        v.prepare_save();
-    }
+    let Some(e) = cx.eng.dbs[cx.client.db].keys.get_mut(key) else { return Err(NO_KEY) };
     let e = e.into_ref();
     let mut extra = String::new();
     if let ValueRef::List(l) = e.value()
@@ -550,10 +547,8 @@ fn loadaof(cx: &mut Cx) -> CmdResult {
     r
 }
 
-/// `emptyData(-1, …)`: every database and the function libraries (its FLUSHDB event takes the
-/// search indexes and dictionaries, RediSearch's `onFlush`).
+/// `emptyData(-1, …)`: every database and the function libraries.
 fn empty_data(cx: &mut Cx) {
-    cx.eng.search.flush();
     cx.eng.flush_all();
     cx.eng.scripting.flush_functions();
 }
@@ -732,8 +727,6 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
         ValueRef::ZSet(_) => 3,
         ValueRef::Hash(_) => 4,
         ValueRef::Stream(_) => 6,
-        ValueRef::Array(_) => 7,
-        ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => 5,
     };
     mix_digest(d, &ty.to_be_bytes());
     match v {
@@ -767,36 +760,6 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
                     mix_digest(d, v);
                 }
             }
-        }
-        ValueRef::Array(a) => {
-            let mut next = 0;
-            for (idx, v) in a.iter() {
-                for _ in next..idx {
-                    mix_digest(d, b"(null)");
-                }
-                mix_digest(d, &v.text());
-                next = idx + 1;
-            }
-            for _ in next..a.len() {
-                mix_digest(d, b"(null)");
-            }
-        }
-        // RedisJSON, RedisBloom, RedisTimeSeries and RediSearch's tries have no digest callback:
-        // only the type counts.
-        ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => {}
-        // A module digest: each sequence mixed from zero, the sequences xor'ed together.
-        ValueRef::VSet(v) => {
-            let mut x = [0u8; 20];
-            v.digest_sequences(|seq| {
-                let mut o = [0u8; 20];
-                for part in seq {
-                    mix_digest(&mut o, part);
-                }
-                for (a, b) in x.iter_mut().zip(o) {
-                    *a ^= b;
-                }
-            });
-            xor_digest(d, &x);
         }
     }
     if expire != 0 {

@@ -1960,14 +1960,6 @@ async fn fuzz_diff() {
     let db = Database::new("fuzz", Config::default(), 1);
     db.start_cron();
     let roll = start_single(db, None).await.unwrap();
-    // Like compat: both sides with RediSearch/TimeSeries keyspace subscriptions.
-    for addr in [ref_addr.clone(), roll.to_string()] {
-        let mut c = Conn::open(&addr).await.unwrap();
-        c.cmd(&["FT.CREATE", "fuzz-subscribe", "ON", "HASH", "PREFIX", "1", "fuzz-subscribe:", "SCHEMA", "t", "TEXT"]).await;
-        c.cmd(&["FT.DROPINDEX", "fuzz-subscribe"]).await;
-        c.cmd(&["TS.CREATE", "fuzz-subscribe"]).await;
-        c.cmd(&["DEL", "fuzz-subscribe"]).await;
-    }
     let env = Env { ref_addr, roll_addr: roll.to_string(), table: Table { specs, by_family, by_name, shas, config_defaults }, report_order, trace: std::env::var("ROLL_FUZZ_TRACE").is_ok(), notify: std::env::var("ROLL_FUZZ_NOTIFY").is_ok_and(|v| v == "1") };
 
     let mut seen: HashMap<String, usize> = HashMap::new();

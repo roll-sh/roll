@@ -153,46 +153,19 @@ pub(crate) struct Signals {
     pub dirty: u64,
     /// The running command's own count of changes, replacing its touches (`server.dirty += n`).
     pub counted: Option<u64>,
-    /// RedisTimeSeries subscribed to keyspace events (its first series was made): the events it
-    /// listens to are queued for it whatever `notify-keyspace-events` says.
-    pub ts_hook: bool,
-    pub ts_events: Vec<(&'static str, u16, Str)>,
-    /// RediSearch subscribed to keyspace events (its first index was created): the events of
-    /// its classes are queued for it.
-    pub search_hook: bool,
-    pub search_events: Vec<(&'static str, u16, Str)>,
 }
 
 impl Signals {
     #[inline]
     pub fn notify(&mut self, class: u32, event: &'static str, db: u16, key: &[u8]) {
-        if self.ts_hook && crate::ts::hooked(event) {
-            self.ts_events.push((event, db, Str::from_slice(key)));
-        }
-        if self.search_hook && class & crate::search::global::EVENT_CLASSES != 0 {
-            self.search_event(event, db, key);
-        }
         if self.notify & class != 0 && self.notify & (notify::KEYSPACE | notify::KEYEVENT) != 0 {
             self.events.push((class, event, db, Str::from_slice(key), Vec::new()));
         }
     }
 
-    /// Queue an event for RediSearch's handler. Modules are called before the event is published,
-    /// so where the handler opens the key with effects (a `keymiss`, the hit/miss stats) a probe
-    /// holds the place ahead of the event.
-    fn search_event(&mut self, event: &'static str, db: u16, key: &[u8]) {
-        if crate::commands::ft::probes_key(event) {
-            self.events.push((notify::SEARCH_PROBE, "", 0, Str::from_slice(key), Vec::new()));
-        }
-        self.search_events.push((event, db, Str::from_slice(key)));
-    }
-
     /// An event about some of the key's fields (`notifyKeyspaceEventWithSubkeys`): also published
     /// on the subkey channels when those are enabled.
     pub fn notify_fields<F: AsRef<[u8]>>(&mut self, class: u32, event: &'static str, db: u16, key: &[u8], fields: impl IntoIterator<Item = F>) {
-        if self.search_hook && class & crate::search::global::EVENT_CLASSES != 0 {
-            self.search_event(event, db, key);
-        }
         if self.notify & class == 0 || self.notify & (notify::KEYSPACE | notify::KEYEVENT | notify::SUBKEY_ALL) == 0 {
             return;
         }
@@ -291,8 +264,6 @@ pub struct Engine {
     exec_depth: u32,
     pub stats: Stats,
     pub cmdstats: CmdStats,
-    /// The server's `modules` dict (MODULE LIST's order).
-    pub modules: crate::modules::ModuleDict,
     pub errorstats: HashMap<String, u64>,
     pub slowlog: VecDeque<SlowEntry>,
     pub slowlog_next_id: u64,
@@ -329,8 +300,6 @@ pub struct Engine {
     pub(crate) migrate_sockets: crate::commands::migrate::Sockets,
     /// Connected clients, CLIENT PAUSE and client-side caching.
     pub clients: crate::clients::Clients,
-    /// The HOTKEYS session, if one was started and not reset.
-    pub hotkeys: Option<crate::commands::hotkeys::Stats>,
     /// Reply bytes of the EXEC running now, so far (Redis counts them per queued command).
     pub(crate) exec_out_bytes: u64,
     /// What the server around the engine reports for INFO (connections, network, replication).
@@ -358,10 +327,6 @@ pub struct Engine {
     call_start_us: i64,
     /// DEBUG's switches.
     pub debug: crate::commands::debug::Switches,
-    /// RedisTimeSeries' global state: the label index (over every database).
-    pub ts: crate::ts::Global,
-    /// RediSearch's global state: the indexes, their prefixes, aliases and dictionaries.
-    pub search: crate::search::global::Global,
 }
 
 /// The arguments as SLOWLOG and MONITOR show them: secrets replaced by `(redacted)`, like Redis'
@@ -422,8 +387,6 @@ impl Engine {
     pub fn new(cfg: Config, hub: Arc<Hub>) -> Self {
         let dbs = (0..cfg.databases).map(|_| Db::default()).collect();
         let now = now_ms();
-        // `srand(time(NULL) ^ getpid())` at startup: top-k decay draws from it.
-        crate::bloom::topk::crand::srand(((now / 1000) as u32) ^ std::process::id());
         let mut e = Self {
             dbs,
             cfg,
@@ -433,7 +396,6 @@ impl Engine {
             exec_depth: 0,
             stats: Stats::default(),
             cmdstats: CmdStats::default(),
-            modules: Default::default(),
             errorstats: HashMap::new(),
             slowlog: VecDeque::new(),
             slowlog_next_id: 0,
@@ -457,7 +419,6 @@ impl Engine {
             pre_oom: false,
             migrate_sockets: Default::default(),
             clients: Default::default(),
-            hotkeys: None,
             exec_out_bytes: 0,
             host: None,
             server_actions: Vec::new(),
@@ -471,8 +432,6 @@ impl Engine {
             prev_errors: 0,
             call_start_us: 0,
             debug: Default::default(),
-            ts: Default::default(),
-            search: Default::default(),
         };
         e.startup_memory = e.used_memory();
         e.peak_memory = e.startup_memory;
@@ -775,18 +734,10 @@ impl Engine {
             self.lending = Lending::Off;
         }
         let start_us = if top { std::mem::take(&mut self.call_start_us) } else { 0 };
-        // RediSearch: events from outside commands (expiry, eviction), then its command filter
-        // (which runs as the command is read, so at queue time inside MULTI).
-        if !self.sig.search_events.is_empty() {
-            crate::commands::ft::drain(self);
-        }
-        // Keys those lookups (or anything before) changed belong before this command: a WATCH
+        // Keys anything before changed belong before this command: a WATCH
         // must not see them as changes made after it.
         if top {
             self.process_touched();
-        }
-        if matches!(mode, Mode::Top | Mode::Script { .. } | Mode::Replay) {
-            crate::commands::ft::command_filter(self, args);
         }
         let resolved = Self::resolve_as(args, client.internal || mode == Mode::Replay);
         if top {
@@ -928,12 +879,6 @@ impl Engine {
             let mut cx = Cx::new(self, client, now, cmd, mode);
             cx.read_stats = crate::cx::read_lookups(cmd, args);
             let res = (cmd.handler)(&mut cx, args);
-            if !cx.eng.sig.ts_events.is_empty() {
-                crate::commands::ts::drain(&mut cx);
-            }
-            if !cx.eng.sig.search_events.is_empty() {
-                crate::commands::ft::drain(cx.eng);
-            }
             (res, cx.rewrite.take(), cx.block.take(), cx.no_propagate, cx.force_propagate)
         };
         let micros = (crate::util::now_us() - started).max(0) as u64;
@@ -1034,30 +979,7 @@ impl Engine {
             self.stats.failed_calls += 1;
         }
         self.prev_errors = self.stats.error_replies;
-        if self.hotkeys.as_ref().is_some_and(|h| h.active) && matches!(mode, Mode::Top | Mode::Exec | Mode::Unblock) {
-            self.track_hotkeys(client, cmd, full_name, args, micros, &reply, mode);
-        }
         Outcome::Reply(reply)
-    }
-
-    /// Feed HOTKEYS: the command's CPU time and its request and reply bytes. Inside EXEC, Redis
-    /// charges each queued command EXEC's own 14 request bytes and the transaction's reply so far.
-    #[allow(clippy::too_many_arguments)]
-    fn track_hotkeys(&mut self, client: &Client, cmd: &Command, full: &str, args: &[Bytes], micros: u64, reply: &Reply, mode: Mode) {
-        let mut out = bytes::BytesMut::new();
-        reply.encode(client.resp, &mut out);
-        let bytes = if mode == Mode::Exec {
-            self.exec_out_bytes += out.len() as u64;
-            14 + self.exec_out_bytes
-        } else {
-            let mut req = bytes::BytesMut::new();
-            redis_proto::encode_command(args, &mut req);
-            (req.len() + out.len()) as u64
-        };
-        let keys: Vec<usize> = commands::keyspec::keys_with_flags(cmd, full, args).into_iter().map(|(i, _)| i).collect();
-        if let Some(h) = self.hotkeys.as_mut() {
-            h.track(args, &keys, micros, bytes);
-        }
     }
 
     /// Account for a command the server layer executed itself (AUTH, WAIT…): MONITOR, SLOWLOG
@@ -1377,9 +1299,6 @@ impl Engine {
     pub(crate) fn flush_events(&mut self) {
         if self.sig.events.is_empty() {
             return;
-        }
-        if self.sig.events.iter().any(|e| e.0 == notify::SEARCH_PROBE) {
-            crate::commands::ft::resolve_probes(self);
         }
         let events = std::mem::take(&mut self.sig.events);
         let flags = self.cfg.notify;
@@ -1835,9 +1754,6 @@ impl Engine {
         if self.exec_depth == 0 {
             self.exec_time = now;
         }
-        if let Some(h) = self.hotkeys.as_mut() {
-            h.expire(now);
-        }
         if self.pause_active(now) {
             return 0;
         }
@@ -1912,15 +1828,11 @@ impl Engine {
 
     /// Incremental rehashing of the main tables (call from the cron).
     /// Timed work the cron has besides what clients and keys need: a background save or
-    /// rewrite in progress, search indexes (their GC and expiry), a HOTKEYS session, MIGRATE's
-    /// cached sockets (closed after 10 idle seconds). While there
-    /// is, the cron keeps ticking with nobody connected.
+    /// rewrite in progress, MIGRATE's cached sockets (closed after 10 idle seconds). While there is, the cron keeps ticking with nobody connected.
     pub fn cron_busy(&self) -> bool {
         self.persist.child.is_some()
             || self.persist.aof_rewrite_scheduled
             || self.persist.backup.in_progress()
-            || !self.search.indexes.is_empty()
-            || self.hotkeys.as_ref().is_some_and(|h| h.active)
             || !self.migrate_sockets.is_empty()
             || self.debug.pause_cron
     }
@@ -1943,29 +1855,7 @@ impl Engine {
         }
     }
 
-    /// A key was loaded (RDB, full resync): RedisTimeSeries' `loaded` event indexes a series
-    /// (`IndexMetricFromName`, a counted lookup once it listens).
-    pub fn ts_loaded(&mut self, db: usize, key: &[u8]) {
-        let Some(e) = self.dbs[db].keys.get(key) else { return };
-        let labels = match e.value() {
-            crate::value::ValueRef::Ts(s) => {
-                self.sig.ts_hook = true;
-                Some(s.labels.clone())
-            }
-            _ => None,
-        };
-        if !self.sig.ts_hook {
-            return;
-        }
-        self.stats.keyspace_hits += 1;
-        if let Some(labels) = labels {
-            self.ts.index.remove(key);
-            self.ts.index.add(key, &labels);
-        }
-    }
-
     pub fn flush_all(&mut self) {
-        self.ts.index.clear();
         self.touch_all_watched(None);
         self.clients.flushed();
         for d in &mut self.dbs {
