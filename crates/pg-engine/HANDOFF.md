@@ -13903,6 +13903,34 @@ the merge 0.08, the duplicate check 0.08.
 tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
 entries an index) could take the same append: its entries come as (key, [table, tail]) too.
 
+## Stored column compression and grouping (cand/a367-15, 2026-12-22)
+
+Short rows can hold values compressed in another table. Use the exact
+row version for keyed reads. The 18.6 compression_per_row golden went
+from 0 to 300 copies reporting pglz and from 304 to 18 bytes per copy.
+A fresh value with the same bytes and xmin still reports 304 bytes.
+Reuse the bound GROUP BY call with its hidden row arguments for
+pg_column_compression and pg_column_size. This fixes 42803 in direct
+and nested keys and HAVING. Aggregate arguments use their input row.
+Checked goldens passed in process and over wire. Nothing dropped.
+BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
+Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
+and 0.065 G analytic. Only analytic won on wall time in both orders.
+
+## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
+
+Size the row, detect NULLs and check for potentially copied compression
+together. The aligned header can be added last. Decoded bulk rows reuse
+the length and short unpinned tuples need no TOAST setup. Plain dist OLTP
+saved 1.2% of instructions and 3.2% of cycles. Analytic wall rose 1.1%.
+Cumulative merged PGO from 0b95490301 saved 12.4% of OLTP instructions
+and 3.8% on analytic. Init timing was mixed. A separate probe found both
+plain builds report a compressed copy in a short row as uncompressed.
+Check stored_datum's early return and the row's actual placement next.
+VACUUM FULL now runs native builds in index order after the swap, without
+a separate expression scan. Two Bloom indexes on 21 rows gave 42 notices
+as on 18.6, down from 84. Clarified the legacy TRUNCATE marker comment.
+
 ## Native indexes across CLUSTER and REFRESH (cand/a367-13, 2026-12-21)
 
 CLUSTER and non-concurrent REFRESH built native indexes in their old files
@@ -41528,6 +41556,37 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
+
+SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
+ungrouped, order-independent aggregate over an unprunable heap, check a single
+btree bitmap on its entries and feed the exact row keys to the scan chunks.
+Keep the serial path and its statistics intact until the chunks start.
+q09 spent 79.8% in nested loops. Batch full equality probes on all-visible heaps
+and sort equal keys by HOT root before the multi-get. The order test starts at
+5533 without the sort and 12901 with it, matching PostgreSQL 18.6.
+At SF 0.05, merged PGO cut q06 to 119.5 M instructions, 22.9 M above PG despite
+13.45 vs 15.1 ms. q09 reached 515.9 M vs PG's 517.4 M but took 103 vs 70 ms.
+See BENCH "TPC-H bitmap aggregates and full-key joins". All 22 SF1 hashes match.
+SF1 PGO cycles +0.09%, elapsed −0.68%. Watch q03 and q13. In a separate 16-run
+counter pair cycles rose 1.62% and 2.12%. Both fell under sampling. q13's two
+counter deltas were −8.77% and +15.74%. Follow up on q06 key selection and q09 probes.
+
+## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
+
+SF 0.05 q18 spent 78% of instructions in the grouping below HAVING. When the caller
+reads every group, fetch unique entries in index order through snapshot chunks on
+unprunable heaps. Count fetches per batch and finish marks at exhaustion. LIMIT can
+still stop a serial stream early. Batching alone cost 924 M instructions against
+PostgreSQL 18.6's 892 M. Numbering consecutive single-word groups without hashing
+brought that to 828 M plain and 756 M with PGO. See BENCH "TPC-H grouped index scans".
+PGO q18 at SF 0.05 still uses 523 M cycles vs PG's 479 M, but takes 49 vs 116 ms.
+At SF1 the 22 used 3.73% fewer cycles and took 2.64% less time with PGO. All hashes
+matched. The existing SF1 q18 plan runs a serial merge join instead of PG's Gather
+Merge. All 63 rows match PG byte for byte in order. At SF 0.05 uncosted plans match.
+Watch SF1 q21. Its wall time rose 7.74% under cycle sampling but fell 2.26% with counters alone.
+An odd batch now continues the last ordered group. The test split a count of 4 into two 2s before the fix.
+
 ## First passing probes for integer right semi joins (agent 365, cand/a365-9, 2026-12-21)
 
 SF1 q04, q09, q18 and q06 already beat 18.6 on 36e64681ac. The scoreboard used SF 0.05.
@@ -47071,6 +47130,21 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Single-row integer groups in a batch** (cand/a364-26, 2026-12-21).
+For one int4 key, check for distinct, non-NULL slots before touching
+any state. Each group's single row supplies its sums and extrema.
+Cache group numbers by slot with a full key check across batches,
+resolving misses through the same group index as the row path.
+Keep the general path for collisions, repeated keys and integer sums
+needing overflow checks. Preserve float order and numeric scales.
+Plain dist, lane B, 200k hash_agg fell from 0.4071 to 0.2998 G user
+instructions. PostgreSQL 18.6 took 0.4597 G. See BENCH.
+Ignoring the full key merged groups 2,048 apart in the new test.
+Both profiles passed unit and parallel_scan tests. Plain goldens passed.
+CPU fell from 88.9 to 73.9 ms, still above 18.6 at 67.1. No change dropped.
+Next target min/max text comparisons and allocations (41% inclusive).
+100k groups spilled outside this path and took more CPU. See BENCH.
 
 **Repeated text groups in a hash join** (cand/a364-25, 2026-12-21).
 On the first batch match, number short inner text keys including NULL

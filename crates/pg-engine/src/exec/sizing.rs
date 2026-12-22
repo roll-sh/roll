@@ -1120,17 +1120,15 @@ fn methods_db() -> u64 {
 /// Which stored row a value is in: the version's xmin and, when known, the row's key.
 type RowId = (u64, Option<Arc<[u8]>>);
 
-/// The method of the entries `e` for the row `at` (else one of its version, else the
-/// latest stored).
+/// A keyed read identifies the exact row version. Even the same bytes
+/// written by the same transaction can be plain in one row and compressed
+/// in another. Only reads without a key need the fallback by xmin.
 fn method_of(e: &[(RowId, char)], at: Option<&RowId>) -> Option<char> {
-    let by_key = at.and_then(|(x, k)| {
-        let k = k.as_ref()?;
-        e.iter()
-            .rev()
-            .find(|((m, l), _)| m == x && l.as_ref() == Some(k))
-    });
-    let by_xmin = || at.and_then(|(x, _)| e.iter().rev().find(|((m, _), _)| m == x));
-    by_key.or_else(by_xmin).or(e.last()).map(|(_, c)| *c)
+    if let Some(id @ (_, Some(_))) = at {
+        return e.iter().rev().find(|(row, _)| row == id).map(|(_, c)| *c);
+    }
+    let by_xmin = at.and_then(|(x, _)| e.iter().rev().find(|((m, _), _)| m == x));
+    by_xmin.or(e.last()).map(|(_, c)| *c)
 }
 
 /// Record `method` for the row `at` (`replace`: over one recorded for it before).
@@ -1360,11 +1358,20 @@ fn stored_with(t: u32, col: usize, v: &Value) -> Option<char> {
 
 /// A row about to be stored in `t`: the values it compresses get their method remembered.
 pub fn note_compression(t: &Table, row: &[Value], key: Option<&[u8]>, ctx: &ExecCtx) {
-    note_compression_len(t, row, key, ctx, None)
+    write_len(t, row, key, ctx);
 }
 
-/// `note_compression`, given the row's tuple length (`row_len`) when known.
-fn note_compression_len(t: &Table, row: &[Value], key: Option<&[u8]>, ctx: &ExecCtx, len: Option<usize>) {
+/// Size the tuple and record compression only when a datum could already
+/// be compressed or the tuple is large enough for TOAST to compress it.
+fn write_len(t: &Table, row: &[Value], key: Option<&[u8]>, ctx: &ExecCtx) -> usize {
+    let (len, may_copy) = row_size(&t.columns, row, &|v, ty| crate::types::text::format_value(v, ty, ctx.fmt()));
+    if may_copy || len > TOAST_THRESHOLD {
+        note_compression_len(t, row, key, ctx, len);
+    }
+    len
+}
+
+fn note_compression_len(t: &Table, row: &[Value], key: Option<&[u8]>, ctx: &ExecCtx, len: usize) {
     let n = row.len().min(t.columns.len());
     // A compressed datum copied here stays compressed, as it was. (Only a value `read_from`
     // can name is looked up: a row of numbers and short strings makes no call.)
@@ -1391,7 +1398,7 @@ fn note_compression_len(t: &Table, row: &[Value], key: Option<&[u8]>, ctx: &Exec
     }
     let fmt = ctx.fmt();
     let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
-    if len.unwrap_or_else(|| row_len(t, row, &text)) <= TOAST_THRESHOLD {
+    if len <= TOAST_THRESHOLD {
         return;
     }
     let types: Vec<DataType> = t.columns[..n].iter().map(|c| c.ty.clone()).collect();
@@ -1517,15 +1524,21 @@ fn array_bytes(a: &crate::types::array::ArrayValue, ty: &DataType) -> Option<Vec
     Some(out)
 }
 
-/// `relsize::heap_tuple_len` of `row` stored in `t` (virtual generated and dropped columns
-/// as nulls), without collecting the column types or a copy of the row.
-fn row_len(t: &Table, row: &[Value], text: &dyn Fn(&Value, &DataType) -> String) -> usize {
-    let n = row.len().min(t.columns.len());
-    let stored = |c: &crate::catalog::Column, v: &Value| !(c.virtual_gen || c.dropped || v.is_null());
-    let has_null = t.columns[..n].iter().zip(row).any(|(c, v)| !stored(c, v));
-    let mut off = relsize::tuple_header(n, has_null);
-    for (c, v) in t.columns[..n].iter().zip(row) {
-        if !stored(c, v) {
+/// Heap tuple length and whether any input could carry a compression
+/// method. The header is MAXALIGNed, so every datum has the same padding
+/// relative to the data start. Add the header once we know about NULLs.
+fn row_size(
+    columns: &[crate::catalog::Column],
+    row: &[Value],
+    text: &dyn Fn(&Value, &DataType) -> String,
+) -> (usize, bool) {
+    let mut off = 0;
+    let mut has_null = false;
+    let mut may_copy = false;
+    for (c, v) in columns.iter().zip(row) {
+        may_copy |= may_be_read(v);
+        if c.virtual_gen || c.dropped || v.is_null() {
+            has_null = true;
             continue;
         }
         // (The common kinds sized here, as `datum_bytes` sizes them: a fixed-size type's typlen
@@ -1554,7 +1567,41 @@ fn row_len(t: &Table, row: &[Value], text: &dyn Fn(&Value, &DataType) -> String)
         debug_assert_eq!(next - off, relsize::datum_bytes(off, v, &c.ty, text));
         off = next;
     }
-    off
+    (relsize::tuple_header(columns.len().min(row.len()), has_null) + off, may_copy)
+}
+
+/// Compare the single pass with sizing from the stored values and a
+/// separate check for copied compression, including non-stored columns.
+#[test]
+fn row_size_matches_heap_tuple() {
+    use crate::catalog::Column;
+    use crate::types::{DataType as T, Value as V};
+    let text = |_: &V, _: &T| unreachable!();
+    let types = [T::Bool, T::Int8, T::Text, T::Int2, T::Date, T::Bytea, T::Float8, T::Int4, T::Varchar(-1), T::Json];
+    let mut cols: Vec<_> = types.iter().map(|ty| Column::new("", ty.clone())).collect();
+    let values = [V::Bool(true), V::Int8(8), V::text("x".repeat(126)), V::Int2(2), V::Date(0),
+                  V::bytea(vec![1; READ_MIN]), V::Float8(1.0), V::Int4(4), V::text("x".repeat(127)),
+                  V::Json(format!("\"{}\"", "a".repeat(READ_MIN)).into())];
+    let check = |cols: &[Column], row: &[V]| {
+        let n = cols.len().min(row.len());
+        let stored: Vec<_> = cols.iter().zip(row).map(|(c, v)| {
+            if c.virtual_gen || c.dropped { V::Null } else { v.clone() }
+        }).collect();
+        let expected = relsize::heap_tuple_len(&types[..n], &stored, &text);
+        assert_eq!(row_size(cols, row, &text), (expected, row[..n].iter().any(may_be_read)));
+    };
+    for mask in 0..1 << values.len() {
+        let row: Vec<_> = values.iter().enumerate().map(|(i, v)| {
+            if mask & (1 << i) == 0 { v.clone() } else { V::Null }
+        }).collect();
+        check(&cols, &row);
+    }
+    cols[2].dropped = true;
+    cols[5].virtual_gen = true;
+    for n in 0..=values.len() {
+        check(&cols, &values[..n]);
+        check(&cols[..n], &values);
+    }
 }
 
 /// A heap tuple's length (t_len) for `row`, with the values heap_toast_insert_or_update
@@ -1565,21 +1612,29 @@ pub fn layout(
     ctx: &ExecCtx,
     pinned: &HashSet<usize>,
 ) -> (usize, Vec<NewExt>) {
-    layout_len(t, row, ctx, pinned, None)
+    let (len, _) = row_size(&t.columns, row, &|v, ty| crate::types::text::format_value(v, ty, ctx.fmt()));
+    layout_len(t, row, ctx, pinned, len)
 }
 
-/// `layout`, given the row's tuple length (`row_len`) when known.
+/// Without pinned TOAST values, a small tuple is already in its final layout.
+fn unpinned_layout(t: &Table, row: &[Value], ctx: &ExecCtx, len: usize) -> (usize, Vec<NewExt>) {
+    if len <= TOAST_THRESHOLD {
+        return (len, Vec::new());
+    }
+    layout_len(t, row, ctx, &HashSet::new(), len)
+}
+
+/// `layout`, given the row's tuple length before TOAST.
 fn layout_len(
     t: &Table,
     row: &[Value],
     ctx: &ExecCtx,
     pinned: &HashSet<usize>,
-    len: Option<usize>,
+    len: usize,
 ) -> (usize, Vec<NewExt>) {
     let n = row.len().min(t.columns.len());
     let fmt = ctx.fmt();
     let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
-    let len = len.unwrap_or_else(|| row_len(t, row, &text));
     if len <= TOAST_THRESHOLD && pinned.is_empty() {
         return (len, Vec::new());
     }
@@ -1867,8 +1922,20 @@ pub fn stored_datum(
         .zip(row)
         .map(|(c, v)| if c.virtual_gen || c.dropped { Value::Null } else { v.clone() })
         .collect();
+    // A copied compressed datum keeps its header even if the destination
+    // tuple never needed TOAST. For a short row require the actual read,
+    // since matching by content alone would compress fresh values too.
+    let inline = |method: char| {
+        let raw = raw_bytes(&row[col], &types[col])?;
+        let len = if method == 'l' {
+            crate::catalog::lz4::compressed_len(&raw)?
+        } else {
+            crate::catalog::pglz::compressed_len(&raw)?
+        };
+        Some((len + 8, Some(method)))
+    };
     if relsize::heap_tuple_len(&types, &row, &text) <= TOAST_THRESHOLD {
-        return None;
+        return inline(compressed_with(&row[col])?);
     }
     let lz4 = ctx
         .sess
@@ -1885,16 +1952,7 @@ pub fn stored_datum(
         None => 'p',
     };
     match st[col] {
-        // A compressed datum copied here stays compressed.
-        St::Inline if known.is_some() && t.columns[col].storage != Some('p') => {
-            let raw = raw_bytes(&row[col], &types[col])?;
-            let len = if known == Some('l') {
-                crate::catalog::lz4::compressed_len(&raw)?
-            } else {
-                crate::catalog::pglz::compressed_len(&raw)?
-            };
-            Some((len + 8, known))
-        }
+        St::Inline if t.columns[col].storage != Some('p') => inline(known?),
         St::Inline => None,
         St::Compressed(sz) => Some((sz, Some(method()))),
         St::External => {
@@ -2985,7 +3043,7 @@ fn untracked_insert(
     let db = &ctx.sess.db;
     let bkey = (db.instance, t.oid, txn);
     if !indexes.is_empty() && with_batch(bkey, |_| ()).is_some() {
-        let (len, exts) = layout_len(t, row, ctx, &HashSet::new(), Some(tuple));
+        let (len, exts) = unpinned_layout(t, row, ctx, tuple);
         if exts.is_empty() {
             let entries = est_entries(t, indexes, row, None, vals, ctx)?;
             let full = with_batch(bkey, |b| {
@@ -3006,7 +3064,7 @@ fn untracked_insert(
         }
         place_batch_past(db, bkey);
     }
-    Ok(untracked_write(t, indexes, key, row, None, vals, ctx, Some(tuple))?.tid)
+    Ok(untracked_write(t, indexes, key, row, None, vals, ctx, tuple)?.tid)
 }
 
 thread_local! {
@@ -3047,9 +3105,9 @@ fn untracked_write(
     old: Option<(&[u8], &[Value])>,
     vals: Option<&[Option<Vec<Value>>]>,
     ctx: &ExecCtx,
-    len: Option<usize>,
+    len: usize,
 ) -> Result<Updated> {
-    let (len, exts) = layout_len(t, row, ctx, &HashSet::new(), len);
+    let (len, exts) = unpinned_layout(t, row, ctx, len);
     let (old_key, old) = (old.map(|o| o.0), old.map(|o| o.1));
     let changed = |c: usize| old.is_none_or(|o| !same(o.get(c), row.get(c)));
     if t.toast != 0
@@ -3397,17 +3455,13 @@ pub fn inserted_with(
     ctx: &ExecCtx,
 ) -> Result<Option<Tid>> {
     // (The tuple's length, once for all three uses.)
-    let tuple = {
-        let fmt = ctx.fmt();
-        row_len(t, row, &|v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt))
-    };
-    note_compression_len(t, row, Some(key), ctx, Some(tuple));
+    let tuple = write_len(t, row, Some(key), ctx);
     if !ensure(t, indexes, ctx)? {
         // (Its TID as the estimate places it, stored with the row: its ctid and its place
         // in heap order.)
         return untracked_insert(t, indexes, key, row, vals, ctx, tuple);
     }
-    let (len, exts) = layout_len(t, row, ctx, &HashSet::new(), Some(tuple));
+    let (len, exts) = unpinned_layout(t, row, ctx, tuple);
     if !exts.is_empty() {
         lock_toast(t, ctx)?;
     }
@@ -3579,13 +3633,9 @@ pub fn updated(
     ctx: &ExecCtx,
 ) -> Result<Updated> {
     // (The new version's length, once for all three uses.)
-    let tuple = {
-        let fmt = ctx.fmt();
-        row_len(t, new, &|v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt))
-    };
-    note_compression_len(t, new, Some(new_key), ctx, Some(tuple));
+    let tuple = write_len(t, new, Some(new_key), ctx);
     if !ensure(t, indexes, ctx)? {
-        let r = untracked_write(t, indexes, new_key, new, Some((old_key, old)), None, ctx, Some(tuple))?;
+        let r = untracked_write(t, indexes, new_key, new, Some((old_key, old)), None, ctx, tuple)?;
         estlocks::replaced(t, old_key, Some(new_key), ctx)?;
         return Ok(r);
     }
@@ -3614,7 +3664,7 @@ pub fn updated(
             .filter(|e| new.get(e.col).is_some_and(|v| value_sig(v) == e.sig))
             .map(|e| e.col)
             .collect();
-        let (len, exts) = layout_len(t, new, ctx, &pinned, Some(tuple));
+        let (len, exts) = layout_len(t, new, ctx, &pinned, tuple);
         if assumed && !exts.is_empty() {
             known = Some(old_toast());
             continue;
@@ -3949,7 +3999,7 @@ pub fn row_locked(t: &Table, key: &[u8], mode: RowLockMode, ctx: &ExecCtx) -> Re
 
 /// A heap tuple's length (t_len) for `row`, its values that go out of line taken out (`layout`).
 pub fn row_tuple_len(t: &Table, row: &[Value], ctx: &ExecCtx) -> usize {
-    layout_len(t, row, ctx, &HashSet::new(), None).0
+    layout(t, row, ctx, &HashSet::new()).0
 }
 
 /// heap_delete of rows of table `t`, too big to model (each key, its tuple's length, the TID
@@ -3982,7 +4032,7 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
             lock_toast(t, ctx)?;
         }
         vm_deleted(t.oid, &ctx.sess.db);
-        let len = layout_len(t, old, ctx, &HashSet::new(), None).0;
+        let len = layout(t, old, ctx, &HashSet::new()).0;
         est_deleted(t, std::iter::once((key, len, scanned_tid(t.oid, key).flatten())), ctx);
         return estlocks::replaced(t, key, None, ctx);
     }
@@ -5976,12 +6026,9 @@ pub(crate) fn loaded_rewrite(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &Ex
     load.begin_estimate(ctx);
     let mut tids = Vec::with_capacity(rows.len());
     let mut packer = relsize::HeapPacker::default();
-    let pinned = HashSet::new();
-    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
     for (key, row) in rows {
-        let raw = row_len(t, row, &text);
-        note_compression_len(t, row, Some(key), ctx, Some(raw));
-        let len = layout_len(t, row, ctx, &pinned, Some(raw)).0;
+        let raw = write_len(t, row, Some(key), ctx);
+        let len = unpinned_layout(t, row, ctx, raw).0;
         packer.push(relsize::heap_tuple_of_len(len));
         tids.push(load.place(key, len));
     }
@@ -6038,8 +6085,8 @@ impl<'t> Loading<'t> {
     /// Take a decoded row's layout as it arrives, even if the caller is
     /// buffering the rows itself while waiting for the model decision.
     pub(crate) fn measure(&self, key: &[u8], row: &[Value], ctx: &ExecCtx) -> (usize, Vec<NewExt>) {
-        note_compression(self.t, row, Some(key), ctx);
-        layout(self.t, row, ctx, &HashSet::new())
+        let raw = write_len(self.t, row, Some(key), ctx);
+        unpinned_layout(self.t, row, ctx, raw)
     }
 
     fn add(&mut self, key: &[u8], len: usize, exts: Vec<NewExt>, ctx: &ExecCtx, tids: &mut Vec<Tid>) {
@@ -6365,13 +6412,10 @@ pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecC
     let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
     let mut tids = Vec::with_capacity(rows.len());
     let mut packer = relsize::HeapPacker::default();
-    let pinned = HashSet::new();
-    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
     for (k, r) in rows {
         ctx.check()?;
-        let raw = row_len(t, r, &text);
-        note_compression_len(t, r, Some(k), ctx, Some(raw));
-        let len = layout_len(t, r, ctx, &pinned, Some(raw)).0;
+        let raw = write_len(t, r, Some(k), ctx);
+        let len = unpinned_layout(t, r, ctx, raw).0;
         packer.push(relsize::heap_tuple_of_len(len));
         est.writes += 1;
         tids.push(est.add_in(len, ff, None, Put::Row(Some(k)))

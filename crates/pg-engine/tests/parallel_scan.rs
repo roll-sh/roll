@@ -1460,6 +1460,48 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
+/// A bitmap probe with displaced inserts, joined on the first column
+/// of a composite primary key. The outer rows keep heap order and each
+/// probe returns its matches in the second column's order.
+#[test]
+fn modelled_bitmap_prefix_lookup() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT i % 2000, i / 2000, i FROM generate_series(5999,0,-1) i; \
+             CREATE TABLE probe (i int,k int,d int,pad text); \
+             INSERT INTO probe SELECT i, i%2000, i%100, CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0",
+        ).unwrap();
+        let join = "FROM probe LEFT JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let q = format!("SELECT array_agg(v) {join}");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on probe") && plan.contains("Index Scan using t_pkey"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, &q);
+        s.query("ROLLBACK; SET max_parallel_workers_per_gather=2").unwrap();
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::started();
+        let bitmap = pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(out(&mut s, &q) == serial, "prefix join order changed");
+        assert!(pg_engine::exec::lookup::started() > started, "no lookup");
+        assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed) > bitmap, "no bitmap");
+        let after = ios_stats(&mut s);
+        assert_eq!(delta(before, after), [1800, 5400, 5400, 5400]);
+        assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(10)]"]);
+        assert_eq!(delta(after, ios_stats(&mut s)), [1, 1, 1, 1]);
+    });
+}
+
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.
@@ -2166,6 +2208,25 @@ fn repeated_groups_keep_float_order_and_text_extrema() {
             assert_eq!(got, with_chunks_per_worker(64, || out(&mut s, q)));
             s.query("SET max_parallel_workers_per_gather = 0").unwrap();
             assert_eq!(got, without_serial_inline(|| out(&mut s, q)));
+
+            // Alternate two sets of keys sharing the same low bits.
+            // Repeated and NULL keys send some batches through the
+            // general path. Numeric lanes use selection positions while
+            // floats, strings and counts use the original row numbers.
+            s.query(
+                "CREATE TABLE shifted AS SELECT CASE WHEN i BETWEEN 6000 AND 6500 THEN NULL \
+                 WHEN i BETWEEN 7000 AND 7600 THEN i % 3 ELSE i % 521 - 260 + (i / 521 % 2) * 2048 END AS g, \
+                 CASE WHEN i % 11 <> 0 THEN (i / 17.0)::numeric(12,3) END AS n, \
+                 CASE WHEN i % 13 <> 0 THEN (i / 7.0)::float8 END AS x, i % 7 AS bucket, md5(i::text) AS t \
+                 FROM generate_series(1,32000) i; ANALYZE shifted",
+            ).unwrap();
+            last_level_only(&s);
+            let q = "SELECT g, count(*), count(n), avg(n), sum(x), min(t), max(t) FROM shifted \
+                     WHERE bucket <> 0 GROUP BY g ORDER BY g";
+            let expected = without_serial_inline(|| out(&mut s, q));
+            assert_eq!(expected.len(), 1043);
+            s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+            assert_eq!(with_chunks_per_worker(2, || out(&mut s, q)), expected, "shifted integer groups");
         });
     });
 }
@@ -3695,6 +3756,55 @@ fn ios_stats(s: &mut Session) -> [i64; 4] {
 
 fn delta(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
     [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
+}
+
+#[test]
+fn modelled_index_group_stream() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // Keys interleaved in the heap. Groups span multiple batches.
+        s.query(
+            "CREATE TABLE t (k int, id int, v numeric, PRIMARY KEY(k, id)); \
+             INSERT INTO t SELECT i % 23, i, CASE WHEN i % 11 <> 0 THEN (i % 7) * 0.25 END FROM generate_series(1, 12000) i; \
+             CREATE TABLE u (i int); INSERT INTO u SELECT i FROM generate_series(0, 999) i",
+        )
+        .unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "ANALYZE u; SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashagg = off; \
+             SET enable_mergejoin = off; SET enable_nestloop = off; SET min_parallel_index_scan_size = 0; \
+             SET max_parallel_workers_per_gather = 0",
+        )
+        .unwrap();
+        let q = "SELECT i FROM u WHERE i IN (SELECT k FROM t GROUP BY k HAVING sum(v) > 356) ORDER BY i";
+        let limited = "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k LIMIT 1";
+        let read = |s: &mut Session, sql: &str| {
+            let a = ios_stats(s);
+            (out(s, sql), delta(a, ios_stats(s)))
+        };
+        let serial = read(&mut s, q);
+        let first = read(&mut s, limited);
+        // PostgreSQL 18.6 reads the first entry of the second group before LIMIT stops it.
+        assert_eq!(serial.0, [0, 1, 2, 4, 9, 13, 16, 17, 18].map(|i| format!("[Int4({i})]")));
+        assert_eq!(serial.1, [1, 12000, 12000, 12000]);
+        assert_eq!(first.1, [1, 522, 522, 522]);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+        let before = workers();
+        assert_eq!(read(&mut s, q), serial);
+        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
+        // Fewer cuts put several groups in each chunk, with runs crossing batches.
+        pg_engine::exec::parscan::with_chunks_per_worker(2, || assert_eq!(read(&mut s, q), serial));
+        assert_eq!(workers(), before + 2);
+        assert_eq!(read(&mut s, limited), first);
+        assert_eq!(workers(), before + 2, "stopped early");
+        s.query("UPDATE t SET v = v + 1 WHERE k = 0 AND id = 23").unwrap();
+        assert_eq!(out(&mut s, q), serial.0);
+        assert_eq!(workers(), before + 2, "prunable page");
+    });
 }
 
 #[test]

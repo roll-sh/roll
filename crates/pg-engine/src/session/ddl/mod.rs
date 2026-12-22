@@ -170,9 +170,10 @@ pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
     }
     let mut d = Ddl::new(ctx, sql);
     // REINDEX rebuilds before its per-table commit. CLUSTER and REFRESH
-    // rebuild in the relation owner's context, before leaving the command.
+    // rebuild as the relation owner. VACUUM FULL rebuilds in index order.
     let am_before = match node {
-        NodeEnum::ReindexStmt(_) | NodeEnum::ClusterStmt(_) | NodeEnum::RefreshMatViewStmt(_) => Vec::new(),
+        NodeEnum::ReindexStmt(_) | NodeEnum::ClusterStmt(_) | NodeEnum::RefreshMatViewStmt(_)
+        | NodeEnum::VacuumStmt(_) => Vec::new(),
         _ => d.am_index_storage(),
     };
     let latest = LatestReads::begin(ctx, node);
