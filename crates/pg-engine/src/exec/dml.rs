@@ -3289,17 +3289,16 @@ pub fn update_row_rls(
         false => None,
     };
     // Indexes whose key changed: an entry's size as it is formed, a unique or exclusion
-    // index's check, then a btree entry's size again (ExecInsertIndexTuples, index by index).
+    // index's check, then the btree page limit (ExecInsertIndexTuples, index by index).
     for (i, bix) in rules.indexes.iter().enumerate() {
         if !changed[i] {
             continue;
         }
         let nv = index_values(bix, &new, ctx)?;
         new_vals[i] = Some(nv.clone());
-        if let Err(e) = super::rowsize::on_form(t, bix, nv.as_deref(), &new, ctx) {
+        let oversized = super::rowsize::on_form(t, bix, nv.as_deref(), &new, ctx).inspect_err(|_| {
             dead();
-            return Err(e);
-        }
+        })?;
         'unique: {
             if !checks_rows(bix) {
                 break 'unique;
@@ -3328,8 +3327,10 @@ pub fn update_row_rls(
                 return Err(index_violation(t, bix, nv, other.as_deref(), ctx));
             }
         }
-        let tid = || dead().unwrap_or_else(|| row_tid(t, &new_key, ctx));
-        super::rowsize::on_insert(t, bix, nv.as_deref(), &new, tid, ctx)?;
+        if let Some(size) = oversized {
+            let tid = dead().unwrap_or_else(|| row_tid(t, &new_key, ctx));
+            return Err(super::rowsize::btree_error(t, bix, size, tid, ctx));
+        }
     }
     let upd = super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, ctx)?;
     let tid = upd.tid;
@@ -3752,7 +3753,7 @@ pub fn insert_prepared(
 
 /// A row's index values, one per index, with what its unique checks did.
 struct CheckedEntries {
-    vals: Vec<Option<Vec<Value>>>,
+    vals: smallvec::SmallVec<[Option<Vec<Value>>; 1]>,
     /// A speculative insertion's arbiter found a (possible) conflict.
     conflict: bool,
     /// Unique key locks this attempt took, and every one its arbiter entries hold.
@@ -3778,7 +3779,7 @@ fn index_entries_checked(
 ) -> Result<CheckedEntries> {
     let t = &rules.table;
     let mut out = CheckedEntries {
-        vals: Vec::with_capacity(rules.indexes.len()),
+        vals: smallvec::SmallVec::with_capacity(rules.indexes.len()),
         conflict: false,
         taken: Vec::new(),
         entered: Vec::new(),
@@ -3789,15 +3790,16 @@ fn index_entries_checked(
     // unique violation.)
     let dead = |out: &CheckedEntries| {
         if t.has_rowid() {
-            let _ = super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx);
+            super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx).ok().flatten()
+        } else {
+            None
         }
     };
     for bix in &rules.indexes {
         let vals = index_values(bix, &p.row, ctx)?;
-        if let Err(e) = super::rowsize::on_form(t, bix, vals.as_deref(), &p.row, ctx) {
+        let oversized = super::rowsize::on_form(t, bix, vals.as_deref(), &p.row, ctx).inspect_err(|_| {
             dead(&out);
-            return Err(e);
-        }
+        })?;
         if let Some(v) = &vals
             && checks_rows(bix)
         {
@@ -3844,16 +3846,7 @@ fn index_entries_checked(
                             // The heap tuple went in before its index entries found the
                             // clash (ExecInsertIndexTuples): it stays, dead, where it was
                             // put, with the entries made so far.
-                            if t.has_rowid() {
-                                let _ = super::sizing::inserted_with(
-                                    t,
-                                    &rules.indexes,
-                                    &p.dkey,
-                                    &p.row,
-                                    Some(&out.vals),
-                                    ctx,
-                                );
-                            }
+                            dead(&out);
                             // heap_insert counted it (pgstat_count_heap_insert); the abort
                             // makes it a dead tuple.
                             super::pgstat::count_failed_insert(ctx, t);
@@ -3864,14 +3857,10 @@ fn index_entries_checked(
             }
         }
         // (The dead tuple's TID is the error's.)
-        let tid = || {
-            let placed = t.has_rowid().then(|| super::sizing::inserted_with(t, &rules.indexes, &p.dkey, &p.row, Some(&out.vals), ctx));
-            match placed {
-                Some(Ok(Some(tid))) => tid,
-                _ => row_tid(t, &p.dkey, ctx),
-            }
-        };
-        super::rowsize::on_insert(t, bix, vals.as_deref(), &p.row, tid, ctx)?;
+        if let Some(size) = oversized {
+            let tid = dead(&out).unwrap_or_else(|| row_tid(t, &p.dkey, ctx));
+            return Err(super::rowsize::btree_error(t, bix, size, tid, ctx));
+        }
         out.vals.push(vals);
     }
     Ok(out)
@@ -4503,14 +4492,17 @@ impl StoredInsert {
         ids.clear();
         db.nextval_by_one_n(t.oid, n, || crate::session::ddl::rowid_sequence(t), ids)?;
         let prefix = index_prefix(t.oid, 0);
-        let mut ends = Vec::with_capacity(n);
+        // Every key is an eight-byte heap prefix and a tagged int8 row id.
+        // Keep them at a fixed stride rather than recording each end.
+        const KEY_LEN: usize = 8 + 9;
         keys.clear();
+        keys.reserve(n * KEY_LEN);
         for &id in ids.iter() {
             keys.extend_from_slice(&prefix);
-            encode_value(keys, &Value::Int8(id), false);
-            ends.push(keys.len());
+            crate::storage::keys::put_int_key(keys, id);
         }
-        let key = |i: usize| &keys[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
+        debug_assert_eq!(keys.len(), n * KEY_LEN);
+        let key = |i: usize| &keys[i * KEY_LEN..][..KEY_LEN];
         let value = |i: usize| &data[if i == 0 { 0 } else { rows[i - 1].0 as usize }..rows[i].0 as usize];
         let runs: Vec<(&[u8], usize)> = (0..n).map(|i| (key(i), rows[i].1 as usize)).collect();
         // (Each row's TID, None: stored without one.)

@@ -68,31 +68,15 @@ fn btree_size(t: &Table, bix: &BoundIndex, vals: &[Value], row: &[Value], ctx: &
     Some(index_tuple(&types, &all, &text))
 }
 
-/// The checks as an entry of `vals` is formed (index_form_tuple, GinFormTuple), before its
-/// index's unique check: `vals` are the index's values of `row` (None: a partial index's
-/// predicate left the row out).
-pub fn on_form(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, row: &[Value], ctx: &ExecCtx) -> Result<()> {
-    let Some(vals) = vals else { return Ok(()) };
+/// Check the entry as formed, before uniqueness. Return the size to report
+/// after uniqueness if it exceeds the btree page limit. A partial index
+/// which omitted this row has no entry to check.
+pub fn on_form(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, row: &[Value], ctx: &ExecCtx) -> Result<Option<usize>> {
+    let Some(vals) = vals else { return Ok(None) };
     match bix.index.method.as_str() {
-        "btree" => match btree_size(t, bix, vals, row, ctx) {
-            Some(n) if n > INDEX_SIZE_MASK => Err(form_error(n)),
-            _ => Ok(()),
-        },
-        "gin" => gin_form_error(bix, vals, ctx).map_or(Ok(()), |e| Err(e.error)),
-        _ => Ok(()),
-    }
-}
-
-/// `_bt_check_third_page`, after a btree's unique check: the entry of `vals` (a row stored
-/// at `tid`) past BTMaxItemSize.
-pub fn on_insert(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, row: &[Value], tid: impl FnOnce() -> (u32, u16), ctx: &ExecCtx) -> Result<()> {
-    let Some(vals) = vals else { return Ok(()) };
-    if bix.index.method != "btree" {
-        return Ok(());
-    }
-    match btree_size(t, bix, vals, row, ctx) {
-        Some(n) if n > BT_MAX_ITEM => Err(btree_error(t, bix, n, tid(), ctx)),
-        _ => Ok(()),
+        "btree" => btree_oversized(t, bix, vals, row, ctx),
+        "gin" => gin_form_error(bix, vals, ctx).map_or(Ok(None), |e| Err(e.error)),
+        _ => Ok(None),
     }
 }
 
@@ -194,10 +178,7 @@ impl BuildSizes {
             {
                 self.gin = Some(e);
             }
-        } else {
-            on_form(t, bix, Some(vals), row, ctx)?;
-        }
-        if bix.index.method == "btree"
+        } else if bix.index.method == "btree"
             && let Some(n) = btree_oversized(t, bix, vals, row, ctx)?
         {
             let k = crate::exec::scan::index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
