@@ -5980,6 +5980,8 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let start = home.nth("bot.start", 3).await;
     let mut retired = p.retired.lock().unwrap().clone();
     retired.sort();
+    // Two passes may each retire one (it's idempotent).
+    retired.dedup();
     assert_eq!(retired, tries, "both tries' grants, once the sweep ran");
     let (_, _, _, _, token2) = started(&start);
     let (secret2, _) = platform_of(&start).unwrap();
@@ -6716,6 +6718,7 @@ async fn a_persons_own_bot_makes_a_bot_in_their_org_on_their_yes() {
     assert_eq!((s, v["answer"]["place"]["made"]["bot"].as_str()), (StatusCode::OK, Some("acme/workbot")), "{v}");
     let (s, made) = bot("workbot").await;
     assert_eq!((s, made["owner"].as_str(), made["personal"].as_bool(), made["visibility"].as_str()), (StatusCode::OK, Some("acme"), Some(false), Some("members")), "{made}");
+    assert_eq!(made["access_mode"], "full", "its own access is Full unless narrowed: {made}");
     // Taken now, another org, and an org that takes no members' bots: refused, no card.
     let (failed, e) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
     assert!(failed && e.as_str().unwrap().contains("already has a bot named workbot"), "{e}");

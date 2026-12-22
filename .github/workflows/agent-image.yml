@@ -163,8 +163,10 @@ jobs:
           aws ecr-public describe-images --repository-name roll-agent --image-ids "imageDigest=$DIGEST" >/dev/null
           image="$URI@$DIGEST"
           echo "MachinesImage=$image" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The smoke test pulled it, and saw that an image that says two users runs as two.
+          layout=$(docker image inspect -f '{{index .Config.Labels "sh.roll.agent.layout"}}' "$image")
           published=$(aws s3 cp --only-show-errors "s3://$BUCKET/$PIN_KEY" - 2>/dev/null || echo '{}')
-          if [ "$(jq -r '.image // ""' <<<"$published")" = "$image" ]; then
+          if [ "$(jq -r '"\(.image) \(.layout // "")"' <<<"$published")" = "$image $layout" ]; then
             echo "the servers already have it" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -176,6 +178,6 @@ jobs:
               exit 0
             fi
           fi
-          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" '{image: $image, commit: $commit, inputs: $inputs}' |
+          jq -nc --arg image "$image" --arg commit "$GITHUB_SHA" --arg inputs "$KEY" --arg layout "$layout" '{image: $image, commit: $commit, inputs: $inputs, layout: $layout}' |
             aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$PIN_KEY"
           echo "published to s3://$BUCKET/$PIN_KEY: the servers boot it within a minute" | tee -a "$GITHUB_STEP_SUMMARY"

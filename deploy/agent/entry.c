@@ -13,9 +13,10 @@
  *   - names that make programs load code are dropped (said by name, never value);
  *   - the program it starts (argv[1], an absolute path) gets a fixed PATH, LANG and HOME.
  *
- * Not started as root (roll's machines run every image as uid 1000, with no capability, and mount
- * the home disk where the container's HOME says), nothing can drop to `roll`, so the program keeps
- * the container's HOME: /root isn't that user's, and the daemon couldn't start there.
+ * Not started as root (a sandbox on roll's machines from before they started this image as root:
+ * uid 1000, with no capability, the home disk where the container's HOME says), nothing can drop to
+ * `roll`, so the program keeps the container's HOME: /root isn't that user's, and the daemon
+ * couldn't start there.
  *
  * Where the env comes in a file instead (Fargate: `fetch` writes `/roll/env`, `export K='v'`
  * lines), ROLL_AGENT_ENV_FILE names it: it's read (a regular file, never through a symlink, at

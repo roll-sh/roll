@@ -119,7 +119,8 @@ ENV IS_SANDBOX=1 \
     DISABLE_AUTOUPDATER=1 \
     ROLL_AGENT_POOL=/etc/roll/pool.toml \
     ROLL_AGENT_RUN_AS=agent
-# Read by the docker backend: new sandboxes of this image get ROLL_AGENT_LAYOUT (two users).
+# Read by the docker backend, and published with the image for roll's machines (agent-image.yml):
+# new sandboxes of this image get ROLL_AGENT_LAYOUT (two users).
 LABEL sh.roll.agent.layout=two-users
 # The static entrypoint first: tini and roll are dynamic, and start only with its fixed env.
 ENTRYPOINT ["/usr/local/lib/roll/entry", "/usr/bin/tini", "-s", "--"]

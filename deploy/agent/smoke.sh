@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Starts an agent sandbox image as roll's machines start it, and fails unless `roll agent up` stays
-# up with its data on the home disk. The docker backend's own start (root, three capabilities) hides
-# what breaks there: machined (its bundle.rs) runs every image as uid 1000, whatever the image's
-# user, with no capability and no new privileges, HOME naming the home disk, under gVisor.
+# up with its data on the home disk. Both ways machined (its bundle.rs) starts one, under gVisor,
+# with no new privileges and HOME naming the home disk:
+#
+#   two users   a sandbox made now (`own_users`): root with CAP_SETUID, CAP_SETGID and CAP_KILL
+#               alone, the home disk `roll`'s. The daemon must have laid it out for two users.
+#   one user    a sandbox from before that: uid 1000, with no capability.
 #
 #   deploy/agent/smoke.sh IMAGE
 #
@@ -30,21 +33,40 @@ fi
 
 name=roll-agent-smoke-$$
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-# Nothing listens at the API's address: the daemon keeps retrying, which is all this looks for.
-docker run -d --name "$name" --platform linux/amd64 --runtime "${runtime:-runc}" --user 1000:1000 --cap-drop ALL \
-  --security-opt no-new-privileges --tmpfs /home/roll:uid=1000,gid=1000,mode=0755 -e HOME=/home/roll \
-  -e ROLL_API_URL=https://127.0.0.1:9 -e ROLL_AGENT_TOKEN=rlm_smoke -e ROLL_AGENT_MACHINE=mch_smoke "$image" >/dev/null
-for _ in $(seq 60); do
-  logs=$(docker logs "$name" 2>&1)
-  state=$(docker inspect -f '{{.State.Status}}' "$name")
-  # Up: it said where its data is, and went on to dial roll.
-  if [ "$state" = running ] && grep -q 'data in /home/roll/' <<<"$logs" && grep -q 'connecting to ' <<<"$logs"; then
-    echo "$image starts as roll's machines start it (${runtime:-runc})"
-    exit 0
-  fi
-  [ "$state" = running ] || break
-  sleep 1
-done
-echo "$image doesn't start as roll's machines start it (${runtime:-runc}); it's $state:" >&2
-tail -20 <<<"$logs" >&2
-exit 1
+
+# start WHAT DOCKER_ARGS…: it's up when it said where its data is, and went on to dial roll (nothing
+# listens at the API's address: the daemon keeps retrying, which is all this looks for).
+start() {
+  local what=$1 logs state
+  shift
+  docker rm -fv "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --platform linux/amd64 --runtime "${runtime:-runc}" --cap-drop ALL \
+    --security-opt no-new-privileges -e HOME=/home/roll -e ROLL_API_URL=https://127.0.0.1:9 \
+    -e ROLL_AGENT_TOKEN=rlm_smoke -e ROLL_AGENT_MACHINE=mch_smoke "$@" "$image" >/dev/null
+  for _ in $(seq 60); do
+    logs=$(docker logs "$name" 2>&1)
+    state=$(docker inspect -f '{{.State.Status}}' "$name")
+    if [ "$state" = running ] && grep -q 'data in /home/roll/' <<<"$logs" && grep -q 'connecting to ' <<<"$logs"; then
+      echo "$image starts as roll's machines start it, $what (${runtime:-runc})"
+      return 0
+    fi
+    [ "$state" = running ] || break
+    sleep 1
+  done
+  echo "$image doesn't start as roll's machines start it, $what (${runtime:-runc}); it's $state:" >&2
+  tail -20 <<<"$logs" >&2
+  return 1
+}
+
+start "one user" --user 1000:1000 --tmpfs /home/roll:uid=1000,gid=1000,mode=0755
+start "two users" --user 0:0 --cap-add SETUID --cap-add SETGID --cap-add KILL \
+  --tmpfs /home/roll:uid=10001,gid=10001,mode=0711 -e ROLL_AGENT_LAYOUT=two-users
+# Two users for real: a daemon that couldn't switch would be up too, as one user. Only one that can
+# act as `agent` makes this marker.
+marker=$(docker exec --user 10001 "$name" stat -c %u /home/roll/.local/share/roll/agent/layout 2>&1) || true
+if [ "$marker" != 10002 ]; then
+  echo "$image doesn't run as two users (its layout marker: $marker):" >&2
+  docker logs "$name" 2>&1 | tail -20 >&2
+  exit 1
+fi
+echo "$image runs its daemon and its agents as two users"
