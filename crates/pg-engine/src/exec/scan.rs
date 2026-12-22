@@ -949,6 +949,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
+            est_prune: None,
             nblocks: None,
             fetcher: None,
             fetched,
@@ -1074,6 +1075,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
+            est_prune: None,
             nblocks: None,
             fetcher: None,
             fetched: Default::default(),
@@ -1187,6 +1189,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
+            est_prune: None,
             nblocks: None,
             fetcher: None,
             fetched: Default::default(),
@@ -1376,6 +1379,7 @@ fn open_scan_as(
         pending: None,
         blocks: Default::default(),
         prune_next: 0,
+        est_prune: None,
         nblocks: None,
         fetcher: None,
         fetched: Default::default(),
@@ -3058,6 +3062,7 @@ fn dense_bitmap_scan(
         distinct: false,
         blocks: Default::default(),
         prune_next: 0,
+        est_prune: None,
         nblocks: None,
         fetcher: None,
         fetched: Default::default(),
@@ -3740,6 +3745,9 @@ struct ScanNode {
     /// table's pages when the scan started.
     blocks: std::collections::VecDeque<Option<u32>>,
     prune_next: u32,
+    /// Past the exact model, follow the page of each row the scan
+    /// reaches. Absent for a heap without any retired versions.
+    est_prune: Option<super::sizing::EstPrune>,
     nblocks: Option<u32>,
     /// An index or bitmap heap scan's fetches noted for the heap model (pruning on reaching
     /// another page), once made; None inside: the heap isn't modelled.
@@ -4516,6 +4524,9 @@ impl ScanNode {
 
     /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
     fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
+        if matches!(self.phase, Phase::Bound { .. }) || matches!(self.keys, Some(Keys::Pending(_))) {
+            self.est_prune = super::sizing::EstPrune::start(&self.plan.table, ctx);
+        }
         if let Some(Keys::Pending(_)) = self.keys {
             let Some(Keys::Pending(mut run)) = self.keys.take() else { unreachable!() };
             let done = match &mut *run {
@@ -4583,6 +4594,7 @@ impl ScanNode {
     fn begin_am(&mut self, ctx: &ExecCtx) -> Result<()> {
         let Some(am) = &mut self.am else { return Ok(()) };
         let Some(p) = am.take_pending() else { return Ok(()) };
+        self.est_prune = super::sizing::EstPrune::start(&self.plan.table, ctx);
         let orderbys = p.orderbys(ctx)?;
         if let Some((ix, ranges)) = am.lock.take() {
             let me = ctx.txn.borrow().id;
@@ -5799,6 +5811,21 @@ impl ScanNode {
     /// `next_raw`'s row by reference (`entry`; false: none left): a plain scan's rows from
     /// `rb` as the store gave them, the other paths' as `next_raw` makes them (`one`).
     fn next_raw_ref(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        let more = self.next_raw_inner(ctx)?;
+        if more && let Some(prune) = &mut self.est_prune && self.hstream.is_none() {
+            // Visit in heap or index order, after any read-ahead and
+            // reordering and before filtering the first row of a page.
+            let (key, bytes) = match &self.one {
+                Some((k, v)) => (&k[..], &v[..]),
+                None => self.rb.peek().expect("a row handed out"),
+            };
+            let tid = if self.ios_cols.is_some() { None } else { stored_tid(bytes) };
+            prune.read(self.plan.table.oid, key, tid, ctx);
+        }
+        Ok(more)
+    }
+
+    fn next_raw_inner(&mut self, ctx: &ExecCtx) -> Result<bool> {
         self.one = None;
         // (An index's entries with their rows: `next_raw`'s secondary path, by reference. A
         // unique key's one row (`point`) is read one entry at a time, `next_raw`'s way.)
@@ -5868,7 +5895,7 @@ impl ScanNode {
     /// `pass_run` of `max` rows at most (an OFFSET's: `skip_rows`).
     fn pass_run_upto(&mut self, ctx: &ExecCtx, prune: bool, max: usize) -> usize {
         self.run_blocks.clear();
-        if !self.held || self.one.is_some() || self.only.is_some() || self.sample.is_some() {
+        if !self.held || self.one.is_some() || self.only.is_some() || self.sample.is_some() || self.est_prune.is_some() {
             return 0;
         }
         let in_order = self.tid_order && !self.streamed && !self.any_order;
@@ -6048,7 +6075,7 @@ impl ScanNode {
                         }
                         self.hstream = None;
                         self.in_order = Some(true);
-                        return self.next_raw_ref(ctx).map(Some);
+                        return self.next_raw_inner(ctx).map(Some);
                     }
                     // The early displaced rows, read beforehand (when there are any).
                     let mut early = Vec::new();
@@ -6110,7 +6137,13 @@ impl ScanNode {
                             },
                         };
                         self.one = row;
-                        self.prune_to(Some(((t >> 16) as u32).saturating_add(1)), ctx);
+                        // The merge already has the row's heap rank.
+                        let page = (t >> 16) as u32;
+                        if let Some(prune) = &mut self.est_prune {
+                            prune.visit(self.plan.table.oid, page, ctx);
+                        } else {
+                            self.prune_to(Some(page.saturating_add(1)), ctx);
+                        }
                         return Ok(Some(true));
                     }
                     // The run's next row; the late displaced rows before it held.
@@ -8076,6 +8109,15 @@ impl ScanNode {
             k.done();
             self.count_kill_reads(ctx);
         }
+        if self.est_prune.is_some()
+            && self.plan.index.is_none()
+            && self.keys.is_none()
+            && self.keyset.is_none()
+            && self.first_range_size().is_some_and(|r| r.covers(&index_prefix(self.plan.table.oid, 0)))
+            && let Some(prune) = self.est_prune.take()
+        {
+            prune.complete(self.plan.table.oid, ctx);
+        }
         let Some(c) = self.ios_vis.take() else { return };
         let (fetched, reclaimed) = (c.fetched.swap(0, Relaxed), c.reclaimed.swap(0, Relaxed));
         if let StatTarget::Index(ix) = self.stat
@@ -8374,7 +8416,7 @@ impl Node for ScanNode {
             // Once heap_mode chose to stream, next_raw_ref would take the
             // next row of rb as is. No filter, system columns or tracked
             // values require its key, even if the caller needs it decoded.
-            if self.streamed && self.held && self.one.is_none() {
+            if self.streamed && self.held && self.one.is_none() && self.est_prune.is_none() {
                 self.rb.advance();
                 if self.rb.remaining() == 0 && !self.refill_rows(ctx, true)? {
                     self.held = false;
@@ -8567,7 +8609,7 @@ impl Node for ScanNode {
             // stored values: each handed to `f` here, as `next_raw_ref` would hand it out next,
             // without its calls. The batch's last row, one the filter can't decide so, and the
             // rows of a scan that does more for each (heap order, kills) go the way above.)
-            if self.held && (if self.tid_order { self.streamed } else { self.kills.is_none() }) {
+            if self.est_prune.is_none() && self.held && (if self.tid_order { self.streamed } else { self.kills.is_none() }) {
                 let kf = match self.kfilter.as_ref().and_then(|k| k.as_ref()) {
                     Some((_, Some(c))) if ios => Some(c),
                     _ => None,
@@ -8722,6 +8764,10 @@ impl Node for ScanNode {
                     self.rb.set_pos(row as usize);
                     if let Some(k) = &mut self.kills {
                         k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
+                    }
+                    if let Some(prune) = &mut self.est_prune {
+                        let (key, bytes) = self.rb.get(row as usize);
+                        prune.read(self.plan.table.oid, key, stored_tid(bytes), ctx);
                     }
                     self.pick_or_batch(None, &cols, f, ctx)?;
                 }
@@ -9155,6 +9201,7 @@ impl Node for ScanNode {
             distinct: _,
             blocks,
             prune_next,
+            est_prune,
             nblocks,
             fetcher,
             fetched,
@@ -9224,6 +9271,7 @@ impl Node for ScanNode {
         *pending = None;
         blocks.clear();
         *prune_next = 0;
+        *est_prune = None;
         *nblocks = None;
         // (A fetcher with nothing to note stays for the restart, `Fetcher::keeps`: a new one
         // per execution took the heap model's lock and cloned the database's, the id table's
@@ -9688,6 +9736,9 @@ impl ScanNode {
             }
             super::pgstat::count_returned(ctx, ix, 1);
             if fetch.unwrap_or_else(|| self.ios_heap_fetch(d, ctx)) {
+                if let Some(prune) = &mut self.est_prune {
+                    prune.read(t, d, tid, ctx);
+                }
                 super::pgstat::count_fetched(ctx, ix, 1);
             }
             super::pgstat::count_blocks(ctx, ix, 1);
@@ -10027,6 +10078,9 @@ impl ScanNode {
         let cut = ikey.len().saturating_sub(dkey.len().saturating_sub(8));
         if let Some(k) = &mut self.kills {
             k.passed_own(&ikey[..cut], || ctx.txn.borrow().xid_if_assigned());
+        }
+        if let Some(prune) = &mut self.est_prune {
+            prune.read(self.plan.table.oid, &dkey, stored_tid(&row), ctx);
         }
         Ok(Some((dkey.to_vec(), row)))
     }
@@ -11188,6 +11242,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         distinct: false,
         blocks: Default::default(),
         prune_next: 0,
+        est_prune: None,
         nblocks: None,
         fetcher: None,
         fetched: Default::default(),

@@ -13926,8 +13926,9 @@ then assign 4,095 more XIDs. After VACUUM, PostgreSQL 18.6 returns
 The 4,096-entry cache had lost only the first committed delete.
 On a miss, check the existing running and aborted sets inside the range
 where every XID is accounted for. An eight-byte lower bound excludes
-startup gaps and evicted aborts. Consecutive changes by one bulk writer
-share a lookup on each page. The pruning horizon still applies.
+startup gaps and evicted aborts. A lookup certifies a run up to the
+next running or aborted XID. The pruning horizon still applies.
+For 20k separate deletes this cut VACUUM overhead from 4.13% to 0.46%.
 An older slot without positive evidence stays unavailable. Going beyond
 65,536 newer aborts in general needs additional retained outcomes.
 The clean-close format and pg_xact_status are unchanged.
@@ -13945,6 +13946,21 @@ Checked goldens passed in process and over wire. Nothing dropped.
 BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
+
+## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
+
+Check the retained page when the scan reaches it, before filtering.
+The heap-order merge already has its page numbers. Completed parallel
+heap scans check the retained pages at exhaustion. A direct update
+without a scanned tuple still checks its old page during placement.
+On 204 rows the first UPDATE crossed the free-space threshold. The base
+then pruned mid-page, keeping row 23 at (0,227). PostgreSQL 18.6 and
+roll now move it to (1,1) and reclaim space on the next visit.
+A SELECT before INSERT changes the last CTID from (1,4) to (0,230).
+Checking every subsequent read cost 18% extra instructions on 500k
+range scans. A pending-page count now stops the checks after cleanup.
+The table must still have retained positions and a free cleanup lock.
+The 4096-XID history limit remains. BENCH has the plain dist costs.
 
 ## INSERT after VACUUM on estimated heaps (cand/a367-25b, 2026-12-22)
 
