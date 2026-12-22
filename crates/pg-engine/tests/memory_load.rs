@@ -111,6 +111,33 @@ fn cache_bytes(name: &str) -> usize {
 }
 
 #[test]
+fn one_off_schema_changes_do_not_fill_the_plan_caches() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pg_engine::lru::set_plan_cache_bytes(0);
+    pg_engine::lru::set_plan_cache_bytes(pg_engine::lru::PLAN_CACHE_BYTES);
+    let held = || parse_cache_bytes() + cache_bytes("statement templates");
+    for i in 0..100 {
+        for sql in [
+            format!("CREATE TABLE migration_{i} (id serial PRIMARY KEY, qty int CHECK (qty > 0))"),
+            format!("CREATE INDEX ON migration_{i} (qty)"),
+            format!("ALTER TABLE migration_{i} ADD COLUMN note text"),
+            format!("DROP TABLE migration_{i}"),
+        ] {
+            pg_engine::sql::parse::parse_live(&sql).unwrap();
+        }
+    }
+    assert!(held() < 64 << 10, "unique definitions retained {} bytes", held());
+    // Repeated definitions can still use the shared caches.
+    let before = (parse_cache_bytes(), cache_bytes("statement templates"));
+    for n in 1..=3 {
+        pg_engine::sql::parse::parse_live("CREATE TEMP TABLE scratch (id int)").unwrap();
+        pg_engine::sql::parse::parse_live(&format!("ALTER TABLE scratch ALTER id SET DEFAULT {n}")).unwrap();
+    }
+    assert!(parse_cache_bytes() > before.0);
+    assert!(cache_bytes("statement templates") > before.1);
+}
+
+#[test]
 fn statement_templates_hold_what_they_count() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Simple queries of many shapes read through templates (a template's first query is
