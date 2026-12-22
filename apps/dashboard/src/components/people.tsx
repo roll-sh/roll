@@ -1,7 +1,7 @@
 import { copyOrSay } from "@/lib/notice";
 import { Copy, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { accountsApi, atDomains, testers, useSession, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
+import { accountsApi, atDomains, testers, useSession, type BetaRequest, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
 import { useOperatorToken } from "@/lib/code-token";
 import { AppShell } from "./app-shell";
 import { Link } from "./link";
@@ -41,16 +41,18 @@ export function PeoplePage({ yourself = false }: { yourself?: boolean }) {
   const [users, setUsers] = useState<User[] | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [policy, setPolicy] = useState<DomainPolicy | null>(null);
+  const [asked, setAsked] = useState<BetaRequest[]>([]);
   const [failed, setFailed] = useState<string | null>(null);
   const admin = (session.status === "signed_in" && session.user.admin) || operator;
   const load = useCallback(
     () =>
-      Promise.all([accountsApi.users(), accountsApi.invites(), accountsApi.domainPolicy()]).then(
-        ([u, i, p]) => {
+      Promise.all([accountsApi.users(), accountsApi.invites(), accountsApi.domainPolicy(), accountsApi.betaRequests()]).then(
+        ([u, i, p, b]) => {
           setFailed(null);
           setUsers(u);
           setInvites(i);
           setPolicy(p);
+          setAsked(b);
         },
         (e: unknown) => setFailed(errorText(e)),
       ),
@@ -76,6 +78,7 @@ export function PeoplePage({ yourself = false }: { yourself?: boolean }) {
           <div className="space-y-10">
             {yourself && operator && session.status !== "signed_in" && <SignInAsYourself users={users} />}
             <WhoCanSignIn policy={policy} users={users} mine={session.status === "signed_in" ? session.user.email : ""} onSaved={setPolicy} />
+            {(policy.beta || asked.length > 0) && <BetaList asked={asked} on={Boolean(policy.beta)} reload={load} />}
             <PeopleList users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
           </div>
         )}
@@ -90,16 +93,19 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
   const suggested = policy.domains.length === 0 && mine.includes("@");
   const [text, setText] = useState(suggested ? mine.slice(mine.lastIndexOf("@") + 1) : policy.domains.join(", "));
   const [open, setOpen] = useState(suggested || policy.open);
+  const [beta, setBeta] = useState(Boolean(policy.beta));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const domains = parseDomains(text);
-  const changed = domains.join(",") !== policy.domains.join(",") || (open && domains.length > 0) !== policy.open;
+  const changed = domains.join(",") !== policy.domains.join(",") || (open && domains.length > 0) !== policy.open || beta !== Boolean(policy.beta);
   // Accounts the list as typed would stop: said before saving, not found out after.
-  const stops = domains.length === 0 ? [] : users.filter((u) => !u.disabled && !domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
+  const stops = domains.length === 0 || beta ? [] : users.filter((u) => !u.disabled && !domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
+  // And the ones the beta would start again: the list alone was stopping them.
+  const starts = policy.beta || !beta || policy.domains.length === 0 ? [] : users.filter((u) => !u.disabled && !policy.domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
   const choice = "flex cursor-pointer items-start gap-2.5 px-4 py-3 text-[12.5px]";
   return (
-    <Section title="Who can sign in" lead="While roll is being tested, keep it to your own company's email addresses. A change holds at once, for sessions and tokens alike.">
+    <Section title="Who can sign in" lead="Whose email addresses can have an account. A change holds at once, for sessions and tokens alike.">
       <form
         className={card}
         onSubmit={async (e) => {
@@ -107,9 +113,10 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           setError(null);
           setSaving(true);
           try {
-            const saved = await accountsApi.setDomainPolicy({ domains, open: open && domains.length > 0 });
+            const saved = await accountsApi.setDomainPolicy({ domains, open: open && domains.length > 0, beta });
             setText(saved.domains.join(", "));
             setOpen(saved.open);
+            setBeta(Boolean(saved.beta));
             onSaved(saved);
             setSaved(true);
           } catch (err) {
@@ -126,7 +133,7 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           <input id="domains" value={text} onChange={(e) => setText(e.target.value)} placeholder="roll.sh" spellCheck={false} autoCapitalize="none" className={`${field} min-w-48 flex-1 font-mono`} />
         </div>
         <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">
-          {domains.length === 0 ? "No domain listed: any address an admin adds can sign in." : `Only ${atDomains(domains)} addresses can sign in. Everyone else is turned away, whoever added them.`}
+          {beta ? (domains.length === 0 ? "Any address can sign in once an admin has added it or let it in." : `${atDomains(domains)} addresses, and anyone an admin has added or let in.`) : domains.length === 0 ? "No domain listed: any address an admin adds can sign in." : `Only ${atDomains(domains)} addresses can sign in. Everyone else is turned away, whoever added them.`}
           {policy.domains.length === 0 && changed && <span className="text-subtle"> Suggested from your own address: nothing holds until you save.</span>}
         </p>
         <label className={`${choice} border-t border-line`}>
@@ -143,6 +150,13 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
             <span className="block text-muted">Their first sign-in makes their account: a link sent to their address, or Google for a Workspace domain. Never as an admin.</span>
           </span>
         </label>
+        <label className={`${choice} border-t border-line`}>
+          <input type="checkbox" className="mt-0.5" checked={beta} onChange={(e) => setBeta(e.target.checked)} />
+          <span>
+            <span className="block font-medium">Beta: anyone else can ask to join</span>
+            <span className="block text-muted">Someone new who signs in goes on a list. You let them in below, and they&apos;re emailed.</span>
+          </span>
+        </label>
         <div className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3">
           <button type="submit" disabled={!changed || saving} className={primary}>
             {saving ? "Saving…" : "Save"}
@@ -150,6 +164,11 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           {changed && stops.length > 0 && (
             <span className="text-[12px] text-danger">
               Stops {stops.length === 1 ? `${stops[0].email}'s account` : `${stops.length} accounts at other addresses`} until the list takes {stops.length === 1 ? "its domain" : "their domains"} again.
+            </span>
+          )}
+          {starts.length > 0 && (
+            <span className="text-[12px] text-muted">
+              {starts.length === 1 ? `${starts[0].email}'s account works` : `${starts.length} accounts at other addresses work`} again: the domains stop nobody while the beta is on.
             </span>
           )}
           {error && (
@@ -160,6 +179,80 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           {saved && !changed && !error && <span className="arrive text-[12px] text-muted">Saved. It holds from now.</span>}
         </div>
       </form>
+    </Section>
+  );
+}
+
+const VIA: Record<BetaRequest["via"], string> = { email: "by email", github: "with GitHub", google: "with Google" };
+const ASKED: Record<BetaRequest["state"], { label: string; tone: string }> = {
+  waiting: { label: "Waiting", tone: "text-accent" },
+  approved: { label: "Let in, hasn't signed in yet", tone: "text-muted" },
+  declined: { label: "Declined", tone: "text-subtle" },
+};
+
+/** Who asked to join the beta, oldest first: each is let in or declined with one press. */
+function BetaList({ asked, on, reload }: { asked: BetaRequest[]; on: boolean; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const waiting = asked.filter((r) => r.state === "waiting").length;
+  const act = async (id: string, p: () => Promise<unknown>) => {
+    setBusy(id);
+    setError(null);
+    try {
+      await p();
+      await reload();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Section
+      title="Beta list"
+      lead={`${waiting === 0 ? "Nobody is" : waiting === 1 ? "1 person is" : `${waiting} people are`} waiting. Someone you let in is emailed, and their next sign-in makes their account.${on ? "" : " The beta is off: nobody new can ask, and people let in can't join until it's on."}`}
+    >
+      {error && (
+        <p role="alert" className="arrive mb-2 text-[12px] text-danger">
+          {error}
+        </p>
+      )}
+      {asked.length > 0 && (
+        <div className={card}>
+          {asked.map((r) => (
+            <div key={r.id} className={`arrive flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 transition-opacity duration-200 first:border-t-0 ${r.state === "declined" ? "opacity-60" : ""}`}>
+              <span className="min-w-0 flex-1 leading-tight">
+                <span className="block truncate text-[12.5px]">
+                  {r.name || r.login || r.email}
+                  {r.login && (
+                    <a href={`https://github.com/${encodeURIComponent(r.login)}`} target="_blank" rel="noreferrer" className="ml-2 font-mono text-[11px] text-muted hover:text-fg">
+                      {r.login}
+                    </a>
+                  )}
+                </span>
+                <span className="block truncate text-[11px] text-subtle">
+                  {r.name || r.login ? `${r.email} · ` : ""}
+                  <span className={ASKED[r.state].tone}>{ASKED[r.state].label}</span> · asked {VIA[r.via]} {when(r.asked_at)}
+                </span>
+              </span>
+              {r.state !== "approved" && (
+                <button disabled={busy !== null} onClick={() => act(r.id, () => accountsApi.decideBeta(r.id, true))} className={btn}>
+                  {busy === r.id ? "Working…" : "Let in"}
+                </button>
+              )}
+              {r.state !== "declined" ? (
+                <button disabled={busy !== null} onClick={() => act(r.id, () => accountsApi.decideBeta(r.id, false))} className={btn}>
+                  Decline
+                </button>
+              ) : (
+                <button disabled={busy !== null} title="Forget them: they can ask again" onClick={() => act(r.id, () => accountsApi.forgetBeta(r.id))} className={btn}>
+                  Remove
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </Section>
   );
 }

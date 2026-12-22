@@ -19,7 +19,7 @@ pub mod decisions {
     /// D4: a project admin (and owner) reveals in every environment, production too.
     pub const ADMIN_REVEALS_EVERYWHERE: bool = true;
     /// D5: an invite to an address without a roll account waits until roll's operator or an admin
-    /// makes the account (roll accounts are invite-only); project admins never make accounts.
+    /// makes the account (only an admin gives someone new an account); project admins never make accounts.
     pub const INVITES_MAKE_ACCOUNTS: bool = false;
     /// D6: a resource made through a project has that project as its home, and the home is a
     /// source of trust (roll-workspace's `Workspace::trusts`).

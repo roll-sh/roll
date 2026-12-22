@@ -32,6 +32,7 @@ const SECTIONS: Section[] = [
         <List
           items={[
             ["Account.", "Your name, handle and email address, your profile, and the organisations and projects you belong to."],
+            ["Asking to join.", "Your email address, how you signed in to ask, and your name and login if Google or GitHub told us them."],
             ["Sign-in.", "Your passkeys' public keys, your SSH public keys, and the authenticator app and recovery codes you set up. roll has no passwords."],
             ["Messages.", "What you write to us, and what you write in roll that others can see: comments, reviews, and chats with bots."],
             ["Billing.", "If you buy a plan: your billing name, address and tax number, and what you've paid. Stripe takes the card. We never see its full number."],
@@ -68,7 +69,7 @@ const SECTIONS: Section[] = [
         <Facts
           head={["What for", "Legal basis"]}
           rows={[
-            ["Giving you roll: signing you in, running what you ask for, sending the mails that go with it", "Our contract with you, or our legitimate interest in serving the organisation you use roll for"],
+            ["Giving you roll: letting you in, signing you in, running what you ask for, sending the mails that go with it", "Our contract with you, or our legitimate interest in serving the organisation you use roll for"],
             ["Billing and accounts", "Our contract with you, and the law on tax and company records"],
             ["Keeping roll secure: spotting break-ins, abuse and fraud, and keeping audit records", "Our legitimate interest, and yours, in a safe service"],
             ["Fixing faults and planning capacity", "Our legitimate interest in a service that works"],
@@ -156,6 +157,7 @@ const SECTIONS: Section[] = [
         <Facts
           head={["What", "How long"]}
           rows={[
+            ["Your request to join the beta", "Until you have an account, or a year after you asked. We delete it sooner if you ask"],
             ["Your account and profile", "Until you delete your account"],
             ["Sessions", "Until you sign out, after 7 days without use, or after 30 days"],
             ["Records of what was done with accounts and tokens", "90 days"],

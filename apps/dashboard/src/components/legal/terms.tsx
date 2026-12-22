@@ -38,7 +38,7 @@ const SECTIONS: Section[] = [
     title: "3. Your account",
     body: (
       <>
-        <p>You must be at least 18 to have an account. roll is invite-only for now, so we decide who gets one.</p>
+        <p>You must be at least 18 to have an account. roll is in beta: anyone can ask for an account, and we decide who gets one and when.</p>
         <List
           items={[
             "Give us accurate details and keep your email address up to date. It's where we send notices.",
