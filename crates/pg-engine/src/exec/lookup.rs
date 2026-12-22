@@ -120,6 +120,12 @@ impl LookupScratch {
         self.fetched
     }
 
+    /// Can the serial join count one scan per outer row and one fetch per
+    /// match? NULL probes skip a scan and a filter can discard fetched rows.
+    pub(super) fn counts_match(&self, probes: usize, matches: usize) -> bool {
+        self.loops == probes as u64 && self.fetched == matches as u64
+    }
+
     /// `max` as a count no batch reaches when there is none.
     #[inline]
     fn cap(&self) -> usize {
@@ -397,8 +403,6 @@ pub struct Lookup {
     index_only: bool,
     /// Equal keys of a modelled, nonunique btree need the heap's TID order.
     order: Option<Arc<crate::txn::Database>>,
-    /// A prefix lookup on a modelled index with distinct entries.
-    pub(super) distinct_prefix: bool,
     /// Keep a modelled unique index's single row per key.
     cache: bool,
     /// A unique index's every key column equated: its one visible entry read without a
@@ -521,20 +525,14 @@ impl Lookup {
         if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db) {
             return Ok(None);
         }
-        // A prefix can have several matches even in a unique index. When
-        // every complete key is distinct, the remaining columns already put
-        // the matches in index order. Otherwise only a full equality is one
-        // run of ties that can be put in TID order.
-        let many = modelled && !(ix.unique && b.eq.len() == ix.columns.len());
-        let distinct_prefix = many && b.eq.len() < ix.columns.len();
-        if many && (!whole || !matches!(kind, JoinKind::Inner | JoinKind::Left)
-            || b.skip.is_some() || ix.predicate.is_some()
+        // A whole inner or left join reads all the ties. Require one equality
+        // per index column so each lookup is a single run to put in TID order.
+        let order = modelled && !(ix.unique && b.eq.len() == ix.columns.len());
+        if order && (!whole || !matches!(kind, JoinKind::Inner | JoinKind::Left)
+            || b.eq.len() != ix.columns.len() || b.skip.is_some() || ix.predicate.is_some()
             || !matches!(s.access, Access::Index { only: false, .. })
             || store.colblocks() || super::sizing::tracked(s.table.oid)
-            || !super::sizing::heap_unprunable(&s.table, ctx)
-            || (distinct_prefix && (!super::scan::distinct_entries(s)
-                || b.colls.iter().any(Option::is_some)
-                || s.table.columns.iter().any(|c| c.virtual_gen))))
+            || !super::sizing::heap_unprunable(&s.table, ctx))
         {
             return Ok(None);
         }
@@ -622,11 +620,16 @@ impl Lookup {
             index: ix.oid,
             table: s.table.oid,
             index_only: matches!(s.access, Access::Index { only: true, .. }),
-            order: (many && !distinct_prefix).then(|| ctx.sess.db.clone()),
-            distinct_prefix,
-            cache: modelled && !many,
+            order: order.then(|| ctx.sess.db.clone()),
+            cache: modelled && !order,
             unique: (ix.unique || ix.primary) && b.eq.len() == ix.columns.len(),
         }))
+    }
+
+    /// A modelled scan that can return many ties for one probe. Its serial
+    /// caller counts them as consumed, even when a parent stops on an error.
+    pub(super) fn tie_index(&self) -> Option<u32> {
+        self.order.as_ref().map(|_| self.index)
     }
 
     /// The inner rows outer row `l` joins (its index entries' rows passing the scan's
@@ -635,8 +638,8 @@ impl Lookup {
     /// executor's thread, which runs it as the serial join does). `sc`: the worker's counts
     /// and cache.
     pub fn rows(&self, l: &[Value], out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
-        // Modelled runs need a bounded batch and, for ties, heap order.
-        if self.order.is_some() || self.distinct_prefix {
+        // Only batch() restores heap order for a nonunique modelled index.
+        if self.order.is_some() {
             return false;
         }
         if self.cols.is_some() {
@@ -1264,7 +1267,7 @@ impl Lookup {
         got.clear();
         truncate_row(out, 0);
         // Bound both the tie sort and the rows it can hand to a worker.
-        if (self.order.is_some() || self.distinct_prefix) && sc.max == 0 {
+        if self.order.is_some() && sc.max == 0 {
             sc.bound(4096);
         }
         // (The stage after, when it is a probe a fetched row's stored bytes can be turned away

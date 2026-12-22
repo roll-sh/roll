@@ -1460,48 +1460,6 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
-/// A bitmap probe with displaced inserts, joined on the first column
-/// of a composite primary key. The outer rows keep heap order and each
-/// probe returns its matches in the second column's order.
-#[test]
-fn modelled_bitmap_prefix_lookup() {
-    on_session_thread(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = open_tenth(dir.path());
-        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-        s.query(
-            "CREATE TABLE marker (i int); CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
-             INSERT INTO t SELECT i % 2000, i / 2000, i FROM generate_series(5999,0,-1) i; \
-             CREATE TABLE probe (i int,k int,d int,pad text); \
-             INSERT INTO probe SELECT i, i%2000, i%100, CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
-             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
-        ).unwrap();
-        s.query("VACUUM (ANALYZE) t").unwrap();
-        s.query("VACUUM (ANALYZE) probe").unwrap();
-        s.query(
-            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
-             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0",
-        ).unwrap();
-        let join = "FROM probe LEFT JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
-        let q = format!("SELECT array_agg(v) {join}");
-        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
-        assert!(plan.contains("Bitmap Heap Scan on probe") && plan.contains("Index Scan using t_pkey"), "{plan}");
-        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
-        let serial = out(&mut s, &q);
-        s.query("ROLLBACK; SET max_parallel_workers_per_gather=2").unwrap();
-        let before = ios_stats(&mut s);
-        let started = pg_engine::exec::lookup::started();
-        let bitmap = pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(out(&mut s, &q) == serial, "prefix join order changed");
-        assert!(pg_engine::exec::lookup::started() > started, "no lookup");
-        assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed) > bitmap, "no bitmap");
-        let after = ios_stats(&mut s);
-        assert_eq!(delta(before, after), [1800, 5400, 5400, 5400]);
-        assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(10)]"]);
-        assert_eq!(delta(after, ios_stats(&mut s)), [1, 1, 1, 1]);
-    });
-}
-
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.
@@ -1554,6 +1512,44 @@ fn modelled_lookup_ties() {
         let started = pg_engine::exec::lookup::started();
         assert_eq!(out(&mut s, q), serial);
         assert!(pg_engine::exec::lookup::started() > started, "{:?}", out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")));
+    });
+}
+
+/// A whole join can still stop on an error. PostgreSQL 18.6 counts through
+/// the failing row, including a row discarded by the index scan's filter.
+#[test]
+fn modelled_lookup_error_counts() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (k int, b int, v int, pad text); \
+             INSERT INTO t SELECT i % 307, i % 3, i, repeat('a',100) FROM generate_series(1,14000) i; \
+             CREATE INDEX t_pkey ON t(k,b); CREATE TABLE o4 AS SELECT i FROM generate_series(1,12) i; \
+             CREATE TABLE h5 AS SELECT x FROM (VALUES (1843),(5529),(8296),(11984)) v(x) \
+             UNION ALL SELECT 100000 + i FROM generate_series(1,36) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t, o4, h5").unwrap();
+        s.query(
+            "SET enable_mergejoin=off; SET enable_material=off; SET enable_memoize=off; \
+             SET enable_bitmapscan=off; SET enable_indexonlyscan=off; SET max_parallel_workers_per_gather=0; \
+             SET join_collapse_limit=1; SET random_page_cost=1.1",
+        ).unwrap();
+        for (bad, filter, counts) in [(1843, "", [1, 3, 3, 3]), (5529, "", [3, 39, 39, 39]), (1843, "WHERE t.v > 1", [1, 3, 3, 3])] {
+            let q = format!(
+                "SELECT sum((CASE WHEN t.v = {bad} THEN 'bad' ELSE '1' END)::int) \
+                 FROM (o4 o JOIN t ON t.k = o.i % 307 AND t.b = o.i % 3) JOIN h5 h ON h.x = t.v {filter}"
+            );
+            let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert!(plan.contains("Hash Join") && plan.contains("Index Scan using t_pkey"), "{plan}");
+            let before = ios_stats(&mut s);
+            let started = pg_engine::exec::lookup::serial_started();
+            let err = s.query(&q).unwrap_err();
+            assert_eq!(err.message, "invalid input syntax for type integer: \"bad\"");
+            assert!(pg_engine::exec::lookup::serial_started() > started, "{plan}");
+            assert_eq!(delta(before, ios_stats(&mut s)), counts, "{q}");
+        }
     });
 }
 
