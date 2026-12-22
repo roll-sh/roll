@@ -7,7 +7,8 @@ import { MarkStateProvider } from "@/components/mark-state";
 import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
-import { BOOT_GUARD } from "@/lib/boot-guard";
+import { bootGuardScript } from "@/lib/boot-guard";
+import { DESKTOP_MARK } from "@/lib/desktop-frame";
 import { anySearch } from "@/lib/search";
 import css from "../globals.css?url";
 
@@ -38,26 +39,44 @@ export const Route = createRootRoute({
   notFoundComponent: NotFound,
 });
 
+/** Only the server writes it: by the time the page's code runs, so has this, and React leaves it be. */
+const HEAD_SCRIPT = import.meta.env.SSR ? `${DESKTOP_MARK};${bootGuardScript()}` : "";
+
 function Document({ children }: { children: ReactNode }) {
   // This response's nonce (start.ts); the browser hides it after parsing, hence no hydration warning.
   const nonce = useRouter().options.ssr?.nonce;
   return (
-    <html lang="en" className="h-full antialiased">
+    // The desktop app marks <html> before React arrives (DESKTOP_MARK).
+    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
       <head>
         {/* Before the page's code: a script or stylesheet of it that doesn't arrive (lib/boot-guard.ts). */}
-        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: BOOT_GUARD }} />
+        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: HEAD_SCRIPT }} />
         <HeadContent />
       </head>
       <body className="min-h-full flex flex-col font-sans">
         <MarkStateProvider>
           <RouteBusy />
           {children}
+          <DesktopControls />
           <Teammate />
         </MarkStateProvider>
         <Scripts />
       </body>
     </html>
   );
+}
+
+/** The desktop app's window controls: only the app loads them (their room is kept by globals.css). */
+const WindowControls = lazy(() => import("@/components/window-controls").then((m) => ({ default: m.WindowControls })));
+const never = () => () => {};
+
+function DesktopControls() {
+  const here = useSyncExternalStore(never, () => "rollDesktop" in window, () => false);
+  return here ? (
+    <Suspense fallback={null}>
+      <WindowControls />
+    </Suspense>
+  ) : null;
 }
 
 /** The teammate panel's host (components/bots/teammate-host.tsx): its code loads the first time a

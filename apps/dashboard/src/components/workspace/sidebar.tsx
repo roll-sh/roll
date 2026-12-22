@@ -41,7 +41,9 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   const total = spendOf(ws, all);
 
   return (
-    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
+    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
+      {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
+      <div data-titlebar className="hidden h-14 shrink-0 desktop:block" />
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
         <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
