@@ -291,8 +291,11 @@ impl Prepared {
 /// Whether a commit now is asynchronous (synchronous_commit = off: `Store::commit_async`),
 /// with the WAL writer's delay (wal_writer_delay, ms). Its other levels (local,
 /// remote_write, remote_apply, on) all wait for the local WAL fsync: no synchronous standby.
-fn async_commit(state: &SessionState) -> Option<u64> {
-    state.settings.borrow().hot().async_commit
+fn commit_settings(state: &SessionState, txn: &mut Txn) {
+    let settings = state.settings.borrow();
+    let hot = settings.hot();
+    txn.async_commit = hot.async_commit;
+    txn.commit_delay = hot.commit_delay;
 }
 
 /// A bound portal (extended protocol), run on Execute; rows beyond `max_rows` wait here.
@@ -1090,7 +1093,7 @@ impl Session {
                 stats = std::mem::take(&mut t.pgstat);
                 let origin = crate::repl::origin::before_commit(&self.state, &mut t);
                 let stamp = crate::repl::commit_ts::before_commit(&self.state, &mut t);
-                t.async_commit = async_commit(&self.state);
+                commit_settings(&self.state, &mut t);
                 let r = self.state.cluster.commit(t).map(|_| ());
                 if let (Ok(()), Some(o)) = (&r, origin) {
                     crate::repl::origin::after_commit(&self.state, o);
@@ -4637,7 +4640,7 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
     let stats = std::mem::take(&mut old.pgstat);
     let r = if commit {
         let notes = std::mem::take(&mut old.notifies);
-        old.async_commit = async_commit(ctx.sess);
+        commit_settings(ctx.sess, &mut old);
         let r = ctx.sess.cluster.commit(old).map(Some);
         committed_notify(ctx.sess, r.is_ok(), &notes);
         r
