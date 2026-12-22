@@ -28,6 +28,7 @@
 //!
 //! Without `ROLL_AGENT_RUN_AS` (a person's own `roll agent up`) nothing here does anything: one
 //! user, as before.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))] // Switching users is Linux's.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
