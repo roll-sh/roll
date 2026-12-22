@@ -41729,21 +41729,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
-## Batched composite key prefixes (agent 365, cand/a365-12d, 2026-12-22)
+## Batched composite key prefixes (agent 365, cand/a365-12e, 2026-12-22)
 
 Inner and left joins batch probes of a modelled btree prefix with distinct complete keys.
 Restore displaced rows to heap order and use serial bitmaps for HOT redirects. Accept
 unmarked tail pages only when they account for every missing visibility bit and are empty.
-For prefixes and ties, batch outer rows only when the outer plan, lookup and consumer
-can all advance without an expression failing. Otherwise count matches on demand.
-A failing consumer stops after 1,700 plain index or 310 wrapped bitmap fetches. A failing
-outer row leaves 33 or 490 inner probes complete. Both match 18.6 at workers 0 and 2.
-Disabling batches above all nested loops cost q07 83% more instructions. Check each loop.
-12c cut SF 0.05 wall by 12.70% on merged PGO. The 12d correction versus 12c on plain
-dist moved instructions -0.002%, cycles +0.17% and wall +1.61%. Watch SF1 q13, q20 and q21.
-An existing issue remains in `~/.cache/rv-a365-12b/sql/deep3.sql`. With a repeatable-read
-snapshot taken before another session's HOT update and VACUUM, bitmap and plain index
-scans return the right values in a different order from PostgreSQL.
+Check the outer plan, lookup and consumer before batching modelled ties, prefixes and
+serial full unique keys. Unmodelled nonunique probes can still read ahead on error.
+Gating those broke the batch rescan test for an overflowing key. On hash build failure,
+read the first probe if 18.6 would. An empty probe ends the join even on pipeline fallback.
+All 72 review files at workers 0 and 2 have no new differences from 18.6. Above the model
+a different heap order can still put the failing row at fetch 31 instead of 34.
+12c cut SF 0.05 wall by 12.70% on merged PGO. Plain dist 12d → 12e moved the 22 by
++0.03% instructions, +0.36% cycles and +0.56% wall. Watch SF1 q13, q20 and q21.
+Open in `~/.cache/rv-a365-12b/sql/deep3.sql` as on base. An old repeatable-read snapshot
+after a concurrent HOT update and VACUUM sees the right values in a different order.
 
 ## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
 

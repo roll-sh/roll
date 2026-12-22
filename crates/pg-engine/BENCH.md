@@ -13746,6 +13746,23 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H prefix and tie probes after the hash build correction (agent 365, 2026-12-22)
+
+| SF 0.05, plain dist, e5b0973c8c → 2bee3a75ad | M user instructions | Δ | M cycles | Δ | Wall ms, mean of two five-run medians | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 198.35 → 198.34 | -0.01% | 135.88 → 133.73 | -1.58% | 22.55 → 21.55 | -4.43% |
+| q05 | 158.26 → 158.22 | -0.03% | 126.92 → 126.67 | -0.20% | 21.80 → 22.00 | +0.92% |
+| q07 | 189.81 → 189.79 | -0.01% | 140.83 → 145.57 | +3.37% | 34.95 → 37.60 | +7.58% |
+| q09 | 481.14 → 481.40 | +0.06% | 383.72 → 387.70 | +1.04% | 92.85 → 94.35 | +1.62% |
+| q13 | 240.98 → 242.35 | +0.57% | 188.97 → 192.05 | +1.63% | 24.75 → 25.20 | +1.82% |
+| all | 4989.38 → 4990.89 | +0.03% | 3484.93 → 3497.40 | +0.36% | 623.45 → 626.95 | +0.56% |
+
+| SF 0.05, plain dist, 15-run focused medians, 12d → 12e | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 108.98 → 108.99 | +0.004% | 70.89 → 70.49 | -0.559% | 16.60 → 16.40 | -1.205% |
+| q07 | 187.65 → 187.65 | -0.001% | 130.18 → 129.38 | -0.611% | 31.10 → 30.05 | -3.376% |
+| q13 | 240.72 → 240.73 | +0.003% | 183.51 → 180.53 | -1.620% | 22.65 → 21.15 | -6.623% |
+
 ## TPC-H prefix and tie probes after the outer error correction (agent 365, 2026-12-22)
 
 | SF 0.05, plain dist, a314ef41a3 → 328c79104f | M user instructions | Δ | M cycles | Δ | Wall ms, mean of four five-run medians | Δ |
