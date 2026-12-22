@@ -1979,6 +1979,38 @@ fn vacuum_skips_unchanged_tables() {
     });
 }
 
+/// Reload a truncated heap with staged rows, crossing the model limit and
+/// falling back to an ordinary insert for a long value between batches.
+/// VACUUM can skip this heap and must agree with reading an identical one.
+#[test]
+fn vacuum_after_staged_reload() {
+    use pg_engine::txn::unchanged::skips;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE src(i int, pad text, n bigint);
+            CREATE TABLE dst(LIKE src);
+            BEGIN;
+            TRUNCATE dst");
+        let before = pg_engine::exec::dml::stored_inserts();
+        run(&mut s, "INSERT INTO dst SELECT i, CASE WHEN i = 6100 THEN repeat('x', 500) ELSE repeat('p', i % 91) END,
+            CASE WHEN i % 3 <> 0 THEN i::bigint END FROM generate_series(1,12000) i");
+        assert_eq!(pg_engine::exec::dml::stored_inserts() - before, 11999);
+        run(&mut s, "INSERT INTO src SELECT * FROM dst;
+            COMMIT");
+        let n = skips();
+        run(&mut s, "VACUUM src");
+        assert_eq!(skips(), n);
+        run(&mut s, "VACUUM dst");
+        assert_eq!(skips(), n + 1);
+        let stats = |s: &mut Session, t| rows(s, &format!(
+            "SELECT relpages, reltuples, relallvisible, relfrozenxid FROM pg_class WHERE relname = '{t}'"
+        ));
+        assert_eq!(stats(&mut s, "dst"), stats(&mut s, "src"));
+    });
+}
+
 /// VACUUM of a modelled table nothing changed in since the last reads no row for its frozen
 /// xid: it takes the xmins that read kept (`txn::unchanged`), and gives the same relfrozenxid.
 #[test]
