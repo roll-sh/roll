@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { inContext } from "./org-scope";
+import { inContext, repoInScope } from "./org-scope";
 import type { WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
 
@@ -35,4 +35,10 @@ it("keeps a project's branches out of the strays", () => {
   const mine = inContext(all, inventory, "personal");
   expect(mine.loose.map((v) => v.ref)).toEqual(["rdb_loose", "rdb_loose_dev"]);
   expect(mine.branches).toBe(2);
+});
+
+it("lists the repositories of an org shown in the person's own view", () => {
+  const orgs = [{ id: "org_1", name: "acme" }, { id: "org_2", name: "globex" }];
+  const mine = (owner: string) => repoInScope({ owner }, "personal", orgs, new Set(["org_1"]));
+  expect([mine("ana"), mine("acme"), mine("globex")]).toEqual([true, true, false]);
 });

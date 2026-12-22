@@ -794,6 +794,7 @@ impl Workspace {
             for t in ["org_members", "org_invites", "org_names", "org_groups"] {
                 c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
             }
+            crate::shortcuts::forget_deleted_org(c, &id)?;
             c.execute("DELETE FROM orgs WHERE id = ?", [id.as_str()])?;
             record(c, now, "org.delete", &id, actor, None, json!({ "code_owner": code_owner }))?;
             Ok(())

@@ -36,6 +36,7 @@ import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
 import { useFollowScope, useOrgs } from "@/lib/org-scope";
+import { inOwnView, useShortcuts } from "@/lib/shortcuts";
 import { LivesIn, PinButton } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
@@ -126,7 +127,9 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
 function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; tab: ProjectTab; children?: ReactNode }) {
   const navigate = useNavigate();
   // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
-  useFollowScope(project.owner || null);
+  // One the person shows in their own view opens there: they stay where they manage everything.
+  const kept = useShortcuts();
+  useFollowScope(project.owner || null, kept.status === "loading" ? null : inOwnView(project, kept.list));
   // Where it really lives, named beside it; a person may pin it to their own view.
   const orgs = useOrgs();
   const owningOrg = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;

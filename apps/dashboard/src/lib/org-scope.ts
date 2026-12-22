@@ -126,9 +126,12 @@ export function projectInScope(p: Pick<WorkspaceProject, "owner">, scope: Scope)
   return scope === "personal" ? !owner.startsWith("org_") : owner === scope;
 }
 
-/** Whether a repository is in the context: under the org's name, or (personal) under none of the person's orgs. */
-export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[]): boolean {
-  if (scope === "personal") return !orgs.some((o) => o.name === r.owner);
+/**
+ * Whether a repository is in the context: under the org's name, or (personal) under none of the
+ * person's orgs but those they show in their own view (`shown`, `lib/shortcuts.ts`).
+ */
+export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[], shown: ReadonlySet<string> = new Set()): boolean {
+  if (scope === "personal") return !orgs.some((o) => o.name === r.owner && !shown.has(o.id));
   return orgs.find((o) => o.id === scope)?.name === r.owner;
 }
 
@@ -171,12 +174,15 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
  * A page about one owner selects its context (Vercel's team in the URL): an org's project or
  * billing is that org's, so the sidebar, its spend card and Home follow; `owner` is `usr_…` (or
  * `"me"`) for the person's own (`"personal"`), `org_…` for an org they're in; `null` says nothing yet. Anything else
- * (an org they aren't in, still loading) leaves the context as it is.
+ * (an org they aren't in, still loading) leaves the context as it is. An org's project the person
+ * shows in their own view (`ownView`; null while that's still being read) opens there without
+ * leaving it.
  */
-export function useFollowScope(owner: string | null | undefined) {
+export function useFollowScope(owner: string | null | undefined, ownView: boolean | null = false) {
   const orgs = useOrgs();
   const want: Scope | null = owner == null ? null : owner.startsWith("org_") ? (orgs.orgs.some((o) => o.id === owner) ? (owner as Scope) : null) : "personal";
   useEffect(() => {
-    if (want && want !== state.scope) setScope(want);
-  }, [want]);
+    if (!want || want === state.scope || (state.scope === "personal" && ownView !== false)) return;
+    setScope(want);
+  }, [want, ownView]);
 }
