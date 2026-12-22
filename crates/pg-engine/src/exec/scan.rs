@@ -8747,7 +8747,7 @@ impl Node for ScanNode {
             // A dense batch often has many entries with no equal key.
             // Stop before any tie, missing row or possible continuation
             // in the following batch. next_secondary_ref handles those.
-            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() && self.est_prune.is_none() {
+            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() {
                 let distinct = self.distinct && ctx.snapshot().is_some();
                 while self.epos + 1 < self.erow.len() {
                     let i = self.epos;
@@ -8764,6 +8764,10 @@ impl Node for ScanNode {
                     self.rb.set_pos(row as usize);
                     if let Some(k) = &mut self.kills {
                         k.passed_own(prefix, || ctx.txn.borrow().xid_if_assigned());
+                    }
+                    if let Some(prune) = &mut self.est_prune {
+                        let (key, bytes) = self.rb.get(row as usize);
+                        prune.read(self.plan.table.oid, key, stored_tid(bytes), ctx);
                     }
                     self.pick_or_batch(None, &cols, f, ctx)?;
                 }
