@@ -271,6 +271,9 @@ pub struct Spec {
     /// come in (exact aggregates, groups put out sorted on all their keys): a worker keeps
     /// one part over all its chunks (`parscan`).
     pub unordered: bool,
+    /// A GroupAggregate in index order whose caller reads every group. A scan can
+    /// read ahead without counting entries past the last group the caller asks for.
+    pub whole_stream: bool,
 }
 
 impl Spec {
@@ -294,7 +297,7 @@ impl Spec {
         key_types: &[crate::types::DataType],
     ) -> Spec {
         let words = Layout::of(&trim, &aggs, key_types).map(Arc::new);
-        Spec { keys, trim, aggs, seq, words, unordered }
+        Spec { keys, trim, aggs, seq, words, unordered, whole_stream: false }
     }
 }
 
@@ -924,6 +927,8 @@ enum NewGroup {
     Values(Vec<Value>, Vec<Value>, Box<[u8]>, Option<u64>),
     /// Its NULLs and key words (`Layout`).
     Words(Vec<u64>),
+    /// A single key in an ordered stream. Its NULL flag and value fit inline.
+    Ordered([u64; 2]),
 }
 
 /// `Partials::batch_run`'s buffers, kept from batch to batch.
@@ -1838,6 +1843,33 @@ impl<'a> Partials<'a> {
         ok
     }
 
+    /// The groups arrive in order, so only the last group of the preceding batch
+    /// can continue here. Compare the column in place and number each new run once.
+    fn ordered_groups(&self, l: &Layout, col: &crate::storage::cols::Col, live: &[u32], base: u32, run: &mut RunScratch) -> bool {
+        use crate::storage::cols::ColData as D;
+        let mut last = self.words.len().checked_sub(l.stride).map(|p| [self.words[p], self.words[p + 1]]);
+        for &r in live {
+            let r = r as usize;
+            let key = if col.nulls[r] {
+                [1, 0]
+            } else {
+                let w = match (l.keys[0], &col.data) {
+                    (WordKey::Int2 | WordKey::Int4, D::I32(v)) | (WordKey::Date, D::Date(v)) => v[r] as i64 as u64,
+                    (WordKey::Int8, D::I64(v)) => v[r] as u64,
+                    (WordKey::Bool, D::Bool(v)) => v[r] as u64,
+                    _ => return false,
+                };
+                [0, w]
+            };
+            if last != Some(key) {
+                run.newg.push(NewGroup::Ordered(key));
+                last = Some(key);
+            }
+            run.gids.push(base + run.newg.len() as u32 - 1);
+        }
+        true
+    }
+
     /// One integer key and at most one row per group in this batch.
     /// The numeric lanes already hold each group's sum and each non-NULL
     /// value is its group's best. No temporary sums or winner rows needed.
@@ -1935,9 +1967,25 @@ impl<'a> Partials<'a> {
         }
         if let Some(l) = self.spec.words.clone() {
             use std::hash::BuildHasher;
+            if self.spec.whole_stream
+                && matches!(l.keys.as_slice(), [WordKey::Int2 | WordKey::Int4 | WordKey::Int8 | WordKey::Bool | WordKey::Date])
+                && let [c] = plan.keys[..]
+                && let Some(col) = &b.cols[c]
+                && col.odd.is_empty()
+                && WordKey::of(&plan.key_types[0]) == Some(l.keys[0])
+            {
+                return self.ordered_groups(&l, col, live, base, run);
+            }
             let nk = 1 + l.keys.len();
             // (The row before's key and group: a sorted input's rows come a group at a time.)
             let mut prev: (Vec<u64>, u32) = (Vec::new(), u32::MAX);
+            // Ordered runs bypass wtable. A batch that falls back to hashing
+            // can still continue the last group in this part.
+            if self.spec.whole_stream && base != 0 {
+                let at = (base - 1) as usize * l.stride;
+                prev.0.extend_from_slice(&self.words[at..at + nk]);
+                prev.1 = base - 1;
+            }
             for &r in live {
                 let r = r as usize;
                 self.wkey.clear();
@@ -2259,6 +2307,14 @@ impl<'a> Partials<'a> {
                         self.pidx.insert(k, g);
                     }
                 }
+                NewGroup::Ordered(key) => {
+                    let stride = self.spec.words.as_ref().expect("a words spec").stride;
+                    let at = self.words.len();
+                    self.words.extend_from_slice(&key);
+                    self.words.resize(at + stride, 0);
+                    // A row outside the batch kernel can continue the last group.
+                    self.wlast = Some(at / stride);
+                }
                 NewGroup::Words(key) => {
                     let l = self.spec.words.clone().expect("a words spec");
                     let g = self.words.len() / l.stride;
@@ -2412,6 +2468,36 @@ impl<'a> Partials<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An odd slot outside the live rows sends the second batch through the
+    /// hash path. Its leading rows still belong to the preceding ordered run.
+    #[test]
+    fn ordered_group_continues_in_odd_batch() {
+        use crate::exec::vector::{AggPlan, Lanes};
+        use crate::storage::cols::{Col, ColBatch, ColData};
+        use crate::types::DataType;
+        let types = [DataType::Int4];
+        let mut spec = Spec::new(vec![K::Col(0)], vec![false], vec![(None, false, Partial::Count(0))], false, false, &types);
+        spec.whole_stream = true;
+        let plan = AggPlan::compile(&types, None, false, Some(&spec), None).unwrap();
+        let lanes = Lanes::new(&plan.args);
+        let mut parts = Partials::new(&spec);
+        for (keys, odd) in [(vec![1, 2, 2], vec![]), (vec![2, 2, 3, 0], vec![(3, Value::Int4(4))])] {
+            let mut batch = ColBatch::default();
+            let len = keys.len();
+            batch.cols.push(Some(Col { data: ColData::I32(keys), nulls: vec![false; len], odd }));
+            batch.len = len;
+            assert!(parts.batch_run(&plan, &batch, &[0, 1, 2], &lanes));
+        }
+        let mut groups = parts.take().unwrap().groups.into_groups();
+        let (mut key, mut states) = (Vec::new(), Vec::new());
+        for (k, n) in [(1, 1), (2, 4), (3, 1)] {
+            assert!(groups.next(&mut key, &mut states));
+            assert_eq!(key, [Value::Int4(k)]);
+            assert!(matches!(states.as_slice(), [Partial::Count(c)] if *c == n), "key {k} expected {n}, got {states:?}");
+        }
+        assert!(!groups.next(&mut key, &mut states));
+    }
 
     /// `Best::changed_by` says of a string what `replaces` says of its value, except for one
     /// the same as the best byte for byte.

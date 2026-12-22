@@ -131,6 +131,11 @@ impl WalWriter {
         Ok(())
     }
 
+    /// Bytes the next group commit will write.
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Write the records appended since the last write, in one write. On an error they stay
     /// to be written again.
     pub fn flush(&mut self) -> Result<()> {

@@ -525,12 +525,12 @@ impl Ddl<'_, '_> {
                             } else {
                                 None
                             };
+                            let native = self.native_files(&r);
                             let kept = self.measure_rewritten(&r, None)?;
                             if let Some((pages, dead, began)) = before {
                                 self.send_rewrite_end(&r, pages, dead, kept, &began);
                             }
-                            // (It rebuilds the indexes: their expressions are computed.)
-                            self.evaluate_index_exprs(&r, None)?;
+                            self.rebuild_vacuum_indexes(&r, native)?;
                             crate::exec::pgstat::io_rewrite(self.ctx, r.oid);
                         } else if process_toast && r.toast != 0 {
                             self.cat.new_filenode(r.toast);
@@ -1100,28 +1100,22 @@ impl Ddl<'_, '_> {
         r
     }
 
-    /// Rebuilding the indexes of `t` (those in `only`, else all): their expressions are
-    /// computed for each row, as the table's owner under a safe search_path.
-    pub(super) fn evaluate_index_exprs(&mut self, t: &Table, only: Option<&[u32]>) -> Result<()> {
-        let ta = Arc::new(t.clone());
-        let bixs = self.binder().bound_indexes(&ta)?;
-        let with_exprs: Vec<_> = bixs
-            .into_iter()
-            .filter(|b| only.is_none_or(|o| o.contains(&b.index.oid)))
-            .filter(|b| {
-                b.predicate.is_some()
-                    || b.keys.iter().any(|k| !matches!(k, crate::sql::expr::Expr::Col(..)))
-            })
-            .collect();
-        if with_exprs.is_empty() {
-            return Ok(());
-        }
-        // (Index by index, as the rebuilds go: an error is the first index's.)
-        // (Not modelled for it: modelling the indexes would compute their expressions.)
+    /// VACUUM FULL runs expressions as the owner in index order. A native
+    /// build already evaluates its predicate and keys during the heap scan.
+    fn rebuild_vacuum_indexes(&mut self, t: &Arc<Table>, mut native: Vec<(u32, (u32, u32))>) -> Result<()> {
+        let indexes = self.binder().bound_indexes(t)?;
         let blocks = crate::exec::sizing::heap_blocks_known(t, &self.cat, &self.ctx.sess.db)
             .flatten()
             .or_else(|| self.cat.relstats.get(&t.oid).map(|s| s.pages.max(0) as u32));
-        for b in &with_exprs {
+        for b in &indexes {
+            if let Some(i) = native.iter().position(|(oid, _)| *oid == b.index.oid) {
+                let (oid, old) = native.swap_remove(i);
+                self.rebuild_am_index(oid, old)?;
+                continue;
+            }
+            if b.predicate.is_none() && b.keys.iter().all(|k| matches!(k, crate::sql::expr::Expr::Col(..))) {
+                continue;
+            }
             let progress = super::idxprogress::IndexProgress::start(self, t, &b.index, blocks);
             progress.scanning();
             let mut n = 0u64;
@@ -1133,6 +1127,11 @@ impl Ddl<'_, '_> {
                 super::table::index_values(b, &r, self)?;
             }
             progress.scanned_all(n);
+        }
+        // A not-ready index has a replacement file too, but bound_indexes
+        // omits it from the indexes maintained by writers.
+        for (oid, old) in native {
+            self.rebuild_am_index(oid, old)?;
         }
         Ok(())
     }
