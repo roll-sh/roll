@@ -1,9 +1,11 @@
-import { Check, ChevronsUpDown, Plus, Settings2, UserRound } from "lucide-react";
+import { Check, ChevronsUpDown, Pin, PinOff, Plus, Settings2, UserRound } from "lucide-react";
 import { useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { managesOrg } from "@/lib/orgs-api";
 import { scopedOrg, setScope, useOrgs, type Scope } from "@/lib/org-scope";
+import { noticeFailed } from "@/lib/notice";
+import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
 import { Portrait } from "../repo/avatar";
 import { useDismiss, walkArrows } from "../menu-keys";
 
@@ -24,6 +26,8 @@ export function OrgSwitcher() {
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
   const org = scopedOrg(s);
+  const kept = useShortcuts();
+  const inView = !!org && isPinned(kept, "org", org.id);
   const me = user?.handle || "Personal";
   const name = org ? org.display_name || org.name : me;
 
@@ -103,6 +107,19 @@ export function OrgSwitcher() {
               <UserRound className="size-3.5" strokeWidth={1.5} /> Your profile
             </Link>
           )
+        )}
+        {org && user && kept.status === "ready" && (
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={inView}
+            title="Its projects in your own view, new ones too. They stay the organisation's."
+            onClick={() => void (inView ? unpin("org", org.id) : pin("org", org.id)).catch((e) => noticeFailed("Couldn't change your view", e))}
+            className={`${row} text-muted hover:text-fg`}
+          >
+            {inView ? <PinOff className="size-3.5" strokeWidth={1.5} /> : <Pin className="size-3.5" strokeWidth={1.5} />}
+            <span className="min-w-0 truncate">{inView ? `Hide from ${me}'s view` : `Show in ${me}'s view`}</span>
+          </button>
         )}
         <Link href="/dashboard/orgs/new" onClick={() => setOpen(false)} className={`${row} text-muted hover:text-fg`}>
           <Plus className="size-3.5" strokeWidth={1.5} /> New organisation

@@ -1,5 +1,5 @@
-//! A person's shortcuts (docs/workspace.md, "Shortcuts"): projects and resources that live in an
-//! org they're in, kept in their own view. A shortcut is only where to look: it is read back only
+//! A person's shortcuts (docs/workspace.md, "Shortcuts"): an org they're in (all of it), or projects
+//! and resources that live in one, kept in their own view. A shortcut is only where to look: it is read back only
 //! while the person still reaches what it names (their roles now, every request), and says which
 //! org it lives in. Leaving an org drops their shortcuts to it. Ownership, billing and permissions
 //! stay the org's: nothing here is asked when someone acts on the thing itself.
@@ -15,14 +15,15 @@ CREATE TABLE IF NOT EXISTS shortcuts (user_id TEXT NOT NULL, kind TEXT NOT NULL,
 /// The most shortcuts a person keeps.
 pub const SHORTCUTS_MAX: i64 = 100;
 
-/// What a shortcut names: a project (`kind` `project`, `ref` its id) or a resource on one.
+/// What a shortcut names: an org (`kind` `org`, `ref` its id: every project of it they reach, new
+/// ones too), a project (`project`, its id) or a resource on one.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Shortcut {
     pub kind: String,
     #[serde(rename = "ref")]
     pub r#ref: String,
-    /// The project it is, or the one the resource is on.
-    pub project: String,
+    /// The project it is, or the one the resource is on; none for an org.
+    pub project: Option<String>,
     /// Where it really lives, now.
     pub org: ShortcutOrg,
     pub added_at: i64,
@@ -35,18 +36,26 @@ pub struct ShortcutOrg {
     pub display_name: String,
 }
 
-/// The kind as stored: `project`, or a resource kind's own name.
+/// The kind as stored: `org`, `project`, or a resource kind's own name.
 fn kind_of(kind: &str) -> Result<&'static str> {
-    if kind == "project" {
-        Ok("project")
-    } else {
-        Kind::parse(kind).map(Kind::as_str)
+    match kind {
+        "org" => Ok("org"),
+        "project" => Ok("project"),
+        _ => Kind::parse(kind).map(Kind::as_str),
     }
 }
 
+fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
+    Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })
+}
+
 /// Where `kind`/`ref` lives for `user` now: the project and its org, when it's in an org's
-/// namespace and they reach that project.
-fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(String, ShortcutOrg)>> {
+/// namespace and they reach that project; an org itself, while they're in it.
+fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(Option<String>, ShortcutOrg)>> {
+    if kind == "org" {
+        let org = c.query_row("SELECT o.id, o.name, o.display_name FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE o.id = ? AND m.user_id = ?", [r#ref, user], org_row).optional()?;
+        return Ok(org.map(|o| (None, o)));
+    }
     let projects: Vec<(String, String)> = if kind == "project" {
         c.query("SELECT id, owner FROM projects WHERE id = ?", [r#ref], |r| Ok((r.get(0)?, r.get(1)?)))?
     } else {
@@ -60,18 +69,18 @@ fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(S
         if !reaches {
             continue;
         }
-        let org = c.query_row("SELECT id, name, display_name FROM orgs WHERE id = ?", [owner.as_str()], |r| Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })).optional()?;
+        let org = c.query_row("SELECT id, name, display_name FROM orgs WHERE id = ?", [owner.as_str()], org_row).optional()?;
         if let Some(org) = org {
-            return Ok(Some((project, org)));
+            return Ok(Some((Some(project), org)));
         }
     }
     Ok(None)
 }
 
-/// Drop `user`'s shortcuts to whatever lives in `org` now: they left it.
+/// Drop `user`'s shortcuts to `org` and whatever lives in it now: they left it.
 pub(crate) fn forget_org(c: &Conn<'_>, user: &str, org: &str) -> Result<()> {
     c.execute(
-        "DELETE FROM shortcuts WHERE user_id = ?1 AND ((kind = 'project' AND ref IN (SELECT id FROM projects WHERE owner = ?2)) OR (kind <> 'project' AND EXISTS (SELECT 1 FROM resources r WHERE r.owner = ?2 AND r.kind = shortcuts.kind AND r.ref = shortcuts.ref)))",
+        "DELETE FROM shortcuts WHERE user_id = ?1 AND ((kind = 'org' AND ref = ?2) OR (kind = 'project' AND ref IN (SELECT id FROM projects WHERE owner = ?2)) OR (kind <> 'project' AND EXISTS (SELECT 1 FROM resources r WHERE r.owner = ?2 AND r.kind = shortcuts.kind AND r.ref = shortcuts.ref)))",
         params![user, org],
     )?;
     Ok(())
@@ -83,6 +92,12 @@ pub(crate) fn forget_project(c: &Conn<'_>, user: &str, project: &str) -> Result<
         "DELETE FROM shortcuts WHERE user_id = ?1 AND ((kind = 'project' AND ref = ?2) OR (kind <> 'project' AND EXISTS (SELECT 1 FROM resources r WHERE r.project_id = ?2 AND r.kind = shortcuts.kind AND r.ref = shortcuts.ref)))",
         params![user, project],
     )?;
+    Ok(())
+}
+
+/// Drop everyone's shortcuts to `org` itself: it's deleted (empty, so nothing in it has any).
+pub(crate) fn forget_deleted_org(c: &Conn<'_>, org: &str) -> Result<()> {
+    c.execute("DELETE FROM shortcuts WHERE kind = 'org' AND ref = ?", [org])?;
     Ok(())
 }
 
