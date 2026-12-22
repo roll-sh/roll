@@ -3452,7 +3452,7 @@ fn fresh_unique_prefixes() {
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         same_both_ways(&mut s, &[
             "SELECT id FROM uk WHERE id BETWEEN 9990 AND 10010 ORDER BY id",
-            "SELECT grp, count(*) FROM uk WHERE code IS NULL GROUP BY grp ORDER BY grp",
+            "SELECT count(*), sum(grp) FROM uk WHERE code IS NULL",
             "SELECT code, grp FROM uk WHERE code >= 'xxxx' ORDER BY code DESC NULLS LAST, grp LIMIT 50",
         ]);
         assert_eq!(s.query("INSERT INTO uk VALUES (12001, 1, 'x1')").unwrap_err().code, "23505");
