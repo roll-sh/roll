@@ -5364,7 +5364,7 @@ impl TxnState {
         // (Other commits move the WAL position by what the statistics count them writing:
         // `exec::pgstat`.)
         if let Some(lsn) = sealed.get() {
-            crate::repl::log::committed(&self.db.log, lsn);
+            crate::repl::log::finish_sealed(&self.db, lsn, &result);
         }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those

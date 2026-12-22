@@ -660,7 +660,7 @@ fn pg_logical_emit_message(a: &[Value], c: &FnCtx) -> Result<Value> {
         Ok(())
     }, |_| {}, |_| {});
     if sealed.get() != 0 {
-        log::committed(&db.log, sealed.get());
+        log::finish_sealed(&db, sealed.get(), &res);
     }
     res?;
     Ok(Value::PgLsn(r.wal.current()))
