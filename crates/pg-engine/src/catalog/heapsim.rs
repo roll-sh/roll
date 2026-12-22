@@ -1268,6 +1268,14 @@ impl Heap {
         self.visible_pages.n
     }
 
+    /// On an all-visible heap, a HOT successor has a redirect at its
+    /// chain root. Require every line pointer to be a normal tuple so
+    /// physical order is also bitmap order. Count slots, not tuples.
+    pub(crate) fn bitmap_in_heap_order(&self) -> bool {
+        self.all_visible_pages() == self.nblocks()
+            && self.pages.iter().map(|p| p.lps.len()).sum::<usize>() == self.versions
+    }
+
     /// Can an index lookup reach only all-visible pages? A bulk extension
     /// can leave an empty tail without visibility bits, even after VACUUM.
     /// Account for every missing bit in that tail. A set bit there could

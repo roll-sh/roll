@@ -314,8 +314,8 @@ impl Node for WholeScan {
         true
     }
 
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        self.scan.read_whole(ctx);
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        self.scan.read_whole_for(agg, ctx);
     }
 }
 
@@ -2814,7 +2814,7 @@ impl Node for FilterNode {
         Ok(None)
     }
 
-    fn read_whole(&mut self, ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, _agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
         self.input.read_whole(ctx);
     }
 }
@@ -3998,8 +3998,9 @@ impl Node for ProjectNode {
     }
 
     /// (A projection reads a row of its input for each of its own.)
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        self.input.read_whole(ctx);
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        let agg = agg.filter(|_| self.exprs.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..))));
+        self.input.read_whole_for(agg, ctx);
     }
 
     fn whole_in_order(&mut self, _ctx: &ExecCtx) {
@@ -7954,6 +7955,7 @@ struct NestLoopNode {
     /// read a batch of outer rows at a time (`Ahead`), once tried (`whole`: asked, not tried
     /// yet).
     whole: bool,
+    bitmap_outer: bool,
     ahead: Option<Box<Ahead>>,
 }
 
@@ -8031,6 +8033,23 @@ impl ProjectedTail<'_> {
             *v = std::mem::replace(&mut inner[c as usize - self.nleft], Value::Null);
         }
         Ok(true)
+    }
+}
+
+/// A bitmap on the probe side, and whether its rows can reach the
+/// lookup without a failing expression. Serial read-ahead advances
+/// the same bitmap in batches, even when workers are disabled.
+fn bitmap_probe(p: &Plan) -> Option<bool> {
+    use crate::sql::plan::Access;
+    use super::kernel::{compile, StoredCmps};
+    match p {
+        Plan::Scan(s) if matches!(s.access, Access::Bitmap(..)) => Some(s.filter.as_ref().is_none_or(|f| {
+            compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact())
+        })),
+        Plan::Join { left, hash, cond, .. } => Some(bitmap_probe(left)? && cond.is_none()
+            && hash.as_ref().is_some_and(|(keys, _)| keys.iter().all(|e| matches!(e, Expr::Col(..))))),
+        Plan::Project { input, .. } | Plan::Filter { input, .. } => bitmap_probe(input).map(|_| false),
+        _ => None,
     }
 }
 
@@ -8313,6 +8332,7 @@ impl NestLoopNode {
             right_node: None,
             pick: None,
             whole: false,
+            bitmap_outer: false,
             ahead: None,
         }
     }
@@ -8346,6 +8366,7 @@ impl NestLoopNode {
             self.whole,
             ctx,
         )?;
+        let lk = lk.filter(|l| !self.bitmap_outer || l.accepts_bitmap_batch());
         let st = lk.map(|l| Arc::new(super::pipe::Stage::Lookup(Box::new(l))));
         self.stage = st.clone();
         Ok(st)
@@ -8622,7 +8643,7 @@ impl NestLoopNode {
         )?;
         // (The inner rows a batch's values hold: the scan's own columns.)
         let table_wide = matches!(&*self.right_plan, Plan::Scan(s) if s.table.columns.len() == self.nright);
-        if let Some(lk) = lk.filter(|_| table_wide) {
+        if let Some(lk) = lk.filter(|l| table_wide && (!self.bitmap_outer || l.accepts_bitmap_batch())) {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
             super::lookup::note_serial();
@@ -8995,11 +9016,14 @@ impl Node for NestLoopNode {
 
     /// (An inner or left join's every outer row is read then, in its order: its outer side
     /// is read whole too.)
-    fn read_whole(&mut self, ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
         if matches!(self.kind, JoinKind::Inner | JoinKind::Left) && self.cur.is_none() && self.unmatched_right.is_none() {
             // (Its outer rows read ahead of its inner scans: only when reading them shows in
             // nothing that the rows between would come between.)
-            self.whole = plan_silent(&self.left_plan);
+            let bitmap = bitmap_probe(&self.left_plan);
+            self.bitmap_outer = bitmap.is_some();
+            self.whole = plan_silent(&self.left_plan)
+                && bitmap.is_none_or(|safe| safe && agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch));
             self.left.read_whole(ctx);
         }
     }
@@ -10762,11 +10786,12 @@ impl HashJoinNode {
 impl Node for HashJoinNode {
     /// A fully consumed hash join reads every probe once the build succeeds.
     /// Leave early outer reads and merge joins on the demand-driven path.
-    fn read_whole(&mut self, ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
         if !self.merge && self.kind == JoinKind::Inner && !ctx.instrumented() && !self.build_waits(ctx)
             && matches!(&*self.left_plan, Plan::Join { .. })
         {
-            self.left.read_whole(ctx);
+            let agg = agg.filter(|_| self.cond.is_none() && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..))));
+            self.left.read_whole_for(agg, ctx);
         }
     }
 

@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
+
+Single integer and date keys without INCLUDE use the existing encoder and a fixed
+16-byte tuple size. Checked builds compare the complete key with the general encoding.
+Once an INSERT … SELECT sink opens, reuse its heap key and row buffers unless AFTER
+events need the key. COPY still holds rows for TID stamping. Large buffers are released.
+PostgreSQL 18.6 matched 43 forced-spill outputs including page counts and errors.
+A mutant lost both external values on primary-key lookup after reopen.
+Plain dist OLTP instructions 2.207 → 2.150 G and analytic 6.392 → 6.333 G.
+Init instructions flat. Its +3.7% wall in the pair reversed in isolation (−2.4%).
+Merged PGO beat the 18.6 reference on all three loads in instructions, cycles, mean
+client time and memory. Init had one extra high-instruction run and +5% median time
+vs the PGO base, with −0.5% mean. No init speed claim. Nothing dropped.
+Plain dist remains above PG by 0.101 G instructions for OLTP and 0.037 G for init.
+
 ## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
 
 For a bulk load's initially empty unique btrees, keep a buffer per index.
@@ -41600,6 +41615,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Batched composite key prefixes (agent 365, cand/a365-12, 2026-12-22)
+
+At SF 0.05 the connection thread spent 182 ms of CPU on q03/q05/q07 against 54 ms in
+PostgreSQL 18.6. Whole inner and left joins can now batch probes of a modelled btree
+prefix when the complete keys are distinct. Keep index order within each probe and
+charge serial fetches as consumed. On an exact bitmap input select displaced rows
+before restoring heap order. The first attempt saved nothing because lineitem had
+13 initialized empty pages past 5,643 visible pages. For multirow lookups only,
+every missing visibility bit may be accounted for by that empty, unmarked tail.
+The timing probe now finds 62 ms of leader CPU on those three. Full-key q09 also
+benefits from the empty-tail check. See BENCH for the alternating pairs.
+Merged PGO cut total wall 17.41% at SF 0.05 and 1.32% at SF1. Watch SF1 q13
+(+1.87% wall, +0.68% cycles). Its cache-miss excess disappeared with both servers
+warm. Next gaps include q21's semi and anti probes and q15's grouped bitmap.
+
 ## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
 
 A cast error on the third match charged all 16 ties of the first probe.
@@ -47186,6 +47216,19 @@ Plain dist, lane B at 0.40 foreign cores, 4.098 to 3.573 G user instructions
 Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
+
+**Fence failed manifest syncs** (cand/a364-29, 2026-12-22).
+After a MANIFEST rename, a failed directory sync leaves the outcome
+uncertain. The next WAL writer could reuse the ingest's timestamp.
+Fence all three manifest syncs under the manifest lock. Preserve both
+file sets after rename and reject stale publication until recovery.
+A failed create or write before sync still allows retry.
+WAL and manifest fences return FATAL. Wait for in-flight WAL syncs
+before failing followers. Decoders keep an uncertain commit pending,
+while a definite abort still lets safe_end advance. A stale rotation
+checks the memtable identity before queuing behind the sync leader.
+Injected EIO covers both directory syncs and the file sync, plus
+reopen and logical decoding. No format or grouping policy change.
 
 **Fence failed WAL syncs** (cand/a364-28b, 2026-12-22).
 After EIO, Linux can report success on a second fdatasync despite lost

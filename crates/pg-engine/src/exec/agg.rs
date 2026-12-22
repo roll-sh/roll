@@ -3742,6 +3742,34 @@ impl AggNode {
             .collect()
     }
 
+    /// A bitmap join may read ahead only if evaluating the groups and
+    /// advancing the aggregates cannot stop it partway through a batch.
+    pub(super) fn accepts_bitmap_batch(&self) -> bool {
+        use crate::sql::expr::Expr;
+        // A bounded numeric has at most 1000 digits of precision and
+        // scale magnitude. Two levels of +, - and * stay within numeric.
+        fn bounded(e: &Expr, depth: u8) -> bool {
+            match e {
+                Expr::Col(_, T::Numeric(m)) => *m >= 4,
+                Expr::Const(v, _) => super::kernel::small_num(v).is_some_and(|(_, scale)| scale <= 1000),
+                Expr::Cast(a, T::Int2 | T::Int4 | T::Int8, T::Numeric(m), _) if *m < 4 => matches!(&**a, Expr::Col(..) | Expr::Const(..)),
+                Expr::Call(f, args, T::Numeric(_)) if depth > 0 && crate::sql::func::ops::num_op(f.imp).is_some() => {
+                    args.iter().all(|arg| bounded(arg, depth - 1))
+                }
+                _ => false,
+            }
+        }
+        let plain = |e: &Expr| matches!(e, Expr::Col(..) | Expr::Const(..));
+        self.groups.iter().all(plain) && self.aggs.iter().all(|a| {
+            a.user.is_none() && a.filter.is_none() && !a.distinct && a.order_by.is_empty() && match a.def.sig.name {
+                "count" => a.args.iter().all(plain),
+                "array_agg" => a.args.iter().all(plain) && !a.arg_types[0].is_array(),
+                "sum" => matches!(a.arg_types.as_slice(), [T::Numeric(_)]) && bounded(&a.args[0], 2),
+                _ => false,
+            }
+        })
+    }
+
     fn run(&mut self, ctx: &ExecCtx) -> Result<Vec<Row>> {
         let mut input = self.input.take().unwrap();
         // count(*) alone, of no groups: the rows counted by the input itself when it can
@@ -3959,7 +3987,7 @@ impl AggNode {
                 if !self.whole_tried.replace(true) {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
-                input.read_whole(ctx);
+                input.read_whole_for(Some(self), ctx);
                 // (And in the input's order: a sequential scan's from its chunks, its rows of
                 // the columns read alone where it makes them so, a batch at a time where it
                 // has them, the keys and aggregates computed over such rows: `NarrowIn`.)
@@ -4528,7 +4556,7 @@ impl AggNode {
 }
 
 impl Node for AggNode {
-    fn read_whole(&mut self, _ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, _agg: Option<&AggNode>, _ctx: &ExecCtx) {
         self.whole = true;
     }
 

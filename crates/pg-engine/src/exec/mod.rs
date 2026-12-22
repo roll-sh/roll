@@ -445,7 +445,14 @@ pub trait Node {
     /// nothing but an error (a hash join's build): a node that can may read ahead of the rows
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
     /// index scans read together: `NestLoopNode::ahead`).
-    fn read_whole(&mut self, _ctx: &ExecCtx) {}
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        self.read_whole_for(None, ctx);
+    }
+
+    /// As read_whole, with the consuming aggregate when no intervening
+    /// expression can fail. A bitmap join needs that stronger guarantee
+    /// before it charges scans for rows its reader has yet to see.
+    fn read_whole_for(&mut self, _agg: Option<&agg::AggNode>, _ctx: &ExecCtx) {}
 
     /// Asked by a projection whose every row is read (`whole_in_order`), before
     /// `project_columns`: this node gives such a reader the columns from its chunks
