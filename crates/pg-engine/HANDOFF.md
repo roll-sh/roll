@@ -13946,8 +13946,7 @@ The ordered aggregation test expected unknown locations after VACUUM.
 Its 2,000 replacement rows now have ranks. The scan starts at (0,1),
 (0,3), (0,4) as in 18.6, with 31,571 distinct CTIDs. Reopening with a
 higher model limit exercises the fallback to storage order.
-The existing bounds on retained pages and moved rows still apply. Earlier
-heaps that already lost their positions cannot recover them from totals.
+Evicted or previously discarded locations still cannot be recovered.
 
 ## UPDATE RETURNING on estimated heaps (cand/a367-24, 2026-12-22)
 
