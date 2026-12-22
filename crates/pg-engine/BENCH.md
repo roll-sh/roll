@@ -35982,6 +35982,29 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Eight-client write profiles after writer-aware grouping (2026-12-22)
+
+| Plain dist, format 4, synchronous | Foreign cores | TPS | User kcycles/op | Kernel kcycles/op | CPU µs/op | LLC misses/op | Switches/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| INSERT 0790eecbca | 0.20 | 37270 | 174 | 137 | 81 | 88 | 3.58 |
+| INSERT PostgreSQL 18.6 | 0.20 | 41778 | 145 | 132 | 72 | 30 | 2.97 |
+| INSERT 2111456cf0 | 0.18 | 36532 | 176 | 138 | 83 | 105 | 3.66 |
+| INSERT 0790eecbca | 0.18 | 36518 | 174 | 136 | 83 | 98 | 3.65 |
+| TPC-B-like 0790eecbca | 0.20 | 3620 | 709 | 452 | 575 | 439 | 10.75 |
+| TPC-B-like PostgreSQL 18.6 | 0.20 | 4633 | 856 | 756 | 479 | 167 | 13.65 |
+| TPC-B-like 2111456cf0 | 0.21 | 3660 | 689 | 448 | 568 | 298 | 10.76 |
+| TPC-B-like 0790eecbca | 0.21 | 3596 | 710 | 452 | 577 | 453 | 10.77 |
+
+| Conditions | Lane B, 2 GiB cache, two passes per arm |
+|---|---|
+| Comparisons | Separate new/PG/PG/new and base/new/new/base. 0790eecbca is cand/a364-27b. 2111456cf0 has the base engine code. |
+| INSERT | 5 s after 100k load. Counts, distinct IDs and timestamps matched. |
+| TPC-B-like | pgbench scale 1, prepared, 10 s warm c1 then 10 s c8 j4. Base to new +1.5% and −4.8% TPS. No compactions. |
+| Counters | Server cgroup includes CHECKPOINT, TPS excludes it. In roll TPC-B the split connection instruction sum exceeded the total by 12–17%. Treat perf counts there as indicative. |
+| Separate profiles | roll / PG, perf cycles period 4000003 including kernel. Sync timing via fdatasync wrapper / pg_stat_io. |
+| INSERT, 0.11 foreign | Futex 8.23 / 8.14%, fdatasync 6.59 / 7.11%, 0.450 / 0.435 syncs per op at 36.58 / 39.88 µs. Group commit 14.38% of roll user samples including memtable insert 7.70%. |
+| TPC-B, 0.15 foreign | Futex 3.91 / 0.99%, fdatasync 3.48 / 3.49%, 1.00 sync per op at 41.56 / 35.36 µs. UpdateNode in 308 of roll's 339 futex stacks, wait_group in zero. |
+
 ## Single-row integer groups in a batch (cand/a364-26, 2026-12-21)
 
 | 200k rows | Plain dist B / N / N / B, G user instructions | B mean | N mean | Change |

@@ -47245,6 +47245,21 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Recover after a failed storage sync** (cand/a364-30, 2026-12-22).
+Serialize the WAL directory sync with MANIFEST publication and fence on
+EIO. A failed file open can still retry. The failing client sees PANIC
+58030, peers of that database instance get FATAL 57P02. A new connection
+can trigger replay once the old instance drains, even with no idle closer.
+Reconcile uncertain XIDs and committed children against the recovered
+timestamp prefix before any new commit. LSM visibility uses timestamps.
+pg_xact_status and the heap models use the in-memory XID history.
+Tests inject WAL and directory EIO, check idle peer shutdown and same-engine
+reconnect, and cover both directory outcomes of a failed MANIFEST rename.
+Open limits include prepared transactions retaining a database and XID
+history across a full process restart. No file format or sync policy change.
+Eight-client profiles in BENCH point to row waits on TPC-B and memtable
+locality on INSERT. Neither groups more writes at eight clients.
+
 **Fence failed WAL syncs** (cand/a364-28b, 2026-12-22).
 After EIO, Linux can report success on a second fdatasync despite lost
 writes. Group followers now check for closure before electing a leader
