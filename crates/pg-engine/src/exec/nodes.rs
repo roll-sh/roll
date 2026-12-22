@@ -7955,7 +7955,7 @@ struct NestLoopNode {
     /// read a batch of outer rows at a time (`Ahead`), once tried (`whole`: asked, not tried
     /// yet).
     whole: bool,
-    /// Reading another outer row cannot run past an error in the consumer.
+    /// Neither the outer plan nor the consumer can fail between probes.
     batch_safe: bool,
     bitmap_outer: bool,
     ahead: Option<Box<Ahead>>,
@@ -8041,20 +8041,46 @@ impl ProjectedTail<'_> {
     }
 }
 
-/// A bitmap on the probe side, and whether its rows can reach the
-/// lookup without a failing expression. Serial read-ahead advances
-/// the same bitmap in batches, even when workers are disabled.
-fn bitmap_probe(p: &Plan) -> Option<bool> {
-    use crate::sql::plan::Access;
+/// Whether the probe reads a bitmap, and whether advancing to the next
+/// outer row can be done without an expression failing. A failure during
+/// read-ahead would skip the inner scans for the rows already collected.
+fn probe_batch(p: &Plan, ctx: &ExecCtx) -> (bool, bool) {
+    use crate::sql::plan::{Access, BitmapQual, JoinMethod};
     use super::kernel::{compile, StoredCmps};
     match p {
-        Plan::Scan(s) if matches!(s.access, Access::Bitmap(..)) => Some(s.filter.as_ref().is_none_or(|f| {
-            compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact())
-        })),
-        Plan::Join { left, hash, cond, .. } => Some(bitmap_probe(left)? && cond.is_none()
-            && hash.as_ref().is_some_and(|(keys, _)| keys.iter().all(|e| matches!(e, Expr::Col(..))))),
-        Plan::Project { input, .. } | Plan::Filter { input, .. } => bitmap_probe(input).map(|_| false),
-        _ => None,
+        Plan::Scan(s) => {
+            let plain = match &s.access {
+                Access::Seq => true,
+                Access::Bitmap(q, _) => matches!(&**q, BitmapQual::Index { index, .. } if index.method == "btree"),
+                Access::Index { .. } | Access::Unplanned => s.index.as_ref().is_none_or(|(ix, _)| ix.method == "btree"),
+                _ => false,
+            };
+            let safe = plain && s.mark.is_none() && s.sample.is_none() && s.current_of.is_none()
+                && s.table.foreign.is_none() && !s.table.columns.iter().any(|c| c.virtual_gen)
+                && s.filter.as_ref().is_none_or(|f| compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact()));
+            (matches!(s.access, Access::Bitmap(..)), safe)
+        }
+        Plan::Join { kind, left, right, hash, cond, params, meta, nleft, nright } => {
+            let (bitmap, safe) = probe_batch(left, ctx);
+            if !safe || cond.is_some() {
+                return (bitmap, false);
+            }
+            // The hash build finishes before the first match. Only the
+            // probe and its key expressions run between matches.
+            if let Some((keys, _)) = hash {
+                return (bitmap, params.is_empty() && !meta.swapped && meta.method != Some(JoinMethod::Merge)
+                    && keys.iter().all(|e| matches!(e, Expr::Col(..))));
+            }
+            // A lower nested loop also evaluates its inner scan for
+            // each row. Require the same proof as for this lookup.
+            let lookup = !bitmap && params.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+                && matches!(&**right, Plan::Scan(s) if !s.table.columns.iter().any(|c| c.virtual_gen))
+                && super::lookup::Lookup::new(*kind, right, params, None, *nleft, *nright, None, true, ctx)
+                    .ok().flatten().is_some_and(|l| l.accepts_bitmap_batch());
+            (bitmap, lookup)
+        }
+        Plan::Project { input, .. } | Plan::Filter { input, .. } => (probe_batch(input, ctx).0, false),
+        _ => (false, false),
     }
 }
 
@@ -9029,13 +9055,14 @@ impl Node for NestLoopNode {
         if matches!(self.kind, JoinKind::Inner | JoinKind::Left) && self.cur.is_none() && self.unmatched_right.is_none() {
             // (Its outer rows read ahead of its inner scans: only when reading them shows in
             // nothing that the rows between would come between.)
-            let bitmap = bitmap_probe(&self.left_plan);
-            self.bitmap_outer = bitmap.is_some();
-            self.batch_safe = agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch);
-            self.whole = plan_silent(&self.left_plan) && bitmap.is_none_or(|safe| safe && self.batch_safe);
-            // Pass the guarantee through another nested loop only when
-            // this lookup's keys and filters also cannot fail.
-            let pass = self.batch_safe && self.whole && !self.bitmap_outer
+            let (bitmap, outer_safe) = probe_batch(&self.left_plan, ctx);
+            self.bitmap_outer = bitmap;
+            let consumer_safe = agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch);
+            self.batch_safe = outer_safe && consumer_safe;
+            self.whole = plan_silent(&self.left_plan) && (!bitmap || self.batch_safe);
+            // Pass only the consumer guarantee down. Each nested loop
+            // checks its own outer plan before batching its probes.
+            let pass = consumer_safe && self.whole && !bitmap
                 && matches!(&*self.left_plan, Plan::Join { hash: None, .. })
                 && super::lookup::Lookup::new(
                     self.kind, &self.right_plan, &self.params, self.cond.as_ref(),

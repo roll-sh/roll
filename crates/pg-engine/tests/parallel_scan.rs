@@ -1537,6 +1537,21 @@ fn modelled_bitmap_prefix_lookup() {
     });
 }
 
+fn prefix_error_setup(s: &mut Session) {
+    s.query(
+        "CREATE TABLE t (k int,b int,v int,PRIMARY KEY(k,b)); \
+         INSERT INTO t SELECT i%2000,i/2000,i FROM generate_series(5999,0,-1) i; \
+         CREATE TABLE probe (i int,k int,d int,pad text); \
+         INSERT INTO probe SELECT i,i%2000,i%100,CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+         FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+    ).unwrap();
+    s.query("VACUUM (ANALYZE) t, probe").unwrap();
+    s.query(
+        "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+         SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off",
+    ).unwrap();
+}
+
 /// PostgreSQL 18.6 stops the outer scan on the row whose third inner
 /// match raises the error, including through a subquery boundary.
 #[test]
@@ -1545,18 +1560,7 @@ fn prefix_error_outer_fetches() {
         let dir = tempfile::tempdir().unwrap();
         let engine = open_tenth(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-        s.query(
-            "CREATE TABLE t (k int,b int,v int,PRIMARY KEY(k,b)); \
-             INSERT INTO t SELECT i%2000,i/2000,i FROM generate_series(5999,0,-1) i; \
-             CREATE TABLE probe (i int,k int,d int,pad text); \
-             INSERT INTO probe SELECT i,i%2000,i%100,CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
-             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
-        ).unwrap();
-        s.query("VACUUM (ANALYZE) t, probe").unwrap();
-        s.query(
-            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
-             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off",
-        ).unwrap();
+        prefix_error_setup(&mut s);
         let fetched = |s: &mut Session| {
             let r = out(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname='probe'");
             r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
@@ -1586,6 +1590,51 @@ fn prefix_error_outer_fetches() {
             }
         }
         assert_eq!(got, [1700, 310, 310, 1700, 310, 310]);
+    });
+}
+
+/// A failing outer row leaves the preceding probes complete. PostgreSQL
+/// 18.6 reaches i=3010 after 33 index rows or 490 bitmap rows.
+#[test]
+fn prefix_error_inner_probes() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        prefix_error_setup(&mut s);
+        s.query(
+            "CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i; \
+             CREATE TABLE tn (k int,b int,v int); INSERT INTO tn SELECT * FROM t; CREATE INDEX tn_k ON tn(k)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) u, tn").unwrap();
+        let filter = "FROM probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25 AND \
+                      (CASE WHEN probe.i=3010 THEN 'bad' ELSE '1' END)::int=1";
+        let projected = "SELECT count(*), count(x) FROM (SELECT k, 1/(i-3010) x FROM probe \
+                         WHERE d>=10 AND d<25 OFFSET 0) p JOIN t ON t.k=p.k";
+        let joined = "SELECT count(*) FROM probe JOIN u ON u.i=probe.i AND \
+                      (CASE WHEN u.w=3010 THEN 'bad' ELSE '1' END)::int=1 JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let count = format!("SELECT count(*) {filter}");
+        let array = format!("SELECT array_length(array_agg(v),1) {filter}");
+        let ties = count.replace("JOIN t ON t.k", "JOIN tn ON tn.k");
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for (bitmap, probes) in [("off", 33), ("on", 490)] {
+                s.query(&format!("SET enable_bitmapscan={bitmap}")).unwrap();
+                for (q, code, index) in [
+                    (count.as_str(), "22P02", "t_pkey"),
+                    (&array, "22P02", "t_pkey"),
+                    (projected, "22012", "t_pkey"),
+                    (joined, "22P02", "t_pkey"),
+                    (&ties, "22P02", "tn_k"),
+                ] {
+                    let before = probe_stats(&mut s, index);
+                    assert_eq!(s.query(q).unwrap_err().code, code);
+                    let rows = probes * 3;
+                    assert_eq!(delta(before, probe_stats(&mut s, index)), [probes, rows, rows, rows],
+                        "{q}, bitmap={bitmap}, workers={workers}");
+                }
+            }
+        }
     });
 }
 
@@ -3891,11 +3940,15 @@ fn reordered_heaps_through_batches_inner() {
 
 /// `t_pkey`'s idx_scan, idx_tup_read, idx_tup_fetch, and the table's idx_tup_fetch.
 fn ios_stats(s: &mut Session) -> [i64; 4] {
+    probe_stats(s, "t_pkey")
+}
+
+fn probe_stats(s: &mut Session, index: &str) -> [i64; 4] {
     out(s, "SELECT pg_stat_force_next_flush()");
     let r = out(
         s,
-        "SELECT i.idx_scan, i.idx_tup_read, i.idx_tup_fetch, t.idx_tup_fetch FROM pg_stat_user_indexes i \
-         JOIN pg_stat_user_tables t USING (relid) WHERE i.indexrelname = 't_pkey'",
+        &format!("SELECT i.idx_scan, i.idx_tup_read, i.idx_tup_fetch, t.idx_tup_fetch FROM pg_stat_user_indexes i \
+         JOIN pg_stat_user_tables t USING (relid) WHERE i.indexrelname = '{index}'"),
     );
     let n: Vec<i64> = r[0].split("Int8(").skip(1).map(|x| x[..x.find(')').unwrap()].parse().unwrap()).collect();
     [n[0], n[1], n[2], n[3]]
