@@ -1,6 +1,6 @@
-//! Differential fuzzer: random command sequences run against a reference Redis and an in-process
+//! Differential fuzzer: random command sequences run against a reference Valkey and an in-process
 //! roll server, and every reply must be byte-identical (RESP2 and RESP3, exact error texts),
-//! apart from the nondeterminism Redis has itself (TTL drift, idle times, random picks, the
+//! apart from the nondeterminism Valkey has itself (TTL drift, idle times, random picks, the
 //! order of a hashtable's SCAN pages).
 //!
 //! Commands come from a grammar built from the reference's `COMMAND DOCS` / `COMMAND INFO`
@@ -498,25 +498,30 @@ const CONFIGS: &[(&str, &[&str])] = &[
     ("hash-max-ziplist-value", &["64", "3"]),
 ];
 
-/// Never generated from the grammar (dangerous, connection-changing, time- or server-dependent,
-/// module commands, or hash field expiration, which is someone else's job).
+/// Valkey commands roll doesn't have: path hashes and HOTKEYS.
+fn missing(name: &str) -> bool {
+    name.starts_with("ph") || name.split('|').next() == Some("hotkeys")
+}
+
+/// Never generated from the grammar (dangerous, connection-changing, or time- or
+/// server-dependent).
 fn excluded(name: &str) -> bool {
     const NAMES: &[&str] = &[
         "shutdown", "debug", "monitor", "sync", "psync", "replconf", "replicaof", "slaveof", "failover", "migrate", "wait", "waitaof", "quit", "reset",
         "hello", "auth", "dump", "save", "bgsave", "bgrewriteaof", "lastsave", "time", "info", "lolwut", "pfselftest", "restore", "restore-asking", "scan", "sscan",
         "hscan", "zscan", "eval", "eval_ro", "evalsha", "evalsha_ro", "fcall", "fcall_ro", "subscribe", "psubscribe", "ssubscribe", "unsubscribe",
-        "punsubscribe", "sunsubscribe", "trimslots", "hexpire", "hpexpire", "hexpireat", "hpexpireat", "hexpiretime", "hpexpiretime", "hpersist", "httl",
-        "hpttl", "hgetex", "hsetex", "role", "spop", "randomkey", "srandmember", "zrandmember", "hrandfield", "xidmprecord", "publish", "spublish", "multi",
+        "punsubscribe", "sunsubscribe", "hexpiretime", "hpexpiretime", "role", "spop", "randomkey", "srandmember", "zrandmember", "hrandfield", "publish", "spublish", "multi",
     ];
     let top = name.split('|').next().unwrap();
     NAMES.contains(&name)
         || name.contains('.')
         || name.starts_with('_')
+        // They list every command, the ones roll doesn't have too (`command_meta.txt` checks them).
+        || matches!(name, "command|count" | "command|docs" | "command|info" | "command|list")
         || matches!(
             top,
-            "cluster" | "module" | "acl" | "client" | "config" | "latency" | "slowlog" | "memory" | "backup" | "himport" | "hotkeys" | "script" | "function" | "pubsub"
+            "cluster" | "module" | "acl" | "client" | "config" | "latency" | "slowlog" | "memory" | "script" | "function" | "pubsub" | "commandlog"
         )
-        || name.starts_with('v') && name.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -696,9 +701,6 @@ impl<'a> Gen<'a> {
             (_, "group") => self.pool(GROUPS),
             (_, "consumer") => self.pool(CONSUMERS),
             (_, "entriesread" | "entries-added") => self.pool(&["0", "1", "2", "5", "-1", "-2", "abc", "100"]),
-            (_, "pid") => self.pool(&["p1", "p2"]),
-            (_, "iid") => self.pool(&["i1", "i2", "i3"]),
-            (_, "idmp-duration" | "idmp-maxsize") => self.pool(&["1", "100", "1000", "0", "-1", "abc", "100000", "10001"]),
             (_, "min" | "max") if lexcmd => self.pool(LEX_RANGES),
             (_, "min" | "max") => self.pool(SCORE_RANGES),
             ("double", "score") if self.lex_mode => b("0"),
@@ -719,7 +721,6 @@ impl<'a> Gen<'a> {
             (_, "category") => self.pool(&["string", "list", "keyspace", "read", "dangerous", "nosuch", "STRING"]),
             (_, "message" | "channel") => self.pool(&["ch1", "m"]),
             (_, "ifeq-value" | "ifne-value") => self.pool(VALUES),
-            (_, "ifdeq-digest" | "ifdne-digest") => self.pool(&["0", "abc", "1234567890abcdef", "e8b86bc0d2ebb53a", "0000000000000000", "ffffffffffffffff", "FFFFFFFFFFFFFFFF", "1"]),
             (_, "lowerbound" | "upperbound") => self.pool(&["0", "10", "-10", "100", "1.5", "abc", "-9223372036854775808", "9223372036854775807", "inf"]),
             ("integer", _) => self.pool(SMALL),
             ("double", _) => self.pool(DOUBLES),
@@ -838,15 +839,6 @@ impl<'a> Gen<'a> {
             for i in 0..out.len().saturating_sub(1) {
                 if (upper[i] == "EXAT" || upper[i] == "PXAT") && out[i + 1] == b"1" {
                     out[i + 1] = b("4102444800");
-                }
-            }
-        }
-        if name == "set" && upper.iter().any(|a| a == "GET") {
-            // SET … GET with a digest of the wrong length replies twice (Redis does too), which
-            // would leave the connection a reply behind.
-            for i in 0..out.len().saturating_sub(1) {
-                if upper[i] == "IFDEQ" || upper[i] == "IFDNE" {
-                    out[i + 1] = b("e8b86bc0d2ebb53a");
                 }
             }
         }
@@ -1238,7 +1230,7 @@ impl<'a> Gen<'a> {
         }
         if which == "SCAN" && self.rng.chance(0.4) {
             args.push(b("TYPE"));
-            args.push(self.pool(&["string", "list", "set", "zset", "hash", "stream", "nosuch", "STRING", "ReJSON-RL"]));
+            args.push(self.pool(&["string", "list", "set", "zset", "hash", "stream", "nosuch", "STRING"]));
         }
         if (which == "HSCAN" || which == "ZSCAN") && self.rng.chance(0.25) {
             args.push(b("NOVALUES"));
@@ -1623,6 +1615,12 @@ impl Side {
                     }
                     _ => Reply::Nil,
                 };
+                // A script's SET stores a number as text in Valkey (its arguments are shared with the
+                // script, so they aren't encoded); roll always stores the number.
+                let enc = match (&val, text(&enc).as_str()) {
+                    (Reply::Bulk(v), "int" | "embstr") if redis_engine::util::parse_i64(v).is_some() => Reply::Status("int or embstr".into()),
+                    _ => enc,
+                };
                 let ttl = match call(c, vec![b"PTTL", &k]).await {
                     Reply::Int(n) if n >= 0 => Reply::Status("ttl".into()),
                     other => other,
@@ -1926,6 +1924,7 @@ async fn fuzz_diff() {
     parse_info(&rc.cmd(&["COMMAND", "INFO"]).await, &mut arities);
     let mut specs = Vec::new();
     parse_docs(&rc.cmd(&["COMMAND", "DOCS"]).await, None, &arities, &mut specs);
+    specs.retain(|s| !missing(&s.name));
     specs.sort_by(|a, b| a.name.cmp(&b.name));
     let mut by_family: HashMap<Family, Vec<usize>> = HashMap::new();
     let mut by_name = HashMap::new();
@@ -2022,7 +2021,7 @@ async fn fuzz_diff() {
                 break;
             }
         }
-        msg.push_str(&format!("    redis: {}\n    roll:  {}\n", show(&a), show(&bb)));
+        msg.push_str(&format!("    valkey: {}\n    roll:   {}\n", show(&a), show(&bb)));
         eprintln!("{msg}");
         if reported >= max_fails {
             break;

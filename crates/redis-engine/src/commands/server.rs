@@ -808,8 +808,7 @@ pub fn memory_usage(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 /// what it holds, so the allocator's own fragmentation stays at 1 / 0 and the RSS overhead
 /// shows as the allocator-rss and total fragmentation; ratios are C floats.
 pub fn memory_stats(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let now = crate::util::now_ms();
-    let mh = super::info::mem_overhead(cx.eng, now);
+    let mh = super::info::mem_overhead(cx.eng);
     let int = |n: u64| Reply::Int(n as i64);
     let f32d = |v: f32| Reply::Double(v as f64);
     let net = if mh.used > mh.startup { mh.used - mh.startup } else { 1 };
@@ -871,8 +870,7 @@ pub fn memory_stats(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 
 /// MEMORY DOCTOR (`getMemoryDoctorReport`).
 pub fn memory_doctor(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let now = crate::util::now_ms();
-    let mh = super::info::mem_overhead(cx.eng, now);
+    let mh = super::info::mem_overhead(cx.eng);
     const MB: u64 = 1024 * 1024;
     let mut issues: Vec<&str> = Vec::new();
     let empty = mh.used < 5 * MB;

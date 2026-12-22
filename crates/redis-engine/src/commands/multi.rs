@@ -72,7 +72,7 @@ fn exec_conditions(args: &[Bytes]) -> Option<Vec<(usize, ExecCond<'_>)>> {
     Some(out)
 }
 
-fn exec_keys(args: &[Bytes]) -> Vec<usize> {
+pub(super) fn exec_keys(args: &[Bytes]) -> Vec<usize> {
     exec_conditions(args).unwrap_or_default().into_iter().map(|(key, _)| key).collect()
 }
 

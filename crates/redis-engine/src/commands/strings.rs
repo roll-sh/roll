@@ -486,7 +486,7 @@ enum IncrExpire {
 /// [EX s | PX ms | EXAT s | PXAT ms | PERSIST] [ENX]
 pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let msg = |m: &str| Error::msg(format!("ERR {m}"));
-    let (mut by, mut lb, mut ub): (Option<Incr>, Option<&Bytes>, Option<&Bytes>) = (None, None, None);
+    let (mut by, mut lb, mut ub): (Option<(bool, &Bytes)>, Option<&Bytes>, Option<&Bytes>) = (None, None, None);
     let (mut saturate, mut enx) = (false, false);
     let mut expire: Option<(&Bytes, &Bytes)> = None;
     let mut persist = false;
@@ -497,20 +497,10 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         let a = &args[j];
         let expiry_set = expire.is_some() || persist;
         if let Some(n) = next
-            && eq(a, "byint")
+            && (eq(a, "byint") || eq(a, "byfloat"))
             && by.is_none()
         {
-            by = Some(Incr::Int(parse_i64(n).ok_or_else(|| msg("Increment is not an integer or out of range"))?));
-            j += 1;
-        } else if let Some(n) = next
-            && eq(a, "byfloat")
-            && by.is_none()
-        {
-            let v = Ld::parse(n).ok_or_else(|| msg("Increment is not a valid float"))?;
-            if v.is_inf() {
-                return Err(msg("BYFLOAT increment cannot be Infinity"));
-            }
-            by = Some(Incr::Float(v));
+            by = Some((eq(a, "byfloat"), n));
             j += 1;
         } else if eq(a, "lbound") && next.is_some() && lb.is_none() {
             lb = next;
@@ -537,7 +527,17 @@ pub fn increx(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         }
         j += 1;
     }
-    let by = by.unwrap_or(Incr::Int(1));
+    let by = match by {
+        None => Incr::Int(1),
+        Some((false, n)) => Incr::Int(parse_i64(n).ok_or_else(|| msg("Increment is not an integer or out of range"))?),
+        Some((true, n)) => {
+            let v = Ld::parse(n).ok_or_else(|| msg("Increment is not a valid float"))?;
+            if v.is_inf() {
+                return Err(msg("BYFLOAT increment cannot be Infinity"));
+            }
+            Incr::Float(v)
+        }
+    };
     // Bounds take the increment's type, known only after the loop.
     enum Bounds {
         Int(i64, i64),

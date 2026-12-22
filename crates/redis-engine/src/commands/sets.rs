@@ -563,32 +563,23 @@ fn parse_numkeys(args: &[Bytes]) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
-/// Options after the keys of the `*CARD` commands: `LIMIT n` and (SUNIONCARD) `APPROX`.
-fn parse_card_opts(opts: &[Bytes], allow_approx: bool) -> Result<(u64, bool), Error> {
-    let (mut limit, mut approx) = (0u64, false);
-    let mut i = 0;
-    while i < opts.len() {
-        if eq(&opts[i], "limit") && i + 1 < opts.len() {
-            let l = int(&opts[i + 1]).map_err(|_| LIMIT_ERR)?;
-            if l < 0 {
-                return Err(LIMIT_ERR);
-            }
-            limit = l as u64;
-            i += 2;
-        } else if allow_approx && eq(&opts[i], "approx") {
-            approx = true;
-            i += 1;
-        } else {
+/// SINTERCARD's options after the keys: `LIMIT n`.
+fn parse_card_limit(opts: &[Bytes]) -> Result<u64, Error> {
+    let mut limit = 0;
+    for o in opts.chunks(2) {
+        let [name, n] = o else { return Err(SYNTAX) };
+        if !eq(name, "limit") {
             return Err(SYNTAX);
         }
+        limit = int(n).ok().and_then(|n| u64::try_from(n).ok()).ok_or(LIMIT_ERR)?;
     }
-    Ok((limit, approx))
+    Ok(limit)
 }
 
 /// SINTERCARD numkeys key [key …] [LIMIT limit]
 pub fn sintercard(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let n = parse_numkeys(args)?;
-    let (limit, _) = parse_card_opts(&args[2 + n..], false)?;
+    let limit = parse_card_limit(&args[2 + n..])?;
     sinter_generic(cx, &args[2..2 + n], None, true, limit)
 }
 
@@ -726,7 +717,7 @@ mod tests {
 
     #[test]
     fn musl_qsort_ties() {
-        // Observed on redis:8-alpine: which of several equal-size sets SINTER iterates.
+        // Observed on a musl build: which of several equal-size sets SINTER iterates.
         let order = |sizes: &[usize]| {
             let mut v: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
             musl_qsort(&mut v, |a, b| a.1.cmp(&b.1));

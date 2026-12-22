@@ -341,14 +341,8 @@ impl Conn {
                         }
                     }
                 }
-                let parsed = self.pending.len().saturating_sub(queued) as u64;
-                if parsed > 0 {
-                    self.stats.pipeline_sum.fetch_add(parsed, Ordering::Relaxed);
-                    self.stats.pipeline_cnt.fetch_add(1, Ordering::Relaxed);
-                    if let Some(db) = self.db() {
-                        db.io.events.fetch_add(1, Ordering::Relaxed);
-                        db.io.pipeline_sum.fetch_add(parsed, Ordering::Relaxed);
-                    }
+                if self.pending.len() > queued && let Some(db) = self.db() {
+                    db.io.events.fetch_add(1, Ordering::Relaxed);
                 }
                 self.publish_qbuf(inbuf, false);
                 if !self.pending.is_empty() {
@@ -426,7 +420,6 @@ impl Conn {
                             self.stats.trimmed.store(false, Ordering::Relaxed);
                         }
                         self.stats.net_in.fetch_add(n as u64, Ordering::Relaxed);
-                        self.stats.read_events.fetch_add(1, Ordering::Relaxed);
                         self.stats.last_interaction.store(redis_engine::util::now_ms() / 1000, Ordering::Relaxed);
                         if let Some(db) = &db {
                             db.io.reads.fetch_add(1, Ordering::Relaxed);

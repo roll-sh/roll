@@ -34,10 +34,8 @@ pub struct Counters {
     pub net_repl_out: u64,
     pub reads: u64,
     pub writes: u64,
-    /// Read events that parsed commands, and the commands they parsed.
+    /// Read events that parsed commands.
     pub processing_events: u64,
-    pub pipeline_sum: u64,
-    pub pipeline_cnt: u64,
     pub sync_full: u64,
     pub sync_partial_ok: u64,
     pub sync_partial_err: u64,
@@ -55,8 +53,6 @@ impl Counters {
             reads: self.reads.saturating_sub(base.reads),
             writes: self.writes.saturating_sub(base.writes),
             processing_events: self.processing_events.saturating_sub(base.processing_events),
-            pipeline_sum: self.pipeline_sum.saturating_sub(base.pipeline_sum),
-            pipeline_cnt: self.pipeline_cnt.saturating_sub(base.pipeline_cnt),
             sync_full: self.sync_full.saturating_sub(base.sync_full),
             sync_partial_ok: self.sync_partial_ok.saturating_sub(base.sync_partial_ok),
             sync_partial_err: self.sync_partial_err.saturating_sub(base.sync_partial_err),
@@ -274,7 +270,6 @@ pub struct Metrics {
     pub(crate) base: Counters,
     /// Event-loop analogue: batches of commands run under one engine lock, and their time (µs).
     pub cycles: u64,
-    pub cycles_with_clients: u64,
     pub duration_us: u64,
     pub cmd_us: u64,
     pub duration_max_us: u64,
@@ -305,7 +300,7 @@ impl Engine {
         }
         d.last_base = cycles;
         d.last_value = dur;
-        self.update_peak(now);
+        self.update_peak();
         self.migrate_sockets.expire();
     }
 
@@ -313,19 +308,15 @@ impl Engine {
     pub fn cycle_done(&mut self, cmds: u64, us: u64) {
         let m = &mut self.metrics;
         m.cycles += 1;
-        if cmds > 0 {
-            m.cycles_with_clients += 1;
-        }
         m.duration_us += us;
         m.duration_max_us = m.duration_max_us.max(us);
         m.cmds_per_cycle_max = m.cmds_per_cycle_max.max(cmds);
     }
 
-    fn update_peak(&mut self, now: i64) {
+    fn update_peak(&mut self) {
         let used = self.used_memory();
         if used > self.peak_memory {
             self.peak_memory = used;
-            self.peak_time = now / 1000;
         }
     }
 
@@ -472,8 +463,8 @@ impl MemOverhead {
     }
 }
 
-pub fn mem_overhead(eng: &mut Engine, now: i64) -> MemOverhead {
-    eng.update_peak(now);
+pub fn mem_overhead(eng: &mut Engine) -> MemOverhead {
+    eng.update_peak();
     let used = eng.used_memory() as u64;
     let sc = &eng.scripting;
     let (vm_eval, vm_functions) = (sc.memory() as u64, sc.functions_memory() as u64);
@@ -619,7 +610,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
 
     if want.has("memory") {
         begin(&mut s, "# Memory");
-        let mh = mem_overhead(eng, now);
+        let mh = mem_overhead(eng);
         let MemOverhead { used, rss, peak, startup, overhead, dataset, clients_mem, vm_eval, vm_functions, scripts_eval, functions, .. } = mh;
         let sc = &eng.scripting;
         let net = used.saturating_sub(startup);

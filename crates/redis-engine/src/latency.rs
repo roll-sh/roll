@@ -37,12 +37,10 @@ impl Series {
     }
 }
 
-/// `server.latency_events`: the series, and the dict holding them (its order is LATENCY
-/// LATEST's and DOCTOR's).
+/// `server.latency_events`: the series, in the order the events first happened.
 #[derive(Clone, Debug, Default)]
 pub struct Monitor {
     events: Vec<(String, Box<Series>)>,
-    dict: crate::sdict::ServerDict,
 }
 
 /// What `createLatencyReport` reads from the rest of the server.
@@ -69,15 +67,8 @@ pub fn anon_huge_pages_bytes() -> u64 {
 }
 
 impl Monitor {
-    /// `dictFetchValue` (a rehash step).
-    fn get(&mut self, event: &str) -> Option<&Series> {
-        self.dict.find(event.as_bytes())?;
+    fn get(&self, event: &str) -> Option<&Series> {
         self.events.iter().find(|(e, _)| e == event).map(|(_, s)| &**s)
-    }
-
-    /// The events in the dict's iteration order.
-    fn ordered(&self) -> impl Iterator<Item = &(String, Box<Series>)> {
-        self.dict.iter().filter_map(|k| self.events.iter().find(|(e, _)| e.as_bytes() == k))
     }
 
     /// `latencyAddSampleIfNeeded`: record `ms` for `event` when the monitor is on and the
@@ -92,11 +83,9 @@ impl Monitor {
     pub fn add(&mut self, event: &str, ms: u64, now_secs: i64) {
         let latency = ms.min(u32::MAX as u64) as u32;
         let now = now_secs as i32;
-        let found = self.dict.find(event.as_bytes()).is_some();
-        let ts = match self.events.iter().position(|(e, _)| e == event).filter(|_| found) {
+        let ts = match self.events.iter().position(|(e, _)| e == event) {
             Some(i) => &mut self.events[i].1,
             None => {
-                self.dict.add(event.as_bytes());
                 self.events.push((event.to_string(), Box::default()));
                 &mut self.events.last_mut().unwrap().1
             }
@@ -119,13 +108,14 @@ impl Monitor {
     /// `latencyResetEvent`: drop one event (case-insensitively) or all; how many were dropped.
     pub fn reset(&mut self, event: Option<&[u8]>) -> usize {
         let pick = |name: &[u8]| event.is_none_or(|e| name.eq_ignore_ascii_case(e));
+        let before = self.events.len();
         self.events.retain(|(name, _)| !pick(name.as_bytes()));
-        self.dict.delete_while_iterating(pick)
+        before - self.events.len()
     }
 
     /// LATENCY LATEST: `(event, last time, last latency, all-time max)` per event.
     pub fn latest(&self) -> Vec<(&str, i64, u64, u64)> {
-        self.ordered()
+        self.events.iter()
             .map(|(e, ts)| {
                 let last = ts.samples[(ts.idx + TS_LEN - 1) % TS_LEN];
                 (e.as_str(), last.time as i64, last.latency as u64, ts.max as u64)
@@ -218,7 +208,7 @@ impl Monitor {
         let mut a = Advice::default();
         let mut advices = 0;
         let mut report = String::new();
-        for (num, (event, ts)) in self.ordered().enumerate() {
+        for (num, (event, ts)) in self.events.iter().enumerate() {
             if num == 0 {
                 report.push_str("Latency spikes are observed in this Valkey instance.\n\n");
             }

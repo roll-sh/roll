@@ -734,7 +734,7 @@ fn walk_in(
 fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>, mut kind: RangeType, mut dir: Dir) -> CmdResult {
     let key = &args[start];
     let (mut minidx, mut maxidx) = (start + 1, start + 2);
-    let mut withscores = false;
+    let (mut withscores, mut xx) = (false, false);
     let (mut offset, mut limit) = (0i64, -1i64);
     let mut j = start + 3;
     while j < args.len() {
@@ -742,6 +742,8 @@ fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>
         let left = args.len() - j - 1;
         if dst.is_none() && eq(a, "withscores") {
             withscores = true;
+        } else if dst.is_none() && eq(a, "xx") {
+            xx = true;
         } else if eq(a, "limit") && left >= 2 {
             offset = int(&args[j + 1])?;
             limit = int(&args[j + 2])?;
@@ -781,7 +783,10 @@ fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>
     let resp3 = cx.resp() >= 3;
     match dst {
         None => {
-            let Some(z) = cx.get_zset(key)? else { return Ok(Reply::Array(vec![])) };
+            let Some(z) = cx.get_zset(key)? else {
+                // XX tells a missing key from an empty range.
+                return Ok(if xx { Reply::NilArray } else { Reply::Array(vec![]) });
+            };
             let mut out = Vec::new();
             walk(z, &spec, rev, offset, limit, &mut |m, s| push_scored(&mut out, resp3, withscores, m, s));
             Ok(Reply::Array(out))

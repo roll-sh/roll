@@ -27,7 +27,6 @@ pub mod pack;
 pub mod pairmap;
 pub mod ptrdict;
 pub mod rdb;
-pub mod sdict;
 #[cfg(test)]
 mod speed;
 pub mod types;

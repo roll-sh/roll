@@ -22,7 +22,6 @@ use std::ffi::c_int;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
-use crate::sdict::ServerDict;
 use vm::{FnDef, Flavor, Vm};
 
 pub static COMMANDS: &[Command] = &[
@@ -166,19 +165,8 @@ pub struct Library {
     pub name: String,
     /// The whole code, shebang included.
     pub code: Bytes,
+    /// In the order they registered.
     functions: Vec<FnDef>,
-    /// The library's functions dict (registration order, case-sensitive): FUNCTION LIST's order
-    /// and the order they are linked and unlinked in.
-    fdict: ServerDict,
-}
-
-/// The functions of all libraries by name, case-insensitively (`functionDictType`).
-pub struct FnDict(ServerDict);
-
-impl Default for FnDict {
-    fn default() -> Self {
-        FnDict(ServerDict::new(true))
-    }
 }
 
 /// Only EVAL scripts count towards this; the oldest are dropped first.
@@ -194,10 +182,8 @@ pub struct Scripting {
     next_stamp: u64,
     scripts_mem: usize,
     fn_vm: Option<Vm>,
+    /// In the order they were loaded.
     libs: Vec<Library>,
-    /// The libraries dict (case-sensitive): FUNCTION LIST's, DUMP's and the snapshot's order.
-    lib_dict: ServerDict,
-    fn_dict: FnDict,
     /// Lowercase function name -> (library, function) index.
     fn_index: HashMap<String, (usize, usize)>,
     pub(crate) running: Option<Running>,
@@ -276,7 +262,7 @@ impl Scripting {
 
     /// The commands that recreate every library (FUNCTION LOAD each), for snapshots.
     pub fn library_codes(&self) -> Vec<Bytes> {
-        self.ordered_libs().into_iter().map(|l| l.code.clone()).collect()
+        self.libs.iter().map(|l| l.code.clone()).collect()
     }
 
     fn eval_vm(&mut self) -> &mut Vm {
@@ -299,32 +285,22 @@ impl Scripting {
     pub fn flush_functions(&mut self) {
         self.fn_vm = None;
         self.libs.clear();
-        self.lib_dict = ServerDict::default();
-        self.fn_dict = FnDict::default();
         self.reindex();
     }
 
-    /// The libraries in the libraries dict's order.
-    fn ordered_libs(&self) -> Vec<&Library> {
-        self.lib_dict.iter().filter_map(|k| self.libs.iter().find(|l| l.name.as_bytes() == k)).collect()
+    fn library(&self, name: &[u8]) -> Option<usize> {
+        self.libs.iter().position(|l| l.name.as_bytes() == name)
     }
 
-    /// `libraryLink`: its functions into the functions dict, then the library.
-    fn link(&mut self, name: &str) {
-        let Some(lib) = self.libs.iter().find(|l| l.name == name) else { return };
-        for f in lib.fdict.keys() {
-            self.fn_dict.0.add(&f);
-        }
-        self.lib_dict.add(name.as_bytes());
+    /// A function of `lib` that a library outside `replaced` already has.
+    fn taken<'a>(&self, lib: &'a Library, replaced: &[String]) -> Option<&'a str> {
+        let taken = |f: &&FnDef| self.fn_index.get(&f.name.to_ascii_lowercase()).is_some_and(|&(li, _)| !replaced.contains(&self.libs[li].name));
+        lib.functions.iter().find(taken).map(|f| &f.name[..])
     }
 
-    /// `libraryUnlink`.
-    fn unlink(&mut self, name: &str) {
-        let Some(lib) = self.libs.iter().find(|l| l.name == name) else { return };
-        for f in lib.fdict.keys() {
-            self.fn_dict.0.delete(&f, false);
-        }
-        self.lib_dict.delete(name.as_bytes(), false);
+    fn remove_library(&mut self, i: usize) {
+        let lib = self.libs.remove(i);
+        self.release(&lib);
     }
 
     fn reindex(&mut self) {
@@ -411,53 +387,37 @@ impl Scripting {
         if !engine.eq_ignore_ascii_case("lua") {
             return Err(format!("Engine '{engine}' not found"));
         }
-        let old = self.lib_dict.find(name.as_bytes()).is_some();
-        if old && !replace {
+        let old = self.library(name.as_bytes());
+        if old.is_some() && !replace {
             return Err(format!("Library '{name}' already exists"));
         }
-        if old {
-            self.unlink(&name);
+        let lib = self.compile_library(&name, code, body, timeout_ms)?;
+        if let Some(f) = self.taken(&lib, std::slice::from_ref(&name)) {
+            let e = format!("Function {f} already exists");
+            self.release(&lib);
+            return Err(e);
         }
-        let failed = |s: &mut Self, e: String| {
-            if old {
-                s.link(&name);
-            }
-            Err(e)
-        };
-        let lib = match self.compile_library(&name, code, body, timeout_ms) {
-            Ok(lib) => lib,
-            Err(e) => return failed(self, e),
-        };
-        // Verify no duplicate functions, in the new library's own order.
-        for f in lib.fdict.keys() {
-            if self.fn_dict.0.find(&f).is_some() {
-                self.release(&lib);
-                return failed(self, format!("Function {} already exists", String::from_utf8_lossy(&f)));
-            }
-        }
-        if let Some(i) = self.libs.iter().position(|l| l.name == name) {
-            let prev = self.libs.remove(i);
-            self.release(&prev);
+        if let Some(i) = old {
+            self.remove_library(i);
         }
         self.libs.push(lib);
-        self.link(&name);
         self.reindex();
         Ok(name)
     }
 
-    /// Run the library's code so it registers its functions (into its own functions dict).
+    /// Run the library's code so it registers its functions.
     fn compile_library(&mut self, name: &str, code: &Bytes, body: &[u8], timeout_ms: u64) -> Result<Library, String> {
         let vm = self.fn_vm();
         let functions = unsafe { run_library(vm, body, timeout_ms)? };
-        let mut lib = Library { name: name.to_string(), code: code.clone(), functions, fdict: ServerDict::default() };
+        let lib = Library { name: name.to_string(), code: code.clone(), functions };
         let mut bad = lib.functions.is_empty().then_some("No functions registered");
+        let mut seen = std::collections::HashSet::new();
         for f in &lib.functions {
             if !valid_name(f.name.as_bytes()) {
                 bad = Some("Function names can only contain letters, numbers, or underscores(_) and must be at least one character long");
-            } else if lib.fdict.find(f.name.as_bytes()).is_some() {
+            } else if !seen.insert(&f.name) {
                 bad = Some("Function already exists in the library");
             } else {
-                lib.fdict.add(f.name.as_bytes());
                 continue;
             }
             break;
@@ -478,8 +438,6 @@ impl Scripting {
         }
     }
 
-    /// FUNCTION RESTORE (and snapshot load): add these libraries, all or none. Errors are the
-    /// message without its code.
     /// The EVAL scripts, by SHA1 (DEBUG SCRIPT LIST).
     pub fn eval_scripts(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.scripts.iter().map(|(sha, s)| (sha.as_str(), &s.body[..]))
@@ -490,82 +448,44 @@ impl Scripting {
         self.scripts.get(sha).map(|s| &s.body[..])
     }
 
+    /// FUNCTION RESTORE (and snapshot load): add these libraries, all or none. Errors are the
+    /// message without its code.
     pub fn restore_libraries(&mut self, codes: &[Vec<u8>], policy: RestorePolicy) -> Result<(), String> {
         // Compiled into a context of their own first, so a bad payload changes nothing.
         let mut staged = Scripting::default();
         for code in codes {
             staged.load_library(&Bytes::copy_from_slice(code), false, 0)?;
         }
-        let order: Vec<String> = staged.ordered_libs().iter().map(|l| l.name.clone()).collect();
         if policy == RestorePolicy::Flush {
-            // `functionsLibCtxSwapWithCurrent`: the new context, dicts and all.
+            // `functionsLibCtxSwapWithCurrent`.
             self.flush_functions();
-            self.adopt(&staged, &order);
-            self.lib_dict = staged.lib_dict.clone();
-            self.fn_dict = FnDict(staged.fn_dict.0.clone());
-            self.reindex();
-            return Ok(());
         }
         // `libraryJoin`.
-        let mut replaced = Vec::new();
-        let revert = |s: &mut Self, replaced: &[String]| {
-            for name in replaced {
-                s.link(name);
-            }
-        };
-        for name in &order {
-            if self.lib_dict.find(name.as_bytes()).is_some() {
-                if policy == RestorePolicy::Append {
-                    revert(self, &replaced);
-                    return Err(format!("Library {name} already exists"));
-                }
-                self.unlink(name);
-                replaced.push(name.clone());
-            }
+        let replaced: Vec<String> = staged.libs.iter().map(|l| l.name.clone()).filter(|n| self.library(n.as_bytes()).is_some()).collect();
+        if policy == RestorePolicy::Append && let Some(name) = replaced.first() {
+            return Err(format!("Library {name} already exists"));
         }
-        for f in staged.fn_dict.0.keys() {
-            if self.fn_dict.0.find(&f).is_some() {
-                revert(self, &replaced);
-                return Err(format!("Function {} already exists", String::from_utf8_lossy(&f)));
-            }
+        if let Some(f) = staged.libs.iter().find_map(|l| self.taken(l, &replaced)) {
+            return Err(format!("Function {f} already exists"));
         }
         for name in &replaced {
-            if let Some(i) = self.libs.iter().position(|l| &l.name == name) {
-                let prev = self.libs.remove(i);
-                self.release(&prev);
+            if let Some(i) = self.library(name.as_bytes()) {
+                self.remove_library(i);
             }
         }
-        self.adopt(&staged, &order);
-        for name in &order {
-            self.link(name);
+        for src in &staged.libs {
+            let Ok((_, _, body)) = library_metadata(&src.code) else { continue };
+            if let Ok(lib) = self.compile_library(&src.name, &src.code, body, 0) {
+                self.libs.push(lib);
+            }
         }
         self.reindex();
         Ok(())
     }
 
-    /// The staged libraries compiled into this context (no dict changes), keeping their
-    /// functions dicts.
-    fn adopt(&mut self, staged: &Scripting, order: &[String]) {
-        for name in order {
-            let Some(src) = staged.libs.iter().find(|l| &l.name == name) else { continue };
-            let Ok((_, _, body)) = library_metadata(&src.code) else { continue };
-            if let Ok(mut lib) = self.compile_library(name, &src.code, body, 0) {
-                lib.fdict = src.fdict.clone();
-                self.libs.push(lib);
-            }
-        }
-    }
-
     pub fn delete_library(&mut self, name: &[u8]) -> bool {
-        if self.lib_dict.find(name).is_none() {
-            return false;
-        }
-        let name = String::from_utf8_lossy(name).into_owned();
-        self.unlink(&name);
-        if let Some(i) = self.libs.iter().position(|l| l.name == name) {
-            let lib = self.libs.remove(i);
-            self.release(&lib);
-        }
+        let Some(i) = self.library(name) else { return false };
+        self.remove_library(i);
         self.reindex();
         true
     }
@@ -760,7 +680,6 @@ fn script_client(caller: &Client) -> Client {
     c.addr = "lua".into();
     // The script's client has no output buffer limit (it is not a connection).
     c.reply_budget = u64::MAX;
-    // HIMPORT fieldsets are scoped to one script run.
     c
 }
 
@@ -1124,7 +1043,6 @@ fn fcall_ro(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 fn fcall_generic(cx: &mut Cx, args: &[Bytes], ro: bool) -> CmdResult {
     feed_monitor(cx, args);
-    cx.eng.scripting.fn_dict.0.find(&args[1]);
     let s = &cx.eng.scripting;
     let Some(&(li, fi)) = s.fn_index.get(&String::from_utf8_lossy(&args[1]).to_ascii_lowercase()) else {
         return Err(Error::new("ERR Function not found"));
@@ -1231,7 +1149,7 @@ fn function_flush(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 fn function_dump(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    Ok(Reply::Bulk(crate::rdb::dump_functions(cx.eng.scripting.ordered_libs().into_iter().map(|l| &l.code[..])).into()))
+    Ok(Reply::Bulk(crate::rdb::dump_functions(cx.eng.scripting.libs.iter().map(|l| &l.code[..])).into()))
 }
 
 fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
@@ -1296,15 +1214,13 @@ fn function_list(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         i += 1;
     }
     let mut out = Vec::new();
-    for lib in cx.eng.scripting.ordered_libs() {
+    for lib in &cx.eng.scripting.libs {
         if pattern.is_some_and(|p| !crate::util::glob_match(p, lib.name.as_bytes(), true)) {
             continue;
         }
         let functions = lib
-            .fdict
-            .keys()
+            .functions
             .iter()
-            .filter_map(|k| lib.functions.iter().find(|f| f.name.as_bytes() == &k[..]))
             .map(|f| {
                 Reply::Map(vec![
                     (Reply::bulk("name"), Reply::bulk(&f.name)),

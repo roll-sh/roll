@@ -13,7 +13,6 @@ foldhash.workspace = true
 itoa.workspace = true
 parking_lot.workspace = true
 redis-proto.workspace = true
-xxhash-rust.workspace = true
 libm.workspace = true
 libc.workspace = true
 rustc_apfloat.workspace = true

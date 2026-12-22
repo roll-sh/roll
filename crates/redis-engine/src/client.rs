@@ -69,10 +69,6 @@ pub struct ConnStats {
     pub rbp_reset_ms: AtomicI64,
     /// Commands processed (CLIENT LIST `tot-cmds`).
     pub cmds: AtomicU64,
-    pub read_events: AtomicU64,
-    /// Commands parsed per read event, summed, and the number of read events with commands.
-    pub pipeline_sum: AtomicU64,
-    pub pipeline_cnt: AtomicU64,
     /// Unix seconds of the last command or read.
     pub last_interaction: AtomicI64,
     /// Unix ms of the last command (INFO `active_clients`).

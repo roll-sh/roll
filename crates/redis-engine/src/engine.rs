@@ -76,8 +76,6 @@ pub struct Stats {
     pub failed_calls: u64,
     pub unexpected_error_replies: u64,
     pub total_blocking_keys: u64,
-    /// Keys deleted by the active-expiry cycle (also counted in `expired_keys`).
-    pub expired_keys_active: u64,
     /// Hash fields expired.
     pub expired_fields: u64,
     /// Microseconds spent in active expiry.
@@ -281,10 +279,8 @@ pub struct Engine {
     /// The `configs` dict's order and rehashing (CONFIG GET).
     /// The last command a script called was refused before running (`scriptCall`'s errors).
     pub(crate) last_rejected: bool,
-    /// INFO memory: the peak of `used_memory` and when it was reached (Unix s), and the usage
-    /// right after startup.
+    /// INFO memory: the peak of `used_memory`, and the usage right after startup.
     pub peak_memory: usize,
-    pub peak_time: i64,
     pub startup_memory: usize,
     /// INFO `instantaneous_*` samples.
     pub metrics: crate::commands::info::Metrics,
@@ -392,7 +388,6 @@ impl Engine {
             ldb_child: false,
             last_rejected: false,
             peak_memory: 0,
-            peak_time: now / 1000,
             startup_memory: 0,
             metrics: Default::default(),
             prev_errors: 0,
@@ -1663,7 +1658,6 @@ impl Engine {
                 for k in expired {
                     self.delete_expired(db, &k);
                 }
-                self.stats.expired_keys_active += n as u64;
                 total += n;
                 if start.elapsed().as_micros() as u64 > budget_us {
                     self.stats.expired_time_cap_reached += 1;

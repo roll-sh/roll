@@ -239,6 +239,7 @@ fn proc_name(full: &str) -> Option<&'static str> {
         "zdiffstore" | "zinterstore" | "zunionstore" => "zunionstore",
         "xread" | "xreadgroup" => "xread",
         "set" => "set",
+        "exec" => "exec",
         _ => return None,
     })
 }
@@ -270,7 +271,7 @@ fn atoi(a: &[u8]) -> i64 {
     for &c in digits.iter().take_while(|c| c.is_ascii_digit()) {
         v = v.wrapping_mul(10).wrapping_add((c - b'0') as i64);
     }
-    let v = if neg { -v } else { v };
+    let v = if neg { v.wrapping_neg() } else { v };
     v as i32 as i64
 }
 
@@ -287,6 +288,7 @@ fn by_proc(name: &str, args: &[Bytes]) -> Vec<(usize, u16)> {
         "card" | "zunion" => generic(0, 1, 2, 1, args),
         "zunionstore" => generic(1, 2, 3, 1, args),
         "sort_ro" => vec![(1, RO | ACCESS)],
+        "exec" => super::multi::exec_keys(args).into_iter().map(|k| (k, RO | ACCESS)).collect(),
         "sort" => {
             let mut out = vec![(1, RO | ACCESS)];
             let mut store = None;
