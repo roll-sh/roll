@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn lengths_are_what_encode_writes() {
         let mut all = vec![Reply::Ok, Reply::Nil, Reply::NilArray, Reply::Bool(true), Reply::BigNum("-12345678901234567890".into()), Reply::Verbatim("txt", "x".repeat(97).into())];
-        all.extend([Reply::status("a\r\nb"), Reply::error("ERR no"), Reply::Raw(Bytes::from_static(b"+x\r\n")), Reply::bulk(b""), Reply::bulk(&[b'x'; 100])]);
+        all.extend([Reply::status("a\r\nb"), Reply::error("ERR no"), Reply::Raw(Bytes::from_static(b"+x\r\n")), Reply::bulk(b""), Reply::bulk([b'x'; 100])]);
         all.extend([0, 9, 10, -1, -10, i64::MAX, i64::MIN].map(Reply::Int));
         all.extend([0.0, -0.0, 0.1, 1e21, -1.7976931348623157e308, 5e-324, 123456789012345680.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN].map(Reply::Double));
         all.push(Reply::Map(all.iter().map(|r| (r.clone(), r.clone())).collect()));
