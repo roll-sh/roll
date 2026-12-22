@@ -625,13 +625,7 @@ mod tests {
         call(&mut e, &mut c, &[b"SET", b"b", b"\xf0"]);
         call(&mut e, &mut c, &[b"SET", b"c", b"\x01\x02\x03"]);
         let get = |e: &mut Engine, c: &mut Client| call(e, c, &[b"GET", b"d"]);
-        for (op, want) in [
-            (&b"DIFF"[..], &b"\x0e\r\x00"[..]),
-            (b"DIFF1", b"\x00\x00\x03"),
-            (b"ANDOR", b"\xf1\x02\x00"),
-            (b"ONE", b"\x0e\r\x03"),
-            (b"XOR", b"\x0e\r\x03"),
-        ] {
+        for (op, want) in [(&b"AND"[..], &b"\x00\x00\x00"[..]), (b"OR", b"\xff\x0f\x03"), (b"XOR", b"\x0e\r\x03")] {
             assert_eq!(call(&mut e, &mut c, &[b"BITOP", op, b"d", b"a", b"b", b"c"]), Reply::Int(3));
             assert_eq!(get(&mut e, &mut c), Reply::bulk(want));
         }

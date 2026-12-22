@@ -1298,7 +1298,7 @@ mod tests {
     #[test]
     fn rax_count_shapes() {
         let mut s = Stream::new();
-        let mut nodes = |s: &mut Stream, ms: u64, seq: u64| {
+        let nodes = |s: &mut Stream, ms: u64, seq: u64| {
             s.entries.append(id(ms, seq), &["f", "v"], 4096, 1);
             s.entries.rax_nodes()
         };
