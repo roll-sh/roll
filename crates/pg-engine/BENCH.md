@@ -3495,6 +3495,53 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| TPS | 42,845 | 38,563 | 38,984 | 38,626 | 38,508 | +0.70% |
+| User instructions/op | 72,786 | 68,271 | 68,016 | 68,077 | 68,337 | −0.38% |
+| User cycles/op | 143,400 | 164,370 | 162,537 | 162,295 | 165,735 | −1.60% |
+| CPU µs/op | 68.81 | 78.47 | 77.07 | 78.22 | 77.96 | −0.73% |
+| Peak anon + shmem MiB | 135.95 | 110.8 | 108.1 | 108.3 | 109.2 | −1.64% |
+| Written bytes/op | 8,424 | 4,489 | 4,521 | 4,484 | 4,539 | −0.25% |
+| LLC load misses/op | | 58.85 | 48.89 | 48.03 | 53.23 | −13.52% |
+| Cache misses/op | | 128.25 | 108.34 | 107.95 | 125.34 | −14.71% |
+| Context switches/op | | 3.562 | 3.501 | 3.540 | 3.491 | −0.18% |
+| CPU migrations/op | | 0.951 | 0.948 | 0.991 | 0.988 | −0.01% |
+| p99 µs | | 417 | 403 | 414 | 414 | −1.68% |
+
+| Conditions | Reading |
+|---|---|
+| Lane A | `55ec956250` and `2111456cf0`, 0.08 and 0.05 foreign cores. PostgreSQL 18.6 Alpine means from the earlier pair against `1b80233e9c`, 0.07 and 0.10 foreign cores. |
+| Work | Fresh 100k account load, then five seconds of prepared autocommit inserts into events with an identity primary key and account index. Eight clients, no preceding TPC-B. Client TPS excludes CHECKPOINT. Server cgroup counters include it. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, fsync and synchronous_commit on. PostgreSQL max_connections 300, max_wal_size 8 GiB, maintenance_work_mem 256 MiB. |
+| Validation | Zero client errors. Row count, distinct IDs and non-null timestamps matched each run's completed operations. |
+
+| Separate cycle profiles, DWARF stacks, period 4,000,003 | PostgreSQL 18.6 | Plain dist `1b80233e9c` |
+|---|---:|---:|
+| Lane A foreign cores | 0.15 | 0.15 |
+| User cycle samples | 7,345 | 7,898 |
+| LLC load misses/op | 33.96 | 96.78 |
+| Cache misses/op | 103.75 | 221.47 |
+| Context switches/op | 2.96 | 3.61 |
+| CPU migrations/op | 0.79 | 0.94 |
+| Insert including indexes, ExecInsert / InsertNode::next | 26.59% | 38.25% |
+| CommitTransaction / TxnState::commit_in | 15.70% | 21.23% |
+
+| Second cycle profile, same method | Base `55ec956250` | Candidate `2111456cf0` |
+|---|---:|---:|
+| Lane A foreign cores | 0.11 | 0.11 |
+| Samples | 7,980 | 7,943 |
+| User cycles/op | 167,839 | 164,822 |
+| LLC load misses/op | 58.83 | 50.23 |
+| Cache misses/op | 134.18 | 116.00 |
+| Btree::insert including insert_pos | 7.06% | 6.94% |
+| insert_pos | 2.07% | 0.86% |
+| index_entries_checked | 11.24% | 10.76% |
+| commit_grouped including Memtable::insert | 14.45% | 14.45% |
+| Memtable::insert | 8.18% | 8.38% |
+
 ## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
