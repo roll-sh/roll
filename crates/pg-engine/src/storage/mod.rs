@@ -951,6 +951,8 @@ impl View {
 
 struct CommitState {
     wal: WalWriter,
+    /// Commit timestamp that should wake a gathering fsync leader, or zero.
+    gather_until: u64,
 }
 
 pub struct Store {
@@ -967,6 +969,7 @@ pub struct Store {
     durable: Padded<AtomicU64>,
     /// Held by the commit fsyncing the WAL for every commit appended so far.
     sync_lock: Padded<Mutex<()>>,
+    group_ready: parking_lot::Condvar,
     /// Commits waiting for another's fsync sleep here (`wait_durable`), woken when
     /// `durable` advances (`made_durable`): they used to queue on `sync_lock`, spinning.
     durable_wait: Padded<(Mutex<()>, parking_lot::Condvar)>,
@@ -1282,7 +1285,7 @@ impl Store {
             dir: dir.to_path_buf(),
             opts,
             view: crate::published::Published::new(Arc::new(View { mem, imm, l0, l1, rdels: Arc::default() })),
-            commit: Padded(Mutex::new(CommitState { wal })),
+            commit: Padded(Mutex::new(CommitState { wal, gather_until: 0 })),
             manifest: Mutex::new(Manifest {
                 format,
                 next_id,
@@ -1293,6 +1296,7 @@ impl Store {
             assigned: Padded(AtomicU64::new(last_ts)),
             durable: Padded(AtomicU64::new(last_ts)),
             sync_lock: Padded(Mutex::new(())),
+            group_ready: parking_lot::Condvar::new(),
             durable_wait: Padded((Mutex::new(()), parking_lot::Condvar::new())),
             next_id: AtomicU64::new(next_id),
             snapshots: Padded(Mutex::new(BTreeMap::new())),
@@ -2119,6 +2123,32 @@ impl Store {
         false
     }
 
+    /// Small groups repeatedly write the same partial WAL page. When synchronous commits
+    /// already overlap and there are enough active sessions for two groups, give the next
+    /// few appends a chance to share this write. Pins are only a hint (readers count too),
+    /// so bound both the scan and the wait. Only the fsync leader can set the target.
+    fn gather_for_sync(&self, c: &mut parking_lot::MutexGuard<'_, CommitState>, limit: std::time::Duration) {
+        const GROUP: u64 = 8;
+        const ACTIVE: usize = 2 * GROUP as usize;
+        let durable = self.durable.load(Ordering::Acquire);
+        let assigned = self.assigned.load(Ordering::Acquire);
+        if !(2..GROUP).contains(&assigned.saturating_sub(durable))
+            || self.sync_assigned.load(Ordering::Acquire) != assigned
+            || c.wal.pending_bytes() >= 4096
+            || !self.slots.try_lock().is_some_and(|slots| {
+                slots.len() >= ACTIVE && slots.iter().take(4 * ACTIVE)
+                    .filter(|s| s.min.load(Ordering::Relaxed) != u64::MAX).nth(ACTIVE - 1).is_some()
+            })
+        {
+            return;
+        }
+        // Release the commit mutex for the appends. A timeout or a concurrent rotation
+        // is fine. The leader takes the actual file and coverage under the mutex afterwards.
+        c.gather_until = durable.saturating_add(GROUP);
+        self.group_ready.wait_for(c, limit);
+        c.gather_until = 0;
+    }
+
     /// Wait until commit `ts` is fsynced (and so visible), fsyncing the WAL for every commit
     /// appended so far when no other commit is doing it.
     fn wait_durable(&self, ts: u64) -> Result<()> {
@@ -2140,6 +2170,7 @@ impl Store {
             // the commits appending them are: the file's writes go in commit order.)
             let written = {
                 let mut c = self.commit.lock();
+                self.gather_for_sync(&mut c, std::time::Duration::from_micros(120));
                 c.wal.flush().map(|_| (c.wal.handle(), self.assigned.load(Ordering::Acquire)))
             };
             let (file, upto) = match written {
@@ -2275,6 +2306,9 @@ impl Store {
                 }
             }
             appended(ts);
+            if ts == c.gather_until {
+                self.group_ready.notify_one();
+            }
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
         }
         self.wait_durable(ts)?;
@@ -7593,6 +7627,49 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} values never freed: {:?}", LIVE.load(Ordering::SeqCst), ALIVE.lock().unwrap().keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn grouped_appends_wait_for_the_leaders_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let s = &store;
+        let _pins: Vec<_> = (0..16).map(|_| s.pin_visible_in(&s.pin_slot())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let leader = s.sync_lock.lock();
+            let start = s.visible_ts();
+            let writer = |i: u8| {
+                let ts = s.commit_grouped(
+                    vec![(vec![b'a' + i], Some(Bytes::from_static(b"v")))],
+                    |_, _| Ok(()), |_| tx.send(()).unwrap(), |_| {},
+                ).unwrap();
+                assert!(s.durable.load(Ordering::Acquire) >= ts);
+            };
+            for i in 0..2 {
+                scope.spawn(move || writer(i));
+            }
+            let limit = std::time::Duration::from_secs(5);
+            for _ in 0..2 {
+                rx.recv_timeout(limit).unwrap();
+            }
+            // Only the gathering wait can let the rest in before these checks.
+            let mut c = s.commit.lock();
+            for i in 2..8 {
+                scope.spawn(move || writer(i));
+            }
+            s.gather_for_sync(&mut c, limit);
+            assert_eq!(s.assigned.load(Ordering::Acquire), start + 8);
+            assert_eq!(c.gather_until, 0);
+            assert_eq!(s.durable.load(Ordering::Acquire), start);
+            assert_eq!(s.visible_ts(), start);
+            drop(c);
+            drop(leader);
+            s.wake_durable();
+        });
+        drop(store);
+        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        assert_eq!(scan_all(&reopened, reopened.visible_ts()).len(), 8);
     }
 
     /// An asynchronous commit is visible as soon as it returns, and the WAL writer makes it
