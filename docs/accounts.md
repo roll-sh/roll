@@ -431,7 +431,7 @@ With `beta` on, someone new signs in to ask for a place, and an admin lets them 
    24 hours, however many ask.
 
 A row goes when its address gets an account by any way in, when an admin removes it, or a year
-after it was made (cleared as new names come). Turning the beta off keeps the list, but nobody
+after it was made (`prune_beta`, which rolld runs now and then). Turning the beta off keeps the list, but nobody
 new gets on it and nobody let in can join until it's on again.
 
 ### GitHub and Google
@@ -1242,6 +1242,9 @@ account has yet, is the operator's log only.
   (`<web>/brand/mail-crew.png`), since mail programs draw neither SVG nor a canvas; one that holds
   images back shows "roll" there. The picture is
   `apps/dashboard/scripts/marketing-shots/mail-banner.tsx`; `mail-banner.mjs` beside it makes the PNG.
+- Every mail ends with the company's details (`COMPANY` in `src/mail.rs`), which UK law asks for on
+  a company's letters and mails; the HTML ones link the terms and the privacy policy beside them.
+  The dashboard's copy is `apps/dashboard/src/lib/company.ts`: change both together.
 - `ROLL_ACCOUNTS_MAIL_FROM` (e.g. `roll <noreply@roll.sh>`) turns on mail through SES v2
   (`ses:SendEmail`; the SDK's default credentials and `AWS_REGION`).
 - `ROLL_ACCOUNTS_OUTBOX=<dir>` writes each mail to `<dir>/<ms>-<id>.json`

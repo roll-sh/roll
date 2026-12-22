@@ -80,7 +80,6 @@ impl Accounts {
         let id = crate::new_id("bta");
         let now = self.db.now_ms()?;
         let new = self.db.write(|c| {
-            c.execute("DELETE FROM beta_requests WHERE asked_at <= ?", [now - KEPT_MS])?;
             c.execute(
                 "INSERT INTO beta_requests (id, email, name, login, via, asked_at, state) VALUES (?, ?, ?, ?, ?, ?, 'waiting') ON CONFLICT (email) DO NOTHING",
                 params![id, email, name, login, via, now],
@@ -123,6 +122,20 @@ impl Accounts {
             self.mail_let_in(&req.email);
         }
         Ok(req)
+    }
+
+    /// Names a year old go: rolld calls this now and then (the privacy policy says a year). Blocking.
+    pub fn prune_beta(&self) {
+        let pruned = self.db.now_ms().and_then(|now| {
+            let old = now - KEPT_MS;
+            match self.db.read(|c| c.query_row("SELECT 1 FROM beta_requests WHERE asked_at <= ? LIMIT 1", [old], |_| Ok(())).optional())? {
+                Some(()) => self.db.write(|c| c.execute("DELETE FROM beta_requests WHERE asked_at <= ?", [old])),
+                None => Ok(0),
+            }
+        });
+        if let Err(e) = pruned {
+            tracing::warn!(error = %e, "accounts: clearing year-old beta requests failed");
+        }
     }
 
     /// Forget request `id`: its person can ask again as if they never had.

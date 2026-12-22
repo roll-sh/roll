@@ -26,6 +26,11 @@ pub struct Mail {
     pub html: Option<String>,
 }
 
+/// Who sends roll's mail. UK law has a company's name, number, where it's registered and its
+/// registered office on its business letters, mails included (SI 2015/17, regulations 24 and 25).
+/// The dashboard's copy is `apps/dashboard/src/lib/company.ts`: change both together.
+const COMPANY: &str = "roll is a service of Mindroot Ltd, registered in England and Wales, company number 16543299. Registered office: 71-75 Shelton Street, London, England, WC2H 9JQ.";
+
 /// What a mail with one thing to do says.
 pub(crate) struct Page<'a> {
     /// The dashboard (`https://roll.sh`): the banner is its `/brand/mail-crew.png`.
@@ -73,6 +78,9 @@ pub(crate) fn page(p: &Page<'_>) -> String {
             esc(code)
         )
     });
+    let legal = [("Terms", "terms"), ("Privacy", "privacy")]
+        .map(|(name, page)| format!("<a class=\"muted\" href=\"{}/legal/{page}\" style=\"color:#6e6e6e;text-decoration:underline\">{name}</a>", esc(p.web)))
+        .join(" &middot; ");
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"color-scheme\" content=\"light dark\"><meta name=\"supported-color-schemes\" content=\"light dark\"><title>{heading}</title><style>{DARK}</style></head>\
          <body class=\"bg\" style=\"margin:0;padding:0;background:#fafafa\">\
@@ -87,6 +95,7 @@ pub(crate) fn page(p: &Page<'_>) -> String {
          </table></td></tr></table>\
          <table role=\"presentation\" width=\"560\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;max-width:560px;{font};text-align:left\">\
          <tr><td class=\"pad muted\" style=\"padding:20px 40px 0;font-size:12px;line-height:1.6;color:#6e6e6e\">{foot}</td></tr>\
+         <tr><td class=\"pad muted\" style=\"padding:16px 40px 0;font-size:12px;line-height:1.6;color:#6e6e6e\">{COMPANY}<br>{legal}</td></tr>\
          </table></td></tr></table></body></html>",
         web = esc(p.web),
         heading = esc(p.heading),
@@ -133,13 +142,14 @@ impl Mailer {
     }
 
     /// `mail` with headers of its own besides the ones every mail has (`List-Unsubscribe`): an
-    /// outbox file has them as `headers`.
+    /// outbox file has them as `headers`. Every mail's text ends with [`COMPANY`].
     pub async fn send_with(&self, mail: &Mail, headers: &[(&str, &str)]) -> anyhow::Result<()> {
         // A header is one line: a name of letters, digits and `-`, a value with no line break.
         for (name, value) in headers {
             anyhow::ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "a mail header's name is letters, digits and -");
             anyhow::ensure!(!value.chars().any(char::is_control), "a mail header's value is one line");
         }
+        let mail = &Mail { text: format!("{}\n\n{COMPANY}\n", mail.text.trim_end()), ..mail.clone() };
         match self {
             Mailer::Off => Ok(()),
             Mailer::Outbox(dir) => {

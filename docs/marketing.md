@@ -53,7 +53,9 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
   The page under it doesn't scroll; it's `inert` while closed.
 - Under reduced motion nothing slides or grows: menus and the sheet cut.
 - The footer is the logo, one sentence and the install line, then a column per family and two for
-  the rest of the site (`FOOTER`), over a line with the year and roll code's tagline.
+  the rest of the site (`FOOTER`), over a line with the legal pages (`LEGAL_LINKS`), and the year
+  with the company's name, number and office (`COMPANY_LINE`), which UK law asks for on its site, and
+  roll code's tagline.
 - Panels are flat here like everywhere else: depth comes from the band's hairline and the page
   dimming, never a shadow.
 
@@ -99,6 +101,17 @@ Pip and Kit get on with their work while Nova follows the sign-in (`CrewStep`): 
 what's typed, looks out for the mail, and asks when something went wrong. All three type while roll
 checks, and look up once it's done. They only decorate, so they're hidden from assistive tech and the
 form says everything itself.
+
+Under the card, one line links the terms and the privacy policy.
+
+## The legal pages
+
+`/legal` (the company's details), `/legal/terms`, `/legal/privacy` and `/legal/data-processing` are
+`components/legal/`, on one frame (`page.tsx`): a page is a list of sections, and its contents list
+comes from them. The company's name, number, office, ICO registration and address are
+`lib/company.ts` and nowhere else in the dashboard. They say what roll does, so a change to what
+roll collects, how long it keeps it or who processes it changes the page in the same pull request,
+with its date.
 
 ## The bento grid
 

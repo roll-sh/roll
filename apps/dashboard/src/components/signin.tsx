@@ -428,6 +428,18 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           </div>
           </AnimatedHeight>
         </div>
+
+        <p className="mx-auto mt-4 w-fit rounded-2xl bg-bg px-3 py-1 text-center text-[12px] leading-relaxed text-balance text-subtle">
+          By signing in you agree to the{" "}
+          <Link href="/legal/terms" className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg">
+            terms
+          </Link>
+          . The{" "}
+          <Link href="/legal/privacy" className="text-muted underline decoration-line-3 underline-offset-2 transition-colors hover:text-fg">
+            privacy policy
+          </Link>{" "}
+          says what roll keeps about you.
+        </p>
       </div>
     </main>
   );
