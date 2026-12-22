@@ -4,10 +4,10 @@
 //! sent as commands and answered with arrays of status lines. The session ends with an
 //! `<endsession>` line, the EVAL's reply and the connection closing.
 //!
-//! In SYNC mode the session runs in place, holding the server; in YES mode Redis forks and the
+//! In SYNC mode the session runs in place, holding the server; in YES mode Valkey forks and the
 //! child runs it on a copy of the data, so its changes are discarded and the parent goes on (the
 //! connection layer runs it on a copy of the engine). The session talks to the client directly
-//! through [`LdbIo`], blocking, as Redis reads and writes its socket from inside the Lua hook.
+//! through [`LdbIo`], blocking, as Valkey reads and writes its socket from inside the Lua hook.
 
 use super::vm::{push_error, run_ctx, to_bytes};
 use crate::util::{fmt_g, parse_i64};
@@ -253,7 +253,7 @@ impl Ldb {
         }
     }
 
-    /// `ldbLogRedisReply`: a command's reply, as the script client got it.
+    /// `ldbLogRespReply`: a command's reply, as the script client got it.
     pub(crate) fn log_reply(&mut self, reply: &Reply, resp: u8) {
         let mut raw = BytesMut::new();
         reply.encode(resp, &mut raw);
@@ -398,7 +398,7 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
     unsafe {
         let t = lua_type(l, idx);
         match t {
-            LUA_TSTRING => repr(out, to_bytes(l, idx).unwrap_or_default()),
+            LUA_TSTRING => out.extend_from_slice(to_bytes(l, idx).unwrap_or_default()),
             LUA_TBOOLEAN => out.extend_from_slice(if lua_toboolean(l, idx) != 0 { b"true" } else { b"false" }),
             LUA_TNUMBER => out.extend_from_slice(fmt_g(lua_tonumber(l, idx)).as_bytes()),
             LUA_TNIL => out.extend_from_slice(b"nil"),
@@ -423,9 +423,6 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
                     lua_pop(l, 1);
                     expected += 1.0;
                 }
-                for s in [&mut as_array, &mut full] {
-                    s.truncate(s.len().saturating_sub(2));
-                }
                 out.push(b'{');
                 out.extend_from_slice(if is_array { &as_array } else { &full });
                 out.push(b'}');
@@ -437,7 +434,7 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
                     LUA_TTHREAD => "thread",
                     _ => "light-userdata",
                 };
-                out.extend_from_slice(format!("\"{name}@{:p}\"", lua_topointer(l, idx)).as_bytes());
+                out.extend_from_slice(format!(" \"{name}@{:p}\"", lua_topointer(l, idx)).as_bytes());
             }
             _ => out.extend_from_slice(b"\"<unknown-lua-type>\""),
         }
@@ -575,7 +572,7 @@ unsafe fn eval(l: *mut lua_State, argv: &[Vec<u8>]) {
         if luaL_loadbuffer(l, expr.as_ptr().cast(), expr.len(), name) != 0 {
             lua_pop(l, 1);
             if luaL_loadbuffer(l, code.as_ptr().cast(), code.len(), name) != 0 {
-                let mut s = b"<error> ".to_vec();
+                let mut s = b"Error compiling code: ".to_vec();
                 s.extend_from_slice(c_str(l, -1));
                 lua_pop(l, 1);
                 if let Some(d) = ldb(l) {
@@ -640,7 +637,7 @@ enum Parsed {
     Error,
 }
 
-/// `ldbReplParseCommand`: one multi-bulk command from the buffer (forgiving, as Redis is).
+/// `ldbReplParseCommand`: one multi-bulk command from the buffer (forgiving, as Valkey is).
 fn parse_command(buf: &[u8]) -> Parsed {
     if buf.is_empty() {
         return Parsed::More;
@@ -824,7 +821,8 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
 }
 
 /// `luaLdbLineHook`: stop on stepping, a breakpoint, `redis.breakpoint()` or a script running
-/// past the busy threshold, and take debugger commands there.
+/// past the busy threshold, and take debugger commands there. (Valkey 9.2 lost that last check, so
+/// an endless loop there hangs the session for good; roll still stops in it.)
 pub(crate) unsafe extern "C" fn line_hook(l: *mut lua_State, count: c_int, line: c_int, src: *const c_char) -> c_int {
     unsafe {
         catch_unwind(AssertUnwindSafe(|| {

@@ -658,6 +658,8 @@ pub(crate) struct Run {
     /// The client the script's commands run as.
     pub client: Client,
     read_only: bool,
+    /// EVAL's script, not a function's.
+    pub(crate) eval: bool,
     pub(crate) start: Instant,
     threshold_ms: u64,
     timed_out: bool,
@@ -842,6 +844,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
         cx: (cx as *mut Cx<'_>).cast::<Cx<'static>>(),
         client: script_client(cx.client),
         read_only,
+        eval,
         start: Instant::now(),
         threshold_ms,
         timed_out: false,

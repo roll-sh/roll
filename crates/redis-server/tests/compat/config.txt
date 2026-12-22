@@ -176,7 +176,7 @@ CONFIG SET unixsocketperm 777
 CONFIG SET repl-backlog-size 0
 CONFIG SET repl-backlog-size 2mb
 CONFIG GET repl-backlog-size
-CONFIG SET repl-backlog-size 1mb
+CONFIG SET repl-backlog-size 10mb
 CONFIG SET lookahead 0
 CONFIG SET stream-idmp-duration 0
 CONFIG SET auto-aof-rewrite-min-size 1g

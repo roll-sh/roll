@@ -389,6 +389,7 @@ pub(crate) unsafe fn push_reply(l: *mut lua_State, r: &Reply, resp3: bool) {
                 let mut v = Vec::with_capacity(e.len() + 1);
                 v.push(b'-');
                 v.extend_from_slice(&redis_proto::unescape(e));
+                v.extend_from_slice(b"\r\n");
                 push_error(l, &v);
                 mark_counted(l);
             }
@@ -707,8 +708,8 @@ unsafe fn command(l: *mut lua_State, raise: bool) -> c_int {
         };
         let logging = run.cx().eng.scripting.ldb.logging();
         if logging {
-            // `<redis>` and the arguments, ten at most.
-            let mut s = b"<redis>".to_vec();
+            // `<command>` and the arguments, ten at most.
+            let mut s = b"<command>".to_vec();
             for (j, a) in args.iter().enumerate() {
                 if j == 10 {
                     s.extend_from_slice(format!(" ... ({} more)", args.len() - j - 1).as_bytes());
@@ -723,21 +724,26 @@ unsafe fn command(l: *mut lua_State, raise: bool) -> c_int {
         let reply = run.call(&args);
         let resp = run.client.resp;
         match &reply {
-            // Refused before running (`scriptCall`'s error): the error as Redis words it there.
+            // Refused before running (`luaProcessReplyError`): the error as scripts word it, after
+            // the reply itself.
             Reply::Error(e) if run.cx().eng.last_rejected => {
                 let raw = redis_proto::unescape(e);
                 let text = match raw.strip_prefix(b"ERR ") {
                     Some(rest) => rest.to_vec(),
                     None => [&b"-"[..], &raw, b"\r\n"].concat(),
                 };
+                if logging {
+                    let plain = crate::Engine::resolve_as(&args, false).err();
+                    run.cx().eng.scripting.ldb.log_reply(plain.as_ref().unwrap_or(&reply), resp);
+                }
                 push_error(l, &text);
                 mark_counted(l);
             }
             _ => {
-                push_reply(l, &reply, resp == 3);
                 if logging {
                     run.cx().eng.scripting.ldb.log_reply(&reply, resp);
                 }
+                push_reply(l, &reply, resp == 3);
             }
         }
         if raise && matches!(reply, Reply::Error(_)) { RAISE } else { 1 }
@@ -1043,7 +1049,12 @@ pub(crate) unsafe extern "C" fn hook_check(l: *mut lua_State) -> c_int {
     unsafe {
         let stop = catch_unwind(AssertUnwindSafe(|| {
             if let Some(run) = run_ctx(l) {
-                return run.interrupted().then_some(&b"Script killed by user with SCRIPT KILL..."[..]);
+                let msg: &[u8] = if run.eval {
+                    b"Script killed by user with SCRIPT KILL."
+                } else {
+                    b"Script killed by user with FUNCTION KILL."
+                };
+                return run.interrupted().then_some(msg);
             }
             if let Some(load) = load_ctx(l) {
                 return load.timed_out().then_some(&b"FUNCTION LOAD timeout"[..]);

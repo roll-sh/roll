@@ -437,7 +437,7 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             cx.eng.server_actions.push(ServerAction::ChangeReplId);
             Ok(Reply::Ok)
         }
-        _ if is("stringmatch-test") && n == 2 => Ok(Reply::status("Apparently Valkey did not crash: test passed")),
+        _ if is("stringmatch-test") && n == 2 => Ok(Reply::status("Apparently the server did not crash: test passed")),
         _ if is("set-disable-deny-scripts") && n == 3 => {
             cx.eng.debug.disable_deny_scripts = flag();
             Ok(Reply::Ok)
@@ -471,7 +471,8 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             Ok(Reply::Ok)
         }
         _ if (is("clusterlink") && n == 5 && eq(&args[2], "kill")) || (is("cluster-replica-priority") && n == 3) => Err(Error::new("ERR Debug option only available for cluster mode enabled setup!")),
-        _ => Err(syntax(args)),
+        // What no other subcommand took goes to the cluster's.
+        _ => Err(Error::new("ERR Debug option only available for cluster mode enabled setup!")),
     }
 }
 
@@ -751,13 +752,10 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
             }
         }
         ValueRef::Hash(h) => {
-            for (f, v, ttl) in h.iter() {
+            for (f, v, _) in h.iter() {
                 let mut ed = [0u8; 20];
                 mix_digest(&mut ed, f);
                 mix_digest(&mut ed, v);
-                if ttl != 0 {
-                    xor_digest(&mut ed, b"!!hexpire!!");
-                }
                 xor_digest(d, &ed);
             }
         }

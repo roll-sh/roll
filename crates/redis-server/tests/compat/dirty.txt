@@ -118,10 +118,8 @@ SAVE
 LMOVE l2 l2 LEFT RIGHT
 !info rdb_changes_since_last_save INFO persistence
 SAVE
-LMOVEM l l2 LEFT LEFT COUNT 2 OBO
 !info rdb_changes_since_last_save INFO persistence
 SAVE
-LMOVEM l2 l2 LEFT RIGHT COUNT 2 BULK
 !info rdb_changes_since_last_save INFO persistence
 SAVE
 LMPOP 2 nolist l2 LEFT COUNT 10
@@ -211,15 +209,6 @@ HSETEX h FNX FIELDS 1 p 1
 !info rdb_changes_since_last_save INFO persistence
 SAVE
 HSETEX h EX 100 FIELDS 2 p 3 q 4
-!info rdb_changes_since_last_save INFO persistence
-HSET h2 f v g w
-HPEXPIRE h2 1 FIELDS 1 f
-@sleep 20
-SAVE
-HGET h2 f
-!info rdb_changes_since_last_save INFO persistence
-SAVE
-HLEN h2
 !info rdb_changes_since_last_save INFO persistence
 # ---- sorted sets ----
 SAVE

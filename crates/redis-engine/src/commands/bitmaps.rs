@@ -569,9 +569,13 @@ fn bitfield_generic(cx: &mut Cx, args: &[Bytes], read_only_cmd: bool) -> CmdResu
             }
         }
     }
+    // Every write may have failed with OVERFLOW FAIL on a value created or grown for them.
+    if grown {
+        changes = changes.max(1);
+    }
     if changes > 0 {
         e.notify(notify::STRING, "setbit");
-    } else if !grown {
+    } else {
         e.unchanged();
     }
     e.changes(changes);

@@ -58,10 +58,11 @@ fn cstr(s: &[u8]) -> &[u8] {
     s.iter().position(|&c| c == 0).map_or(s, |i| &s[..i])
 }
 
-/// `string2d` over the whole value: the empty string, surrounding spaces, NaN and overflow or
-/// underflow fail.
+/// `valkey_strtod` over the whole value: leading spaces are skipped; the empty string, trailing
+/// spaces, NaN and overflow or underflow fail.
 fn sort_score(s: &[u8]) -> Option<f64> {
-    super::zsets::zfloat(s)
+    let start = s.iter().position(|c| !c.is_ascii_whitespace() && *c != 0x0b)?;
+    super::zsets::zfloat(&s[start..])
 }
 
 /// `lookupKeyByPattern`: `#` is the element itself; otherwise the first `*` is replaced by the

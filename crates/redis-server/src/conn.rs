@@ -1485,14 +1485,14 @@ impl Conn {
         if args.len() != 4 {
             return Reply::error("ERR wrong number of arguments for 'waitaof' command");
         }
-        // numlocal 0 or 1, numreplicas not negative, each checked in turn.
+        // numlocal 0 or 1, numreplicas an int from 0, each checked in turn.
         let Some(local) = parse_int(&args[1]) else { return Reply::error("ERR value is not an integer or out of range") };
         if !(0..=1).contains(&local) {
             return Reply::error("ERR value is out of range, value must between 0 and 1");
         }
         let Some(replicas) = parse_int(&args[2]) else { return Reply::error("ERR value is not an integer or out of range") };
-        if replicas < 0 {
-            return Reply::error("ERR value is out of range, must be positive");
+        if !(0..=i32::MAX as i64).contains(&replicas) {
+            return Reply::error("ERR value is out of range, value must between 0 and 2147483647");
         }
         let timeout = match parse_timeout(&args[3]) {
             Ok(t) => t,

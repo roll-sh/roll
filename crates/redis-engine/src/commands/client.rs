@@ -32,7 +32,7 @@ pub static CLIENT: &[Command] = &[
     cmd!("trackinginfo", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, trackinginfo, Connection),
     cmd!("caching", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, caching, Connection),
     cmd!("capa", -3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, capa, Connection),
-    cmd!("import-source", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, import_source, Connection),
+    cmd!("import-source", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, import_source, Connection),
     cmd!("getredir", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, getredir, Connection),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, client_help, Connection),
 ];

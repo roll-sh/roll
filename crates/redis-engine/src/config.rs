@@ -873,7 +873,7 @@ pub static PARAMS: &[Param] = &[
     signed("commandlog-large-reply-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER)
         .at(|c| Val::Num(c.commandlog_max_len[2] as i128), |c, v| c.commandlog_max_len[2] = v.num() as u64),
     at!(signed("acllog-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(acllog_max_len)),
-    signed("cluster-blacklist-ttl", None, MODIFIABLE, 0, LONG_MAX, 60, INTEGER),
+    unsigned("cluster-blacklist-ttl", None, MODIFIABLE, 0, ULLONG_MAX, 60, INTEGER),
     signed("cluster-slot-migration-log-max-len", None, MODIFIABLE, 0, LONG_MAX, 1000, INTEGER),
     // Long long configs
     at!(signed("busy-reply-threshold", Some("lua-time-limit"), MODIFIABLE, 0, LONG_MAX, 5000, INTEGER), n!(busy_reply_threshold)),

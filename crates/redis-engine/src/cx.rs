@@ -37,13 +37,13 @@ pub struct Cx<'a> {
 }
 
 /// Do the command's lookups count as reads (`lookupKeyRead`: keyspace hits/misses, `keymiss`)?
-/// Write commands look keys up for writing (no stats), except those Redis reads through.
+/// Write commands look keys up for writing (no stats), except those Valkey reads through.
 pub(crate) fn read_lookups(cmd: &Command, args: &[Bytes]) -> bool {
     if !cmd.is_write() {
         return true;
     }
     match cmd.name {
-        "getdel" | "getex" | "copy" | "delex" | "bitop" | "pfmerge" | "sort" | "georadius" | "georadiusbymember" | "geosearchstore" | "sinterstore"
+        "getdel" | "getex" | "hgetex" | "copy" | "bitop" | "pfmerge" | "sort" | "georadius" | "georadiusbymember" | "geosearchstore" | "sinterstore"
         | "sunionstore" | "sdiffstore" | "zunionstore" | "zinterstore" | "zdiffstore" | "zrangestore" | "xack" | "xackdel" | "xautoclaim" | "xclaim" => true,
         // SET … GET reads the old value like GET.
         "set" => args.iter().skip(3).any(|a| a.eq_ignore_ascii_case(b"get")),

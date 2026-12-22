@@ -262,9 +262,7 @@ pub fn wait_queued(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 /// WAITAOF inside a transaction: no blocking either.
 pub fn waitaof_queued(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let local = super::lists::long_in(&args[1], 0, 1, None)?;
-    if int(&args[2])? < 0 {
-        return Err(Error::new("ERR value is out of range, must be positive"));
-    }
+    super::lists::long_in(&args[2], 0, i32::MAX as i64, None)?;
     wait_timeout(&args[3], cx.now)?;
     if cx.eng.replica {
         return Err(Error::new("ERR WAITAOF cannot be used with replica instances. Please also note that writes to replicas are just local and are not propagated."));
@@ -821,16 +819,15 @@ pub fn memory_stats(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         (Reply::bulk("total.allocated"), int(mh.used)),
         (Reply::bulk("startup.allocated"), int(mh.startup)),
         (Reply::bulk("replication.backlog"), int(mh.repl_backlog)),
-        (Reply::bulk("replica.fullsync.buffer"), int(0)),
+        (Reply::bulk("replicas.repl.buffer"), int(0)),
         (Reply::bulk("clients.slaves"), int(0)),
         (Reply::bulk("clients.normal"), int(mh.clients_mem)),
-        (Reply::bulk("clients.normal.shared"), int(0)),
-        (Reply::bulk("clients.normal.unshared"), int(mh.clients_mem)),
         (Reply::bulk("cluster.links"), int(0)),
+        (Reply::bulk("cluster.slot_import"), int(0)),
+        (Reply::bulk("cluster.slot_export"), int(0)),
         (Reply::bulk("aof.buffer"), int(0)),
         (Reply::bulk("lua.caches"), int(mh.scripts_eval)),
         (Reply::bulk("functions.caches"), int(mh.functions)),
-        (Reply::bulk("script.VMs"), int(mh.vm_eval + mh.vm_functions)),
     ];
     let mut lut = 0u64;
     for (i, d) in cx.eng.dbs.iter().enumerate() {

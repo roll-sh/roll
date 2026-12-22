@@ -143,8 +143,6 @@ LCS l1 nokey
 LCS l1 alist
 LCS l1 l2 FOO
 SET dg hello
-DIGEST dg
-DIGEST nokey
 SET dg world IFEQ hello
 GET dg
 SET dg x IFNE world
