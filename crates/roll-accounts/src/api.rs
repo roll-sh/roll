@@ -1303,7 +1303,7 @@ fn invite_sent(a: &Arc<Accounts>, invite: crate::Invite, token: String, url: Str
             invite.email, a.config.web_url
         );
         let text = format!("You're invited to roll.\n\nSign in here: {url}\n\n{foot}\n");
-        let html = crate::mail::page(&crate::mail::Page { web: &a.config.web_url, heading: "You're invited to roll", lead: "Databases, storage, agents: your projects in one place.", button: ("Accept and sign in", &url), code: None, foot: &foot });
+        let html = crate::mail::page(&crate::mail::Page { web: &a.config.web_url, heading: "You're invited to roll", lead: "The cloud your agents ship to.", button: Some(("Accept and sign in", &url)), code: None, foot: &foot });
         a.send_later(crate::Mail { to: invite.email.clone(), subject: "You're invited to roll".into(), text, html: Some(html) }, "invite");
     }
     let mut v = serde_json::to_value(&invite).map_err(|e| Error::Internal(e.to_string()))?;
