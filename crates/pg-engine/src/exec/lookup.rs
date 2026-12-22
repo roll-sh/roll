@@ -409,7 +409,7 @@ pub struct Lookup {
     cache: bool,
     /// A unique index's every key column equated: its one visible entry read without a
     /// merging scan (`Store::first_with`), as the serial point path reads it.
-    unique: bool,
+    pub(super) unique: bool,
     /// The stored columns it reads: those decoded and those `stored` compares (None: all).
     /// A row of a column block (storage format 5) is made of these alone, the others NULL
     /// (`PointReader::get_sorted_cols`).

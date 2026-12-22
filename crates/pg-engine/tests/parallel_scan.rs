@@ -1638,6 +1638,78 @@ fn prefix_error_inner_probes() {
     });
 }
 
+/// A failed hash build in the outer plan must first count the probe
+/// that PostgreSQL's ExecHashJoin reads before starting its Hash.
+#[test]
+fn lookup_hash_build_error() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        prefix_error_setup(&mut s);
+        s.query("CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i").unwrap();
+        s.query("VACUUM (ANALYZE) u").unwrap();
+        s.query("SET enable_hashjoin=on").unwrap();
+        let scans = |s: &mut Session| {
+            let r = out(s, "SELECT seq_scan FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let query = |full| {
+            let key = if full { "AND t.b=1" } else { "" };
+            format!("SELECT count(*) FROM probe JOIN u ON u.w=probe.i JOIN t ON t.k=probe.k {key} \
+                     WHERE probe.d>=10 AND probe.d<25 AND u.i<3000 AND \
+                     (CASE WHEN u.i=2990 THEN 'bad' ELSE '1' END)::int=1")
+        };
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for (bitmap, seq, full, expected) in [
+                ("on", "off", true, [1, 1800, 0, 1]),
+                ("on", "off", false, [1, 1800, 0, 1]),
+                ("off", "off", false, [1, 1, 1, 1]),
+                ("off", "on", false, [0, 0, 0, 0]),
+            ] {
+                s.query(&format!("SET enable_bitmapscan={bitmap}; SET enable_seqscan={seq}")).unwrap();
+                let q = query(full);
+                let before = probe_stats(&mut s, "probe_d");
+                let n = scans(&mut s);
+                assert_eq!(s.query(&q).unwrap_err().code, "22P02");
+                assert_eq!(delta(before, probe_stats(&mut s, "probe_d")), expected, "{workers} {bitmap} {seq} {full}");
+                assert_eq!(scans(&mut s) - n, i64::from(seq == "on"));
+            }
+        }
+
+        // Without any outer row the failing build must stay unobserved,
+        // even when a declined pipeline falls back to the serial join.
+        s.query("SET enable_seqscan=off; DELETE FROM probe WHERE d>=10 AND d<25").unwrap();
+        assert_eq!(out(&mut s, &query(true)), ["[Int8(0)]"]);
+    });
+}
+
+/// Above the heap model's size limit, an outer failure can still
+/// interrupt a batch of unique probes. Count every preceding lookup.
+#[test]
+fn lookup_error_past_heap_model() {
+    on_session_thread(|| {
+        pg_engine::exec::sizing::with_max_versions(1000, || {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = open_tenth(dir.path());
+            let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            prefix_error_setup(&mut s);
+            s.query("CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i").unwrap();
+            s.query("VACUUM (ANALYZE) u").unwrap();
+            s.query("SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+            let q = "SELECT count(*) FROM probe JOIN u ON u.i=probe.i WHERE d>=10 AND d<25 AND \
+                     (CASE WHEN probe.i=3010 THEN 'bad' ELSE '1' END)::int=1";
+            let outer = probe_stats(&mut s, "probe_d");
+            let inner = probe_stats(&mut s, "u_pkey");
+            assert_eq!(s.query(q).unwrap_err().code, "22P02");
+            let done = delta(outer, probe_stats(&mut s, "probe_d"))[3] - 1;
+            assert!(done > 1);
+            assert_eq!(delta(inner, probe_stats(&mut s, "u_pkey")), [done; 4]);
+        });
+    });
+}
+
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.

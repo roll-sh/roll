@@ -8011,8 +8011,8 @@ struct Ahead {
     /// more than they save; TPC-H q02's SubPlan looks up 4 suppliers and their nations a
     /// run, 1,309 runs).
     rowwise: bool,
-    /// A tie run can still be fetched together (counts are charged per
-    /// match), but the next outer row must wait until this one succeeds.
+    /// Modelled ties and full unique keys (even past the heap model)
+    /// must finish this probe before a fallible outer can advance.
     single_probe: bool,
 }
 
@@ -8683,7 +8683,7 @@ impl NestLoopNode {
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 rowwise: !lk.batches(),
-                single_probe: lk.tie_index().is_some() && !(self.batch_safe && lk.accepts_bitmap_batch()),
+                single_probe: (lk.unique || lk.tie_index().is_some()) && !(self.batch_safe && lk.accepts_bitmap_batch()),
                 tie_index: lk.tie_index().filter(|_| super::pgstat::scan_counts(ctx)),
                 lk: Box::new(lk),
                 sc,
@@ -9381,9 +9381,11 @@ struct HashJoinNode {
     outer_first: bool,
     /// An inner or semi merge join's end (ExecMergeJoin's MJ_ENDINNER): the merge order's
     /// keys and the last inner row's keys that can match (None: not known yet, or not
-    /// such a join); `merge_ended` once an outer row passes them.
+    /// such a join).
     merge_end: Option<Option<(Vec<SortKey>, Vec<Value>)>>,
-    merge_ended: bool,
+    /// The merge passed the last matching key, or the hash probe
+    /// proved empty when a pipeline tried to build its table.
+    probe_ended: bool,
     /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
     /// (`HashTuples`), until the outer side ends: EXPLAIN shows the sides the other way
     /// round when its costs say so, PostgreSQL hashing these rows.
@@ -9652,7 +9654,7 @@ impl HashJoinNode {
             okeys: None,
             store_keys: None,
             rerun,
-            merge_ended: false,
+            probe_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
                 && matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti))
@@ -10655,7 +10657,7 @@ impl HashJoinNode {
                 return Ok(None);
             }
             if self.cur.is_none() {
-                if self.merge_ended {
+                if self.probe_ended {
                     return Ok(None);
                 }
                 if self.msim.is_some() && self.table.is_none() {
@@ -10710,7 +10712,7 @@ impl HashJoinNode {
                             && self.merge_passed(&k, ctx)?
                         {
                             self.kbuf = k;
-                            self.merge_ended = true;
+                            self.probe_ended = true;
                             return Ok(None);
                         }
                         let span = self.table.as_ref().unwrap().lookup(&k);
@@ -10919,7 +10921,20 @@ impl Node for HashJoinNode {
             return Ok(None);
         }
         let with_spec = spec.is_some();
-        let Some(p) = self.probe_stage(ctx)? else {
+        let stage = match self.probe_stage(ctx) {
+            // As in start(), ExecHashJoin may read an outer row first.
+            // If there is none, the build never ran. Remember the end
+            // so the serial fallback cannot try the failed build again.
+            Err(e) if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) => {
+                self.outer_empty_or(e, ctx)?;
+                self.tried = true;
+                self.ready = true;
+                self.probe_ended = true;
+                return Ok(None);
+            }
+            stage => stage?,
+        };
+        let Some(p) = stage else {
             self.tried = !with_spec;
             return Ok(None);
         };
