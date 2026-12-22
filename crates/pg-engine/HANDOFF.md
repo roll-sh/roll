@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
+
+The scoreboard sets initdb host authentication to SCRAM and verifies SYSTEM_USER
+on each workload server over TCP. Loopback previously matched trust on 18.6.
+With SCRAM the 50-connect loop averaged 16.68 ms on 18.6 and 5.74 ms on roll.
+A 4 KiB fingerprint array delays caching CREATE TABLE, CREATE INDEX, ALTER TABLE
+and DROP trees and templates until reuse. Only full keys can hit either cache.
+Fresh 100-table DDL peak fell 34.89 → 29.96 MiB. Cycles fell 2.4%. Wall time
+including the Docker checkpoint varied by order in a separate timing control.
+In the full quick replay 37.52 MiB of the 37.84 MiB peak gap preceded DDL.
+The largest earlier jump was TPC-H. Its live models alone held 41.4 MiB in a
+shorter probe. Neither model bytes nor block-cache bytes grew during DDL.
+To close the warm gap, reduce the footprint of live models alongside cached
+blocks. No storage changes or cache limit reductions. Nothing dropped.
+
 ## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
 
 On a middle insert with a nine-byte first attribute, a small packed model leaf uses
