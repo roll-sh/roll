@@ -3523,6 +3523,84 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Page visibility after VACUUM on estimated heaps (cand/a367-26c, 2026-12-22)
+
+| 20k rows, index on i, old snapshot, DELETE 19000–19100 and VACUUM | PostgreSQL 18.6 | Base | 26b | 26c |
+|---|---:|---:|---:|---:|
+| Heap Fetches for i < 5000 | 0 | 0 | 4,999 | 0 |
+| Heap Fetches for i > 18800 | 226 | 0 | 1,099 | 125 |
+| All-visible pages of 89 | 88 | 89 | 89 | 88 |
+| After releasing the snapshot | Unchanged | Unchanged | Unchanged | Unchanged |
+| After the next VACUUM, fetches for both ranges and all-visible pages | 0, 0, 89 | 0, 0, 89 | 0, 0, 89 | 0, 0, 89 |
+| Differences from PostgreSQL in the separate 346-line pruning probe | — | 91 | 2 | 2 |
+| Missing fetches in the two probes | — | — | — | 101 and 17 deleted entries |
+
+| 26b plain dist | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 500k point c8 | 31,708 → 31,719 | +0.03% | 68,733 → 68,223 | -0.74% | 115,191 → 116,580 | +1.21% |
+| 500k range c8 | 255,863 → 255,441 | -0.17% | 331,507 → 328,151 | -1.01% | 36,200 → 36,862 | +1.83% |
+
+| 26b plain dist, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 54.6 → 57.5 | 1,194.2 → 1,192.5 | 59.3 → 58.0 |
+| 500k range c8 | 298.2 → 291.5 | 1,286.1 → 1,286.8 | 156.7 → 167.8 |
+
+| 26c plain dist, server totals | Instructions (G) | Change | Cycles (G) | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 1.0968 → 1.0971 | +0.03% | 0.431 → 0.439 | 260.5 → 240.3 |
+| OLTP load, 100k | 2.1565 → 2.1564 | 0.00% | 0.930 → 0.917 | 292.9 → 302.1 |
+| Analytic load, 200k | 6.3460 → 6.3473 | +0.02% | 2.719 → 2.681 | 743.8 → 743.1 |
+
+| 26c plain dist | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 100k point c8 | 31,809 → 31,834 | +0.08% | 64,731 → 65,163 | +0.67% | 122,408 → 122,630 | +0.18% |
+| 100k range c8 | 240,371 → 240,334 | -0.02% | 295,449 → 302,749 | +2.47% | 40,488 → 39,068 | -3.51% |
+| 100k update c8 | 86,076 → 85,711 | -0.42% | 198,690 → 200,966 | +1.15% | 36,429 → 35,826 | -1.66% |
+| 100k update c32 | 98,714 → 98,953 | +0.24% | 234,454 → 234,752 | +0.13% | 35,969 → 35,591 | -1.05% |
+| 500k point c8 | 31,732 → 31,724 | -0.02% | 68,322 → 68,676 | +0.52% | 119,815 → 119,471 | -0.29% |
+| 500k range c8 | 255,646 → 255,473 | -0.07% | 328,995 → 332,050 | +0.93% | 37,030 → 36,742 | -0.78% |
+| 500k update c8 | 67,440 → 67,449 | +0.01% | 188,724 → 190,784 | +1.09% | 36,254 → 36,112 | -0.39% |
+
+| 26c plain dist, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 52.5 → 58.0 | 1,197.2 → 1,199.3 | 58.8 → 57.8 |
+| 500k range c8 | 291.1 → 303.3 | 1,263.9 → 1,264.6 | 219.7 → 217.0 |
+
+| 26c merged PGO, server totals | Instructions (G) | Change | Cycles (G) | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 0.9964 → 0.9963 | -0.01% | 0.421 → 0.391 | 259.3 → 252.9 |
+| OLTP load, 100k | 1.8004 → 1.8004 | 0.00% | 0.771 → 0.772 | 280.2 → 265.8 |
+| Analytic load, 200k | 5.5084 → 5.5102 | +0.03% | 2.381 → 2.324 | 680.2 → 646.2 |
+
+| 26c merged PGO | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 100k point c8 | 24,628 → 24,597 | -0.12% | 36,489 → 36,165 | -0.89% | 161,542 → 161,900 | +0.22% |
+| 100k range c8 | 211,950 → 210,913 | -0.49% | 205,313 → 201,874 | -1.67% | 52,540 → 54,724 | +4.16% |
+| 100k update c8 | 68,519 → 68,998 | +0.70% | 132,231 → 128,394 | -2.90% | 42,804 → 44,832 | +4.74% |
+| 100k update c32 | 80,643 → 80,470 | -0.21% | 168,753 → 168,757 | 0.00% | 43,456 → 42,875 | -1.34% |
+| 500k point c8 | 24,588 → 24,540 | -0.20% | 39,614 → 38,805 | -2.04% | 164,097 → 163,336 | -0.46% |
+| 500k range c8 | 223,270 → 222,710 | -0.25% | 232,548 → 230,337 | -0.95% | 48,360 → 49,309 | +1.96% |
+| 500k update c8 | 57,476 → 57,598 | +0.21% | 126,863 → 126,509 | -0.28% | 42,999 → 44,722 | +4.01% |
+
+| 26c merged PGO, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 45.4 → 41.5 | 1,049.7 → 1,047.3 | 70.4 → 73.7 |
+| 500k range c8 | 280.7 → 258.0 | 1,255.6 → 1,248.5 | 156.5 → 180.5 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `7a928238c8` → `c4fe74d93d` (26b) or `7338ea4694` (26c). Plain dist ran base first then change first, twice. Both PGO builds used the same two merged profiles and ran in both orders once. |
+| 26b plain dist, lane A | 0.79, 0.68, 0.64, 0.11 foreign cores in run order |
+| 26c plain dist, lane A | 0.12, 0.06, 0.08, 0.06 foreign cores in run order |
+| 26c merged PGO, lane A | 0.38, 0.28 foreign cores in run order |
+| Sequence | Fresh database, 2 GiB cache and default durability. Three loads, reads and indexed updates on 100k rows, reload 500k, update every 97th account, CHECKPOINT, then reads and indexed updates. |
+| Work per arm | 500k point lookups, 200k ranges of 100 rows and 176k indexed updates per client count. Server counters include the trailing CHECKPOINT. Client times and TPS exclude it. |
+| Validation | Matching settings, four ordered load digests and 500k account digests after reads, plus a final digest after updates for 26c. All clients reported zero errors. |
+| Lane exclusions for PGO | Reverse runs at 1.49, 1.00, 1.08 and 1.32 foreign cores missed the below-one-core cutoff. |
+| Range profile | Plain dist, 0.05 foreign cores, user cycles every 4,000,003. At 100k rows the model is active. No estimated page prune samples. At 500k rows the estimated heap is active. |
+| Range hot spot | Samples at `fetch_dense_ref+0x971` after the row header load rose from 206 to 314 at 100k and 250 to 420 at 500k. Same instructions there. Only ten field offsets elsewhere in the function changed, each by eight bytes. |
+| Merged PGO | Profile `29bce66f638d` covered all 3,590 hot functions. Layout differed for 12 of 300 functions (3.28% of counts). Range cycles fell in both orders at 100k and by 0.95% on average at 500k. Short runs and order effects limit TPS comparisons. |
+
 ## Direct TID fetches and parallel index pruning (cand/a367-26b, 2026-12-22)
 
 | Probe after UPDATE, last inserted CTID | PostgreSQL 18.6 | Base | Change |

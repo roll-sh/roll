@@ -13947,6 +13947,22 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Page visibility after VACUUM on estimated heaps (cand/a367-26c, 2026-12-22)
+
+VACUUM retains the sorted page numbers that still have pending versions.
+Index-only scans count fetches on those pages until the next VACUUM.
+A write still invalidates the map. This affects counters, never row visibility.
+Pruning checks the shard first and skips write locks when a page has enough
+space and is not flagged full. Interrupted scans prune marked pages on release,
+without an executor context to count reclaimed tuples. See BENCH for costs.
+- P1 open. Heap Fetches omits 101 or 17 deleted index entries in the probes,
+  and a page reached only by deleted entries stays unpruned (s7 last CTID
+  (88,113) versus PostgreSQL 18.6 (50,227)).
+- P2 open. PostgreSQL can prune in the planner via `get_actual_variable_endpoint`.
+- P3 fixed. Generated TID equalities put `ctid` first. A separate plan gap
+  remains for IN over SELECT from VALUES (ANY versus a nested loop).
+- P4 open. A busy shard can still prevent an opportunistic prune.
+
 ## Direct TID fetches and parallel index pruning (cand/a367-26b, 2026-12-22)
 
 Direct TID fetches skip pruning even when the estimate needs a scan to
