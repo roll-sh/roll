@@ -1012,7 +1012,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// They read /proc.
+#[cfg(all(test, target_os = "linux"))]
 mod stray_tests {
     use std::os::unix::process::CommandExt;
 

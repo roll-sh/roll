@@ -74,6 +74,19 @@ bounded() {
   return "$rc"
 }
 
+# An export of the fleet image's files takes under a minute; now and then BuildKit never answers
+# (2 of 10 deploys, 2026-12-21), and the same command right after does. The files are what Dockerfile $4 names.
+export_image() {
+  local what=$1 image=$2 dest=$3 dockerfile=$4 n
+  for n in 1 2; do
+    rm -rf "$dest"
+    bounded 150 "$what: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 \
+      --output "type=local,dest=$dest" - >/dev/null <<<"$dockerfile" && return 0
+    (( n == 2 )) || log "$what: exporting again"
+  done
+  return 1
+}
+
 # ── the stack's outputs ──
 outputs() {
   [ -n "${CLUSTER:-}" ] && return 0
@@ -127,8 +140,9 @@ assets_wanted() {
 upload_assets() {
   local image=$1 tag=$2 tmp name n=0 files=()
   tmp=$(mktemp -d)
-  printf 'FROM %s AS image\nFROM scratch\nCOPY --from=image /opt/roll/dashboard/dist/client/assets /assets\nCOPY --from=image /opt/roll/dashboard/builds /builds\n' "$REPO:$image" |
-    bounded 600 "$tag's dashboard assets: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
+  export_image "$tag's dashboard assets" "$image" "$tmp/image" "$(printf '%s\n' "FROM $REPO:$image AS image" 'FROM scratch' \
+    'COPY --from=image /opt/roll/dashboard/dist/client/assets /assets' \
+    'COPY --from=image /opt/roll/dashboard/builds /builds')" || return 1
   mkdir -p "$tmp/own"
   if [ -s "$tmp/image/builds/$tag" ]; then
     while IFS= read -r name; do
@@ -284,11 +298,10 @@ ensure_release() {
   fi
   [ -n "$env" ] || env=$(image_env "$image") || return 1
   tmp=$(mktemp -d)
-  printf '%s\n' "FROM $REPO:$image AS image" 'FROM scratch' \
+  export_image "release of $tag" "$image" "$tmp/image" "$(printf '%s\n' "FROM $REPO:$image AS image" 'FROM scratch' \
     'COPY --from=image /usr/local/bin/rolld /usr/local/bin/roll-cloud-entrypoint /usr/local/bin/roll-health /usr/local/bin/node /bin/' \
     'COPY --from=image /var/lib/dpkg/status /etc/roll/rds-global-bundle.pem /base/' \
-    'COPY --from=image /opt/roll/dashboard /dashboard' |
-    bounded 600 "release of $tag: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
+    'COPY --from=image /opt/roll/dashboard /dashboard')" || return 1
   [ -s "$tmp/image/bin/rolld" ] && [ -s "$tmp/image/dashboard/server.mjs" ] || return 1
   protocol=$(LC_ALL=C grep -aoE 'roll-swap-protocol-[0-9]+' "$tmp/image/bin/rolld" | head -n1 || true)
   made=$(jq -r 'map(select(startswith("ROLL_COMMITTED_AT=")))[0] // "" | sub("^ROLL_COMMITTED_AT="; "")' <<<"$env")
@@ -687,6 +700,52 @@ PREBUILT=$ROOT/deploy/cloud/.prebuilt
 # build: a build compiles what changed and what depends on it, then links. The image's
 # `rolld-prebuilt` stage takes them (Dockerfile). Linked with mold. Needs an arm64 Linux host with
 # Rust, libclang, mold and sccache (the deploy workflow's build job sets them up).
+# Runs build command $2… for commit $1 beside the fleet builder: whichever has it first. The
+# builder's image stops the command and prints `reuse=true` (and `tag=`, a newer commit's); RACE
+# is then `builder`, else `own` once the command is done. A builder that's down costs nothing.
+RACE_POLL=${RACE_POLL:-10}
+race_builder() {
+  local tag=$1 pid found start=$SECONDS rc=0 state
+  shift
+  RACE=own
+  if ! with_builder; then
+    (cd "$ROOT" && "$@")
+    return
+  fi
+  state=$(mktemp)
+  ensure_builder "$state" &
+  # Its own process group, so stopping it stops the compilers under it too.
+  set -m
+  (cd "$ROOT" && exec "$@") >&2 &
+  pid=$!
+  set +m
+  while kill -0 "$pid" 2>/dev/null; do
+    if found=$(builder_image "$tag"); then
+      RACE=builder
+      kill -TERM -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo reuse=true
+      [ -z "$found" ] || echo "$found"
+      echo builder=up
+      return 0
+    fi
+    sleep "$RACE_POLL"
+  done
+  wait "$pid" || rc=$?
+  # Running all that time and nothing published: stuck. The next deploy starts it again.
+  case $(cat "$state") in
+    running)
+      if (( SECONDS - start > 1500 )); then
+        log "the fleet builder runs but published nothing in $(( (SECONDS - start) / 60 )) minutes: stopping it"
+        bounded 60 "stopping the fleet builder" bash "$(dirname "${BASH_SOURCE[0]}")/builder/provision.sh" stop || true
+        echo builder=stuck
+      fi
+      ;;
+    down) echo builder=down ;;
+  esac
+  return "$rc"
+}
+
 cmd_build() {
   outputs
   local tag
@@ -701,7 +760,7 @@ cmd_build() {
     # The cache unreachable: compile without it, never fail the build.
     export SCCACHE_IGNORE_SERVER_IO_ERROR=1
     sccache --stop-server >/dev/null 2>&1 || true
-    sccache --start-server
+    sccache --start-server >&2
   else
     log "no compiler cache (sccache, or the stack's BuildCacheBucket, is missing): building everything"
   fi
@@ -709,8 +768,9 @@ cmd_build() {
   local jobs=()
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(-j "$CARGO_BUILD_JOBS")
   log "building rolld and roll-fetch (fleet profile)"
-  (cd "$ROOT" && cargo build --locked "${jobs[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
+  race_builder "$tag" cargo build --locked "${jobs[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch || return 1
   [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats >&2 || true
+  [ "$RACE" = own ] || return 0
   rm -rf "$PREBUILT" && mkdir -p "$PREBUILT"
   cp "$ROOT/target/fleet/rolld" "$ROOT/target/fleet/roll-fetch" "$PREBUILT/"
   strip --strip-debug "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
@@ -766,52 +826,31 @@ newer_image() {
   return 1
 }
 
-# The fleet builder's VM stops when its processes exit (the guest out of memory, a crash) and, being
-# reserved, stays stopped: every deploy after it then builds on GitHub. A deploy starts it again;
-# its sealed setup and push key are kept. Quiet when the key or the API can't be reached.
-wake_builder() {
-  local key id
-  key=$(AWS_MAX_ATTEMPTS=1 aws secretsmanager get-secret-value --secret-id "$STACK/machines-api-key" \
-    --query SecretString --output text 2>/dev/null) && [[ $key == mk_* ]] || return 0
-  builder() {
-    curl -fsS --max-time 15 --config <(printf 'header = "Authorization: Bearer %s"\n' "$key") \
-      "https://machines.roll.sh/v1/machines$1" "${@:2}"
-  }
-  id=$(builder '?metadata.role=roll-main-builder' 2>/dev/null |
-    jq -r '.machines[] | select(.state == "stopped") | .id' 2>/dev/null) || return 0
-  [[ $id =~ ^m_[a-z0-9]+$ ]] || return 0
-  if builder "/$id/start" -X POST -H 'Content-Type: application/json' -d '{}' >/dev/null 2>&1; then
-    log "fleet builder $id was stopped: started it again"
-  else
-    log "fleet builder $id is stopped and didn't start"
-  fi
+# Whether deploys use the fleet builder (the repository variable FLEET_BUILDER, main pushes only).
+with_builder() { [ "${FLEET_BUILDER:-}" = true ]; }
+
+# The fleet builder running, started again or replaced (builder/provision.sh ensure), in the
+# background of a build that doesn't wait for it: its word goes to $1. A dead builder once made
+# every deploy of six days wait 12 minutes for it, and nobody was told (2026-12-16 to 22).
+ensure_builder() {
+  local word
+  word=$(bounded 420 "the fleet builder" bash "$(dirname "${BASH_SOURCE[0]}")/builder/provision.sh" ensure) || word=down
+  log "fleet builder: $word"
+  echo "$word" >"$1"
 }
 
-# The push timestamp includes time spent queued for a hosted runner. Prints `tag=<commit>` when
-# it takes a newer main commit's image instead of $1's.
-wait_for_builder() {
-  local tag=$1 pushed=${FLEET_PUSHED_AT:-} now deadline newer
-  [[ $pushed =~ ^[1-9][0-9]{9}$ ]] || return 1
-  now=$(date +%s)
-  (( pushed <= now )) || return 1
-  wake_builder
-  deadline=$((pushed + 720))
-  while :; do
-    if AWS_MAX_ATTEMPTS=1 image_exists "$tag"; then
-      log "fleet builder published $tag"
-      return 0
-    fi
-    if newer=$(newer_image "$tag"); then
-      log "fleet builder published $newer, which includes $tag: deploying that"
-      echo "tag=$newer"
-      return 0
-    fi
-    now=$(date +%s)
-    (( now < deadline )) || break
-    sleep "$(( deadline - now < 15 ? deadline - now : 15 ))"
-  done
-  log "fleet builder image unavailable, building on GitHub"
-  return 1
+# The fleet builder's image for commit $1, if it's in ECR: its own, or a newer main commit's
+# (`tag=<commit>` on stdout then).
+builder_image() {
+  local newer
+  if AWS_MAX_ATTEMPTS=1 image_exists "$1"; then
+    log "fleet builder published $1"
+  elif newer=$(newer_image "$1"); then
+    log "fleet builder published $newer, which includes $1: deploying that"
+    echo "tag=$newer"
+  else
+    return 1
+  fi
 }
 
 cmd_plan() {
@@ -820,7 +859,7 @@ cmd_plan() {
   [ "${GITHUB_ACTIONS:-}" = true ] && [ "${GITHUB_SHA:-}" = "$tag" ] ||
     die "plan requires an Actions checkout of GITHUB_SHA"
   outputs
-  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")" || wait_for_builder "$tag"; then
+  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")" || { with_builder && builder_image "$tag"; }; then
     echo build=false
     echo reuse=true
     return

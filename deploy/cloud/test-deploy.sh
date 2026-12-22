@@ -32,18 +32,32 @@ digest_of() {
     *) return 1 ;;
   esac
 }
+# A build races the fleet builder: the builder's image stops it, a dead builder never holds it up.
 (
-  FLEET_PUSHED_AT=1800000000
-  fixture_time=1800000710
-  date() { echo "$fixture_time"; }
-  sleep() { [[ $1 == 10 ]] || exit 1; fixture_time=$((fixture_time + $1)); }
-  image_exists() { [[ $1 == "$GITHUB_SHA" && $fixture_time == 1800000720 ]]; }
-  cmd_plan | grep -qx reuse=true
-  image_exists() { return 1; }
-  wait_for_builder "$GITHUB_SHA" && exit 1
-  saved=none
+  FLEET_BUILDER=true RACE_POLL=0.1 saved=none
+  ensure_builder() { echo running >"$1"; }
+  image_exists() { [[ $1 == "$GITHUB_SHA" && -f published ]]; }
   cmd_plan | grep -qx build=true
-  [[ $fixture_time == 1800000720 ]]
+  won=$(race_builder "$GITHUB_SHA" bash -c 'touch published; sleep 60 & echo $! >compiler; wait; touch finished')
+  grep -qx reuse=true <<<"$won"
+  grep -qx builder=up <<<"$won"
+  [[ ! -f finished ]]
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$(cat compiler)" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$(cat compiler)" 2>/dev/null; then exit 1; fi
+  cmd_plan | grep -qx reuse=true
+  rm published
+  ensure_builder() { echo down >"$1"; }
+  [[ $(race_builder "$GITHUB_SHA" sleep 0.3) == builder=down ]]
+  if race_builder "$GITHUB_SHA" false >/dev/null; then exit 1; fi
+)
+# An export BuildKit never answers is stopped and asked again.
+(
+  bounded() { shift 2; "$@"; }
+  docker() { cat >>exports; [[ $(wc -l <exports) -gt 1 ]]; }
+  export_image fixture image "$ROOT/export" "FROM fixture"
+  [[ $(wc -l <exports) -eq 2 ]]
+  docker() { cat >/dev/null; return 124; }
+  if export_image fixture image "$ROOT/export" "FROM fixture"; then exit 1; fi
 )
 saved=none
 plan=$(cmd_plan)
@@ -309,8 +323,7 @@ grep -q 'in ALARM after the swap' alarm.log
   if (SWAP_TIMEOUT=0 watch_swap base new "$(fleet_nodes)") 2>failure; then exit 1; fi
   grep -q "didn't recover" failure
 )
-# A deploy waiting for its commit ships a newer main commit's image instead (which includes it),
-# and waits for its own when no newer one has an image.
+# A deploy ships a newer main commit's image when its own has none (it includes it).
 (
   first=$GITHUB_SHA
   git remote add origin "$ROOT"
@@ -318,16 +331,10 @@ grep -q 'in ALARM after the swap' alarm.log
   commit
   later=$GITHUB_SHA
   git update-ref refs/heads/main "$later"
-  FLEET_PUSHED_AT=1800000000
-  fixture_time=1800000000
-  date() { echo "$fixture_time"; }
-  sleep() { fixture_time=$((fixture_time + $1)); }
   image_exists() { return 1; }
   aws() { [[ $* == *"batch-get-image"*"imageTag=$later"* ]] && printf '%s\n' "$later"; }
-  [[ $(wait_for_builder "$first") == "tag=$later" ]]
-  [[ $fixture_time == 1800000000 ]]
+  [[ $(builder_image "$first") == "tag=$later" ]]
   aws() { return 1; }
-  if wait_for_builder "$first" >/dev/null; then exit 1; fi
-  [[ $fixture_time == 1800000720 ]]
+  if builder_image "$first" >/dev/null; then exit 1; fi
 )
 echo "deploy checks passed"

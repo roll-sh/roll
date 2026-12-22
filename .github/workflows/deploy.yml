@@ -43,11 +43,13 @@ jobs:
       # false: the fleet already runs this commit's image (it changed nothing the image is built from).
       deploy: ${{ steps.changed.outputs.deploy }}
       # The image this run ships: its commit's, or a newer main commit's the fleet builder made.
-      tag: ${{ steps.plan.outputs.tag || github.sha }}
+      tag: ${{ steps.plan.outputs.tag || steps.rust.outputs.tag || github.sha }}
     env:
       AWS_REGION: us-east-1
       ROLL_CLOUD_STACK: roll-cloud
       TAG: ${{ github.sha }}
+      # Main pushes race the fleet builder (deploy.sh race_builder): whichever has the image first.
+      FLEET_BUILDER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_BUILDER || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: aws-actions/configure-aws-credentials@v5
@@ -60,8 +62,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Look up fleet binaries
         id: plan
-        env:
-          FLEET_PUSHED_AT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_BUILDER == 'true' && github.event.repository.pushed_at || '' }}
         run: deploy/cloud/deploy.sh plan >>"$GITHUB_OUTPUT"
       # rolld's release link takes most of the runner's 16 GB.
       - name: Swap
@@ -88,11 +88,22 @@ jobs:
       - name: Build tools
         if: steps.plan.outputs.build == 'true'
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+      # Stops as soon as the fleet builder has published this commit (or a newer one).
       - name: Build rolld
+        id: rust
         if: steps.plan.outputs.build == 'true'
         shell: bash
         timeout-minutes: 60
-        run: deploy/cloud/deploy.sh build 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
+        run: deploy/cloud/deploy.sh build 2> >(tee -a "$RUNNER_TEMP/deploy.log" >&2) >>"$GITHUB_OUTPUT"
+      # Loud: while the builder is down every deploy takes GitHub's half hour. An open issue says so
+      # until a deploy takes the builder's image again.
+      - name: Report the builder
+        if: steps.rust.outputs.builder != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILDER_STATE: ${{ steps.rust.outputs.builder }}
+        run: deploy/cloud/report.sh builder "$BUILDER_STATE"
       # A build past 75 minutes is stuck or swapping, and fails (and opens the failure issue)
       # instead of holding the queue.
       - name: Build and push
@@ -100,15 +111,15 @@ jobs:
           FLEET_KEY: ${{ steps.plan.outputs.key }}
           FLEET_ROLLD: ${{ steps.plan.outputs.rolld }}
           FLEET_FETCH: ${{ steps.plan.outputs.fetch }}
-          PLAN_TAG: ${{ steps.plan.outputs.tag }}
+          PLAN_TAG: ${{ steps.plan.outputs.tag || steps.rust.outputs.tag }}
         shell: bash
         timeout-minutes: 75
         run: deploy/cloud/deploy.sh push "${PLAN_TAG:-$TAG}" 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
       - name: Anything to deploy
-        if: steps.plan.outputs.reuse == 'true'
+        if: steps.plan.outputs.reuse == 'true' || steps.rust.outputs.reuse == 'true'
         id: changed
         env:
-          PLAN_TAG: ${{ steps.plan.outputs.tag }}
+          PLAN_TAG: ${{ steps.plan.outputs.tag || steps.rust.outputs.tag }}
         shell: bash
         run: |
           if deploy/cloud/deploy.sh unchanged "${PLAN_TAG:-$TAG}"; then echo deploy=false; else echo deploy=true; fi >>"$GITHUB_OUTPUT"

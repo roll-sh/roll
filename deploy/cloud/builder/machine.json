@@ -11,8 +11,8 @@
   },
   "env": {},
   "size": {
-    "vcpus": 10,
-    "memory_mb": 32768,
+    "vcpus": 16,
+    "memory_mb": 49152,
     "disk_gb": 128
   },
   "image": "public.ecr.aws/s7b9u4q5/roll-builder-base@sha256:bcb15982a5e056b7fc3148c3e9ebddbb024ee8eca965735d549db022fe1191f2",
