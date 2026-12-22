@@ -14,6 +14,8 @@ pub mod discard;
 mod dirlock;
 pub mod durable;
 pub mod fileio;
+mod group;
+pub(crate) use group::{CommitDelay, Writer};
 mod hot;
 pub mod keys;
 pub mod point;
@@ -966,7 +968,9 @@ pub struct Store {
     /// Every commit up to this one is fsynced.
     durable: Padded<AtomicU64>,
     /// Held by the commit fsyncing the WAL for every commit appended so far.
-    sync_lock: Padded<Mutex<()>>,
+    /// The leader leaves the measured time of its fdatasync for the next one.
+    sync_lock: Padded<Mutex<std::time::Duration>>,
+    writers: Arc<()>,
     /// Commits waiting for another's fsync sleep here (`wait_durable`), woken when
     /// `durable` advances (`made_durable`): they used to queue on `sync_lock`, spinning.
     durable_wait: Padded<(Mutex<()>, parking_lot::Condvar)>,
@@ -1306,7 +1310,8 @@ impl Store {
             visible: Padded(AtomicU64::new(last_ts)),
             assigned: Padded(AtomicU64::new(last_ts)),
             durable: Padded(AtomicU64::new(last_ts)),
-            sync_lock: Padded(Mutex::new(())),
+            sync_lock: Padded(Mutex::new(std::time::Duration::ZERO)),
+            writers: Arc::default(),
             durable_wait: Padded((Mutex::new(()), parking_lot::Condvar::new())),
             next_id: AtomicU64::new(next_id),
             snapshots: Padded(Mutex::new(BTreeMap::new())),
@@ -2200,11 +2205,15 @@ impl Store {
     /// Wait until commit `ts` is fsynced (and so visible), fsyncing the WAL for every commit
     /// appended so far when no other commit is doing it.
     fn wait_durable(&self, ts: u64) -> Result<()> {
+        self.wait_group(ts, CommitDelay::OFF)
+    }
+
+    fn wait_group(&self, ts: u64, delay: CommitDelay) -> Result<()> {
         while self.durable.load(Ordering::Acquire) < ts {
             self.check_wal_open(ts)?;
             // Another commit is fsyncing: sleep until it is done (it may cover this one),
             // then sync if it didn't.
-            let Some(_g) = self.sync_lock.try_lock() else {
+            let Some(mut _g) = self.sync_lock.try_lock() else {
                 let mut w = self.durable_wait.0.0.lock();
                 while self.durable.load(Ordering::Acquire) < ts && self.sync_lock.is_locked()
                     && !self.closed.load(Ordering::Acquire)
@@ -2226,6 +2235,10 @@ impl Store {
                 if self.closed.load(Ordering::Acquire) {
                     continue;
                 }
+                self.gather_for_sync(&mut c, delay, *_g);
+                if self.closed.load(Ordering::Acquire) {
+                    continue;
+                }
                 c.wal.flush().map(|_| (c.wal.handle(), self.assigned.load(Ordering::Acquire)))
             };
             let (file, upto) = match written {
@@ -2235,12 +2248,14 @@ impl Store {
                     return Err(e.fatal());
                 }
             };
+            let started = std::time::Instant::now();
             if let Err(e) = file.sync_data() {
                 // The commits are in the memtable already and can't be taken back: the
                 // store stops (Postgres PANICs on a failed WAL fsync).
                 self.fence();
                 return Err(crate::error::Error::from(e).fatal());
             }
+            *_g = started.elapsed();
             self.durable.fetch_max(upto, Ordering::AcqRel);
             self.visible.fetch_max(upto, Ordering::AcqRel);
             // (Woken once the fsync is over: a commit appended after `upto` syncs next.)
@@ -2280,12 +2295,25 @@ impl Store {
     /// commit lock through their own fsync, so they took turns at the disk's latency.
     pub fn commit_grouped(
         self: &Arc<Self>,
+        writes: Vec<(Vec<u8>, Option<Bytes>)>,
+        check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
+        appended: impl FnOnce(u64),
+        after: impl FnOnce(u64),
+    ) -> Result<u64> {
+        self.commit_in_group(self.writer(), CommitDelay::Auto, writes, check, appended, after)
+    }
+
+    pub(crate) fn commit_in_group(
+        self: &Arc<Self>,
+        writer: Option<Writer>,
+        delay: CommitDelay,
         mut writes: Vec<(Vec<u8>, Option<Bytes>)>,
         check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
         appended: impl FnOnce(u64),
         after: impl FnOnce(u64),
     ) -> Result<u64> {
         if !self.opts.sync || self.ingests(&writes) {
+            drop(writer);
             return self.commit_with(writes, check, after);
         }
         let rotate;
@@ -2357,9 +2385,10 @@ impl Store {
                 }
             }
             appended(ts);
+            drop(writer);
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
         }
-        self.wait_durable(ts)?;
+        self.wait_group(ts, delay)?;
         after(ts);
         if let Some(m) = &rotate {
             self.rotate_full(m);
