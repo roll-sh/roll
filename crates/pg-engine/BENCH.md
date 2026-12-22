@@ -3495,6 +3495,39 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
+
+| Plain dist | Instructions, base → change | Difference | Cycles, base → change | Client ms, base → change |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 1.0966 → 1.0968 G | +0.02% | 0.684 → 0.643 G | 314.7 → 314.7 |
+| OLTP load, 100k | 2.1564 → 2.1564 G | 0.00% | 1.241 → 1.183 G | 418.3 → 404.0 |
+| Analytic load, 200k | 6.3475 → 6.3463 G | -0.02% | 3.591 → 3.813 G | 1109.1 → 1199.4 |
+
+| OLTP | Instructions/op, base → change | Difference | Cycles/op, base → change | TPS, base → change |
+|---|---:|---:|---:|---:|
+| 100k point_select, 8 clients | 31,785 → 31,789 | +0.01% | 72,618 → 75,286 | 78,420 → 78,425 |
+| 100k range_scan_100, 8 clients | 239,660 → 240,635 | +0.41% | 312,812 → 331,289 | 30,116 → 22,158 |
+| 100k update_indexed, 8 clients | 81,927 → 81,532 | -0.48% | 212,361 → 218,954 | 24,024 → 22,950 |
+| 100k update_indexed, 32 clients | 89,967 → 94,008 | +4.49% | 265,103 → 265,525 | 22,650 → 24,200 |
+| 500k point_select, 8 clients | 33,529 → 32,771 | -2.26% | 80,372 → 80,738 | 73,902 → 81,981 |
+| 500k range_scan_100, 8 clients | 257,441 → 256,774 | -0.26% | 369,277 → 360,828 | 19,666 → 25,276 |
+| 500k update_indexed, 8 clients | 65,635 → 66,923 | +1.96% | 206,969 → 203,227 | 12,766 → 25,818 |
+
+| Conditions | Reading |
+|---|---|
+| Plain dist | `069fabe781` vs `478598db71`, means of both orders, fresh databases, 2 GiB cache and default durability. |
+| Lane A | Base first 4.21 foreign cores, change first 2.77. Busy lane. Use instructions only for the comparison. |
+| Work | Server user counters through CHECKPOINT, client time before CHECKPOINT. Five seconds per OLTP cell. The 500k heap had 5,154 updates before the point reads, then the ranges and indexed updates. |
+| Validation | Four ordered load digests and settings matched in all four runs. Zero client errors. PostgreSQL 18.6 matched on all 176 lines of the placement probe after the version string. |
+| Fixed work | Base first, 2.23 foreign cores. Each cell ran 100,000 operations on each build. Both final account digests matched. The five-second test had 33,861 to 158,575 operations on the 500k update. |
+
+| Fixed work | Instructions/op, base → change | Difference |
+|---|---:|---:|
+| 100k range_scan_100, 8 clients | 240,163 → 240,533 | +0.15% |
+| 100k update_indexed, 8 clients | 79,520 → 79,886 | +0.46% |
+| 100k update_indexed, 32 clients | 93,969 → 94,325 | +0.38% |
+| 500k update_indexed, 8 clients | 66,379 → 67,095 | +1.08% |
+
 ## Heap model memory and matched connections (cand/a367-22, 2026-12-22)
 
 | Fresh connect 100, quick scoreboard with SCRAM | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
@@ -36025,6 +36058,28 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Explicit commit_delay and commit_siblings (cand/a364-27e, 2026-12-22)
+
+| Lane B wire timings, 60000 µs setting, 0.19 foreign cores | PostgreSQL 18.6 ms | Plain dist f57a3d6ebe ms |
+|---|---:|---:|
+| No siblings required / one idle writer required and present | 61.24 / 61.29 | 61.47 / 61.57 |
+| One xid in another database | 61.31 | 61.53 |
+| PREPARE / COMMIT PREPARED / ROLLBACK PREPARED | 61.57 / 61.64 / 61.69 | 62.72 / 61.45 / 61.58 |
+| Reader / lock waiter / prepared sibling | 0.61 / 0.46 / 0.55 | 0.59 / 0.57 / 0.65 |
+| Below threshold / rolled back / zero / async / reset | 0.49 / 0.45 / 0.46 / 0.35 / 0.59 | 0.57 / 0.56 / 0.50 / 0.55 / 0.81 |
+
+| Default delay 0, plain dist, format 4, lane B | TPS a1d247bc27 / f57a3d6ebe | Change | CPU µs/op | User kcycles/op | Bytes/op |
+|---|---:|---:|---:|---:|---:|
+| TPC-B-like c1 | 2854 / 2895 | +1.45% | 335.12 / 330.26 | 596 / 592 | 9365 / 9357 |
+| INSERT c8 | 38762.5 / 38931 | +0.43% | 77.75 / 77.72 | 168 / 168 | 4472 / 4459 |
+
+| Conditions | Results |
+|---|---|
+| Base/new/new/base, 0.21 foreign cores | Fresh servers, fsync and synchronous_commit on, 2 GiB cache. pgbench prepared scale 1, 10 s c1. 100k OLTP load then 5 s INSERT c8. Both arms averaged 0.395 ms INSERT p99. |
+| Measured before replay | f57a3d6ebe replayed as bfb2bdcb36 on 423139b3fd with identical source diff. |
+| Scope | TPS excludes CHECKPOINT. Server CPU and writes include it. TPC-B user cycles are indicative because the per-thread and cgroup instruction totals differed by 2.4–10.6%. |
+| Dropped per-backend XID stores, 72f11670de | Against a1d247bc27, INSERT c8 lost 2.85% and 1.81% in timed pairs. Fixed 160k inserts/pass cost 0.78% more CPU. |
 
 ## Eight-client write profiles after writer-aware grouping (2026-12-22)
 
