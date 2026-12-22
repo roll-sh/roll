@@ -288,9 +288,9 @@ impl Prepared {
     }
 }
 
-/// Whether a commit now is asynchronous (synchronous_commit = off: `Store::commit_async`),
-/// with the WAL writer's delay (wal_writer_delay, ms). Its other levels (local,
-/// remote_write, remote_apply, on) all wait for the local WAL fsync: no synchronous standby.
+/// Capture SET LOCAL before transaction cleanup. Only synchronous_commit
+/// off uses the WAL writer's delay. All other levels wait for local fsync
+/// and use the leader's commit_delay (there is no synchronous standby).
 fn commit_settings(state: &SessionState, txn: &mut Txn) {
     let settings = state.settings.borrow();
     let hot = settings.hot();
