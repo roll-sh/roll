@@ -592,8 +592,8 @@ export interface BotRequest {
     text: string | null;
     turn?: string | null;
     sandbox?: { id?: string; status?: string; error?: string | null; image_pending?: boolean } | null;
-    /** A placement card's outcome: what was made (`{repo: "owner/name"}`), or why nothing was. */
-    place?: { made: { repo?: string } | null } | { error: string; code: string | null } | null;
+    /** A placement card's outcome: what was made (`{repo: "owner/name"}` or `{bot: "owner/handle"}`), or why nothing was. */
+    place?: { made: { repo?: string; bot?: string } | null } | { error: string; code: string | null } | null;
     /** An import's outcome (§4.6). */
     github?: { repo: string; level: "read" | "write"; import?: RepoImport | null } | { error: string; code?: string | null };
     /** An org card's outcome (§4.7): the org made, or why not. */
@@ -619,11 +619,11 @@ export interface ManageRequest {
 /** `BotRequest.place`: what's made, and whether the card asks where (a chat with no place yet) or
  * asks to cross into the other space. */
 export interface PlaceRequest {
-  /** "the repo notes" */
+  /** "the repo notes", "the bot @scribe" */
   what: string;
   ask: boolean;
-  /** A repo's: private unless the bot asked otherwise. */
-  visibility: "private" | "public" | null;
+  /** A repo's: private unless the bot asked otherwise. A bot's: `members` unless it did. */
+  visibility: "private" | "members" | "public" | null;
 }
 /** `BotRequest.profile_connect`: a service roll knows (`linear`) or an MCP server's URL, the
  * connection's name (its tools are `<name>__…`), and how the card names it. */

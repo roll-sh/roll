@@ -498,6 +498,7 @@ pub fn digest_matches(path: &Path, want: &str) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     /// A row of `/proc/net/tcp` and `tcp6` as the kernel writes it (a little-endian machine's): the
