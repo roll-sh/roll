@@ -51,6 +51,7 @@ PGDEF_PORT=${PGDEF_PORT:-55363}
 # SERVER_MEM (e.g. 8g) caps every server container's memory (docker --memory); the engine
 # sizes its shared caches from it. CACHE_MB explicitly overrides the block-cache capacity.
 MEMOPT=${SERVER_MEM:+--memory $SERVER_MEM}
+INITDB_ARGS="--locale=C --encoding=UTF8${BENCH_AUTH_HOST:+ --auth-host=$BENCH_AUTH_HOST}"
 port() {
   case $1 in pg) echo "$PG_PORT" ;; pgrust) echo "$PGRUST_PORT" ;; pgdef) echo "$PGDEF_PORT" ;;
     engine) echo "$ENGINE_PORT" ;; *) echo "unknown server: $1" >&2; return 2 ;; esac
@@ -82,7 +83,7 @@ pg_start() {
   # shellcheck disable=SC2086
   docker run -d --name "$n" --cpuset-cpus "$SERVER_CPUS" --shm-size=1g $MEMOPT \
     ${PG_CPU_SHARES:+--cpu-shares "$PG_CPU_SHARES"} $net -v "$n-data":/var/lib/postgresql \
-    -e POSTGRES_PASSWORD=pw -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" \
+    -e POSTGRES_PASSWORD=pw -e POSTGRES_INITDB_ARGS="$INITDB_ARGS" \
     "$PG_IMAGE" "$@" $listen >/dev/null
   i=0; until docker exec "$n" pg_isready -U postgres -h 127.0.0.1 -p "$inport" -q 2>/dev/null; do sleep 1; i=$((i+1)); [ $i -lt 60 ]; done
   sleep 2
@@ -167,19 +168,19 @@ pgrust-start)
   docker run -d --name "$PGRUST_NAME" --cpuset-cpus "$SERVER_CPUS" --shm-size=1g $MEMOPT \
     ${PG_CPU_SHARES:+--cpu-shares "$PG_CPU_SHARES"} --network host --ulimit stack=67108864 \
     -e RUST_MIN_STACK=33554432 -e PGPORT="$PGRUST_PORT" -v "$PGRUST_NAME-data":/var/lib/postgresql \
-    -e POSTGRES_PASSWORD=pw -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" \
+    -e POSTGRES_PASSWORD=pw -e POSTGRES_INITDB_ARGS="$INITDB_ARGS" \
     "$PGRUST_IMAGE" -c listen_addresses=127.0.0.1 -c max_stack_depth=60000 -c io_method=sync \
     -c max_connections=300 >/dev/null
   i=0
-  until docker exec "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select 1" >/dev/null 2>&1; do
+  until docker exec -e PGPASSWORD=pw "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select 1" >/dev/null 2>&1; do
     sleep 1; i=$((i+1)); [ $i -lt 180 ] || exit 1
   done
   # (The entrypoint's temporary server answers too: wait for the one that stays.)
   sleep 5
-  until docker exec "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select 1" >/dev/null 2>&1; do
+  until docker exec -e PGPASSWORD=pw "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select 1" >/dev/null 2>&1; do
     sleep 1; i=$((i+1)); [ $i -lt 180 ] || exit 1
   done
-  docker exec "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select version()"
+  docker exec -e PGPASSWORD=pw "$PGRUST_NAME" psql -U postgres -h 127.0.0.1 -p "$PGRUST_PORT" -Atc "select version()"
   ;;
 pgrust-stop)
   docker rm -f "$PGRUST_NAME" >/dev/null 2>&1 || true
