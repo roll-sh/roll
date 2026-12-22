@@ -402,7 +402,9 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - **Accepting**: an invite's link is `/dashboard/invites?org_invite=…`; the page also lists the person's
   pending org invites to accept or decline by id.
 - **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
-  scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
+  scoping Home's projects and Code's repositories; remembered per browser. The sidebar lists its
+  projects first, then every other the person reaches, each saying whose it is; opening one of those
+  doesn't switch the context (docs/code/agents-design.md, "Projects, open").
 - **Owner pickers**: New project always asks whose it is: you, an org you own or administer, or
   a new organisation made with it (named and checked in the dialog, made before the project, so
   the project, its new repositories and its bill are the org's from the start), starting from the

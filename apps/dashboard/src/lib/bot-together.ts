@@ -2,8 +2,8 @@
  * Bots working together, as the conversation reads it (docs/code/bots.md §4.4, §5.10–§5.13): who
  * started a turn when it wasn't the person (another bot's message, the answers coming back, roll's
  * line about a manager's goal), what a turn sent other bots, a bot's change that waits for the
- * person's yes, the agents a turn ran, a routine's schedule in words, and a manager's team in the
- * roster. Pure: the components draw what these say.
+ * person's yes, the agents a turn ran, a routine's schedule in words, and the
+ * roster's order. Pure: the components draw what these say.
  */
 
 import type { BotRequest, Exchange, ScheduledAsk, Turn } from "./bots-api";
@@ -168,47 +168,34 @@ export function routineWhen(x: Pick<ScheduledAsk, "cron" | "once" | "next_run_at
   return `Every ${m[1].replace(/s$/, "")} at ${at}`;
 }
 
-// ── a manager's team in the roster ──
+// ── the roster's order ──
 
-export interface Grouped<T> {
-  item: T;
-  /** 0 at the top level; a report sits one step under its manager. */
-  depth: number;
-  /** A manager's team as shown under it (its reports, and theirs). */
-  team: number;
+export interface RosterKey {
+  id: string;
+  owner: string;
+  handle: string;
+  reports_to: string | null;
+  created_at: number;
+  /** When the viewer and the bot last talked (Unix seconds); 0 for never. */
+  talked: number;
 }
 
 /**
- * Rows grouped under their managers, keeping the order they came in: a manager's row, then the
- * bots that report to it (each followed by its own team), then the next top-level row. A bot whose
- * manager isn't in the list stays at the top. `folded` managers keep their count and hide their team.
+ * The sidebar's bots in the order they stand in, which nobody has to arrange (docs/code/bots.md
+ * §10.2): the managers, oldest first; the bots that report to nobody, the last talked with first;
+ * then the managers' teams, each together. A bot whose manager isn't in the list reports to nobody.
  */
-export function groupTeams<T>(rows: readonly T[], key: (r: T) => { id: string; owner: string; handle: string; reports_to: string | null }, folded: (id: string) => boolean = () => false): Grouped<T>[] {
+export function rosterOrder<T>(rows: readonly T[], key: (r: T) => RosterKey): T[] {
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const byKey = rows.map((r) => ({ r, k: key(r) }));
-  const managerOf = (k: ReturnType<typeof key>) => (k.reports_to ? byKey.find((x) => same(x.k.owner, k.owner) && same(x.k.handle, k.reports_to!) && x.k.id !== k.id) : undefined);
-  const under = new Map<string, typeof byKey>();
-  const top: typeof byKey = [];
-  for (const x of byKey) {
-    const m = managerOf(x.k);
-    if (m) under.set(m.k.id, [...(under.get(m.k.id) ?? []), x]);
-    else top.push(x);
-  }
-  const out: Grouped<T>[] = [];
-  const seen = new Set<string>();
-  const size = (id: string, path: Set<string>): number => (under.get(id) ?? []).reduce((n, x) => (path.has(x.k.id) ? n : n + 1 + size(x.k.id, new Set([...path, x.k.id]))), 0);
-  const walk = (x: (typeof byKey)[number], depth: number) => {
-    if (seen.has(x.k.id)) return;
-    seen.add(x.k.id);
-    out.push({ item: x.r, depth, team: size(x.k.id, new Set([x.k.id])) });
-    if (folded(x.k.id)) return void markSeen(x.k.id);
-    for (const c of under.get(x.k.id) ?? []) walk(c, depth + 1);
-  };
-  const markSeen = (id: string) => {
-    for (const c of under.get(id) ?? []) if (!seen.has(c.k.id)) (seen.add(c.k.id), markSeen(c.k.id));
-  };
-  for (const x of top) walk(x, 0);
-  // A loop with no way in from the top (the server refuses one; a stale record could make it): still listed.
-  for (const x of byKey) walk(x, 0);
-  return out;
+  const all = rows.map((r) => ({ r, k: key(r) }));
+  type Item = (typeof all)[number];
+  const older = (a: Item, b: Item) => a.k.created_at - b.k.created_at || a.k.id.localeCompare(b.k.id);
+  const manager = new Map(all.map((x) => [x, x.k.reports_to ? all.find((m) => m !== x && same(m.k.owner, x.k.owner) && same(m.k.handle, x.k.reports_to!)) : undefined]));
+  const leads = new Set(manager.values());
+  const top = all.filter((x) => !manager.get(x));
+  return [
+    ...top.filter((x) => leads.has(x)).sort(older),
+    ...top.filter((x) => !leads.has(x)).sort((a, b) => b.k.talked - a.k.talked || older(a, b)),
+    ...all.filter((x) => manager.get(x)).sort((a, b) => older(manager.get(a)!, manager.get(b)!) || older(a, b)),
+  ].map((x) => x.r);
 }

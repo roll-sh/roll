@@ -135,11 +135,12 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
 ## Model access (`access.tsx`)
 
 - **Column:** the canvas reads left to right: where models come from, the machines, their projects
-  and agents. Access cards stand in a column of their own, `ACCESS_GAP` (168px) left of everything
+  and agents. Access cards (240px) stand in a column of their own, `ACCESS_GAP` (112px) left of everything
   laid out (`placeAccess`), never among threads or projects: the gateway, then the org's pool, then
-  endpoints, each as near as the column lets it to the middle of the machines connected to it.
-  While there are any, every machine keeps to the first column (one to a row growing down; the
-  idle ones in the left-most spot, `CanvasShape.left`), so no line crosses a card.
+  endpoints, from the canvas's top, so the first screen shows them (placed by their machines, they
+  sank and left its left third empty). While there are any, every machine keeps to the first column
+  (one to a row growing down; the idle ones too, `CanvasShape.access`), so no line crosses a card.
+  On a phone they sit under everything, with no lines: a machine's "via" chips say what it uses.
 - **Card:** the plain card frame (no tint), a 24px tile with the kind's icon, the kind as a mono
   uppercase label in `text-subtle`, the name, then mono address meta, "Runs on <machine>", and who
   uses it. While a port is being dragged, every card that can be connected gets a firmer border
@@ -331,17 +332,19 @@ state, or draw a project's logo inline (only in an `<img>`).
   phones). The list's height animates (`AnimatedHeight`) as tabs and searches change it.
   Settled and archived conversations never sit on a card.
 - **Projects on the canvas.** Each project gets a card to its machine's right in the horizontal
-  layout. An empty card shows the project tile, name and a muted thread count in its header,
-  with a secondary "Start an agent" button when it can run. Shared projects have one card
-  with an edge from each machine. The extra lines run in the gap between columns.
+  layout. An empty one that can run is one row (tile, name, path in mono, a secondary "Start"),
+  so the work keeps the canvas; one that can't says why under its header. Empty projects come after
+  the ones with threads (`workFirst`), side by side in rows, each with its own edge off a bus above
+  the row. The roll project a project is in sits at the end of its branch line. Shared projects have
+  one card with an edge from each machine. The extra lines run in the gap between columns.
 - **Keyboard focus on the canvas:** a focused card gets the 2px accent outline offset by 2px,
   like any focus; the focus-a-project chip is a raised chip (`bg-panel-2`, highlight) in the
   views bar with the project's name and an ×.
 - **Canvas panel:** `mx-2 mb-2 rounded-xl border border-line bg-canvas`. On a phone it's full
   bleed.
 - **Zoom bar:** glass, `rounded-[10px]`, `shadow-pop`, highlight, 28px buttons, the zoom in
-  tabular mono. Fit (`fitPlan`, `fitTo`) shows everything if that reads at 65 % or more (a phone
-  100 %); else, framed from the top, it zooms out as far as 55 % (titles still read) to keep
+  tabular mono. Fit (`fitPlan`, `fitTo`) shows everything if that reads at 55 % or more (a phone
+  100 %); else, framed from the top, it zooms out as far as 55 % (never further on its own: below it details turn to bars) to keep
   everything running, waiting on you or failed in view, clear of the prompt bar and the minimap's
   corner, and no card ends just above the bar. The layout is planned for that zoom (`planWraps`)
   with constraints first (see "The canvas at scale"). Fit again, when the first couldn't show
@@ -397,15 +400,36 @@ state, or draw a project's logo inline (only in an `<img>`).
   machine card's width, 296 px: a 32px tile with a plus, "Add a machine" at 13.5/590, one 12px
   subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
-- **The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`; docs/code/bots.md §10.2):
-  below Projects, an 11px subtle "Bots" header with the accent count of what waits on the viewer
-  and a + . "Needs you" (a 32px row, the question icon in accent, the count in mono) while there's
-  any. Then 42px rows: the head at 28px, the name at 12.5px/medium, one 11px line (the verb in
-  `text-muted` shimmering while it works, its argument in mono subtle; an asking line in accent;
-  "Paused" subtle), a mono clock at the right while it works. Hover is the bot's colour at 7%
-  (`color-mix` with `--bot-<name>`); the bot the panel shows, 11% plus the highlight. No "bot" chip
-  in the section. Six rows, then "Show all N". + opens New bot. Its hover card is `pop` (280px, to
-  the row's right): the head at 28px, the name, what it's doing, what it's on, the plan, Stop.
+- **The sidebar** (`components/workspace/sidebar.tsx`, 240px) is as little as it can be: the logo,
+  the org and a search icon (⌘K); Home, Inbox and Agents (32px, 13px, 16px icons); the bots; one
+  "Projects" row, shut until the viewer opens it (kept per browser, `roll.sidebar.projects`), with a
+  dot while a project has an alert or a preview waiting, and under it, even shut, the project the
+  viewer is in: where they are is always marked. The account on one line. Every name starts
+  on the same line: icons sit in a 26px slot, a bot's face width. The bots and projects share one
+  scroller that fades out over its last 20px. The month's spend is on Home and in the account's
+  menu; here, one danger line only when a payment failed or the usage ran out. Before adding a row,
+  a count or a second line here, find where else it belongs.
+- **Projects, open:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium,
+  and at the end only what's up (alerts, agents at work, previews, staged changes). The list is every
+  project the viewer reaches: the context's first (and, in their own, what they pinned from their
+  orgs), five of them past seven, then "N more" with the pictures of whose the rest are. One that
+  isn't the context's own says whose it is (`whoseProject`, `lib/org-scope.ts`): the owner's picture,
+  13px, on the icon's corner, and their name under the project's at 10.5px in faint text. Someone
+  invited to one project of an org sees that org there too. Opening one never moves the viewer to
+  another context: the row, and the crumb over the page, say where it lives. The one they're in and
+  any with an alert or a waiting preview always show. Its hover card is the canvas small, whose it
+  is, what runs and the month's spend; its "…" (and a right-click) has Settings, a pin, Move to top.
+- **Putting rows in order** (`components/workspace/reorder.tsx`, `lib/arrange.ts`), projects and bots
+  alike: press and drag (5px makes it a drag, not a click); the held row lifts onto a `panel-2`
+  surface with a soft shadow, the others slide out of its way (180ms), it settles where it's let go
+  (180ms), Escape puts it back, and the list scrolls at its edges. ⌥↑/⌥↓ move the focused row, said
+  to a screen reader. Each context keeps its own order of projects, per browser. A finger scrolls.
+- **The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`; docs/code/bots.md §10.2): an
+  11px subtle "Bots" header with a + , then 36px rows: the head at 26px, the name at 13px/medium
+  (600 with something for the viewer), and at the end an accent pill with the number, or "working"
+  at 11px shimmering. Hover is the bot's colour at 7% (`color-mix` with `--bot-<name>`); the bot the
+  panel shows, 11% plus the highlight. Its hover card is `pop` (280px, beside the sidebar): the head
+  at 32px, the name, what it's doing or last said, what it's on, the plan, Stop.
 - **The teammate panel** (`components/bots/teammate-host.tsx`) sits 8px from the right edge
   in a `bg-sheet` surface with `border-line-2`, `shadow-sheet` and the highlight. It sits above the
   page at z 45 and below dialogs. It opens at 540px. Drag the left grip or use the arrow keys
@@ -477,7 +501,7 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 | state loops | the busy border and pulse dots breathe over 1.6s; shimmer runs 1.8s; no flashing |
 | a pill that opens into a composer (the canvas's prompt bar) | one structure in both states: the text line never moves; the rest grows from nothing (grid rows 0fr → 1fr) while the radius eases from a pill to 16px, 240ms on the emphasized ease-out `(0.2,0,0,1)` (seen moving the whole way; on `--ease-out-soft` it was 78% there in 60ms and read as a jump); its contents fade and rise 4px, 60ms behind; closing is the same backwards |
 | the teammate panel opening and closing | slides in from the window's edge (translate and fade, 260ms on the drawer curve) while the frame's gap grows in step; out the same way on the leave curve, inert as it goes, unmounting after 260ms. What it shows switching: the new bot or Needs you crossfades in place (`bot-arrive`) |
-| the sidebar's Bots rows | a row changing place slides from where it was (FLIP, 220ms, `(0.23,1,0.32,1)`); its line crossfades (150ms); Needs you and "Show all" fold their height (200ms); the section grows in once when the team is first read. Heads move on one shared ticker per page (bot-motion.ts); under 32px they move further so a working bot reads as busy at 28px, still without overshoot |
+| the sidebar's Bots rows | they change places only when the viewer moves one; a bot made while the page is open slides in (200ms); Projects fades in as it opens (150ms); the section grows in once when the team is first read. Heads move on one shared ticker per page (bot-motion.ts); under 32px they move further so a working bot reads as busy at 26px, still without overshoot |
 | inside the teammate panel and New bot | Profile and Work slide over the chat and are inert when shut. A settings group folds its height (`Collapse`). New bot grows from its trigger (200ms). Its face crossfades in (`bot-arrive`) as the face or colour changes |
 
 The drawer curve `cubic-bezier(0.32,0.72,0,1)` is T3's `--ease-drawer`. Every keyframe class is

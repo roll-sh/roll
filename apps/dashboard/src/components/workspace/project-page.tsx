@@ -35,7 +35,7 @@ import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
-import { useFollowScope, useOrgs } from "@/lib/org-scope";
+import { useOrgs } from "@/lib/org-scope";
 import { LivesIn, PinButton } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
@@ -125,11 +125,10 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
 
 function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; tab: ProjectTab; children?: ReactNode }) {
   const navigate = useNavigate();
-  // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
-  useFollowScope(project.owner || null);
   // Where it really lives, named beside it; a person may pin it to their own view.
   const orgs = useOrgs();
-  const owningOrg = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;
+  const memberOf = orgs.orgs.find((o) => o.id === project.owner);
+  const owningOrg = memberOf ?? project.org;
   // The tab says which project, and which of its pages ("Previews · shop").
   useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
@@ -501,7 +500,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             <span className="max-md:hidden">Agents</span>
             <AgentsWorking repos={repos} />
           </button>
-          {owningOrg && <PinButton kind="project" refId={project.id} compact />}
+          {memberOf && <PinButton kind="project" refId={project.id} compact />}
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>

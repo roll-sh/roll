@@ -4004,30 +4004,30 @@ is the machine id from the first turn until that machine goes away, and `home_on
 the connection. Public profiles keep only the kind and label of the home.
 
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
-below Projects; the phone's drawer has it too)
-- A messenger's roster: one row per bot the viewer works with (theirs and their orgs'): the
-  living head at 28px (`BotAvatar` with its state and `activity`, "writing" while the answer
-  streams, asleep when off or paused), the name, the time of the viewer's chat's last line at the
-  right (muted, mono; a clock while it works), and one line (`rosterLine`, `lib/bots-team.ts`):
-  what it's doing while it works ("Reading src/lib.rs", "Asks: Keep going with the rest?"), else
-  why it can't run ("Paused."), else the chat's last line ("You: …" for the viewer's own), else
-  its role when they've never written. Unread replies put a count in the accent and brighten the
-  name; they clear as the chat is read. No "bot" chip inside the section. Its colour tints the
-  row faintly on hover (7%) and while its panel is open (11%).
+right under the nav; the phone's drawer has it too)
+- A face and a name each, and nothing else unless it's for the viewer (their request: the sidebar
+  must be clean and confuse nobody). At a row's end: a number in the accent for what the bot has
+  for them (its question, its unread replies), which also brightens the name; else "working"
+  while it's at work. No last lines, times, groups or "bot" chips here: what it's doing, asks or
+  last said (`rosterLine`, `lib/bots-team.ts`) is in the hover card, its chat, and the row's
+  accessible name. The head is alive at 26px (`BotAvatar` with its state and `activity`, asleep
+  when off or paused). Its colour tints the row faintly on hover (7%) and while its chat is open
+  (11%), beside the page or full screen.
+- Nobody has to arrange them (`rosterOrder`, `lib/bot-together.ts`, pure): managers first, then the bots
+  that report to nobody, the last talked with first, then the managers' teams. The order is settled
+  when that set of bots first shows, so no message and no work ever moves a row. A person can: they
+  drag a row (⌥↑/⌥↓ on it, or "Move to top" in its menu), and from then on the bots stand as they
+  put them, a new one after them, until "Back to roll's order" (`lib/arrange.ts`, kept per browser).
+- The first six show (all of seven), with any other that has something for the viewer or whose chat
+  is open, in its own place; **N more** opens the rest. **+** opens New bot (screen 3).
 - Right-click or the row's hover **…** opens a `pop` menu: Open, Profile, Start fresh, and Pause
   or Resume for whoever may.
-- The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
-  first, then working, on hold, idle, off (stopped or paused); newest chat first within each,
-  then by name. A row that changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
-- The header's count is only what waits on the viewer; **Needs you** sits at the top while there
-  is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
-- The first eight rows show; **Show all N** opens the rest in place.
-- A manager's team sits under it (`groupTeams`, `lib/bot-together.ts`: each report after its
-  manager, indented 14px with a hairline guide, in the order the rows sort), with the team's
-  size in mono after its name and a chevron in the gutter that folds it away (kept per browser,
-  `roll.bots.folded`). A bot that just joined the roster slides in (200 ms; none under reduced
-  motion).
-- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
+- The row model is `teamRow` (`lib/bots-team.ts`, pure): asking the viewer, working, on hold, idle
+  or off (stopped or paused), and the words for it.
+- **Needs you** (every bot's open questions in one list) is `/dashboard/bots/inbox`, from ⌘K; in the
+  sidebar each question is its own bot's number. A bot made while the page is open slides in
+  (200 ms; none under reduced motion).
+- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card beside the sidebar: its head, its name,
   what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
   while it works. Nothing else.
 - A row is a link to the bot's expanded address; a plain click opens the panel instead.

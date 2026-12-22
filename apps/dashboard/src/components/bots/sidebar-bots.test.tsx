@@ -1,4 +1,4 @@
-import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRequest, BotRow, Chat, ChatLast, InboxItem } from "@/lib/bots-api";
@@ -18,11 +18,15 @@ const { useBotStream } = await import("@/lib/bots-live");
 const { resetInbox } = await import("@/lib/bots-inbox");
 
 const bot = (handle: string, over: Partial<BotRow> = {}) =>
-  ({ id: `bot_${handle}`, owner: "acme", handle, display_name: handle[0].toUpperCase() + handle.slice(1), avatar: { kind: "generated" }, state: "active", estop: false, busy: 0, display: "done", waiting: null, updated_at: T0, personal: false, home: { kind: "sandbox", size: "small" }, chat: null, ...over }) as unknown as BotRow;
+  ({ id: `bot_${handle}`, owner: "acme", handle, display_name: handle[0].toUpperCase() + handle.slice(1), avatar: { kind: "generated" }, state: "active", estop: false, busy: 0, display: "done", waiting: null, updated_at: T0, personal: false, home: { kind: "sandbox", size: "small" }, chat: null, reports_to: null, created_at: T0, ...over }) as unknown as BotRow;
 const ask: BotRequest = request({ title: "@rev needs your answer", body: "Keep going with the rest?", options: [{ id: "next", label: "Keep going", primary: true }] });
 const item: InboxItem = { owner: "acme", bot: publicBot(), request: ask, subject: session().subject };
-const rowOf = (name: string) => within(screen.getByRole("region", { name: "Bots" })).getAllByRole("listitem").find((l) => l.textContent?.startsWith(name))!;
-const order = () => within(screen.getByRole("region", { name: "Bots" })).getAllByRole("listitem").map((l) => l.textContent?.match(/^[A-Z][a-z]+/)?.[0]);
+/** Every bot the section shows, by its link's name ("Rev, 2 unread: …"): a row shows only the face, the name and a number. */
+const items = () => within(screen.getByRole("region", { name: "Bots" })).getAllByRole("listitem");
+const nameOf = (li: HTMLElement) => within(li).getAllByRole("link")[0].getAttribute("aria-label")!.match(/^\w+/)![0];
+const rowOf = (name: string) => items().find((l) => nameOf(l) === name)!;
+const said = (name: string) => within(rowOf(name)).getAllByRole("link")[0].getAttribute("aria-label")!;
+const order = () => items().map(nameOf);
 
 /** The panel's chat card for a request, as the chat renders it (`useAnswer` and its choices). */
 function Card({ r }: { r: BotRequest }) {
@@ -47,30 +51,42 @@ describe("the sidebar's bots", () => {
     expect(screen.getByRole("link", { name: "Sign in as yourself" })).toHaveAttribute("href", "/dashboard/people?yourself=1");
   });
 
-  it("follows each bot live: what it's doing, asking first, off last", async () => {
+  it("follows each bot live, a number when it asks, and never moves", async () => {
     render(<SidebarBots />);
     await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Scribe"]));
-    expect(rowOf("Scribe")).toHaveTextContent("Paused");
+    expect(said("Scribe")).toContain("Paused");
 
     act(() => applyTeamEvent({ type: "bot_session", session: session({ display: "working", updated_at: T0 + 5, live: liveOf(step({ status: "running", arg: "src/retry.ts" })) }) }));
-    expect(rowOf("Rev")).toHaveTextContent("Reading");
-    expect(rowOf("Rev")).toHaveTextContent("src/retry.ts");
-    expect(order()).toEqual(["Rev", "Fixer", "Scribe"]);
+    expect(said("Rev")).toContain("Reading");
+    expect(said("Rev")).toContain("src/retry.ts");
+    expect(order()).toEqual(["Fixer", "Rev", "Scribe"]);
 
-    // It asks: on top, its question in its line, the count in the header.
+    // It asks: its question is what the row says, and its number.
     act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { display: "needs_you", updated_at: T0 + 6 }) }));
     act(() => resetInbox({ status: "ready", items: [item] }));
-    expect(rowOf("Rev")).toHaveTextContent("Asks: Keep going with the rest?");
-    expect(screen.getByLabelText("1 waiting for you")).toBeInTheDocument();
+    expect(said("Rev")).toContain("Asks: Keep going with the rest?");
+    expect(rowOf("Rev")).toHaveTextContent("Rev1");
 
-    // Its turn ends: back to idle, no line.
+    // Its turn ends: back to a face and a name.
     act(() => resetInbox({ status: "ready", items: [] }));
     act(() => applyTeamEvent({ type: "bot_session", session: session({ open: false, display: "done", updated_at: T0 + 9, turns: [turn({ state: "done" })] }) }));
-    expect(rowOf("Rev")).not.toHaveTextContent(/Reading|Asks/);
+    expect(said("Rev")).toBe("Rev");
+    expect(rowOf("Rev")).toHaveTextContent(/^Rev$/);
     expect(order()).toEqual(["Fixer", "Rev", "Scribe"]);
   });
 
-  it("reads like a messenger: each chat's last line, newest first, its unread count until it's read, what it's doing while it works", async () => {
+  it("keeps the order the viewer puts them in", async () => {
+    render(<SidebarBots />);
+    await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Scribe"]));
+    act(() => void fireEvent.keyDown(within(rowOf("Scribe")).getAllByRole("link")[0], { key: "ArrowUp", altKey: true }));
+    expect(order()).toEqual(["Fixer", "Scribe", "Rev"]);
+    // A bot made later follows the ones that were placed.
+    act(() => applyTeamEvent({ type: "bot", bot: bot("ann", { updated_at: T0 + 1 }) }));
+    expect(order()).toEqual(["Fixer", "Scribe", "Rev", "Ann"]);
+    localStorage.clear();
+  });
+
+  it("says each chat's last line and its unread count until it's read, the last talked with first, and stays in that order", async () => {
     const chat = (text: string, from: ChatLast["from"], at: number, unread: number, by: string | null = null) => ({ id: "bss_c", display: "done" as const, updated_at: at, last: { text, at, from, by }, unread });
     resetTeam({
       status: "ready",
@@ -102,35 +118,30 @@ describe("the sidebar's bots", () => {
     // While it works, the line is what it's doing.
     act(() => applyTeamEvent({ type: "bot_session", session: session({ display: "working", updated_at: T0 + 5, live: liveOf(step({ status: "running", arg: "src/retry.ts" })) }) }));
     expect(link("Rev")).toHaveAccessibleName(/^Rev: Reading.*src\/retry\.ts/);
+
+    // Neither work nor a new message moves a row.
+    act(() => applyTeamEvent({ type: "bot", bot: bot("lead", { updated_at: T0 + 9, chat: chat("Weekly numbers are in.", "bot", T0 + 9, 1) }) }));
+    expect(link("Lead")).toHaveAccessibleName("Lead, 1 unread: Weekly numbers are in.");
+    expect(order()).toEqual(["Fixer", "Rev", "Docs", "Lead", "Scribe"]);
   });
 
-  it("groups a manager's team under it, and folds it away until it's shown again", async () => {
-    try {
-      localStorage.removeItem("roll.bots.folded");
-    } catch {}
-    resetTeam({
-      status: "ready",
-      owners: ["acme"],
-      bots: [bot("lead", { can_lead: true, team: ["fixer", "scribe"] } as Partial<BotRow>), bot("rev"), bot("fixer", { reports_to: "lead" } as Partial<BotRow>), bot("scribe", { reports_to: "lead" } as Partial<BotRow>)],
-      sessions: {},
-    });
-    const first = render(<SidebarBots />);
-    await waitFor(() => expect(order()).toEqual(["Lead", "Fixer", "Scribe", "Rev"]));
-    expect(within(rowOf("Lead")).getByLabelText("a team of 2")).toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole("button", { name: "Hide Lead's team" }));
-    expect(order()).toEqual(["Lead", "Rev"]);
-    expect(within(rowOf("Lead")).getByLabelText("a team of 2")).toBeInTheDocument();
-
-    // Folded stays folded the next time the sidebar shows.
-    first.unmount();
+  it("shows managers and the first few, keeps the rest behind N more, and brings out one with something for the viewer in its own place", async () => {
+    const team = [bot("lead", { can_lead: true, team: ["fixer", "scribe"] } as Partial<BotRow>), bot("fixer", { reports_to: "lead" } as Partial<BotRow>), bot("scribe", { reports_to: "lead" } as Partial<BotRow>)];
+    resetTeam({ status: "ready", owners: ["acme"], bots: [...["ann", "ben", "cat", "dan", "eve", "fay"].map((h) => bot(h)), ...team], sessions: {} });
     render(<SidebarBots />);
-    await waitFor(() => expect(order()).toEqual(["Lead", "Rev"]));
-    await userEvent.click(screen.getByRole("button", { name: "Show Lead's team" }));
-    expect(order()).toEqual(["Lead", "Fixer", "Scribe", "Rev"]);
+    await waitFor(() => expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve"]));
+
+    const chat = { id: "bss_c", display: "done" as const, updated_at: T0 + 1, last: { text: "Docs are up.", at: T0 + 1, from: "bot" as const, by: null }, unread: 1 };
+    act(() => applyTeamEvent({ type: "bot", bot: bot("scribe", { reports_to: "lead", updated_at: T0 + 1, chat }) }));
+    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve", "Scribe"]);
+    act(() => markChatRead("bot_scribe"));
+    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "3 more" }));
+    expect(order()).toEqual(["Lead", "Ann", "Ben", "Cat", "Dan", "Eve", "Fay", "Fixer", "Scribe"]);
   });
 
-  it("drops a request answered in the panel's chat from Needs you at once", async () => {
+  it("drops a request answered in the panel's chat from its bot's row at once", async () => {
     const inbox = Promise.withResolvers<InboxItem[]>();
     bots.inbox.mockReturnValue(inbox.promise);
     const finished = turn({ state: "done", ended_at: T0 + 30 });
@@ -152,50 +163,50 @@ describe("the sidebar's bots", () => {
       </>,
     );
     // The bot finished by asking a question. The chat can show it before the inbox does.
-    expect(rowOf("Rev")).toHaveTextContent("Waiting for your reply");
+    expect(said("Rev")).toContain("Waiting for your reply");
     await act(async () => inbox.resolve([item]));
-    expect(await screen.findByLabelText("1 waiting for you")).toBeInTheDocument();
-    expect(rowOf("Rev")).toHaveTextContent("Asks: Keep going with the rest?");
+    await waitFor(() => expect(rowOf("Rev")).toHaveTextContent("Rev1"));
+    expect(said("Rev")).toContain("Asks: Keep going with the rest?");
 
     await userEvent.click(screen.getByRole("button", { name: /Keep going/ }));
     expect(bots.answer).toHaveBeenCalledWith("acme", ask.id, { option: "next", text: null });
-    await waitFor(() => expect(screen.queryByLabelText("1 waiting for you")).not.toBeInTheDocument());
+    await waitFor(() => expect(rowOf("Rev")).not.toHaveTextContent("Rev1"));
     // The question outlived its turn. Its disappearance doesn't start a new one.
-    expect(rowOf("Rev")).not.toHaveTextContent(/Waits for|Waiting for|Carrying on|Thinking|Working/);
+    expect(said("Rev")).not.toMatch(/Waits for|Waiting for|Carrying on|Thinking|Working/);
     act(() => applyTeamEvent({ type: "bot_session", session: { ...waiting, as_of: 1500 } }));
-    expect(rowOf("Rev")).not.toHaveTextContent("Waiting for your reply");
+    expect(said("Rev")).not.toContain("Waiting for your reply");
     const active = { id: waiting.id, active: true, display: "thinking" as const, as_of: 2000, updated_at: waiting.updated_at, last: null, unread: 0 };
     const resumed = { ...waiting, display: active.display, summary: active, as_of: 2000, waiting_for: null, requests: [answer], turns: [finished, turn({ id: "btn_2", seq: 2 })] };
     act(() => applyTeamEvent({ type: "bot_session", session: resumed }));
     act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 2000, busy: 1, display: "thinking", chat: active }) }));
-    expect(rowOf("Rev")).toHaveTextContent("Thinking");
+    expect(said("Rev")).toContain("Thinking");
 
     const summary = { id: waiting.id, active: false, display: "done" as const, as_of: 3000, updated_at: waiting.updated_at, last: { text: "All done.", at: waiting.updated_at, from: "bot" as const, by: null }, unread: 0 };
     act(() => putTeamChat("bot_rev", {
       ...resumed, display: "done", as_of: 3000, older: null, fresh: [], read_at: T0, summary,
       turns: [finished, turn({ id: "btn_2", seq: 2, state: "done", ended_at: waiting.updated_at, reply: "All done." })],
     }));
-    expect(rowOf("Rev")).toHaveTextContent("All done.");
+    expect(said("Rev")).toContain("All done.");
     // Both earlier reads and an old empty roster entry can arrive after the reply.
     act(() => applyTeamEvent({ type: "bot_session", session: waiting }));
     act(() => applyTeamEvent({ type: "bot_session", session: resumed }));
     act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 2500, chat: null }) }));
-    expect(rowOf("Rev")).toHaveTextContent("All done.");
+    expect(said("Rev")).toContain("All done.");
     // A real approval can still be open after a turn ends. It takes precedence over the reply.
     const approval = request({ id: "brq_2", kind: "approval", title: "Approve the change?" });
     act(() => resetInbox({ status: "ready", items: [{ ...item, request: approval, subject: waiting.subject }] }));
-    expect(rowOf("Rev")).toHaveTextContent("Asks: Approve the change?");
+    expect(said("Rev")).toContain("Asks: Approve the change?");
     act(() => resetInbox({ status: "ready", items: [] }));
     // A new count from the server includes work in other people's chats.
     act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 3500, busy: 1, display: "thinking", chat: summary }) }));
-    expect(rowOf("Rev")).toHaveTextContent("Working");
+    expect(said("Rev")).toContain("Working");
     act(() => applyTeamEvent({ type: "bot_session", session: { ...resumed, as_of: 4000, summary: { ...active, as_of: 4000 }, turns: [turn({ id: "btn_3", seq: 3 })] } }));
-    expect(rowOf("Rev")).toHaveTextContent("Thinking");
+    expect(said("Rev")).toContain("Thinking");
     act(() => applyTeamEvent({ type: "bot_session", session: { ...resumed, as_of: 5000, display: "done", summary: { ...summary, as_of: 5000 }, turns: [turn({ id: "btn_3", seq: 3, state: "done" })] } }));
-    expect(rowOf("Rev")).toHaveTextContent("Working");
+    expect(said("Rev")).toContain("Working");
     // The owner's copy can omit chat. A stop in that same millisecond still applies.
     act(() => applyTeamEvent({ type: "bot", bot: bot("rev", { as_of: 3500, chat: undefined, estop: true }) }));
-    expect(rowOf("Rev")).toHaveTextContent("Stopped");
+    expect(said("Rev")).toContain("Stopped");
   });
 
   it("catches up on reconnect and keeps independent work through a late roster read", async () => {
@@ -210,14 +221,14 @@ describe("the sidebar's bots", () => {
     const stream = vi.mocked(useBotStream);
     const follow = renderHook(() => useTeamFollow(["acme"]));
     render(<SidebarBots />);
-    await waitFor(() => expect(rowOf("Rev")).toHaveTextContent("Thinking"));
+    await waitFor(() => expect(said("Rev")).toContain("Thinking"));
 
     stream.mockReturnValue(false);
     follow.rerender();
     bots.bots.mockResolvedValue([done]);
     stream.mockReturnValue(true);
     follow.rerender();
-    await waitFor(() => expect(rowOf("Rev")).toHaveTextContent("Fixed."));
+    await waitFor(() => expect(said("Rev")).toContain("Fixed."));
 
     const late = Promise.withResolvers<Chat>();
     bots.bots.mockResolvedValue([working]);
@@ -230,10 +241,10 @@ describe("the sidebar's bots", () => {
       late.resolve(page);
       await loading;
     });
-    expect(rowOf("Rev")).toHaveTextContent("Reading");
+    expect(said("Rev")).toContain("Reading");
     act(() => applyTeamEvent({ type: "bot_session", session: { ...review, display: "needs_you", waiting_for: "lee", turns: [turn({ state: "waiting" })] } }));
-    expect(rowOf("Rev")).toHaveTextContent("Waits for @lee");
+    expect(said("Rev")).toContain("Waits for @lee");
     act(() => applyTeamEvent({ type: "bot_session", session: { ...review, display: "done", updated_at: T0 + 1 } }));
-    expect(rowOf("Rev")).toHaveTextContent("Fixed.");
+    expect(said("Rev")).toContain("Fixed.");
   });
 });

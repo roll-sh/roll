@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
-import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
+import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, workFirst, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
 import { applyDisplay, applyView, focusOn } from "./agents-views";
 import { applyEvents, emptyData, follow, stranded } from "./agents-store";
 import { inbox } from "./agents-inbox";
@@ -148,7 +148,7 @@ describe("agents layout", () => {
     add("r2", { w: 296, h: 210 });
     const sz = (k: string) => sizes.get(k)!;
     const orders = [{}, withOrder(withOrder({}, ROOTS, ["m2", "m1"]), "p1", ["q3", "t1"])];
-    const wrapsAll: Wraps[] = [NO_WRAPS, { lines: 4, lanes: 0, roots: 0 }, { lines: 2, lanes: 1, roots: 1 }];
+    const wrapsAll: Wraps[] = [NO_WRAPS, { lines: 4, lanes: 0, roots: 0 }, { lines: 2, lanes: 1, roots: 1 }, { lines: 2, lanes: 0, roots: 0, flow: 1500 }];
     for (const direction of ["horizontal", "vertical"] as const)
       for (const wraps of wrapsAll)
         for (const order of orders) {
@@ -215,6 +215,60 @@ describe("agents layout", () => {
     }
     // Lays out many trees: about 1.5 s alone, past the 5 s default when the suite runs on a busy machine.
   }, 20_000);
+
+  it("uses the screen: empty projects share rows after the work, small ones sit side by side, idle machines fill the room under a busy one, and no line runs through a card", () => {
+    const nodes = new Map<string, { children: string[] }>();
+    const sizes = new Map<string, Size>();
+    const add = (k: string, h: number, kids: string[] = [], w = 272) => (nodes.set(k, { children: kids }), sizes.set(k, { w, h }));
+    const sz = (k: string) => sizes.get(k)!;
+    const place = (roots: string[], cards: string[], w: number, h: number, shared: { from: string; to: string }[] = []) => {
+      const shape = { direction: "horizontal" as const, level, shared, access: { cards, near: () => ["m1"], under: w < 640 } };
+      const tree = workFirst({ roots, nodes }, level);
+      const { positions: p, routes } = layoutCanvas(tree, sz, shape, planWraps(tree, sz, shape, roomFor(w, h)));
+      const at = [...p].map(([k, q]) => ({ k, ...q, ...sz(k) }));
+      for (const a of at) for (const b of at) if (a.k < b.k) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, `${w}: ${a.k} and ${b.k} overlap`).toBe(true);
+      for (const [edge, pts] of routes)
+        pts.slice(1).forEach((q, i) => {
+          const o = pts[i];
+          const hit = at.find((c) => Math.max(o.x, q.x) > c.x + 1 && Math.min(o.x, q.x) < c.x + c.w - 1 && Math.max(o.y, q.y) > c.y + 1 && Math.min(o.y, q.y) < c.y + c.h - 1);
+          expect(hit?.k, `${w}: the line ${edge}`).toBeUndefined();
+        });
+      return { p, routes, tree, all: fitPlan(p, sz, roomFor(w, h)).all };
+    };
+    // Two machines with work, three idle, four empty projects (first by name), four access cards.
+    add("m1", 150, ["pa", "pb", "pc", "p1", "p2"]);
+    add("m2", 244, ["p3", "pd"]);
+    for (const [k, h] of [["m3", 258], ["m4", 193], ["m5", 271]] as const) add(k, h);
+    for (const k of ["pa", "pb", "pc", "pd"]) add(k, 56);
+    for (const k of ["p1", "p2", "p3"]) add(k, 180, [`t${k}a`, `t${k}b`]), add(`t${k}a`, 128, [], 296), add(`t${k}b`, 128, [], 296);
+    for (const [k, h] of [["a:gateway", 300], ["a:pool", 280], ["a:e:1", 110], ["a:e:2", 110]] as const) add(k, h, [], 240);
+    const cards = ["a:gateway", "a:pool", "a:e:1", "a:e:2"];
+    const roots = ["m1", "m2", "m3", "m4", "m5"];
+    const { p, tree, all } = place(roots, cards, 1450, 880);
+    // All of it on one screen (it was two), the access cards level with the first machine.
+    expect(all).toBe(true);
+    expect(p.get("a:gateway")!.y).toBe(p.get("m1")!.y);
+    // The work first, then the empty projects in one row.
+    expect(tree.nodes.get("m1")!.children).toEqual(["p1", "p2", "pa", "pb", "pc"]);
+    expect(new Set(["pa", "pb", "pc"].map((k) => p.get(k)!.y)).size).toBe(1);
+    expect(p.get("pa")!.y).toBeGreaterThan(p.get("p2")!.y);
+    // An idle machine sits under the first, beside its projects.
+    expect(["m3", "m4", "m5"].some((k) => p.get(k)!.y < p.get("m2")!.y)).toBe(true);
+    // Beside a panel, and shared between machines: the same rules hold.
+    place(roots, cards, 760, 800);
+    const linked = place(roots, cards, 1450, 880, [{ from: "m2", to: "pc" }, { from: "m2", to: "p2" }]);
+    expect(linked.routes.has("m2>pc") && linked.routes.has("m2>p2")).toBe(true);
+    // A phone: the machines first, the access cards after everything.
+    const phone = place(roots, cards, 390, 640).p;
+    expect(Math.min(...cards.map((k) => phone.get(k)!.y))).toBeGreaterThan(Math.max(...roots.map((k) => phone.get(k)!.y)));
+    // Many projects of one thread: more than one to a row.
+    const many = Array.from({ length: 8 }, (_, i) => `pm${i}`);
+    add("m6", 150, many);
+    for (const k of many) add(k, 150, [`t${k}`]), add(`t${k}`, 128, [], 296);
+    const small = place(["m6"], [], 1700, 900);
+    expect(small.all).toBe(true);
+    expect(new Set(many.map((k) => small.p.get(k)!.y)).size).toBeLessThan(many.length);
+  });
 
   it("moves between cards with the arrows along the tree, either way it grows", () => {
     // m → p1 (t1 → r1, t2), p2 (t3)

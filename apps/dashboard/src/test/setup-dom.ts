@@ -36,7 +36,8 @@ vi.mock("@tanstack/react-router", async (original) => ({
     return opts?.select ? opts.select(s) : s;
   },
   useLocation: <T,>(opts?: { select?: (l: { pathname: string; search: object; hash: string }) => T }) => {
-    const l = { pathname: "/dashboard", search: {}, hash: "" };
+    // The dashboard's home, unless a test moved the window.
+    const l = { pathname: window.location.pathname === "/" ? "/dashboard" : window.location.pathname, search: {}, hash: "" };
     return opts?.select ? opts.select(l) : l;
   },
 }));

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "@/components/link";
 import { useOrgs } from "@/lib/org-scope";
 import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
-import type { Shortcut, WorkspaceProject } from "@/lib/workspace-api";
+import type { ResourceKind, Shortcut, WorkspaceProject } from "@/lib/workspace-api";
 import { KIND_LABEL } from "@/lib/workspace-resources";
 import { resourceKey } from "@/lib/resource-key";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -11,7 +11,6 @@ import { useSession } from "@/lib/accounts-session";
 import { noticeFailed } from "@/lib/notice";
 import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
-import { ProjectIcon } from "./project-icon";
 
 /** The org something lives in, by its name and mark: on a shortcut, a crumb, a card. */
 export function LivesIn({ org, className = "" }: { org: { name: string; display_name?: string }; className?: string }) {
@@ -68,19 +67,21 @@ export function PinButton({ kind, refId, compact = false }: { kind: Shortcut["ki
 }
 
 /**
- * In the person's own view: the projects and resources they pinned from their orgs, each with the
- * org it lives in. Only those they still reach come back (the API asks on every read).
+ * In the person's own view: the resources they pinned from their orgs, each with the org it lives
+ * in (a pinned project is one of the rows above). Only those they still reach come back (the API
+ * asks on every read).
  */
 export function SidebarShortcuts({ pathname }: { pathname: string }) {
   const ws = useWorkspace();
   const orgs = useOrgs();
   const s = useShortcuts([ws.projects, orgs.orgs]);
-  if (orgs.scope !== "personal" || !s.list.length) return null;
+  const pinned = s.list.filter((x): x is Shortcut & { kind: ResourceKind } => x.kind !== "project");
+  if (orgs.scope !== "personal" || !pinned.length) return null;
   return (
     <section aria-label="Pinned from your organisations">
-      <div className="mt-4 px-2 pb-1 text-[11px] font-medium text-subtle">From your organisations</div>
-      <div className="-mx-0.5 flex flex-col gap-px px-0.5">
-        {s.list.map((x) => (
+      <div className="px-2 pb-1 text-[11px] font-medium text-subtle">From your organisations</div>
+      <div className="flex flex-col gap-px">
+        {pinned.map((x) => (
           <ShortcutRow key={`${x.kind}:${x.ref}`} shortcut={x} project={ws.projects.find((p) => p.id === x.project)} pathname={pathname} />
         ))}
       </div>
@@ -88,28 +89,28 @@ export function SidebarShortcuts({ pathname }: { pathname: string }) {
   );
 }
 
-function ShortcutRow({ shortcut: x, project, pathname }: { shortcut: Shortcut; project?: WorkspaceProject; pathname: string }) {
+function ShortcutRow({ shortcut: x, project, pathname }: { shortcut: Shortcut & { kind: ResourceKind }; project?: WorkspaceProject; pathname: string }) {
   const ws = useWorkspace();
-  const view = x.kind === "project" ? undefined : ws.inventory.get(resourceKey({ kind: x.kind, ref: x.ref }));
-  const href = x.kind === "project" ? `/dashboard/projects/${x.ref}` : (view?.href ?? `/dashboard/projects/${x.project}`);
+  const view = ws.inventory.get(resourceKey({ kind: x.kind, ref: x.ref }));
+  const href = view?.href ?? `/dashboard/projects/${x.project}`;
   const active = pathname === href;
-  const name = x.kind === "project" ? (project?.name ?? x.ref) : (view?.name ?? x.ref);
+  const name = view?.name ?? x.ref;
   return (
     <div className={`group/pin relative flex items-center rounded-lg border transition-colors duration-150 motion-reduce:transition-none ${active ? "border-line-2 bg-raised inset-shadow-highlight" : "border-transparent hover:bg-fg/[0.03]"}`}>
       <Link href={href} className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5">
-        {x.kind === "project" ? project ? <ProjectIcon project={project} className="size-6" /> : <Portrait name={x.org.name} size={24} org /> : <KindTile kind={x.kind} size={24} />}
+        <span className="grid w-[26px] shrink-0 place-items-center">
+          <KindTile kind={x.kind} size={24} />
+        </span>
         <span className="min-w-0 flex-1 leading-tight">
           <span title={name} className="block truncate text-[12.5px] font-medium">
             {name}
           </span>
           <span className="flex items-center gap-1 text-[10.5px] text-subtle group-hover/pin:text-muted">
             <LivesIn org={x.org} />
-            {x.kind !== "project" && (
-              <span className="shrink-0">
-                · {KIND_LABEL[x.kind]}
-                {project ? ` on ${project.name}` : ""}
-              </span>
-            )}
+            <span className="shrink-0">
+              · {KIND_LABEL[x.kind]}
+              {project ? ` on ${project.name}` : ""}
+            </span>
           </span>
         </span>
       </Link>

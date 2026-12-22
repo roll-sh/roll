@@ -39,11 +39,15 @@ const projects = () => screen.getAllByRole("link").map((a) => a.getAttribute("hr
 describe("the app's context switcher", () => {
   beforeEach(() => {
     resetOrgs();
+    localStorage.clear();
     list.mockResolvedValue([rollhq]);
   });
 
   it("scopes the projects to the person's own or to an org's, and remembers the choice", async () => {
     render(<Sidebar onSearch={() => {}} />);
+    // The projects wait behind their row until it's opened.
+    expect(projects()).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Projects" }));
     // Personal: what isn't in an org (theirs, and others' they were invited to).
     expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
 
@@ -57,5 +61,31 @@ describe("the app's context switcher", () => {
 
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: /ada/ }));
     expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
+  });
+
+  it("shows the project the viewer is in while the projects are shut, and only that one", () => {
+    window.history.pushState({}, "", "/dashboard/projects/blog/previews");
+    render(<Sidebar onSearch={() => {}} />);
+    expect(projects()).toEqual(["/dashboard/projects/blog"]);
+    window.history.pushState({}, "", "/");
+  });
+
+  it("lists another org's project where the viewer is, saying whose it is, and keeps the order they put the projects in", async () => {
+    localStorage.setItem("roll.sidebar.projects", "1");
+    window.history.pushState({}, "", "/dashboard/projects/platform");
+    const { unmount } = render(<Sidebar onSearch={() => {}} />);
+    // Still in their own context: the org's project says it's the org's.
+    const platform = await screen.findByRole("link", { name: /^platform.*roll HQ$/ });
+    expect(screen.getByRole("button", { name: /Context: ada/ })).toBeInTheDocument();
+    expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared", "/dashboard/projects/platform"]);
+
+    // ⌥↑ moves it a step (as a drag does), and it stays there on the next visit and on other pages.
+    fireEvent.keyDown(platform, { key: "ArrowUp", altKey: true });
+    fireEvent.keyDown(platform, { key: "ArrowUp", altKey: true });
+    expect(projects()).toEqual(["/dashboard/projects/platform", "/dashboard/projects/blog", "/dashboard/projects/shared"]);
+    unmount();
+    window.history.pushState({}, "", "/");
+    render(<Sidebar onSearch={() => {}} />);
+    expect(projects()).toEqual(["/dashboard/projects/platform", "/dashboard/projects/blog", "/dashboard/projects/shared"]);
   });
 });

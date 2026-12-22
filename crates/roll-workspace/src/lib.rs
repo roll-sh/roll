@@ -203,6 +203,9 @@ pub struct Project {
     pub id: String,
     /// The user it belongs to (`usr_…`), or empty for the operator's.
     pub owner: String,
+    /// The org it's in, by name: someone in one of its projects without being in the org sees whose it is too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<ShortcutOrg>,
     pub name: String,
     pub description: String,
     /// How the project shows itself (docs/workspace.md, "Shapes"); `null` for the default.
@@ -433,6 +436,11 @@ impl Workspace {
                 (),
                 |r| Ok((r.get::<_, String>(0)?, resource_row(r, 1)?)),
             )?;
+            let orgs: HashMap<String, ShortcutOrg> = c
+                .query("SELECT id, name, display_name FROM orgs WHERE id IN (SELECT owner FROM projects)", (), org_row)?
+                .into_iter()
+                .map(|o| (o.id.clone(), o))
+                .collect();
             let mut by_project: HashMap<String, Vec<Resource>> = HashMap::new();
             for (project, resource) in resources {
                 by_project.entry(project).or_default().push(resource);
@@ -441,6 +449,7 @@ impl Workspace {
                 .into_iter()
                 .map(|mut p| {
                     p.resources = by_project.remove(&p.id).unwrap_or_default();
+                    p.org = orgs.get(&p.owner).cloned();
                     p
                 })
                 .collect())
@@ -850,7 +859,7 @@ fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
     let icon: Option<String> = r.get(4)?;
     // Only checked icons are stored; one that doesn't parse shows as the default.
     let icon = icon.and_then(|s| serde_json::from_str(&s).ok());
-    Ok(Project { id: r.get(0)?, owner: r.get(1)?, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, resources: Vec::new() })
+    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, resources: Vec::new() })
 }
 
 /// A resource from columns `kind, ref, x, y, added_at` starting at `at`.
@@ -865,9 +874,22 @@ fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Resource> 
     Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)?, provisioning })
 }
 
+fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
+    Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })
+}
+
+/// The org whose id is `owner`, by name; none for a person's or the operator's.
+pub(crate) fn org_named(c: &code_sql::Conn<'_>, owner: &str) -> Result<Option<ShortcutOrg>> {
+    if !owner.starts_with(roll_auth::roles::ORG_PREFIX) {
+        return Ok(None);
+    }
+    Ok(c.query_row("SELECT id, name, display_name FROM orgs WHERE id = ?", [owner], org_row).optional()?)
+}
+
 pub(crate) fn load(c: &code_sql::Conn<'_>, id: &str) -> Result<Project> {
     let project = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"), [id], project_row).optional()?;
     let mut project = project.ok_or_else(|| not_found(id))?;
+    project.org = org_named(c, &project.owner)?;
     project.resources = c.query(&format!("SELECT {RESOURCE_COLUMNS} FROM resources r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref"), [id], |r| resource_row(r, 0))?;
     Ok(project)
 }

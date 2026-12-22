@@ -267,15 +267,16 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
     `/dashboard/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
     user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
-    or history; Start fresh is a marker), the sidebar's rows are a roster (each chat's last line,
-    its time and unread count), and everything else is behind the header's "…" and the profile
+    or history; Start fresh is a marker), the sidebar's rows are a face and a name (a number only
+    when it has something for the viewer; keep the whole sidebar that bare), and everything else is behind the header's "…" and the profile
     sheet (identity and look, then folded groups); a bot is made in a small popup from a name, a
     face, a colour and a role, every other choice defaulted (`lib/bot-defaults.ts`). Bots working
     together show in the one chat (another bot's message as that bot's, exchanges, receipts with
     Undo, manage approvals, an agents strip; `chat-together.tsx`, `lib/bot-together.ts`), a
-    manager's team folds under it in the roster, and a face is told apart at 24px without its
-    colour, by its build, eyes, top and mouth (`faceKey`). Never a row of tabs or a page of
-    fields, and no machinery on the surface unless it's why the bot can't run (`lib/bot-blocker.ts`).
+    manager stands first in the roster (`rosterOrder` arranges it until its person drags a row:
+    `lib/arrange.ts`, the sidebar's projects too), and a face is told apart at 24px without its colour, by its build, eyes, top and
+    mouth (`faceKey`). Never a row of tabs or a page of fields, and no machinery on the surface
+    unless it's why the bot can't run (`lib/bot-blocker.ts`).
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
     branch) and `crates/code-control/src/ai/` (jobs, metering, routes).

@@ -60,8 +60,7 @@ fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(S
         if !reaches {
             continue;
         }
-        let org = c.query_row("SELECT id, name, display_name FROM orgs WHERE id = ?", [owner.as_str()], |r| Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })).optional()?;
-        if let Some(org) = org {
+        if let Some(org) = crate::org_named(c, &owner)? {
             return Ok(Some((project, org)));
         }
     }

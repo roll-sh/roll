@@ -33,7 +33,7 @@ const STATE_WORD: Record<keyof Omit<Tally, "total">, string> = { running: "runni
 const STATES = ["running", "asleep", "failing"] as const;
 
 /** "● 4 running ● 1 scaled to zero": a tally in words, each state with its dot. */
-function TallyWords({ t, short = false }: { t: Tally; short?: boolean }) {
+export function TallyWords({ t, short = false }: { t: Tally; short?: boolean }) {
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
       {STATES.filter((s) => t[s] > 0).map((s) => (
@@ -54,7 +54,7 @@ const MAP_FILL: Record<ResourceState, string> = { online: "fill-ok", idle: "fill
  * A project's canvas, small: every card where it sits on the canvas (the same positions the
  * canvas draws), its kind's icon and its state's dot. Staged cards are dashed, as on the canvas.
  */
-function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
+export function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
   const staged = ws.staged[project.id] ?? [];
   const cards = [
     ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused, ws.unread) })),

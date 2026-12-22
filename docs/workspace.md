@@ -115,8 +115,9 @@ lives in their orgs: a project, or a resource on one of an org's projects
   (403), as with their invites. At most 100 a person (409 `limit`).
 
 The dashboard pins an org's project from its top bar and a resource from its sheet's More menu
-(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`), and lists them in the personal
-sidebar and on Home under "From your organisations", each with the org's name and mark.
+(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`). In the personal sidebar a pinned project
+stands among the person's own and a resource under "From your organisations"; Home lists both under
+that. Each has the org's name and mark.
 
 ## Tables
 
@@ -514,7 +515,7 @@ it: the dashboard's safety read and the product's own state on the card still sa
 ## Shapes
 
 ```ts
-type Project = { id: string; owner: string; name: string; description: string; icon: Icon | null; created_at: number; resources: Resource[] };
+type Project = { id: string; owner: string; org?: { id: string; name: string; display_name: string }; name: string; description: string; icon: Icon | null; created_at: number; resources: Resource[] };
 type Icon = { color?: Color } & (
   | { kind: "monogram"; text?: string } // 1–3 characters; none: from the name
   | { kind: "emoji"; emoji: string }
@@ -525,6 +526,7 @@ type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: numbe
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 
-A project's resources are ordered by `added_at`.
+A project's resources are ordered by `added_at`. `org` names the org it's in (absent for a person's or
+the operator's), for someone in the project who isn't in the org too.
 
 A description is at most 280 characters. Icon colours are the dashboard's identity colours (`--id-<color>`).

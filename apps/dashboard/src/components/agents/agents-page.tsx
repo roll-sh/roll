@@ -1467,7 +1467,7 @@ function defaultSize(n: GraphNode): Size {
     case "group":
       return { w: 296, h: 40 };
     case "access":
-      return { w: 272, h: 112 };
+      return { w: 240, h: 112 };
   }
 }
 

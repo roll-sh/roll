@@ -1832,6 +1832,31 @@ body {
 .bot-row-in {
   animation: bot-row-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
+/* Rows being put in another order (components/workspace/reorder.tsx): the one that's held floats a
+   step up under the pointer, and the others slide out of its way. */
+[data-reordering] > [data-row] {
+  pointer-events: none;
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+[data-reordering] > [data-row][data-lifted] {
+  position: relative;
+  z-index: 1;
+  border-radius: 8px;
+  background: var(--panel-2);
+  background: light-dark(var(--panel), var(--panel-2));
+  box-shadow: var(--highlight), 0 0 0 1px var(--line-2), var(--pop-shadow);
+  transition: none;
+}
+html.reordering,
+html.reordering * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-reordering] > [data-row] {
+    transition: none;
+  }
+}
 /* A turn a link landed on: a faint wash that fades. */
 @keyframes bot-landed {
   from {
