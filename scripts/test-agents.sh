@@ -58,10 +58,20 @@ if stale "$TARGET/.test-agents-rust.hash" "$rust_hash"; then
   targets+=(--test agents --test agents_code --test agents_gateway --test automations --test linear --test coverage_map --test routes --test mcp --test agent --test gateway)
   rust_tests agents "${targets[@]}"
   # Two users (agent-host/tests/users.rs) switches users, so it skips itself unless it's root: the
-  # same binary again, as root, in a container with only the capabilities it needs.
+  # same binary again, as root, in a container with only the capabilities it needs. Off Linux it's
+  # built in a container first (its target is the volume roll-users-test, kept between runs).
   if docker info >/dev/null 2>&1; then
-    users=$(cargo test --no-run --message-format=json "${PKGS[@]}" --test users 2>/dev/null |
-      jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "users") | .executable' | tail -1)
+    if [[ $(uname -s) == Linux ]]; then
+      users=$(cargo test --no-run --message-format=json "${PKGS[@]}" --test users 2>/dev/null |
+        jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "users") | .executable' | tail -1)
+    else
+      users="$TARGET/users-linux"
+      docker run --rm -v "$PWD:/src:ro" -v roll-users-test:/target -w /src -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/target/cargo \
+        -e CARGO_PROFILE_DEV_DEBUG=0 rust:1-trixie sh -ec '
+          bin=$(cargo test --locked --no-run -p agent-host --test users 2>&1 | tee /dev/stderr | grep -o "/target/debug/[^)]*/users-[0-9a-f]*")
+          cat "$bin"' > "$users"
+      chmod +x "$users"
+    fi
     docker run --rm --init --security-opt no-new-privileges --cap-drop ALL -e ROLL_USERS_TEST_CONTAINER=1 \
       --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETPCAP \
       -v "$(realpath "$users"):/users:ro" buildpack-deps:trixie-scm /users

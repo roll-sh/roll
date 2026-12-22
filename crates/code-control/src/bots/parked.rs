@@ -198,8 +198,10 @@ fn follow_up(c: &Conn<'_>, code: &Code, promised: &mut Promises, bot: &BotRow, t
             Some(PLACE) => {
                 let answer: Value = answer.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
                 let who = code.owner_name_of(&by);
-                match (answer["place"]["made"]["repo"].as_str(), answer["place"]["error"].as_str()) {
-                    (Some(repo), _) => lines.push(format!("@{who} said yes to {what}, and roll made the repo {repo} as them")),
+                let made = &answer["place"]["made"];
+                let thing = made["repo"].as_str().map(|r| format!("the repo {r}")).or_else(|| made["bot"].as_str().map(|b| format!("the bot @{b}")));
+                match (thing, answer["place"]["error"].as_str()) {
+                    (Some(thing), _) => lines.push(format!("@{who} said yes to {what}, and roll made {thing} as them")),
                     (None, Some(e)) => lines.push(format!("@{who} said yes to {what}, but it couldn't be made: {e}")),
                     _ => continue,
                 }

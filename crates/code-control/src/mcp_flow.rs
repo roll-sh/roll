@@ -63,14 +63,15 @@ pub const HELD: &[(&str, &str, &str)] = &[
     ("POST", "/v1/code/agents/{owner}/bots/{handle}/profile", "changes what a person's bots follow"),
 ];
 
-/// What a request of a [`HELD`] route does. A card to connect a service roll knows by name
-/// (`{kind: "connection", service}`, no `url`) changes nothing: the person signs in there from it,
-/// and words a turn read can't point it anywhere else (`bots::profile`).
+/// What a request of a [`HELD`] route does. Two profile writes are only a card (`bots::profile`): a
+/// service roll knows by name (`{kind: "connection", service}`, no `url`), where the person signs
+/// in themselves and words a turn read can't point it anywhere else; and a note, which bots don't
+/// follow and only the person's yes to its exact words keeps.
 fn held_route(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
-    let named_connection = body.is_some_and(|b| b["kind"] == "connection" && b.get("url").is_none_or(Value::is_null));
+    let only_a_card = body.is_some_and(|b| b["kind"] == "note" || b["kind"] == "connection" && b.get("url").is_none_or(Value::is_null));
     HELD.iter()
         .find(|(m, route, _)| matched(m, route, method, path).is_some())
-        .filter(|(_, route, _)| !(named_connection && route.ends_with("/profile")))
+        .filter(|(_, route, _)| !(only_a_card && route.ends_with("/profile")))
         .map(|(_, _, what)| *what)
 }
 
@@ -712,7 +713,7 @@ pub fn why_held(untrusted: &str, call: &str) -> String {
 
 /// The refusal's message: what the agent tells its person, and when the hold ends (`until`, unix
 /// ms: the mark that ends it first, an hour after the read that set it).
-pub(crate) fn refusal(why: &str, until: i64) -> String {
+fn refusal(why: &str, until: i64) -> String {
     let until = chrono::DateTime::from_timestamp_millis(until).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
     format!(
         "refused by roll's flow guard: {why}. roll code's MCP server has no approvals to wait on. Tell the user what you read and what you were about to send; they can do it themselves, or connect you through /v1/mcp with a scoped token, where they can approve it. The hold ends an hour after the read ({until})"
@@ -978,6 +979,18 @@ impl Guard {
         }
         let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
         Some((why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)), untrusted_until))
+    }
+
+    /// What a refused call says. A bot's turn's hold isn't over in an hour: its conversation holds
+    /// what it read, so each later turn of it starts marked again ([`start_turn`]).
+    pub(crate) fn refusal(&self, why: &str, until: i64) -> String {
+        let turn = self.code.db.sql().query_row("SELECT 1 FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |_| Ok(())).optional().ok().flatten().is_some();
+        if turn {
+            return format!(
+                "refused by roll's flow guard: {why}. Tell your person what you read and what you were about to do: they can do it themselves. Waiting doesn't end the hold: it lasts as long as this conversation, until they press Start fresh in the chat"
+            );
+        }
+        refusal(why, until)
     }
 
     /// Where a request's text lands, in words, when that's somewhere anyone reads ([`LANDS`]).

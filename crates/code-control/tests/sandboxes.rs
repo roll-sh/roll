@@ -1119,6 +1119,8 @@ struct Fleet {
     hold_creating: bool,
     /// Deletes answer 500 (a sandbox stays `deleting`).
     fail_deletes: bool,
+    /// A service from before `own_users`: it ignores the field.
+    one_user: bool,
 }
 
 type F = Arc<Mutex<Fleet>>;
@@ -1158,11 +1160,14 @@ async fn m_create(State(f): State<F>, h: HeaderMap, Json(body): Json<Value>) -> 
     f.next += 1;
     let id = format!("m_{:026}", f.next);
     let state = if f.hold_creating { "creating" } else { "running" };
-    let m = json!({
+    let mut m = json!({
         "id": id, "state": state, "desired": "running", "tier": body["tier"], "image": body["image"], "size": body["size"],
         "home": body["home"], "metadata": body["metadata"], "network": body["network"], "account": body["account"], "host_id": "h_1",
         "last_wake": null, "disk_used_bytes": 0, "error": null, "usage": null, "created_at": 1, "updated_at": 1,
     });
+    if !f.one_user && body["own_users"].is_u64() {
+        m["own_users"] = body["own_users"].clone();
+    }
     let env = body["env"].as_object().map(|e| e.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     f.envs.insert(id.clone(), env);
     f.machines.insert(id, m.clone());
@@ -1336,6 +1341,52 @@ async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F
     let w = world(f).await;
     let (url, fleet) = (w.mock_url.clone(), w.mock.clone());
     (w, url, fleet)
+}
+
+/// A sandbox made on an image published as two-user starts as root with a home that's `roll`'s, and
+/// its env tells its daemon to lay it out so (a bot has full access only there); a service that
+/// ignores that is asked once, and later sandboxes are one user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_on_a_two_user_image_gets_its_own_users() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("releases")).unwrap();
+    let pin = dir.path().join(code_control::agents::sandbox::machines::PIN_KEY);
+    let publish = |pinned: Value| std::fs::write(&pin, pinned.to_string()).unwrap();
+    let from = dir.path().to_str().unwrap().to_string();
+    let world_on = |from: String| {
+        world(move |c| {
+            let Some(BackendConfig::Machines(m)) = &mut c.backend else { panic!("machines") };
+            m.image_from = Some(from);
+        })
+    };
+    let made = async |w: &World, name: &str| {
+        // The server reads the pin as it starts, before it warms the hosts with its image.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.mock.lock().warm.is_empty() {
+            assert!(Instant::now() < deadline, "never read the published image");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let id = w.create(json!({ "name": name })).await["sandbox"]["id"].as_str().unwrap().to_string();
+        w.until(&id, "running", status_is("running")).await;
+        let f = w.mock.lock();
+        let body = f.creates.iter().find(|c| c["metadata"]["roll_sandbox"] == id.as_str()).unwrap();
+        (body["own_users"].clone(), body["env"]["ROLL_AGENT_LAYOUT"].clone())
+    };
+    let (two, one) = ((json!(10_001), json!("two-users")), (Value::Null, Value::Null));
+
+    publish(json!({ "image": IMAGE, "layout": "two-users" }));
+    let w = world_on(from.clone()).await;
+    assert_eq!(made(&w, "two").await, two);
+    assert_eq!(made(&w, "two again").await, two);
+
+    let old = world_on(from.clone()).await;
+    old.mock.lock().one_user = true;
+    assert_eq!(made(&old, "asked").await, two);
+    assert_eq!(made(&old, "not asked again").await, one);
+
+    // An image that doesn't say so runs as it always did.
+    publish(json!({ "image": IMAGE }));
+    assert_eq!(made(&world_on(from).await, "one").await, one);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

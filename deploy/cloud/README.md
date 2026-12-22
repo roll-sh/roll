@@ -17,10 +17,10 @@
   GitHub: 45 minutes merge to live. Nothing said so. Now nothing waits for it (it's raced), a
   deploy starts or replaces it, an issue says when it's down, and its log is in CloudWatch ("Fleet
   builder"). Two of ten deploys had also lost ten minutes to a BuildKit export that never answered:
-  it's stopped after 150 s and asked again.
-- **Pending stack update: the deploy role reads the builder's push key** (2026-12-22, `DeployRole`
-  only: `roll-cloud/builder-push-key`). Until it's run, a deploy can start the builder but not
-  replace it, and opens the `fleet-builder` issue instead.
+  it's stopped after 150 s and asked again. Merge to live after it: 19.5 minutes on the new
+  builder's empty cache (9b6dd650c), 12 with it filled (0fee52201: 4 compiling, 1.5 publishing, 5
+  swapping). A deploy may make a new builder: the push key's secret lets the deploy role read it
+  (its own resource policy, which `provision.sh rotate` sets, not the stack).
 - **Pending stack update: closed previews on the fleet** (2026-12-19, docs/previews.md, "Roll-only
   egress on the fleet"). Until it's run, a preview whose code is held to roll's products
   (`egress: "roll"`, and approved forks' by default) doesn't start on roll.sh. Once a node image

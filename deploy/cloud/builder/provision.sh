@@ -127,6 +127,11 @@ rotate() {
     aws secretsmanager create-secret --name "$key_secret" --kms-key-id "$kms" \
       --description "The fleet builder's ECR push key (deploy/cloud/builder/provision.sh), for a VM that replaces it" >/dev/null
   fi
+  # A deploy that replaces the builder reads it (`ensure`).
+  aws secretsmanager put-resource-policy --secret-id "$key_secret" --block-public-policy --resource-policy "$(
+    jq -n --arg role "arn:aws:iam::$account:role/roll-cloud-deploy" '{Version:"2012-10-17",Statement:[{Sid:"DeployMakesANewBuilder",
+      Effect:"Allow",Principal:{AWS:$role},Action:"secretsmanager:GetSecretValue",Resource:"*"}]}'
+  )" >/dev/null
   aws secretsmanager put-secret-value --secret-id "$key_secret" --secret-string file:///dev/stdin <<<"$credentials" >/dev/null
   [[ -z $id ]] || reload "$id"
   # The old keys go once the new one is where it's needed. With no builder given they stay: one

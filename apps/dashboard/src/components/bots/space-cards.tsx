@@ -17,6 +17,8 @@ const card = "pop-in ml-9 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-2
 const rising = { "--pop-from": "4px" } as CSSProperties;
 const button = "inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9";
 
+const SEEN_BY = { private: "Private", members: "Members only", public: "Public" };
+
 /** Where it goes: the title in one line, each place a button, "Don't" last. */
 export function PlaceCard({ request: r, handle, answering: x }: { request: BotRequest; handle: string; answering: Answering }) {
   const go = r.options.filter((o) => o.id !== "decline");
@@ -28,7 +30,7 @@ export function PlaceCard({ request: r, handle, answering: x }: { request: BotRe
           <FolderInput aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0 translate-y-[2px] text-subtle" />
           <span className="min-w-0 text-pretty">
             {r.title}
-            {r.place?.visibility && <span className="ml-1.5 rounded border border-line px-1 py-px text-[11px] text-muted">{r.place.visibility === "private" ? "Private" : "Public"}</span>}
+            {r.place?.visibility && <span className="ml-1.5 rounded border border-line px-1 py-px text-[11px] text-muted">{SEEN_BY[r.place.visibility]}</span>}
           </span>
         </p>
         <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
