@@ -13932,7 +13932,7 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
-## INSERT after VACUUM on estimated heaps (cand/a367-25, 2026-12-22)
+## INSERT after VACUUM on estimated heaps (cand/a367-25b, 2026-12-22)
 
 INSERT and COPY now try the pages VACUUM recorded. If no page fits, they
 append without discarding the other rows' CTIDs. Stored rows supply their
@@ -13942,8 +13942,11 @@ PostgreSQL 18.6 reused (0,7) through (0,42) in steps of seven, then (8,5)
 and (8,12) for a wide and a short row. The base returned synthetic CTIDs
 from the first insert. CREATE INDEX clears the previous COPY target, so
 the next COPY starts at (1,5). The test includes a clean reopen.
-The existing bounds on retained pages and moved rows still apply. Earlier
-heaps that already lost their positions cannot recover them from totals.
+The ordered aggregation test expected unknown locations after VACUUM.
+Its 2,000 replacement rows now have ranks. The scan starts at (0,1),
+(0,3), (0,4) as in 18.6, with 31,571 distinct CTIDs. Reopening with a
+higher model limit exercises the fallback to storage order.
+Evicted or previously discarded locations still cannot be recovered.
 
 ## UPDATE RETURNING on estimated heaps (cand/a367-24, 2026-12-22)
 
