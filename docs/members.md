@@ -368,7 +368,7 @@ What this means for members:
    `<web>/dashboard/invites?token=rlv_…` (checksummed, so leak scanning knows it; the page takes it
    out of the address bar). The token is shown once, stored hashed, and expires after 7 days.
 2. An address without a roll account also needs an account. The default (D5) is that the invite
-   waits for an operator or admin, because roll accounts are invite-only (docs/accounts.md). Once
+   waits for an operator or admin, because only an admin gives someone new an account (docs/accounts.md, "Who can sign in" and "The beta"). Once
    approved, one link creates the account and accepts the project invite.
 3. The invited person signs in and **accepts** (`POST /v1/workspace/invites/{token}/accept`). This
    takes a session only, never a token. Accepting checks that the signed-in address is the

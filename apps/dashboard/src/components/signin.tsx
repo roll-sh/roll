@@ -17,8 +17,8 @@ const ERRORS: Record<string, string> = {
   state: "That sign-in took too long or came from another browser. Try again.",
   provider: "The provider didn't let the sign-in through. Try again, or use another way.",
   unverified_email: "That account has no verified email address.",
-  not_invited: "roll is invite-only for now, and that address isn't invited yet. Ask for an invite, then sign in again.",
-  domain_not_allowed: "roll is invite-only for now, and that address isn't invited.",
+  not_invited: "No account has that address yet. Ask an admin of this roll to add you, then sign in again.",
+  domain_not_allowed: "That address can't sign in to this roll. Ask one of its admins.",
   email_first: "Your first sign-in is by a link to your email. Enter your address below, then link this provider in your account settings.",
   bad_link: "That sign-in link was used or ran out. Enter your email for a new one.",
   invite_email: "That account's email isn't the one the invite was sent to.",
@@ -42,11 +42,16 @@ type Step =
   | { kind: "link"; confirm?: string }
   | { kind: "mfa"; recovery: boolean }
   | { kind: "reset"; sent: boolean }
+  // Someone new, in the beta: on the list until an admin lets them in.
+  | { kind: "listed" }
   // Signed in: a beat to see it worked, then on to where they were going.
   | { kind: "done" };
 
 /** How long "You're in" shows before the page moves on (the mark's ripple; none with reduced motion). */
 const ARRIVE_MS = 650;
+
+/** The API's answer to someone new while roll is in beta: their address is proved and on the list. */
+const BETA_REQUESTED = "beta_requested";
 
 /** `/signin`: Google, GitHub, a company's SSO (by the email's domain) or a link and a code by
  *  email, then the second factor when the account has one. */
@@ -57,9 +62,10 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const [providers, setProviders] = useState<Providers | null>(null);
   // The sign-in options couldn't be read (roll is down, or the network): never "none set up".
   const [unreachable, setUnreachable] = useState(false);
+  const [beta, setBeta] = useState(false);
   const [invited, setInvited] = useState<{ email: string } | "invalid" | null>(null);
-  const [current, setCurrent] = useState<Step>(link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
-  const [problem, setProblem] = useState<string | null>(error ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
+  const [current, setCurrent] = useState<Step>(error === BETA_REQUESTED ? { kind: "listed" } : link ? { kind: "link" } : step === "second_factor" ? { kind: "mfa", recovery: false } : { kind: "start" });
+  const [problem, setProblem] = useState<string | null>(error && error !== BETA_REQUESTED ? (ERRORS[error] ?? "That didn't work. Try again.") : null);
   const [busy, setBusy] = useState(false);
   // Someone is in a field: a bot on the card reads along.
   const [typing, setTyping] = useState(false);
@@ -74,7 +80,13 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
 
   const readProviders = () => {
     setUnreachable(false);
-    accountsApi.info().then((i) => setProviders(i.providers), () => setUnreachable(true));
+    accountsApi.info().then(
+      (i) => {
+        setProviders(i.providers);
+        setBeta(Boolean(i.beta));
+      },
+      () => setUnreachable(true),
+    );
   };
   useEffect(readProviders, []);
   useEffect(() => {
@@ -100,6 +112,13 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
     if (e.code === "bad_code") return "That code isn't right, or it ran out.";
     return (e.code && ERRORS[e.code]) || e.message;
   };
+  /** Someone new in the beta: not a failure, their own step. */
+  const listed = (e: unknown) => {
+    if (!(e instanceof AccountsError && e.code === BETA_REQUESTED)) return false;
+    play([["success", 900]], "idle");
+    setCurrent({ kind: "listed" });
+    return true;
+  };
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
     setProblem(null);
@@ -107,6 +126,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
     try {
       await f();
     } catch (e) {
+      if (listed(e)) return;
       play([["error", 700]], "idle");
       setProblem(explain(e));
     } finally {
@@ -141,6 +161,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
           done(a);
         },
         (e) => {
+          if (listed(e)) return;
           play([["error", 700]], "idle");
           setProblem(explain(e));
           setCurrent({ kind: "start" });
@@ -215,7 +236,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   // What's on the card: a change of it arrives (a short fade up), and the card's height follows.
   const stepKey = current.kind === "link" ? (current.confirm ? "confirm" : "opening") : current.kind === "mfa" ? `mfa-${current.recovery}` : current.kind === "reset" ? `reset-${current.sent}` : current.kind;
   const crew: CrewStep =
-    current.kind === "done" ? "done" : busy ? "busy" : problem || unreachable ? "problem" : current.kind === "code" ? "mail" : current.kind !== "start" ? "check" : typing ? "typing" : "start";
+    current.kind === "done" || current.kind === "listed" ? "done" : busy ? "busy" : problem || unreachable ? "problem" : current.kind === "code" ? "mail" : current.kind !== "start" ? "check" : typing ? "typing" : "start";
   return (
     <main className="relative isolate min-h-svh overflow-hidden bg-bg">
       <Link href="/" aria-label="roll home" className="absolute top-6 left-5 z-10 sm:left-10 md:top-8 md:left-[clamp(2.5rem,5vw,6rem)] desktop:hidden">
@@ -232,9 +253,11 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                   ? "Check your email"
                   : current.kind === "done"
                     ? "You're in"
-                    : current.kind === "link" && current.confirm
-                      ? "Is this you?"
-                      : "Sign in to roll"}
+                    : current.kind === "listed"
+                      ? "You're on the list"
+                      : current.kind === "link" && current.confirm
+                        ? "Is this you?"
+                        : "Sign in to roll"}
           </h1>
           <p className="mt-3 text-[15px] leading-[1.5] text-muted">
             {current.kind === "mfa"
@@ -245,6 +268,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                   ? "A sign-in link and a code are on their way."
                   : current.kind === "done"
                     ? "Taking you to roll…"
+                    : current.kind === "listed"
+                      ? "We'll email you when it's your turn."
                     : current.kind === "link"
                       ? current.confirm
                         ? "This link was asked for in another browser."
@@ -275,6 +300,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
               onRetry={readProviders}
               onToken={() => window.location.assign(to)}
               busy={busy}
+              beta={beta && !invited}
               defaultEmail={invited && invited !== "invalid" ? invited.email : ""}
               onOauth={oauth}
               onPasskey={passkey}
@@ -316,9 +342,19 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                 Waiting for you. This page moves on by itself when the link is opened in this browser.
               </p>
               <p className="mt-2 text-[11.5px] leading-relaxed text-subtle">
-                Both work once, for 10 minutes. Nothing there? Check spam, or <SendAgain key={current.challenge} busy={busy} onSend={() => sendMail(current.email)} />. A mail only goes to an address that&apos;s invited.
+                Both work once, for 10 minutes. Nothing there? Check spam, or <SendAgain key={current.challenge} busy={busy} onSend={() => sendMail(current.email)} />.{!beta && " A mail only goes to an address that's been added."}
               </p>
             </>
+          )}
+          {current.kind === "listed" && (
+            <div className="space-y-4">
+              <p className="text-[12.5px] leading-relaxed text-muted">
+                roll is in beta, and we let people in a few at a time. When you&apos;re in, sign in here the same way and your account is made.
+              </p>
+              <button onClick={() => setCurrent({ kind: "start" })} className={button}>
+                Use another address
+              </button>
+            </div>
           )}
           {current.kind === "link" &&
             (current.confirm ? (
@@ -444,6 +480,7 @@ function SendAgain({ busy, onSend }: { busy: boolean; onSend: () => void }) {
 
 function Start({
   providers,
+  beta,
   busy,
   defaultEmail,
   onOauth,
@@ -453,6 +490,8 @@ function Start({
   onToken,
 }: {
   providers: Providers | "unreachable" | null;
+  /** Anyone can ask to join: someone new is told what happens. */
+  beta: boolean;
   onRetry: () => void;
   /** Signed in by token: on to where they were going, as a person's sign-in goes. */
   onToken: () => void;
@@ -540,6 +579,7 @@ function Start({
           </button>
         </form>
       )}
+      {beta && <p className="pt-2 text-center text-[12px] leading-relaxed text-subtle">New here? roll is in beta: sign in to get on the list.</p>}
     </div>
   );
 }

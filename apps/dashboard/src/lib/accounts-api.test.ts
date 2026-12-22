@@ -19,6 +19,8 @@ describe("testers", () => {
       ["old@example.com", "outside"],
       ["gone@roll.sh", "off"],
     ]);
+    // In the beta the domains stop nobody.
+    expect(testers([user("old@example.com")], [], { domains: ["roll.sh"], open: false, beta: true })[0].state).toBe("active");
   });
 });
 

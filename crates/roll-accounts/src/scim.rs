@@ -309,6 +309,7 @@ impl Accounts {
                 params![id, email, handle, name, !active, (!active).then_some(by.as_str()), by, now],
             )?;
             c.execute("INSERT INTO scim_users (connection_id, user_id, external_id, user_name) VALUES (?, ?, ?, ?)", params![conn.id, id, external_id.map(clean), clean(user_name)])?;
+            crate::beta::joined(c, email)?;
             Ok(())
         })?;
         tracing::info!(user = %id, connection = %conn.id, "accounts: SCIM created a person");
