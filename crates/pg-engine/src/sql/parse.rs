@@ -326,6 +326,29 @@ pub(crate) fn set_parse_cache_bytes(bytes: usize) {
     drop(PARSED.set_capacity(bytes));
 }
 
+/// A migration names a different relation in each command. Wait for reuse
+/// before retaining those trees, both by text and by template. A fingerprint
+/// collision can only affect admission. Cache lookups still use the full key.
+pub(super) fn admit_tree(key: &str, stmts: &[RawStmt]) -> bool {
+    use pg_query::NodeEnum as N;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let [stmt] = stmts else { return true };
+    if !matches!(
+        stmt.stmt.as_ref().and_then(|s| s.node.as_ref()),
+        Some(N::CreateStmt(_) | N::IndexStmt(_) | N::AlterTableStmt(_) | N::DropStmt(_))
+    ) {
+        return true;
+    }
+    static RECENT: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    let hash = h.finish();
+    let fingerprint = (hash >> 32) as u32;
+    RECENT[hash as usize % RECENT.len()].swap(fingerprint, Ordering::Relaxed) == fingerprint
+}
+
 /// `parse` through `PARSED` (a copy of the tree kept for `tag` and `sql`).
 pub fn cached_parse(
     tag: c_int,
@@ -344,6 +367,11 @@ pub fn cached_parse(
         return copy(&t.0);
     }
     let r = parse();
+    if let Ok(stmts) = &r
+        && !admit_tree(sql, stmts)
+    {
+        return r;
+    }
     // (Measuring recurses as deep as copying.)
     let bytes = crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || tree_bytes(&r))
         + 2 * sql.len()

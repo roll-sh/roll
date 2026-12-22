@@ -564,10 +564,12 @@ fn template(
     };
     let headroom = crate::stack::tree_headroom(sql.len());
     let t = crate::stack::with_headroom(headroom, || build(sql, sc, &stmts)).map(Arc::new);
-    // (Its tree's bytes as the parse tree cache counts them, `parse::tree_bytes`.)
-    let bytes = crate::stack::with_headroom(headroom, || super::parse::stmts_bytes(&stmts)) + 256;
-    let e = Arc::new(Entry(t.clone(), sql.len()));
-    drop(TEMPLATES.insert(sc.key.clone(), e, bytes));
+    if super::parse::admit_tree(&sc.key, &stmts) {
+        // (Its tree's bytes as the parse tree cache counts them, `parse::tree_bytes`.)
+        let bytes = crate::stack::with_headroom(headroom, || super::parse::stmts_bytes(&stmts)) + 256;
+        let e = Arc::new(Entry(t.clone(), sql.len()));
+        drop(TEMPLATES.insert(sc.key.clone(), e, bytes));
+    }
     match t {
         Some(t) => Ok(Some(t)),
         None => Err(Ok(stmts)),
