@@ -287,7 +287,6 @@ function FromOrgs({ projects }: { projects: WorkspaceProject[] }) {
       <div className="flex h-9 items-center gap-2 px-0.5">
         <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
         <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>
-        <span className="text-[11px] text-subtle">they stay the organisations&apos;</span>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         {projects.map((p) => (
