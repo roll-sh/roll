@@ -223,7 +223,7 @@ impl History {
 
 /// Commits ordered parents first; parents outside the map don't count. Ties go by id, so the
 /// order (and the batches) are the same every time.
-fn parents_first(mut parents: HashMap<ObjectId, Vec<ObjectId>>) -> Vec<(ObjectId, Vec<ObjectId>)> {
+pub(crate) fn parents_first(mut parents: HashMap<ObjectId, Vec<ObjectId>>) -> Vec<(ObjectId, Vec<ObjectId>)> {
     let mut roots: Vec<ObjectId> = parents.keys().copied().collect();
     roots.sort();
     let mut out = Vec::with_capacity(parents.len());
