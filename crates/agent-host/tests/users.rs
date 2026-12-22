@@ -1,6 +1,7 @@
 //! Two users (docs/code/agents.md, "Two users"; `agent_host::user`): what agents run can't read
 //! the daemon's data and still works in its worktree. It needs to switch users, so it runs as
 //! root (roll's sandbox image, a container) and says it skipped anywhere else.
+#![cfg(target_os = "linux")]
 
 mod common;
 
