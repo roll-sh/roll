@@ -1186,7 +1186,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "save_to_profile",
             "Save to your person's profile",
-            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. To use their own Linear, Notion or another service as them, kind connection with service (\"linear\"), or url (an MCP server's https URL) and a name: a card where they sign in there themselves (status waiting_on_person). Refused outside their chat (not_your_chat), and from a turn that read outside words (untrusted_turn), except a connection named by service. Kind fact (the person's own bot, in any of its turns for them): one short line about their setup, kept at once with no card (status learned); never a secret (looks_secret).",
+            "For a bot, with its turn's own token, in its person's own chat with it: keep a preference (\"I prefer pnpm\") or a note in that person's own profile, which is theirs whatever org they work in, never the bot's owner's. A preference loads into every turn they ask for; a note only in their chat. For a key, token or password, kind secret with only its name: roll asks the person for the value in a card (status waiting_on_person); never send a value. A receipt on the turn they can undo. To use their own Linear, Notion or another service as them, kind connection with service (\"linear\"), or url (an MCP server's https URL) and a name: a card where they sign in there themselves (status waiting_on_person). Refused outside their chat (not_your_chat), and from a turn that read outside words (untrusted_turn), except a note (its card says so) and a connection named by service. Kind fact (the person's own bot, in any of its turns for them): one short line about their setup, kept at once with no card (status learned); never a secret (looks_secret).",
             json!({
                 "owner": s("Owner of the bot (you)"), "bot": s("Your handle"),
                 "kind": json!({ "type": "string", "enum": ["preference", "note", "secret", "connection", "fact"] }),
@@ -1217,10 +1217,11 @@ fn every_tool() -> Vec<Value> {
         tool(
             "make_bot",
             "Make a bot",
-            "Make a bot for the owner. A new bot starts with Full access: its owner's current and future repositories, each turn at the least of its own access, its asker's rights and its person's; access only narrows it. A bot's turn makes up to 5 bots a turn for a waiting person who manages the owner: while you have Full access, the new bot has Full access too, in your own owner or another the person manages; when you're narrowed, it starts with your current repositories and levels, and its admins turn Full access on in its settings with one click. A bot's turn can't ask for Full access itself, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
+            "Make a bot for the owner. A new bot starts with Full access: its owner's current and future repositories, each turn at the least of its own access, its asker's rights and its person's; access only narrows it. A bot's turn makes up to 5 bots a turn for a waiting person who manages the owner: while you have Full access, the new bot has Full access too, in your own owner or another the person manages; when you're narrowed, it starts with your current repositories and levels, and its admins turn Full access on in its settings with one click. In another owner than your own, the person says yes on a card first (202 with an approval): report that you're waiting, don't retry. A bot's turn can't ask for Full access itself, choose how a bot pays, set a budget or an allow-list, or make a lead. Each bot it makes has a receipt the person can undo.",
             json!({
                 "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
                 "access": bot_access_schema(),
+                "visibility": json!({ "type": "string", "enum": ["public", "members"], "description": "public: anyone sees its page; members: only its owner's people. Default public in an org, members for a person's own bots and for one a bot makes in another owner" }),
                 "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
                 "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
             }),
@@ -1949,8 +1950,8 @@ impl Call<'_> {
             {
                 return refused(json!({ "error": msg, "code": crate::mcp_policy::AGENTS_ASK }));
             }
-            if let Some((why, until)) = h.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
-                let msg = crate::mcp_flow::refusal(&why, until);
+            if let Some((g, (why, until))) = h.guard.and_then(|g| g.held(&method, path, body.as_ref()).map(|held| (g, held))) {
+                let msg = g.refusal(&why, until);
                 return refused(json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why }));
             }
         }
@@ -2724,7 +2725,17 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "make_bot" => {
             let owner = c.owner(args)?;
-            pass(c.post(&format!("/v1/code/agents/{}/bots", seg(owner)), body_of(args, &["owner"])).await)
+            let mut body = body_of(args, &["owner"]);
+            // A personal bot's new bot is its owner's people's to see unless it says otherwise (the
+            // route's own default): said here, so the flow guard doesn't take it for a public one.
+            if body.get("visibility").is_none_or(Value::is_null)
+                && let Some(h) = c.held
+                && let Ok(caller) = h.code.caller(bearer(c.headers).as_deref())
+                && caller.bot().is_some_and(|me| me.bot.personal())
+            {
+                body["visibility"] = json!("members");
+            }
+            pass(c.post(&format!("/v1/code/agents/{}/bots", seg(owner)), body).await)
         }
         "change_bot" | "delete_bot" | "get_bot_access" | "set_bot_access" | "set_bot_instructions" | "pause_bot" | "resume_bot" | "list_routines" | "make_routine" => {
             let owner = c.owner(args)?;

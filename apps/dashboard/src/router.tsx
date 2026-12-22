@@ -27,6 +27,8 @@ export function getRouter() {
     defaultNotFoundComponent: NotFound,
     defaultPreload: "intent",
     scrollRestoration: true,
+    // The dashboard's panel, which scrolls instead of the page in the desktop app (app-shell.tsx).
+    scrollToTopSelectors: ['[data-scroll-restoration-id="page"]'],
     // This response's nonce (start.ts) on the inline scripts the server renders; the browser reads
     // it back from the page.
     ssr: typeof document === "undefined" ? { nonce: requestNonce() } : undefined,

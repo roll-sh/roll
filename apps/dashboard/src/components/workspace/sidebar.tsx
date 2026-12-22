@@ -7,9 +7,7 @@ import { agentsHref, showAgents, viewFromPath } from "@/lib/agents-surface";
 import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { liveFeed, loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
-import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
@@ -19,14 +17,11 @@ import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
-import { liveThreads, threadsOf, useAgents } from "./agents";
+import { liveThreads, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
-import { ProjectIcon } from "./project-icon";
+import { ProjectRow, projectRow } from "./project-row";
 import { SidebarBots } from "../bots/sidebar-bots";
 import { SidebarShortcuts } from "./shortcuts";
-
-const row =
-  "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
 
 /**
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
@@ -46,7 +41,9 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   const total = spendOf(ws, all);
 
   return (
-    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
+    <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
+      {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
+      <div data-titlebar className="hidden h-14 shrink-0 desktop:block" />
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
         <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
@@ -72,8 +69,11 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
       <InboxLink active={pathname === "/dashboard/inbox"} />
       <AgentsLink open={agentsOpen} />
 
-      <Projects pathname={pathname} />
-      <SidebarShortcuts pathname={pathname} />
+      {/* One scroll for every project: their own, then their orgs' they show here. */}
+      <div className="-mx-0.5 min-h-0 overflow-y-auto px-0.5 [scrollbar-width:none]">
+        <Projects pathname={pathname} />
+        <SidebarShortcuts pathname={pathname} />
+      </div>
       <SidebarBots />
 
       {billing.status === "ready" ? (
@@ -241,22 +241,8 @@ function AgentsLink({ open }: { open: boolean }) {
   );
 }
 
-/** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
-export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
-  const m = pathname.match(/^\/dashboard\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
-  if (m) {
-    const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
-    const ref = decodeURIComponent(m[2]);
-    return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
-  }
-  return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
-}
-
 function Projects({ pathname }: { pathname: string }) {
-  const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
-  const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
-  const needs = useNeedsYou();
   const { scope } = useOrgs();
   const projects = ws.projects.filter((p) => projectInScope(p, scope));
 
@@ -273,7 +259,7 @@ function Projects({ pathname }: { pathname: string }) {
           <Plus className="size-3.5" />
         </button>
       </div>
-      <div className="-mx-0.5 flex min-h-0 flex-col gap-px overflow-y-auto px-0.5 [scrollbar-width:none]">
+      <div className="flex flex-col gap-px">
         {ws.status === "error" ? (
           /401|operator|token/i.test(ws.error ?? "") ? (
             <button onClick={requestSignIn} className="px-2 py-1.5 text-left text-[12px] text-muted hover:text-fg">
@@ -298,31 +284,9 @@ function Projects({ pathname }: { pathname: string }) {
             </button>
           </p>
         )}
-        {projects.map((p) => {
-          const base = `/dashboard/projects/${p.id}`;
-          // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
-          const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
-          const active = pathname === base;
-          const spend = spendOf(ws, p.resources);
-          const staged = ws.staged[p.id] ?? [];
-          const waits = needs.get(p.id) ?? NOTHING;
-          return (
-            <Link
-              key={p.id}
-              href={base}
-              className={`group/proj ${row} ${ws.fresh?.has(p.id) ? "rise" : ""} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
-            >
-              <ProjectIcon project={p} className="size-6" />
-              <span className="min-w-0 flex-1 leading-tight">
-                <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
-                <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
-                  <ProjectRowLine project={p} staged={staged.length} waits={waits} />
-                </span>
-              </span>
-              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? `${spend.unread ? "≥ " : ""}${usd(spend.usd)}` : ""}</span>
-            </Link>
-          );
-        })}
+        {projects.map((p) => (
+          <ProjectRow key={p.id} project={p} pathname={pathname} />
+        ))}
         {ws.status === "ready" && !projects.length && (
           <button
             onClick={openNewProject}
@@ -341,7 +305,7 @@ function ProjectRowsSkeleton() {
   return (
     <div aria-hidden className="skeleton-in flex flex-col gap-px">
       {[52, 36].map((w) => (
-        <div key={w} className={`${row} border-transparent`}>
+        <div key={w} className={`${projectRow} border-transparent`}>
           <Skeleton className="size-6 shrink-0 rounded-md" />
           <span className="flex h-[28.75px] flex-1 flex-col justify-center gap-1">
             <Skeleton className="h-2.5" style={{ width: `${w}%` }} />
@@ -351,49 +315,4 @@ function ProjectRowsSkeleton() {
       ))}
     </div>
   );
-}
-
-/**
- * A project row's second line: its open alerts nobody acknowledged, else how many of its agents
- * work, else the previews that need someone, else what's staged, else what it holds. Its own component: the agents' state changes with every event they send, and only this
- * line shows it, not the whole list.
- */
-function ProjectRowLine({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
-  const agents = useAgents();
-  if (waits.alerts.length)
-    return (
-      <>
-        <i className="size-1.5 rounded-full bg-danger" />
-        <span className="text-danger">{waits.alerts.length === 1 ? "1 alert open" : `${waits.alerts.length} alerts open`}</span>
-      </>
-    );
-  const repos = new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
-  const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
-  if (working > 0)
-    return (
-      <>
-        <i className="pulse-dot size-1.5 rounded-full bg-accent" />
-        <span className="text-muted">
-          {working} {working === 1 ? "agent" : "agents"} working
-        </span>
-      </>
-    );
-  // The accent as a dot, the words in the row's own colour: 10.5 px accent text over a selected
-  // row is under 4.5:1 in light (#2065df on #eaeaeb), as "agents working" already does it.
-  if (waits.previews)
-    return (
-      <>
-        <i className="size-1.5 rounded-full bg-accent" />
-        <span className="text-fg/80">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>
-      </>
-    );
-  if (staged)
-    return (
-      <>
-        <i className="size-1.5 rounded-full bg-accent" />
-        <span className="text-fg/80">{staged} staged</span>
-      </>
-    );
-  const n = project.resources.length;
-  return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;
 }

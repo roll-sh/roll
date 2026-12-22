@@ -799,6 +799,9 @@ outside a turn manages nothing (403 `not_a_turn`).
   dashboard's popup does, never a credential, endpoint, allow list, budget or `can_lead`; its access
   at most the making bot's within the person's; plan limits count it; at most `CREATES_PER_TURN` =
   5 per ask, 429 `too_many_bots`); pause and resume one.
+- **Another owner's bots** (its person's org for a personal bot): it only makes one there, always as
+  its person's placement card (§4.5), made as them on their yes. The rest is a 403 `not_its_owner`
+  that says so when its person is one of that owner's people, and a 404 when they aren't.
 - **Never direct:** deleting a bot, changing its access, or making it lead (or stop leading) raises
   an `approval` request to the person ("@lead wants to delete @ivy", 202 with it), done on their yes
   through the same route, as them; a decline changes nothing, and neither answer starts a turn
@@ -873,6 +876,14 @@ make work would only waste their yes):
   the same switch that already decides its repos; 403 `personal_bots_off`);
 - the org's bot in a member's own space: only while the org lets its bots do members' own work
   (`personal_work`, off by default; 403 `personal_work_off`).
+
+**A bot in another owner** (`POST …/bots` naming an owner that isn't the bot's own;
+`api::ask_to_make`): always a card, whatever the turn's space, with who sees the bot (`visibility`,
+only the owner's people unless it asks for `public`) and what it's told (the first 400 characters of
+its instructions). What a yes couldn't make work is refused before the card: a person who doesn't
+manage the owner or isn't waiting (`beyond_your_rights`), a taken or bad handle, a choice that's a
+person's (§4.4). A narrowed bot's new bot has only the maker's own repos there. `answer.place.made`
+is `{bot: "owner/handle"}`.
 
 **Built now:** repos (`POST /v1/code/repos` from a bot's turn: an empty repo, the bot given write
 access to it, a `repo.created` receipt). Connecting or importing one stays the person's call (the
@@ -3069,7 +3080,11 @@ turn's principal only; anyone else (the bot's admins, another bot, the person's 
   `not_your_chat`), from a turn that holds nothing untrusted: neither its row (what its prompt
   carried) nor its token's live flow-guard mark (what it read since, through roll's tools; 403
   `untrusted_turn`). The flow guard also holds `POST …/profile` while that mark is live (`HELD`,
-  catalogue `flow_holds`), on `/v1/code/mcp` and `/v1/mcp` alike.
+  catalogue `flow_holds`), on `/v1/code/mcp` and `/v1/mcp` alike. **A note is the exception**: it
+  still goes to its card, which says the conversation holds words from outside. A note is no
+  standing order (it never loads into a prompt), and only the person's yes to its exact words keeps
+  it. A conversation that holds outside text holds it for good (each later turn starts marked
+  again), so a refusal names no time: it lasts until the person presses Start fresh.
 - **Private data a turn read** (its token's live flow-guard `private` mark, the hour after a read
   of something that isn't public): a profile outlives the person's membership, so it's how an org's
   code would leave the org. The card says so ("Written after @acme/rev read acme's private data

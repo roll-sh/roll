@@ -1,11 +1,16 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resetOrgs } from "@/lib/org-scope";
+import { orgsState, resetOrgs, useFollowScope } from "@/lib/org-scope";
 import type { Org } from "@/lib/orgs-api";
-import type { WorkspaceProject } from "@/lib/workspace-api";
+import { resetShortcuts } from "@/lib/shortcuts";
+import type { Shortcut, WorkspaceProject } from "@/lib/workspace-api";
 import { Sidebar } from "./sidebar";
 
-const { list } = vi.hoisted(() => ({ list: vi.fn() }));
+const { list, shortcuts } = vi.hoisted(() => ({ list: vi.fn(), shortcuts: { shortcuts: vi.fn(), pin: vi.fn(), unpin: vi.fn() } }));
+vi.mock("@/lib/workspace-api", async (orig) => {
+  const api = await orig<typeof import("@/lib/workspace-api")>();
+  return { ...api, workspaceApi: { ...api.workspaceApi, ...shortcuts } };
+});
 vi.mock("@/lib/orgs-api", async (orig) => ({ ...(await orig()), orgsApi: { list } }));
 vi.mock("@/lib/accounts-session", async (orig) => ({
   ...(await orig()),
@@ -39,7 +44,10 @@ const projects = () => screen.getAllByRole("link").map((a) => a.getAttribute("hr
 describe("the app's context switcher", () => {
   beforeEach(() => {
     resetOrgs();
+    resetShortcuts();
+    localStorage.clear();
     list.mockResolvedValue([rollhq]);
+    shortcuts.shortcuts.mockResolvedValue([]);
   });
 
   it("scopes the projects to the person's own or to an org's, and remembers the choice", async () => {
@@ -58,4 +66,34 @@ describe("the app's context switcher", () => {
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: /ada/ }));
     expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
   });
+
+  it("shows an org whole in the person's own view, and takes it out again", async () => {
+    const org = { id: rollhq.id, name: rollhq.name, display_name: rollhq.display_name };
+    shortcuts.pin.mockImplementation(async (kind: Shortcut["kind"], ref: string): Promise<Shortcut> => ({ kind, ref, project: null, org, added_at: 1 }));
+    shortcuts.unpin.mockResolvedValue(null);
+    render(<Sidebar onSearch={() => {}} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Show your organisations' projects here/ }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: /All its projects/ }));
+    expect(shortcuts.pin).toHaveBeenCalledWith("org", "org_1");
+    const theirs = screen.getByRole("region", { name: "From your organisations" });
+    expect(await within(theirs).findByRole("link", { name: /platform/ })).toHaveAttribute("href", "/dashboard/projects/platform");
+    // Still their own view, with their own projects over the org's.
+    expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared", "/dashboard/projects/platform"]);
+
+    fireEvent.click(within(theirs).getByRole("button", { name: "Unpin roll HQ" }));
+    expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
+  });
+});
+
+/** An org's project opens in the org's context, unless the person shows it in their own view: then
+ *  they stay there, and nothing moves until that's known. */
+it("stays in the person's own view for an org's project they show there", () => {
+  resetOrgs({ status: "ready", orgs: [rollhq] });
+  const { rerender } = renderHook(({ shown }: { shown: boolean | null }) => useFollowScope("org_1", shown), { initialProps: { shown: null as boolean | null } });
+  expect(orgsState().scope).toBe("personal");
+  rerender({ shown: true });
+  expect(orgsState().scope).toBe("personal");
+  rerender({ shown: false });
+  expect(orgsState().scope).toBe("org_1");
 });

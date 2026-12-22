@@ -11,7 +11,8 @@
 //!   reads their preferences: `other_bots` is one consent for both.
 //! - **A bot's write is pending** until the person confirms it in their session (its card, or
 //!   `…/confirm`): a pending entry never loads. A bot writes only from a turn that read nothing
-//!   untrusted, by its row or its token's live flow-guard mark; after a turn read private data (its
+//!   untrusted, by its row or its token's live flow-guard mark (a note from one that did goes to its
+//!   card, which says so); after a turn read private data (its
 //!   live `private` mark) the card says it may carry an org's code out, and an org's bot keeps no
 //!   note then (`org_private`). Each write is a receipt on the turn the person can undo, with no row
 //!   in the bot owner's audit log.
@@ -525,20 +526,26 @@ fn turn_private(code: &Code, headers: &HeaderMap) -> Result<Option<String>> {
     Ok(crate::mcp_flow::private_now(code, &b)?.filter(|what| what != crate::mcp_flow::PROFILE_READ))
 }
 
-/// Writes only in the person's own signed-in chat, from a turn that holds nothing untrusted.
-fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap) -> Result<()> {
+/// Writes only in the person's own signed-in chat, from a turn that holds nothing untrusted. A
+/// `note` may come from one that does (what it holds is answered, for the card to say): it's no
+/// standing order (it never loads into a prompt), and nothing keeps it but the person's yes to its
+/// exact words.
+fn may_write(code: &Code, me: &BotCaller, person: &str, headers: &HeaderMap, note: bool) -> Result<Option<String>> {
     let name = code.owner_name_of(person);
     if me.chat.is_none() {
         return Err(Error::Coded(403, "not_your_chat", format!("@{} writes @{name}'s profile only in @{name}'s own chat with it: ask them to tell you there.", me.bot.handle)));
     }
-    if let Some(what) = turn_untrusted(code, me, headers)? {
-        return Err(Error::Coded(
+    let outside = turn_untrusted(code, me, headers)?;
+    match &outside {
+        Some(what) if !note => Err(Error::Coded(
             403,
             "untrusted_turn",
-            format!("This turn read words from outside ({what}), so it doesn't write @{name}'s profile: they can add it themselves on {PAGE}."),
-        ));
+            format!(
+                "This conversation holds words from outside ({what}), so it doesn't write @{name}'s profile. That lasts as long as the conversation, not an hour: @{name} can add it themselves on {PAGE}, or press Start fresh and ask again."
+            ),
+        )),
+        _ => Ok(outside),
     }
-    Ok(())
 }
 
 /// Learns and forgets facts: only the person's own bot working for them (403 `not_personal`), in any
@@ -648,7 +655,7 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         }
         return connection_card(&code, me, &p, &turn, &b);
     }
-    may_write(&code, me, &p, &headers)?;
+    let outside = may_write(&code, me, &p, &headers, kind == "note")?;
     if kind == "secret" {
         return secret_card(&code, me, &p, &turn, &b).await;
     }
@@ -688,9 +695,10 @@ async fn bot_save(State(code): S, caller: Caller, headers: HeaderMap, Path((owne
         (Some(what), Some(org)) => format!("\n\nWritten after @{by} read {org}'s private data ({what}): it leaves {org} with you if you keep it."),
         (Some(what), None) => format!("\n\nWritten after @{by} read private data in the last hour ({what}): if that was an org's, it leaves the org with you if you keep it."),
     };
+    let read = outside.map_or_else(String::new, |what| format!("\n\nThis conversation holds words from outside ({what}): keep it only if it says what you meant."));
     let payload = json!({
         "title": format!("@{by} wants to keep a {kind} in your profile"),
-        "body": format!("Written by @{by} ({whose}) in your chat with it:\n\n> {}{carried}\n\nIt reaches your bots only once you confirm it.", text.replace('\n', "\n> ")),
+        "body": format!("Written by @{by} ({whose}) in your chat with it:\n\n> {}{carried}{read}\n\nIt reaches your bots only once you confirm it.", text.replace('\n', "\n> ")),
         "options": [{ "id": "confirm", "label": "Keep it", "primary": true }, { "id": "decline", "label": "Don't keep it" }],
         "data": { "for": "profile_confirm", "entry": id, "kind": kind, "by": me.bot.id, "handles": { "by": by } },
     });
@@ -891,7 +899,7 @@ async fn bot_forget(State(code): S, caller: Caller, headers: HeaderMap, Path((ow
         push(&code, &p);
         return Ok(Json(json!({ "status": "forgotten" })));
     }
-    may_write(&code, me, &p, &headers)?;
+    may_write(&code, me, &p, &headers, false)?;
     let acting = super::manage::turn_acting(&code, &me.bot, &turn)?.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
     let action = code.db.sql().write(|c| -> Result<String> {
         c.execute("UPDATE person_profile SET forgotten_at = ? WHERE person = ? AND id = ?", params![now(), p, id])?;

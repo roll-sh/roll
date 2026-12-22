@@ -58,7 +58,7 @@ export function RedisDatabases() {
         </div>
         {info && (
           <p className="font-mono text-[11px] text-subtle">
-            redis {info.redis_version} · {info.region}
+            valkey {info.valkey_version} · {info.region}
             {info.storage ? ` · ${info.storage}` : ""}
           </p>
         )}

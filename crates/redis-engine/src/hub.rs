@@ -80,8 +80,6 @@ pub struct Hub {
     /// Clients closed for overcoming their output or query buffer limit (INFO).
     pub obuf_disconnections: std::sync::atomic::AtomicU64,
     pub qbuf_disconnections: std::sync::atomic::AtomicU64,
-    /// The hash template registry, shared by every shard.
-    pub templates: Arc<crate::types::template::Registry>,
 }
 
 /// Encode a push lazily, once per protocol version.
@@ -117,11 +115,6 @@ impl Hub {
         let mut l = self.limits.lock();
         *l = ConnLimits::of(cfg);
         self.limits_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
-        drop(l);
-        self.templates.set_limits(crate::types::template::LpLimits {
-            entries: cfg.hash_max_listpack_entries,
-            value: cfg.hash_max_listpack_value,
-        });
     }
 
     pub fn limits(&self) -> ConnLimits {

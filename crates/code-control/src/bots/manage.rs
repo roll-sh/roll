@@ -6,7 +6,8 @@
 //! - itself: its name, look (seed, colour), one-line description (`role`), instructions (a new
 //!   revision), model and effort ([`SELF_FIELDS`]); never its access, budget, caps, credential
 //!   settings, `can_lead`, visibility, home or allow list;
-//! - other bots of the owner: make one (`POST …/bots`, the same input as a person's, unsaid
+//! - other bots of the owner (another owner's: the person's card, `api::ask_to_make`): make one
+//!   (`POST …/bots`, the same input as a person's, unsaid
 //!   choices defaulted on the server, its access at most the making bot's within the person's;
 //!   a lead's bot reports to it), change the same fields and whom one reports to
 //!   ([`OTHERS_FIELDS`]), pause and resume ([`CREATES_PER_TURN`] made at most per ask);
@@ -112,7 +113,7 @@ pub(crate) fn gate(code: &Code, caller: &Caller, owner: &str, change: Change<'_>
 
 /// The turn a bot's token acts in, when its person may change the owner's bots now and is waiting
 /// on it.
-fn acting(code: &Code, bot: &BotRow, turn: Option<&str>, o: &Owner) -> Result<Acting> {
+pub(crate) fn acting(code: &Code, bot: &BotRow, turn: Option<&str>, o: &Owner) -> Result<Acting> {
     let Some(t) = turn.and_then(|t| turn_by_id(code.db.sql(), t).ok().flatten()) else {
         return Err(refuse("not_a_turn", format!("@{} changes bots only from one of its turns, for the person waiting on it.", bot.handle)));
     };

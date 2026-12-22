@@ -184,7 +184,7 @@ export function RedisDatabase({ id }: { id: string }) {
           </p>
         </div>
         <p className="font-mono text-[11px] text-subtle">
-          redis {info.redis_version} · {db.region} · created {ago(db.created_at)}
+          valkey {info.valkey_version} · {db.region} · created {ago(db.created_at)}
         </p>
       </div>
 

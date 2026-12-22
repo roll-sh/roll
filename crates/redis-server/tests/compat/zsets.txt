@@ -709,3 +709,22 @@ ZREM s1 a b
 @recv
 @conn 1
 PING
+
+# ---- ZRANGE … XX: a missing key is nil, an empty range isn't ----
+DEL xz
+ZRANGE xz 0 -1 XX
+ZRANGE xz 0 -1 REV WITHSCORES XX LIMIT 0 1
+ZREVRANGE xz 0 -1 XX
+ZRANGEBYSCORE xz 0 1 xx WITHSCORES
+ZREVRANGEBYSCORE xz 1 0 XX LIMIT 0 1
+ZRANGEBYLEX xz - + XX
+ZREVRANGEBYLEX xz + - XX
+ZRANGESTORE d xz 0 -1 XX
+ZADD xz 1 a
+ZRANGE xz 5 9 XX
+ZRANGE xz 0 -1 XX XX
+ZRANGEBYSCORE xz 5 9 XX
+@resp 3
+ZRANGE nokey 0 -1 XX
+@resp 2
+DEL xz

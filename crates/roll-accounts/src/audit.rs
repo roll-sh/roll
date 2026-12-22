@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// Bodies read for their fields (an accounts request or answer is a few hundred bytes).
 const MAX_BODY: usize = 256 << 10;
 /// The fields of a request an event may carry: none of them is ever a secret.
-const FIELDS: &[&str] = &["admin", "disabled", "email", "handle", "enforce", "provision", "domains", "intent", "issuer", "client_id"];
+const FIELDS: &[&str] = &["admin", "disabled", "email", "handle", "enforce", "provision", "domains", "open", "beta", "intent", "issuer", "client_id"];
 
 /// Where account events go (rolld: roll-access's audit log), and how a request's client address
 /// is read (its trusted proxies).

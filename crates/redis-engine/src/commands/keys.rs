@@ -27,13 +27,12 @@ pub static COMMANDS: &[Command] = &[
     cmd!("randomkey", 1, READONLY, 0, 0, 0, randomkey, Generic),
     cmd!("rename", 3, WRITE, 1, 2, 1, rename, Generic),
     cmd!("renamenx", 3, WRITE | FAST, 1, 2, 1, renamenx, Generic),
-    cmd!("move", 3, WRITE | FAST, 1, 1, 1, move_, Generic),
+    cmd!("move", -3, WRITE | FAST, 1, 1, 1, move_, Generic),
     cmd!("copy", -3, WRITE | DENYOOM, 1, 2, 1, copy, Generic),
     cmd!("touch", -2, READONLY | FAST, 1, -1, 1, touch, Generic),
     cmd!("dump", 2, READONLY, 1, 1, 1, dump, Generic),
     cmd!("restore", -4, WRITE | DENYOOM, 1, 1, 1, restore, Generic),
     Command { since: "3.0.0", ..cmd!("restore-asking", -4, WRITE | DENYOOM | ASKING, 1, 1, 1, restore, Generic) },
-    Command { since: "8.0.0", ..cmd!("trimslots", -5, WRITE, 0, 0, 0, super::server::cluster_disabled, Generic) },
     container!("object", 0, Generic, OBJECT),
 ];
 
@@ -114,7 +113,7 @@ fn expire_generic(cx: &mut Cx, args: &[Bytes], secs: bool, absolute: bool) -> Cm
     if !ok {
         return Ok(Reply::Int(0));
     }
-    if when <= cx.now && !cx.eng.replica && cx.mode != crate::engine::Mode::Replay {
+    if when <= cx.now && cx.eng.expires_keys() && cx.mode != crate::engine::Mode::Replay {
         // Expiring in the past deletes the key.
         cx.delete(key);
         cx.notify(notify::GENERIC, "del", key);
@@ -186,7 +185,7 @@ pub fn persist(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 pub fn keys(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let pat = &args[1];
     let all = pat.as_ref() == b"*";
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     let budget = cx.reply_budget();
     let mut out = Vec::new();
     let mut bytes = 0u64;
@@ -250,13 +249,12 @@ pub struct ScanOpts {
     pub count: usize,
     pub kind: Option<Kind>,
     /// Type name given but unknown: return nothing (Redis 7.x behaviour).
-    pub bad_type: bool,
     pub novalues: bool,
 }
 
 impl ScanOpts {
     pub fn parse(args: &[Bytes], allow_type: bool) -> Result<Self, Error> {
-        let mut o = ScanOpts { pattern: None, count: 10, kind: None, bad_type: false, novalues: false };
+        let mut o = ScanOpts { pattern: None, count: 10, kind: None, novalues: false };
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
@@ -274,8 +272,7 @@ impl ScanOpts {
             } else if allow_type && eq(a, "type") && i + 1 < args.len() {
                 match Kind::parse(&args[i + 1]) {
                     Some(k) => o.kind = Some(k),
-                    // Redis 8 returns no keys for an unknown type name.
-                    None => o.bad_type = true,
+                    None => return Err(Error::msg(format!("ERR unknown type name '{}'", String::from_utf8_lossy(&args[i + 1])))),
                 }
                 i += 2;
             } else if !allow_type && eq(a, "novalues") {
@@ -295,7 +292,7 @@ impl ScanOpts {
 
 /// One SCAN step over the current database: `(next cursor, keys)`.
 pub fn scan_db(cx: &mut Cx, cursor: u64, o: &ScanOpts) -> (u64, Vec<Str>) {
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     let db = cx.db();
     let mut found: Vec<(Str, bool, Kind)> = Vec::new();
     let mut c = cursor;
@@ -313,7 +310,7 @@ pub fn scan_db(cx: &mut Cx, cursor: u64, o: &ScanOpts) -> (u64, Vec<Str>) {
             cx.peek(&k);
             continue;
         }
-        if o.bad_type || o.kind.is_some_and(|t| t != kind) || !o.matches(&k) {
+        if o.kind.is_some_and(|t| t != kind) || !o.matches(&k) {
             continue;
         }
         out.push(k);
@@ -322,7 +319,7 @@ pub fn scan_db(cx: &mut Cx, cursor: u64, o: &ScanOpts) -> (u64, Vec<Str>) {
 }
 
 pub fn randomkey(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     for _ in 0..100 {
         let Engine { dbs, rng, .. } = &mut *cx.eng;
         let db = &dbs[cx.client.db];
@@ -349,20 +346,13 @@ fn rename_generic(cx: &mut Cx, args: &[Bytes], nx: bool) -> CmdResult {
         return Ok(Reply::Int(0));
     }
     let mut entry = cx.take(src).unwrap();
-    entry.rekey(src.len(), dst.len(), false);
+    entry.rekey(src.len(), dst.len());
     let db = cx.db_index();
-    let src_kind = entry.value.kind();
-    let dst_kind = cx.peek(dst).map(|e| e.value().kind());
-    if dst_kind.is_some() {
-        cx.delete(dst);
-    }
+    cx.delete(dst);
     cx.put_entry(db, dst, entry);
     cx.changes(1);
     cx.notify(notify::GENERIC, "rename_from", src);
     cx.notify(notify::GENERIC, "rename_to", dst);
-    if let Some(k) = dst_kind {
-        overwritten(cx, db, dst, k, src_kind);
-    }
     Ok(if nx { Reply::Int(1) } else { Reply::Ok })
 }
 
@@ -382,7 +372,13 @@ fn db_index(cx: &Cx, a: &[u8]) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
+/// MOVE key db [REPLACE]
 pub fn move_(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let replace = match &args[3..] {
+        [] => false,
+        [a] if eq(a, "replace") => true,
+        _ => return Err(SYNTAX),
+    };
     let to = db_index(cx, &args[2])?;
     let from = cx.db_index();
     if from == to {
@@ -392,15 +388,17 @@ pub fn move_(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if cx.peek(key).is_none() {
         return Ok(Reply::Int(0));
     }
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     if let Some(e) = cx.eng.dbs[to].keys.get(key) {
-        if !e.expired(now) {
+        if e.expired(now) {
+            cx.eng.delete_expired(to, key);
+        } else if replace {
+            cx.eng.dbs[to].remove(key);
+        } else {
             return Ok(Reply::Int(0));
         }
-        cx.eng.delete_expired(to, key);
     }
-    let mut entry = cx.take(key).unwrap();
-    entry.rekey(key.len(), key.len(), false);
+    let entry = cx.take(key).unwrap();
     cx.put_entry(to, key, entry);
     cx.changes(1);
     cx.notify(notify::GENERIC, "move_from", key);
@@ -431,44 +429,21 @@ pub fn copy(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     // lookupKeyRead.
     let Some(entry) = cx.get_entry(src).map(|e| e.to_entry()) else { return Ok(Reply::Int(0)) };
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     let exists = cx.eng.dbs[to].keys.get(dst).is_some_and(|e| !e.expired(now));
     if exists && !replace {
         return Ok(Reply::Int(0));
     }
-    let old_kind = cx.eng.dbs[to].keys.get(dst).map(|e| e.value().kind());
-    // Module types without a copy callback: the error comes before REPLACE deletes the
-    // destination (an expired one is gone already, by `lookupKeyWrite`).
-    let uncopyable = matches!(entry.value, crate::value::Value::Sketch(_) | crate::value::Value::VSet(_) | crate::value::Value::Sug(_));
-    if old_kind.is_some() && !(uncopyable && exists) {
+    if cx.eng.dbs[to].keys.get(dst).is_some() {
         cx.eng.dbs[to].remove(dst);
         cx.eng.sig.touch(to as u16, dst);
     }
-    if uncopyable {
-        return Err(Error::new("ERR not supported for this module key"));
-    }
     let mut entry = entry;
-    // RedisTimeSeries' `CopySeries`: no links to other series, named after the copy, indexed.
-    let ts_labels = match &mut entry.value {
-        crate::value::Value::Ts(t) => {
-            **t = crate::commands::ts::copy_series(t, dst);
-            Some(t.labels.clone())
-        }
-        _ => None,
-    };
     entry.lru = cx.eng.new_lru(now);
-    entry.rekey(src.len(), dst.len(), true);
-    let new_kind = entry.value.kind();
+    entry.rekey(src.len(), dst.len());
     cx.put_entry(to, dst, entry);
-    if let Some(labels) = ts_labels {
-        cx.eng.ts.index.remove(dst);
-        cx.eng.ts.index.add(dst, &labels);
-    }
     cx.changes(1);
     cx.eng.sig.notify(notify::GENERIC, "copy_to", to as u16, dst);
-    if let Some(k) = old_kind.filter(|_| exists) {
-        overwritten(cx, to, dst, k, new_kind);
-    }
     Ok(Reply::Int(1))
 }
 
@@ -484,16 +459,12 @@ pub fn touch(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 /// `DUMP key`: the value in RDB format (see [`crate::rdb::dump`]).
 pub fn dump(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let now = cx.now;
     if cx.get(&args[1]).is_none() {
         return Ok(Reply::Nil);
     }
     let db = cx.db_index();
-    let mut e = cx.eng.dbs[db].keys.get_mut(&args[1]).expect("found");
-    if let Some(v) = e.aggregate_mut() {
-        v.prepare_save();
-    }
-    Ok(Reply::Bulk(Bytes::from(crate::rdb::dump(e.as_ref().value(), now))))
+    let e = cx.eng.dbs[db].keys.get(&args[1]).expect("found");
+    Ok(Reply::Bulk(Bytes::from(crate::rdb::dump(e.value()))))
 }
 
 /// `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME s] [FREQ f]` (`restoreCommand`).
@@ -535,29 +506,26 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(Error::new("ERR Invalid TTL value, must be >= 0"));
     }
     let now = cx.now;
-    let reg = cx.eng.hub.templates.clone();
-    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), &reg, now, cx.eng.debug.skip_checksum) {
+    let at = match (ttl, absttl) {
+        (0, _) | (_, true) => ttl,
+        _ => ttl.checked_add(now).ok_or(Error::new("ERR invalid expire time in 'restore' command"))?,
+    };
+    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), cx.eng.debug.skip_checksum) {
         Ok(v) => v,
         Err(crate::rdb::RdbError::Version(_) | crate::rdb::RdbError::Checksum) => {
             return Err(Error::new("ERR DUMP payload version or checksum are wrong"));
         }
+        Err(crate::rdb::RdbError::ForeignType(t)) => return Err(Error::msg(format!("ERR Unsupported foreign data type: {t}"))),
         Err(_) => return Err(Error::new("ERR Bad data format")),
     };
-    if matches!(value, crate::value::Value::Ts(_)) {
-        // Loading a series subscribes RedisTimeSeries to keyspace events (`NewSeries`).
-        cx.eng.sig.ts_hook = true;
-    }
-    let at = if ttl != 0 && !absttl { ttl.wrapping_add(now) } else { ttl };
-    let old_kind = cx.peek(key).map(|e| e.value().kind()).filter(|_| replace);
     let deleted = replace && cx.delete(key);
-    if at != 0 && at <= now && !cx.eng.replica && cx.mode != crate::engine::Mode::Replay {
+    if at != 0 && at <= now && cx.eng.expires_keys() && cx.mode != crate::engine::Mode::Replay {
         // Already expired: nothing is created; a replaced key is deleted.
         if deleted {
             let del = if cx.cfg().lazyfree_lazy_server_del { "UNLINK" } else { "DEL" };
             cx.propagate_as(vec![b(del), key.clone()]);
             cx.notify(notify::GENERIC, "del", key);
         }
-        cx.eng.stats.expired_keys += 1;
         return Ok(Reply::Ok);
     }
     let lru = Engine::restored_lru(cx.cfg(), freq, idle, now);
@@ -572,19 +540,7 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         cx.propagate_as(argv);
     }
     cx.notify(notify::GENERIC, "restore", key);
-    if let Some(k) = old_kind {
-        let new_kind = cx.peek(key).map_or(k, |e| e.value().kind());
-        overwritten(cx, db, key, k, new_kind);
-    }
     Ok(Reply::Ok)
-}
-
-/// The `overwritten` (and on a type change `type_changed`) events of a replaced key.
-fn overwritten(cx: &mut Cx, db: usize, key: &[u8], old: crate::value::Kind, new: crate::value::Kind) {
-    cx.eng.sig.notify(notify::OVERWRITTEN, "overwritten", db as u16, key);
-    if old.obj_type_changed(new) {
-        cx.eng.sig.notify(notify::TYPE_CHANGED, "type_changed", db as u16, key);
-    }
 }
 
 pub fn object_encoding(cx: &mut Cx, args: &[Bytes]) -> CmdResult {

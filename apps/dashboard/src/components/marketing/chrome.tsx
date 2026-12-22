@@ -11,6 +11,7 @@ import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
 import { FOOTER, PINNED } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
+import { SourceLinks, useOwnStars } from "./source-links";
 
 export { InstallCommand };
 
@@ -27,7 +28,8 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
 
 /**
  * The marketing pages' header, the same on every one of them: Horizon, the Products and
- * Developers menus, the two products asked for by name, and the ways in.
+ * Developers menus, the two products asked for by name, roll's own code on roll and on GitHub
+ * with its stars, and the ways in.
  *
  * - At the top of a page it's clear, so the hero's backdrop runs under it; once the page has
  *   moved it takes a hairline and a blurred backdrop.
@@ -38,6 +40,7 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
  * - Below `lg` the menus are one sheet under the bar.
  */
 export function MarketingHeader() {
+  const stars = useOwnStars();
   const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const [open, setOpen] = useState<MenuId | null>(null);
@@ -166,7 +169,7 @@ export function MarketingHeader() {
         onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && close()}
         className={`sticky top-0 z-50 border-b transition-[background-color,border-color] duration-200 ${surface}`}
       >
-        <div className={`${WRAP} flex h-16 items-center`}>
+        <div data-titlebar="page" className={`${WRAP} flex h-16 items-center`}>
           <Link href="/" aria-label="roll home" className={`-ml-1 shrink-0 rounded-md p-1 ${FOCUS}`} onPointerEnter={leave}>
             <RollLogo state={state} size={20} />
           </Link>
@@ -205,6 +208,7 @@ export function MarketingHeader() {
           </nav>
 
           <div className="ml-auto flex items-center gap-2" onPointerEnter={leave}>
+            <SourceLinks stars={stars} className="max-sm:hidden" />
             <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
               Sign in
             </Link>
@@ -260,7 +264,7 @@ export function MarketingHeader() {
         onClick={close}
         className={`fixed inset-0 z-40 hidden bg-bg/60 transition-opacity duration-200 motion-reduce:transition-none lg:block ${open ? "opacity-100" : "pointer-events-none opacity-0"}`}
       />
-      <MobileSheet open={sheet} id="nav-sheet" onNavigate={() => setSheet(false)} />
+      <MobileSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
     </>
   );
 }

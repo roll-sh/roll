@@ -9,7 +9,7 @@ import { TeammateHead } from "./teammate-head";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
-import { afterManage, putTeamAnswer } from "@/lib/bots-team";
+import { afterManage, afterPlaced, putTeamAnswer } from "@/lib/bots-team";
 import { isPlatformAsk, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
 
 /**
@@ -53,6 +53,8 @@ export async function submitAnswer(owner: string, r: BotRequest, body: RequestAn
   putTeamAnswer(saved);
   dropInboxItem(r.id);
   if (r.manage && body.option === "approve") void afterManage(owner, r.manage);
+  const place = saved.answer?.place;
+  if (place && "made" in place && place.made?.bot) void afterPlaced(place.made.bot);
   return saved;
 }
 

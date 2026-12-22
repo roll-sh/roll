@@ -1,4 +1,4 @@
-# INCREX (Redis 8.8): integer and float increments, bounds, SATURATE, expiry options, errors, RESP3.
+# INCREX: integer and float increments, bounds, SATURATE, expiry options, errors, RESP3.
 
 # ---- integers ----
 INCREX n
@@ -143,3 +143,8 @@ HINCRBYFLOAT h f infinity
 INCREX x BYFLOAT 0.1 UBOUND 0x1p1
 INCREX x BYFLOAT 1e30
 INCREX x BYFLOAT -1e30
+
+# ---- the options are read before any value is parsed ----
+INCREX io BYFLOAT XX inf
+INCREX io BYINT abc BOGUS
+INCREX io BYINT abc LBOUND x

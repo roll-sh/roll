@@ -16,7 +16,7 @@ pub static COMMANDS: &[Command] = &[
     cmd!("sadd", -3, WRITE | DENYOOM | FAST, 1, 1, 1, sadd, Set),
     cmd!("srem", -3, WRITE | FAST, 1, 1, 1, srem, Set),
     cmd!("smembers", 2, READONLY, 1, 1, 1, smembers, Set),
-    cmd!("sismember", 3, READONLY | FAST, 1, 1, 1, sismember, Set),
+    cmd!("sismember", -3, READONLY | FAST, 1, 1, 1, sismember, Set),
     cmd!("smismember", -3, READONLY | FAST, 1, 1, 1, smismember, Set),
     cmd!("scard", 2, READONLY | FAST, 1, 1, 1, scard, Set),
     cmd!("spop", -2, WRITE | FAST, 1, 1, 1, spop, Set),
@@ -27,10 +27,8 @@ pub static COMMANDS: &[Command] = &[
     cmd!("sinterstore", -3, WRITE | DENYOOM, 1, -1, 1, sinterstore, Set),
     cmd!("sunion", -2, READONLY, 1, -1, 1, sunion, Set),
     cmd!("sunionstore", -3, WRITE | DENYOOM, 1, -1, 1, sunionstore, Set),
-    cmd!("sunioncard", -3, READONLY, keys = numkeys_keys, sunioncard, Set),
     cmd!("sdiff", -2, READONLY, 1, -1, 1, sdiff, Set),
     cmd!("sdiffstore", -3, WRITE | DENYOOM, 1, -1, 1, sdiffstore, Set),
-    cmd!("sdiffcard", -3, READONLY, keys = numkeys_keys, sdiffcard, Set),
     cmd!("sscan", -3, READONLY, 1, 1, 1, sscan, Set),
 ];
 
@@ -107,8 +105,14 @@ pub fn smembers(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     Ok(Reply::Set(cx.get_set(&args[1])?.map(members_replies).unwrap_or_default()))
 }
 
+/// SISMEMBER key member [XX]: with XX, -1 when there's no such key.
 pub fn sismember(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    Ok(Reply::Int(cx.get_set(&args[1])?.is_some_and(|s| s.contains(&args[2])) as i64))
+    let missing = match &args[3..] {
+        [] => 0,
+        [a] if eq(a, "xx") => -1,
+        _ => return Err(SYNTAX),
+    };
+    Ok(Reply::Int(cx.get_set(&args[1])?.map_or(missing, |s| s.contains(&args[2]) as i64)))
 }
 
 pub fn smismember(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
@@ -559,32 +563,23 @@ fn parse_numkeys(args: &[Bytes]) -> Result<usize, Error> {
     Ok(n as usize)
 }
 
-/// Options after the keys of the `*CARD` commands: `LIMIT n` and (SUNIONCARD) `APPROX`.
-fn parse_card_opts(opts: &[Bytes], allow_approx: bool) -> Result<(u64, bool), Error> {
-    let (mut limit, mut approx) = (0u64, false);
-    let mut i = 0;
-    while i < opts.len() {
-        if eq(&opts[i], "limit") && i + 1 < opts.len() {
-            let l = int(&opts[i + 1]).map_err(|_| LIMIT_ERR)?;
-            if l < 0 {
-                return Err(LIMIT_ERR);
-            }
-            limit = l as u64;
-            i += 2;
-        } else if allow_approx && eq(&opts[i], "approx") {
-            approx = true;
-            i += 1;
-        } else {
+/// SINTERCARD's options after the keys: `LIMIT n`.
+fn parse_card_limit(opts: &[Bytes]) -> Result<u64, Error> {
+    let mut limit = 0;
+    for o in opts.chunks(2) {
+        let [name, n] = o else { return Err(SYNTAX) };
+        if !eq(name, "limit") {
             return Err(SYNTAX);
         }
+        limit = int(n).ok().and_then(|n| u64::try_from(n).ok()).ok_or(LIMIT_ERR)?;
     }
-    Ok((limit, approx))
+    Ok(limit)
 }
 
 /// SINTERCARD numkeys key [key …] [LIMIT limit]
 pub fn sintercard(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let n = parse_numkeys(args)?;
-    let (limit, _) = parse_card_opts(&args[2 + n..], false)?;
+    let limit = parse_card_limit(&args[2 + n..])?;
     sinter_generic(cx, &args[2..2 + n], None, true, limit)
 }
 
@@ -658,61 +653,6 @@ pub fn sdiffstore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     sunion_diff(cx, &args[2..], Some(&args[1]), true)
 }
 
-/// SDIFFCARD numkeys key [key …] [LIMIT limit]
-pub fn sdiffcard(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let n = parse_numkeys(args)?;
-    let (limit, _) = parse_card_opts(&args[2 + n..], false)?;
-    let keys = &args[2..2 + n];
-    let exists = lookup_sets(cx, keys)?;
-    let sets = borrow_sets(cx, keys, &exists);
-    let Some(first) = sets[0] else { return Ok(Reply::Int(0)) };
-    if keys[1..].iter().zip(&sets[1..]).any(|(k, s)| s.is_some() && *k == keys[0]) {
-        return Ok(Reply::Int(0));
-    }
-    let mut card = 0u64;
-    for m in first.iter_members() {
-        if !sets[1..].iter().flatten().any(|s| s.contains(&m)) {
-            card += 1;
-            if limit > 0 && card >= limit {
-                break;
-            }
-        }
-    }
-    Ok(Reply::Int(card as i64))
-}
-
-/// SUNIONCARD numkeys key [key …] [APPROX] [LIMIT limit]
-pub fn sunioncard(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let n = parse_numkeys(args)?;
-    let (limit, approx) = parse_card_opts(&args[2 + n..], true)?;
-    let keys = &args[2..2 + n];
-    let exists = lookup_sets(cx, keys)?;
-    let sets = borrow_sets(cx, keys, &exists);
-    let card = if approx {
-        // A HyperLogLog estimate over every member.
-        let mut regs = super::hll::Registers::new();
-        for s in sets.iter().flatten() {
-            for m in s.iter_members() {
-                regs.add(&m);
-            }
-        }
-        let c = regs.count();
-        if limit > 0 { c.min(limit) } else { c }
-    } else {
-        let mut seen: HashSet<Cow<[u8]>> = HashSet::new();
-        'outer: for s in sets.iter().flatten() {
-            for m in s.iter_members() {
-                seen.insert(m);
-                if limit > 0 && seen.len() as u64 >= limit {
-                    break 'outer;
-                }
-            }
-        }
-        seen.len() as u64
-    };
-    Ok(Reply::Int(card as i64))
-}
-
 /// SSCAN key cursor [MATCH pattern] [COUNT count]
 pub fn sscan(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let cursor = parse_cursor(&args[2])?;
@@ -777,7 +717,7 @@ mod tests {
 
     #[test]
     fn musl_qsort_ties() {
-        // Observed on redis:8-alpine: which of several equal-size sets SINTER iterates.
+        // Observed on a musl build: which of several equal-size sets SINTER iterates.
         let order = |sizes: &[usize]| {
             let mut v: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
             musl_qsort(&mut v, |a, b| a.1.cmp(&b.1));
@@ -805,8 +745,6 @@ mod tests {
         assert_eq!(call(&mut e, &mut c, &["SINTER", "a", "b"]), Reply::Set(bulks(&["2", "3"])));
         assert_eq!(call(&mut e, &mut c, &["SINTERSTORE", "d", "b", "a"]), Reply::Int(2));
         assert_eq!(call(&mut e, &mut c, &["OBJECT", "ENCODING", "d"]), Reply::bulk("intset"));
-        assert_eq!(call(&mut e, &mut c, &["SDIFFCARD", "2", "b", "a"]), Reply::Int(1));
-        assert_eq!(call(&mut e, &mut c, &["SUNIONCARD", "2", "b", "a"]), Reply::Int(4));
         assert!(!call(&mut e, &mut c, &["SPOP", "a", "10"]).is_error());
         assert_eq!(call(&mut e, &mut c, &["EXISTS", "a"]), Reply::Int(0));
         assert_eq!(call(&mut e, &mut c, &["SMOVE", "b", "n", "x"]), Reply::Int(1));

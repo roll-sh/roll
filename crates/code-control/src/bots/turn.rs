@@ -1474,7 +1474,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         Some(what) => Some(format!("the turn's prompt: {what}")),
         None => {
             let marked: i64 = code.db.sql().query_row("SELECT COALESCE(untrusted, 1) FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0)).map_err(retry)?;
-            (marked == 1).then(|| "the turn's conversation: an earlier turn of it read outside text".to_string())
+            (marked == 1).then(|| "the turn's conversation: an earlier turn of it read outside text, or ran before roll kept track".to_string())
         }
     };
     let replies = (t.origin == super::exchanges::REPLIES_ORIGIN).then_some("the turn's prompt: teammates' replies");

@@ -72,6 +72,10 @@
   }
 }
 
+/* The desktop app (lib/desktop-frame.ts marks the document before the first paint). */
+@custom-variant desktop (html[data-desktop] &);
+@custom-variant sidebar-hidden (html[data-desktop][data-sidebar="hidden"] &);
+
 @theme inline {
   --color-bg: var(--bg);
   --color-fg: var(--fg);
@@ -1721,11 +1725,99 @@ body {
   }
 }
 
+/*
+ * The desktop app's windows (apps/desktop, components/window-controls.tsx). There is no title bar on
+ * macOS: the dashboard's sidebar, its header and the public pages' headers are it. They move the
+ * window, and leave room for the traffic lights and the controls beside them (`titlebar-area-x` is
+ * the lights' width: right at any zoom, and unset in full screen, which has none).
+ */
+html[data-desktop] {
+  --window-inset: 10px;
+  --window-buttons: 60px;
+}
+html[data-desktop="mac"] {
+  --window-inset: calc(env(titlebar-area-x, 0px) + 8px);
+}
+html[data-desktop]:has([data-shell]) {
+  --window-buttons: 90px;
+}
+html[data-desktop] .window-controls {
+  position: fixed;
+  top: 17px;
+  left: var(--window-inset);
+  /* Over the public pages' headers (z-50); in the dashboard, under its sheets and dialogs. */
+  z-index: 51;
+  display: flex;
+  gap: 2px;
+}
+html[data-desktop]:has([data-shell]) .window-controls {
+  z-index: 30;
+}
+html[data-desktop][data-window="agents"] .window-controls,
+html[data-desktop]:not(:has([data-shell])) .window-sidebar-toggle {
+  display: none;
+}
+html[data-desktop][data-window="agents"] {
+  --window-buttons: 0px;
+}
+
+html[data-desktop="mac"] [data-titlebar] {
+  -webkit-app-region: drag;
+}
+/* What's on a bar, and what opens over one, takes the mouse: the window moves from anywhere under
+   a drag region, whatever is painted over it. */
+html[data-desktop="mac"] :is([data-titlebar] :is(button, a, input, select, textarea, label, [role="button"], [data-nodrag]), .window-controls, .pop, [role="dialog"], [role="menu"], [role="listbox"], aside[aria-label="Teammate"]) {
+  -webkit-app-region: no-drag;
+}
+html[data-desktop] [data-titlebar="page"],
+html[data-desktop][data-sidebar="hidden"] [data-shell] [data-titlebar] {
+  padding-left: calc(var(--window-inset) + var(--window-buttons));
+}
+
+/* The sidebar's hidden: its column closes and the panel takes the room. */
+html[data-desktop] [data-shell-sidebar] {
+  overflow: clip;
+  transition: width 200ms var(--ease-drawer);
+}
+html[data-desktop] [data-shell-sidebar] > * {
+  width: 14rem;
+}
+html[data-desktop][data-sidebar="hidden"] [data-shell-sidebar] {
+  width: 0;
+  visibility: hidden;
+  transition:
+    width 200ms var(--ease-drawer),
+    visibility 0s 200ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-desktop] [data-shell-sidebar] {
+    transition: none !important;
+  }
+}
+
+/* The frame behaves as an app's: its labels aren't text to select, and nothing in it drags away as
+   a link would. On macOS it's the system's own sidebar material, tinted with the base. */
+html[data-desktop] :is([data-shell-sidebar], [data-titlebar], .window-controls) {
+  user-select: none;
+  cursor: default;
+}
+html[data-desktop] :is([data-shell-sidebar], [data-titlebar]) :is(a, button, img) {
+  cursor: default;
+  -webkit-user-drag: none;
+}
+html[data-desktop="mac"][data-window="main"]:has([data-shell]),
+html[data-desktop="mac"][data-window="main"]:has([data-shell]) body {
+  background: transparent;
+}
+html[data-desktop="mac"][data-window="main"] [data-shell] {
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+}
+
 /* The desktop app's Agents window on macOS: the bars are the title bar (behind the traffic lights). */
 [data-desktop="agents-mac"] [data-drag-region] {
   app-region: drag;
   -webkit-app-region: drag;
-  padding-left: 84px;
+  padding-left: calc(env(titlebar-area-x, 16px) - 8px);
 }
 
 [data-desktop="agents-mac"] [data-drag-region] :is(button, a, input, select, textarea, label, [data-nodrag]) {

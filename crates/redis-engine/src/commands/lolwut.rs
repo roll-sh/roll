@@ -1,21 +1,22 @@
-//! LOLWUT: computer art and the version, like Redis 8 (TAPE MARK I verses), with VERSION 5
-//! (Schotter) and 6 (a skyline); other versions just print the version line.
+//! LOLWUT: computer art and the version, like Valkey 9 (a Julia set), with VERSION 5 (Schotter)
+//! and 6 (a skyline); other versions just print the version line.
 
 use super::*;
-use super::server::REDIS_VERSION;
 use crate::util::Rng;
 use std::f64::consts::PI;
 
 /// LOLWUT [VERSION version] [version-specific arguments…]
 pub fn lolwut(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let (version, rest) = if args.len() >= 3 && eq(&args[1], "version") { (int(&args[2])? as u32, &args[3..]) } else { (8, &args[1..]) };
-    let _ = cx;
+    let (version, rest) = if args.len() >= 3 && eq(&args[1], "version") { (int(&args[2])? as u32, &args[3..]) } else { (9, &args[1..]) };
+    let (name, v) = super::server::product(cx.cfg());
+    let ver = format!("{name} ver. {v}");
     let mut rng = Rng::new();
     let text = match version {
-        5 => schotter_command(rest, &mut rng)?,
-        6 => skyline_command(rest, &mut rng)?,
-        8 => tape_mark(rest, &mut rng),
-        _ => format!("Redis ver. {REDIS_VERSION}\n"),
+        5 => schotter_command(rest, &mut rng, &ver)?,
+        6 => skyline_command(rest, &mut rng, &ver)?,
+        // The version as text starts with a 9.
+        _ if version.to_string().starts_with('9') => julia_command(rest, &mut rng, &ver)?,
+        _ => format!("{name} ver.{v}\n"),
     };
     Ok(Reply::Verbatim("txt", Bytes::from(text)))
 }
@@ -126,7 +127,7 @@ impl Canvas {
 }
 
 /// LOLWUT VERSION 5 [columns] [squares-per-row] [squares-per-col]: Georg Nees' Schotter.
-fn schotter_command(rest: &[Bytes], rng: &mut Rng) -> Result<String, Error> {
+fn schotter_command(rest: &[Bytes], rng: &mut Rng, ver: &str) -> Result<String, Error> {
     let [cols, per_row, per_col] = opts(rest, [66, 8, 12], [(1, 1000), (1, 200), (1, 200)])?;
     let width = cols * 2;
     let padding = if width > 4 { 2 } else { 0 };
@@ -155,7 +156,7 @@ fn schotter_command(rest: &[Bytes], rng: &mut Rng) -> Result<String, Error> {
             c.square(sx, sy, side, angle, 1);
         }
     }
-    Ok(format!("{}\nGeorg Nees - schotter, plotter on paper, 1968. Redis ver. {REDIS_VERSION}\n", c.braille()))
+    Ok(format!("{}\nGeorg Nees - schotter, plotter on paper, 1968. {ver}\n", c.braille()))
 }
 
 struct Skyscraper {
@@ -200,7 +201,7 @@ fn skyscraper(c: &mut Canvas, s: &Skyscraper, rng: &mut Rng) {
 }
 
 /// LOLWUT VERSION 6 [columns] [rows]: a skyline of the 8 bit games' parallax backgrounds.
-fn skyline_command(rest: &[Bytes], rng: &mut Rng) -> Result<String, Error> {
+fn skyline_command(rest: &[Bytes], rng: &mut Rng, ver: &str) -> Result<String, Error> {
     let [cols, rows] = opts(rest, [80, 20], [(1, 1000), (1, 1000)])?;
     let mut c = Canvas::new(cols, rows, 3);
     // Background buildings without windows, the lighter ones behind.
@@ -244,78 +245,49 @@ fn skyline_command(rest: &[Bytes], rng: &mut Rng) -> Result<String, Error> {
             s.push('\n');
         }
     }
-    s.push_str("\nDedicated to the 8 bit game developers of past and present.\nOriginal 8 bit image from Plaguemon by hikikomori. Redis ver. ");
-    s.push_str(REDIS_VERSION);
+    s.push_str("\nDedicated to the 8 bit game developers of past and present.\nOriginal 8 bit image from Plaguemon by hikikomori. ");
+    s.push_str(ver);
     s.push('\n');
     Ok(s)
 }
 
-/// A verse of TAPE MARK I: English and Italian text, its two metrical fractions and its source.
-struct Verse {
-    en: &'static str,
-    it: &'static str,
-    f1: &'static [u8; 3],
-    f2: &'static [u8; 3],
-    group: u8,
-}
+/// How many iterations a point of the plane stays bounded, from nothing to a lot.
+const DENSITY: &[u8] = b" .:-=+*%#&@\0";
 
-const VERSES: [Verse; 15] = [
-    Verse { en: " The blinding / globe / of fire ", it: " l accecante   /  globo  /  di fuoco  ", f1: b"1/4", f2: b"2/3", group: 1 },
-    Verse { en: " It expands / rapidly ", it: " si espande   /  rapidamente  ", f1: b"1/2", f2: b"3/4", group: 1 },
-    Verse { en: " Thirty times / brighter / than the sun ", it: " trenta volte  / piu luminoso  / del sole ", f1: b"2/3", f2: b"2/4", group: 1 },
-    Verse { en: " When it reaches / the stratosphere ", it: " quando  raggiunge / la stratosfera  ", f1: b"3/4", f2: b"1/2", group: 1 },
-    Verse { en: " The summit / of the cloud ", it: " la  sommita  /  della nuvola ", f1: b"1/3", f2: b"2/3", group: 1 },
-    Verse { en: " Assumes / the well-known shape / of a mushroom ", it: " assume   / la ben nota forma  / di fungo ", f1: b"2/4", f2: b"3/4", group: 1 },
-    Verse { en: " The head / pressed / upon the shoulder ", it: " la testa / premuta  / sulla spalla  ", f1: b"1/4", f2: b"2/4", group: 2 },
-    Verse { en: " The hair / between the lips ", it: " i  capelli   /  tra le labbra ", f1: b"1/4", f2: b"2/4", group: 2 },
-    Verse { en: " They lay / motionless / without speaking ", it: " giacquero  /   immobili / senza parlare ", f1: b"2/3", f2: b"2/3", group: 2 },
-    Verse { en: " Till he moved / his fingers / slowly ", it: " finche non mosse  /  le dita  / lentamente    ", f1: b"3/4", f2: b"1/3", group: 2 },
-    Verse { en: " Trying / to grasp ", it: " cercando / di afferrare  ", f1: b"3/4", f2: b"1/2", group: 2 },
-    Verse {
-        en: " While the multitude / of things / comes into being ",
-        it: " mentre la moltitudine  /  delle cose  /   accade   ",
-        f1: b"1/2",
-        f2: b"1/2",
-        group: 3,
-    },
-    Verse { en: " I envisage / their return ", it: " io contemplo  /  il loro ritorno    ", f1: b"2/3", f2: b"3/4", group: 3 },
-    Verse { en: " Although / things / flourish ", it: " malgrado / che le cose  /  fioriscano    ", f1: b"1/2", f2: b"2/3", group: 3 },
-    Verse { en: " They all return / to / their roots ", it: " esse tornano  / tutte    / alla loro radice   ", f1: b"2/3", f2: b"1/4", group: 3 },
-];
-
-/// LOLWUT (VERSION 8) [IT]: Nanni Balestrini's TAPE MARK I.
-fn tape_mark(rest: &[Bytes], rng: &mut Rng) -> String {
-    let english = !rest.first().is_some_and(|a| eq(a, "it"));
-    let mut pool: Vec<&Verse> = VERSES.iter().collect();
-    // Fisher-Yates.
-    for i in (1..pool.len()).rev() {
-        let j = (rand(rng) % (i as i64 + 1)) as usize;
-        pool.swap(i, j);
+/// LOLWUT (VERSION 9) [columns rows] [real imaginary]: a Julia set, of a random constant unless
+/// one is given.
+fn julia_command(rest: &[Bytes], rng: &mut Rng, ver: &str) -> Result<String, Error> {
+    if rest.len() == 1 || rest.len() == 3 || rest.len() > 4 {
+        return Err(Error::new("ERR Syntax error. Use: LOLWUT [columns rows] [real imaginary]"));
     }
-    let mut stanza: Vec<&Verse> = Vec::new();
-    while stanza.len() < 10 {
-        let fits = |v: &Verse| match stanza.last() {
-            None => true,
-            Some(p) => (v.f1[0] == p.f2[0] || v.f1[2] == p.f2[0] || v.f1[2] == p.f2[2]) && v.group != p.group,
-        };
-        let Some(i) = pool.iter().position(|v| fits(v)) else { break };
-        stanza.push(pool.remove(i));
-    }
+    let [cols, rows] = opts(rest, [80, 40], [(1, 160), (1, 80)])?;
+    let (cr, ci) = match rest {
+        [_, _, re, im] => (float(re)? as f32, float(im)? as f32),
+        _ => {
+            let mut unit = || rand(rng) as f32 / RAND_MAX as f32 * 2.0 - 1.0;
+            (unit(), unit())
+        }
+    };
+    let last = DENSITY.len() - 2;
     let mut s = String::new();
-    for v in &stanza {
-        s.push_str(if english { v.en } else { v.it });
+    for i in 0..rows {
+        for j in 0..cols {
+            let mut x = -2.0 + 4.0 * (j as f32 + 0.5) / cols as f32;
+            let mut y = 2.0 - 4.0 * (i as f32 + 0.5) / rows as f32;
+            let mut n = 0;
+            while n <= last {
+                (x, y) = (x * x - y * y + cr, 2.0 * x * y + ci);
+                if x * x + y * y > 4.0 {
+                    break;
+                }
+                n += 1;
+            }
+            s.push(DENSITY[n.min(last)] as char);
+        }
         s.push('\n');
     }
-    let mut s: String = s.chars().map(|c| if c == '/' { ' ' } else { c.to_ascii_uppercase() }).collect();
-    s.push_str(
-        "\nIn 1961, Nanni Balestrini created one of the first computer-generated poems, TAPE MARK I, using an IBM 7090 mainframe. Each execution combined verses from three literary sources following algorithmic rules based on metrical compatibility and group constraints. This LOLWUT command reproduces Balestrini's original algorithm, generating new stanzas through the same computational poetry process described in Almanacco Letterario Bompiani, 1962.\n\n\
-         https://en.wikipedia.org/wiki/Digital_poetry\n\
-         https://www.youtube.com/watch?v=8i7uFCK7G0o (English subs)\n\n\
-         Use: LOLWUT IT for the original Italian output. Redis ver. ",
-    );
-    s.push_str(REDIS_VERSION);
-    s.push('\n');
-    s
+    s.push_str(&format!("Ascii representation of Julia set with constant {cr:.2} + {ci:.2}i\nDon't forget to have fun! {ver}\n"));
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -325,7 +297,7 @@ mod tests {
     #[test]
     fn schotter_has_the_grid_size() {
         let mut rng = Rng::seeded(1);
-        let s = schotter_command(&[], &mut rng).unwrap();
+        let s = schotter_command(&[], &mut rng, "Valkey ver. 9.2.2").unwrap();
         let art: Vec<&str> = s.lines().take_while(|l| !l.is_empty()).collect();
         // 66 columns of braille; (side * 12 + 4) / 4 rows, side = (132 - 4) / 8.
         assert!(art.iter().all(|l| l.chars().count() == 66));
@@ -333,10 +305,11 @@ mod tests {
     }
 
     #[test]
-    fn tape_mark_alternates_sources() {
-        let mut rng = Rng::seeded(7);
-        let s = tape_mark(&[], &mut rng);
-        assert!(s.contains("Use: LOLWUT IT for the original Italian output. Redis ver. "));
-        assert!(!s.split("\n\n").next().unwrap().contains('/'));
+    fn julia_set_of_a_given_constant() {
+        let args: Vec<Bytes> = ["20", "4", "0.3", "0.5"].iter().map(|a| Bytes::from_static(a.as_bytes())).collect();
+        let s = julia_command(&args, &mut Rng::seeded(7), "Valkey ver. 9.2.2").unwrap();
+        assert_eq!(s.lines().take(4).map(str::len).collect::<Vec<_>>(), [20; 4]);
+        assert!(s.ends_with("constant 0.30 + 0.50i\nDon't forget to have fun! Valkey ver. 9.2.2\n"));
+        assert!(julia_command(&args[..3], &mut Rng::seeded(7), "").is_err());
     }
 }

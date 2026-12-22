@@ -209,3 +209,25 @@ async fn git_round_trip() {
         assert_eq!(std::fs::read_link(out.join("link")).unwrap().to_str(), Some("README.md"));
     }
 }
+
+/// A folder changed and put back has one tree in two commits: a fetch from before both still
+/// carries every file in it.
+#[tokio::test]
+async fn a_fetch_across_a_change_and_its_undo_misses_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let w = tmp.path().join("work");
+    std::fs::create_dir_all(w.join("src")).unwrap();
+    git(&w, &["init", "-q", "-b", "main"]);
+    for (file, content) in [("src/other.rs", "one"), ("src/main.rs", "new"), ("src/other.rs", "two"), ("src/other.rs", "one")] {
+        std::fs::write(w.join(file), content).unwrap();
+        git(&w, &["add", "-A"]);
+        git(&w, &["commit", "-q", "-m", content]);
+    }
+    let store = store(&tmp.path().join("store"));
+    store.create_repo(REPO).unwrap();
+    store.import_git(REPO, all_objects(&w).into_iter().map(|(_, k, d)| (k, d)).collect()).await.unwrap();
+    let [tip, old]: [Oid; 2] = ["main", "main~3"].map(|r| git(&w, &["rev-parse", r]).parse().unwrap());
+    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[tip], &[old]).unwrap().into_iter().map(|(o, _)| o).collect();
+    let missing: Vec<Oid> = rev_list(&w, &["main", &format!("^{old}")]).difference(&sent).copied().collect();
+    assert!(missing.is_empty(), "left out: {missing:?}");
+}

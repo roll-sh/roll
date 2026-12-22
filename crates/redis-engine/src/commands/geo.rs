@@ -260,21 +260,16 @@ fn rad_deg(a: f64) -> f64 {
     a / D_R
 }
 
-/// `deg_rad(a) - deg_rad(b)` as the reference computes it: the first product is fused into the
-/// subtraction (so the difference of equal angles is the rounding error of `b * D_R`, not 0).
-fn rad_diff(a: f64, b: f64) -> f64 {
-    a.mac(D_R, -deg_rad(b))
-}
-
 fn lat_distance(lat1d: f64, lat2d: f64) -> f64 {
-    EARTH_RADIUS_IN_METERS * rad_diff(lat2d, lat1d).abs()
+    EARTH_RADIUS_IN_METERS * deg_rad(lat2d - lat1d).abs()
 }
 
 /// Haversine (`geohashGetDistance`).
 fn distance(lon1d: f64, lat1d: f64, lon2d: f64, lat2d: f64) -> f64 {
     // `lon1r` is computed first and only feeds the subtraction, so it is the fused product.
     let v = libm::sin((-lon1d).mac(D_R, deg_rad(lon2d)) / 2.0);
-    if v == 0.0 {
+    // About 6 nm on earth: the same longitude.
+    if v.abs() <= 1e-15 {
         return lat_distance(lat1d, lat2d);
     }
     let lat1r = deg_rad(lat1d);
@@ -286,17 +281,56 @@ fn distance(lon1d: f64, lat1d: f64, lon2d: f64, lat2d: f64) -> f64 {
 
 // ---- shapes ----
 
-#[derive(Clone, Copy)]
 enum Kind {
     Circle { radius: f64 },
     Rect { width: f64, height: f64 },
+    Polygon { vertices: Vec<[f64; 2]> },
 }
 
-#[derive(Clone, Copy)]
 struct Shape {
+    /// The centre; a polygon's is its centroid (`polygon_centre`).
     xy: [f64; 2],
     conversion: f64,
     kind: Kind,
+}
+
+/// A polygon's bounding box `[min_lon, min_lat, max_lon, max_lat]`.
+fn polygon_bounds(vertices: &[[f64; 2]]) -> [f64; 4] {
+    vertices.iter().fold([LONG_MAX, LAT_MAX, LONG_MIN, LAT_MIN], |[a, b, c, d], &[lon, lat]| {
+        [a.min(lon), b.min(lat), c.max(lon), d.max(lat)]
+    })
+}
+
+/// The centroid of the vertices on the sphere (`geohashBoundingBox`), or the middle of the
+/// bounding box when that is too near a pole to have a geohash.
+fn polygon_centre(vertices: &[[f64; 2]]) -> [f64; 2] {
+    let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+    for &[lon, lat] in vertices {
+        let (lon, lat) = (deg_rad(lon), deg_rad(lat));
+        x = libm::cos(lat).mac(libm::cos(lon), x);
+        y = libm::cos(lat).mac(libm::sin(lon), y);
+        z += libm::sin(lat);
+    }
+    let lon = rad_deg(libm::atan2(y, x));
+    let lat = rad_deg(libm::atan2(z, x.mac(x, y * y).sqrt()));
+    if (LAT_MIN..=LAT_MAX).contains(&lat) {
+        return [lon, lat];
+    }
+    let [min_lon, min_lat, max_lon, max_lat] = polygon_bounds(vertices);
+    [(min_lon + max_lon) / 2.0, (min_lat + max_lat) / 2.0]
+}
+
+/// Ray casting (`geohashGetDistanceIfInPolygon`, after W. Randolph Franklin's PNPOLY).
+fn in_polygon(vertices: &[[f64; 2]], [x, y]: [f64; 2]) -> bool {
+    let mut inside = false;
+    let mut b = vertices[vertices.len() - 1];
+    for &a in vertices {
+        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+        b = a;
+    }
+    inside
 }
 
 impl Shape {
@@ -304,6 +338,7 @@ impl Shape {
     fn bounds(&self) -> [f64; 4] {
         let [lon, lat] = self.xy;
         let (height, width) = match self.kind {
+            Kind::Polygon { ref vertices } => return polygon_bounds(vertices),
             Kind::Circle { radius } => (self.conversion * radius, self.conversion * radius),
             Kind::Rect { width, height } => (self.conversion * (height / 2.0), self.conversion * (width / 2.0)),
         };
@@ -339,6 +374,7 @@ impl Shape {
                 }
                 Some((xy, distance(x1, y1, x2, y2)))
             }
+            Kind::Polygon { ref vertices } => in_polygon(vertices, xy).then(|| (xy, distance(x1, y1, x2, y2))),
         }
     }
 
@@ -350,6 +386,10 @@ impl Shape {
         let radius_meters = match self.kind {
             Kind::Circle { radius } => radius,
             Kind::Rect { width, height } => (width / 2.0).mac(width / 2.0, (height / 2.0) * (height / 2.0)).sqrt(),
+            // As far as the farthest corner of the bounding box.
+            Kind::Polygon { .. } => [(min_lon, max_lat), (max_lon, max_lat), (min_lon, min_lat), (max_lon, min_lat)]
+                .into_iter()
+                .fold(0.0, |d: f64, (x, y)| d.max(distance(lon, lat, x, y))),
         } * self.conversion;
         let mut steps = estimate_steps(radius_meters, lat);
         let mut hash = encode_wgs84(lon, lat, steps).unwrap_or_default();
@@ -430,6 +470,23 @@ fn search(z: &ZSet, shape: &Shape, limit: usize) -> Vec<Point> {
 }
 
 // ---- argument helpers ----
+
+/// A coordinate pair with up to 17 decimals (`addReplyHumanLongDouble`).
+fn lon_lat_reply(xy: [f64; 2], resp3: bool) -> Reply {
+    let one = |d: f64| {
+        let s = format!("{d:.17}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        let s = if s == "-0" { "0" } else { s };
+        if resp3 { Reply::Raw(Bytes::from(format!(",{s}\r\n"))) } else { Reply::bulk(s) }
+    };
+    Reply::Array(xy.map(one).into())
+}
+
+/// Where a member of the set `key` is.
+fn member_lon_lat(cx: &Cx, key: &[u8], member: &Bytes) -> Result<[f64; 2], Error> {
+    let score = zset_ref(cx, key).and_then(|z| z.score(member));
+    score.map(decode_score).ok_or_else(|| Error::msg(format!("ERR member {} does not exist", String::from_utf8_lossy(member))))
+}
 
 /// `extractLongLatOrReply`.
 fn lon_lat(a: &[u8], b: &[u8]) -> Result<[f64; 2], Error> {
@@ -568,6 +625,7 @@ pub fn geohash(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 /// GEOPOS key [member ...]
 pub fn geopos(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let resp3 = cx.resp() == 3;
     let z = cx.get_zset(&args[1])?;
     Ok(Reply::Array(
         args[2..]
@@ -576,7 +634,7 @@ pub fn geopos(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
                 None => Reply::NilArray,
                 Some(score) => {
                     let [x, y] = decode_score(score);
-                    Reply::Array(vec![Reply::Double(x), Reply::Double(y)])
+                    lon_lat_reply([x, y], resp3)
                 }
             })
             .collect(),
@@ -615,8 +673,7 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
         base_args = 5;
     } else if flags & RADIUS_MEMBER != 0 {
         base_args = 5;
-        let score = zset_ref(cx, src).and_then(|z| z.score(&args[2]));
-        xy = decode_score(score.ok_or(Error::new("ERR could not decode requested zset member"))?);
+        xy = member_lon_lat(cx, src, &args[2])?;
         let (r, c) = radius_arg(&args[3], &args[4])?;
         (kind, conversion) = (Kind::Circle { radius: r }, c);
     } else {
@@ -627,7 +684,7 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
     }
 
     let (mut withdist, mut withhash, mut withcoords) = (false, false, false);
-    let (mut frommember, mut fromloc, mut byradius, mut bybox) = (false, false, false, false);
+    let (mut frommember, mut fromloc, mut byradius, mut bybox, mut bypolygon) = (false, false, false, false, false);
     let mut sort = Sort::None;
     let mut any = false;
     let mut count = 0i64;
@@ -667,27 +724,37 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
                 i += 1;
             } else if eq(arg, "storedist") && search_cmd && flags & GEOSEARCHSTORE != 0 {
                 storedist = true;
-            } else if eq(arg, "frommember") && i + 1 < remaining && search_cmd && !fromloc {
+            } else if eq(arg, "frommember") && i + 1 < remaining && search_cmd && !fromloc && !bypolygon {
                 if exists {
-                    let score = zset_ref(cx, src).and_then(|z| z.score(at(1)));
-                    xy = decode_score(score.ok_or(Error::new("ERR could not decode requested zset member"))?);
+                    xy = member_lon_lat(cx, src, at(1))?;
                 }
                 frommember = true;
                 i += 1;
-            } else if eq(arg, "fromlonlat") && i + 2 < remaining && search_cmd && !frommember {
+            } else if eq(arg, "fromlonlat") && i + 2 < remaining && search_cmd && !frommember && !bypolygon {
                 xy = lon_lat(at(1), at(2))?;
                 fromloc = true;
                 i += 2;
-            } else if eq(arg, "byradius") && i + 2 < remaining && search_cmd && !bybox {
+            } else if eq(arg, "byradius") && i + 2 < remaining && search_cmd && !bybox && !bypolygon {
                 let (r, c) = radius_arg(at(1), at(2))?;
                 (kind, conversion) = (Kind::Circle { radius: r }, c);
                 byradius = true;
                 i += 2;
-            } else if eq(arg, "bybox") && i + 3 < remaining && search_cmd && !byradius {
+            } else if eq(arg, "bybox") && i + 3 < remaining && search_cmd && !byradius && !bypolygon {
                 let (w, h, c) = box_arg(at(1), at(2), at(3))?;
                 (kind, conversion) = (Kind::Rect { width: w, height: h }, c);
                 bybox = true;
                 i += 3;
+            } else if eq(arg, "bypolygon") && i + 2 < remaining && search_cmd && !(byradius || bybox || frommember || fromloc) {
+                let n = crate::util::parse_i64(at(1)).and_then(|n| i32::try_from(n).ok()).ok_or(Error::new("ERR invalid number of vertices"))?;
+                if n < 3 || (remaining - i - 2) / 2 < n as usize {
+                    return Err(Error::new("ERR GEOSEARCH BYPOLYGON must have at least 3 vertices"));
+                }
+                let n = n as usize;
+                let vertices = (0..n).map(|v| lon_lat(at(2 + v * 2), at(3 + v * 2))).collect::<Result<Vec<_>, _>>()?;
+                xy = polygon_centre(&vertices);
+                (kind, conversion) = (Kind::Polygon { vertices }, 1.0);
+                bypolygon = true;
+                i += 1 + n * 2;
             } else {
                 return Err(SYNTAX);
             }
@@ -702,11 +769,11 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
         )));
     }
     let name = || String::from_utf8_lossy(&args[0]).into_owned();
-    if search_cmd && !(frommember || fromloc) {
+    if search_cmd && !(frommember || fromloc || bypolygon) {
         return Err(Error::msg(format!("ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for {}", name())));
     }
-    if search_cmd && !(byradius || bybox) {
-        return Err(Error::msg(format!("ERR exactly one of BYRADIUS and BYBOX can be specified for {}", name())));
+    if search_cmd && !(byradius || bybox || bypolygon) {
+        return Err(Error::msg(format!("ERR exactly one of BYRADIUS, BYBOX and BYPOLYGON can be specified for {}", name())));
     }
     if any && count == 0 {
         return Err(Error::new("ERR the ANY argument requires COUNT argument"));
@@ -757,6 +824,7 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
 
     match storekey {
         None => {
+            let resp3 = cx.resp() == 3;
             let options = withdist as usize + withcoords as usize + withhash as usize;
             let out = points
                 .into_iter()
@@ -773,7 +841,7 @@ fn georadius_generic(cx: &mut Cx, args: &[Bytes], src_idx: usize, flags: u8) -> 
                         v.push(Reply::Int(p.score as i64));
                     }
                     if withcoords {
-                        v.push(Reply::Array(vec![Reply::Double(p.xy[0]), Reply::Double(p.xy[1])]));
+                        v.push(lon_lat_reply(p.xy, resp3));
                     }
                     Reply::Array(v)
                 })
@@ -822,7 +890,7 @@ mod tests {
 
     #[test]
     fn decode_matches_reference() {
-        // Values observed on Redis 8 (its arm64 build fuses the decoding's multiply-adds).
+        // Values observed on Valkey (its arm64 build fuses the decoding's multiply-adds).
         let (london, north) = if cfg!(target_arch = "aarch64") { ("51.50720053692975", "85.04999956172352") } else { ("51.50720053692976", "85.04999956172351") };
         assert_eq!(redis_proto::fmt_double(decode_score(2163557714838307.0)[1]), london);
         assert_eq!(redis_proto::fmt_double(decode_score(4503599627286694.0)[1]), north);

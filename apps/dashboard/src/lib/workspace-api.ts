@@ -196,15 +196,16 @@ export interface LivePage {
 export const LIVE_FEED = "/v1/workspace/feed";
 
 /**
- * A person's shortcut to something in one of their orgs (docs/workspace.md, "Shortcuts"): a
- * project (`kind` `project`, `ref` its id) or a resource on one of the org's projects. Read back
+ * A person's shortcut to something in one of their orgs (docs/workspace.md, "Shortcuts"): the org
+ * itself (`kind` `org`: all its projects, new ones too), a project (`ref` its id) or a resource on
+ * one of the org's projects. Read back
  * only while they reach it, with the org it lives in now.
  */
 export interface Shortcut {
-  kind: "project" | ResourceKind;
+  kind: "org" | "project" | ResourceKind;
   ref: string;
-  /** The project it is, or the one the resource is on. */
-  project: string;
+  /** The project it is, or the one the resource is on; null for an org. */
+  project: string | null;
   org: { id: string; name: string; display_name: string };
   added_at: number;
 }

@@ -115,7 +115,9 @@ There are no approvals to wait on here, so what `/v1/mcp` would ask a person abo
 refusal tells it to tell the user what it read and what it was about to send. The user can do it
 themselves, or connect the agent through `/v1/mcp` with a scoped token, where they can approve it.
 The refusal also says when the hold ends: an hour after the read that set the mark, at the time it
-gives. These calls are refused:
+gives. A bot's turn's hold has no such time: its conversation holds what it read, so each later turn
+starts marked again, and the refusal says it lasts until its person presses Start fresh. These calls
+are refused:
 
 - while both marks are live, a request that sends data out: a tool that reaches outside roll
   (`openWorldHint` and not read-only), a write (`write`, `deploy`, `admin`) to a public repo (its
@@ -135,7 +137,9 @@ gives. These calls are refused:
   visibility and the steps' kinds are read, never the text;
 - while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
   (`delete` when left out), and a request that changes what a bot is told (`set_bot_instructions`:
-  `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts.
+  `mcp_flow::HELD`, the catalogue's `flow_holds` rows), whatever the policy's acts. Of
+  `save_to_profile`, a note and a connection to a service roll knows by name go through: each is
+  only a card its person answers (docs/code/bots.md, §7.9).
 
 Actions are roll-access's catalogue's, and the policy is the deployment's (rolld plugs both in):
 `flow_guard: off` turns the guard off here too. A call reads its token's marks once, and a mark is

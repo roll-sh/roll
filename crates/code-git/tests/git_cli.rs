@@ -228,3 +228,84 @@ async fn auth_and_large_chunked_push() {
     let out = git_raw(home, home, &["clone", &format!("{base}/missing.git"), "m"]);
     assert!(!out.status.success());
 }
+
+/// A folder changed and put back: the commit that brought its files in and the one that undid the
+/// change have the same tree, and whoever predates both needs what's in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_changed_and_put_back_arrives_whole() {
+    let mem = Mem::with_repo("r");
+    let url = format!("{}/r.git", serve(mem.clone()).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    git(home, home, &["init", "-q", "w"]);
+    let w = home.join("w");
+    git(home, &w, &["remote", "add", "origin", &url]);
+    let commit = |file: &str, content: &str| {
+        write(&w, file, content);
+        git(home, &w, &["add", "-A"]);
+        git(home, &w, &["commit", "-qm", content]);
+    };
+    commit("src/other.rs", "one");
+    git(home, &w, &["push", "-q", "origin", "main"]);
+    git(home, home, &["clone", "-q", &url, "full"]);
+    git(home, home, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+
+    commit("src/main.rs", "the file nobody sent");
+    commit("src/other.rs", "two");
+    commit("src/other.rs", "one");
+    git(home, &w, &["push", "-q", "origin", "main"]);
+    for clone in ["full", "shallow"] {
+        let dir = home.join(clone);
+        git(home, &dir, &["pull", "-q", "--ff-only"]);
+        git(home, &dir, &["fsck", "--strict"]);
+        assert_eq!(fs::read_to_string(dir.join("src/main.rs")).unwrap(), "the file nobody sent");
+    }
+}
+
+/// A shallow clone's history ends at its boundary, even when a merge brings in a branch from below
+/// it: what's under the boundary is sent, never taken for what the clone has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_from_below_a_shallow_boundary_brings_its_history() {
+    let mem = Mem::with_repo("r");
+    let url = format!("{}/r.git", serve(mem.clone()).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    git(home, home, &["init", "-q", "w"]);
+    let w = home.join("w");
+    git(home, &w, &["remote", "add", "origin", &url]);
+    // Committed at the times given: the order the server walks them in.
+    let commit = |at: u64, file: &str, parents: &[&str]| {
+        write(&w, file, file);
+        git(home, &w, &["add", "-A"]);
+        let tree = git(home, &w, &["write-tree"]);
+        let mut c = std::process::Command::new("git");
+        c.args(["-c", "user.name=Agent", "-c", "user.email=agent@roll.sh", "commit-tree", "-m", file, tree.trim()]).current_dir(&w).env("HOME", home);
+        for p in parents {
+            c.args(["-p", p]);
+        }
+        let out = c.env("GIT_AUTHOR_DATE", format!("{at} +0000")).env("GIT_COMMITTER_DATE", format!("{at} +0000")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let push = |id: &str| git(home, &w, &["push", "-q", "origin", &format!("{id}:refs/heads/main")]);
+    let t = 1_700_000_000;
+    let below = commit(t, "below", &[]);
+    let boundary = commit(t + 10, "boundary", &[&below]);
+    push(&boundary);
+    git(home, home, &["clone", "-q", "--depth", "1", &url, "s"]);
+    let s = home.join("s");
+    // More commits than a fetch's first round names, so the boundary isn't among them.
+    let mut head = boundary.clone();
+    for i in 0..40 {
+        head = commit(t + 20 + i, &format!("c{i}"), &[&head]);
+    }
+    push(&head);
+    git(home, &s, &["pull", "-q", "--ff-only"]);
+
+    let side = commit(t + 100, "side", &[&below]);
+    let joined = commit(t + 110, "joined", &[&boundary, &side]);
+    push(&commit(t + 120, "merged", &[&head, &joined]));
+    git(home, &s, &["pull", "-q", "--ff-only"]);
+    git(home, &s, &["fsck", "--strict"]);
+    assert_eq!(git(home, &s, &["cat-file", "-t", &below]).trim(), "commit");
+}

@@ -2,13 +2,15 @@ import { ArrowRight, ArrowUpRight, Terminal } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { GROUPS, PRODUCTS, productBySlug, productHref, type Product } from "@/lib/marketing";
+import type { OwnStars } from "@/lib/own-stars";
 import { AgentsArt, AppsArt, CodeArt, PreviewsArt } from "./art/build";
 import { NosqlArt, PostgresArt, RedisArt, SearchArt, StorageArt } from "./art/data";
 import { QueuesArt, StreamsArt, TasksArt } from "./art/messaging";
 import { AccessArt, GatewayArt, SecretsArt } from "./art/platform";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { DEVELOPERS, FEATURED, transcript, type NavLink } from "./nav";
+import { DEVELOPERS, FEATURED, GITHUB, SOURCE, transcript, type NavLink } from "./nav";
+import { StarCount } from "./source-links";
 
 /** Each product's drawing, the bento's own (art/), for the Products menu's tile. */
 const ART: Record<string, () => ReactNode> = {
@@ -189,7 +191,7 @@ function Cli() {
  * The phone's menu, a sheet under the bar: every product by family, the developers' links, and
  * the two ways in pinned at the bottom.
  */
-export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: string; onNavigate: () => void }) {
+export function MobileSheet({ open, id, stars, onNavigate }: { open: boolean; id: string; stars: OwnStars; onNavigate: () => void }) {
   const item = `flex items-center gap-2.5 rounded-lg py-2.5 text-[15px] text-fg ${FOCUS}`;
   return (
     <div
@@ -232,10 +234,12 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
                     <a href={l.href} target="_blank" rel="noreferrer" className={item}>
                       {l.title}
                       <ArrowUpRight className="size-3.5 text-subtle" strokeWidth={1.5} />
+                      {l.href === GITHUB && <StarCount stars={stars.github} />}
                     </a>
                   ) : (
                     <Link href={l.href} className={item}>
                       {l.title}
+                      {l.href === SOURCE && <StarCount stars={stars.roll} />}
                     </Link>
                   )}
                 </li>

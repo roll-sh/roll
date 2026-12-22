@@ -9,8 +9,7 @@ use foldhash::fast::RandomState;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Category names in Redis' order (`ACL CAT`, `COMMAND INFO`). The trailing ones are the module
-/// categories `redis:8` ships with (they exist but contain no command here).
+/// Category names in Valkey's order (`ACL CAT`, `COMMAND INFO`).
 pub const CATEGORIES: &[&str] = &[
     "keyspace",
     "read",
@@ -20,7 +19,6 @@ pub const CATEGORIES: &[&str] = &[
     "list",
     "hash",
     "string",
-    "array",
     "bitmap",
     "hyperloglog",
     "geo",
@@ -34,14 +32,7 @@ pub const CATEGORIES: &[&str] = &[
     "connection",
     "transaction",
     "scripting",
-    "bloom",
-    "cuckoo",
-    "cms",
-    "topk",
-    "tdigest",
-    "search",
-    "timeseries",
-    "json",
+    "pathhash",
 ];
 
 const fn cat(name: &str) -> u32 {
@@ -70,6 +61,7 @@ const fn const_eq(a: &str, b: &str) -> bool {
     true
 }
 
+pub const C_KEYSPACE: u32 = cat("keyspace");
 pub const C_WRITE: u32 = cat("write");
 pub const C_READ: u32 = cat("read");
 pub const C_SLOW: u32 = cat("slow");
@@ -183,9 +175,6 @@ fn push(idx: &mut Index, c: &'static Command, full: String, parent: Option<u16>)
 /// Categories for a command Redis doesn't have, derived from its flags and group the way
 /// Redis' implicit categories work.
 fn fallback_categories(c: &Command) -> u32 {
-    if c.group == Group::Module {
-        return module_categories(c);
-    }
     let mut m = match c.group {
         Group::Generic => cat("keyspace"),
         Group::String => cat("string"),
@@ -201,8 +190,7 @@ fn fallback_categories(c: &Command) -> u32 {
         Group::Geo => cat("geo"),
         Group::Stream => cat("stream"),
         Group::Bitmap => cat("bitmap"),
-        Group::Array => cat("array"),
-        Group::Server | Group::Cluster | Group::Module => 0,
+        Group::Server | Group::Cluster => 0,
     };
     if c.has(commands::WRITE) {
         m |= C_WRITE;
@@ -227,29 +215,6 @@ fn fallback_categories(c: &Command) -> u32 {
     }
     if m & C_FAST == 0 {
         m |= C_SLOW;
-    }
-    m
-}
-
-/// A module command has exactly the categories its module declares (no implicit @slow):
-/// read or write, and the module's own.
-fn module_categories(c: &Command) -> u32 {
-    // RediSearch declares each command's categories itself.
-    if let Some(cats) = commands::search::acl_categories(c) {
-        return cats.iter().fold(0, |m, n| m | cat(n));
-    }
-    let module = [("json.", "json"), ("bf.", "bloom"), ("cf.", "cuckoo"), ("cms.", "cms"), ("topk.", "topk"), ("tdigest.", "tdigest"), ("ts.", "timeseries")];
-    // A module that declares no categories (vector sets) has none.
-    let Some(&(_, name)) = module.iter().find(|(p, _)| c.name.starts_with(p)) else { return 0 };
-    let mut m = cat(name);
-    if c.has(commands::WRITE) {
-        m |= C_WRITE;
-    }
-    if c.has(commands::READONLY) {
-        m |= C_READ;
-    }
-    if c.has(commands::ACL_FAST) {
-        m |= C_FAST;
     }
     m
 }

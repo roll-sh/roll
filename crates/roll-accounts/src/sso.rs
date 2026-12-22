@@ -829,7 +829,7 @@ impl Accounts {
             Next::Create { provision } => {
                 let (user, new) = match &st.invite_id {
                     Some(i) => (self.create_user(NewUser { invite_id: i, email, hint: None, name, identity: Some((&provider, subject, email)) })?, "invite"),
-                    None if provision => (self.provision_user(email, name, Some((&provider, subject, email)), &provider)?, "provisioned"),
+                    None if provision => (self.provision_user(email, name, Some((&provider, subject, email)), &provider, None)?, "provisioned"),
                     None => return Err(Error::BadRequest("no account has this email, and there was no invite".into(), Some("not_invited"))),
                 };
                 Ok(Finished::SignIn { user, return_to: st.return_to, new: Some(new), sid: None, grant: None })

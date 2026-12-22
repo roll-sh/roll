@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Bodies read from the service at most: one machine, or the list of them.
@@ -38,6 +39,9 @@ const MAX_LIST_BODY: usize = 16 << 20;
 
 /// Where a sandbox's disk is mounted: the image user's home.
 pub const HOME: &str = "/home/roll";
+/// The uid of the image's `roll` (deploy/agent/Dockerfile; a test reads it there), which the daemon
+/// drops to from root and which owns the home disk of a two-user sandbox.
+const ROLL_UID: u32 = 10_001;
 
 #[derive(Clone)]
 pub struct MachinesConfig {
@@ -86,13 +90,22 @@ pub fn check_image(image: &str) -> anyhow::Result<()> {
 /// role writes under `releases/` (the data bucket's policy denies the nodes).
 pub const PIN_KEY: &str = "releases/agent-image.json";
 
+/// What new sandboxes boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    pub image: String,
+    /// The image runs its daemon and its agents as two users when it's started as root
+    /// (`"layout": "two-users"`, its `sh.roll.agent.layout` label as published). Unsaid is `false`.
+    pub two_users: bool,
+}
+
 /// The image sandboxes boot, from what's published at [`PIN_KEY`] (`None`: nothing is) and
 /// `configured` (`ROLL_MACHINES_IMAGE`): the published one, else the configured one. A published
 /// image must be pinned by digest and in the configured image's repository (a pin moves the
 /// digest; another registry is a stack change). `Err`: what's published is unusable, and the
 /// caller keeps the image it has.
-pub fn pinned_image(configured: &str, published: Option<&[u8]>) -> Result<String, String> {
-    let Some(bytes) = published else { return Ok(configured.to_string()) };
+pub fn pinned_image(configured: &str, published: Option<&[u8]>) -> Result<Pinned, String> {
+    let Some(bytes) = published else { return Ok(Pinned { image: configured.to_string(), two_users: false }) };
     let pin: Value = serde_json::from_slice(bytes).map_err(|e| format!("{PIN_KEY} isn't JSON: {e}"))?;
     let image = pin["image"].as_str().ok_or_else(|| format!("{PIN_KEY} names no image"))?;
     check_image(image).map_err(|e| format!("{PIN_KEY}: {e}"))?;
@@ -100,7 +113,7 @@ pub fn pinned_image(configured: &str, published: Option<&[u8]>) -> Result<String
     if repo(image) != repo(configured) {
         return Err(format!("{PIN_KEY} names {image}, outside ROLL_MACHINES_IMAGE's repository"));
     }
-    Ok(image.to_string())
+    Ok(Pinned { image: image.to_string(), two_users: pin["layout"] == "two-users" })
 }
 
 /// The releases source `spec` (`s3://<bucket>[/<prefix>]`, or a directory), as rolld's supervisor
@@ -135,7 +148,11 @@ pub struct Machines {
     http: reqwest::Client,
     /// What new machines boot and updates move to ([`pinned_image`]), read again by
     /// [`SandboxBackend::refresh_image`].
-    image: RwLock<String>,
+    image: RwLock<Pinned>,
+    /// The service answered a create without saying it starts the image's own users: it's older
+    /// than that, and none is asked of it again (its machines are one user's, and a bot would be
+    /// moved to another new sandbox on every turn).
+    one_user_service: AtomicBool,
     /// [`MachinesConfig::image_from`], opened.
     published: Option<pg_storage::Objects>,
 }
@@ -242,11 +259,12 @@ impl Machines {
     pub fn new(config: MachinesConfig) -> anyhow::Result<Machines> {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
         let published = config.image_from.as_deref().map(releases).transpose()?;
-        Ok(Machines { image: RwLock::new(config.image.clone()), config, http, published })
+        let image = RwLock::new(Pinned { image: config.image.clone(), two_users: false });
+        Ok(Machines { image, one_user_service: AtomicBool::new(false), config, http, published })
     }
 
     fn current(&self) -> String {
-        self.image.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.image.read().unwrap_or_else(|e| e.into_inner()).image.clone()
     }
 
     async fn call(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
@@ -348,7 +366,7 @@ impl SandboxBackend for Machines {
     async fn create_missing(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
         let account = if spec.account.is_empty() { ROLL_ACCOUNT } else { spec.account.as_str() };
         roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
-        let body = json!({
+        let mut body = json!({
             "account": account,
             "image": self.current(),
             "size": { "vcpus": spec.size.cpu, "memory_mb": spec.size.memory_gb as u64 * 1024, "disk_gb": spec.size.disk_gb },
@@ -360,9 +378,19 @@ impl SandboxBackend for Machines {
             // machines' addresses stay blocked whatever this says).
             "network": { "egress": "public" },
         });
+        // Its env says it's laid out for two users: its machine starts the image as root, with only
+        // what leaving root for `roll` takes, on a home disk that's `roll`'s. Any other machine
+        // runs as the service's one user, with no capability.
+        let two_users = spec.env.get("ROLL_AGENT_LAYOUT").is_some_and(|l| l == "two-users");
+        if two_users {
+            body["own_users"] = ROLL_UID.into();
+        }
         let a = self.call(Method::POST, "/v1/machines", &[], Some(&body), MAX_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
+        }
+        if two_users && a.body["own_users"] != ROLL_UID && !self.one_user_service.swap(true, Ordering::Relaxed) {
+            tracing::warn!("machines doesn't start an image's own users: new sandboxes run as one user, and bots there at auto_edit");
         }
         let id = a.body["id"].as_str().ok_or_else(|| BackendError::Transient("machines' create answer has no machine id".into()))?;
         Ok(check_id(id)?.to_string())
@@ -385,9 +413,10 @@ impl SandboxBackend for Machines {
         Some(self.current())
     }
 
-    // `two_users` stays `false`, whatever the image can do: the service runs every image as its own
-    // uid (1000) with no capability and no new privileges, in both tiers, so a daemon there can't
-    // switch users. Saying `true` would move a bot to another new sandbox on every turn.
+    /// By what the image was published as ([`Pinned::two_users`]), where the service starts it so.
+    async fn two_users(&self) -> bool {
+        self.image.read().unwrap_or_else(|e| e.into_inner()).two_users && !self.one_user_service.load(Ordering::Relaxed)
+    }
 
     async fn refresh_image(&self) -> Result<bool, BackendError> {
         let Some(published) = &self.published else { return Ok(false) };
@@ -548,6 +577,11 @@ mod tests {
         publish(json!({ "image": new, "commit": "c" }).to_string());
         assert!(m.refresh_image().await.unwrap());
         assert_eq!(m.image().unwrap(), new);
+        // Two users only when the pin says the image was published as such.
+        assert!(!m.two_users().await);
+        publish(json!({ "image": new, "commit": "c", "layout": "two-users" }).to_string());
+        assert!(m.refresh_image().await.unwrap());
+        assert!(m.two_users().await);
         for bad in [json!({ "image": "public.ecr.aws/r/roll-agent:latest" }).to_string(), json!({ "image": "ghcr.io/x/roll-agent@sha256:".to_string() + &"c".repeat(64) }).to_string(), "{".into()] {
             publish(bad.clone());
             assert!(matches!(m.refresh_image().await, Err(BackendError::Permanent(_))), "{bad}");
@@ -555,9 +589,15 @@ mod tests {
         }
         std::fs::remove_file(dir.path().join(PIN_KEY)).unwrap();
         assert!(m.refresh_image().await.unwrap());
-        assert_eq!(m.image().unwrap(), old);
+        assert_eq!((m.image().unwrap(), m.two_users().await), (old.clone(), false));
         // Without a source, ROLL_MACHINES_IMAGE alone.
         assert!(!Machines::new(MachinesConfig::new("mk_x".into(), old.clone()).unwrap()).unwrap().refresh_image().await.unwrap());
+    }
+
+    #[test]
+    fn the_home_disk_is_the_images_own_users() {
+        let dockerfile = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/agent/Dockerfile")).unwrap();
+        assert!(dockerfile.contains(&format!("useradd --create-home --uid {ROLL_UID} --shell /bin/bash roll")));
     }
 
     #[test]

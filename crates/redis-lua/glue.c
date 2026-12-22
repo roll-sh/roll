@@ -112,7 +112,7 @@ void roll_open_libs(lua_State *L) {
 /* Globals that may be created while the state is set up; anything else is dropped. */
 static const char *const allowed_globals[] = {
     "string", "cjson", "bit", "cmsgpack", "math", "table", "struct", "os",
-    "redis", "__redis__err__handler",
+    "server", "redis", "__redis__err__handler", "__server__err__handler",
     "xpcall", "tostring", "setmetatable", "next", "assert", "tonumber", "rawequal",
     "collectgarbage", "getmetatable", "rawset", "pcall", "coroutine", "type", "_G", "select",
     "unpack", "gcinfo", "pairs", "rawget", "loadstring", "ipairs", "_VERSION", "load", "error",
