@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
+
+On a middle insert with a nine-byte first attribute, a small packed model leaf uses
+the upper half of its offsets for two ordering bytes. Values outside the chosen prefix
+saturate. Ties compare full keys and TIDs. Above 64 KiB the leaf restores full offsets.
+The on-disk image stays unchanged. Unique checks reuse the lock key's index prefix
+and consult record_image_ops directly. Two sets of index values fit inline.
+Lane A plain dist on 55ec956250 saved 1.6% cycles and 13.5% LLC misses per insert.
+TPS rose 0.7% to 38,805 vs PostgreSQL 18.6's earlier 42,845. Compare counters within
+each pair only. The profile's insert_pos fell from 2.07% to 0.86% of samples, the
+whole Btree::insert from 7.06% to 6.94%. Group commit still took 14.45%, including
+8.38% in memtable inserts. No storage changes. Nothing dropped.
+Checked tests passed. Reversing the abbreviated order failed at entry 8. PostgreSQL
+matched 52 probes including 130k random keys, page counts, ordered digest and errors.
+
 ## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
 
 Single integer and date keys without INCLUDE use the existing encoder and a fixed
