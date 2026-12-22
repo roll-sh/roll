@@ -1,6 +1,6 @@
 import { confirmAction } from "@/components/confirm-dialog";
 import { HorizonMark } from "@roll/brand";
-import { Play, RefreshCw, Search, SquareTerminal, Trash2, X } from "lucide-react";
+import { Play, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatBytes } from "@/lib/roll-api";
 import { bytesText, dataApi, quote, respArray, respText, splitArgs, type RedisDb, type Resp } from "@/lib/redis-api";
@@ -14,23 +14,12 @@ type Api = ReturnType<typeof dataApi>;
 const KEY_PAGE = 100;
 const VALUE_PAGE = 100;
 const STREAM_PAGE = 50;
-/** Strings beyond this are shown truncated (GETRANGE), JSON documents beyond it cut. */
+/** Strings beyond this are shown truncated (GETRANGE). */
 const STRING_LIMIT = 64 * 1024;
 
 const collator = new Intl.Collator("en", { numeric: true });
 
-const TYPES = ["string", "hash", "list", "set", "zset", "stream", "ReJSON-RL"];
-
-const MODULE_HINTS: Record<string, string> = {
-  "ReJSON-RL": "JSON.GET",
-  "TSDB-TYPE": "TS.INFO",
-  "MBbloom--": "BF.INFO",
-  MBbloomCF: "CF.INFO",
-  "TopK-TYPE": "TOPK.INFO",
-  "CMSk-TYPE": "CMS.INFO",
-  "TDIS-TYPE": "TDIGEST.INFO",
-  vectorset: "VINFO",
-};
+const TYPES = ["string", "hash", "list", "set", "zset", "stream"];
 
 function fail(r: Resp | undefined) {
   if (r?.t === "error") throw new Error(r.v);
@@ -41,16 +30,10 @@ function fail(r: Resp | undefined) {
 export function DataBrowser({ db }: { db: RedisDb }) {
   const { rest_url, rest_token } = db;
   const api = useMemo(() => dataApi({ rest_url, rest_token }), [rest_url, rest_token]);
-  const [prefill, setPrefill] = useState<{ line: string; n: number } | null>(null);
-  const counter = useRef(0);
-  const openInConsole = (line: string) => {
-    setPrefill({ line, n: ++counter.current });
-    requestAnimationFrame(() => document.getElementById("redis-console")?.scrollIntoView({ block: "nearest" }));
-  };
   return (
     <div className="space-y-4">
-      <KeyBrowser api={api} active={db.status.state === "active"} openInConsole={openInConsole} />
-      <Console api={api} name={db.name} prefill={prefill} />
+      <KeyBrowser api={api} active={db.status.state === "active"} />
+      <Console api={api} name={db.name} />
     </div>
   );
 }
@@ -65,7 +48,7 @@ interface KeyRow {
   size: number | null;
 }
 
-function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean; openInConsole: (l: string) => void }) {
+function KeyBrowser({ api, active }: { api: Api; active: boolean }) {
   const [pattern, setPattern] = useState("*");
   const [type, setType] = useState("");
   const [keys, setKeys] = useState<KeyRow[] | null>(null);
@@ -165,7 +148,7 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
           <option value="">all types</option>
           {TYPES.map((t) => (
             <option key={t} value={t}>
-              {t === "ReJSON-RL" ? "json" : t}
+              {t}
             </option>
           ))}
         </select>
@@ -248,7 +231,6 @@ function KeyBrowser({ api, active, openInConsole }: { api: Api; active: boolean;
                 key={row.key}
                 api={api}
                 row={row}
-                openInConsole={openInConsole}
                 onDeleted={() => {
                   setKeys((ks) => ks?.filter((k) => k.key !== row.key) ?? null);
                   setSelected(null);
@@ -313,7 +295,7 @@ function NewKey({ api, onCancel, onMade }: { api: Api; onCancel: () => void; onM
 }
 
 function TypeBadge({ type }: { type: string }) {
-  const label = type === "ReJSON-RL" ? "json" : type.length > 8 ? type.slice(0, 7) + "…" : type;
+  const label = type.length > 8 ? type.slice(0, 7) + "…" : type;
   return (
     <span className="w-12 shrink-0 rounded border border-line px-1 text-center font-mono text-[10px] text-muted" title={type}>
       {label}
@@ -346,11 +328,6 @@ async function loadPage(api: Api, key: string, type: string, from: string | null
       const text = respText(fail(val)) ?? "";
       const total = Number(respText(len) ?? 0);
       return { kind: "text", text, total, json: total <= STRING_LIMIT && looksJson(text) };
-    }
-    case "ReJSON-RL": {
-      const r = fail(await api.run(["JSON.GET", key]));
-      const text = respText(r) ?? "null";
-      return { kind: "text", text: text.slice(0, STRING_LIMIT), total: text.length, json: text.length <= STRING_LIMIT };
     }
     case "hash":
     case "set": {
@@ -443,12 +420,10 @@ function pretty(s: string) {
 function KeyValue({
   api,
   row,
-  openInConsole,
   onDeleted,
 }: {
   api: Api;
   row: KeyRow;
-  openInConsole: (line: string) => void;
   onDeleted: () => void;
 }) {
   const [page, setPage] = useState<Page | null>(null);
@@ -498,8 +473,6 @@ function KeyValue({
   useEffect(() => {
     load(null);
   }, [load]);
-
-  const hint = MODULE_HINTS[row.type];
 
   return (
     <div className="flex h-full flex-col">
@@ -669,16 +642,9 @@ function KeyValue({
             </div>
           </div>
         ) : (
-          <div className="space-y-3 px-5 py-4 text-[13px] text-muted">
-            <p>
-              No viewer for <span className="font-mono text-fg">{row.type}</span> values yet.
-            </p>
-            {hint && (
-              <button onClick={() => openInConsole(`${hint} ${quoteArg(row.key)}`)} className={btn}>
-                <SquareTerminal className="size-3.5" /> {hint} in the console
-              </button>
-            )}
-          </div>
+          <p className="px-5 py-4 text-[13px] text-muted">
+            No viewer for <span className="font-mono text-fg">{row.type}</span> values yet.
+          </p>
         )}
       </div>
     </div>
@@ -700,10 +666,6 @@ function Cell({ value, narrow }: { value: string; narrow?: boolean }) {
   );
 }
 
-function quoteArg(s: string) {
-  return /^[^\s"'\\]+$/.test(s) ? s : quote(s);
-}
-
 // --- Console ----------------------------------------------------------------------------------------
 
 interface Entry {
@@ -721,7 +683,7 @@ const MAX_ITEMS = 500;
 const MAX_LINES = 2000;
 const MAX_STRING = 16 * 1024;
 
-function Console({ api, name, prefill }: { api: Api; name: string; prefill: { line: string; n: number } | null }) {
+function Console({ api, name }: { api: Api; name: string }) {
   const { setState, play } = useMarkActions();
   const [line, setLine] = useState("");
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -731,13 +693,6 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
   const out = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const id = useRef(0);
-
-  useEffect(() => {
-    if (prefill) {
-      setLine(prefill.line);
-      field.current?.focus();
-    }
-  }, [prefill]);
 
   useEffect(() => {
     out.current?.scrollTo({ top: out.current.scrollHeight });
@@ -792,7 +747,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
   };
 
   return (
-    <div id="redis-console">
+    <div>
       <Panel
         title="Console"
         aside={

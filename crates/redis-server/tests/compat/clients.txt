@@ -68,37 +68,37 @@ CLIENT SETNAME conn1
 CLIENT GETNAME
 CLIENT SETINFO lib-name mylib
 CLIENT SETINFO LIB-VER 1.2.3
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread CLIENT INFO
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread CLIENT LIST ID {id:1}
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT INFO
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT LIST ID {id:1}
 CLIENT SETNAME ""
 CLIENT GETNAME
 CLIENT SETINFO lib-name ""
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread CLIENT INFO
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT INFO
 !ids CLIENT ID
 CLIENT LIST ID 999999
 @conn 2
 CLIENT SETNAME second
 @conn 1
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST ID {id:2} {id:1}
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST TYPE pubsub
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST ID {id:2} {id:1}
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST TYPE pubsub
 
 # ---- flags: MULTI, subscriptions, watch ----
 SET w 1
 WATCH w
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread,multi-mem CLIENT INFO
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,multi-mem CLIENT INFO
 MULTI
 CLIENT INFO
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread EXEC
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds EXEC
 UNWATCH
 @conn 3
 SUBSCRIBE ch1 ch2
 PSUBSCRIBE p*
 @conn 1
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST ID {id:3}
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST TYPE pubsub
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST ID {id:3}
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST TYPE pubsub
 CLIENT NO-EVICT on
 CLIENT NO-TOUCH on
-!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread CLIENT INFO
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT INFO
 CLIENT NO-EVICT off
 CLIENT NO-TOUCH off
 
@@ -134,7 +134,7 @@ CLIENT UNBLOCK {id:7}
 !send BLPOP never 0
 @sleep 50
 @conn 1
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST ID {id:7}
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST ID {id:7}
 CLIENT UNBLOCK {id:7} ERROR
 CLIENT UNBLOCK {id:7} ERROR
 @conn 7
@@ -155,7 +155,7 @@ GET w
 @sleep 50
 @conn 1
 GET w
-!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds,read-events,avg-pipeline-len-sum,avg-pipeline-len-cnt,io-thread !ids CLIENT LIST ID {id:8}
+!mask addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds !ids CLIENT LIST ID {id:8}
 CLIENT UNPAUSE
 @conn 8
 @recv
@@ -361,3 +361,70 @@ SET r2k x
 @conn 15
 PING
 CLIENT TRACKING off
+
+# ---- filters ----
+# Every filter names client 20, so other connections to the server never show.
+@conn 20
+CLIENT SETNAME flt
+CLIENT SETINFO lib-name fltlib
+CLIENT SETINFO lib-ver 9.9
+CLIENT CAPA redirect
+CLIENT CAPA redirect nosuch
+CLIENT CAPA
+SELECT 3
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT INFO
+@conn 21
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT LIST NAME flt
+!mask id,addr,laddr,fd,age,idle,qbuf,qbuf-free,argv-mem,rbs,rbp,obl,oll,omem,tot-mem,tot-net-in,tot-net-out,tot-cmds CLIENT LIST NAME flt LIB-NAME fltlib LIB-VER 9.9 DB 3 USER default TYPE normal CAPA r FLAGS N
+CLIENT LIST NAME flt LIB-NAME other
+CLIENT LIST NAME flt LIB-VER 1
+CLIENT LIST NAME flt DB 0
+CLIENT LIST NAME flt FLAGS x
+CLIENT LIST NAME flt NOT-NAME flt
+CLIENT LIST NAME flt NOT-LIB-NAME fltlib
+CLIENT LIST NAME flt NOT-LIB-VER 9.9
+CLIENT LIST NAME flt NOT-DB 3
+CLIENT LIST NAME flt NOT-USER default
+CLIENT LIST NAME flt NOT-TYPE normal
+CLIENT LIST NAME flt NOT-CAPA r
+CLIENT LIST NAME flt NOT-FLAGS N
+CLIENT LIST NAME flt NOT-ID {id:20}
+CLIENT LIST NAME flt MAXAGE 100000
+CLIENT LIST NAME flt IDLE 100000
+CLIENT LIST NAME flt IP 1.2.3.4
+CLIENT LIST NAME flt ID {id:20} SKIPME yes NOT-ID {id:20}
+CLIENT LIST NAME
+CLIENT LIST DB x
+CLIENT LIST DB -1
+CLIENT LIST NOT-DB x
+CLIENT LIST FLAGS ?
+CLIENT LIST NOT-FLAGS ?
+CLIENT LIST CAPA z
+CLIENT LIST NOT-CAPA z
+CLIENT LIST USER nosuch
+CLIENT LIST NOT-USER nosuch
+CLIENT LIST NOT-TYPE nope
+CLIENT LIST IDLE 0
+CLIENT LIST IDLE x
+CLIENT LIST NOT-ID x
+CLIENT KILL NAME flt DB 0
+CLIENT KILL NAME flt DB 3 NOT-USER default
+CLIENT KILL NAME flt DB 3
+CLIENT KILL NAME flt
+# ---- IMPORT-SOURCE ----
+CLIENT IMPORT-SOURCE
+CLIENT IMPORT-SOURCE maybe
+CLIENT IMPORT-SOURCE ON
+CONFIG SET import-mode yes
+CLIENT IMPORT-SOURCE ON
+SET imp v PX 1
+@sleep 10
+GET imp
+@conn 1
+GET imp
+@conn 21
+CLIENT IMPORT-SOURCE OFF
+GET imp
+CONFIG SET import-mode no
+DEL imp
+CLIENT HELP

@@ -15,7 +15,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: '0'
   # Images pinned by digest (tag@multi-arch index digest), the same refs the scripts and tests use.
-  ROLL_COMPAT_IMAGE: redis:8.10.3-alpine@sha256:71885d8cc6e42f2bc0aa2eb853bfc4be200b5108a46ac50e117ae1df0531fb80
+  ROLL_COMPAT_IMAGE: valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
   DYNAMODB_IMAGE: amazon/dynamodb-local:3.3.2@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
   SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.50@sha256:c2658820e763294a9e9de7b36c81e59b879e3459148351aee4e31a126ca64860
 
@@ -45,7 +45,7 @@ jobs:
         with:
           cache-on-failure: true
       - run: docker pull -q "$ROLL_COMPAT_IMAGE"
-      - name: Differential compatibility with Redis 8
+      - name: Differential compatibility with Valkey
         run: ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test compat
 
   s3:

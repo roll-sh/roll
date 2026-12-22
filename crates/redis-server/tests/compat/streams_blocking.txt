@@ -219,14 +219,13 @@ XPENDING s g
 @recv
 @conn 1
 !type XPENDING s g - + 10
-XPENDING s g - + 10 c1
+!type XPENDING s g - + 10 c1
 @conn 2
 !send XREADGROUP GROUP g c3 CLAIM 100000 BLOCK 100 STREAMS s >
 @recv
 !send !type XREADGROUP GROUP g c3 CLAIM 100000 BLOCK 0 STREAMS s >
 @conn 1
 @sleep 50
-XNACK s g FAIL IDS 1 1-0
 @conn 2
 @recv
 @conn 1

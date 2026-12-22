@@ -12,6 +12,15 @@ pub struct Multi {
     pub queued: Vec<Vec<Bytes>>,
     /// A command failed to queue (unknown, bad arity, OOM…): EXEC aborts.
     pub error: bool,
+    /// The database the next queued command will run in (after the SELECTs queued so far).
+    pub db: usize,
+}
+
+impl Multi {
+    /// The queued arguments' bytes and the pointers to them (`argv_len_sums`).
+    pub fn argument_memory(&self) -> usize {
+        self.queued.iter().flatten().map(|a| a.len() + 8).sum()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -60,10 +69,6 @@ pub struct ConnStats {
     pub rbp_reset_ms: AtomicI64,
     /// Commands processed (CLIENT LIST `tot-cmds`).
     pub cmds: AtomicU64,
-    pub read_events: AtomicU64,
-    /// Commands parsed per read event, summed, and the number of read events with commands.
-    pub pipeline_sum: AtomicU64,
-    pub pipeline_cnt: AtomicU64,
     /// Unix seconds of the last command or read.
     pub last_interaction: AtomicI64,
     /// Unix ms of the last command (INFO `active_clients`).
@@ -93,6 +98,12 @@ pub struct Client {
     pub ssubs: HashSet<Bytes>,
     pub no_touch: bool,
     pub no_evict: bool,
+    /// CLIENT CAPA REDIRECT: the client follows `-REDIRECT`.
+    pub capa_redirect: bool,
+    /// CLIENT IMPORT-SOURCE: in import mode, this client sees expired keys.
+    pub import_source: bool,
+    /// The client sent MULTI or WATCH before (CLIENT LIST shows `multi=0` from then on).
+    pub used_multi: bool,
     /// `READONLY` (cluster replicas).
     pub readonly: bool,
     pub reply_mode: ReplyMode,
@@ -123,8 +134,6 @@ pub struct Client {
     /// (`u64::MAX`: no limit). Commands with unbounded replies (KEYS, *RANDMEMBER with a
     /// negative count) stop producing once past it, like Redis stops on `CLIENT_CLOSE_ASAP`.
     pub reply_budget: u64,
-    /// `HIMPORT PREPARE` fieldsets.
-    pub himport: Option<Box<crate::types::template::Fieldsets>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -134,6 +143,12 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
+    /// The database this client's next command runs in, for ACL checks: a queued one's after
+    /// the SELECTs before it.
+    pub fn databases(&self, count: usize) -> crate::acl::Databases {
+        crate::acl::Databases { current: self.multi.as_ref().map_or(self.db, |m| m.db), count }
+    }
+
     pub fn new(id: u64) -> Self {
         Self {
             id,
@@ -151,6 +166,9 @@ impl Client {
             ssubs: HashSet::new(),
             no_touch: false,
             no_evict: false,
+            capa_redirect: false,
+            import_source: false,
+            used_multi: false,
             readonly: false,
             reply_mode: ReplyMode::On,
             monitor: false,
@@ -166,7 +184,6 @@ impl Client {
             defer_pushes: false,
             executing: None,
             reply_budget: u64::MAX,
-            himport: None,
         }
     }
 

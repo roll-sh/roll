@@ -1,10 +1,10 @@
 //! rolld with the edge on (`ROLL_EDGE=1`, dev-mode certificates): HTTPS routed by Host to the
 //! API, tasks, code's git routes and the dashboard; connection details naming the public
-//! hostnames; a RabbitMQ stream client over TLS told the name it connected with; redis-cli over
+//! hostnames; a RabbitMQ stream client over TLS told the name it connected with; valkey-cli over
 //! TLS with the database named by SNI; and a stop that fails `/healthz` at once while the
 //! listeners keep serving. The domain is under `localhost`, so every edge name resolves here.
 //!
-//! redis-cli runs in Docker (`REDIS_IMAGE`); without Docker that part is skipped.
+//! valkey-cli runs in Docker (`VALKEY_IMAGE`); without Docker that part is skipped.
 
 mod common;
 
@@ -19,8 +19,8 @@ use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 /// The operator token: the edge listens for the internet, so rolld wants one.
 const TOKEN: &str = "edge-test-operator-token-0123456789";
-/// redis-cli's image, pinned by digest (the multi-arch index), so a rebuilt upstream tag can't change it.
-const REDIS_IMAGE: &str = "redis:8.10.3-alpine@sha256:71885d8cc6e42f2bc0aa2eb853bfc4be200b5108a46ac50e117ae1df0531fb80";
+/// valkey-cli's image, pinned by digest (the multi-arch index), so a rebuilt upstream tag can't change it.
+const VALKEY_IMAGE: &str = "valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c";
 
 struct Rolld(Child);
 
@@ -150,7 +150,7 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
         let _ = producer.close().await;
     }
 
-    // redis-cli over TLS: the server name picks the database.
+    // valkey-cli over TLS: the server name picks the database.
     let docker = Command::new("docker").arg("info").output().is_ok_and(|o| o.status.success());
     if docker {
         let db: Value = http.post(format!("{api}/v1/redis/databases")).bearer_auth(TOKEN).json(&json!({ "name": "cache" })).send().await.unwrap().json().await.unwrap();
@@ -158,19 +158,19 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
         let sni = format!("{id}.redis.r1.roll.localhost");
         let cli = |args: &[&str]| {
             let port = edge_redis.to_string();
-            let mut a = vec!["run", "--rm", "--network", "host", REDIS_IMAGE, "redis-cli", "--tls", "--insecure", "--sni", &sni, "-h", "127.0.0.1", "-p", &port, "--no-auth-warning", "-a", password];
+            let mut a = vec!["run", "--rm", "--network", "host", VALKEY_IMAGE, "valkey-cli", "--tls", "--insecure", "--sni", &sni, "-h", "127.0.0.1", "-p", &port, "--no-auth-warning", "-a", password];
             a.extend_from_slice(args);
             let out = Command::new("docker").args(&a).output().unwrap();
-            // Only redis-cli's answer: Docker writes its own progress to stderr.
-            assert!(out.status.success(), "redis-cli: {}", String::from_utf8_lossy(&out.stderr));
+            // Only valkey-cli's answer: Docker writes its own progress to stderr.
+            assert!(out.status.success(), "valkey-cli: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         // Pulled first, so the first command isn't timed against the download.
-        assert!(Command::new("docker").args(["pull", "-q", REDIS_IMAGE]).output().unwrap().status.success());
+        assert!(Command::new("docker").args(["pull", "-q", VALKEY_IMAGE]).output().unwrap().status.success());
         assert_eq!(cli(&["SET", "k", "through the edge"]), "OK");
         assert_eq!(cli(&["GET", "k"]), "through the edge");
     } else {
-        eprintln!("redis-cli part skipped: no Docker");
+        eprintln!("valkey-cli part skipped: no Docker");
     }
 
     // SIGTERM: /healthz fails at once; the listeners keep serving for the drain delay; then it exits.

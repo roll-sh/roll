@@ -1,6 +1,7 @@
 //! CLIENT: connection introspection and control (LIST, INFO, KILL, PAUSE, UNBLOCK…) and
-//! client-side caching (TRACKING, CACHING, GETREDIR, TRACKINGINFO), as in Redis' networking.c.
+//! client-side caching (TRACKING, CACHING, GETREDIR, TRACKINGINFO), as in Valkey's networking.c.
 
+use super::client_filter::ClientFilter;
 use super::*;
 use crate::client::ReplyMode;
 use crate::clients::View;
@@ -14,33 +15,27 @@ use std::sync::atomic::Ordering;
 const TRIM_IDLE_SECS: i64 = 2;
 
 pub static CLIENT: &[Command] = &[
-    cmd!("id", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, id, Connection),
-    cmd!("getname", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, getname, Connection),
-    cmd!("setname", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, setname, Connection),
-    cmd!("setinfo", 4, NOSCRIPT | LOADING | STALE, 0, 0, 0, setinfo, Connection),
+    cmd!("id", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, id, Connection),
+    cmd!("getname", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, getname, Connection),
+    cmd!("setname", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, setname, Connection),
+    cmd!("setinfo", 4, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, setinfo, Connection),
     cmd!("info", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, info, Connection),
     cmd!("list", -2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, list, Connection),
     cmd!("kill", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, kill, Connection),
     cmd!("pause", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, pause, Connection),
     cmd!("unpause", 2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, unpause, Connection),
     cmd!("unblock", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, unblock, Connection),
-    cmd!("reply", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, reply, Connection),
-    cmd!("no-evict", 3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, no_evict, Connection),
-    cmd!("no-touch", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, no_touch, Connection),
+    cmd!("reply", 3, NOSCRIPT | LOADING | STALE | NO_MULTI | ALLOW_BUSY, 0, 0, 0, reply, Connection),
+    cmd!("no-evict", 3, ADMIN | NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, no_evict, Connection),
+    cmd!("no-touch", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, no_touch, Connection),
     cmd!("tracking", -3, NOSCRIPT | LOADING | STALE, 0, 0, 0, tracking, Connection),
     cmd!("trackinginfo", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, trackinginfo, Connection),
-    cmd!("caching", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, caching, Connection),
-    cmd!("getredir", 2, NOSCRIPT | LOADING | STALE, 0, 0, 0, getredir, Connection),
+    cmd!("caching", 3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, caching, Connection),
+    cmd!("capa", -3, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, capa, Connection),
+    cmd!("import-source", 3, NOSCRIPT | LOADING | STALE, 0, 0, 0, import_source, Connection),
+    cmd!("getredir", 2, NOSCRIPT | LOADING | STALE | ALLOW_BUSY, 0, 0, 0, getredir, Connection),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, client_help, Connection),
 ];
-
-/// `addReplySubcommandSyntaxError`.
-fn subcommand_syntax(args: &[Bytes]) -> Error {
-    Error::msg(format!(
-        "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
-        String::from_utf8_lossy(&args[1]).chars().take(128).collect::<String>()
-    ))
-}
 
 fn id(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Ok(Reply::Int(cx.client.id as i64))
@@ -97,7 +92,7 @@ fn line_for_current(cx: &Cx, args: &[Bytes]) -> String {
 }
 
 /// `getClientType`: 0 normal, 1 replica, 2 pubsub, 3 master.
-fn client_type(view: &View, stats: Option<&crate::client::ConnStats>) -> u8 {
+pub fn client_type(view: &View, stats: Option<&crate::client::ConnStats>) -> u8 {
     if !view.monitor && stats.is_some_and(|s| s.replica.load(Ordering::Relaxed)) {
         1
     } else if view.subscriptions() > 0 {
@@ -105,18 +100,6 @@ fn client_type(view: &View, stats: Option<&crate::client::ConnStats>) -> u8 {
     } else {
         0
     }
-}
-
-/// `getClientTypeByName`.
-fn type_by_name(name: &[u8]) -> Result<u8, Error> {
-    let t = String::from_utf8_lossy(name).to_ascii_lowercase();
-    Ok(match t.as_str() {
-        "normal" => 0,
-        "slave" | "replica" => 1,
-        "pubsub" => 2,
-        "master" => 3,
-        _ => return Err(Error::msg(format!("ERR Unknown client type '{}'", redis_proto::escape(name)))),
-    })
 }
 
 /// What the engine knows about a client beyond its [`View`].
@@ -139,7 +122,7 @@ impl<'a> Derived<'a> {
     }
 }
 
-/// A client's memory as Redis accounts it (`getClientMemoryUsage`).
+/// A client's memory as Valkey accounts it (`getClientMemoryUsage`).
 pub struct Mem {
     pub qbuf: u64,
     pub qbuf_free: u64,
@@ -147,22 +130,22 @@ pub struct Mem {
     pub total: u64,
 }
 
-/// `getClientMemoryUsage`: the query buffer (Redis' shared 16KB one while a command runs from
+/// `getClientMemoryUsage`: the query buffer (Valkey's shared 16KB one while a command runs from
 /// it), the client struct, the static reply buffer, argv, MULTI state, watched keys, pub/sub
 /// and tracking prefix dictionaries, and the reply list.
 pub fn mem(v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, current: Option<&[Bytes]>) -> Mem {
-    const CLIENT_STRUCT: u64 = 1280;
+    const CLIENT_STRUCT: u64 = 640;
     let load = |f: fn(&crate::client::ConnStats) -> u64| stats.map_or(0, f);
     let unparsed = load(|s| s.qbuf.load(Ordering::Relaxed));
     let parsed = load(|s| s.pending_input.load(Ordering::Relaxed));
-    // The command being run is still in the query buffer, parsed into argv (a connection counts
-    // it among its parsed input already).
+    // The command being run, parsed into argv (a connection counts it among its parsed input).
     let (cur_qbuf, argv_mem, argc) = current.map_or((0, 0, 0), |a| {
         (redis_proto::command_len(a) as u64, a.iter().map(|x| x.len() as u64).sum::<u64>(), a.len() as u64)
     });
     // The arguments of a command still being read have left the query buffer for argv.
     let argv_mem = argv_mem + load(|s| s.partial_argv.load(Ordering::Relaxed));
-    let qbuf = unparsed + if parsed > 0 { parsed } else { cur_qbuf };
+    // A command that used the buffer up has left it empty; one with more behind it hasn't yet.
+    let qbuf = if unparsed == 0 && parsed <= cur_qbuf { 0 } else { unparsed + parsed.max(cur_qbuf) };
     // The query buffer while there's input or the client keeps its own (see `qbuf_owned`).
     let owned = load(|s| u64::from(s.qbuf_owned.load(Ordering::Relaxed))) == 1;
     let (qbuf_free, qbuf_alloc) = if qbuf == 0 && !owned {
@@ -173,8 +156,10 @@ pub fn mem(v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, curr
         crate::client::sds_room(qbuf, if owned { cap } else { cap.max(16 * 1024) })
     };
     let multi = if v.multi >= 0 {
+        // `multiStateMemOverhead`: the arguments and room for the queued commands.
+        const MULTI_CMD: u64 = 40;
         let count = v.multi as u64;
-        v.multi_mem as u64 + count * 136 + count.next_power_of_two() * 8 * u64::from(count > 0)
+        v.multi_mem as u64 + if count == 0 { 0 } else { count.next_power_of_two().max(2) * MULTI_CMD }
     } else {
         0
     };
@@ -189,7 +174,6 @@ pub fn mem(v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, curr
         + 8 * argc
         + multi
         + d.watch as u64 * 80
-        + v.himport_mem as u64
         + pubsub
         + prefixes
         + omem;
@@ -201,9 +185,8 @@ pub fn line(eng: &Engine, id: u64, v: &View, stats: Option<&crate::client::ConnS
     line_with(id, v, &Derived::of(eng, id), stats, current, now)
 }
 
-/// The CLIENT LIST / CLIENT INFO line (`catClientInfoString`). `current` carries the
-/// arguments of the command being run when this is the calling client.
-pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, current: Option<&[Bytes]>, now: i64) -> String {
+/// The `flags=` letters of a client.
+pub fn flags(v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>) -> String {
     let track = d.track;
     let blocked = d.blocked || stats.is_some_and(|s| s.postponed.load(Ordering::Relaxed));
     let mut flags = String::new();
@@ -215,7 +198,7 @@ pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::C
     if v.subscriptions() > 0 {
         flags.push('P');
     }
-    if v.multi >= 0 {
+    if v.in_multi {
         flags.push('x');
     }
     if blocked {
@@ -245,9 +228,20 @@ pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::C
     if v.no_touch {
         flags.push('T');
     }
+    if v.import_source {
+        flags.push('I');
+    }
     if flags.is_empty() {
         flags.push('N');
     }
+    flags
+}
+
+/// The CLIENT LIST / CLIENT INFO line (`catClientInfoString`). `current` carries the
+/// arguments of the command being run when this is the calling client.
+pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, current: Option<&[Bytes]>, now: i64) -> String {
+    let flags = flags(v, d, stats);
+    let capa = if v.capa_redirect { "r" } else { "" };
     let load = |f: fn(&crate::client::ConnStats) -> u64| stats.map_or(0, f);
     let Mem { qbuf, qbuf_free, argv_mem, total: tot_mem } = mem(v, d, stats, current);
     let omem = load(|s| s.obuf.load(Ordering::Relaxed));
@@ -262,9 +256,9 @@ pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::C
     };
     let fd = stats.map_or(-1, |s| s.fd.load(Ordering::Relaxed));
     let watch = d.watch;
-    let redir = track.map_or(-1, |t| t.redirect as i64);
+    let redir = d.track.map_or(-1, |t| t.redirect as i64);
     format!(
-        "id={id} addr={} laddr={} fd={fd} name={} age={} idle={idle} flags={flags} db={} sub={} psub={} ssub={} multi={} watch={watch} qbuf={qbuf} qbuf-free={qbuf_free} argv-mem={argv_mem} multi-mem={} rbs={rbs} rbp={rbp} obl={obl} oll={oll} omem={omem} omem-shared=0 omem-unshared={omem} tot-mem={tot_mem} events=r cmd={} user={} redir={redir} resp={} lib-name={} lib-ver={} io-thread=0 tot-net-in={} tot-net-out={} tot-cmds={} read-events={} avg-pipeline-len-sum={} avg-pipeline-len-cnt={}",
+        "id={id} addr={} laddr={} fd={fd} name={} age={} idle={idle} flags={flags} capa={capa} db={} sub={} psub={} ssub={} multi={} watch={watch} qbuf={qbuf} qbuf-free={qbuf_free} argv-mem={argv_mem} multi-mem={} rbs={rbs} rbp={rbp} obl={obl} oll={oll} omem={omem} tot-mem={tot_mem} events=r cmd={} user={} redir={redir} resp={} lib-name={} lib-ver={} tot-net-in={} tot-net-out={} tot-cmds={}",
         v.addr,
         v.laddr,
         v.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
@@ -283,162 +277,84 @@ pub fn line_with(id: u64, v: &View, d: &Derived, stats: Option<&crate::client::C
         load(|s| s.net_in.load(Ordering::Relaxed)),
         load(|s| s.net_out.load(Ordering::Relaxed)),
         load(|s| s.cmds.load(Ordering::Relaxed)),
-        load(|s| s.read_events.load(Ordering::Relaxed)),
-        load(|s| s.pipeline_sum.load(Ordering::Relaxed)),
-        load(|s| s.pipeline_cnt.load(Ordering::Relaxed)),
     )
 }
 
-fn list(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let mut ty = None;
-    let mut ids: Option<Vec<u64>> = None;
-    if args.len() == 4 && eq(&args[2], "type") {
-        ty = Some(type_by_name(&args[3])?);
-    } else if args.len() > 3 && eq(&args[2], "id") {
-        let mut v = Vec::new();
-        for a in &args[3..] {
-            v.push(crate::util::parse_i64(a).ok_or(Error::new("ERR Invalid client ID"))? as u64);
+/// The clients a filter matches, in id order (the caller's own as it is now).
+fn matching(cx: &Cx, filter: &ClientFilter) -> Vec<u64> {
+    let me = cx.client.id;
+    let mut ids: Vec<u64> = cx.eng.clients.ids.iter().copied().collect();
+    if !ids.contains(&me) {
+        ids.push(me);
+        ids.sort_unstable();
+    }
+    ids.retain(|&id| {
+        let d = Derived::of(cx.eng, id);
+        if id == me {
+            return filter.matches(id, &View::of(cx.client), &d, cx.client.conn.as_deref(), true, cx.now);
         }
-        ids = Some(v);
-    } else if args.len() != 2 {
+        let e = &cx.eng.clients.by_id[&id];
+        filter.matches(id, &e.view, &d, Some(&e.stats), false, cx.now)
+    });
+    ids
+}
+
+fn list(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    if args.len() == 3 {
         return Err(SYNTAX);
     }
-    let me = cx.client.id;
+    let filter = ClientFilter::parse(cx, &args[2..], false)?;
     let mut out = String::new();
-    let mut push = |cx: &Cx, id: u64| {
-        if id == me {
+    for id in matching(cx, &filter) {
+        if id == cx.client.id {
             out.push_str(&line_for_current(cx, args));
-        } else if let Some(e) = cx.eng.clients.by_id.get(&id) {
-            out.push_str(&line(cx.eng, id, &e.view, Some(&e.stats), None, cx.now));
         } else {
-            return;
+            let e = &cx.eng.clients.by_id[&id];
+            out.push_str(&line(cx.eng, id, &e.view, Some(&e.stats), None, cx.now));
         }
         out.push('\n');
-    };
-    match ids {
-        Some(ids) => {
-            for id in ids {
-                if id == me || cx.eng.clients.by_id.contains_key(&id) {
-                    push(cx, id);
-                }
-            }
-        }
-        None => {
-            let mut all: Vec<u64> = cx.eng.clients.ids.iter().copied().collect();
-            if !all.contains(&me) {
-                all.push(me);
-                all.sort_unstable();
-            }
-            for id in all {
-                let t = if id == me {
-                    client_type(&View::of(cx.client), cx.client.conn.as_deref())
-                } else {
-                    let e = &cx.eng.clients.by_id[&id];
-                    client_type(&e.view, Some(&e.stats))
-                };
-                if ty.is_none_or(|ty| ty == t) {
-                    push(cx, id);
-                }
-            }
-        }
     }
     Ok(Reply::Verbatim("txt", Bytes::from(out)))
 }
 
 fn kill(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let (mut addr, mut laddr, mut user, mut ty, mut id, mut max_age) = (None, None, None, None, 0u64, 0i64);
-    let mut skipme = true;
-    if args.len() == 3 {
-        addr = Some(args[2].clone());
-        skipme = false;
-    } else {
-        let mut i = 2;
-        while i < args.len() {
-            let more = i + 1 < args.len();
-            let o = &args[i];
-            if !more {
-                return Err(SYNTAX);
-            }
-            let v = &args[i + 1];
-            if eq(o, "id") {
-                id = match crate::util::parse_i64(v) {
-                    Some(n) if n >= 1 => n as u64,
-                    _ => return Err(Error::new("ERR client-id should be greater than 0")),
-                };
-            } else if eq(o, "maxage") {
-                let n = crate::util::parse_i64(v).ok_or(Error::new("ERR maxage is not an integer or out of range"))?;
-                if n <= 0 {
-                    return Err(Error::new("ERR maxage should be greater than 0"));
-                }
-                max_age = n;
-            } else if eq(o, "type") {
-                ty = Some(type_by_name(v)?);
-            } else if eq(o, "addr") {
-                addr = Some(v.clone());
-            } else if eq(o, "laddr") {
-                laddr = Some(v.clone());
-            } else if eq(o, "user") {
-                let u = cx.eng.acl.read().user(v).cloned();
-                user = Some(u.ok_or_else(|| Error::msg(format!("ERR No such user '{}'", redis_proto::escape(v))))?);
-            } else if eq(o, "skipme") {
-                skipme = if eq(v, "yes") {
-                    true
-                } else if eq(v, "no") {
-                    false
-                } else {
-                    return Err(SYNTAX);
-                };
-            } else {
-                return Err(SYNTAX);
-            }
-            i += 2;
-        }
-    }
-    let me = cx.client.id;
-    let now = cx.now;
-    let mut killed = 0;
-    let mut targets: Vec<(u64, View, u8)> =
-        cx.eng.clients.ids.iter().filter(|&&i| i != me).map(|&i| (i, &cx.eng.clients.by_id[&i])).map(|(i, e)| (i, e.view.clone(), client_type(&e.view, Some(&e.stats)))).collect();
-    let mine = View::of(cx.client);
-    let my_type = client_type(&mine, cx.client.conn.as_deref());
-    targets.push((me, mine, my_type));
-    targets.sort_by_key(|(i, _, _)| *i);
-    for (cid, v, vtype) in targets {
-        if addr.as_ref().is_some_and(|a| a[..] != *v.addr.as_bytes())
-            || laddr.as_ref().is_some_and(|a| a[..] != *v.laddr.as_bytes())
-            || ty.is_some_and(|t| t != vtype)
-            || (id != 0 && cid != id)
-            || user.as_ref().is_some_and(|u| !Arc::ptr_eq(u, &v.user))
-            || (cid == me && skipme)
-            || (max_age != 0 && now / 1000 - v.created_ms / 1000 < max_age)
-        {
-            continue;
-        }
-        if cid == me {
+    let filter = if args.len() == 3 { ClientFilter::addr(&args[2]) } else { ClientFilter::parse(cx, &args[2..], true)? };
+    let killed = matching(cx, &filter);
+    for id in &killed {
+        if *id == cx.client.id {
             // Closed after this reply.
             if let Some(s) = &cx.client.conn {
                 s.killed.store(true, Ordering::Relaxed);
             }
-        } else if let Some(e) = cx.eng.clients.by_id.get(&cid) {
+        } else {
+            let e = &cx.eng.clients.by_id[id];
             e.stats.killed.store(true, Ordering::Relaxed);
             if let Some(sink) = &e.sink {
                 sink.kill();
             }
-        } else {
-            continue;
         }
-        killed += 1;
     }
     if args.len() == 3 {
-        return if killed == 0 { Err(Error::new("ERR No such client")) } else { Ok(Reply::Ok) };
+        return if killed.is_empty() { Err(Error::new("ERR No such client")) } else { Ok(Reply::Ok) };
     }
-    Ok(Reply::Int(killed))
+    Ok(Reply::Int(killed.len() as i64))
+}
+
+fn capa(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    // Unknown capabilities are ignored, so clients can claim ones a server doesn't know.
+    cx.client.capa_redirect |= args[2..].iter().any(|a| eq(a, "redirect"));
+    Ok(Reply::Ok)
+}
+
+fn import_source(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    if !cx.cfg().import_mode && !eq(&args[2], "off") {
+        return Err(Error::new("ERR Server is not in import mode"));
+    }
+    cx.client.import_source = on_off(&args[2])?;
+    Ok(Reply::Ok)
 }
 
 fn unblock(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    if args.len() > 4 {
-        return Err(subcommand_syntax(args));
-    }
     let mut error = false;
     if args.len() == 4 {
         if eq(&args[3], "timeout") {
@@ -462,9 +378,6 @@ fn unblock(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 fn pause(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    if args.len() > 4 {
-        return Err(subcommand_syntax(args));
-    }
     let mut all = true;
     if args.len() == 4 {
         if eq(&args[3], "write") {
@@ -661,6 +574,10 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "CACHING (YES|NO)",
         "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+        "CAPA <option> [options...]",
+        "    The client claims its some capability options. Options are:",
+        "    * REDIRECT",
+        "      The client can handle redirection (standalone failover and keyless commands on replicas).",
         "GETREDIR",
         "    Return the client ID we are redirecting to when tracking is enabled.",
         "GETNAME",
@@ -674,23 +591,67 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "KILL <option> <value> [<option> <value> [...]]",
         "    Kill connections. Options are:",
         "    * ADDR (<ip:port>|<unixsocket>:0)",
-        "      Kill connections made from the specified address",
+        "      Kill connections made from the specified address.",
         "    * LADDR (<ip:port>|<unixsocket>:0)",
-        "      Kill connections made to specified local address",
-        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "      Kill connections made to the specified local address.",
+        "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
         "      Kill connections by type.",
         "    * USER <username>",
         "      Kill connections authenticated by <username>.",
         "    * SKIPME (YES|NO)",
         "      Skip killing current connection (default: yes).",
-        "    * ID <client-id>",
-        "      Kill connections by client id.",
+        "    * ID <client-id> [<client-id>...]",
+        "      Kill connections by client IDs.",
         "    * MAXAGE <maxage>",
         "      Kill connections older than the specified age.",
+        "    * FLAGS <flags>",
+        "      Kill connections that include the specified flags.",
+        "    * NAME <client-name>",
+        "      Kill connections with the specified name.",
+        "    * IDLE <idle>",
+        "      Kill connections with idle time greater than or equal to <idle> seconds.",
+        "    * LIB-NAME <library-name>",
+        "      Kill connections with the specified library name.",
+        "    * LIB-VER <library-version>",
+        "      Kill connections with the specified library version.",
+        "    * DB <db-id>",
+        "      Kill connections currently operating on the specified database ID.",
+        "    * CAPA <capa>",
+        "      Kill connections currently with the specified capa.",
+        "    * IP <ip>",
+        "      Kill connections made from the specified ip.",
         "LIST [options ...]",
         "    Return information about client connections. Options:",
-        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
         "      Return clients of specified type.",
+        "    * USER <username>",
+        "      Return clients authenticated by <username>.",
+        "    * ADDR <ip:port>",
+        "      Return clients connected from the specified address.",
+        "    * LADDR <ip:port>",
+        "      Return clients connected to the specified local address.",
+        "    * ID <client-id> [<client-id>...]",
+        "      Return clients with the specified IDs.",
+        "    * SKIPME (YES|NO)",
+        "      Exclude the current client from the list (default: no).",
+        "    * MAXAGE <maxage>",
+        "      List connections older than the specified age.",
+        "    * FLAGS <flags>",
+        "      Return clients with the specified flags.",
+        "    * NAME <client-name>",
+        "      Return clients with the specified name.",
+        "    * IDLE <idle>",
+        "      Return clients with idle time greater than or equal to <idle> seconds.",
+        "    * LIB-NAME <lib-name>",
+        "      Return clients with the specified lib name.",
+        "    * LIB-VER <lib-version>",
+        "      Return clients with the specified lib version.",
+        "    * DB <db-id>",
+        "      Return clients currently operating on the specified database ID.",
+        "    * CAPA <capa>",
+        "      Return connections currently with the specified capa.",
+        "    * IP <ip>",
+        "      Return connections made from the specified ip.",
         "UNPAUSE",
         "    Stop the current client pause, resuming traffic.",
         "PAUSE <timeout> [WRITE|ALL]",
@@ -714,13 +675,17 @@ fn client_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
         "    Protect current client connection from eviction.",
         "NO-TOUCH (ON|OFF)",
         "    Will not touch LRU/LFU stats when this mode is on.",
+        "IMPORT-SOURCE (ON|OFF)",
+        "    Mark this connection as an import source if import-mode is enabled.",
+        "    Sync tools can set their connections into 'import-source' state to visit",
+        "    expired keys.",
         "HELP",
         "    Print this help.",
     ]))
 }
 
 impl Engine {
-    /// Memory of every registered connection that isn't closing, by Redis' accounting:
+    /// Memory of every registered connection that isn't closing, by Valkey's accounting:
     /// (id, memory, evictable). Replicas aren't evictable, nor `CLIENT NO-EVICT` clients, whose
     /// memory counts as the cron last measured it (`cron`: measure now). Only normal and pub/sub
     /// clients count toward `maxmemory-clients`.

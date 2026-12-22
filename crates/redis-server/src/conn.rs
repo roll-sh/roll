@@ -341,14 +341,8 @@ impl Conn {
                         }
                     }
                 }
-                let parsed = self.pending.len().saturating_sub(queued) as u64;
-                if parsed > 0 {
-                    self.stats.pipeline_sum.fetch_add(parsed, Ordering::Relaxed);
-                    self.stats.pipeline_cnt.fetch_add(1, Ordering::Relaxed);
-                    if let Some(db) = self.db() {
-                        db.io.events.fetch_add(1, Ordering::Relaxed);
-                        db.io.pipeline_sum.fetch_add(parsed, Ordering::Relaxed);
-                    }
+                if self.pending.len() > queued && let Some(db) = self.db() {
+                    db.io.events.fetch_add(1, Ordering::Relaxed);
                 }
                 self.publish_qbuf(inbuf, false);
                 if !self.pending.is_empty() {
@@ -426,7 +420,6 @@ impl Conn {
                             self.stats.trimmed.store(false, Ordering::Relaxed);
                         }
                         self.stats.net_in.fetch_add(n as u64, Ordering::Relaxed);
-                        self.stats.read_events.fetch_add(1, Ordering::Relaxed);
                         self.stats.last_interaction.store(redis_engine::util::now_ms() / 1000, Ordering::Relaxed);
                         if let Some(db) = &db {
                             db.io.reads.fetch_add(1, Ordering::Relaxed);
@@ -1145,7 +1138,7 @@ impl Conn {
             });
         }
         let db = self.db()?.clone();
-        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args) {
+        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args, db.engine(0).cfg.databases) {
             return Some(r);
         }
         if eq(name, "monitor") {
@@ -1485,14 +1478,14 @@ impl Conn {
         if args.len() != 4 {
             return Reply::error("ERR wrong number of arguments for 'waitaof' command");
         }
-        // numlocal 0 or 1, numreplicas not negative, each checked in turn.
+        // numlocal 0 or 1, numreplicas an int from 0, each checked in turn.
         let Some(local) = parse_int(&args[1]) else { return Reply::error("ERR value is not an integer or out of range") };
         if !(0..=1).contains(&local) {
             return Reply::error("ERR value is out of range, value must between 0 and 1");
         }
         let Some(replicas) = parse_int(&args[2]) else { return Reply::error("ERR value is not an integer or out of range") };
-        if replicas < 0 {
-            return Reply::error("ERR value is out of range, must be positive");
+        if !(0..=i32::MAX as i64).contains(&replicas) {
+            return Reply::error("ERR value is out of range, value must between 0 and 2147483647");
         }
         let timeout = match parse_timeout(&args[3]) {
             Ok(t) => t,

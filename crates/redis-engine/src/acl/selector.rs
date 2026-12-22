@@ -1,14 +1,16 @@
 //! Selectors: a set of command, key and channel permissions. Every user has a root selector and
 //! any number of additional `(...)` selectors; a command is allowed if any selector allows it.
-//! This follows Redis' `aclSelector` closely, including how rules are remembered for display
+//! This follows Valkey's `aclSelector` closely, including how rules are remembered for display
 //! (`command_rules`: the ordered `+cmd`/`-@cat` rules applied after the last `+@all`/`-@all`).
 
 use super::index::{self, BITS, Channels, FUTURE_BIT, Meta, PERM_R, PERM_W, index};
 use crate::commands::{self, Command};
 use crate::util::glob_match;
+use redis_proto::Reply;
 use bytes::Bytes;
+use std::collections::BTreeSet;
 
-/// Why a rule was rejected (Redis' errno values in `ACLSetUser`).
+/// Why a rule was rejected (Valkey's errno values in `ACLSetUser`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleError {
     /// EINVAL
@@ -25,6 +27,10 @@ pub enum RuleError {
     BadHash,
     /// ECHILD
     FirstArgOfSub,
+    /// ERANGE
+    DatabaseRange,
+    /// ESRCH
+    NoSuchRole,
 }
 
 impl RuleError {
@@ -41,14 +47,17 @@ impl RuleError {
             RuleError::NoSuchPassword => "The password you are trying to remove from the user does not exist",
             RuleError::BadHash => "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters",
             RuleError::FirstArgOfSub => "Allowing first-arg of a subcommand is not supported",
+            RuleError::DatabaseRange => "The provided database ID is out of range",
+            RuleError::NoSuchRole => "The specified ACL role does not exist",
         }
     }
 }
 
-/// What denied a command. Ordered like Redis' `ACL_DENIED_*` codes (the most specific error
+/// What denied a command. Ordered like Valkey's `ACL_DENIED_*` codes (the most specific error
 /// across selectors is reported).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
+    Database = 0,
     Command = 1,
     Key = 2,
     Channel = 4,
@@ -72,6 +81,8 @@ pub struct Selector {
     firstargs: Vec<(u16, Vec<Vec<u8>>)>,
     pub keys: Vec<KeyPattern>,
     pub channels: Vec<Vec<u8>>,
+    /// Allowed databases, or all of them.
+    dbs: Option<BTreeSet<i64>>,
     /// `+get`, `-@string`… in the order given (lowercase, without the leading `+@all`/`-@all`).
     rules: Vec<Vec<u8>>,
 }
@@ -93,13 +104,14 @@ impl Selector {
             firstargs: Vec::new(),
             keys: Vec::new(),
             channels: Vec::new(),
+            dbs: None,
             rules: Vec::new(),
         }
     }
 
-    /// Allows every command, key and channel (fast path).
+    /// Allows every command, key, channel and database (fast path).
     pub fn unrestricted(&self) -> bool {
-        self.allcommands && self.allkeys && self.allchannels
+        self.allcommands && self.allkeys && self.allchannels && self.dbs.is_none()
     }
 
     #[inline]
@@ -182,6 +194,12 @@ impl Selector {
         } else if is("resetchannels") {
             self.allchannels = false;
             self.channels.clear();
+        } else if is("alldbs") {
+            self.dbs = None;
+        } else if is("resetdbs") {
+            self.dbs = Some(BTreeSet::new());
+        } else if op.len() >= 3 && op[..3].eq_ignore_ascii_case(b"db=") {
+            self.dbs = Some(database_list(&op[3..])?);
         } else if is("allcommands") || is("+@all") {
             self.all_commands(true);
         } else if is("nocommands") || is("-@all") {
@@ -332,7 +350,26 @@ impl Selector {
         out
     }
 
-    /// `ACLDescribeSelector`: keys, channels and commands as `ACL LIST` shows them.
+    /// Databases as `ACL GETUSER` shows them.
+    pub fn describe_dbs(&self) -> String {
+        match &self.dbs {
+            None => "alldbs".into(),
+            Some(d) if d.is_empty() => String::new(),
+            Some(d) => format!("db={}", d.iter().map(i64::to_string).collect::<Vec<_>>().join(",")),
+        }
+    }
+
+    /// `aclAddReplySelectorDescription`.
+    pub fn reply(&self) -> Vec<(Reply, Reply)> {
+        vec![
+            (Reply::bulk("commands"), Reply::Bulk(self.describe_commands().into())),
+            (Reply::bulk("keys"), Reply::Bulk(self.describe_keys().into())),
+            (Reply::bulk("channels"), Reply::Bulk(self.describe_channels().into())),
+            (Reply::bulk("databases"), Reply::bulk_str(self.describe_dbs())),
+        ]
+    }
+
+    /// `ACLDescribeSelector`: keys, channels, databases and commands as `ACL LIST` shows them.
     pub fn describe(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if self.allkeys {
@@ -353,13 +390,45 @@ impl Selector {
                 out.push(b' ');
             }
         }
+        // All databases is the default, left out as in Valkey.
+        if let Some(d) = &self.dbs {
+            out.extend_from_slice(if d.is_empty() { b"resetdbs".to_vec() } else { self.describe_dbs().into_bytes() }.as_slice());
+            out.push(b' ');
+        }
         out.extend_from_slice(&self.describe_commands());
         out
     }
 
+    fn can_access_db(&self, db: i64, dbs: Databases) -> bool {
+        self.dbs.as_ref().is_none_or(|d| (0..dbs.count as i64).contains(&db) && d.contains(&db))
+    }
+
+    /// The database part of `ACLSelectorCheckCmd`: the databases a command names, and the
+    /// current one if it reads or writes keys there.
+    fn check_dbs(&self, m: &Meta, args: &[Bytes], dbs: Databases) -> Result<(), (Reason, usize)> {
+        if self.dbs.is_none() {
+            return Ok(());
+        }
+        let current = if let Some(named) = named_databases(&m.full, args, dbs.count) {
+            for (pos, db) in named {
+                if !self.can_access_db(db, dbs) {
+                    return Err((Reason::Database, pos));
+                }
+            }
+            m.has_keys
+        } else if ALL_DATABASES.contains(&m.full.as_str()) {
+            return if (0..dbs.count as i64).all(|db| self.can_access_db(db, dbs)) { Ok(()) } else { Err((Reason::Database, 0)) };
+        } else {
+            // A bare EXEC reads nothing itself: what it runs is checked on its own.
+            (m.cats & (index::C_KEYSPACE | index::C_READ | index::C_WRITE) != 0 || m.has_keys) && !(m.full == "exec" && args.len() == 1)
+        };
+        if current && !self.can_access_db(dbs.current as i64, dbs) { Err((Reason::Database, 0)) } else { Ok(()) }
+    }
+
     /// `ACLSelectorCheckCmd`. On denial returns the reason and the offending argument index (0
     /// for the command itself).
-    pub(crate) fn check(&self, m: &Meta, args: &[Bytes], keys: &mut Keys) -> Result<(), (Reason, usize)> {
+    pub(crate) fn check(&self, m: &Meta, args: &[Bytes], dbs: Databases, keys: &mut Keys) -> Result<(), (Reason, usize)> {
+        self.check_dbs(m, args, dbs)?;
         if !self.allcommands && !m.cmd.has(commands::NO_AUTH) && !self.bit(m.id) {
             let ok = args.len() >= 2
                 && self.firstargs.iter().find(|(i, _)| *i == m.id).is_some_and(|(_, list)| {
@@ -393,6 +462,58 @@ impl Selector {
         }
         Ok(())
     }
+}
+
+/// The database a command runs in, and how many there are.
+#[derive(Clone, Copy, Debug)]
+pub struct Databases {
+    pub current: usize,
+    pub count: usize,
+}
+
+/// Commands that touch every database (`CMD_ALL_DBS`).
+const ALL_DATABASES: &[&str] = &["flushall", "cluster|cancelslotmigrations", "cluster|flushslot", "cluster|migrateslots"];
+
+/// The databases SELECT, SWAPDB, MOVE and COPY name (`get_dbid_args`), with their arguments'
+/// places: none if they aren't valid, `None` for a command that names none.
+fn named_databases(full: &str, args: &[Bytes], count: usize) -> Option<Vec<(usize, i64)>> {
+    let at = |i: usize| args.get(i).and_then(|a| crate::util::parse_i64(a)).filter(|n| (0..count as i64).contains(n)).map(|n| (i, n));
+    let all = |of: &[usize]| of.iter().map(|&i| at(i)).collect::<Option<Vec<_>>>().unwrap_or_default();
+    Some(match full {
+        "select" => all(&[1]),
+        "swapdb" => all(&[1, 2]),
+        "move" => all(&[2]),
+        "copy" => {
+            let mut named = Vec::new();
+            let mut j = 3;
+            while j < args.len() {
+                if args[j].eq_ignore_ascii_case(b"replace") {
+                    j += 1;
+                } else if args[j].eq_ignore_ascii_case(b"db") && let Some(db) = at(j + 1) {
+                    named.push(db);
+                    j += 2;
+                } else {
+                    return Some(Vec::new());
+                }
+            }
+            named
+        }
+        _ => return None,
+    })
+}
+
+/// The ids of a `db=` rule (`ACLSetSelectorDatabasePermissions`).
+fn database_list(list: &[u8]) -> Result<BTreeSet<i64>, RuleError> {
+    list.split(|&c| c == b',')
+        .map(|t| {
+            let t = std::str::from_utf8(t).map_err(|_| RuleError::Syntax)?.trim_start();
+            let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(RuleError::Syntax);
+            }
+            t.parse::<i64>().ok().filter(|n| (0..=i64::from(i32::MAX)).contains(n)).ok_or(RuleError::DatabaseRange)
+        })
+        .collect()
 }
 
 fn meta(cmd: &Command) -> &'static Meta {
@@ -445,18 +566,3 @@ impl Keys {
     }
 }
 
-/// Does a selector list, flattened (as Redis' `getUpcomingChannelList`), allow `channel`?
-pub fn channels_allow(selectors: &[Selector], channel: &[u8], is_pattern: bool) -> bool {
-    selectors.iter().any(|s| s.allchannels) || selectors.iter().any(|s| channel_allowed(&s.channels, channel, is_pattern))
-}
-
-/// Redis' `getUpcomingChannelList` test: can `new` access every channel `old` could?
-pub fn channels_superset(new: &[Selector], old: &[Selector]) -> bool {
-    if new.iter().any(|s| s.allchannels) {
-        return true;
-    }
-    if old.iter().any(|s| s.allchannels) {
-        return false;
-    }
-    old.iter().flat_map(|s| &s.channels).all(|c| new.iter().any(|s| s.channels.contains(c)))
-}

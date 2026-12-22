@@ -105,9 +105,9 @@ COPY s1 s9 DB 99
 
 # COMMAND LIST FILTERBY ACLCAT matches subcommands by their own categories.
 !sort COMMAND LIST FILTERBY ACLCAT keyspace
-!sort COMMAND LIST FILTERBY ACLCAT slow
+!sort COMMAND LIST FILTERBY ACLCAT connection
 
-# SORT's scores parse with string2d: the empty string and surrounding spaces fail.
+# SORT's scores parse with string2d: the empty string fails, a leading space does not.
 SADD ss 20 0 9223372036854775808 ""
 SORT ss
 SORT ss ALPHA

@@ -7,9 +7,9 @@ use crate::{cmd, container};
 const PS: u64 = PUBSUB | NOSCRIPT | LOADING | STALE | SUBSCRIBED_OK;
 
 pub static COMMANDS: &[Command] = &[
-    cmd!("subscribe", -2, PS | DENYOOM, 0, 0, 0, subscribe, PubSub),
-    cmd!("psubscribe", -2, PS | DENYOOM, 0, 0, 0, psubscribe, PubSub),
-    cmd!("ssubscribe", -2, PS | DENYOOM, 1, -1, 1, ssubscribe, PubSub),
+    cmd!("subscribe", -2, PS, 0, 0, 0, subscribe, PubSub),
+    cmd!("psubscribe", -2, PS, 0, 0, 0, psubscribe, PubSub),
+    cmd!("ssubscribe", -2, PS, 1, -1, 1, ssubscribe, PubSub),
     cmd!("unsubscribe", -1, PS, 0, 0, 0, unsubscribe, PubSub),
     cmd!("punsubscribe", -1, PS, 0, 0, 0, punsubscribe, PubSub),
     cmd!("sunsubscribe", -1, PS, 1, -1, 1, sunsubscribe, PubSub),

@@ -55,11 +55,6 @@ pub fn replconf(conf: &mut ReplicaConf, args: &[Bytes]) -> Option<Reply> {
             } else if eq(v, "psync2") {
                 conf.psync2 = true;
             }
-        } else if eq(k, "compression") {
-            if parse_i64(v).is_none() {
-                return Some(not_int());
-            }
-            return Some(Reply::error("ERR Master has not enabled replication compression"));
         } else if eq(k, "ack") || eq(k, "getack") {
             return None;
         } else if eq(k, "rdb-only") {
@@ -78,13 +73,10 @@ pub fn replconf(conf: &mut ReplicaConf, args: &[Bytes]) -> Option<Reply> {
                 }
             }
             conf.filter = Some(functions);
-        } else if eq(k, "rdb-channel") || eq(k, "rdb-no-compress") || eq(k, "rdb-no-checksum") {
+        } else if eq(k, "rdb-channel") {
             if let Err(e) = range01(v) {
                 return Some(e);
             }
-        } else if eq(k, "main-ch-client-id") {
-            let Some(id) = parse_i64(v) else { return Some(not_int()) };
-            return Some(Reply::error(format!("ERR Unrecognized RDB client id: {id}")));
         } else {
             return Some(Reply::error(format!("ERR Unrecognized REPLCONF option: {}", lossy(k))));
         }

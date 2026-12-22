@@ -51,7 +51,7 @@ pub fn router(control: Arc<Control>) -> Router {
 /// many databases (every tenant's) are loaded.
 async fn info(State(c): State<AppState>, ext: axum::http::Extensions) -> Json<Value> {
     let mut v = json!({
-        "redis_version": redis_engine::commands::server::REDIS_VERSION,
+        "valkey_version": redis_engine::commands::server::VALKEY_VERSION,
         "region": c.cfg.region,
         "resp": format!("{}:{}", c.cfg.public_host, c.cfg.resp_port),
         "http": format!("{}:{}", c.cfg.public_host, c.cfg.http_port),

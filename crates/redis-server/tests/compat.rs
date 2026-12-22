@@ -1,5 +1,5 @@
-//! Differential compatibility tests: every script in `tests/compat/*.txt` runs against real Redis
-//! (Docker, `redis:8.10.3-alpine`) and against roll, and every reply must be identical.
+//! Differential compatibility tests: every script in `tests/compat/*.txt` runs against real Valkey
+//! (Docker, `valkey/valkey:9.2.2-alpine`) and against roll, and every reply must be identical.
 //!
 //! Script syntax (one command per line, `redis-cli` quoting):
 //!
@@ -14,7 +14,6 @@
 //!                         key/value arrays, at any depth, `a=…` tokens in text replies such
 //!                         as CLIENT LIST, and `a:…` words in status replies such as DEBUG
 //!                         OBJECT) before comparing (timestamps, ids…)
-//! !timing FT.PROFILE …   `!mask` of FT.PROFILE's clock fields (`Time`, `Total profile time`…)
 //! !info a,b* INFO …       compare INFO's sections and field names; values only for fields `a`
 //!                         and those starting with `b` (`!info - …`: names only)
 //! !delta a,b* INFO …      as `!info`, an integer value shown as its change since the field's
@@ -47,8 +46,7 @@
 //! before running it (to find a hang).
 //!
 //! `ROLL_COMPAT_SERVE=127.0.0.1:55791 cargo test -p redis-server --test compat serve -- --ignored`
-//! runs roll alone on that address (debug commands enabled) until killed, for probing scripts
-//! such as `redis-engine/data/friso/gen_t2s.py`.
+//! runs roll alone on that address (debug commands enabled) until killed, for probing.
 
 /// As in rolld: mimalloc, so `serve` (the benchmark server) measures what production runs.
 #[global_allocator]
@@ -70,7 +68,7 @@ impl Drop for Container {
 }
 
 /// The reference server: `env` names a running one, otherwise a container is started with
-/// `args` for `redis-server`.
+/// `args` for `valkey-server`.
 fn reference(env: &str, args: &[&str]) -> Option<(String, Option<Container>)> {
     if let Ok(addr) = std::env::var(env) {
         return Some((addr, None));
@@ -79,10 +77,10 @@ fn reference(env: &str, args: &[&str]) -> Option<(String, Option<Container>)> {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("roll-compat-{}-{}-{seq}", std::process::id(), redis_engine::util::now_us() % 1_000_000);
-    let image = std::env::var("ROLL_COMPAT_IMAGE").unwrap_or_else(|_| "redis:8.10.3-alpine@sha256:71885d8cc6e42f2bc0aa2eb853bfc4be200b5108a46ac50e117ae1df0531fb80".into());
+    let image = std::env::var("ROLL_COMPAT_IMAGE").unwrap_or_else(|_| "valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c".into());
     let out = Command::new("docker")
         .args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::6379", &image])
-        .args(if args.is_empty() { vec![] } else { [&["redis-server"][..], args].concat() })
+        .args(if args.is_empty() { vec![] } else { [&["valkey-server"][..], args].concat() })
         .output()
         .ok()?;
     if !out.status.success() {
@@ -103,20 +101,6 @@ enum Cmp {
     Type,
     Err,
     Skip,
-    Json,
-}
-
-/// Bulk strings holding JSON objects with their members in key order (RedisJSON answers a
-/// multi-path JSON.GET from a hash map, so the order differs from run to run).
-fn json_reply(r: &Reply) -> Reply {
-    match r {
-        Reply::Bulk(b) => match serde_json::from_slice::<serde_json::Value>(b) {
-            Ok(v) => Reply::Bulk(serde_json::to_vec(&v).unwrap().into()),
-            Err(_) => r.clone(),
-        },
-        Reply::Array(items) => Reply::Array(items.iter().map(json_reply).collect()),
-        other => other.clone(),
-    }
 }
 
 fn sort_reply(r: &Reply) -> Reply {
@@ -160,10 +144,6 @@ fn err_code(r: &Reply) -> Option<String> {
         _ => None,
     }
 }
-
-/// The FT.PROFILE fields `!timing` masks: wall-clock times.
-const TIMING_FIELDS: &[&str] =
-    &["Time", "GIL-Time", "Total profile time", "Parsing time", "Workers queue time", "Pipeline creation time", "Total GIL time", "Coordinator dispatch time [ms]"];
 
 /// Replace the value after each field named in `fields` (recursively).
 fn mask(r: &Reply, fields: &[String]) -> Reply {
@@ -312,7 +292,6 @@ fn same(cmp: Cmp, a: &Reply, b: &Reply) -> bool {
         Cmp::Type => shape(a) == shape(b),
         Cmp::Err => err_code(a).is_some() && err_code(a) == err_code(b),
         Cmp::Skip => true,
-        Cmp::Json => json_reply(a) == json_reply(b),
     }
 }
 
@@ -470,12 +449,10 @@ async fn run_file(path: &PathBuf, ref_addr: &str, roll_addr: std::net::SocketAdd
                         masked.extend(fields.split(',').map(str::to_string));
                         tail = t;
                     }
-                    "timing" => masked.extend(TIMING_FIELDS.iter().map(|f| f.to_string())),
                     "sort" => cmp = Cmp::Sort,
                     "type" => cmp = Cmp::Type,
                     "err" => cmp = Cmp::Err,
                     "skip" => cmp = Cmp::Skip,
-                    "json" => cmp = Cmp::Json,
                     "send" => send = true,
                     "ids" => by_id = true,
                     "capture" => {
@@ -677,14 +654,14 @@ impl SendRead for RespClient {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn compat_with_redis() {
+async fn compat_with_valkey() {
     run_suite("ROLL_COMPAT_REDIS", &[], "tests/compat", Config::default()).await;
 }
 
 /// DEBUG needs `enable-debug-command` (immutable, so a server of its own): `tests/compat_debug`
 /// runs against `ROLL_COMPAT_DEBUG_REDIS` or a container started with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn compat_debug_with_redis() {
+async fn compat_debug_with_valkey() {
     let cfg = Config { enable_debug_command: redis_engine::config::PROTECTED_YES, ..Config::default() };
     run_suite("ROLL_COMPAT_DEBUG_REDIS", &["--enable-debug-command", "yes"], "tests/compat_debug", cfg).await;
 }
@@ -709,9 +686,9 @@ fn serve() {
 async fn run_suite(env: &str, args: &[&str], scripts: &str, cfg: Config) {
     let Some((ref_addr, _guard)) = reference(env, args) else {
         if std::env::var("ROLL_COMPAT_REQUIRED").is_ok() {
-            panic!("compat: no reference Redis (Docker unavailable)");
+            panic!("compat: no reference server (Docker unavailable)");
         }
-        eprintln!("compat: skipped (no Docker); set {env}=host:port to use a running Redis");
+        eprintln!("compat: skipped (no Docker); set {env}=host:port to use a running server");
         return;
     };
     // Wait for the reference to accept connections.
@@ -726,26 +703,12 @@ async fn run_suite(env: &str, args: &[&str], scripts: &str, cfg: Config) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(ready, "reference Redis at {ref_addr} not ready");
+    assert!(ready, "reference server at {ref_addr} not ready");
 
     let db = Database::new("compat", cfg, 1);
     // Active expiry and INFO's samples, like a node runs.
     db.start_cron();
     let roll = start_single(db, None).await.unwrap();
-    // RediSearch and RedisTimeSeries subscribe to keyspace events with their first index or
-    // series and never unsubscribe; from then on their handlers' key lookups show (`keymiss`,
-    // hit/miss stats, LFU). A long-running reference may already be subscribed, so both sides
-    // start subscribed.
-    if scripts == "tests/compat" {
-        for addr in [ref_addr.clone(), roll.to_string()] {
-            let mut c = RespClient::connect(&addr).await.unwrap();
-            c.cmd(["FT.CREATE", "compat-subscribe", "ON", "HASH", "PREFIX", "1", "compat-subscribe:", "SCHEMA", "t", "TEXT"]).await.unwrap();
-            c.cmd(["FT.DROPINDEX", "compat-subscribe"]).await.unwrap();
-            c.cmd(["TS.CREATE", "compat-subscribe"]).await.unwrap();
-            c.cmd(["DEL", "compat-subscribe"]).await.unwrap();
-        }
-    }
-
     let dir = std::env::var_os("ROLL_COMPAT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(scripts));

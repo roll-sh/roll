@@ -1,4 +1,4 @@
-//! Redis 8's dict for objects that hold their own key (`no_value` dicts of kvobjs): the same
+//! A dict for objects that hold their own key, as Valkey's objects embed theirs: the same
 //! buckets, incremental rehashing, SCAN and sampling as [`crate::dict::RawDict`], but a bucket
 //! holds an object's pointer directly, and only keys that share a bucket take a 16-byte chain
 //! entry. Objects carry no chain link of their own, and two tables can index the same objects
