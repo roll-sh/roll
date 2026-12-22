@@ -13918,6 +13918,20 @@ work took about 28% of init and 22% of OLTP instruction samples.
 Nothing dropped. Remaining gaps to 18.6 in G instructions are 0.111
 for init and 0.218 for OLTP. Check projection and index key reuse next.
 
+## Estimated heap slots after 4,096 transactions (cand/a367-27, 2026-12-22)
+
+Roll back DELETE of slot 1, commit deletes of slots 2 and 3 separately,
+then assign 4,095 more XIDs. After VACUUM, PostgreSQL 18.6 returns
+(0,2) and (0,3) for two inserts. The base returned (0,3) and (0,201).
+The 4,096-entry cache had lost only the first committed delete.
+On a miss, check the existing running and aborted sets inside the range
+where every XID is accounted for. An eight-byte lower bound excludes
+startup gaps and evicted aborts. Consecutive changes by one bulk writer
+share a lookup on each page. The pruning horizon still applies.
+An older slot without positive evidence stays unavailable. Going beyond
+65,536 newer aborts in general needs additional retained outcomes.
+The clean-close format and pg_xact_status are unchanged.
+
 ## Stored column compression and grouping (cand/a367-15, 2026-12-22)
 
 Short rows can hold values compressed in another table. Use the exact

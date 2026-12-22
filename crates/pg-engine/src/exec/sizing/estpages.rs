@@ -81,8 +81,18 @@ struct Change {
 }
 
 impl Change {
-    fn committed(&self, xids: &Xids) -> bool {
-        self.confirmed || xids.known_committed(self.xid)
+    /// Consecutive changes by a bulk writer need only one lookup
+    /// when its xid is old enough to need the transaction table lock.
+    fn committed(&self, xids: &Xids, last: &mut Option<(u64, bool)>) -> bool {
+        if self.confirmed {
+            return true;
+        }
+        if let Some((xid, committed)) = *last && xid == self.xid {
+            return committed;
+        }
+        let committed = xids.known_committed(self.xid);
+        *last = Some((self.xid, committed));
+        committed
     }
 }
 
@@ -110,8 +120,9 @@ impl Lines {
     fn prune(&mut self, horizon: u64, xids: &Xids) {
         // Replay in heap order even when writers acquired xids out of order.
         let n = self.pending.iter().position(|c| c.xid >= horizon).unwrap_or(self.pending.len());
+        let mut last = None;
         for c in self.pending.drain(..n) {
-            if !c.committed(xids) {
+            if !c.committed(xids, &mut last) {
                 continue;
             }
             let old = &mut self.state[c.old as usize];
@@ -586,6 +597,7 @@ impl Record {
         let pages: Vec<(usize, &Page)> = self.pages.iter().enumerate().filter(|(_, p)| p.table != 0).collect();
         put(&mut b, pages.len() as u64);
         let mut prev = 0;
+        let mut last = None;
         for (i, p) in pages {
             put(&mut b, (i - prev) as u64);
             prev = i;
@@ -595,7 +607,7 @@ impl Record {
             // A clean reopen has no abort history. Keep pending offsets
             // only with positive commit evidence, still subject to the horizon.
             let state = p.lines.iter().flat_map(|l| l.state.iter().enumerate()).filter(|(_, s)| **s != 0);
-            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids)).collect();
+            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids, &mut last)).collect();
             for v in [p.free, p.lps, state.clone().count() as u16, pending.len() as u16] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
