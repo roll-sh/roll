@@ -350,22 +350,27 @@ Errors are `{"error", "code"?}`. A period is `YYYY-MM`, `current` or `last`.
 | `GET /v1/billing/plans` | anyone | plans, quotas, machine list prices |
 | `POST /v1/billing/stripe/webhook` | Stripe (its signature) | |
 | `GET /v1/orgs/{org}/billing` | the org's members | the summary |
+| `GET /v1/orgs/{org}/billing/days` | the org's members | the last 30 days' usage, a total a day (below) |
 | `GET /v1/orgs/{org}/billing/statements/{period}` | owners, admins | a month's statement |
 | `PUT /v1/orgs/{org}/billing/cap` | owners, admins | `{"cap_usd": "50" \| null}` |
 | `POST /v1/orgs/{org}/billing/checkout` | owners, admins, signed in | `{"plan": "pro"}` → `{"url"}` |
 | `POST /v1/orgs/{org}/billing/portal` | owners, admins, signed in | → `{"url"}` |
 | `GET /v1/billing/me` | a signed-in person | their own account's summary |
-| `GET /v1/billing/me/statements/{period}`, `PUT …/cap`, `POST …/checkout`, `POST …/portal` | a signed-in person | as the org's, for their own |
+| `GET /v1/billing/me/days`, `GET /v1/billing/me/statements/{period}`, `PUT …/cap`, `POST …/checkout`, `POST …/portal` | a signed-in person | as the org's, for their own |
 | `GET /v1/billing/accounts` | the operator | every account |
 | `GET /v1/billing/accounts/{account}` | the operator | a summary |
 | `PATCH /v1/billing/accounts/{account}` | the operator | `plan` (any but `internal`, enterprise too), `price_usd`, `included_usd`, `quotas`, `cap_usd`, `big_vms`; `null` back to the plan's; `internal`: `true`, `false` or `null` (who the account is) |
 | `GET /v1/billing/accounts/{account}/statements/{period}` | the operator | |
 
 Who may call what is roll-access's (docs/permissions.md): the org routes are product `workspace`,
-resource the org, read for the summary and `admin` for the rest, so a member's session reads and an
+resource the org, read for the summary and the days and `admin` for the rest, so a member's session reads and an
 owner's or admin's manages. A token of theirs reaches what its rules and their role both allow, but
 Checkout and the portal are a person's session only (their URLs act as the account). `/v1/billing/me`
 is a session's alone; `/v1/billing/accounts` is the operator's.
+
+**Days**: `{"account", "start", "usd": [30 amounts]}`, `start` the first's unix day (UTC) and today
+the last. What was used at list price, before the plan's included usage; a machine's hours count on
+the days they ran. A minimum still owed (a big VM's 10 minutes) is the month's, not a day's.
 
 **Summary**:
 
@@ -393,7 +398,7 @@ included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_u
 The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `plan PLAN`, `portal`,
 `plans`; `--org ORG`, else the person's own; the operator's `accounts` and `terms ACCOUNT`, with
 `--internal on|off|auto` for roll's own). The dashboard's client is
-`apps/dashboard/src/lib/billing-api.ts`. MCP has `workspace_get_org_billing` and
+`apps/dashboard/src/lib/billing-api.ts`. MCP has `workspace_get_org_billing`, `workspace_get_org_billing_days` and
 `workspace_get_org_statement`; the cap, Checkout and the portal are a person's calls.
 
 ### The dashboard

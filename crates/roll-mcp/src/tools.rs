@@ -983,6 +983,7 @@ static TOOLS: &[Tool] = &[
     // An org's billing (docs/billing.md): reading it is a tool; the spend cap is money and Checkout
     // and the portal answer a Stripe link, so they're a person's calls.
     t("workspace_get_org_billing", "Get an org's billing", "Where an org's billing stands this month: its plan, price, included usage, usage so far at list prices, overage past the included amount, the spend cap and whether it's reached, and whether it's past due. Amounts are US dollars as decimal strings with nine places.", "workspace", "GET", "/v1/orgs/{org}/billing", &[ORG]),
+    t("workspace_get_org_billing_days", "Get an org's usage by day", "What an org used on each of the last 30 days (UTC, today the last) at list prices, before its plan's included usage: start is the first day's unix day, usd an amount a day. Totals only; the statement has the lines.", "workspace", "GET", "/v1/orgs/{org}/billing/days", &[ORG]),
     t("workspace_get_org_statement", "Get an org's statement", "An org's statement for a month: a line per product, resource and kind of use at list prices (exact to the nano-dollar), the included usage applied, the overage, what's due in whole cents, and its Stripe invoice item once the month is settled. Its owners' and admins'.", "workspace", "GET", "/v1/orgs/{org}/billing/statements/{period}", &[ORG, req("period", "The month, YYYY-MM, or current or last")]),
     // ── Postgres ──
     t("postgres_list_projects", "List Postgres projects", "Postgres projects with their branches and endpoints.", "postgres", "GET", "/v1/projects", &[]),

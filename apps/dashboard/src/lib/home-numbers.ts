@@ -1,9 +1,10 @@
 /**
  * What Home's numbers are made of: an owner's agent runs and tokens a day (30 days) and what the
- * viewer landed (a year), from the owners' profiles, and each bot's days. Only what roll counted:
- * an owner whose usage the viewer can't read adds nothing.
+ * viewer landed (a year), from the owners' profiles, what was spent a day, from billing, and each
+ * bot's days. Only what roll counted: an owner whose usage the viewer can't read adds nothing.
  */
 import { useEffect, useRef, useState } from "react";
+import { billingApi, type BillingDays } from "./billing-api";
 import type { BotsDays } from "./bots-api";
 import type { TeamRow } from "./bots-team";
 import type { OwnerProfile } from "./code-api";
@@ -60,14 +61,12 @@ export function numbersOf(profiles: readonly OwnerProfile[], mine: OwnerProfile 
   return { days, models: [...models].map(([model, tokens]) => ({ model, tokens })).sort((a, b) => b.tokens - a.tokens) };
 }
 
-export const totalOf = (n: Numbers, m: Metric) => n.days.reduce((s, d) => s + valueOf(d, m), 0);
-
 export const sum = (v: readonly number[]) => v.reduce((a, b) => a + b, 0);
 
 /** The last 7 days against the 7 before, in whole percent; null with nothing to compare with. Today
  *  isn't over, so it isn't in either. */
-export function weekChange(n: Numbers, m: Metric): number | null {
-  const of = (from: number, to: number) => sum(n.days.slice(from, to).map((d) => valueOf(d, m)));
+export function weekChange(days: readonly number[]): number | null {
+  const of = (from: number, to: number) => sum(days.slice(from, to));
   const before = of(-15, -8);
   return before > 0 ? Math.round(((of(-8, -1) - before) / before) * 100) : null;
 }
@@ -78,6 +77,45 @@ export function axis(max: number): number[] {
   const unit = 10 ** Math.floor(Math.log10(raw));
   const step = Math.max(1, [1, 2, 2.5, 5, 10].map((k) => k * unit).find((s) => s >= raw && Number.isInteger(s)) ?? Math.ceil(raw));
   return Array.from({ length: Math.ceil(Math.max(1, max) / step) + 1 }, (_, i) => i * step);
+}
+
+/** An axis in dollars, in steps of whole cents. */
+export const dollarAxis = (max: number) => axis(Math.ceil(max * 100)).map((c) => c / 100);
+
+export interface Spend {
+  /** Who paid for something, the most first; dollars a day, `SPAN` of them. */
+  payers: { key: string; label: string; days: number[] }[];
+  /** An account couldn't be read, so it's at least this. */
+  partial: boolean;
+}
+
+/** The accounts' days as one set; `null` is one that couldn't be read. */
+export function spendOfDays(accounts: readonly { label: string; days: BillingDays | null }[], today: number): Spend {
+  return {
+    payers: accounts
+      .flatMap(({ label, days: d }) => (d ? [{ key: d.account, label, days: Array.from({ length: SPAN }, (_, i) => Number(d.usd[today - SPAN + 1 + i - d.start] ?? 0)) }] : []))
+      .filter((p) => sum(p.days) > 0)
+      .sort((a, b) => sum(b.days) - sum(a.days)),
+    partial: accounts.some((a) => !a.days),
+  };
+}
+
+/** What `owners` spent a day; `undefined` while it's read, `null` where billing is off (`on` false). */
+export function useSpend(owners: readonly string[], me: string | null, on: boolean | undefined): Spend | null | undefined {
+  const [got, setGot] = useState<{ key: string; spend: Spend }>();
+  const key = `${owners.join()}|${me ?? ""}`;
+  useEffect(() => {
+    if (!owners.length || !on) return;
+    let live = true;
+    void Promise.all(
+      owners.map(async (o) => ({ label: o === me ? "You" : o, days: await billingApi.days(o === me ? "me" : { org: o }).catch(() => null) })),
+    ).then((read) => live && setGot({ key, spend: spendOfDays(read, Math.floor(Date.now() / 86_400_000)) }));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, on]);
+  return on === false ? null : got?.key === key ? got.spend : undefined;
 }
 
 /** `undefined` while it's read. An owner that can't be read is left out; `null` when none could be. */

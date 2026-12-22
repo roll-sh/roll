@@ -262,6 +262,44 @@ pub fn lines(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Vec<
     Ok(out)
 }
 
+/// What the account used on each of the `days` days from `start_ms` (a UTC midnight), at list price.
+/// Hours of a machine are spread over the days they ran on; anything else is its own day's.
+pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize) -> code_sql::Result<Vec<Nanos>> {
+    use crate::DAY_MS;
+    let mut out = vec![0; days];
+    let end_ms = start_ms + days as i64 * DAY_MS;
+    // Hours are split at a month's end when they're recorded, so none begins before `start_ms`'s month.
+    let period = crate::period_of(start_ms);
+    let from = crate::period_start_ms(&period).unwrap_or(start_ms);
+    // The many that fit in a day are summed there; only the few over a midnight are read one by one.
+    const FITS: &str = "(unit <> 'hours' OR (at_ms % 86400000) + quantity * 3600000.0 <= 86400000.0)";
+    let whole: Vec<(i64, Nanos)> = c.query(
+        &format!("SELECT at_ms / 86400000, SUM(amount_nanos) FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND {FITS} GROUP BY at_ms / 86400000"),
+        params![account, period, start_ms, end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (day, nanos) in whole {
+        if let Some(d) = usize::try_from(day - start_ms / DAY_MS).ok().and_then(|i| out.get_mut(i)) {
+            *d += nanos;
+        }
+    }
+    let over: Vec<(i64, f64, Nanos)> = c.query(
+        &format!("SELECT at_ms, quantity, amount_nanos FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND NOT {FITS}"),
+        params![account, period, from, end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    for (at, hours, nanos) in over {
+        let ms = (hours * 3_600_000.0).round() as i64;
+        // What's used up to a moment, so the days' parts add up to the item exactly.
+        let by = |t: i64| (nanos as i128 * (t - at).clamp(0, ms) as i128 / ms.max(1) as i128) as Nanos;
+        for (i, d) in out.iter_mut().enumerate() {
+            let day = start_ms + i as i64 * DAY_MS;
+            *d += by(day + DAY_MS) - by(day);
+        }
+    }
+    Ok(out)
+}
+
 pub fn usage_total(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Nanos> {
     Ok(lines(c, account, period)?
         .iter()

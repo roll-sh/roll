@@ -461,6 +461,13 @@ async fn prices_to_the_nanodollar() {
         w.statement("org_acme", "2026-12")["usage_usd"],
         nov["usage_usd"]
     );
+    // By day (UTC), today the last: hours over a midnight (and a month's end) are each day's own.
+    w.feed(vec![iv(9, "org_days", "m_long", "shared", 2, 4, 8, "running", false, 1, at("2026-12", -36 * HOUR), 48 * HOUR)]);
+    w.b.tick().await.unwrap();
+    let d = w.b.days("org_days").unwrap();
+    let used: Vec<&str> = d["usd"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|v| v.parse::<f64>().unwrap() > 0.0).collect();
+    assert_eq!(d["usd"].as_array().map(Vec::len), Some(30));
+    assert_eq!(used, ["0.079200000", "0.158400000", "0.079200000"], "{d}");
     // roll's own machines (the operator's sandboxes, account `roll`) aren't billed: no account,
     // no quotas pushed.
     w.feed(vec![iv(

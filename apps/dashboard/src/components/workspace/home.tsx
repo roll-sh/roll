@@ -18,7 +18,7 @@ import { HomeActions, HomeCrumb } from "./home-bar";
 import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton } from "./home-panels";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { useBotDays, useNumbers } from "@/lib/home-numbers";
+import { useBotDays, useNumbers, useSpend } from "@/lib/home-numbers";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
@@ -31,8 +31,8 @@ const ProjectsPanel = onDemand(() => import("./home-numbers").then((m) => m.Proj
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
 
 /**
- * `/dashboard`: what wants the viewer, then how things are going: what the agents did a day at a
- * time beside the month's spend and the models, then each bot's days, what each project runs and
+ * `/dashboard`: what wants the viewer, then how things are going: what was spent and what the agents
+ * did a day at a time, beside the month's plan and the models, then each bot's days, what each project runs and
  * costs, and the resources by product. In the person's own view it's everything they reach, in an
  * org's the org's. It's to read: bots, projects and agents are opened in the sidebar. A panel with
  * nothing in it isn't there. The page lays itself out by its own width, which a bot's panel beside
@@ -59,8 +59,10 @@ export function Home() {
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
   const org = personal ? null : (orgs.orgs.find((o) => o.id === orgs.scope)?.name ?? null);
-  // Everyone whose agents count here: the org, or the viewer and every org they're in.
-  const numbers = useNumbers(personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [], me);
+  // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
+  const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
+  const numbers = useNumbers(owners, me);
+  const spend = useSpend(owners, me, billing.status === "loading" ? undefined : billing.status !== "none" || billing.why !== "off");
   const roster = useRoster().bots;
   const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
   const known = ws.status === "ready";
@@ -106,7 +108,7 @@ export function Home() {
             {/* An open daemon has nobody whose numbers these would be. */}
             {(me || org || viewer.status === "checking") && (
               <Suspense fallback={<NumbersSkeleton />}>
-                <NumbersPanel numbers={numbers} />
+                <NumbersPanel numbers={numbers} spend={spend} />
               </Suspense>
             )}
           </div>

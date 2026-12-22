@@ -3,7 +3,7 @@ import { Link } from "@/components/link";
 import { duration } from "@/lib/bot-state";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { botAppHref } from "@/lib/bots-panel";
-import { axis, METRICS, SPAN, sum, totalOf, valueOf, weekChange, type BotDays, type Metric, type Numbers, type NumbersDay } from "@/lib/home-numbers";
+import { axis, dollarAxis, METRICS, SPAN, sum, valueOf, weekChange, type BotDays, type Metric, type Numbers, type Spend } from "@/lib/home-numbers";
 import { NOTHING, type Waiting } from "@/lib/home-waiting";
 import { tally, viewsOf } from "@/lib/home-overview";
 import { dayLabel, kindColor, percent, plural, tokens } from "@/lib/profile";
@@ -11,61 +11,108 @@ import type { ListedProject } from "@/lib/project-list";
 import { usd } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { RosterHead } from "../bots/sidebar-bots";
-import { DayLines, Ring, RowLine, slicesOf, stepAt, type Slice } from "./charts";
+import { DayLines, Ring, RowLine, slicesOf, stepAt, type Line, type Slice } from "./charts";
 import { cents, NUMBERS_FRAME as FRAME, NumbersSkeleton, Panel, TallyWords } from "./home-panels";
 import { ProjectIcon } from "./project-icon";
 import { ProjectState } from "./project-row";
 
-const LANDED = { landed: "var(--accent)", byAgents: kindColor("agents") };
+/** One of the numbers: a tab's figure and its chart. */
+interface Figure {
+  key: Metric | "spend";
+  label: string;
+  /** A day each, `SPAN` of them, today the last. */
+  values: number[];
+  /** The whole, or what it's made of. */
+  lines: Line[];
+  total: string;
+  ticks: number[];
+  format: (n: number) => string;
+  tick?: (n: number) => string;
+  /** What a day held, in words. */
+  words: (n: number) => string;
+  note?: string;
+}
 
-const shown = (n: number, m: Metric) => (m === "tokens" ? tokens(n) : n.toLocaleString("en-US"));
+const WORDS: Record<Metric, (n: number) => string> = {
+  runs: (n) => (n ? plural(n, "agent run") : "No agent runs"),
+  tokens: (n) => (n ? `${tokens(n)} tokens` : "No agent runs"),
+  landed: (n) => (n ? `${plural(n, "change")} landed` : "Nothing landed"),
+};
 
-/** What a day held, in words. */
-function dayWords(d: NumbersDay, m: Metric): string {
-  if (!valueOf(d, m)) return m === "landed" ? "Nothing landed" : "No agent runs";
-  if (m === "runs") return plural(d.runs, "agent run");
-  if (m === "tokens") return `${tokens(d.tokens)} tokens`;
-  return `${plural(d.landed + d.byAgents, "change")} landed`;
+function countFigure(n: Numbers, key: Metric, label: string): Figure {
+  const values = n.days.map((d) => valueOf(d, key));
+  const format = key === "tokens" ? tokens : (v: number) => v.toLocaleString("en-US");
+  const lines =
+    key === "landed" && n.days.some((d) => d.byAgents > 0)
+      ? [
+          { key: "landed", label: "You", color: "var(--accent)", values: n.days.map((d) => d.landed) },
+          { key: "byAgents", label: "Your agents", color: kindColor("agents"), values: n.days.map((d) => d.byAgents) },
+        ]
+      : [{ key, label, color: "var(--accent)", values }];
+  return { key, label, values, lines, total: format(sum(values)), ticks: axis(Math.max(...values)), format, words: WORDS[key] };
+}
+
+/** Dollars a day, a layer for each account that paid; the smallest past four are one. */
+function spendFigure({ payers, partial }: Spend): Figure {
+  const values = Array.from({ length: SPAN }, (_, i) => sum(payers.map((p) => p.days[i])));
+  const lines = slicesOf(payers.map((p) => ({ key: p.key, label: p.label, value: sum(p.days) }))).map((s, at) => {
+    const own = payers.find((p) => p.key === s.key);
+    return { ...s, values: own ? own.days : values.map((_, i) => sum(payers.slice(at).map((p) => p.days[i]))) };
+  });
+  const ticks = dollarAxis(Math.max(...values));
+  return {
+    key: "spend",
+    label: "Spend",
+    values,
+    lines,
+    total: `${partial ? "≥ " : ""}${usd(sum(values))}`,
+    ticks,
+    format: usd,
+    tick: ticks.every(Number.isInteger) ? (n) => `$${n.toLocaleString("en-US")}` : usd,
+    words: (n) => (cents(n) ? `${usd(n)} spent` : n ? "Under $0.01 spent" : "Nothing spent"),
+    note: "At list price, before what a plan includes",
+  };
 }
 
 /**
- * Home's numbers: the last 30 days in a few figures, each with how the week compares, and the one
- * picked a day at a time under them. A figure with nothing in it isn't there.
+ * Home's numbers: the last 30 days in a few figures, money first, each with how the week compares,
+ * and the one picked a day at a time under them. A figure with nothing in it isn't there.
  */
-export function NumbersPanel({ numbers: n }: { numbers: Numbers | null | undefined }) {
-  const [picked, setPicked] = useState<Metric | null>(null);
+export function NumbersPanel({ numbers: n, spend }: { numbers: Numbers | null | undefined; spend: Spend | null | undefined }) {
+  const [picked, setPicked] = useState<Figure["key"] | null>(null);
   const id = useId();
-  if (n === undefined) return <NumbersSkeleton />;
-  const metrics = n ? METRICS.filter((m) => totalOf(n, m.key) > 0) : [];
-  if (!n || !metrics.length)
+  // Together, so no tab comes in before the one being read.
+  if (n === undefined || spend === undefined) return <NumbersSkeleton />;
+  const figures = [...(spend ? [spendFigure(spend)].filter((f) => cents(sum(f.values)) > 0) : []), ...(n ? METRICS.map((m) => countFigure(n, m.key, m.label)).filter((f) => sum(f.values) > 0) : [])];
+  if (!figures.length)
     return (
       <div className={`${FRAME} grid h-[180px] place-content-center gap-1 px-6 text-center`}>
         <p className="text-[13.5px] font-medium">{n ? "A quiet month" : "The numbers couldn't be read"}</p>
         <p className="max-w-[44ch] text-[12.5px] text-pretty text-muted">{n ? "What your bots and agents get done shows here, day by day." : "They read again the next time you open Home."}</p>
       </div>
     );
-  const on = metrics.find((m) => m.key === picked) ?? metrics[0];
+  const on = figures.find((f) => f.key === picked) ?? figures[0];
   return (
     <section aria-label="Last 30 days" className={`${FRAME} flex h-full flex-col`}>
       <div className="overflow-hidden rounded-t-xl border-b border-line">
         <div role="tablist" aria-label="Last 30 days" className="scroll-fade-x flex overflow-x-auto [scrollbar-width:none]">
-          {metrics.map((m) => {
-            const change = weekChange(n, m.key);
-            const is = m.key === on.key;
+          {figures.map((f) => {
+            const change = weekChange(f.values);
+            const is = f.key === on.key;
             return (
               <button
-                key={m.key}
+                key={f.key}
                 type="button"
                 role="tab"
-                id={`${id}-${m.key}`}
+                id={`${id}-${f.key}`}
                 aria-selected={is}
                 aria-controls={`${id}-chart`}
-                onClick={() => setPicked(m.key)}
+                onClick={() => setPicked(f.key)}
                 className={`relative min-w-[132px] shrink-0 border-r border-line px-4 pt-3 pb-3.5 text-left outline-none transition-colors duration-150 first:rounded-tl-xl focus-visible:bg-fg/[0.05] ${is ? "bg-fg/[0.03]" : "hover:bg-fg/[0.02]"}`}
               >
-                <span className={`block text-[12px] ${is ? "text-fg" : "text-muted"}`}>{m.label}</span>
+                <span className={`block text-[12px] ${is ? "text-fg" : "text-muted"}`}>{f.label}</span>
                 <span className="mt-1.5 flex items-baseline gap-2">
-                  <span className="text-[24px] leading-none font-semibold tracking-[-0.045em] tabular-nums">{shown(totalOf(n, m.key), m.key)}</span>
+                  <span className="text-[24px] leading-none font-semibold tracking-[-0.045em] tabular-nums">{f.total}</span>
                   {change !== null && change !== 0 && (
                     <span title="The last 7 full days against the 7 before" className="text-[11.5px] text-subtle tabular-nums">
                       {change > 0 ? "+" : "−"}
@@ -81,51 +128,49 @@ export function NumbersPanel({ numbers: n }: { numbers: Numbers | null | undefin
         </div>
       </div>
       <div role="tabpanel" id={`${id}-chart`} aria-labelledby={`${id}-${on.key}`} className="flex flex-1 flex-col px-4 pt-4 pb-3">
-        <DayChart days={n.days} metric={on.key} />
+        <DayChart figure={on} />
       </div>
     </section>
   );
 }
 
-/** The picked figure a day at a time; landings in two layers, the viewer's and their agents'. */
-function DayChart({ days, metric }: { days: NumbersDay[]; metric: Metric }) {
-  const label = METRICS.find((m) => m.key === metric)!.label;
-  const split = metric === "landed" && days.some((d) => d.byAgents > 0);
-  const lines = split
-    ? [
-        { key: "landed", label: "You", color: LANDED.landed, values: days.map((d) => d.landed) },
-        { key: "byAgents", label: "Your agents", color: LANDED.byAgents, values: days.map((d) => d.byAgents) },
-      ]
-    : [{ key: "all", label, color: "var(--accent)", values: days.map((d) => valueOf(d, metric)) }];
+/** The picked figure a day at a time, in layers when it's made of several. */
+function DayChart({ figure: f }: { figure: Figure }) {
+  const today = Math.floor(Date.now() / 86_400_000);
+  const day = (i: number) => today - SPAN + 1 + i;
+  const split = f.lines.length > 1;
   return (
     <>
       <DayLines
-        label={label}
-        lines={lines}
-        ticks={axis(Math.max(...days.map((d) => valueOf(d, metric))))}
-        format={(n) => shown(n, metric)}
-        dayAt={(i) => (i === days.length - 1 ? "Today" : dayLabel(days[i].day, false))}
-        headline={(i) => dayWords(days[i], metric)}
+        label={f.label}
+        lines={f.lines}
+        ticks={f.ticks}
+        format={f.format}
+        tick={f.tick}
+        dayAt={(i) => (i === SPAN - 1 ? "Today" : dayLabel(day(i), false))}
+        headline={(i) => f.words(f.values[i])}
       />
-      {split && (
-        <p className="mt-2 flex gap-4 text-[11.5px] text-muted">
-          {lines.map((l) => (
-            <span key={l.key} className="flex items-center gap-1.5">
-              <i aria-hidden className="h-0.5 w-3 rounded-full" style={{ background: l.color }} />
-              {l.label}
-            </span>
-          ))}
+      {(split || f.note) && (
+        <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-muted">
+          {split &&
+            f.lines.map((l) => (
+              <span key={l.key} className="flex items-center gap-1.5">
+                <i aria-hidden className="h-0.5 w-3 rounded-full" style={{ background: l.color }} />
+                {l.label}
+              </span>
+            ))}
+          {f.note && <span className="ml-auto text-subtle">{f.note}</span>}
         </p>
       )}
       <table className="sr-only">
-        <caption>{label} a day</caption>
+        <caption>{f.label} a day</caption>
         <tbody>
-          {days.map((d) => (
-            <tr key={d.day}>
-              <th scope="row">{dayLabel(d.day)}</th>
+          {f.values.map((v, i) => (
+            <tr key={i}>
+              <th scope="row">{dayLabel(day(i))}</th>
               <td>
-                {dayWords(d, metric)}
-                {split && `, ${d.landed} by you, ${d.byAgents} by your agents`}
+                {f.words(v)}
+                {split && `: ${f.lines.map((l) => `${l.label} ${f.format(l.values[i])}`).join(", ")}`}
               </td>
             </tr>
           ))}

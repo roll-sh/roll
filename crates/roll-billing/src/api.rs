@@ -53,6 +53,7 @@ pub const ROUTES: &[&str] = &[
     "/v1/billing/plans",
     "/v1/billing/stripe/webhook",
     "/v1/billing/me",
+    "/v1/billing/me/days",
     "/v1/billing/me/statements/{period}",
     "/v1/billing/me/cap",
     "/v1/billing/me/checkout",
@@ -61,6 +62,7 @@ pub const ROUTES: &[&str] = &[
     "/v1/billing/accounts/{account}",
     "/v1/billing/accounts/{account}/statements/{period}",
     "/v1/orgs/{org}/billing",
+    "/v1/orgs/{org}/billing/days",
     "/v1/orgs/{org}/billing/statements/{period}",
     "/v1/orgs/{org}/billing/cap",
     "/v1/orgs/{org}/billing/checkout",
@@ -72,6 +74,7 @@ pub fn router(b: Arc<Billing>) -> Router {
         .route("/v1/billing/plans", get(plans))
         .route("/v1/billing/stripe/webhook", post(webhook))
         .route("/v1/billing/me", get(me))
+        .route("/v1/billing/me/days", get(me_days))
         .route("/v1/billing/me/statements/{period}", get(me_statement))
         .route("/v1/billing/me/cap", put(me_cap))
         .route("/v1/billing/me/checkout", post(me_checkout))
@@ -86,6 +89,7 @@ pub fn router(b: Arc<Billing>) -> Router {
             get(account_statement),
         )
         .route("/v1/orgs/{org}/billing", get(org))
+        .route("/v1/orgs/{org}/billing/days", get(org_days))
         .route(
             "/v1/orgs/{org}/billing/statements/{period}",
             get(org_statement),
@@ -182,6 +186,10 @@ async fn me(State(b): S, p: Me) -> R {
     Ok(Json(b.summary(&person(p)?)?))
 }
 
+async fn me_days(State(b): S, p: Me) -> R {
+    Ok(Json(b.days(&person(p)?)?))
+}
+
 async fn me_statement(State(b): S, p: Me, Path(pe): Path<String>) -> R {
     Ok(Json(b.statement(&person(p)?, &period(&b, &pe))?))
 }
@@ -205,6 +213,10 @@ async fn me_portal(State(b): S, p: Me) -> R {
 
 async fn org(State(b): S, Path(org): Path<String>) -> R {
     Ok(Json(b.summary(&b.org_account(&org)?)?))
+}
+
+async fn org_days(State(b): S, Path(org): Path<String>) -> R {
+    Ok(Json(b.days(&b.org_account(&org)?)?))
 }
 
 async fn org_statement(State(b): S, Path((org, pe)): Path<(String, String)>) -> R {

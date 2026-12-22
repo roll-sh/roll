@@ -27,7 +27,7 @@ export interface Line {
  * The pointer, a finger or ←/→ reads one day. The last step is dashed: today isn't over. As tall as
  * its place, 176px at least.
  */
-export function DayLines({ label, lines, ticks, format, dayAt, headline }: { label: string; lines: Line[]; ticks: number[]; format: (n: number) => string; dayAt: (i: number) => string; headline: (i: number) => string }) {
+export function DayLines({ label, lines, ticks, format, tick = format, dayAt, headline }: { label: string; lines: Line[]; ticks: number[]; format: (n: number) => string; tick?: (n: number) => string; dayAt: (i: number) => string; headline: (i: number) => string }) {
   const [on, setOn] = useState<number | null>(null);
   const n = lines[0].values.length;
   const last = n - 1;
@@ -51,10 +51,10 @@ export function DayLines({ label, lines, ticks, format, dayAt, headline }: { lab
     <div className="fade-in grid flex-1 grid-cols-[auto_minmax(0,1fr)] grid-rows-[minmax(176px,1fr)_auto] gap-x-3 text-[10.5px] text-subtle tabular-nums">
       <div aria-hidden className="relative">
         {/* As wide as the widest label. */}
-        <span className="invisible">{ticks.map(format).reduce((a, b) => (b.length > a.length ? b : a))}</span>
+        <span className="invisible">{ticks.map(tick).reduce((a, b) => (b.length > a.length ? b : a))}</span>
         {ticks.map((t) => (
           <span key={t} className="absolute right-0 translate-y-1/2 leading-none" style={{ bottom: `${(t / top) * 100}%` }}>
-            {format(t)}
+            {tick(t)}
           </span>
         ))}
       </div>
