@@ -47314,6 +47314,21 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Row-lock waits at scale 1** (a364-31, 2026-12-22).
+Kept a compact-lock cancellation test. Two writers queue behind an
+uncommitted update. SKIP LOCKED skips it and NOWAIT fails. Cancel the
+first writer while it holds the tuple lock and waits on the owner's
+XID. The second must now wait on that XID, then update the original
+value on rollback. Omitting the tuple release strands the second writer.
+No change to the lock manager. Holding its mutex through the conflict
+recheck after a grant gained 8.3% TPS in a noisy timed comparison
+but lost 2.1% with fixed work. Moving the tuple queue head straight to
+the new holder's XID cut context switches but lost 5.8% TPS. More
+socket polling gained only 2% with unreliable instruction counts.
+At c8 roll used fewer cycles than PostgreSQL 18.6 but ran at lower
+clocks. The CPU time and throughput gaps remain open. See BENCH.
+Patches in ~/.cache/a364/patches/w31-*.
+
 **Explicit WAL commit delays** (cand/a364-27f, 2026-12-22).
 Default zero skips sibling tracking, allocation and sleep. A synchronous
 WAL leader with positive commit_delay counts top-level XID locks across

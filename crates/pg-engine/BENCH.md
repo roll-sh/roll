@@ -36059,6 +36059,39 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Row-lock waits in TPC-B-like, scale 1 (a364-31, 2026-12-22)
+
+| Plain dist e097aa1541 / experiment | Client count | TPS | CPU µs/op | User kcycles/op | Peak MiB |
+|---|---|---:|---:|---:|---:|
+| Reuse mutex after grant | TPC-B 1 | 2758 / 2726 | 345.91 / 350.51 | 590 / 599 | 59.2 / 59.1 |
+| | TPC-B 8 | 3585 / 3881 | 529.67 / 515.81 | 779 / 746 | 86.5 / 86.7 |
+| | INSERT 8 | 37022 / 37522 | 81.62 / 80.34 | 173 / 171 | 133.4 / 131.5 |
+| Same change, fixed work | TPC-B 1 | 2878 / 2915 | 333.41 / 328.96 | 595 / 584 | 63.2 / 63.1 |
+| | TPC-B 8 | 3577 / 3501 | 584.85 / 582.70 | 737 / 766 | 91.6 / 93.2 |
+| Also move the tuple queue head to the next XID wait before waking it | TPC-B 1 | 2784 / 3027 | 342.06 / 313.41 | 590 / 572 | 59.4 / 60.9 |
+| | TPC-B 8 | 3988 / 3758 | 491.57 / 539.31 | 793 / 731 | 88.3 / 89.0 |
+| | INSERT 8 | 36799 / 34836 | 81.60 / 84.43 | 174 / 178 | 133.8 / 133.2 |
+
+| Conditions | Results |
+|---|---|
+| Lane B, format 4, fsync and synchronous_commit on, 2 GiB cache | Base/new/new/base. Server cgroup counters include final CHECKPOINT, TPS excludes it. Peak anon + shmem sampled every 200 ms. No transaction failures. |
+| Timed | Fresh servers, pgbench 18.6 prepared, 10 s c1 j1 then 10 s c8 j4. INSERT c8 for 5 s after 100k OLTP load. |
+| Mutex reuse, 0.63 foreign cores | TPC-B c8 TPS −0.10% and +17.39%. In the latter pair foreign load on server CPUs was 0.81 cores on base and 0.23 on new. |
+| Fixed work, 0.14 foreign cores | Two live servers, equal seeds. 8k warm, 16k c1 and 28k c8 per pass. TPS at c8 −6.70% and +2.45%. Connection instructions −0.61%. Only the faster new pass had autovacuum, adding 47.9k instructions/op. |
+| Direct handoff, 0.80 foreign cores | TPC-B c8 context switches 10.95 to 10.02 per transaction. TPS fell 5.76% and CPU rose 9.71%. |
+| Earlier socket polling experiment on c6370856c6, 0.28 foreign cores | Excluding parked lock waiters from the poll budget gave +2.01% TPC-B c8 TPS, −2.04% CPU. Connection instruction counters exceeded cgroup totals by 9–22%. Dropped all three experiments. |
+
+| Fixed 28k TPC-B c8 j4 per pass | TPS | CPU µs/txn | User instructions | Total cycles | Reference cycles | Effective GHz | Switches/txn |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PostgreSQL 18.6 | 4532 | 487.68 | 504123 | 1594079 | 1361797 | 3.51 | 13.66 |
+| Plain dist e097aa1541 | 3724 | 554.58 | 307445 | 1166579 | 1484730 | 2.36 | 10.77 |
+
+| Clock comparison | Details |
+|---|---|
+| Lane B, 0.32 foreign cores, peak 0.83 | PG/roll/roll/PG on fresh servers. Same seed, 12k c1 warm, scale 1 prepared. Verified PG 18.6 via SELECT version(). Excluded reverse order at 1.45 foreign cores. |
+| Server cgroup, no multiplexing | Per-pass GHz from 3.00 × cycles / ref-cycles on Xeon W-2295 with intel_pstate powersave. PG 3.47 and 3.55, roll 2.52 and 2.20. No governor change. |
+| Scope | Roll used 26.8% fewer cycles but 9.0% more reference cycles, 13.7% more CPU time and delivered 17.8% fewer TPS. The clock difference explains the reversal in cycle rankings. This does not predict equal-clock throughput. |
+
 ## Explicit commit_delay and commit_siblings (cand/a364-27e, 2026-12-22)
 
 | Lane B wire timings, 60000 µs setting, 0.19 foreign cores | PostgreSQL 18.6 ms | Plain dist f57a3d6ebe ms |
