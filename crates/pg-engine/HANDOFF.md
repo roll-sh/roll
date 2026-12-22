@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Integer btree sizing and heap buffers (cand/a367-19, 2026-12-22)
+
+Single integer and date keys without INCLUDE use the existing encoder and a fixed
+16-byte tuple size. Checked builds compare the complete key with the general encoding.
+Once an INSERT … SELECT sink opens, reuse its heap key and row buffers unless AFTER
+events need the key. COPY still holds rows for TID stamping. Large buffers are released.
+PostgreSQL 18.6 matched 43 forced-spill outputs including page counts and errors.
+A mutant lost both external values on primary-key lookup after reopen.
+Plain dist OLTP instructions 2.207 → 2.150 G and analytic 6.392 → 6.333 G.
+Init instructions flat. Its +3.7% wall in the pair reversed in isolation (−2.4%).
+Merged PGO beat the 18.6 reference on all three loads in instructions, cycles, mean
+client time and memory. Init had one extra high-instruction run and +5% median time
+vs the PGO base, with −0.5% mean. No init speed claim. Nothing dropped.
+Plain dist remains above PG by 0.101 G instructions for OLTP and 0.037 G for init.
+
 ## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
 
 For a bulk load's initially empty unique btrees, keep a buffer per index.
