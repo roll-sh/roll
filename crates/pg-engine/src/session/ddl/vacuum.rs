@@ -1192,7 +1192,15 @@ impl Ddl<'_, '_> {
             return Ok(tuples);
         }
         let m = self.measure_rows(t, (!vacuum).then_some(None))?;
-        let pages = self.heap_pages(t, &m);
+        let mut pages = self.heap_pages(t, &m);
+        if vacuum && m.rows == 0 && pages > 0
+            && crate::exec::sizing::may_truncate_empty(t, self.ctx)
+            && self.try_lock(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?
+            && let Some(report) = crate::exec::sizing::truncate_empty(t, self.ctx)
+        {
+            self.vacuumed = Some((t.oid, report, None));
+            pages = 0;
+        }
         let tuples = m.rows as f64;
         let before = self.cat.relstats.get(&t.oid).map_or(0, |s| s.allvisible);
         let modelled = if vacuum {

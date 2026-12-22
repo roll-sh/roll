@@ -3495,6 +3495,50 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Heap model memory and matched connections (cand/a367-22, 2026-12-22)
+
+| Fresh connect 100, quick scoreboard with SCRAM | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| Whole phase, s | 6.969 | 4.351 | 4.538 | 7.531 |
+| 50 connects with SELECT 1, ms each | 17.986 | 5.557 | 7.386 | 17.940 |
+| Server CPU, s | 2.660 | 0.366 | 0.384 | 2.568 |
+| Peak anon + shmem, MiB | 244.348 | 48.656 | 47.078 | 243.941 |
+
+| Plain dist base, SF 0.05 after 3.5 s disconnected | Default | Close after 1 s | Close after 1 s | Default |
+|---|---:|---:|---:|---:|
+| Before repeat, MiB | 154.18 | 62.91 | 98.52 | 154.87 |
+| After repeat, MiB | 154.61 | 205.29 | 208.09 | 155.69 |
+| Server CPU during gap, s | 0.0004 | 0.7432 | 0.7174 | 0.0005 |
+| Repeat, G user instructions | 5.605 | 8.104 | 8.105 | 5.608 |
+| Repeat, G user cycles | 3.927 | 5.212 | 5.085 | 3.714 |
+| Repeat, s | 1.496 | 1.668 | 1.667 | 1.594 |
+
+| Verify probe, SF 0.05, bytes after all 22 queries | Base | Range alone | Range and scan by row number |
+|---|---:|---:|---:|
+| Heap and btree model capacity | 43,414,854 | 38,479,218 | 31,106,046 |
+| Used block cache | 73,747,792 | 73,747,792 | 73,747,792 |
+
+| Plain dist, SF 0.05, mean of both orders | Base | Candidate | Change |
+|---|---:|---:|---:|
+| After load, MiB | 137.95 | 131.12 | −5.0% |
+| After first pass, MiB | 157.07 | 148.29 | −5.6% |
+| Before repeat, MiB | 154.64 | 146.83 | −5.1% |
+| After repeat, MiB | 157.59 | 150.05 | −4.8% |
+| Load, G user instructions / G user cycles / s | 15.036 / 7.619 / 3.004 | 15.052 / 7.983 / 2.981 | +0.1% / +4.8% / −0.8% |
+| First pass, same units | 5.997 / 3.984 / 1.674 | 5.914 / 3.983 / 1.569 | −1.4% / 0.0% / −6.3% |
+| Repeat, same units | 5.604 / 3.963 / 1.522 | 5.546 / 3.869 / 1.551 | −1.0% / −2.4% / +1.9% |
+| Timing control, load | 15.034 / 7.515 / 2.570 | 15.061 / 7.501 / 2.568 | +0.2% / −0.2% / −0.1% |
+| Timing control, first pass | 5.997 / 3.961 / 1.544 | 5.915 / 3.939 / 1.543 | −1.4% / −0.6% / −0.1% |
+| Timing control, repeat each query three times | 16.927 / 11.727 / 3.074 | 16.748 / 11.352 / 2.828 | −1.1% / −3.2% / −8.0% |
+| After three repetitions, MiB | 158.60 | 150.96 | −4.8% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Base `c6370856c6` (same tree as `88ad179e6a`), candidate `cbc89542dc`. Plain dist, 2 GiB cache, SCRAM. |
+| Lane A, foreign cores | Connect 0.37 / 0.59, close 0.83 / 0.83, probe 0.62 / 0.73 / 0.63, main 0.92 / 0.87, timing control 0.84 / 0.79. |
+| TPC-H | Fresh server per arm, load then all 22 queries, disconnect for 3.5 s, then all 22 again. Row counts and hashes matched every pass. |
+| Counters | Whole server cgroup user counters, client wall time, cgroup anon + shmem at phase boundaries. Model capacity includes reserved space. The close experiment includes saving, reopening and warming caches. |
+
 ## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
 
 | Quick scoreboard with SCRAM, fresh clusters, DDL then connect | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
@@ -35981,6 +36025,29 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Eight-client write profiles after writer-aware grouping (2026-12-22)
+
+| Plain dist, format 4, synchronous | Foreign cores | TPS | User kcycles/op | Kernel kcycles/op | CPU µs/op | LLC misses/op | Switches/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| INSERT 0790eecbca | 0.20 | 37270 | 174 | 137 | 81 | 88 | 3.58 |
+| INSERT PostgreSQL 18.6 | 0.20 | 41778 | 145 | 132 | 72 | 30 | 2.97 |
+| INSERT 2111456cf0 | 0.18 | 36532 | 176 | 138 | 83 | 105 | 3.66 |
+| INSERT 0790eecbca | 0.18 | 36518 | 174 | 136 | 83 | 98 | 3.65 |
+| TPC-B-like 0790eecbca | 0.20 | 3620 | 709 | 452 | 575 | 439 | 10.75 |
+| TPC-B-like PostgreSQL 18.6 | 0.20 | 4633 | 856 | 756 | 479 | 167 | 13.65 |
+| TPC-B-like 2111456cf0 | 0.21 | 3660 | 689 | 448 | 568 | 298 | 10.76 |
+| TPC-B-like 0790eecbca | 0.21 | 3596 | 710 | 452 | 577 | 453 | 10.77 |
+
+| Conditions | Lane B, 2 GiB cache, two passes per arm |
+|---|---|
+| Comparisons | Separate new/PG/PG/new and base/new/new/base. 0790eecbca is cand/a364-27b. 2111456cf0 has the base engine code. |
+| INSERT | 5 s after 100k load. Counts, distinct IDs and timestamps matched. |
+| TPC-B-like | pgbench scale 1, prepared, 10 s warm c1 then 10 s c8 j4. Base to new +1.5% and −4.8% TPS. No compactions. |
+| Counters | Server cgroup includes CHECKPOINT, TPS excludes it. In roll TPC-B the split connection instruction sum exceeded the total by 12–17%. Treat perf counts there as indicative. |
+| Separate profiles | roll / PG, perf cycles period 4000003 including kernel. Sync timing via fdatasync wrapper / pg_stat_io. |
+| INSERT, 0.11 foreign | Futex 8.23 / 8.14%, fdatasync 6.59 / 7.11%, 0.450 / 0.435 syncs per op at 36.58 / 39.88 µs. Group commit 14.38% of roll user samples including memtable insert 7.70%. |
+| TPC-B, 0.15 foreign | Futex 3.91 / 0.99%, fdatasync 3.48 / 3.49%, 1.00 sync per op at 41.56 / 35.36 µs. UpdateNode in 308 of roll's 339 futex stacks, wait_group in zero. |
 
 ## Single-row integer groups in a batch (cand/a364-26, 2026-12-21)
 
