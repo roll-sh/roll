@@ -41556,6 +41556,22 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
+
+SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
+ungrouped, order-independent aggregate over an unprunable heap, check a single
+btree bitmap on its entries and feed the exact row keys to the scan chunks.
+Keep the serial path and its statistics intact until the chunks start.
+q09 spent 79.8% in nested loops. Batch full equality probes on all-visible heaps
+and sort equal keys by HOT root before the multi-get. The order test starts at
+5533 without the sort and 12901 with it, matching PostgreSQL 18.6.
+At SF 0.05, merged PGO cut q06 to 119.5 M instructions, 22.9 M above PG despite
+13.45 vs 15.1 ms. q09 reached 515.9 M vs PG's 517.4 M but took 103 vs 70 ms.
+See BENCH "TPC-H bitmap aggregates and full-key joins". All 22 SF1 hashes match.
+SF1 PGO cycles +0.09%, elapsed −0.68%. Watch q03 and q13. In a separate 16-run
+counter pair cycles rose 1.62% and 2.12%. Both fell under sampling. q13's two
+counter deltas were −8.77% and +15.74%. Follow up on q06 key selection and q09 probes.
+
 ## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
 
 SF 0.05 q18 spent 78% of instructions in the grouping below HAVING. When the caller
