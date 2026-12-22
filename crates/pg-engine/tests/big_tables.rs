@@ -3432,6 +3432,33 @@ fn generated_load_between_small_writes() {
     assert_eq!(rows(&mut s, "SELECT count(*), sum(n) FROM b"), ["[Int8(12000), Int8(72006000)]"]);
 }
 
+/// NULLs skip locking but still need distinct entries. Vary the length and
+/// direction of the second unique key, with a nonunique index between them.
+#[test]
+fn fresh_unique_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    with_max_versions(500, || {
+        let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE uk(id int PRIMARY KEY, grp int, code text);
+            CREATE INDEX uk_grp ON uk(grp);
+            CREATE UNIQUE INDEX uk_code ON uk(code DESC NULLS LAST, grp);
+            INSERT INTO uk SELECT g, g % 7, CASE WHEN g % 5 <> 0 THEN repeat('x', g % 90) || g END
+                FROM generate_series(1, 12000) g;
+            VACUUM ANALYZE uk");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        same_both_ways(&mut s, &[
+            "SELECT id FROM uk WHERE id BETWEEN 9990 AND 10010 ORDER BY id",
+            "SELECT grp, count(*) FROM uk WHERE code IS NULL GROUP BY grp ORDER BY grp",
+            "SELECT code, grp FROM uk WHERE code >= 'xxxx' ORDER BY code DESC NULLS LAST, grp LIMIT 50",
+        ]);
+        assert_eq!(s.query("INSERT INTO uk VALUES (12001, 1, 'x1')").unwrap_err().code, "23505");
+    });
+}
+
 /// An INSERT … SELECT from another table into unique indexes empty as it starts takes COPY's
 /// checks (`dml::FreshUnique`, `SELECT_FRESH`) and its sink: a duplicate among its own rows
 /// fails with the key and leaves no row; it waits for another transaction writing one of its
