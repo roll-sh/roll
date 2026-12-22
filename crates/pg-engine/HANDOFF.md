@@ -13932,6 +13932,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
+
+Generated rows take typed literals in one projection. Staged row IDs use fixed-stride keys.
+One checked index fits inline. Btree sizing runs once, with the tuple mask checked before
+uniqueness and the page limit after it. INSERT and UPDATE matched PostgreSQL 18.6 on both
+limits and dead TIDs. Checks included 10,001 rows with two nextval calls and 64 KiB spills.
+Plain dist against 2e0e07b0d0, independent of a367-16. Instructions fell 5.9% for pgbench
+init, 1.3% for OLTP and 0.7% for analytic. Cycles fell in both orders for all three.
+The slower reverse-order init wall did not repeat in isolation (203.1 → 180.6 ms overall).
+Analytic peak rose 3 MiB after both loads, flat in isolation. Nothing dropped. Next try
+reusing the unique key prefix for OLTP index entries (0.188 G instructions above PG).
+a367-16 changes INSERT … SELECT only. Its reviewer found two older gaps past the model.
+After 100 rows, TRUNCATE and 12k new rows rolled back, VACUUM reports 184 pages vs PG 2.
+After TRUNCATE and an autocommit load failing NOT NULL on row 11k, VACUUM leaves 169 vs 0.
+
 ## Heap sizing and VACUUM FULL (cand/a367-14, 2026-12-22)
 
 Size the row, detect NULLs and check for potentially copied compression

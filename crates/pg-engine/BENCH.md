@@ -3495,6 +3495,40 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
+
+| Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|---:|
+| pgbench init s1, G instructions | 1.054 | 1.259 | 1.185 | 1.185 | 1.259 | −5.9% |
+| pgbench init s1, G cycles | 0.541 | 0.528 | 0.463 | 0.487 | 0.504 | −8.0% |
+| pgbench init s1, client ms | 206.9 | 199.6 | 195.8 | 218.9 | 195.8 | +4.9% |
+| pgbench init s1, peak anon + shmem MiB | 112.5 | 47.3 | 48.9 | 48.9 | 49.5 | +1.0% |
+| OLTP 100k, G instructions | 2.049 | 2.267 | 2.237 | 2.237 | 2.267 | −1.3% |
+| OLTP 100k, G cycles | 0.961 | 1.092 | 0.977 | 0.971 | 1.006 | −7.2% |
+| OLTP 100k, client ms | 314.0 | 352.2 | 319.2 | 301.9 | 374.1 | −14.5% |
+| OLTP 100k, peak anon + shmem MiB | 115.9 | 64.6 | 61.5 | 66.6 | 64.8 | −1.0% |
+| Analytic 200k, G instructions | 6.399 | 6.465 | 6.420 | 6.418 | 6.464 | −0.7% |
+| Analytic 200k, G cycles | 3.290 | 2.793 | 2.666 | 2.650 | 2.822 | −5.3% |
+| Analytic 200k, client ms | 939.0 | 835.2 | 786.9 | 738.8 | 762.2 | −4.5% |
+| Analytic 200k, peak anon + shmem MiB | 141.1 | 96.0 | 98.4 | 98.6 | 94.9 | +3.2% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Plain dist on `2e0e07b0d0` and `0ea046659f`. Same-day PostgreSQL 18.6 Alpine means from a367-15. |
+| Lane A | Foreign cores 0.23 both reference orders, 0.32 for base then candidate, 0.37 in reverse. |
+| Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
+| Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
+| Validation | Four ordered digests and 19 relation page and tuple counts matched PostgreSQL in both orders. |
+
+| Isolated controls, same builds and settings | Base first | Candidate second | Candidate first | Base second | Mean change |
+|---|---:|---:|---:|---:|---:|
+| pgbench init, five new databases per arm, 0.39 / 0.28 foreign cores, client ms | 204.3 | 186.0 | 175.2 | 202.0 | −11.1% |
+| pgbench init, G cycles | 0.504 | 0.457 | 0.465 | 0.486 | −6.9% |
+| Analytic, three fresh clusters per arm, 0.71 / 0.66 foreign cores, peak anon + shmem MiB | 78.19 | 77.08 | 78.54 | 77.70 | −0.2% |
+| Analytic, peak RSS MiB | 114.49 | 113.27 | 115.11 | 114.30 | −0.2% |
+| Analytic, G cycles | 2.890 | 2.722 | 2.666 | 2.733 | −4.2% |
+| Analytic, client ms | 813.7 | 764.0 | 781.8 | 781.6 | −3.1% |
+
 ## Heap sizing and copied compression in one pass (cand/a367-14, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 | Base | Candidate | Candidate | Base | Mean change |
