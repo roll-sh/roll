@@ -234,6 +234,10 @@ pub struct SstMeta {
     /// May contain a user key extending another. Older writers didn't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefixes: Option<bool>,
+    /// Checked legacy file. Reconstruct only these physical block
+    /// ranges [start, end) on reopen. Empty means already in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_spans: Option<Box<[(u32, u32)]>>,
     pub min_ts: u64,
     pub max_ts: u64,
     /// A transaction's spilled run linked in as its commit's file (`Store::commit_sorted`):
@@ -1673,6 +1677,7 @@ impl SstWriter {
             entries: self.entries,
             first_key: self.first_key.unwrap_or_default(),
             prefixes: Some(self.prefixes),
+            legacy_spans: None,
             overlap: false,
             last_key: self.prev_key,
             min_ts: if self.min_ts == u64::MAX {
@@ -4499,6 +4504,20 @@ impl Overlay {
         self.ents[j].src as usize
     }
 
+    /// The first stop after clearing an overlay, before all versions
+    /// of the exclusive upper bound. Write directly into its key buffer.
+    pub fn limit_at_user(&mut self, k: &[u8]) -> bool {
+        debug_assert!(!self.limited);
+        if k.len() > ZK - 8 {
+            return false;
+        }
+        self.limit = [0; ZK];
+        self.limit[..k.len()].copy_from_slice(k);
+        self.limit_len = k.len() + 8;
+        self.limited = true;
+        true
+    }
+
     /// A run stops at `k` (a source's first entry not read, or the scan's end) once past the
     /// entries below it, when below the limit set: those at or past it are left out. False: a
     /// key too long to be a stop (no list then).
@@ -5760,6 +5779,9 @@ impl SstReader {
         if reader.meta.prefixes.is_none() {
             reader.check_order()?;
         }
+        if reader.meta.legacy_spans.as_ref().is_some_and(|spans| !spans.is_empty()) {
+            reader.restore_order()?;
+        }
         Ok(reader)
     }
 
@@ -6013,6 +6035,11 @@ impl SstReader {
             return self.lower_block(seek);
         }
         let i = self.index.find_inner::<BATCH>(seek);
+        // The byte search is exact for equal-width separators and probe,
+        // even on a miss. Keep the end offsets out of this fast path.
+        if self.index.width == seek.len() && !seek.is_empty() {
+            return i;
+        }
         // An absent probe could be the prefix of a stored key. Don't
         // cache a block past it as covering all the keys from the probe.
         if (i > 0 && self.index.key(i - 1).len() > seek.len()
@@ -6042,7 +6069,7 @@ impl SstReader {
     pub(super) fn user_block(&self, key: &[u8]) -> usize {
         if !self.prefixes() {
             let i = self.index.find(key);
-            if i == self.block_count() || user_key(self.index.key(i)) >= key {
+            if self.index.width == key.len() + 8 || i == self.block_count() || user_key(self.index.key(i)) >= key {
                 return i;
             }
         }
@@ -6217,6 +6244,8 @@ struct BlockIndex {
     /// Each block's offset, stored length and entry count (format 2's index records it;
     /// format 1's: 0, not known).
     at: Vec<(u64, u32, u32)>,
+    /// Common length of all block separators, or zero for a mixed index.
+    width: usize,
     /// The bytes every last key starts with.
     common: usize,
     /// Each last key's 8 bytes after `common`, as a big-endian number (zeros past its
@@ -6285,7 +6314,13 @@ impl BlockIndex {
         }
         // (Sorted keys: what the first and last share, all share.)
         let (a, b) = (self.key(0), self.key(n - 1));
+        let width = a.len();
         self.common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        self.width = if self.ends.windows(2).all(|e| (e[1] - e[0]) as usize == width) {
+            width
+        } else {
+            0
+        };
         let words: Vec<u64> = (0..n).map(|i| word(self.key(i).get(self.common..).unwrap_or_default())).collect();
         self.top = words.iter().step_by(TOP).copied().collect();
         let long = words.windows(RUN + 1).any(|r| r[0] == r[RUN]);
@@ -6461,7 +6496,7 @@ mod tests {
                 .collect();
             keys.sort();
             keys.dedup();
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), width: 0, common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             for k in &keys {
                 ix.keys.extend_from_slice(k);
                 ix.ends.push(ix.keys.len() as u32);
@@ -6491,7 +6526,7 @@ mod tests {
     fn batched_block_bounds() {
         let key = |id: u32, version: u64| [id.to_be_bytes().as_slice(), &version.to_be_bytes()].concat();
         for gap in [0, 1000] {
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), width: 0, common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             let mut keys = Vec::new();
             for i in 1..=256 {
                 let id = i * 5 + if i > 100 { gap } else { 0 };

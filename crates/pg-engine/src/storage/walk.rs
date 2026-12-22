@@ -56,7 +56,9 @@ struct Gap {
 
 /// The user key of the first entry of memtable `m` at or after `start` (None: none).
 fn mem_next(m: &Memtable, start: &[u8]) -> Option<Vec<u8>> {
-    m.map.range::<super::Version, _>((Bound::Included(super::Version::of(&super::order::first(start))), Bound::Unbounded)).next().map(|e| user_key(e.key()).to_vec())
+    let key = super::order::probe(start);
+    let lower = Bound::Included(super::Version::of(&key));
+    m.map.range::<super::Version, _>((lower, Bound::Unbounded)).next().map(|e| user_key(e.key()).to_vec())
 }
 
 /// The user key of the first entry of file `f` at or after `start` (None: none).

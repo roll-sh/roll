@@ -370,6 +370,10 @@ pub fn read_class(c: &Catalog) {
     });
 }
 
+pub(crate) fn relation_name_range() -> (Vec<u8>, Vec<u8>) {
+    tag_range(NAMES)
+}
+
 /// Decode a relation-name index key for the storage upgrade warning.
 pub(crate) fn relation_name_key(k: &[u8]) -> Option<(u32, String)> {
     let [NAMES, _, name @ ..] = k.strip_prefix(RECORD_PREFIX)? else { return None };

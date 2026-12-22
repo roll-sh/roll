@@ -1173,11 +1173,49 @@ impl From<Unwritten> for crate::error::Error {
 }
 
 impl Store {
-    pub(crate) fn legacy_prefixes(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+    /// Merge the legacy files before looking for prefix pairs. The
+    /// members can be in separate, individually well-ordered files.
+    /// Restrict this diagnostic to the namespaces the caller can decode.
+    pub(crate) fn legacy_prefixes(
+        &self,
+        ranges: &[(&[u8], &[u8])],
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>> {
         let mut keys = std::collections::BTreeSet::new();
         let view = self.view();
-        for f in view.l0.iter().chain(&view.l1) {
-            if f.legacy_order() { f.affected_keys(&mut keys)?; }
+        for &(start, end) in ranges {
+            let relevant = |f: &&Arc<SstReader>| f.meta.legacy_spans.is_some() && f.overlaps(start, end);
+            let mut files: Vec<_> = view
+                .l0
+                .iter()
+                .filter(relevant)
+                .map(|f| Cursor::level(vec![f.clone()], start, end))
+                .collect();
+            let level: Vec<_> = view.l1.iter().filter(relevant).cloned().collect();
+            if !level.is_empty() {
+                files.push(Cursor::level(level, start, end));
+            }
+            if files.is_empty() {
+                continue;
+            }
+            let mut merge = Merge::new(files, end.to_vec());
+            let mut last = Vec::new();
+            let mut prefix = Vec::new();
+            while let Some(i) = merge.min_cols()? {
+                let k = user_key(merge.sources[i].head_key().expect("a ranked head"));
+                if !k.starts_with(&prefix) {
+                    prefix.clear();
+                }
+                if prefix.is_empty() && !last.is_empty() && last.len() < k.len() && k.starts_with(&last) {
+                    prefix.clone_from(&last);
+                    keys.insert(last.clone());
+                }
+                if !prefix.is_empty() {
+                    keys.insert(k.to_vec());
+                }
+                last.clear();
+                last.extend_from_slice(k);
+                merge.sources[i].advance();
+            }
         }
         Ok(keys)
     }
@@ -1656,11 +1694,11 @@ impl Store {
         if held + v.memtables().map(|m| m.bytes() as u64).sum::<u64>() < bytes {
             return false;
         }
-        let end_key = order::first(end);
+        let end_key = order::probe(end);
         let upper = if end.is_empty() { Bound::Unbounded } else { Bound::Excluded(Version::of(&end_key)) };
         let mut walked = 0;
         for m in v.memtables() {
-            for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), upper)) {
+            for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::probe(start))), upper)) {
                 held += (e.key().len() + e.value().as_ref().map_or(0, |v| v.len())) as u64;
                 walked += 1;
                 if held >= bytes || walked >= RANGE_WALK {
@@ -1724,7 +1762,7 @@ impl Store {
         }
         for m in v.memtables() {
             if m.max_ts.load(Ordering::Acquire) > ts
-                && m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), Bound::Excluded(Version::of(&order::first(end))))).any(|e| sst::key_ts(e.key()) > ts)
+                && m.map.range::<Version, _>((Bound::Included(Version::of(&order::probe(start))), Bound::Excluded(Version::of(&order::probe(end))))).any(|e| sst::key_ts(e.key()) > ts)
             {
                 return true;
             }
@@ -1746,7 +1784,7 @@ impl Store {
         let mut keys: Vec<Vec<u8>> = Vec::new();
         for m in v.memtables() {
             if m.max_ts.load(Ordering::Acquire) > ts {
-                for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::first(start))), Bound::Excluded(Version::of(&order::first(end))))) {
+                for e in m.map.range::<Version, _>((Bound::Included(Version::of(&order::probe(start))), Bound::Excluded(Version::of(&order::probe(end))))) {
                     if sst::key_ts(e.key()) > ts {
                         keys.push(user_key(e.key()).to_vec());
                     }
@@ -2955,7 +2993,7 @@ impl Store {
         }
         Ok(!view.memtables().any(|m| {
             m.map
-                .range::<Version, _>((Bound::Included(Version::of(&order::first(lo))), Bound::Unbounded))
+                .range::<Version, _>((Bound::Included(Version::of(&order::probe(lo))), Bound::Unbounded))
                 .next()
                 .is_some_and(|e| user_key(e.key()) <= hi)
         }))
@@ -4390,6 +4428,18 @@ enum Cursor {
     },
 }
 
+/// Keep the same allocation when the next batch resumes at a version
+/// or a reseek moves to the start of another user key.
+fn reuse_from(from: &mut Bound<Vec<u8>>, key: &[u8]) -> Vec<u8> {
+    let mut buf = match std::mem::replace(from, Bound::Unbounded) {
+        Bound::Included(k) | Bound::Excluded(k) => k,
+        Bound::Unbounded => Vec::new(),
+    };
+    buf.clear();
+    buf.extend_from_slice(key);
+    buf
+}
+
 impl Cursor {
     fn mem(mem: Arc<Memtable>, start: &[u8], end: &[u8]) -> Cursor {
         Cursor::Mem {
@@ -4425,8 +4475,10 @@ impl Cursor {
         match self {
             Cursor::Mem { buf, from, end: e, done, batch, .. } => {
                 buf.clear();
-                *from = Bound::Included(order::first(start));
-                *e = order::limit(end);
+                let mut key = reuse_from(from, start);
+                key.extend_from_slice(&[0; 8]);
+                *from = Bound::Included(key);
+                order::set_limit(e, end);
                 *done = false;
                 *batch = MIN_BATCH;
             }
@@ -4447,7 +4499,7 @@ impl Cursor {
                         return;
                     }
                 }
-                *s = order::limit(start);
+                order::set_limit(s, start);
                 *started = false;
                 *block = None;
                 *file = 0;
@@ -4546,7 +4598,7 @@ impl Cursor {
                     }
                     *batch = (*batch * 2).min(BATCH);
                     if let Some(k) = buf.back_key() {
-                        *from = Bound::Excluded(k.to_vec());
+                        *from = Bound::Excluded(reuse_from(from, k));
                     }
                 }
                 Ok(())
@@ -4630,7 +4682,7 @@ impl Cursor {
         }
         *batch = BATCH;
         if let Some(k) = buf.back_key() {
-            *from = Bound::Excluded(k.to_vec());
+            *from = Bound::Excluded(reuse_from(from, k));
         }
     }
 
@@ -5058,7 +5110,7 @@ impl Cursor {
                     buf.skip(1);
                 }
                 if buf.is_empty() && !*done {
-                    *from = Bound::Included(target.to_vec());
+                    *from = Bound::Included(reuse_from(from, target));
                     *batch = MIN_BATCH;
                 }
             }
@@ -5073,7 +5125,8 @@ impl Cursor {
             } => {
                 if !*started {
                     if start.is_empty() || order::cmp(target, start).is_gt() {
-                        *start = target.to_vec();
+                        start.clear();
+                        start.extend_from_slice(target);
                     }
                     return;
                 }
@@ -5090,7 +5143,8 @@ impl Cursor {
                     }
                 }
                 // Further on: positioned again as at the start (`fill`).
-                *start = target.to_vec();
+                start.clear();
+                start.extend_from_slice(target);
                 *started = false;
                 *block = None;
             }
@@ -6603,7 +6657,7 @@ impl Scan {
         let (list, peeked) = (&mut ov.0, &mut ov.1);
         list.clear();
         let mut np = 0;
-        if !end.is_empty() && !list.limit_at(&order::first(end)) {
+        if !end.is_empty() && !list.limit_at_user(end) {
             return Ok(false);
         }
         for &j in &m.rank[1..] {
@@ -9274,13 +9328,19 @@ mod tests {
     fn old_prefix_files_are_read_in_user_order_without_rewriting() {
         // Old flushes compared user || !ts. Put the short key last, as
         // they did, both inside a block and across blocks / L1 files.
-        for split in 0..3 {
+        for split in 0..5 {
             let dir = tempfile::tempdir().unwrap();
             let mut keys: Vec<_> = (90..100).map(|i| format!("k0-{i}")).collect();
             keys.push("k0-9".into());
             let mut manifest = Manifest { format: 2, next_id: 4, flushed_ts: 1, last_ts: 1, ..Default::default() };
             let mut original = Vec::new();
-            for (i, chunk) in keys.chunks(if split == 2 { 6 } else { keys.len() }).enumerate() {
+            let mut parts: Vec<_> = keys.chunks(match split {
+                2 => 6,
+                3 | 4 => 10,
+                _ => keys.len(),
+            }).collect();
+            if split == 4 { parts.reverse(); }
+            for (i, chunk) in parts.into_iter().enumerate() {
                 let mut w = SstWriter::create(dir.path(), i as u64 + 1, true).unwrap();
                 if split == 1 {
                     w.set_block_target(32);
@@ -9297,10 +9357,15 @@ mod tests {
             std::fs::write(dir.path().join("MANIFEST"), serde_json::to_vec(&manifest).unwrap()).unwrap();
             let s = Store::open(dir.path(), StoreOptions { background: false, sync: false, ..Default::default() }).unwrap();
             keys.sort();
-            if split != 2 {
-                let affected: Vec<_> = s.legacy_prefixes().unwrap().into_iter().collect();
-                assert_eq!(affected, keys.iter().map(|k| k.as_bytes().to_vec()).collect::<Vec<_>>());
-            }
+            let expected: std::collections::BTreeSet<_> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+            assert_eq!(s.legacy_prefixes(&[(b"k", b"l")]).unwrap(), expected);
+            s.close().unwrap();
+            drop(s);
+            let m: Manifest = serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST")).unwrap()).unwrap();
+            assert!(m.l0.iter().chain(&m.l1).all(|f| f.prefixes.is_some() && f.legacy_spans.is_some()));
+            assert_eq!(m.l0.iter().chain(&m.l1).any(|f| !f.legacy_spans.as_ref().unwrap().is_empty()), split < 3);
+            let s = Store::open(dir.path(), StoreOptions { background: false, sync: false, ..Default::default() }).unwrap();
+            assert_eq!(s.legacy_prefixes(&[(b"k", b"l")]).unwrap(), expected);
             for k in &keys {
                 assert_eq!(s.get(k.as_bytes(), 1).unwrap().as_deref(), Some(k.as_bytes()));
             }
@@ -9346,6 +9411,182 @@ mod tests {
             }
             let rows = s.scan(b"k0-90", b"", 4).map(|r| r.unwrap().1[0]).collect::<Vec<_>>();
             assert_eq!(rows, latest);
+        }
+    }
+
+    mod prefix_model {
+        use super::*;
+
+        struct Rng(u64);
+        impl Rng {
+            fn n(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+
+        /// Unpadded numbers plus 0x00 / 0xff tails: many strict prefix pairs, and tails that
+        /// compare against the inverted timestamp's 0xff bytes.
+        fn pkey(r: &mut Rng) -> Vec<u8> {
+            let mut k = format!("k{}", r.n(150)).into_bytes();
+            match r.n(8) {
+                0 => k.push(0),
+                1 => k.push(0xff),
+                2 => k.extend([0xff, 0xff]),
+                3 => k.extend([0xff, 0]),
+                _ => {}
+            }
+            k
+        }
+
+        fn opts() -> StoreOptions {
+            StoreOptions {
+                memtable_bytes: 16 << 10,
+                sync: false,
+                background: false,
+                l0_compaction_trigger: 3,
+                target_file_bytes: 8 << 10,
+                ..StoreOptions::default()
+            }
+        }
+
+        fn val(r: &mut Rng, round: u64) -> Bytes {
+            Bytes::from(format!("v{round}-{}", "x".repeat(20 + r.n(200) as usize)))
+        }
+
+        fn round(
+            s: &Arc<Store>,
+            model: &mut Model,
+            r: &mut Rng,
+            round: u64,
+            pins: &mut Vec<SnapshotPin>,
+        ) -> bool {
+            let mut reopen = false;
+            let mut writes: BTreeMap<Vec<u8>, Option<Bytes>> = BTreeMap::new();
+            let mode = r.n(5);
+            let n = if mode == 0 { 250 } else { 1 + r.n(12) };
+            for _ in 0..n {
+                let k = pkey(r);
+                // mode 1: deletions only (mark_dead / mark_runs paths)
+                let v = if mode == 1 {
+                    None
+                } else {
+                    (r.n(5) != 0).then(|| val(r, round))
+                };
+                writes.insert(k, v);
+            }
+            let range = (r.n(4) == 0).then(|| {
+                let (a, b) = (pkey(r), pkey(r));
+                let (a, mut b) = if a <= b { (a, b) } else { (b, a) };
+                if a == b || r.n(3) == 0 {
+                    b = a.clone();
+                    b.push(if r.n(2) == 0 { 0 } else { 0xff });
+                }
+                (a, b)
+            });
+            if let Some((a, b)) = &range {
+                writes.insert(rdel::marker_key(a), Some(Bytes::from(b.clone())));
+            }
+            let writes: Vec<_> = writes.into_iter().collect();
+            let ts = s.commit(writes.clone(), |_| Ok(())).unwrap();
+            if let Some((a, b)) = &range {
+                for (k, vs) in
+                    model.range_mut::<[u8], _>((Bound::Included(a.as_slice()), Bound::Excluded(b.as_slice())))
+                {
+                    if !writes.iter().any(|w| &w.0 == k) {
+                        vs.push((ts, None));
+                    }
+                }
+            }
+            for (k, v) in writes {
+                model.entry(k).or_default().push((ts, v));
+            }
+            match r.n(7) {
+                0 => s.flush_all().unwrap(),
+                1 | 2 => {
+                    s.rotate().unwrap();
+                    s.flush_all().unwrap();
+                    if r.n(2) == 0 {
+                        s.compact().unwrap()
+                    } else {
+                        s.maybe_compact().unwrap()
+                    }
+                    s.collect_ranges().unwrap();
+                }
+                3 => {
+                    if r.n(2) == 0 {
+                        s.close().unwrap();
+                    }
+                    reopen = true;
+                }
+                _ => {}
+            }
+            if !reopen {
+                retired(s, model);
+            }
+            if !reopen && r.n(4) == 0 {
+                pins.push(s.pin_visible());
+            }
+            reopen
+        }
+
+        /// Markers the store retired (collect_ranges, close): deleted at a ts of their own.
+        fn retired(s: &Store, model: &mut Model) {
+            for (k, vs) in model.iter_mut().filter(|(k, _)| rdel::is_marker(k)) {
+                if let Some((t, None)) = s.get_version(k, u64::MAX >> 1).unwrap()
+                    && vs.last().is_some_and(|l| l.0 < t)
+                {
+                    vs.push((t, None));
+                }
+            }
+        }
+
+        fn reopen(s: Arc<Store>, dir: &Path, pins: &mut Vec<SnapshotPin>, what: &str) -> Arc<Store> {
+            pins.clear();
+            let last = s.visible_ts();
+            drop(s);
+            let s = Store::open(dir, opts()).unwrap();
+            assert_eq!(s.visible_ts(), last, "{what}: recovered visible ts");
+            s
+        }
+
+        #[test]
+        fn rv_prefix_model() {
+            for seed in [0x9E37_79B9_7F4A_7C15u64, 7, 12345, 0xdead_beef] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut s = Store::open(dir.path(), opts()).unwrap();
+                let mut model: Model = BTreeMap::new();
+                let mut r = Rng(seed);
+                let mut pins = Vec::new();
+                for i in 0..70u64 {
+                    if round(&s, &mut model, &mut r, i, &mut pins) {
+                        s = reopen(s, dir.path(), &mut pins, &format!("seed {seed} round {i}"));
+                        retired(&s, &mut model);
+                    }
+                    check_at(&s, &model, s.visible_ts(), &format!("seed {seed} round {i}"));
+                    for p in &pins {
+                        check_at(&s, &model, p.ts, &format!("seed {seed} round {i}, pinned"));
+                    }
+                }
+                pins.clear();
+                for _ in 0..2 {
+                    s.rotate().unwrap();
+                    s.flush_all().unwrap();
+                    s.compact().unwrap();
+                    s.collect_ranges().unwrap();
+                }
+                let last = s.visible_ts();
+                for (_, vs) in model.iter_mut().filter(|(k, _)| rdel::is_marker(k)) {
+                    vs.push((last, None));
+                }
+                check_at(&s, &model, last, &format!("seed {seed} collected"));
+                s.close().unwrap();
+                drop(s);
+                let s = Store::open(dir.path(), opts()).unwrap();
+                check_at(&s, &model, last, &format!("seed {seed} reopened"));
+            }
         }
     }
 

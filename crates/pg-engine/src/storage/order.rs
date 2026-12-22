@@ -22,6 +22,25 @@ pub(super) fn first(k: &[u8]) -> Vec<u8> {
     super::mvcc_key(k, u64::MAX)
 }
 
+/// A temporary search bound. Ordinary probes fit on the stack.
+#[inline]
+pub(super) fn probe(k: &[u8]) -> SmallVec<[u8; 64]> {
+    let mut key = SmallVec::with_capacity(k.len() + 8);
+    key.extend_from_slice(k);
+    key.extend_from_slice(&[0; 8]);
+    key
+}
+
+/// Reuse a cursor's bound. Empty limits stay unbounded.
+pub(super) fn set_limit(out: &mut Vec<u8>, k: &[u8]) {
+    out.clear();
+    if !k.is_empty() {
+        out.reserve(k.len() + 8);
+        out.extend_from_slice(k);
+        out.extend_from_slice(&[0; 8]);
+    }
+}
+
 /// The first possible version after every version of this user key.
 pub(super) fn past(k: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(k.len() + 9);

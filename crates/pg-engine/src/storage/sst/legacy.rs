@@ -20,47 +20,6 @@ struct Span {
 }
 
 impl SstReader {
-    /// Every extension follows the shortest prefix consecutively in
-    /// the sorted view. The extensions can continue into disk blocks.
-    pub(in crate::storage) fn affected_keys(
-        &self,
-        out: &mut std::collections::BTreeSet<Vec<u8>>,
-    ) -> Result<()> {
-        let mut last = Vec::new();
-        let mut prefix = Vec::new();
-        let mut pos = BlockPos::default();
-        for (i, source) in self.legacy.iter().enumerate() {
-            if matches!(source, Source::Disk(_)) && prefix.is_empty() {
-                last.clear();
-                last.extend_from_slice(user_key(self.index.key(i)));
-                continue;
-            }
-            let b = self.block_with(i, false)?;
-            b.at(0, &mut pos);
-            while pos.index() < b.len() {
-                let k = user_key(pos.key());
-                if !k.starts_with(&prefix) {
-                    prefix.clear();
-                }
-                if prefix.is_empty()
-                    && !last.is_empty()
-                    && last.len() < k.len()
-                    && k.starts_with(&last)
-                {
-                    prefix.clone_from(&last);
-                    out.insert(last.clone());
-                }
-                if !prefix.is_empty() {
-                    out.insert(k.to_vec());
-                }
-                last.clear();
-                last.extend_from_slice(k);
-                b.step_key(&mut pos);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn check_order(&mut self) -> Result<()> {
         let mut spans: Vec<Span> = Vec::new();
         let mut pos = BlockPos::default();
@@ -112,30 +71,52 @@ impl SstReader {
             }
             spans.push(s);
         }
-        if !spans.iter().any(|s| s.repair) {
-            self.meta.prefixes = Some(false);
-            return Ok(());
+        let repairs: Vec<_> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.repair)
+            .map(|(i, s)| {
+                let end = spans.get(i + 1).map_or(self.block_count(), |s| s.start);
+                (s.start as u32, end as u32)
+            })
+            .collect();
+        if !repairs.is_empty() {
+            self.meta.first_key.clone_from(&spans[0].lo);
+            self.meta.last_key.clone_from(&spans.last().unwrap().hi);
         }
+        self.meta.prefixes = Some(!repairs.is_empty());
+        self.meta.legacy_spans = Some(repairs.into_boxed_slice());
+        Ok(())
+    }
+
+    pub(super) fn restore_order(&mut self) -> Result<()> {
         let mut index = BlockIndex::default();
         let mut sources = Vec::new();
-        for (i, s) in spans.iter().enumerate() {
-            let mut append = |source, last: &[u8], at| {
-                index.keys.extend_from_slice(last);
-                index.ends.push(index.keys.len() as u32);
-                index.at.push(at);
-                sources.push(source);
-            };
-            if !s.repair {
-                append(
-                    Source::Disk(s.start),
-                    self.index.key(s.start),
-                    self.index.at[s.start],
-                );
-                continue;
+        let mut pos = BlockPos::default();
+        let mut at = 0;
+        let mut append = |source, last: &[u8], loc| {
+            index.keys.extend_from_slice(last);
+            index.ends.push(index.keys.len() as u32);
+            index.at.push(loc);
+            sources.push(source);
+        };
+        let Some(spans) = self.meta.legacy_spans.as_deref() else {
+            return Ok(());
+        };
+        for &(start, end) in spans {
+            let (start, end) = (start as usize, end as usize);
+            if start < at || start >= end || end > self.block_count() {
+                return Err(internal(format!(
+                    "sst {}: invalid legacy block range",
+                    self.meta.id
+                )));
             }
-            let end = spans.get(i + 1).map_or(self.block_count(), |s| s.start);
+            for j in at..start {
+                append(Source::Disk(j), self.index.key(j), self.index.at[j]);
+            }
+            at = end;
             let mut entries = Vec::new();
-            for j in s.start..end {
+            for j in start..end {
                 let b = self.block_with(j, false)?;
                 b.at(0, &mut pos);
                 while pos.index() < b.len() {
@@ -158,7 +139,7 @@ impl SstReader {
                     })
                 {
                     let b = Block::decode_with(&raw, None, RLOG)?;
-                    let (off, len, _) = self.index.at[s.start];
+                    let (off, len, _) = self.index.at[start];
                     append(
                         Source::Sorted(Arc::new(b)),
                         k,
@@ -169,8 +150,9 @@ impl SstReader {
                 }
             }
         }
-        self.meta.first_key.clone_from(&spans[0].lo);
-        self.meta.last_key.clone_from(&spans.last().unwrap().hi);
+        for j in at..self.block_count() {
+            append(Source::Disk(j), self.index.key(j), self.index.at[j]);
+        }
         let bytes = sources
             .iter()
             .map(|s| match s {
@@ -182,7 +164,7 @@ impl SstReader {
         tracing::warn!(
             file = self.meta.id,
             bytes,
-            "restored legacy key order. Check deletes against a backup or transaction log. Lost deletion records cannot be recovered from this store"
+            "restored legacy key order. Older compactions could revert updates or undo deletes. Check against a backup or transaction log. Missing versions cannot be recovered from this store"
         );
         self.index = index;
         self.legacy = sources.into_boxed_slice();

@@ -719,7 +719,9 @@ fn smallest_key(view: &View, from: &[u8], end: &[u8], held: &mut [Held], pos: &m
     // (A key past `end` is no answer: a memtable without keys of the range's relation isn't
     // read.)
     for m in view.memtables().filter(|m| m.may_hold_range(from, end)) {
-        if let Some(e) = m.map.range::<super::Version, _>((Bound::Included(super::Version::of(&super::order::first(from))), Bound::Unbounded)).next() {
+        let key = super::order::probe(from);
+        let lower = Bound::Included(super::Version::of(&key));
+        if let Some(e) = m.map.range::<super::Version, _>((lower, Bound::Unbounded)).next() {
             take(e.key());
         }
     }
@@ -764,7 +766,18 @@ fn file_first(
         }
         return Ok(());
     }
-    let first_file = ssts.partition_point(|s| user_key(&s.meta.last_key) < from);
+    // A different relation or index usually decides the order in one
+    // word. Only compare bytes belonging to the user on either side.
+    let first_file = match from.first_chunk::<8>() {
+        Some(prefix) => ssts.partition_point(|s| {
+            let last = user_key(&s.meta.last_key);
+            match last.first_chunk::<8>() {
+                Some(p) if p != prefix => p < prefix,
+                _ => last < from,
+            }
+        }),
+        None => ssts.partition_point(|s| user_key(&s.meta.last_key) < from),
+    };
     for sst in &ssts[first_file.min(ssts.len())..] {
         let first = sst.user_block(from);
         for b in first..sst.block_count() {

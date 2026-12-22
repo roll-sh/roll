@@ -272,7 +272,8 @@ impl Database {
                 c
             }
         };
-        for k in store.legacy_prefixes()? {
+        let (from, to) = crate::catalog::stored_ix::relation_name_range();
+        for k in store.legacy_prefixes(&[twophase::record_range(), (&from, &to)])? {
             if let Some(gid) = k.strip_prefix(twophase::PREFIX).and_then(|b| std::str::from_utf8(b).ok()) {
                 tracing::warn!(database = ?name, ?gid, "legacy prefix key: verify prepared transaction outcome before finishing it");
             } else if let Some((oid, relation)) = crate::catalog::stored_ix::relation_name_key(&k) {
