@@ -36188,6 +36188,51 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Branch-row handoff in TPC-B-like, scale 1 (a364-32, 2026-12-22)
+
+| Mean µs per linked transaction | PostgreSQL 18.6 | Plain dist 46fb514619 |
+|---|---:|---:|
+| Release signal to next branch wait return | 11.11 | 21.54 |
+| Wait return through next release signal | 227.21 | 260.67 |
+| • On CPU, including WAL system calls | 139.32 | 181.64 |
+| • Off CPU in WAL write and fdatasync | 16.97 | 16.66 |
+| • Other off CPU | 70.92 | 62.37 |
+| Signal to signal | 238.31 | 282.21 |
+| Between all adjacent fdatasync completions, including unmatched | 234.94 | 281.42 |
+
+| Holder wall time in µs, including CPU | PostgreSQL 18.6 | Plain dist |
+|---|---:|---:|
+| Finish branch UPDATE | 33.87 | 36.20 |
+| Send both statement replies | 23.84 | 33.28 |
+| Receive INSERT and END | 86.48 | 84.96 |
+| History INSERT | 21.14 | 31.55 |
+| END to WAL write | 8.02 | 20.73 |
+| WAL write (median bytes 8192 / 281) | 6.34 | 6.52 |
+| fdatasync | 37.11 | 41.30 |
+| fdatasync return to release signal | 10.42 | 6.14 |
+
+| Trace conditions | Details |
+|---|---|
+| Lane B, 0.62 foreign cores, peak 2.50 | PG then roll. Verified PG 18.6, format 4, 2 GiB cache, synchronous commit and fsync on. Fresh servers, prepared, 6k c1 warm then 39,200 c8 j4 each, same seeds. |
+| Server syscall boundaries, monotonic and thread CPU clocks | Link SIGURG by destination and epoll return, futex wake and wait by address including indirect wakeups. 29,698 PG and 37,197 roll with both links. Wait return approximates grant and includes the recheck in holder time. Tracing adds overhead. |
+| Handoffs with incoming link, roll | 15,107 of 38,155 signalled via another thread. Mean time from prior sync return to wait return 39.42 µs via another thread, 20.58 otherwise. |
+| Server perf cycles every 4,000,003 | History INSERT and END before write mostly user code (roll 665/695 and 445/479). Sends mostly kernel (697/719). |
+
+| Plain dist base / deferred XID notifications (1b44ede63e, dropped) | TPS | CPU µs/txn | User instructions | Connection instructions | User kcycles |
+|---|---:|---:|---:|---:|---:|
+| Timed TPC-B 1 | 2831 / 2948 | 337.01 / 322.85 | 413101 / 392638 | 408218 / 387570 | 595 / 578 |
+| Timed TPC-B 8 | 3808 / 4022 | 540.04 / 494.49 | 310552 / 315230 | 307728 / 308934 | 701 / 800 |
+| Timed INSERT 8 | 38290 / 37267 | 79.10 / 80.64 | 68831 / 73129 | — | 172 / 174 |
+| Fixed TPC-B 1 | 2849 / 2874 | 337.04 / 334.13 | 421098 / 419939 | 412654 / 415591 | 594 / 599 |
+| Fixed TPC-B 8 | 3879 / 3816 | 535.38 / 542.23 | 314950 / 316061 | 305873 / 306611 | 714 / 736 |
+
+| Gate | Details |
+|---|---|
+| Lane B, untraced, base/new/new/base | Base 46fb514619 has the same source as 1a0a0768d4. Format 4, synchronous commit and fsync on. Server cgroup counters through CHECKPOINT, TPS excludes it. Zero failures. |
+| Timed, 0.71 foreign cores, peak 2.24 | Fresh servers, 10 s c1 then 10 s c8, 5 s INSERT after 100k OLTP load. The faster candidate c8 pass alone had 0.71 foreign server cores and a background flush. |
+| Fixed, 0.10 foreign cores, peak 0.85 | Two servers, equal seeds. 8k warm, 16k c1 and 28k c8 per pass. TPS at c8 +0.91% and −3.86%. No consistent win. |
+| Separate trace, 0.82 foreign cores, peak 1.17 | Successful futex waits only. Indirect signals fell from 14,844/37,849 to 5,467/37,710. Sync return to wait return across attributed links fell from 25.06 to 21.68 µs. |
+
 ## Row-lock waits in TPC-B-like, scale 1 (a364-31, 2026-12-22)
 
 | Plain dist e097aa1541 / experiment | Client count | TPS | CPU µs/op | User kcycles/op | Peak MiB |

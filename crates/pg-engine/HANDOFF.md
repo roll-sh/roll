@@ -47345,6 +47345,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Branch-row lock hold time at scale 1** (a364-32, 2026-12-22).
+Linked the wake after each WAL sync to the next branch writer's
+wait return. In roll vs PG 18.6 the handoff took 21.5 vs 11.1 µs,
+then the next holder took 260.7 vs 227.2 µs including the recheck.
+On CPU 181.6 vs 139.3, off CPU in WAL I/O 16.7 vs 17.0, other
+off CPU 62.4 vs 70.9 µs. See BENCH for the proxy and sampling limits.
+History INSERT, replies and END before the write account for most
+of the holder gap. Skiplist search took 91/479 END samples before
+the write. The lower effective clock in a364-31 also matters.
+Notifying additional XID grantees after unlocking the mutex cut
+indirect wakeups from 39% to 14% but saved only 3.4 µs in the trace.
+Untraced c8 TPS gained 5.6% timed but lost 1.6% at fixed work. Dropped
+(~/.cache/a364/patches/w32-grantees.patch). Throughput gap remains.
+
 **Row-lock waits at scale 1** (a364-31, 2026-12-22).
 Kept a compact-lock cancellation test. Two writers queue behind an
 uncommitted update. SKIP LOCKED skips it and NOWAIT fails. Cancel the
