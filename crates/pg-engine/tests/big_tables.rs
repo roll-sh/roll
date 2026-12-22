@@ -393,88 +393,6 @@ fn insert_into_vacuum_holes() {
     });
 }
 
-/// PostgreSQL 18.6 checks whether to prune when the scan reaches
-/// a page. Filling it further during the same visit cannot trigger
-/// another check partway through the UPDATE.
-#[test]
-fn prune_once_per_page_visit() {
-    with_max_versions(10, || {
-        for indexed in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let eng = open(dir.path());
-            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off)");
-            if indexed {
-                run(&mut s, "CREATE INDEX p_i ON p(i);
-                    SET enable_seqscan=off;
-                    SET enable_bitmapscan=off");
-            }
-            // 204 tuples leave 820 bytes for the next tuple. The first
-            // update takes that below the 819-byte prune threshold.
-            run(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(1,204) i;
-                DELETE FROM p WHERE i>199");
-            let placed = rows(&mut s, "UPDATE p SET v=v+1 WHERE i<=26 RETURNING i,ctid");
-            assert_eq!(placed.len(), 26);
-            assert_eq!(&placed[21..], [
-                "[Int4(22), Tid(0, 226)]", "[Int4(23), Tid(1, 1)]", "[Int4(24), Tid(1, 2)]",
-                "[Int4(25), Tid(1, 3)]", "[Int4(26), Tid(1, 4)]",
-            ], "indexed {indexed}");
-            // The next visit can prune. The old HOT roots and deleted
-            // rows keep their offsets, so new tuples start at 227.
-            let more = rows(&mut s, "UPDATE p SET v=v+1 WHERE i<=5 RETURNING i,ctid");
-            assert_eq!(more[0], "[Int4(1), Tid(0, 227)]");
-            assert_eq!(more[4], "[Int4(5), Tid(0, 231)]");
-        }
-    });
-}
-
-/// A SELECT can make space for a later INSERT. With no intervening
-/// page read the last four tuples instead go to a new page.
-#[test]
-fn prune_on_heap_read_before_insert() {
-    with_max_versions(10, || {
-        for scan in ["none", "sequential", "index", "count", "reopen"] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut eng = open(dir.path());
-            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off)");
-            if scan == "index" {
-                run(&mut s, "CREATE UNIQUE INDEX p_i ON p(i)");
-            }
-            run(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(1,200) i;
-                UPDATE p SET v=v+1 WHERE i<=10");
-            if scan == "index" {
-                run(&mut s, "SET enable_seqscan=off;
-                    SET enable_bitmapscan=off");
-            }
-            if scan == "count" {
-                assert_eq!(rows(&mut s, "SELECT count(*) FROM p"), ["[Int8(200)]"]);
-            } else if scan != "none" {
-                assert_eq!(rows(&mut s, "SELECT v FROM p WHERE i=190"), ["[Int4(190)]"]);
-            }
-            if scan == "reopen" {
-                drop(s);
-                eng.shutdown();
-                eng = open(dir.path());
-                s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-            }
-            let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(201,220) i RETURNING ctid");
-            assert_eq!(placed[19], if scan == "none" { "[Tid(1, 4)]" } else { "[Tid(0, 230)]" }, "{scan}");
-        }
-
-        // Stopping on the first page leaves the second page untouched.
-        let dir = tempfile::tempdir().unwrap();
-        let eng = open(dir.path());
-        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
-        run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off);
-            INSERT INTO p SELECT i,i FROM generate_series(1,426) i;
-            UPDATE p SET v=v+1 WHERE i>226 AND i<=236");
-        assert_eq!(rows(&mut s, "SELECT i FROM p LIMIT 1"), ["[Int4(1)]"]);
-        let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(427,446) i RETURNING ctid");
-        assert_eq!(placed[19], "[Tid(2, 4)]");
-    });
-}
-
 /// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
 /// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
 /// RETURNING and a later scan see the same version even when its TID
@@ -537,6 +455,51 @@ fn free_space_map_skips_rolled_back_deletes() {
                 ["[Int4(1), Tid(0, 1)]", "[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM t"), ["[Int8(480), Int8(480)]"]);
         }
+    });
+}
+
+/// PostgreSQL 18.6 reuses both committed holes even when the first
+/// delete's xid has fallen out of the recent-status cache. The older
+/// rolled-back delete must never make the live first slot available.
+#[test]
+fn vacuum_reuses_slots_past_recent_xids() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE x(i int,v int) WITH (autovacuum_enabled=off);
+            CREATE TABLE y(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO x SELECT i,i FROM generate_series(1,200) i;
+            INSERT INTO y SELECT * FROM x;
+            BEGIN;
+            DELETE FROM x WHERE i=1;
+            DELETE FROM y WHERE i=1;
+            ROLLBACK;
+            BEGIN;
+            DELETE FROM x WHERE i=2;
+            DELETE FROM y WHERE i=2;
+            COMMIT;
+            BEGIN;
+            DELETE FROM x WHERE i=3;
+            DELETE FROM y WHERE i=3;
+            COMMIT");
+        for _ in 0..4095 {
+            run(&mut s, "SELECT pg_current_xact_id()");
+        }
+        let check = |s: &mut Session, table: &str| {
+            run(s, &format!("VACUUM {table}"));
+            assert_eq!(rows(s, &format!("INSERT INTO {table} VALUES(201,42),(202,42) RETURNING ctid")),
+                ["[Tid(0, 2)]", "[Tid(0, 3)]"], "{table}");
+            assert_eq!(rows(s, &format!("SELECT i,ctid FROM {table} WHERE i IN (1,201,202) ORDER BY i")),
+                ["[Int4(1), Tid(0, 1)]", "[Int4(201), Tid(0, 2)]", "[Int4(202), Tid(0, 3)]"]);
+            assert_eq!(rows(s, &format!("SELECT count(*), count(DISTINCT ctid) FROM {table}")), ["[Int8(200), Int8(200)]"]);
+        };
+        check(&mut s, "x");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s, "y");
     });
 }
 

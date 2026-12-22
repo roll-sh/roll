@@ -307,9 +307,6 @@ struct EstHeap {
     /// The last inserter's cached FSM page (session, block). A new
     /// session or a relcache invalidation resumes at the next page.
     fsm_target: Option<(u64, u32)>,
-    /// Upper bound on retained pages with dead versions. Eviction can
-    /// leave it high until VACUUM. At zero, scans skip placement lookups.
-    prune_pages: usize,
     /// The pages a bulk extension added at the end and nothing used yet: filled before the
     /// file grows (the free space map has them), as new pages, not as space a VACUUM freed.
     fresh: u32,
@@ -493,7 +490,6 @@ impl EstHeap {
             reusable: 0,
             search_fsm: false,
             fsm_target: None,
-            prune_pages: 0,
             fresh,
             order,
             writes: 0,
@@ -809,6 +805,17 @@ impl EstHeap {
 /// fetches. False: not known, every entry a fetch, as before.
 pub fn estimated_all_visible(t: u32, db: &Database) -> bool {
     db.relfiles.maybe_vm(t) && db.relfiles.of(t).read().estimated.get(&t).is_some_and(|e| e.vm)
+}
+
+/// A delete of table `t`, too big to model, clears a page's all-visible bit (heap_delete),
+/// where a VACUUM left them all set.
+fn vm_deleted(t: u32, db: &Database) {
+    if !db.relfiles.maybe_vm(t) {
+        return;
+    }
+    if let Some(e) = db.relfiles.of(t).write().estimated.get_mut(&t) {
+        e.vm = false;
+    }
 }
 
 /// The ctid of row `key` of table `table` too big to model, keyed by row ids, when its
@@ -2415,7 +2422,6 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // crash, its versions' places and its btrees' leaves too.
     if cold && let Some((mut est, btrees, saved)) = estkeep::restore(t, ctx) {
         estlocks::loaded(db, t.oid, &mut est);
-        est.prune_pages = db.relfiles.pages.lock().pending(t.oid).count();
         let mut rf = db.relfiles.of(t.oid).write();
         db.relfiles.note_untracked(t.oid);
         rf.untracked.insert(t.oid);
@@ -3111,13 +3117,13 @@ fn untracked_write(
     let entries = est_entries(t, indexes, row, old, vals, ctx)?;
     let txn = ctx.txn.borrow().id;
     // (An update: its old version's row, the TID that version is stored with as the scan
-    // that found it read it (`scanned_for_change`), the updater, and whether it keeps every
-    // index's columns: `estpages`.)
+    // that found it read it (`scanned_for_change`), the updater, the horizon a prune removes versions
+    // below, and whether it keeps every index's columns: `estpages`.)
     let upd = match (old_key, old) {
         (Some(k), Some(o)) => {
             let xid = ctx.txn.borrow_mut().cur_xid();
             let hot_ok = k == key && indexes.iter().filter(|b| b.index.method != "brin").all(|bix| columns_unchanged(bix, o, row));
-            Some((k, key_hash(k), scanned_tid(t.oid, k), xid, hot_ok))
+            Some((k, key_hash(k), scanned_tid(t.oid, k), xid, ctx.sess.db.xids().horizon(), hot_ok))
         }
         _ => None,
     };
@@ -3130,7 +3136,7 @@ fn untracked_write(
     if let Some(e) = estimated.get_mut(&t.oid) {
         let ff = heap_fillfactor(t);
         match upd {
-            Some((k, h, stored, xid, hot_ok)) => {
+            Some((k, h, stored, xid, horizon, hot_ok)) => {
                 let tid;
                 let mut rec = db.relfiles.pages.lock();
                 // Only a known offset can be reused. The row cache
@@ -3138,12 +3144,9 @@ fn untracked_write(
                 let at = e.moved.get(&h).copied().or(stored.flatten()).or_else(|| e.rowid_tid(k));
                 match at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
                     Some((page, off)) => {
-                        // A direct update without a scan (such as an
-                        // ON CONFLICT action) reaches the page here.
-                        if stored.is_none() {
-                            reclaimed = rec.prune_on(e, t.oid, page, heapsim::prune_minfree(ff), db.xids());
-                        }
-                        match rec.update_on(e, t.oid, (page, off), h, len, xid, hot_ok) {
+                        let (at, n) = rec.update_on(e, t.oid, (page, off), h, len, ff, xid, horizon, hot_ok, db.xids());
+                        reclaimed = n;
+                        match at {
                             Some(at) => {
                                 tid = Some(at);
                                 e.in_place = true;
@@ -3988,15 +3991,14 @@ pub fn row_tuple_len(t: &Table, row: &[Value], ctx: &ExecCtx) -> usize {
 }
 
 /// heap_delete of rows of table `t`, too big to model (each key, its tuple's length, the TID
-/// it is stored with when known): each version stays on its page dead until a prune
-/// (`estpages`), as the pages updates changed keep theirs. A
+/// it is stored with when known): each version stays on its page dead until a prune, which an
+/// update's read of the page runs (`estpages`), as the pages updates changed keep theirs. A
 /// row's page as an update finds it (`untracked_write`); a row placed nowhere is left out.
 fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Option<Tid>)>, ctx: &ExecCtx) {
     let xid = ctx.txn.borrow_mut().cur_xid();
     let db = &ctx.sess.db;
-    let mut rf = db.relfiles.of(t.oid).write();
-    let Some(e) = rf.estimated.get_mut(&t.oid) else { return };
-    e.vm = false;
+    let rf = db.relfiles.of(t.oid).read();
+    let Some(e) = rf.estimated.get(&t.oid) else { return };
     let mut rec = db.relfiles.pages.lock();
     // (The run and the record's page slot the previous row was in: the next is likely there.)
     let (mut run, mut slot) = (0, 0);
@@ -4004,7 +4006,7 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
         let h = key_hash(key);
         let at = e.moved.get(&h).copied().or(stored).or_else(|| e.run_tid(key, &mut run));
         if let Some(at) = at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
-            rec.deleted_on(e, t.oid, at, len, xid, &mut slot);
+            rec.deleted_on(t.oid, at, len, xid, &mut slot, e.page_left(at.0));
         }
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);
@@ -4017,6 +4019,7 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
         if t.toast != 0 && toast_gone(t, old, None, ctx) {
             lock_toast(t, ctx)?;
         }
+        vm_deleted(t.oid, &ctx.sess.db);
         let len = layout(t, old, ctx, &HashSet::new()).0;
         est_deleted(t, std::iter::once((key, len, scanned_tid(t.oid, key).flatten())), ctx);
         return estlocks::replaced(t, key, None, ctx);
@@ -4085,6 +4088,7 @@ pub fn deleted_rows(
                 }
             }
         }
+        vm_deleted(t.oid, &ctx.sess.db);
         let mut rows = Vec::with_capacity(keys.len());
         for (i, k) in keys.iter().enumerate() {
             let (len, tid) = sized(i)?;
@@ -4151,70 +4155,6 @@ pub fn toast_gone_old(t: &Table, old: &[Value], ctx: &ExecCtx) -> bool {
 /// included (a wait for that transaction names it). None when the table isn't modelled.
 pub fn modelled_tid(table: u32, key: &[u8], ctx: &ExecCtx) -> Option<Tid> {
     ctx.sess.db.relfiles.of(table).read().heaps.get(&table)?.tid_of(key)
-}
-
-/// A scan of an estimated heap checks each page once per visit, before
-/// the filter or the command using its rows can change the free space.
-pub(super) struct EstPrune {
-    last: Option<u32>,
-    minfree: usize,
-    run: usize,
-}
-
-impl EstPrune {
-    pub(super) fn start(t: &Table, ctx: &ExecCtx) -> Option<Self> {
-        let files = &ctx.sess.db.relfiles;
-        if !files.maybe_untracked(t.oid) || files.of(t.oid).read().estimated.get(&t.oid)?.prune_pages == 0 {
-            return None;
-        }
-        Some(Self { last: None, minfree: heapsim::prune_minfree(heap_fillfactor(t)), run: 0 })
-    }
-
-    pub(super) fn read(&mut self, table: u32, key: &[u8], tid: Option<Tid>, ctx: &ExecCtx) {
-        let db = &ctx.sess.db;
-        let shard = db.relfiles.of(table);
-        let page = match tid {
-            Some((b, _)) => b,
-            None => {
-                let rf = shard.read();
-                let Some(e) = rf.estimated.get(&table) else { return };
-                let h = key_hash(key);
-                let at = e.moved.get(&h).copied().or_else(|| e.run_tid(key, &mut self.run));
-                match at.or_else(|| db.relfiles.pages.lock().row(h).map(|r| (r.0, 0))) {
-                    Some((b, _)) => b,
-                    None => return,
-                }
-            }
-        };
-        self.visit(table, page, ctx);
-    }
-
-    /// The workers exhausted a full heap scan. They can filter or
-    /// aggregate every row before returning anything to the leader.
-    pub(super) fn complete(mut self, table: u32, ctx: &ExecCtx) {
-        let pages: Vec<_> = ctx.sess.db.relfiles.pages.lock().pending(table).collect();
-        for page in pages {
-            self.visit(table, page, ctx);
-        }
-    }
-
-    pub(super) fn visit(&mut self, table: u32, page: u32, ctx: &ExecCtx) {
-        if self.last.replace(page) == Some(page) {
-            return;
-        }
-        // As with the model, skip a busy page rather than wait for a
-        // cleanup lock. Take the shard before the database's page cache.
-        let db = &ctx.sess.db;
-        let Some(mut rf) = db.relfiles.of(table).try_write() else { return };
-        let Some(e) = rf.estimated.get_mut(&table) else { return };
-        let before = e.page_left(page);
-        let reclaimed = db.relfiles.pages.lock().prune_on(e, table, page, self.minfree, db.xids());
-        if e.page_left(page) != before {
-            estkeep::touched(db, table, e);
-        }
-        drop(rf);
-        super::pgstat::count_reclaimed(ctx, table, reclaimed);
-    }
 }
 
 /// A sequential scan of the table starts: every page it reads may be pruned.
@@ -7140,11 +7080,11 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
+        ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
         // (Every page it counts all-visible, as its relallvisible: the map known again.)
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);
             e.vm = true;
-            e.prune_pages = ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
             e.search_fsm = true;
             e.fsm_target = None;
         }
