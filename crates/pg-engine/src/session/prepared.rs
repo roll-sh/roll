@@ -4,7 +4,7 @@
 
 use super::{Session, TxnStatus};
 use crate::error::{Error, Result, code};
-use crate::txn::twophase::{self, Info};
+use crate::txn::twophase::Info;
 
 impl Session {
     /// PrepareTransaction for the open block: the transaction is checked as a commit
@@ -95,6 +95,7 @@ impl Session {
             prepared_at: crate::types::datetime::Clock::system().now,
             owner: self.state.current_role(&cat),
             db: self.state.db.oid,
+            witnessed: true,
         };
         let id = txn.borrow().id;
         let tp = self.state.db.twophase();
@@ -117,7 +118,7 @@ impl Session {
         // EndPrepare: the state record, durable before PREPARE returns. (With the change
         // stream's records and its PREPARE record, when the transaction logs its changes.)
         let rec = txn.borrow().prepared_record(&info)?;
-        let writes = vec![(twophase::record_key(gid), Some(rec.into()))];
+        let writes = info.records(rec);
         let mut txn = txn.borrow_mut();
         super::commit_settings(&self.state, &mut txn);
         crate::repl::log::prepare(&self.state.db, &mut txn, &info, writes)?;
@@ -129,12 +130,12 @@ impl Session {
         let tp = self.state.db.twophase();
         let cat = self.state.db.catalog();
         let user = self.state.current_role(&cat);
-        let (_, mut t) = tp.lock(gid, user, cat.is_superuser(user), self.state.db.oid)?;
+        let (info, mut t) = tp.lock(gid, user, cat.is_superuser(user), self.state.db.oid)?;
         // The finishing backend's settings apply, including after a restart.
         super::commit_settings(&self.state, &mut t);
         let stats = std::mem::take(&mut t.pgstat);
         let r = if commit {
-            t.remove_state_record(gid);
+            t.remove_state_record(&info);
             // (A session origin's position goes with the commit, as with any other.)
             let origin = crate::repl::origin::before_commit(&self.state, &mut t);
             let stamp = crate::repl::commit_ts::before_commit(&self.state, &mut t);
@@ -153,7 +154,7 @@ impl Session {
             for (name, o) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
                 let _ = self.state.cluster.set_database_options(&name, o);
             }
-            let mut writes = vec![(twophase::record_key(gid), None)];
+            let mut writes: Vec<_> = info.removals().collect();
             // (And with the rollback record: a session origin's position.)
             let origin = crate::repl::origin::rollback_progress(&self.state);
             if let Some((id, lsn)) = origin {

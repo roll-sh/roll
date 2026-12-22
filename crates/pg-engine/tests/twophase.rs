@@ -363,3 +363,264 @@ fn prepared_waiters_wake_after_finish_and_disconnect() {
         }
     });
 }
+
+/// Replay just the GID entry, simulating a lost deletion. An independent
+/// record must still authorize finishing it, including after compaction.
+#[test]
+fn a_finished_gid_alone_cannot_be_replayed() {
+    on_thread(|| {
+        for finish in ["ROLLBACK", "COMMIT"] {
+            let dir = tempfile::tempdir().unwrap();
+            let xid;
+            let key = pg_engine::txn::twophase::record_key("once");
+            {
+                let e = engine(dir.path(), 5);
+                let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+                s.query("CREATE TABLE t(i int)").unwrap();
+                s.query("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION 'once'").unwrap();
+                xid = s.state.db.twophase().list()[0].xid;
+                let store = s.state.db.store.clone();
+                let state = store.get(&key, store.visible_ts()).unwrap().unwrap();
+                s.query(&format!("{finish} PREPARED 'once'")).unwrap();
+                store.commit(vec![(key, Some(state))], |_| Ok(())).unwrap();
+                store.flush_memtables().unwrap();
+                store.compact().unwrap();
+                drop(s);
+                e.shutdown();
+            }
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(2, "postgres", "postgres", "finish").unwrap();
+            assert!(rows(&mut s, "SELECT gid FROM pg_prepared_xacts").is_empty(), "{finish}");
+            for again in ["COMMIT", "ROLLBACK"] {
+                let err = s.query(&format!("{again} PREPARED 'once'")).err().unwrap();
+                assert_eq!(err.code, "42704");
+            }
+            s.query("BEGIN; INSERT INTO t VALUES (2); PREPARE TRANSACTION 'once'").unwrap();
+            assert_ne!(s.state.db.twophase().list()[0].xid, xid);
+            s.query("COMMIT PREPARED 'once'").unwrap();
+            let expected = if finish == "COMMIT" { vec!["1", "2"] } else { vec!["2"] };
+            assert_eq!(rows(&mut s, "SELECT i FROM t ORDER BY i"), expected);
+            drop(s);
+            e.shutdown();
+        }
+    });
+}
+
+fn witness(xid: u64) -> Vec<u8> {
+    [0x2cu64.to_be_bytes(), xid.to_be_bytes()].concat()
+}
+
+#[test]
+fn prepared_wal_pairs_the_state_and_witness() {
+    use pg_engine::storage::wal;
+    on_thread(|| {
+        for (finish, len) in [("COMMIT", 4), ("ROLLBACK", 199)] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "wal").unwrap();
+            let gid = "g".repeat(len);
+            s.query(&format!("BEGIN READ ONLY; SELECT 1; PREPARE TRANSACTION '{gid}'")).unwrap();
+            let info = s.state.db.twophase().list().pop().unwrap();
+            s.query(&format!("{finish} PREPARED '{gid}'")).unwrap();
+
+            let store = &s.state.db.store;
+            let name = pg_engine::txn::twophase::record_key(&gid);
+            let pending = witness(info.xid);
+            let mut records = vec![];
+            for seq in wal::list(store.dir()).unwrap() {
+                wal::replay(&wal::wal_path(store.dir(), seq), |ts, entries| {
+                    if entries.iter().any(|(k, _)| k == &name || k == &pending) {
+                        records.push((ts, entries));
+                    }
+                }).unwrap();
+            }
+            assert_eq!(records.len(), 2);
+            let scratch = tempfile::tempdir().unwrap();
+            let mut writer = wal::WalWriter::create(scratch.path(), 1, false).unwrap();
+            for (i, (ts, mut entries)) in records.into_iter().enumerate() {
+                let value = |key: &[u8]| entries.iter().find(|(k, _)| k == key).unwrap().1.as_deref();
+                if i == 0 {
+                    assert!(value(&name).unwrap().starts_with(b"R2PC\x02"));
+                    let identity = [&info.db.to_le_bytes()[..], &info.prepared_at.to_le_bytes(), gid.as_bytes()].concat();
+                    assert_eq!(value(&pending).unwrap(), identity);
+                } else {
+                    assert!(value(&name).is_none() && value(&pending).is_none());
+                }
+                // Compare encoded lengths before any sector padding.
+                let start = writer.bytes;
+                writer.append(ts, &entries);
+                let full = writer.bytes - start;
+                entries.retain(|(k, _)| k != &pending);
+                let start = writer.bytes;
+                writer.append(ts, &entries);
+                let bare = writer.bytes - start;
+                eprintln!("{finish} gid={len} record={i}: {bare} -> {full}");
+                assert_eq!(full - bare, if i == 0 { 30 + len as u64 + u64::from(len >= 115) } else { 18 });
+            }
+            drop(s);
+            e.shutdown();
+        }
+    });
+}
+
+#[test]
+fn orphan_or_mismatched_prepared_identity_blocks_recovery() {
+    on_thread(|| {
+        for damage in ["orphan", "gid", "database", "time", "key"] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let e = engine(dir.path(), 5);
+                let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+                s.query("BEGIN; CREATE TABLE t(i int); PREPARE TRANSACTION 'p'").unwrap();
+                let info = s.state.db.twophase().list().pop().unwrap();
+                let key = witness(info.xid);
+                let name = pg_engine::txn::twophase::record_key("p");
+                let store = &s.state.db.store;
+                let entry = match damage {
+                    "orphan" => (name, None),
+                    "key" => (pg_engine::txn::twophase::record_key("q"), store.get(&name, store.visible_ts()).unwrap()),
+                    _ => {
+                        let mut v = store.get(&key, store.visible_ts()).unwrap().unwrap().to_vec();
+                        v[match damage { "database" => 0, "time" => 4, _ => 12 }] ^= 1;
+                        (key, Some(v.into()))
+                    }
+                };
+                store.commit(vec![entry], |_| Ok(())).unwrap();
+                drop(s);
+                e.shutdown();
+            }
+            let err = Engine::open(EngineOptions {
+                data_dir: dir.path().to_owned(), max_prepared_transactions: 5, ..Default::default()
+            }).err().unwrap();
+            assert_eq!(err.code, "XX001", "{damage}: {err:?}");
+        }
+    });
+}
+
+#[test]
+fn a_live_prepared_transaction_cannot_lose_its_witness() {
+    on_thread(|| {
+        for finish in ["ROLLBACK", "COMMIT"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+            s.query("BEGIN; CREATE TABLE t(i int); PREPARE TRANSACTION 'p'").unwrap();
+            let tp = s.state.db.twophase();
+            let info = tp.list().pop().unwrap();
+            let store = s.state.db.store.clone();
+            store.commit(vec![(witness(info.xid), None)], |_| Ok(())).unwrap();
+            // The owner check still runs before the live witness read.
+            assert_eq!(tp.lock("p", info.owner + 1, false, info.db).err().unwrap().code, "42501");
+            let err = s.query(&format!("{finish} PREPARED 'p'")).err().unwrap();
+            assert_eq!(err.code, "XX001");
+            assert_eq!(tp.vxids().len(), 1);
+            assert_eq!(tp.lock("p", info.owner, false, info.db).err().unwrap().code, "55000");
+            assert_eq!(store.commit(vec![(witness(info.xid), None)], |_| Ok(())).unwrap_err().code, "57P02");
+            drop(s);
+            e.shutdown();
+        }
+    });
+}
+
+#[test]
+fn only_one_session_can_finish_a_spilled_prepare() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let e = pg_engine::storage::with_txn_spill_bytes(4096, || engine(dir.path(), 5));
+            let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+            s.query("CREATE TABLE t(i int, v text)").unwrap();
+            s.query("BEGIN; INSERT INTO t SELECT i, repeat('x', 160) FROM generate_series(1,3000) i; PREPARE TRANSACTION 'p'").unwrap();
+            drop(s);
+            e.shutdown();
+        }
+        let e = pg_engine::storage::with_txn_spill_bytes(4096, || engine(dir.path(), 5));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let finishers = [(1, "COMMIT"), (2, "ROLLBACK")].map(|(id, finish)| {
+            let e = e.clone();
+            let gate = gate.clone();
+            std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+                let mut s = e.connect(id, "postgres", "postgres", finish).unwrap();
+                gate.wait();
+                s.query(&format!("{finish} PREPARED 'p'")).err().map(|e| e.code)
+            }).unwrap()
+        });
+        let [commit, rollback] = finishers.map(|f| f.join().unwrap());
+        assert_ne!(commit.is_none(), rollback.is_none());
+        assert!(matches!(commit.or(rollback), Some("55000" | "42704")));
+        let mut s = e.connect(3, "postgres", "postgres", "check").unwrap();
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), [if commit.is_none() { "3000" } else { "0" }]);
+        assert!(rows(&mut s, "SELECT gid FROM pg_prepared_xacts").is_empty());
+        drop(s);
+        e.shutdown();
+    });
+}
+
+#[test]
+fn witness_read_error_preserves_the_claimed_transaction_for_retry() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 5);
+        let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+        s.query("CREATE TABLE t(i int)").unwrap();
+        s.query("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION 'p'").unwrap();
+        let store = &s.state.db.store;
+        let tp = s.state.db.twophase();
+        let info = tp.list().pop().unwrap();
+        let key = witness(info.xid);
+        let value = store.get(&key, store.visible_ts()).unwrap().unwrap();
+        // Put the witness in a fresh, uncached block by itself.
+        store.flush_memtables().unwrap();
+        store.commit(vec![(key, Some(value))], |_| Ok(())).unwrap();
+        store.flush_memtables().unwrap();
+        let path = std::fs::read_dir(store.dir()).unwrap().map(|p| p.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|s| s == "sst")).max().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        std::fs::write(&path, bad).unwrap();
+        let err = tp.lock("p", info.owner, false, info.db).err().unwrap();
+        assert_eq!(err.code, "XX001");
+        assert!(err.message.contains("checksum"), "{err:?}");
+        assert_eq!(tp.vxids().len(), 1);
+        std::fs::write(path, good).unwrap();
+        s.query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(rows(&mut s, "SELECT i FROM t"), ["1"]);
+        drop(s);
+        e.shutdown();
+    });
+}
+
+#[test]
+fn decoding_reports_only_the_committed_prepared_writes() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(EngineOptions {
+            data_dir: dir.path().to_owned(), max_prepared_transactions: 5,
+            settings: vec![("wal_level".into(), "logical".into()), ("max_replication_slots".into(), "4".into())],
+            ..Default::default()
+        }).unwrap();
+        {
+            let e = open();
+            let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+            s.query("CREATE TABLE t(v text)").unwrap();
+            s.query("SELECT pg_create_logical_replication_slot('s', 'test_decoding')").unwrap();
+            for gid in ["keep", "discard"] {
+                s.query(&format!("BEGIN; INSERT INTO t VALUES ('{gid}'); PREPARE TRANSACTION '{gid}'")).unwrap();
+            }
+            drop(s);
+            e.shutdown();
+        }
+        let e = open();
+        let mut s = e.connect(1, "postgres", "postgres", "finish").unwrap();
+        s.query("COMMIT PREPARED 'keep'").unwrap();
+        s.query("ROLLBACK PREPARED 'discard'").unwrap();
+        let get = "SELECT data FROM pg_logical_slot_get_changes('s', NULL, NULL, 'skip-empty-xacts', '1')";
+        let changes = s.query(get).unwrap().pop().unwrap().rows;
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert!(format!("{:?}", changes[1]).contains("'keep'"), "{changes:?}");
+        assert!(s.query(get).unwrap().pop().unwrap().rows.is_empty());
+        drop(s);
+        e.shutdown();
+    });
+}

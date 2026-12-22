@@ -2219,7 +2219,7 @@ impl Store {
 
     /// The outcome of a failed sync is known only after recovery. Stop writers
     /// and wake group followers before releasing the lock protecting the sync.
-    fn fence(&self) {
+    pub(crate) fn fence(&self) {
         let first = !self.fenced.swap(true, Ordering::AcqRel);
         self.closing.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);

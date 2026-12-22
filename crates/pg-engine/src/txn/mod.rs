@@ -494,25 +494,20 @@ impl Database {
     /// `reset`: the unlogged relations reset as this open began (after a crash); prepared
     /// transactions' writes to them are dropped, from their state records too.
     pub fn recover_prepared(self: &Arc<Self>, reset: &[u32]) -> Result<usize> {
-        let (from, to) = twophase::record_range();
-        let ts = self.store.visible_ts();
-        let records: Vec<(Vec<u8>, Bytes)> = self.store.scan(from, to, ts).collect::<Result<_>>()?;
+        let records = twophase::verified_records(self)?;
         let tp = self.twophase();
-        let mut n = 0;
+        let n = records.len();
         let reset: std::collections::HashSet<u32> = reset.iter().copied().collect();
         // (A key's first 4 bytes are its relation's oid, as `index_prefix` writes it.)
         let dropped = |k: &[u8]| k.get(..4).is_some_and(|o| reset.contains(&u32::from_be_bytes(o.try_into().expect("4 bytes"))));
-        for (key, v) in &records {
-            let filtered = if reset.is_empty() { None } else { twophase::without_writes(v, dropped)? };
-            if let Some(f) = &filtered {
-                self.store.commit(vec![(key.clone(), Some(Bytes::copy_from_slice(f)))], |_| Ok(()))?;
+        for (info, mut v) in records {
+            if !reset.is_empty() && let Some(f) = twophase::without_writes(&v, dropped)? {
+                v = f.into();
+                self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let v = filtered.as_deref().unwrap_or(&v[..]);
-            if let Some((info, mut txn)) = twophase::recover(self, v)? {
-                crate::repl::log::recovered(self, &mut txn, &info.gid)?;
-                tp.recovered(info, txn);
-                n += 1;
-            }
+            let mut txn = twophase::recover(self, &info, &v)?;
+            crate::repl::log::recovered(self, &mut txn, &info.gid)?;
+            tp.recovered(info, txn);
         }
         Ok(n)
     }

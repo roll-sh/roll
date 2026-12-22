@@ -1787,3 +1787,55 @@ fn power_cut_keeps_a_prefix_of_concurrent_commits() {
         }
     }
 }
+
+/// Only the acknowledged PREPARE leaves a pending transaction. Either
+/// acknowledged finish removes the state and its witness together.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_prepare_and_finish() {
+    use std::os::unix::process::ExitStatusExt;
+    if let Ok(dir) = std::env::var("POWER_PREPARE_CHILD") {
+        let e = open(Path::new(&dir));
+        let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+        s.query("CREATE TABLE t(i int); CREATE UNLOGGED TABLE u(i int)").unwrap();
+        s.query("BEGIN; INSERT INTO t VALUES (1); INSERT INTO u VALUES (2); PREPARE TRANSACTION 'p'").unwrap();
+        let finish = std::env::var("POWER_PREPARE_FINISH").unwrap();
+        if !finish.is_empty() {
+            s.query(&format!("{finish} PREPARED 'p'")).unwrap();
+        }
+        sigkill();
+    }
+    for finish in ["", "COMMIT", "ROLLBACK"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
+        std::fs::create_dir_all(&data).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "power_cut_after_prepare_and_finish", "--nocapture"])
+            .env("POWER_PREPARE_CHILD", &data)
+            .env("POWER_PREPARE_FINISH", finish)
+            .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(9), "{finish}: {}", String::from_utf8_lossy(&out.stderr));
+        pg_engine::storage::powerloss::power_cut(&data, &shadow, None).unwrap();
+        let e = open(&data);
+        let mut s = e.connect(1, "postgres", "postgres", "recover").unwrap();
+        let store = &s.state.db.store;
+        let key = pg_engine::txn::twophase::record_key("p");
+        let state = store.get(&key, store.visible_ts()).unwrap();
+        if finish.is_empty() {
+            // Removing the unlogged writes must preserve the format guard.
+            assert!(state.unwrap().starts_with(b"R2PC\x02"));
+            assert_eq!(texts(&mut s, "SELECT gid FROM pg_prepared_xacts"), ["p"]);
+            assert!(texts(&mut s, "SELECT * FROM t").is_empty());
+            s.query("COMMIT PREPARED 'p'").unwrap();
+        } else {
+            assert!(state.is_none());
+            assert!(texts(&mut s, "SELECT gid FROM pg_prepared_xacts").is_empty());
+        }
+        assert_eq!(one(&mut s, "SELECT i::text FROM t"), if finish == "ROLLBACK" { "" } else { "1" });
+        assert!(texts(&mut s, "SELECT * FROM u").is_empty());
+        drop(s);
+        e.shutdown();
+    }
+}
