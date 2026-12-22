@@ -789,15 +789,13 @@ impl Code {
         }
     }
 
-    /// The person behind `caller` (`own_…`), for who did what to a bot: a person's id, a bot's
-    /// id, or `roll` for the admin.
+    /// Who `caller` is, for who did what to a bot and whose yes a card has: a bot's id, a person's
+    /// own owner (`own_…`; a signed-in admin's too, never "the admin"), or `roll` for the operator
+    /// ([`acting_person`]).
     pub(crate) fn bot_actor(&self, caller: &Caller) -> String {
-        if let Some(b) = caller.bot() {
-            return b.bot.id.clone();
-        }
-        match caller {
-            Caller::Owner { id, .. } => id.clone(),
-            _ => OPERATOR.into(),
+        match caller.bot() {
+            Some(b) => b.bot.id.clone(),
+            None => acting_person(caller).unwrap_or_else(|| OPERATOR.into()),
         }
     }
 }
