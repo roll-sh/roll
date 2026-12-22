@@ -877,7 +877,7 @@ impl Btree {
             self.kill_dead_duplicates(blk, &key, hint.dead);
         }
         let p = self.pages[blk as usize].as_ref().expect("btree page");
-        let pos = Self::insert_pos(&p.items, &key, tid, nkey);
+        let pos = p.items.insert_pos(&key, tid, nkey);
         let new = Item::plain(key, tid);
         let itemsz = new.size();
         let uniquedup = checking
@@ -890,7 +890,7 @@ impl Btree {
         if p.free() < itemsz {
             self.delete_or_dedup(blk, &new.key, itemsz, checking, uniquedup, hint);
             let p = self.pages[blk as usize].as_ref().expect("btree page");
-            pos = Self::insert_pos(&p.items, &new.key, tid, nkey);
+            pos = p.items.insert_pos(&new.key, tid, nkey);
         }
         let (new, pos) = self.posting_split(blk, new, tid, pos, hint);
         let p = self.pages[blk as usize].as_ref().expect("btree page");
@@ -976,7 +976,7 @@ impl Btree {
         if it.dead {
             self.simple_delete(blk, hint);
             let p = self.pages[blk as usize].as_ref().expect("btree page");
-            let pos = Self::insert_pos(&p.items, &new.key, tid, nkey);
+            let pos = p.items.insert_pos(&new.key, tid, nkey);
             return (new, pos);
         }
         let mut items = self.page(blk).items.take();
@@ -987,17 +987,6 @@ impl Btree {
         items[at] = Item::posting(items[at].key.clone(), tids);
         self.page(blk).items.put(&items);
         (Item::plain(new.key, last), pos)
-    }
-
-    /// Where (`key`, `tid`) goes among a leaf's items: by the key attributes' encodings
-    /// (self-delimiting: they compare as the attributes do), then heap TID.
-    fn insert_pos(items: &Leaf, key: &Key, tid: Tid, nkey: usize) -> usize {
-        let k = key.key_bytes(nkey);
-        items.partition_point_keys(nkey, |ik, i| match ik.cmp(k) {
-            Ordering::Less => true,
-            Ordering::Greater => false,
-            Ordering::Equal => items.tids(i).first() < tid,
-        })
     }
 
     /// _bt_check_unique's hints: the entries with the new entry's key whose heap tuples are
