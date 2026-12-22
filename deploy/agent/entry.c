@@ -13,6 +13,10 @@
  *   - names that make programs load code are dropped (said by name, never value);
  *   - the program it starts (argv[1], an absolute path) gets a fixed PATH, LANG and HOME.
  *
+ * Not started as root (roll's machines run every image as uid 1000, with no capability, and mount
+ * the home disk where the container's HOME says), nothing can drop to `roll`, so the program keeps
+ * the container's HOME: /root isn't that user's, and the daemon couldn't start there.
+ *
  * Where the env comes in a file instead (Fargate: `fetch` writes `/roll/env`, `export K='v'`
  * lines), ROLL_AGENT_ENV_FILE names it: it's read (a regular file, never through a symlink, at
  * most 1 MiB), removed, and its variables go the same way as the container's. The memfd is
@@ -172,6 +176,15 @@ int main(int argc, char **argv) {
     for (char **e = environ; *e; e++) {
         count++;
     }
+    /* Root's own, or the container's for any other user (above). */
+    char *home = "HOME=/root";
+    if (geteuid() != 0) {
+        for (char **e = environ; *e; e++) {
+            if (strncmp(*e, "HOME=/", 6) == 0) {
+                home = *e;
+            }
+        }
+    }
     /* The file's variables first, then the container's, one list. */
     char **all = calloc(count + (size_t)from_file + 1, sizeof *all);
     char **env = calloc(count + (size_t)from_file + 5, sizeof *env);
@@ -218,7 +231,7 @@ int main(int argc, char **argv) {
     snprintf(fd_var, sizeof fd_var, "ROLL_AGENT_TENANT_FD=%d", fd);
     env[k++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     env[k++] = "LANG=C.UTF-8";
-    env[k++] = "HOME=/root";
+    env[k++] = home;
     env[k++] = fd_var;
     env[k] = NULL;
     execve(argv[1], argv + 1, env);

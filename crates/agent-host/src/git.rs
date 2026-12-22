@@ -985,6 +985,20 @@ pub async fn fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> PullOutcome 
     }
 }
 
+/// Why git failed, from an error of [`Git::exec`]'s: its own last words (`fatal: …`) without the
+/// command line and the progress before them, which a card has no room for.
+fn reason(error: &str) -> &str {
+    let said = match error.split_once(" failed: ") {
+        Some((_, stderr)) => stderr,
+        None => error.find("timed out").map_or(error, |at| &error[at..]),
+    };
+    let start = ["fatal: ", "error: "].iter().filter_map(|p| said.find(p)).min().unwrap_or(0);
+    match said[start..].trim() {
+        "" => error,
+        why => why,
+    }
+}
+
 async fn try_fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> anyhow::Result<PullOutcome> {
     let skip = |reason, message: String| Ok(PullOutcome::Skipped { reason, message });
     if root(dir).await.is_none() {
@@ -1021,7 +1035,7 @@ async fn try_fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> anyhow::Resu
         }
     };
     if let Err(e) = fetch.patient(NETWORK_IDLE).run().await {
-        return Ok(PullOutcome::Failed { message: format!("fetching {remote}: {e:#}") });
+        return Ok(PullOutcome::Failed { message: format!("fetching {remote}: {}", reason(&format!("{e:#}"))) });
     }
     let counts = git(dir, &["rev-list", "--left-right", "--count"]).arg(format!("HEAD...{tracking}")).text().await?;
     let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
@@ -1047,6 +1061,18 @@ async fn try_fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_fetch_says_why_first() {
+        for (error, why) in [
+            ("git fetch --progress -- https://h/a failed: remote: Counting\rReceiving objects: 100%\nfatal: write error: No space left on device\nfatal: fetch-pack: invalid index-pack output", "fatal: write error: No space left on device\nfatal: fetch-pack: invalid index-pack output"),
+            ("git fetch --progress -- https://h/a timed out: no progress for 120 s", "timed out: no progress for 120 s"),
+            ("git fetch --progress -- https://h/a failed: killed", "killed"),
+            ("git fetch --progress -- https://h/a failed: ", "git fetch --progress -- https://h/a failed: "),
+        ] {
+            assert_eq!(reason(error), why);
+        }
+    }
 
     #[test]
     fn remotes_lose_their_credentials() {

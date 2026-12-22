@@ -1162,7 +1162,8 @@ it or replaces its settings whole, and replies once the record is stored. Code:
     fetch-only grant for the repo whenever the repo's default-branch head isn't the project's
     mirrored `git.head`, looked at every 30 s and as soon as the store says something landed (a
     hint; a dropped one loses nothing). Once per head, again after 5 minutes while the checkout
-    still isn't there (it may have had local changes). Turning auto-pull on (`project.update` with
+    still isn't there (it may have had local changes). After a pull that failed it waits longer each
+    time, up to 6 hours, whatever lands meanwhile. Turning auto-pull on (`project.update` with
     it, granted the same way) pulls at once.
 - **Defaults for new threads** (`defaults`: provider, model, effort, runtime and interaction mode,
   worktree or the checkout), T3's project defaults. The composer starts a new thread from them;
@@ -1719,7 +1720,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   rechecks the owner, target, image and price, then records the result on the card. Only name
   and size can be proposed when creating a sandbox. Credentials stay in the dashboard.
 - **Updating a sandbox.** A stopped sandbox takes the current image automatically on its next
-  cold start. A running or sleeping one keeps its image until you choose **Update** in its
+  cold start, and so does one whose daemon never connected, however machines shows it (there is no
+  memory to keep, and the image may be why). Any other running or sleeping one keeps its image until you choose **Update** in its
   settings or its ⋯ menu, or run `roll agent machine --owner acme update <name-or-id>`.
   This stops running processes and restarts the sandbox and any gateway it hosts. A sleeping
   sandbox loses its saved memory and boots fresh on the next wake. Home and disk volumes,
@@ -1761,7 +1763,9 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       `roll` binary's crates and everything they depend on, and `deploy/agent/`, which pins the
       proxy release and the provider CLIs); a merge that changed none of it reuses the image
       tagged `inputs-<hash>`. `roll` is built outside Docker with the fleet deploy's compiler
-      cache. Only after the push does it publish the digest to the servers:
+      cache. It's then started as roll's machines start it (`deploy/agent/smoke.sh`: uid 1000, no
+      capability, the fleet's gVisor release), and one that doesn't stay up is never published.
+      Only after that does it publish the digest to the servers:
       `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …}`) in the
       data bucket, which only the deploy role writes. Every server reads it again each minute
       (`ROLL_MACHINES_IMAGE_FROM`, by default the fleet's releases, `ROLL_SWAP_SOURCE`) and boots
@@ -2008,9 +2012,9 @@ injected command therefore can't read or change what the daemon keeps:
 - **Only a sandbox made for it.** Two users only where roll's control plane said so when it made
   the sandbox on a disk of its own (`ROLL_AGENT_LAYOUT=two-users` in its env: only roll sets
   `ROLL_*`, an owner's env and copied secrets never hold one), and only with an image known to do
-  it (`SandboxBackend::two_users`: on roll's machines the deploy's pin says `"two_users": true`,
-  which the image workflow writes; the docker backend reads the image's `sh.roll.agent.layout`
-  label; on Fargate a task's home is fresh every start). And only on a home whose data directory
+  it (`SandboxBackend::two_users`: the docker backend reads the image's `sh.roll.agent.layout`
+  label; on Fargate a task's home is fresh every start), where the backend lets it: never on roll's
+  machines yet ("The privilege", below). And only on a home whose data directory
   the daemon lays out itself, with a marker in it (`layout`) that no single user could have made:
   a file owned by the agent user, made as that user (after the daemon checked it can act as it)
   and moved into the daemon's own 0700 directory, where the agent user can't reach it. A boot that
@@ -2085,9 +2089,12 @@ injected command therefore can't read or change what the daemon keeps:
   CAP_KILL across one exec (ambient), then only in its own permitted and effective sets, never
   inherited by a child; it drops the rest of the bounding set where the container lets it. It's the
   image's `ROLL_AGENT_RUN_AS=agent`. The docker backend adds those three capabilities back after
-  `--cap-drop ALL`, and no new privileges stays (they're kept, never gained by an exec). The
-  machines backend runs the image as it is: its VM and gVisor tiers give a container's root its
-  default capabilities. A setcap'd binary wasn't chosen: no new privileges ignores file
+  `--cap-drop ALL`, and no new privileges stays (they're kept, never gained by an exec). **Roll's
+  machines can't do two users yet**: machined runs every image as uid 1000 in both tiers, whatever
+  the image's user, with no capability and no new privileges. The entrypoint keeps the container's
+  `HOME` there (the home disk), the daemon and its agents are that one user, its `hello` doesn't
+  name `isolated`, and a bot's turn runs at `auto_edit`. Full access on the hosted product needs
+  machined to start roll's image as root with those three capabilities first. A setcap'd binary wasn't chosen: no new privileges ignores file
   capabilities, and the home disk can't hold them.
 - **When it can't.** Anything that goes wrong on the way (no capabilities, no `agent` user, an
   older home, a step that fails after the uid changed) ends as `roll` with every capability out
@@ -2114,8 +2121,8 @@ injected command therefore can't read or change what the daemon keeps:
 - **Rolling out.** Neither half waits for the other. An image from before two users under the
   new servers: no `ROLL_AGENT_LAYOUT` (its pin, label or task says nothing of two users), and
   Fargate's task command falls back to sourcing `/roll/env` as before. A new image under older
-  servers: no `ROLL_AGENT_LAYOUT` either, so one user; on roll's machines and Fargate the container's
-  root has its default capabilities to drop to `roll` with. The one order that matters is the
+  servers: no `ROLL_AGENT_LAYOUT` either, so one user; on Fargate the container's root has its
+  default capabilities to drop to `roll` with. The one order that matters is the
   docker backend's, self-hosted: its containers get CAP_SETUID, CAP_SETGID and CAP_KILL from this
   server on, and the new image under an older server (every capability dropped) refuses to start
   rather than run as root, so update the server before `ROLL_SANDBOX_IMAGE`.

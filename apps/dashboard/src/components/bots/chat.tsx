@@ -317,6 +317,8 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
   const step = going ? (steps.findLast((s) => s.status === "running" && !isNote(s)) ?? null) : null;
   // What it waits on: its clock stops where that came in.
   const open = ctx.chat.requests.findLast((r) => r.turn === t.id && r.state === "open");
+  // A chat's turns run in order: this one waits for the one on hold, which says why.
+  const behind = t.state === "queued" && ctx.chat.turns.some((x) => x.state === "held" && x.seq < t.seq);
   // Steps it parked on a yes (§5.14): each card, linked below in the chat; a yes wakes it.
   const parked = parkedCards(t, ctx.chat.requests);
   return (
@@ -355,7 +357,7 @@ function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; c
           </p>
         )}
         {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
-        {going && (t.state === "waiting" ? !answered && <WaitingLine turn={t} asks={open ?? null} /> : !asked && <LiveLine turn={t} step={step} writing={arriving} />)}
+        {going && (t.state === "waiting" ? !answered && <WaitingLine turn={t} asks={open ?? null} /> : !asked && (behind ? <p className="text-[13px] leading-relaxed text-muted">Starts after the message on hold above.</p> : <LiveLine turn={t} step={step} writing={arriving} />))}
         <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
         {t.state === "waiting" && going && answered && <p className="text-[13px] text-muted">Resuming…</p>}
         {t.state === "failed" &&

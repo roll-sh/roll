@@ -1341,7 +1341,12 @@ async fn machines_world(f: impl FnOnce(&mut SandboxConfig)) -> (World, String, F
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_sandbox_updates_on_start_but_a_wake_keeps_memory() {
     let w = world(|_| {}).await;
-    let (id, _, _) = w.running().await;
+    let (id, machine, token) = w.running().await;
+    // Its daemon said hello once: it has memory to keep.
+    let (daemon, _) = Daemon::connect(&w.url, &token).await;
+    w.wait_online(&machine, true).await;
+    drop(daemon);
+    w.wait_online(&machine, false).await;
     let (mid, _) = w.mock.lock().of(&id);
     w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
     let base = format!("/v1/code/agents/acme/sandboxes/{id}");
@@ -1370,6 +1375,27 @@ async fn a_stopped_sandbox_updates_on_start_but_a_wake_keeps_memory() {
     assert_eq!(f.asked(&mid, "image"), [json!({"image": IMAGE})]);
     let actions: Vec<_> = f.calls.iter().filter(|(call, _)| call.starts_with(&format!("POST /v1/machines/{mid}/"))).map(|(call, _)| call.rsplit('/').next().unwrap()).collect();
     assert!(actions.ends_with(&["stop", "image", "start"]), "{actions:?}");
+}
+
+/// An image whose daemon can't start never says hello, and machines shows the machine that exited as
+/// released (asleep): its next start takes the current image, or it would boot the broken one for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_that_never_connected_starts_on_the_current_image() {
+    let w = world(|_| {}).await;
+    let (id, _, _) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/stop"), None).await;
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&mid).unwrap();
+        (m["image"], m["state"], m["desired"], m["released"]) = (json!(OLD), json!("stopped"), json!("stopped"), json!(true));
+        m["error"] = json!({ "code": "internal", "message": "the machine's processes exited" });
+    }
+    let (status, s) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/start"), None).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    let s = w.until(&id, "running", status_is("running")).await;
+    assert_eq!(s["update_available"], false);
+    assert_eq!(w.mock.lock().machines[&mid]["image"], IMAGE);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
