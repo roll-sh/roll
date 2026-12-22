@@ -7994,6 +7994,8 @@ struct Ahead {
     rows: Vec<Value>,
     at: usize,
     pos: Option<usize>,
+    /// Index whose scans and matches are counted as the join consumes them.
+    tie_index: Option<u32>,
     /// The next batch's outer rows.
     size: usize,
     /// The batch's rows go to the serial join (the lookup left one to it), and the batches
@@ -8626,6 +8628,7 @@ impl NestLoopNode {
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 rowwise: !lk.batches(),
+                tie_index: lk.tie_index().filter(|_| super::pgstat::scan_counts(ctx)),
                 lk: Box::new(lk),
                 sc,
                 ls: Vec::new(),
@@ -8667,6 +8670,9 @@ impl NestLoopNode {
             while a.at < a.ls.len() {
                 let Got::Rows(from, to) = a.got[a.at] else { unreachable!("a batch with a row left is serial") };
                 let (from, to) = (from as usize, to as usize);
+                if a.pos.is_none() && let Some(ix) = a.tie_index {
+                    super::pgstat::count_index_scan(ctx, ix);
+                }
                 let pos = a.pos.unwrap_or(from);
                 if pos >= to {
                     let l = std::mem::take(&mut a.ls[a.at]);
@@ -8684,6 +8690,9 @@ impl NestLoopNode {
                     continue;
                 }
                 ctx.check()?;
+                if let Some(ix) = a.tie_index {
+                    super::pgstat::count_index_tuple(ctx, ix);
+                }
                 a.pos = Some(pos + nright);
                 let (l, r) = (&a.ls[a.at], &mut a.rows[pos..pos + nright]);
                 let row: Row = match pick {
@@ -8725,7 +8734,11 @@ impl NestLoopNode {
             } else {
                 a.lk.batch(&a.ls, &mut a.got, &mut a.rows, &mut a.sc, None);
             }
-            if a.got.iter().any(|g| matches!(g, Got::Left)) {
+            // For a NULL key or a filtered tie the output alone cannot tell
+            // us how far the scan got before an error. Let the scan count it.
+            if a.got.iter().any(|g| matches!(g, Got::Left))
+                || (a.tie_index.is_some() && !a.sc.counts_match(a.ls.len(), a.rows.len() / nright))
+            {
                 a.lk.drop_counts(&mut a.sc);
                 super::pipe::truncate_row(&mut a.rows, 0);
                 a.serial = true;
@@ -8737,8 +8750,12 @@ impl NestLoopNode {
             // this one's.)
             let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
             a.size = if a.rowwise { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
-            a.lk.take_counts(&mut a.sc);
-            a.lk.flush(ctx);
+            if a.tie_index.is_some() {
+                a.lk.drop_counts(&mut a.sc);
+            } else {
+                a.lk.take_counts(&mut a.sc);
+                a.lk.flush(ctx);
+            }
         }
     }
 
@@ -8995,7 +9012,8 @@ impl Node for NestLoopNode {
     fn projected_tail(&mut self) -> Option<ProjectedTail<'_>> {
         let a = self.ahead.as_mut()?;
         let pick = self.pick.as_deref()?;
-        if a.serial || self.cur.is_some() {
+        // Ties charged one at a time must go through ahead_step.
+        if a.serial || a.tie_index.is_some() || self.cur.is_some() {
             return None;
         }
         // Only ahead_step returning a matched row leaves a position in this run.
