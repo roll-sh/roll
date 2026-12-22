@@ -11,7 +11,23 @@
  * pinned to the app's origin, new windows denied (web links go to the system browser), every
  * permission denied but a short allowlist, and webviews refused. Both windows get the same.
  */
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, screen, session, shell, Tray, type IpcMainEvent } from "electron";
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  net,
+  Notification,
+  screen,
+  session,
+  shell,
+  Tray,
+  type IpcMainEvent,
+  type WebContents,
+} from "electron";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -24,11 +40,13 @@ import {
   type DesktopStatus,
   type DesktopWindow,
 } from "../shared/bridge.ts";
+import { contextMenu } from "./context-menu.ts";
 import { deepLinkFromArgv, parseDeepLink, SCHEME } from "./deeplink.ts";
 import { agentConfigPath, findRollBinary, loginShellPath, mergePath, readAgentLogin } from "./local.ts";
 import { lineReader, runLogin, type Login } from "./login.ts";
 import { appMenu, trayMenu, type MenuActions } from "./menu.ts";
-import { decideNavigation, httpOrigin, isInApp, permissionAllowed, type Origins } from "./policy.ts";
+import { isOfflinePage, isUnreachable, offlinePage } from "./offline.ts";
+import { decideNavigation, decideTrip, httpOrigin, isInApp, permissionAllowed, type Origins } from "./policy.ts";
 import { loadSettings } from "./settings.ts";
 import { DEFAULT_SIZE, fitBounds, MIN_SIZE, readState, writeState } from "./state.ts";
 import { Announcer, noticeFor, parseDaemonLine, parseNotice, parseStatus, trayModel, type LinkState, type LoginState, type TrayModel } from "./status.ts";
@@ -39,7 +57,10 @@ import { agentsUrl, delivery, parseAgentsTarget, routeLink, targetLink } from ".
 app.setName("roll");
 // Not `<appData>/roll`: on Linux that is ~/.config/roll, the CLI's own directory (agent.json),
 // and Chromium fills userData with caches.
-app.setPath("userData", join(app.getPath("appData"), "roll-desktop"));
+// `ROLL_DESKTOP_DATA` (development) is a profile of its own: its settings, session and logs.
+const profile = process.env.ROLL_DESKTOP_DATA ? resolve(process.env.ROLL_DESKTOP_DATA) : null;
+app.setPath("userData", profile ?? join(app.getPath("appData"), "roll-desktop"));
+if (profile) app.setAppLogsPath(join(profile, "logs"));
 app.enableSandbox();
 
 // One instance: a second launch (often carrying a roll:// link) hands its argv to the first.
@@ -67,7 +88,9 @@ app.on("second-instance", (_event, argv) => {
   else focusWindow?.();
 });
 
-if (process.defaultApp) {
+if (profile) {
+  // A development profile never takes the roll:// links from the installed app.
+} else if (process.defaultApp) {
   // Development (`electron .`): register this checkout's Electron with the app path.
   app.setAsDefaultProtocolClient(SCHEME, process.execPath, [resolve(process.argv[1] ?? ".")]);
 } else {
@@ -91,7 +114,7 @@ async function main(): Promise<void> {
   const settings = loadSettings(settingsFile, process.env);
   for (const w of settings.warnings) desktopLog.event(w);
   desktopLog.event(`roll desktop ${app.getVersion()}: ${settings.url} (api ${settings.apiUrl})`);
-  const origins: Origins = { app: settings.origin, extra: settings.extraOrigins };
+  const origins: Origins = { app: settings.origin, extra: settings.extraOrigins, api: httpOrigin(settings.apiUrl) ?? settings.origin };
   const state = readState(stateFile);
   const saveState = debounce(() => writeState(stateFile, state), 500);
   const icons = join(app.getAppPath(), "resources", "icons");
@@ -108,7 +131,18 @@ async function main(): Promise<void> {
   );
   ses.setDevicePermissionHandler(() => false);
   ses.setDisplayMediaRequestHandler((_request, callback) => callback(null));
+  /** The windows of trips to a provider (GitHub's sign-in…), each with the window it left from. */
+  const trips = new Map<WebContents, BrowserWindow>();
   app.on("web-contents-created", (_event, contents) => {
+    contents.on("context-menu", (_e, p) => {
+      const items = contextMenu(p, {
+        copyText: (text) => clipboard.writeText(text),
+        openExternal: (url) => void shell.openExternal(url),
+        replaceMisspelling: (word) => contents.replaceMisspelling(word),
+        learnWord: (word) => void ses.addWordToSpellCheckerDictionary(word),
+      });
+      if (items.length) Menu.buildFromTemplate(items).popup();
+    });
     contents.on("will-attach-webview", (e) => e.preventDefault());
     contents.setWindowOpenHandler(({ url }) => {
       const d = decideNavigation(origins, url, true);
@@ -120,20 +154,65 @@ async function main(): Promise<void> {
     // Top-level navigations and redirects: in the app, to the system browser, or nowhere.
     const top = (e: Electron.Event<Electron.WebContentsWillNavigateEventParams>) => {
       if (!e.isMainFrame) return;
+      const from = trips.get(contents);
+      if (from) {
+        const to = decideTrip(origins, e.url);
+        if (to === "allow") return;
+        e.preventDefault();
+        if (to === "back") endTrip(contents, from, e.url);
+        return;
+      }
       const d = decideNavigation(origins, e.url, false);
       if (d.action === "allow") return;
       e.preventDefault();
-      if (d.action === "external") void shell.openExternal(d.url);
+      const window = BrowserWindow.fromWebContents(contents);
+      if (d.action === "trip" && window) startTrip(window, d.url);
+      else if (d.action === "external") void shell.openExternal(d.url);
     };
     // Subframes may only show the allowed origins and never open anything.
     const sub = (e: Electron.Event<Electron.WebContentsWillNavigateEventParams>) => {
-      if (!e.isMainFrame && !isInApp(origins, e.url)) e.preventDefault();
+      // A provider's own frames (a CAPTCHA) are its page's business.
+      if (!e.isMainFrame && !trips.has(contents) && !isInApp(origins, e.url)) e.preventDefault();
     };
     contents.on("will-navigate", top);
     contents.on("will-redirect", top);
     contents.on("will-redirect", sub);
     contents.on("will-frame-navigate", sub);
   });
+
+  /**
+   * A trip gets a window over the one it left from: a plain web page, with this app's session (roll
+   * ties the trip to it) and none of its bridge. Its title is always the site it shows, so nobody
+   * types a password without seeing whose page it is.
+   */
+  function startTrip(from: BrowserWindow, url: string): void {
+    const open = [...trips].find(([, w]) => w === from)?.[0];
+    if (open) BrowserWindow.fromWebContents(open)?.close();
+    const w = new BrowserWindow({
+      parent: from,
+      title: new URL(url).host,
+      width: 560,
+      height: 760,
+      minimizable: false,
+      fullscreenable: false,
+      autoHideMenuBar: true,
+      webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false },
+    });
+    const contents = w.webContents;
+    trips.set(contents, from);
+    w.on("closed", () => trips.delete(contents));
+    w.on("page-title-updated", (e) => e.preventDefault());
+    contents.on("did-navigate", (_e, at) => w.setTitle(httpOrigin(at) ? new URL(at).host : "roll"));
+    void w.loadURL(url).catch((e: Error) => desktopLog.event(`trip: ${e.message}`));
+  }
+
+  /** Back at roll: the window it left from goes where the trip came back to. */
+  function endTrip(contents: WebContents, from: BrowserWindow, url: string): void {
+    BrowserWindow.fromWebContents(contents)?.close();
+    if (from.isDestroyed()) return show(url);
+    void from.loadURL(url);
+    reveal(from);
+  }
 
   // ── this machine: the CLI, its login, the daemon ──
   // The login shell can take seconds; the window doesn't wait for it, only the daemon does.
@@ -263,10 +342,12 @@ async function main(): Promise<void> {
       minWidth: MIN_SIZE.width,
       minHeight: MIN_SIZE.height,
       show: false,
-      backgroundColor: "#000000",
+      // The dashboard's sidebar is macOS's own material (globals.css); every other page is opaque.
+      ...(mac && kind === "main" ? { vibrancy: "sidebar" as const } : { backgroundColor: background() }),
       ...(mac ? {} : { icon: join(icons, "icon.png") }),
-      // The canvas draws its own 48px top bar around the traffic lights on macOS.
-      ...(mac && kind === "agents" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 16 } } : {}),
+      // On macOS the pages are the title bar: the canvas's 48px bar, the dashboard's sidebar and
+      // header (`[data-titlebar]`). The overlay tells the page where the traffic lights are.
+      ...(mac ? { titleBarStyle: "hiddenInset" as const, titleBarOverlay: true, trafficLightPosition: kind === "agents" ? { x: 16, y: 16 } : { x: 18, y: 24 } } : {}),
       autoHideMenuBar: !mac,
       webPreferences: {
         preload: join(__dirname, "preload.cjs"),
@@ -302,9 +383,35 @@ async function main(): Promise<void> {
     const noPinchZoom = () => void w.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
     noPinchZoom();
     w.webContents.on("did-finish-load", noPinchZoom);
+    w.webContents.on("did-fail-load", (_e, code, reason, at, isMainFrame) => {
+      if (!isMainFrame || !isInApp(origins, at) || !isUnreachable(code)) return;
+      desktopLog.event(`${kind}: ${at} didn't load: ${reason}`);
+      void w.loadURL(offlinePage(at));
+      waitForRoll(w, at);
+    });
+    // Back never lands on the "can't reach roll" page once roll is back.
+    w.webContents.on("did-navigate", (_e, at) => {
+      if (isOfflinePage(at)) return;
+      const history = w.webContents.navigationHistory;
+      for (let i = history.length() - 1; i >= 0; i--) if (isOfflinePage(history.getEntryAtIndex(i).url)) history.removeEntryAtIndex(i);
+    });
     w.webContents.on("render-process-gone", (_e, d) => desktopLog.event(`${kind} renderer gone: ${d.reason}`));
     void w.loadURL(url);
     return w;
+  }
+
+  /** While a window shows the offline page: loads what it was after as soon as roll answers. */
+  function waitForRoll(w: BrowserWindow, url: string): void {
+    setTimeout(() => {
+      void net.fetch(settings.origin, { method: "HEAD" }).then(
+        () => {
+          if (!w.isDestroyed() && isOfflinePage(w.webContents.getURL())) void w.loadURL(url);
+        },
+        () => {
+          if (!w.isDestroyed() && isOfflinePage(w.webContents.getURL())) waitForRoll(w, url);
+        },
+      );
+    }, 3000);
   }
 
   const alive = (w: BrowserWindow | null): w is BrowserWindow => !!w && !w.isDestroyed();
@@ -328,6 +435,10 @@ async function main(): Promise<void> {
   function focusMain(): void {
     reveal(ensureMain());
   }
+
+  nativeTheme.on("updated", () => {
+    for (const w of [win, agentsWin]) if (alive(w) && !(w === win && process.platform === "darwin")) w.setBackgroundColor(background());
+  });
 
   /** Loads `url` in the main window and shows it. */
   function show(url: string): void {
@@ -555,6 +666,9 @@ async function main(): Promise<void> {
     });
   });
 }
+
+/** The page's own background (`--bg`), so a window never flashes the other theme while it loads. */
+const background = () => (nativeTheme.shouldUseDarkColors ? "#08090a" : "#f1f1f2");
 
 function debounce(f: () => void, ms: number): () => void {
   let t: ReturnType<typeof setTimeout> | null = null;
