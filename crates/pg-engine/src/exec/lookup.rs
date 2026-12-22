@@ -524,14 +524,14 @@ impl Lookup {
             StoredCmps::of_joined(&ks, nleft).map(|(c, n)| (c, n == parts.len()))
         });
         let modelled = super::sizing::heap_modelled_or_kept(&s.table, ctx);
-        if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db) {
-            return Ok(None);
-        }
         // A prefix can have several matches even in a unique index. When
         // every complete key is distinct, the remaining columns already put
         // the matches in index order. Otherwise only a full equality is one
         // run of ties that can be put in TID order.
         let many = modelled && !(ix.unique && b.eq.len() == ix.columns.len());
+        if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db, many) {
+            return Ok(None);
+        }
         let distinct_prefix = many && b.eq.len() < ix.columns.len();
         if many && (!whole || !matches!(kind, JoinKind::Inner | JoinKind::Left)
             || b.skip.is_some() || ix.predicate.is_some()
