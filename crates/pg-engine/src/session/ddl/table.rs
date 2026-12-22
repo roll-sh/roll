@@ -8515,6 +8515,9 @@ impl Ddl<'_, '_> {
                 self.note_lock(t.toast, lockmode::ACCESS_EXCLUSIVE)?;
                 self.note_lock(t.toast + 1, lockmode::ACCESS_EXCLUSIVE)?;
             }
+            if t.partkey.is_none() && !self.ctx.txn.borrow().storage_new_here(t.oid) {
+                crate::exec::sizing::estkeep::before_truncate(t, self.ctx);
+            }
             crate::exec::dml::truncate(t, self.ctx)?;
             crate::exec::pgstat::count_truncate(self.ctx, t.oid);
             // (Its indexes are built again, each by a scan of the emptied table:

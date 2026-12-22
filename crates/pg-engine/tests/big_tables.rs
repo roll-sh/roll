@@ -1987,6 +1987,81 @@ fn vacuum_skips_unchanged_tables() {
     });
 }
 
+/// A reload past the model limit must recover the previous layout on
+/// rollback, whether the old heap was modelled or estimated.
+#[test]
+fn truncate_reload_rollback_layout() {
+    with_max_versions(500, || {
+        for (old, blocks) in [(100, 2), (7000, 108)] {
+            let dir = tempfile::tempdir().unwrap();
+            let check = |s: &mut Session| {
+                run(s, "VACUUM dst");
+                let r = rows(s, "SELECT relpages, reltuples, relallvisible, pg_relation_size('dst'), (SELECT count(*) FROM dst)
+                    FROM pg_class WHERE relname = 'dst'");
+                assert_eq!(r, [format!("[Int4({blocks}), Float4({old}.0), Int4({blocks}), Int8({}), Int8({old})]", blocks * 8192)]);
+            };
+            let e = open(dir.path());
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, &format!("CREATE TABLE dst(i int NOT NULL, pad text) WITH (autovacuum_enabled=off);
+                CREATE TABLE other(i int);
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,{old}) i"));
+            check(&mut s);
+            run(&mut s, "BEGIN;
+                TRUNCATE dst;
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,12000) i");
+            // Another writer must not make the new file's estimate durable.
+            run(&mut e.connect(2, "postgres", "postgres", "t").unwrap(), "INSERT INTO other VALUES (1)");
+            run(&mut s, "ROLLBACK");
+            check(&mut s);
+            drop(s);
+            e.shutdown();
+            let e = open(dir.path());
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            // The first use after reopen may need to recover a cold estimate.
+            run(&mut s, "BEGIN;
+                SAVEPOINT p;
+                TRUNCATE dst;
+                INSERT INTO dst SELECT i,repeat('p',90) FROM generate_series(1,12000) i;
+                ROLLBACK TO p;
+                COMMIT");
+            check(&mut s);
+        }
+    });
+}
+
+/// PostgreSQL 18.6 keeps 170 pages with TRUNCATE FALSE, then removes all
+/// of them. The next insert takes the first line pointer of page zero.
+#[test]
+fn vacuum_failed_load_removes_empty_tail() {
+    with_max_versions(500, || {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE dst(i int NOT NULL, pad text) WITH (autovacuum_enabled=off);
+            TRUNCATE dst");
+        let err = s.query("INSERT INTO dst SELECT nullif(i,11000),repeat('p',90) FROM generate_series(1,12000) i").unwrap_err();
+        assert_eq!(err.code, "23502");
+        let stats = "SELECT relpages, reltuples, relallvisible, pg_relation_size('dst') FROM pg_class WHERE relname = 'dst'";
+        let kept = ["[Int4(170), Float4(0.0), Int4(170), Int8(1392640)]"];
+        run(&mut s, "VACUUM (TRUNCATE false) dst");
+        assert_eq!(rows(&mut s, stats), kept);
+        let mut reader = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut reader, "BEGIN;\nLOCK TABLE dst IN ACCESS SHARE MODE");
+        run(&mut s, "VACUUM dst");
+        assert_eq!(rows(&mut s, stats), kept);
+        run(&mut reader, "COMMIT");
+        run(&mut s, "VACUUM dst");
+        assert_eq!(rows(&mut s, stats), ["[Int4(0), Float4(0.0), Int4(0), Int8(0)]"]);
+        drop(reader);
+        drop(s);
+        e.shutdown();
+        let e = open(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, "INSERT INTO dst VALUES (1,'x') RETURNING ctid"), ["[Tid(0, 1)]"]);
+        assert_eq!(rows(&mut s, "SELECT ctid FROM dst"), ["[Tid(0, 1)]"]);
+    });
+}
+
 /// Reload a truncated heap with staged rows, crossing the model limit and
 /// falling back to an ordinary insert for a long value between batches.
 /// VACUUM can skip this heap and must agree with reading an identical one.

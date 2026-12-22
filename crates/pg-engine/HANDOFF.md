@@ -13932,6 +13932,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## VACUUM sizes after TRUNCATE and failed loads (cand/a367-23, 2026-12-22)
+
+TRUNCATE uses the rewrite journal for a new file, even when only the replacement
+outgrows the exact heap model. A different transaction's commit leaves it private.
+Rollback restores the old estimate or discards the new one for a modelled table.
+With a 500-version limit and 90-character padding, rolling back a 12,000-row reload
+leaves 2 pages for 100 rows and 108 for 7,000, matching 18.6. Both used to show 185.
+A NOT NULL error on row 11,000 leaves 170 pages with VACUUM (TRUNCATE false).
+Ordinary VACUUM removes all 170 and the next row gets (0,1), as on 18.6.
+RETURNING consults the same placement as a scan for rows without a stored TID.
+Only a completely empty estimated heap qualifies. Keep pages when the exclusive
+lock is busy, the scan could be stale, an old snapshot could need the pages or
+index cleanup is disabled on an indexed heap. Partial tails remain estimates.
+
 ## Heap model memory and matched connections (cand/a367-22, 2026-12-22)
 
 - Fresh matched SCRAM connect 100 took 4.44 s vs PostgreSQL 18.6's 7.25 s (1.63×).
@@ -13945,7 +13959,7 @@ and 0.065 G analytic. Only analytic won on wall time in both orders.
 - Plain dist after the repeated pass used 157.59 → 150.05 MiB. Repeat instructions fell 1.0%
   and cycles 2.4%. Wall rose 1.9% once and fell 8.0% with three repetitions per query.
   No general latency claim. No eviction timer, budget change or on-disk change.
-- Still open past the model limit, TRUNCATE rollback and VACUUM of a failed load's empty tail.
+- The two VACUUM size gaps past the model limit are covered in a367-23 above.
 
 ## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
 
