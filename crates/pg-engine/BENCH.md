@@ -3523,6 +3523,57 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## Direct TID fetches and parallel index pruning (cand/a367-26b, 2026-12-22)
+
+| Probe after UPDATE, last inserted CTID | PostgreSQL 18.6 | Base | Change |
+|---|---|---|---|
+| Direct TID, ANY or DELETE by TID | (1,4) | (0,230) | (1,4) |
+| UPDATE by TID | (1,5) | (0,231) | (1,5) |
+| TID range | (0,230) | (0,230) | (0,230) |
+| Parallel index, index-only, count or filter rejecting every row | (88,244) | (89,18) | (88,244) |
+| Disjoint parallel index range or no scan | (89,18) | (89,18) | (89,18) |
+| Heap Fetches after VACUUM with an old snapshot, after COMMIT, after another VACUUM | 899, 899, 0 | 0, 0, 0 | 882, 882, 0 |
+
+| Plain dist | Instructions, base → change | Difference | Cycles, base → change | Client ms, base → change |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 1.0966 → 1.0971 G | +0.05% | 0.441 → 0.449 G | 271.7 → 281.1 |
+| OLTP load, 100k | 2.1565 → 2.1564 G | 0.00% | 0.938 → 0.929 G | 306.2 → 329.5 |
+| Analytic load, 200k | 6.3462 → 6.3489 G | +0.04% | 2.669 → 2.735 G | 757.1 → 755.1 |
+
+| OLTP | Instructions/op, base → change | Difference | Cycles/op, base → change | TPS, base → change |
+|---|---:|---:|---:|---:|
+| 100k point_select, 8 clients | 31,775 → 31,777 | +0.01% | 64,216 → 65,528 | 124,248 → 120,608 |
+| 100k range_scan_100, 8 clients | 240,370 → 240,398 | +0.01% | 293,482 → 301,369 | 40,512 → 38,162 |
+| 100k update_indexed, 8 clients | 85,675 → 85,154 | -0.61% | 199,227 → 198,202 | 35,909 → 34,201 |
+| 100k update_indexed, 32 clients | 98,700 → 98,472 | -0.23% | 236,557 → 236,801 | 34,826 → 33,130 |
+| 500k point_select, 8 clients | 31,636 → 31,651 | +0.05% | 68,783 → 69,088 | 120,210 → 115,485 |
+| 500k range_scan_100, 8 clients | 255,380 → 255,365 | -0.01% | 329,282 → 333,887 | 36,978 → 36,067 |
+| 500k update_indexed, 8 clients | 67,250 → 67,271 | +0.03% | 190,079 → 189,181 | 35,609 → 36,213 |
+
+| Conditions | Reading |
+|---|---|
+| Plain dist | `7a928238c8` vs `c4fe74d93d`, means of both orders, fresh databases, 2 GiB cache and default durability. |
+| Lane A | Base first 0.10 foreign cores, change first 0.13. Short timings are indicative. |
+| Work | Server user counters through CHECKPOINT, client time before CHECKPOINT. Five seconds per OLTP cell. The 500k heap had 5,154 updates before the point reads, then the ranges and indexed updates. |
+| SQL | With a 10-version model limit, differences against PostgreSQL 18.6 fell from 91 to 2 in 346 lines. Both differences are Heap Fetches for the 882 live entries in a range with 17 additional deleted entries in PostgreSQL. All 176 lines of the earlier placement probe matched. |
+| Validation | Four ordered load digests and settings matched in all four runs. Zero client errors. |
+| Fixed reads | Five-second read TPS fell in both orders. An isolated run on fresh tables without preceding loads of other tables used 500k point and 200k range queries per arm at 8 clients. Lane A had 0.13 foreign cores with the change first and 0.07 in reverse. The slowdown did not repeat. Both table digests matched. |
+| Fixed work | Base first, 0.16 foreign cores. Each cell ran 100,000 operations on each build. Both final account digests matched. |
+
+| Fixed work | Instructions/op, base → change | Difference |
+|---|---:|---:|
+| 100k range_scan_100, 8 clients | 240,750 → 240,792 | +0.02% |
+| 100k update_indexed, 8 clients | 80,454 → 80,773 | +0.40% |
+| 100k update_indexed, 32 clients | 95,053 → 95,105 | +0.06% |
+| 500k update_indexed, 8 clients | 67,078 → 67,257 | +0.27% |
+
+| Isolated reads, both orders | Instructions/op, base → change | Difference | Cycles/op, base → change | TPS, base → change |
+|---|---:|---:|---:|---:|
+| 100k point_select | 31,731 → 31,722 | −0.03% | 67,593 → 66,142 | 116,768 → 118,267 |
+| 100k range_scan_100 | 239,701 → 239,912 | +0.09% | 299,999 → 299,652 | 38,649 → 39,047 |
+| 500k point_select | 31,482 → 31,460 | −0.07% | 69,940 → 70,254 | 113,852 → 116,264 |
+| 500k range_scan_100 | 243,897 → 244,022 | +0.05% | 322,245 → 323,826 | 36,002 → 37,046 |
+
 ## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
 
 | Plain dist | Instructions, base → change | Difference | Cycles, base → change | Client ms, base → change |
