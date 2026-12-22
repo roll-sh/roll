@@ -3458,14 +3458,18 @@ mod tests {
         let mut setup = engine.connect(pid, "postgres", "postgres", "").unwrap();
         setup.query("CREATE TABLE t(x xid8)").unwrap();
         let (mut writer, w) = connect();
-        let (mut idle, i) = connect();
+        let (idle, i) = connect();
+        let query = |writer: &mut TcpStream, q: &[u8]| {
+            writer.write_all(b"Q").unwrap();
+            writer.write_all(&(q.len() as u32 + 4).to_be_bytes()).unwrap();
+            writer.write_all(q).unwrap();
+        };
+        query(&mut writer, b"BEGIN; INSERT INTO t VALUES(pg_current_xact_id())\0");
+        response(&mut writer, b'Z');
         setup.state.db.store.fail_next_wal_sync();
         drop(setup);
         engine.unregister_backend(pid);
-        let q = b"INSERT INTO t VALUES(pg_current_xact_id())\0";
-        writer.write_all(b"Q").unwrap();
-        writer.write_all(&(q.len() as u32 + 4).to_be_bytes()).unwrap();
-        writer.write_all(q).unwrap();
+        query(&mut writer, b"COMMIT\0");
         for (mut socket, prefix) in [(writer, "SPANIC\0VPANIC\0C58030\0"), (idle, "SFATAL\0VFATAL\0C57P02\0")] {
             let data = response(&mut socket, b'E');
             assert!(data.starts_with(prefix.as_bytes()), "{}", String::from_utf8_lossy(&data));

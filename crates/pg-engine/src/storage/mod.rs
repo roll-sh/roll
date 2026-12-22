@@ -7736,6 +7736,7 @@ mod tests {
             s.fail_manifest_sync.store(step, Ordering::Relaxed);
             let ingest = vec![(b"bulk".to_vec(), Some(Bytes::from(vec![7; 2048])))];
             let failure = s.commit(ingest, |_| Ok(())).unwrap_err();
+            assert_eq!(failure.uncertain_ts, if step == 3 { prefix + 1 } else { 0 });
             assert_eq!(failure.code, crate::error::code::IO_ERROR);
             let later = s.commit(vec![(b"later".to_vec(), Some(Bytes::from_static(b"v")))], |_| Ok(()));
             assert!(later.is_err(), "sync {step} allowed timestamp reuse: {later:?}");

@@ -391,7 +391,7 @@ impl Xids {
             if *ts <= prefix {
                 for &x in ids {
                     aborted.remove(&x);
-                    if let Some(r) = &self.recent {
+                    if let Some(r) = &self.recent && r.get(x).is_some() {
                         r.set(x, Recent::COMMITTED);
                     }
                 }
