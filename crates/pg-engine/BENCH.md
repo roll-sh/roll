@@ -13458,6 +13458,19 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H full-key join statistics (agent 365, 2026-12-22)
+
+| SF 0.05 plain dist | M user instructions | Δ % | M cycles | Δ % | Median ms | Δ % |
+|---|---:|---:|---:|---:|---:|---:|
+| q06 | 124.14 → 124.15 | +0.01 | 88.35 → 86.72 | −1.85 | 14.05 → 13.25 | −5.69 |
+| q09 | 581.11 → 581.95 | +0.14 | 487.36 → 481.52 | −1.20 | 118.15 → 114.90 | −2.75 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Reviewed `ddcbba896b` → `d7794692d0` on landed `745d055c96`, which also includes load changes |
+| Lane C | B/N/N/B with 0.00 / 0.00 foreign cores, format 4, copies of one snapshot, 2 GiB cache, workers 2 per Gather / 8 maximum |
+| Measurement | Warm then five runs per query per arm, server cgroup perf, mean of client medians. Wall deltas changed sign between passes. Both hashes match PostgreSQL 18.6. |
+
 ## TPC-H bitmap aggregates and full-key joins (agent 365, 2026-12-22)
 
 | SF 0.05 build | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new median ms | Δ % | PostgreSQL 18.6 M instructions |
