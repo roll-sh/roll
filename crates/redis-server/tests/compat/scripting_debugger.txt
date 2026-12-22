@@ -181,14 +181,3 @@ EXEC
 c
 @conn 16
 MGET ex1 ex2 ex3
-
-# ---- a script running past busy-reply-threshold stops ----
-CONFIG SET busy-reply-threshold 200
-@conn 18
-SCRIPT DEBUG SYNC
-EVAL "local i = 0\nwhile true do\n  i = i + 1\nend\nreturn i" 0
-c
-abort
-@recv
-@conn 16
-CONFIG SET busy-reply-threshold 5000

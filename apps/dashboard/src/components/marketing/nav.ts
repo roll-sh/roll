@@ -3,9 +3,11 @@
  * (those come from lib/marketing.ts). Every link here is a route or an anchor that exists: add a
  * page before adding its link.
  */
-import { Calculator, Eye, GitBranch, KeyRound, LayoutGrid, LogIn, Palette, Play, Plug, Route, Waypoints, type LucideIcon } from "lucide-react";
+import { Calculator, Eye, FolderGit2, GitBranch, KeyRound, LayoutGrid, LogIn, Palette, Play, Plug, Route, Waypoints, type LucideIcon } from "lucide-react";
 import type { MouseEvent } from "react";
+import { LEGAL, legalHref } from "@/lib/company";
 import { productBySlug, productHref, type Scene } from "@/lib/marketing";
+import { GITHUB_REPO, ROLL_REPO } from "@/lib/own-stars";
 
 /** The router skips scrolling when the visitor follows the same section link again. */
 export function revisitSection(event: MouseEvent<HTMLAnchorElement>) {
@@ -16,7 +18,10 @@ export function revisitSection(event: MouseEvent<HTMLAnchorElement>) {
 }
 
 /** Where the CLI's releases live (the installer in `public/install.sh` downloads from it). */
-export const GITHUB = "https://github.com/roll-sh/roll";
+export const GITHUB = `https://github.com/${GITHUB_REPO}`;
+
+/** roll's own code, on roll. */
+export const SOURCE = `/${ROLL_REPO}`;
 
 export type NavLink = { title: string; body: string; href: string; icon: LucideIcon; external?: boolean };
 
@@ -49,6 +54,7 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
     name: "Resources",
     links: [
       { title: "Brand", body: "Horizon, the dot globe and their states.", href: "/brand", icon: Palette },
+      { title: "Source", body: "roll's own code, hosted on roll.", href: SOURCE, icon: FolderGit2 },
       { title: "GitHub", body: "Releases of the roll CLI.", href: GITHUB, icon: GitBranch, external: true },
     ],
   },
@@ -59,6 +65,9 @@ export const FOOTER: { name: string; links: { title: string; href: string; exter
   { name: "Developers", links: [...DEVELOPERS[0].links, ...DEVELOPERS[2].links] },
   { name: "Resources", links: [{ title: "All products", href: "/products" }, ...DEVELOPERS[1].links, ...DEVELOPERS[3].links] },
 ];
+
+/** The footer's bottom line: the legal pages, and where to report something or complain. */
+export const LEGAL_LINKS = [...LEGAL.map((l) => ({ title: l.short, href: legalHref(l.slug) })), { title: "Company", href: "/legal" }, { title: "Report something", href: "/legal#report" }];
 
 /** The product the Products menu shows until another is pointed at, and whether it's marked new. */
 export const FEATURED = { slug: "previews", fresh: true };

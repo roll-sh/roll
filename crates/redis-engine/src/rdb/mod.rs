@@ -1,38 +1,44 @@
-//! RDB, Redis' serialization format (version 15, Redis 8): `DUMP` / `RESTORE` payloads and
-//! snapshot files.
+//! RDB, the serialization format of Redis and Valkey, at Valkey's version (81): `DUMP` /
+//! `RESTORE` payloads and snapshot files.
 //!
-//! Encoding is byte-identical to Redis 8 for every type and encoding (listpacks, intsets,
-//! quicklists, skiplists, hashes with field TTLs, streams with consumer groups, the NACK zone and
-//! IDMP state), including LZF compression and integer string encodings. Decoding accepts every
-//! format Redis ever wrote (RDB 1 to 15: zipmaps, ziplists, old quicklists, old stream layouts)
-//! and converts to the encodings the current configuration calls for, the way `rdbLoadObject`
-//! does. Input is validated as it is read: corrupt or hostile data is an error, never a panic or
-//! an allocation larger than the input.
+//! Encoding is byte-identical to Valkey 9.2 for every type and encoding (listpacks, intsets,
+//! quicklists, sorted sets, hashes with field TTLs, streams with consumer groups), including LZF
+//! compression and integer string encodings. Decoding accepts every open format there was (RDB 1
+//! to 11, and Valkey's: zipmaps, ziplists, old quicklists, old stream layouts) and converts to the
+//! encodings the current configuration calls for, the way `rdbLoadObject` does. What roll's own
+//! snapshots held before is read by [`legacy`]. Input is validated as it is read: corrupt or
+//! hostile data is an error, never a panic or an allocation larger than the input.
 
 mod crc64;
 mod decode;
 mod encode;
+mod legacy;
 mod listpack;
 mod lzf;
 mod ziplist;
 
 pub use crc64::crc64;
-pub use encode::{Lru, RdbWriter, module_items};
-pub(crate) use encode::double2ll;
-pub(crate) use listpack::LpWriter;
-pub(crate) use lzf::compress as lzf_compress;
+pub use encode::{Lru, RdbWriter};
 
-use crate::config::Config;
+use crate::config::{Config, VersionCheck};
 use crate::db::Db;
-use crate::types::template::Registry;
-use crate::value::{Entry, Str, Value, ValueRef};
+use crate::value::{Entry, Str, Value};
 use decode::{Dec, IoSrc, SliceSrc};
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::sync::Arc;
 
-/// The RDB version written (`RDB_VERSION` of Redis 8).
-pub const RDB_VERSION: u16 = 15;
+/// The RDB version written (`RDB_VERSION` of Valkey 9.2).
+pub const RDB_VERSION: u16 = 81;
+/// Versions that aren't Valkey's: it went from 11 to 80.
+const FOREIGN: std::ops::RangeInclusive<u16> = 12..=79;
+/// The version of the snapshots roll wrote before it wrote 81.
+const OLD_SNAPSHOT: u16 = 15;
+/// Object types from here on mean something else in a foreign version.
+const FOREIGN_TYPE_MIN: u8 = 22;
+
+/// `rdbIsVersionAccepted`, for a version read after the magic, if there was one.
+fn accepted(ver: u16, cfg: &Config) -> bool {
+    ver >= 1 && (cfg.rdb_version_check == VersionCheck::Relaxed || (ver <= RDB_VERSION && !FOREIGN.contains(&ver)))
+}
 
 /// Object types (`RDB_TYPE_*`).
 #[allow(dead_code)]
@@ -58,34 +64,14 @@ pub(crate) mod ty {
     pub const STREAM_LISTPACKS_2: u8 = 19;
     pub const SET_LISTPACK: u8 = 20;
     pub const STREAM_LISTPACKS_3: u8 = 21;
-    pub const HASH_METADATA_PRE_GA: u8 = 22;
-    pub const HASH_LISTPACK_EX_PRE_GA: u8 = 23;
-    pub const HASH_METADATA: u8 = 24;
-    pub const HASH_LISTPACK_EX: u8 = 25;
-    pub const STREAM_LISTPACKS_4: u8 = 26;
-    pub const STREAM_LISTPACKS_5: u8 = 27;
-    pub const ARRAY: u8 = 28;
-    pub const HASH_TMPL_LP: u8 = 29;
-    pub const HASH_TMPL_LP_REF: u8 = 30;
-    pub const HASH_TMPL_ARRAY: u8 = 31;
-    pub const HASH_TMPL_ARRAY_REF: u8 = 32;
-    pub const GCRA: u8 = 33;
+    /// Fields with their expiries.
+    pub const HASH_2: u8 = 22;
+    pub const PATH_HASH: u8 = 23;
 }
-
-/// `REDISMODULE_AUX_BEFORE_RDB` / `REDISMODULE_AUX_AFTER_RDB`: where a module's aux data goes.
-pub const AUX_BEFORE_RDB: u64 = 1;
-pub const AUX_AFTER_RDB: u64 = 2;
-
-/// Opcodes inside a `MODULE_2` value (`RDB_MODULE_OPCODE_*`).
-pub(crate) const MODULE_OPCODE_EOF: u64 = 0;
-pub(crate) const MODULE_OPCODE_UINT: u64 = 2;
-pub(crate) const MODULE_OPCODE_DOUBLE: u64 = 4;
-pub(crate) const MODULE_OPCODE_STRING: u64 = 5;
 
 /// File opcodes (`RDB_OPCODE_*`).
 pub(crate) mod op {
-    pub const HASH_TEMPLATE: u8 = 242;
-    pub const KEY_META: u8 = 243;
+    pub const SLOT_IMPORT: u8 = 243;
     pub const SLOT_INFO: u8 = 244;
     pub const FUNCTION2: u8 = 245;
     pub const FUNCTION_PRE_GA: u8 = 246;
@@ -106,15 +92,17 @@ pub enum RdbError {
     Io(io::Error),
     /// The input ended in the middle of a value.
     Truncated,
-    /// Not an RDB file (no `REDIS` magic).
+    /// Not an RDB file (no `VALKEY` or `REDIS` magic).
     Signature,
-    /// An RDB version newer than [`RDB_VERSION`] (or 0).
+    /// An RDB version that isn't accepted: newer than [`RDB_VERSION`], or not Valkey's.
     Version(u16),
+    /// An object type that only a foreign version can have.
+    ForeignType(u8),
     /// The CRC64 footer doesn't match.
     Checksum,
     /// Structurally invalid data.
     Corrupt(&'static str),
-    /// Valid RDB this engine can't hold: module values, hash templates, arrays…
+    /// Valid RDB this engine can't hold: module values…
     Unsupported(&'static str),
     /// An aggregate with no elements (`RDB_LOAD_ERR_EMPTY_KEY`): skipped when loading a file.
     EmptyKey,
@@ -127,6 +115,7 @@ impl std::fmt::Display for RdbError {
             RdbError::Truncated => f.write_str("unexpected end of RDB data"),
             RdbError::Signature => f.write_str("not an RDB file (wrong signature)"),
             RdbError::Version(v) => write!(f, "can't handle RDB format version {v} (newest supported: {RDB_VERSION})"),
+            RdbError::ForeignType(t) => write!(f, "unsupported foreign data type {t}"),
             RdbError::Checksum => f.write_str("RDB checksum mismatch"),
             RdbError::Corrupt(what) => write!(f, "corrupt RDB data: {what}"),
             RdbError::Unsupported(what) => write!(f, "unsupported RDB content: {what}"),
@@ -151,12 +140,13 @@ impl From<io::Error> for RdbError {
 }
 
 /// `DUMP`: the value serialized with its type, the RDB version and a CRC64 footer.
-/// `now_ms` decides which IDMP entries of a stream have expired (they are not written).
-pub fn dump(value: crate::value::ValueRef<'_>, now_ms: i64) -> Vec<u8> {
-    let mut e = encode::Encoder::new(now_ms);
-    e.dump = true;
+pub fn dump(value: crate::value::ValueRef<'_>) -> Vec<u8> {
+    let mut e = encode::Encoder::default();
     e.object(value);
-    let mut out = e.out;
+    footer(e.out)
+}
+
+fn footer(mut out: Vec<u8>) -> Vec<u8> {
     out.extend_from_slice(&RDB_VERSION.to_le_bytes());
     let crc = crc64(0, &out);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -165,35 +155,26 @@ pub fn dump(value: crate::value::ValueRef<'_>, now_ms: i64) -> Vec<u8> {
 
 /// `rdbSavedObjectLen` (DEBUG OBJECT's `serializedlength`): the value's bytes in an RDB file,
 /// without its type byte.
-pub fn saved_len(value: crate::value::ValueRef<'_>, now_ms: i64) -> usize {
-    let mut e = encode::Encoder::new(now_ms);
+pub fn saved_len(value: crate::value::ValueRef<'_>) -> usize {
+    let mut e = encode::Encoder::default();
     e.body(value);
     e.out.len()
 }
 
-/// `RESTORE`: deserialize a [`dump`] payload (or one from any Redis up to RDB 15), choosing
+/// `RESTORE`: deserialize a [`dump`] payload (or one from any version `cfg` accepts), choosing
 /// encodings by `cfg`. [`RdbError::Version`] and [`RdbError::Checksum`] report a bad footer.
 pub fn restore(payload: &[u8], cfg: &Config) -> Result<Value, RdbError> {
-    restore_at(payload, cfg, crate::util::now_ms())
+    restore_with(payload, cfg, false)
 }
 
-/// [`restore`] at a given time (which IDMP entries of a stream have expired).
-pub fn restore_at(payload: &[u8], cfg: &Config, now_ms: i64) -> Result<Value, RdbError> {
-    restore_with(payload, cfg, &Registry::new(), now_ms, false)
-}
-
-/// [`restore_at`] with template hashes using `reg`; `skip_crc` trusts the checksum (DEBUG
-/// SET-SKIP-CHECKSUM-VALIDATION).
-pub fn restore_with(payload: &[u8], cfg: &Config, reg: &Arc<Registry>, now_ms: i64, skip_crc: bool) -> Result<Value, RdbError> {
-    verify_payload(payload, skip_crc)?;
-    // Like Redis, the object is read from the whole buffer: one that overruns into the footer
-    // is not rejected.
-    let mut d = Dec::new(SliceSrc::new(payload), cfg, now_ms, RDB_VERSION);
-    d.tmpl = Some(reg.clone());
-    d.dump = true;
+/// [`restore`]; `skip_crc` trusts the checksum (DEBUG SET-SKIP-CHECKSUM-VALIDATION).
+pub fn restore_with(payload: &[u8], cfg: &Config, skip_crc: bool) -> Result<Value, RdbError> {
+    let ver = verify_payload(payload, cfg, skip_crc)?;
+    // The object is read from the whole buffer: one that overruns into the footer is not rejected.
+    let mut d = Dec::new(SliceSrc::new(payload), cfg, ver);
     let t = d.byte()?;
-    if t == op::KEY_META {
-        return Err(RdbError::Unsupported("key metadata"));
+    if FOREIGN.contains(&ver) && (FOREIGN_TYPE_MIN..=ty::PATH_HASH).contains(&t) {
+        return Err(RdbError::ForeignType(t));
     }
     d.object(t)
 }
@@ -206,10 +187,7 @@ pub fn dump_functions<'a>(codes: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> 
         out.push(op::FUNCTION2);
         encode::put_string(&mut out, code, &mut scratch);
     }
-    out.extend_from_slice(&RDB_VERSION.to_le_bytes());
-    let crc = crc64(0, &out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out
+    footer(out)
 }
 
 /// Why a `FUNCTION RESTORE` payload was rejected (the reply's message, without `ERR`).
@@ -221,12 +199,11 @@ pub enum FunctionsPayloadError {
 }
 
 /// `FUNCTION RESTORE`: the library sources of a [`dump_functions`] payload.
-pub fn restore_functions(payload: &[u8], skip_crc: bool) -> Result<Vec<Vec<u8>>, FunctionsPayloadError> {
-    verify_payload(payload, skip_crc).map_err(|_| FunctionsPayloadError::Footer)?;
-    let cfg = Config::default();
-    // Like Redis, records are read from the whole buffer (a string may overrun into the footer)
+pub fn restore_functions(payload: &[u8], cfg: &Config, skip_crc: bool) -> Result<Vec<Vec<u8>>, FunctionsPayloadError> {
+    let ver = verify_payload(payload, cfg, skip_crc).map_err(|_| FunctionsPayloadError::Footer)?;
+    // Records are read from the whole buffer (a string may overrun into the footer)
     // until only the footer is left.
-    let mut d = Dec::new(SliceSrc::new(payload), &cfg, 0, RDB_VERSION);
+    let mut d = Dec::new(SliceSrc::new(payload), cfg, ver);
     let mut codes = Vec::new();
     while payload.len() - d.src().pos() > 10 {
         let t = d.byte().map_err(|_| FunctionsPayloadError::Message("can not read data type"))?;
@@ -242,24 +219,22 @@ pub fn restore_functions(payload: &[u8], skip_crc: bool) -> Result<Vec<Vec<u8>>,
     Ok(codes)
 }
 
-/// `verifyDumpPayload`: check the footer. Too short to have one counts as a checksum failure.
-fn verify_payload(p: &[u8], skip_crc: bool) -> Result<(), RdbError> {
-    if p.len() < 10 {
-        return Err(RdbError::Checksum);
-    }
-    let footer = &p[p.len() - 10..];
-    let ver = u16::from_le_bytes([footer[0], footer[1]]);
-    if ver > RDB_VERSION {
+/// `verifyDumpPayload`: check the footer, returning its version. Too short to have one counts as a
+/// checksum failure.
+fn verify_payload(p: &[u8], cfg: &Config, skip_crc: bool) -> Result<u16, RdbError> {
+    let Some((body, crc)) = p.split_last_chunk::<8>() else { return Err(RdbError::Checksum) };
+    let Some(&ver) = body.last_chunk::<2>() else { return Err(RdbError::Checksum) };
+    let ver = u16::from_le_bytes(ver);
+    if !accepted(ver, cfg) {
         return Err(RdbError::Version(ver));
     }
-    let crc = u64::from_le_bytes(footer[2..].try_into().unwrap());
-    if !skip_crc && crc != 0 && crc != crc64(0, &p[..p.len() - 8]) {
+    if !skip_crc && u64::from_le_bytes(*crc) != crc64(0, body) {
         return Err(RdbError::Checksum);
     }
-    Ok(())
+    Ok(ver)
 }
 
-/// Write a whole RDB file: the standard aux fields (`redis-ver`, `redis-bits`, `ctime`,
+/// Write a whole RDB file: the standard aux fields (`valkey-ver`, `redis-bits`, `ctime`,
 /// `used-mem`, `aof-base`; entries of `aux` with the same name override them, others are added),
 /// the function libraries, then every non-empty database (indexes may repeat) with expiries,
 /// skipping keys that have already expired.
@@ -274,7 +249,7 @@ pub fn save<'a>(
     let used = dbs.iter().map(|(_, d)| d.used_bytes()).sum::<usize>().to_string();
     let ctime = (now / 1000).to_string();
     let std_aux: [(&str, &str); 5] = [
-        ("redis-ver", crate::commands::server::REDIS_VERSION),
+        ("valkey-ver", crate::commands::server::VALKEY_VERSION),
         ("redis-bits", "64"),
         ("ctime", &ctime),
         ("used-mem", &used),
@@ -287,22 +262,10 @@ pub fn save<'a>(
         }
         fields.push((k, aux.iter().find(|(a, _)| *a == k).map_or(v, |&(_, v)| v)));
     }
-    let mut out = RdbWriter::new(w, &fields, now)?;
+    let mut out = RdbWriter::new(w, &fields)?;
     for f in functions {
         out.function(f)?;
     }
-    // The templates of the hashes saved.
-    let mut tmpls = std::collections::BTreeMap::new();
-    for (_, db) in &dbs {
-        for (_, e) in db.keys.iter() {
-            if let ValueRef::Hash(h) = e.value()
-                && let Some(t) = h.template()
-            {
-                tmpls.entry(t.id()).or_insert_with(|| t.template().clone());
-            }
-        }
-    }
-    out.template_records(tmpls.values().map(|t| &**t))?;
     for (i, db) in dbs {
         if db.is_empty() {
             continue;
@@ -323,9 +286,6 @@ pub fn save<'a>(
 pub enum LoadItem<'a> {
     /// An `AUX` field.
     Aux { key: &'a [u8], value: &'a [u8] },
-    /// A `MODULE_AUX` record: the module type's id (with its encoding version in the low 10
-    /// bits), `when` it was saved ([`AUX_BEFORE_RDB`] / [`AUX_AFTER_RDB`]) and what it holds.
-    ModuleAux { id: u64, when: u64, items: Vec<crate::search::trie::RdbItem> },
     /// A `FUNCTION2` record: the library source, not loaded.
     Function(Vec<u8>),
     /// `RESIZEDB`: how many keys (and keys with a TTL) database `db` is about to receive.
@@ -333,61 +293,6 @@ pub enum LoadItem<'a> {
     /// A key. Its LRU/LFU field comes from the `IDLE` / `FREQ` opcodes (or is fresh). Keys whose
     /// expiry has passed are delivered too (counted in [`LoadInfo::expired`]): the sink decides.
     Entry { db: usize, key: Str, entry: Entry },
-    /// After the last key: make the template hash at `key` a plain hash again (its template
-    /// stayed under `hash-rdb-load-template-disassembly-threshold` keys).
-    Untemplate { db: usize, key: Str },
-}
-
-/// Load-time conversion of plain hashes to template hashes (`rdbLoadTemplateCtx`), for files
-/// without template records when `hash-rdb-load-min-template-entries` is set.
-struct Conv {
-    min: usize,
-    max: usize,
-    threshold: u64,
-    created: usize,
-    stop: bool,
-    /// Templates still under the threshold, by id, and their keys.
-    few: HashMap<u64, Vec<(usize, Str)>>,
-}
-
-/// `MIN_REVERSE_LOOKUP`: few-key templates needed before creation can be throttled.
-const MIN_FEW_KEY: usize = 1000;
-
-impl Conv {
-    fn convert(&mut self, reg: &Arc<Registry>, h: &mut crate::types::Hash) {
-        if self.threshold == 0 {
-            h.try_template(reg, self.min, self.max);
-            return;
-        }
-        h.try_template_with(self.min, self.max, |fields| {
-            if let Some(t) = reg.find(fields) {
-                return Some(reg.key_ref_to(&t));
-            }
-            let few = self.few.len();
-            if !self.stop && few > MIN_FEW_KEY && few * 2 > self.created {
-                self.stop = true;
-            }
-            if self.stop {
-                return None;
-            }
-            self.created += 1;
-            Some(reg.key_ref(fields))
-        });
-    }
-
-    /// `rdbLoadTemplateCtxRecord`.
-    fn record(&mut self, reg: &Registry, db: usize, key: &Str, h: &crate::types::Hash) {
-        let Some(t) = h.template() else { return };
-        if self.threshold == 0 {
-            return;
-        }
-        let n = reg.keys_of(t);
-        if n == self.threshold {
-            self.few.remove(&t.id());
-        } else if n < self.threshold {
-            self.few.entry(t.id()).or_default().push((db, key.clone()));
-        }
-    }
 }
 
 /// What [`load`] read.
@@ -397,44 +302,35 @@ pub struct LoadInfo {
     pub keys: u64,
     /// Keys delivered with an expiry already in the past.
     pub expired: u64,
-    /// Empty aggregates skipped, as Redis does.
+    /// Empty aggregates skipped.
     pub empty_skipped: u64,
     pub functions: u64,
 }
 
-/// Read an RDB file (versions 1 to 15), handing each item to `sink`. The CRC64 trailer is
-/// verified unless it is zero. Module AUX data is delivered as read; module values, hash templates and
-/// arrays are [`RdbError::Unsupported`]. `SELECTDB` beyond `cfg.databases` is an error.
+/// Read an RDB file of a version `cfg` accepts, handing each item to `sink`. The CRC64 trailer is
+/// verified unless it is zero. Module data is [`RdbError::Unsupported`]. `SELECTDB` beyond
+/// `cfg.databases` is an error.
 pub fn load(data: impl Read, cfg: &Config, sink: impl FnMut(LoadItem) -> Result<(), RdbError>) -> Result<LoadInfo, RdbError> {
-    load_with(data, cfg, None, sink)
+    load_file(data, cfg, false, sink)
 }
 
-/// [`load`] with template hashes (template records, and the load-time conversion of
-/// `hash-rdb-load-*-template-*`) using `reg`.
-pub fn load_with(
-    data: impl Read,
-    cfg: &Config,
-    reg: Option<&Arc<Registry>>,
-    mut sink: impl FnMut(LoadItem) -> Result<(), RdbError>,
-) -> Result<LoadInfo, RdbError> {
+/// [`load`] for a snapshot roll itself wrote, whenever that was.
+pub fn load_snapshot(data: impl Read, cfg: &Config, sink: impl FnMut(LoadItem) -> Result<(), RdbError>) -> Result<LoadInfo, RdbError> {
+    load_file(data, cfg, true, sink)
+}
+
+fn load_file(data: impl Read, cfg: &Config, own: bool, mut sink: impl FnMut(LoadItem) -> Result<(), RdbError>) -> Result<LoadInfo, RdbError> {
     let now = crate::util::now_ms();
-    let mut d = Dec::new(IoSrc::new(data), cfg, now, RDB_VERSION);
-    d.tmpl = reg.cloned();
-    let mut conv = reg.filter(|_| cfg.hash_rdb_load_min_template_entries > 0).map(|_| Conv {
-        min: cfg.hash_rdb_load_min_template_entries,
-        max: cfg.hash_rdb_load_max_template_entries,
-        threshold: cfg.hash_rdb_load_template_disassembly_threshold as u64,
-        created: 0,
-        stop: false,
-        few: HashMap::new(),
-    });
+    let mut d = Dec::new(IoSrc::new(data), cfg, RDB_VERSION);
     let mut magic = [0u8; 9];
     d.fill(&mut magic)?;
-    if &magic[..5] != b"REDIS" {
+    let valkey = &magic[..6] == b"VALKEY";
+    if !valkey && &magic[..6] != b"REDIS0" {
         return Err(RdbError::Signature);
     }
-    let ver = magic[5..].iter().take_while(|c| c.is_ascii_digit()).fold(0u16, |v, c| v * 10 + (c - b'0') as u16);
-    if !(1..=RDB_VERSION).contains(&ver) {
+    let ver = magic[6..].iter().take_while(|c| c.is_ascii_digit()).fold(0u16, |v, c| v * 10 + (c - b'0') as u16);
+    let old = own && !valkey && ver == OLD_SNAPSHOT;
+    if !old && (valkey != (ver > *FOREIGN.end()) || !accepted(ver, cfg)) {
         return Err(RdbError::Version(ver));
     }
     d.ver = ver;
@@ -443,6 +339,9 @@ pub fn load_with(
     let (mut a, mut b) = (Vec::new(), Vec::new());
     loop {
         let t = d.byte()?;
+        if !valkey && !old && (FOREIGN_TYPE_MIN..=op::SLOT_IMPORT).contains(&t) {
+            return Err(RdbError::ForeignType(t));
+        }
         match t {
             op::EXPIRETIME => {
                 let mut s = [0u8; 4];
@@ -474,10 +373,7 @@ pub fn load_with(
                 d.string(&mut b)?;
                 sink(LoadItem::Aux { key: &a, value: &b })?;
             }
-            op::MODULE_AUX => {
-                let (id, when, items) = d.module_aux()?;
-                sink(LoadItem::ModuleAux { id, when, items })?;
-            }
+            op::MODULE_AUX => return Err(RdbError::Unsupported("module data")),
             op::FUNCTION_PRE_GA => return Err(RdbError::Unsupported("pre-release function format")),
             op::FUNCTION2 => {
                 let mut code = Vec::new();
@@ -485,23 +381,12 @@ pub fn load_with(
                 info.functions += 1;
                 sink(LoadItem::Function(code))?;
             }
-            op::HASH_TEMPLATE => {
-                // A file with templates is loaded as is.
-                conv = None;
-                d.template_record()?;
-            }
-            op::KEY_META => return Err(RdbError::Unsupported("key metadata")),
+            op::SLOT_IMPORT => return Err(RdbError::Unsupported("a slot import in progress")),
             _ => {
                 d.string(&mut a)?;
-                match d.object(t) {
-                    Ok(mut value) => {
-                        if let (Some(c), Some(reg), Value::Hash(h)) = (conv.as_mut(), reg, &mut value) {
-                            if matches!(t, ty::HASH | ty::HASH_ZIPMAP | ty::HASH_ZIPLIST | ty::HASH_LISTPACK) {
-                                c.convert(reg, h);
-                            }
-                            c.record(reg, db, &Str::from_slice(&a), h);
-                        }
-                        // -1 is Redis' "no expiry" sentinel; other times <= 0 are long past.
+                match if old { d.old_object(t) } else { d.object(t) } {
+                    Ok(value) => {
+                        // -1 is the "no expiry" sentinel; other times <= 0 are long past.
                         let at = if expire == -1 { 0 } else { expire.max(1) };
                         info.keys += 1;
                         if at != 0 && at < now {
@@ -516,11 +401,6 @@ pub fn load_with(
                 }
                 (expire, idle, freq) = (-1, None, None);
             }
-        }
-    }
-    if let Some(c) = conv {
-        for (db, key) in c.few.into_values().flatten() {
-            sink(LoadItem::Untemplate { db, key })?;
         }
     }
     if ver >= 5 {

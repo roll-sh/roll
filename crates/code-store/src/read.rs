@@ -756,9 +756,16 @@ impl Store {
         }
         let mut seen = HashSet::new();
         let mut objects = Vec::new();
+        let mut trees = Vec::with_capacity(send.len());
         for id in &send {
             let (commit, tree) = self.derive_git(repo, id)?;
             out.push((commit, Kind::Commit));
+            trees.push(tree);
+        }
+        // Trees parents first: `new_objects` skips a tree already seen whole, which is only right
+        // once everything in it is sent or had. A folder changed and put back has one tree in two
+        // commits, and the later one leaves out what its parent has, trusting the earlier one.
+        for (id, tree) in send.iter().zip(trees).rev() {
             let m = self.meta_or_404(repo, id)?;
             let parent_tree = match m.cs.parents.first() {
                 Some(p) => Some(self.derive_git(repo, p)?.1),

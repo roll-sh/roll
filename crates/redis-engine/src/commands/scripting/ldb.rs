@@ -4,10 +4,10 @@
 //! sent as commands and answered with arrays of status lines. The session ends with an
 //! `<endsession>` line, the EVAL's reply and the connection closing.
 //!
-//! In SYNC mode the session runs in place, holding the server; in YES mode Redis forks and the
+//! In SYNC mode the session runs in place, holding the server; in YES mode Valkey forks and the
 //! child runs it on a copy of the data, so its changes are discarded and the parent goes on (the
 //! connection layer runs it on a copy of the engine). The session talks to the client directly
-//! through [`LdbIo`], blocking, as Redis reads and writes its socket from inside the Lua hook.
+//! through [`LdbIo`], blocking, as Valkey reads and writes its socket from inside the Lua hook.
 
 use super::vm::{push_error, run_ctx, to_bytes};
 use crate::util::{fmt_g, parse_i64};
@@ -238,19 +238,22 @@ impl Ldb {
 
     /// `ldbMaxlen`.
     fn maxlen_cmd(&mut self, argv: &[Vec<u8>]) {
-        if argv.len() == 2 {
-            let n = atoi(&argv[1]);
-            self.maxlen_hint_sent = true;
-            self.maxlen = if n != 0 && n <= 60 { 60 } else { n.max(0) as usize };
-        }
-        if self.maxlen > 0 {
-            self.log(format!("<value> replies are truncated at {} bytes.", self.maxlen));
-        } else {
-            self.log("<value> replies are unlimited.");
+        let Some(a) = argv.get(1) else { return self.log(format!("Current maxlen is {}", self.maxlen)) };
+        match crate::util::parse_i64(a) {
+            Some(n) if n >= 0 => {
+                self.maxlen_hint_sent = true;
+                self.maxlen = if n != 0 && n <= 60 { 60 } else { n as usize };
+                if n == 0 {
+                    self.log("<value> replies are not truncated.");
+                } else {
+                    self.log(format!("<value> replies are truncated at {} bytes.", self.maxlen));
+                }
+            }
+            _ => self.log("<error> Invalid maxlen value."),
         }
     }
 
-    /// `ldbLogRedisReply`: a command's reply, as the script client got it.
+    /// `ldbLogRespReply`: a command's reply, as the script client got it.
     pub(crate) fn log_reply(&mut self, reply: &Reply, resp: u8) {
         let mut raw = BytesMut::new();
         reply.encode(resp, &mut raw);
@@ -395,7 +398,7 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
     unsafe {
         let t = lua_type(l, idx);
         match t {
-            LUA_TSTRING => repr(out, to_bytes(l, idx).unwrap_or_default()),
+            LUA_TSTRING => out.extend_from_slice(to_bytes(l, idx).unwrap_or_default()),
             LUA_TBOOLEAN => out.extend_from_slice(if lua_toboolean(l, idx) != 0 { b"true" } else { b"false" }),
             LUA_TNUMBER => out.extend_from_slice(fmt_g(lua_tonumber(l, idx)).as_bytes()),
             LUA_TNIL => out.extend_from_slice(b"nil"),
@@ -420,9 +423,6 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
                     lua_pop(l, 1);
                     expected += 1.0;
                 }
-                for s in [&mut as_array, &mut full] {
-                    s.truncate(s.len().saturating_sub(2));
-                }
                 out.push(b'{');
                 out.extend_from_slice(if is_array { &as_array } else { &full });
                 out.push(b'}');
@@ -434,7 +434,7 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
                     LUA_TTHREAD => "thread",
                     _ => "light-userdata",
                 };
-                out.extend_from_slice(format!("\"{name}@{:p}\"", lua_topointer(l, idx)).as_bytes());
+                out.extend_from_slice(format!(" \"{name}@{:p}\"", lua_topointer(l, idx)).as_bytes());
             }
             _ => out.extend_from_slice(b"\"<unknown-lua-type>\""),
         }
@@ -572,7 +572,7 @@ unsafe fn eval(l: *mut lua_State, argv: &[Vec<u8>]) {
         if luaL_loadbuffer(l, expr.as_ptr().cast(), expr.len(), name) != 0 {
             lua_pop(l, 1);
             if luaL_loadbuffer(l, code.as_ptr().cast(), code.len(), name) != 0 {
-                let mut s = b"<error> ".to_vec();
+                let mut s = b"Error compiling code: ".to_vec();
                 s.extend_from_slice(c_str(l, -1));
                 lua_pop(l, 1);
                 if let Some(d) = ldb(l) {
@@ -605,7 +605,7 @@ unsafe fn c_str<'a>(l: *mut lua_State, idx: c_int) -> &'a [u8] {
     &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
 
-/// `ldbRedis`: the command through `redis.call` with logging on, its result dropped.
+/// `ldbServer`: the command through `server.call` with logging on, its result dropped.
 unsafe fn redis(l: *mut lua_State, argv: &[Vec<u8>]) {
     unsafe {
         if lua_checkstack(l, argv.len() as c_int + 1) == 0 {
@@ -614,7 +614,7 @@ unsafe fn redis(l: *mut lua_State, argv: &[Vec<u8>]) {
             }
             return;
         }
-        lua_getglobal(l, c"redis".as_ptr());
+        lua_getglobal(l, c"server".as_ptr());
         lua_pushstring(l, c"call".as_ptr());
         lua_gettable(l, -2);
         for a in &argv[1..] {
@@ -637,7 +637,7 @@ enum Parsed {
     Error,
 }
 
-/// `ldbReplParseCommand`: one multi-bulk command from the buffer (forgiving, as Redis is).
+/// `ldbReplParseCommand`: one multi-bulk command from the buffer (forgiving, as Valkey is).
 fn parse_command(buf: &[u8]) -> Parsed {
     if buf.is_empty() {
         return Parsed::More;
@@ -695,36 +695,32 @@ enum Leave {
 }
 
 const HELP: &[&str] = &[
-    "Redis Lua debugger help:",
+    "LUA debugger help:",
     "[h]elp               Show this help.",
+    "[max]len [len]       Trim logged replies to len. Specifying zero as",
+    "                     <len> means unlimited. If no <len> is specified,",
+    "                     the current value is shown. Usage: maxlen [len]",
     "[s]tep               Run current line and stop again.",
     "[n]ext               Alias for step.",
     "[c]ontinue           Run till next breakpoint.",
-    "[l]ist               List source code around current line.",
-    "[l]ist [line]        List source code around [line].",
-    "                     line = 0 means: current position.",
-    "[l]ist [line] [ctx]  In this form [ctx] specifies how many lines",
-    "                     to show before/after [line].",
+    "[l]ist [line] [ctx]  List source code around a specific line. If no",
+    "                     line is specified the list is printed around the",
+    "                     current line. [ctx] specifies how many lines to",
+    "                     show before/after [line].",
     "[w]hole              List all source code. Alias for 'list 1 1000000'.",
-    "[p]rint              Show all the local variables.",
-    "[p]rint <var>        Show the value of the specified variable.",
-    "                     Can also show global vars KEYS and ARGV.",
-    "[b]reak              Show all breakpoints.",
-    "[b]reak <line>       Add a breakpoint to the specified line.",
-    "[b]reak -<line>      Remove breakpoint from the specified line.",
-    "[b]reak 0            Remove all breakpoints.",
+    "[p]rint [var]        Show the value of the specified variable [var].",
+    "                     Can also show global vars KEYS and ARGV. If no",
+    "                     [var] is specidied, shows the value of all local",
+    "                     variables.",
+    "[b]reak [line|-line] Add/Remove a breakpoint to the specified line.",
+    "                     If no [line] is specified, it shows all",
+    "                     breakpoints. When line = 0, it removes all",
+    "                     breakpoints.",
     "[t]race              Show a backtrace.",
     "[e]val <code>        Execute some Lua code (in a different callframe).",
-    "[r]edis <cmd>        Execute a Redis command.",
-    "[m]axlen [len]       Trim logged Redis replies and Lua var dumps to len.",
-    "                     Specifying zero as <len> means unlimited.",
-    "[a]bort              Stop the execution of the script. In sync",
-    "                     mode dataset changes will be retained.",
-    "",
-    "Debugger functions you can call from Lua scripts:",
-    "redis.debug()        Produce logs in the debugger console.",
-    "redis.breakpoint()   Stop execution like if there was a breakpoint in the",
-    "                     next line of code.",
+    "[v]alkey <cmd>       Execute a command.",
+    "[a]bort              Stop the execution of the script. In sync mode",
+    "                     dataset changes will be retained.",
 ];
 
 /// `ldbRepl`: debugger commands until one resumes the script.
@@ -761,7 +757,20 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
             let Some(d) = ldb(l) else { return Leave::Gone };
             d.cbuf.clear();
             let is = |names: &[&str]| names.iter().any(|n| argv[0].eq_ignore_ascii_case(n.as_bytes()));
-            if is(&["h", "help"]) {
+            // How many arguments each command takes.
+            let given = argv.len() - 1;
+            let fits = if is(&["max", "maxlen", "p", "print", "b", "break"]) {
+                given <= 1
+            } else if is(&["l", "list"]) {
+                given <= 2
+            } else if is(&["e", "eval", "v", "valkey", "r", "redis", "server"]) {
+                given >= 1
+            } else {
+                given == 0
+            };
+            if !fits {
+                d.log("<error> Unknown debugger command or wrong number of arguments.");
+            } else if is(&["h", "help"]) {
                 for line in HELP {
                     d.log(*line);
                 }
@@ -772,7 +781,7 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
                 return Leave::Resume;
             } else if is(&["t", "trace"]) {
                 trace(l);
-            } else if is(&["m", "maxlen"]) {
+            } else if is(&["max", "maxlen"]) {
                 d.maxlen_cmd(&argv);
             } else if is(&["b", "break"]) {
                 d.break_cmd(&argv);
@@ -781,7 +790,7 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
             } else if is(&["a", "abort"]) {
                 push_error(l, b"script aborted for user request");
                 return Leave::Raise;
-            } else if argv.len() > 1 && is(&["r", "redis"]) {
+            } else if is(&["v", "valkey", "r", "redis", "server"]) {
                 redis(l, &argv);
             } else if is(&["p", "print"]) {
                 if argv.len() == 2 {
@@ -802,7 +811,7 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
             } else if is(&["w", "whole"]) {
                 d.list(1, 1_000_000);
             } else {
-                d.log("<error> Unknown Redis Lua debugger command or wrong number of arguments.");
+                d.log("<error> Unknown debugger command or wrong number of arguments.");
             }
             if let Some(d) = ldb(l) {
                 d.send_logs();
@@ -812,7 +821,8 @@ unsafe fn repl(l: *mut lua_State) -> Leave {
 }
 
 /// `luaLdbLineHook`: stop on stepping, a breakpoint, `redis.breakpoint()` or a script running
-/// past the busy threshold, and take debugger commands there.
+/// past the busy threshold, and take debugger commands there. (Valkey 9.2 lost that last check, so
+/// an endless loop there hangs the session for good; roll still stops in it.)
 pub(crate) unsafe extern "C" fn line_hook(l: *mut lua_State, count: c_int, line: c_int, src: *const c_char) -> c_int {
     unsafe {
         catch_unwind(AssertUnwindSafe(|| {
@@ -841,7 +851,7 @@ pub(crate) unsafe extern "C" fn line_hook(l: *mut lua_State, count: c_int, line:
                 return 0;
             }
             let reason = if bp {
-                if d.luabp { "redis.breakpoint() called" } else { "break point" }
+                if d.luabp { "server.breakpoint() called" } else { "break point" }
             } else if timeout {
                 "timeout reached, infinite loop?"
             } else {

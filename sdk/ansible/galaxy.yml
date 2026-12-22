@@ -5,6 +5,8 @@ readme: README.md
 authors:
   - roll
 description: roll secrets in Ansible, a lookup that reads an environment's values and a module that sets or deletes one key.
+license:
+  - Apache-2.0
 tags:
   - secrets
   - roll

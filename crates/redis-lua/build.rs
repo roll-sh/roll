@@ -1,5 +1,4 @@
-//! Builds the vendored Lua 5.1 (Valkey's `deps/lua`, with Redis' string hash and cjson array
-//! metatables) and our glue into one static library.
+//! Builds the vendored Lua 5.1 (Valkey's `deps/lua`) and our glue into one static library.
 
 fn main() {
     let mut b = cc::Build::new();

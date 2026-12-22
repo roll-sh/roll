@@ -109,7 +109,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
               Sign in
             </Link>
           </span>
-          <span className="text-[12px] text-subtle">No roll account yet? roll is invite-only: ask whoever invited you to have roll&apos;s admins invite your address too.</span>
+          <span className="text-[12px] text-subtle">No roll account yet? You need one first: ask whoever invited you to have roll&apos;s admins add your address, or ask to join on the sign-in page.</span>
         </EmptyPanel>
       )}
       {joined && (

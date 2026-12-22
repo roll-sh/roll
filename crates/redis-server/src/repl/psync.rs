@@ -22,8 +22,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use redis_engine::commands::replication::{ReplicaConf, replconf};
 
-/// Backlog kept for replicas attached with Redis' protocol (`repl-backlog-size`).
-pub const BACKLOG_SIZE: usize = 1 << 20;
+/// The most a database keeps as backlog for replicas attached with Redis' protocol, whatever its
+/// `repl-backlog-size` (that's its default): databases share the node's memory.
+const BACKLOG_MAX: usize = 10 << 20;
+
+fn backlog_size(db: &Database) -> usize {
+    let size = db.engine(0).cfg.get(b"repl-backlog-size").first().and_then(|(_, v)| v.parse().ok());
+    size.map_or(BACKLOG_MAX, |n: usize| n.min(BACKLOG_MAX))
+}
 
 /// Seconds between the PINGs a primary puts in the stream (`repl-ping-replica-period`).
 pub const PING_PERIOD_S: u64 = 10;
@@ -54,7 +60,7 @@ pub fn ensure_backlog(db: &Database) -> Arc<Backlog> {
     if let Some(b) = db.backlog.lock().clone() {
         return b;
     }
-    Backlog::attach(db, BACKLOG_SIZE)
+    Backlog::attach(db, backlog_size(db))
 }
 
 /// A primary's backlog for its first replica (`createReplicationBacklogIfNeeded`): created from
@@ -67,7 +73,7 @@ pub fn ensure_primary_backlog(db: &Database) -> Arc<Backlog> {
         *db.replid.lock() = new_replid();
         *db.replid2.lock() = None;
     }
-    let b = Backlog::attach(db, BACKLOG_SIZE);
+    let b = Backlog::attach(db, backlog_size(db));
     b.for_redis.store(true, Ordering::Relaxed);
     b
 }
@@ -163,13 +169,13 @@ fn save_filtered(eng: &redis_engine::Engine, functions: bool, out: &mut Vec<u8>)
     let ctime = (now / 1000).to_string();
     let used = eng.used_memory().to_string();
     let aux = [
-        ("redis-ver", redis_engine::commands::server::REDIS_VERSION),
+        ("valkey-ver", redis_engine::commands::server::VALKEY_VERSION),
         ("redis-bits", "64"),
         ("ctime", &ctime),
         ("used-mem", &used),
         ("aof-base", "0"),
     ];
-    let mut w = RdbWriter::new(out, &aux, now)?;
+    let mut w = RdbWriter::new(out, &aux)?;
     if functions {
         for code in eng.scripting.library_codes() {
             w.function(&code)?;
@@ -567,25 +573,16 @@ fn load_full(db: &Database, data: &[u8]) -> anyhow::Result<()> {
     // Parse first: a broken transfer leaves the current data in place.
     let mut entries = Vec::new();
     let mut functions = Vec::new();
-    let mut untemplate = Vec::new();
-    let mut aux = Vec::new();
-    let reg = eng.hub.templates.clone();
-    rdb::load_with(data, &cfg, Some(&reg), |it| {
+    rdb::load(data, &cfg, |it| {
         match it {
             LoadItem::Function(code) => functions.push(code),
             LoadItem::Entry { db, key, entry } if !entry.expired(now) => entries.push((db, key, entry)),
-            LoadItem::Untemplate { db, key } => untemplate.push((db, key)),
-            LoadItem::ModuleAux { id, when, items } => aux.push((id, when, items)),
             _ => {}
         }
         Ok::<(), RdbError>(())
     })
     .map_err(|e| anyhow::anyhow!("MASTER sent a bad RDB: {e}"))?;
-    let search = eng.search_aux(&aux).map_err(|e| anyhow::anyhow!("MASTER sent a bad RDB: {e}"))?;
-    // `emptyData` (its FLUSHDB event clears the search module), then `LOADING` start.
-    eng.search.flush();
     eng.flush_all();
-    eng.search_loading(search.specs);
     eng.scripting
         .restore_libraries(&functions, redis_engine::commands::scripting::RestorePolicy::Flush)
         .map_err(|e| anyhow::anyhow!("MASTER sent bad functions: {e}"))?;
@@ -593,17 +590,8 @@ fn load_full(db: &Database, data: &[u8]) -> anyhow::Result<()> {
         let Some(d) = eng.dbs.get_mut(i) else { anyhow::bail!("MASTER sent database {i}, beyond `databases`") };
         if !d.keys.contains_key(&key[..]) {
             d.insert_new(&key, entry);
-            eng.ts_loaded(i, &key);
-            eng.search_loaded(i, &key);
         }
     }
-    let lim = redis_engine::types::hash::Limits::of(&cfg);
-    for (i, key) in untemplate {
-        if let Some(d) = eng.dbs.get_mut(i) {
-            d.untemplate(&key, lim);
-        }
-    }
-    eng.search_loaded_dicts(search.dicts);
     Ok(())
 }
 

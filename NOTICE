@@ -1,0 +1,13 @@
+roll
+Copyright 2026 The roll authors
+
+Parts of roll are ported from, or include, software developed at
+The Apache Software Foundation (https://www.apache.org/):
+
+  Apache Cassandra, Copyright 2009- The Apache Software Foundation
+  Apache Lucene, Copyright 2001-2025 The Apache Software Foundation
+  Apache Commons Codec, Copyright 2002-2026 The Apache Software Foundation
+
+Lucene's own notice, which covers the dictionaries and stemmers it carries,
+is in licenses/lucene-notice.txt. The other third-party software and data in
+this repository, and their licences, are listed in THIRD_PARTY_NOTICES.md.

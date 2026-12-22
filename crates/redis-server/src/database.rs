@@ -156,9 +156,8 @@ pub struct IoStats {
     pub rejected: AtomicU64,
     pub reads: AtomicU64,
     pub writes: AtomicU64,
-    /// Reads that parsed commands, and how many they parsed.
+    /// Reads that parsed commands.
     pub events: AtomicU64,
-    pub pipeline_sum: AtomicU64,
     /// Replication stream bytes received (replica) and sent (primary).
     pub repl_in: AtomicU64,
     pub repl_out: AtomicU64,
@@ -186,8 +185,6 @@ impl redis_engine::commands::info::Host for DbHost {
             reads: l(&db.io.reads),
             writes: l(&db.io.writes),
             processing_events: l(&db.io.events),
-            pipeline_sum: l(&db.io.pipeline_sum),
-            pipeline_cnt: l(&db.io.events),
             rejected_connections: l(&db.io.rejected),
             sync_full: l(&db.io.sync_full),
             sync_partial_ok: l(&db.io.sync_partial_ok),
@@ -769,10 +766,8 @@ impl Database {
                     eng.rehash(100);
                     eng.cron_metrics();
                     eng.persist_cron(redis_engine::util::now_ms());
-                    eng.search_cron(redis_engine::util::now_ms());
                     if i == 0 {
                         eng.clients_cron(redis_engine::util::now_ms());
-                        eng.hub.templates.cron(redis_engine::util::now_ms());
                         eng.evict_clients(true);
                     }
                     eng.metrics.cron_us += started.elapsed().as_micros() as u64;

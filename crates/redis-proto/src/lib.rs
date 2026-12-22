@@ -161,6 +161,41 @@ impl Reply {
         }
     }
 
+    /// The length of what [`Reply::encode`] writes.
+    pub fn encoded_len(&self, resp: u8) -> usize {
+        self.len_with(resp, &|d| fmt_double(d).len())
+    }
+
+    /// At least [`Reply::encoded_len`], without formatting a number: cheap enough for every
+    /// reply sent.
+    #[inline]
+    pub fn encoded_len_bound(&self, resp: u8) -> usize {
+        // (17 digits, a sign, a point and an exponent at most.)
+        self.len_with(resp, &|_| 32)
+    }
+
+    fn len_with(&self, resp: u8, double: &impl Fn(f64) -> usize) -> usize {
+        let v3 = resp >= 3;
+        let sum = |items: &[Reply]| items.iter().map(|r| r.len_with(resp, double)).sum::<usize>();
+        match self {
+            Reply::Bulk(b) => bulk_len(b.len()),
+            Reply::Ok => 5,
+            Reply::Nil | Reply::NilArray => if v3 { 3 } else { 5 },
+            Reply::Int(i) => usize::from(*i < 0) + i.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + 3,
+            Reply::Bool(_) => 4,
+            Reply::Status(s) | Reply::Error(s) => unescape(s).len() + 3,
+            Reply::Double(d) => if v3 { double(*d) + 3 } else { bulk_len(double(*d)) },
+            Reply::BigNum(n) => if v3 { n.len() + 3 } else { bulk_len(n.len()) },
+            Reply::Array(v) | Reply::Set(v) | Reply::Push(v) => header_len(v.len()) + sum(v),
+            Reply::Map(v) => {
+                header_len(if v3 { v.len() } else { 2 * v.len() }) + v.iter().map(|(k, v)| k.len_with(resp, double) + v.len_with(resp, double)).sum::<usize>()
+            }
+            Reply::Seq(v) => sum(v),
+            Reply::Raw(b) => b.len(),
+            Reply::Verbatim(_, b) => bulk_len(b.len() + if v3 { 4 } else { 0 }),
+        }
+    }
+
     pub fn to_bytes(&self, resp: u8) -> Bytes {
         let mut out = BytesMut::new();
         self.encode(resp, &mut out);
@@ -234,8 +269,16 @@ pub fn bulk(out: &mut BytesMut, b: &[u8]) {
 /// Encode a command as a multibulk request (`*N` of bulk strings).
 /// Length of `args` encoded as a RESP command (what [`encode_command`] writes).
 pub fn command_len<T: AsRef<[u8]>>(args: &[T]) -> usize {
-    let digits = |n: usize| n.checked_ilog10().unwrap_or(0) as usize + 1;
-    3 + digits(args.len()) + args.iter().map(|a| a.as_ref().len()).map(|n| 5 + digits(n) + n).sum::<usize>()
+    header_len(args.len()) + args.iter().map(|a| bulk_len(a.as_ref().len())).sum::<usize>()
+}
+
+/// `*N\r\n` and the like.
+fn header_len(n: usize) -> usize {
+    n.checked_ilog10().unwrap_or(0) as usize + 4
+}
+
+fn bulk_len(n: usize) -> usize {
+    header_len(n) + n + 2
 }
 
 pub fn encode_command<I, T>(args: I, out: &mut BytesMut)
@@ -257,6 +300,23 @@ mod tests {
 
     fn enc(r: &Reply, resp: u8) -> String {
         String::from_utf8(r.to_bytes(resp).to_vec()).unwrap()
+    }
+
+    #[test]
+    fn lengths_are_what_encode_writes() {
+        let mut all = vec![Reply::Ok, Reply::Nil, Reply::NilArray, Reply::Bool(true), Reply::BigNum("-12345678901234567890".into()), Reply::Verbatim("txt", "x".repeat(97).into())];
+        all.extend([Reply::status("a\r\nb"), Reply::error("ERR no"), Reply::Raw(Bytes::from_static(b"+x\r\n")), Reply::bulk(b""), Reply::bulk([b'x'; 100])]);
+        all.extend([0, 9, 10, -1, -10, i64::MAX, i64::MIN].map(Reply::Int));
+        all.extend([0.0, -0.0, 0.1, 1e21, -1.7976931348623157e308, 5e-324, 123456789012345680.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN].map(Reply::Double));
+        all.push(Reply::Map(all.iter().map(|r| (r.clone(), r.clone())).collect()));
+        all.extend([Reply::Array(all.clone()), Reply::Set(all.clone()), Reply::Push(all.clone()), Reply::Seq(all.clone())]);
+        for r in &all {
+            for resp in [2, 3] {
+                let n = r.to_bytes(resp).len();
+                assert_eq!(r.encoded_len(resp), n, "{r:?}");
+                assert!(r.encoded_len_bound(resp) >= n, "{r:?}");
+            }
+        }
     }
 
     #[test]

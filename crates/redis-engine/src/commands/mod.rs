@@ -5,9 +5,7 @@
 //! `COMMAND GETKEYS`), its group (ACL categories, `COMMAND DOCS`) and optional subcommands.
 
 pub mod acl;
-pub mod arrays;
 pub mod bitmaps;
-pub mod bloom;
 pub mod debug;
 pub mod geo;
 pub mod hashes;
@@ -15,9 +13,8 @@ pub mod hll;
 pub mod keys;
 pub mod meta;
 pub mod client;
-pub mod hotkeys;
+mod client_filter;
 pub mod info;
-pub mod json;
 pub mod lolwut;
 pub mod persist;
 pub mod replication;
@@ -28,23 +25,11 @@ pub mod multi;
 pub mod order;
 pub mod pubsub;
 pub mod scripting;
-pub mod ft;
-pub mod ft_admin;
-pub mod ft_aggregate;
-pub mod ft_debug;
-pub mod ft_doc;
-pub mod ft_query;
-pub mod ft_spell;
-pub mod ft_sug;
-pub mod search;
 pub mod server;
 pub mod sets;
-pub mod sketch;
 pub mod sort;
 pub mod streams;
 pub mod strings;
-pub mod ts;
-pub mod vset;
 pub mod zsets;
 
 use crate::cx::Cx;
@@ -106,7 +91,7 @@ pub const BLOCKING: u64 = 1 << 6;
 pub const LOADING: u64 = 1 << 7;
 pub const STALE: u64 = 1 << 8;
 pub const SKIP_MONITOR: u64 = 1 << 9;
-pub const SKIP_SLOWLOG: u64 = 1 << 10;
+pub const SKIP_COMMANDLOG: u64 = 1 << 10;
 pub const FAST: u64 = 1 << 11;
 pub const NO_AUTH: u64 = 1 << 12;
 pub const MAY_REPLICATE: u64 = 1 << 13;
@@ -129,10 +114,6 @@ pub const TXN_CONTROL: u64 = 1 << 23;
 pub const SCRIPT_RUNNER: u64 = 1 << 24;
 /// Allowed on a cluster node that is importing the slot (`ASKING`).
 pub const ASKING: u64 = 1 << 25;
-/// Implemented by a module in Redis (JSON, Bloom, Search…).
-pub const MODULE: u64 = 1 << 26;
-/// Not a command flag: a module command its module puts in the @fast ACL category.
-pub const ACL_FAST: u64 = 1 << 27;
 /// A module's internal command (`CMD_INTERNAL`): unknown to ordinary connections, left out of
 /// COMMAND's listings (its subcommands stay visible).
 pub const INTERNAL: u64 = 1 << 28;
@@ -155,8 +136,6 @@ pub enum Group {
     Geo,
     Stream,
     Bitmap,
-    Array,
-    Module,
 }
 
 impl Group {
@@ -178,8 +157,6 @@ impl Group {
             Group::Geo => "geo",
             Group::Stream => "stream",
             Group::Bitmap => "bitmap",
-            Group::Array => "array",
-            Group::Module => "module",
         }
     }
 }
@@ -251,12 +228,11 @@ impl Command {
 
     /// `COMMAND INFO`-style flag names.
     pub fn flag_names(&self) -> Vec<&'static str> {
-        // Redis' order; may_replicate is hidden on purpose, as there.
+        // The order they're listed in; may_replicate is hidden on purpose.
         let names = [
             (WRITE, "write"),
             (READONLY, "readonly"),
             (DENYOOM, "denyoom"),
-            (MODULE, "module"),
             (ADMIN, "admin"),
             (PUBSUB, "pubsub"),
             (NOSCRIPT, "noscript"),
@@ -264,7 +240,7 @@ impl Command {
             (LOADING, "loading"),
             (STALE, "stale"),
             (SKIP_MONITOR, "skip_monitor"),
-            (SKIP_SLOWLOG, "skip_slowlog"),
+            (SKIP_COMMANDLOG, "skip_commandlog"),
             (ASKING, "asking"),
             (FAST, "fast"),
             (NO_AUTH, "no_auth"),
@@ -273,7 +249,6 @@ impl Command {
             (NO_MULTI, "no_multi"),
             (MOVABLE_KEYS, "movablekeys"),
             (ALLOW_BUSY, "allow_busy"),
-            (SCRIPT_RUNNER, "script_runner"),
         ];
         names.iter().filter(|(f, _)| self.has(*f)).map(|(_, n)| *n).collect()
     }
@@ -380,19 +355,11 @@ pub fn table() -> &'static Table {
             sort::COMMANDS,
             zsets::COMMANDS,
             streams::COMMANDS,
-            arrays::COMMANDS,
             bitmaps::COMMANDS,
             hll::COMMANDS,
             geo::COMMANDS,
             scripting::COMMANDS,
             migrate::COMMANDS,
-            hotkeys::COMMANDS,
-            json::COMMANDS,
-            bloom::COMMANDS,
-            sketch::COMMANDS,
-            vset::COMMANDS,
-            ts::COMMANDS,
-            search::COMMANDS,
         ] {
             for c in family {
                 // Modules may register uppercase names (VADD): lookups are by lowercase name.
@@ -437,25 +404,6 @@ fn lookup_uncached(name: &[u8]) -> Option<&'static Command> {
     lower.copy_from_slice(name);
     lower.make_ascii_lowercase();
     table().by_name.get(std::str::from_utf8(lower).ok()?).copied()
-}
-
-/// The module a command belongs to (`MODULE LIST` names), `None` for core commands.
-pub fn module_of(c: &Command) -> Option<&'static str> {
-    if c.group != Group::Module {
-        return None;
-    }
-    let n = c.name.to_ascii_lowercase();
-    Some(if n.starts_with("json.") {
-        "ReJSON"
-    } else if ["bf.", "cf.", "cms.", "topk.", "tdigest."].iter().any(|p| n.starts_with(p)) {
-        "bf"
-    } else if n.starts_with("ts.") || n.starts_with("timeseries.") {
-        "timeseries"
-    } else if n.starts_with("ft.") || n.starts_with("_ft.") || n.starts_with("search.") {
-        "search"
-    } else {
-        crate::vset::TYPE_NAME
-    })
 }
 
 /// What CLIENT LIST shows as the command of `args` (Redis' `lastcmd`, set before checks):
@@ -541,6 +489,15 @@ pub fn unknown_sub(cmd: &str, sub: &[u8]) -> Error {
         "ERR unknown subcommand '{}'. Try {} HELP.",
         redis_proto::escape_prefix(sub, 128),
         cmd.to_uppercase()
+    ))
+}
+
+/// `addReplySubcommandSyntaxError`: the subcommand exists but got the wrong arguments.
+pub fn sub_syntax(args: &[Bytes]) -> Error {
+    Error::msg(format!(
+        "ERR unknown subcommand or wrong number of arguments for '{}'. Try {} HELP.",
+        String::from_utf8_lossy(&args[1]).chars().take(128).collect::<String>(),
+        String::from_utf8_lossy(&args[0]).to_uppercase()
     ))
 }
 

@@ -26,6 +26,7 @@ import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites
 import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
+import { Route as LegalChar123DocChar125RouteImport } from './routes/legal/{-$doc}'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as OpengraphImageOwnerRouteImport } from './routes/opengraph-image/$owner'
@@ -204,6 +205,11 @@ const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
 const DashboardTasksRoute = DashboardTasksRouteImport.update({
   id: '/dashboard/tasks',
   path: '/dashboard/tasks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LegalChar123DocChar125Route = LegalChar123DocChar125RouteImport.update({
+  id: '/legal/{-$doc}',
+  path: '/legal/{-$doc}',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -713,6 +719,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/legal/{-$doc}': typeof LegalChar123DocChar125Route
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
@@ -825,6 +832,7 @@ export interface FileRoutesByTo {
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/legal/{-$doc}': typeof LegalChar123DocChar125Route
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
@@ -939,6 +947,7 @@ export interface FileRoutesById {
   '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
+  '/legal/{-$doc}': typeof LegalChar123DocChar125Route
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/opengraph-image/$owner': typeof OpengraphImageOwnerRoute
@@ -1054,6 +1063,7 @@ export interface FileRouteTypes {
     | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/legal/{-$doc}'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
@@ -1166,6 +1176,7 @@ export interface FileRouteTypes {
     | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/legal/{-$doc}'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
@@ -1279,6 +1290,7 @@ export interface FileRouteTypes {
     | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
+    | '/legal/{-$doc}'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/opengraph-image/$owner'
@@ -1393,6 +1405,7 @@ export interface RootRouteChildren {
   DashboardPeopleRoute: typeof DashboardPeopleRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
   DashboardTasksRoute: typeof DashboardTasksRoute
+  LegalChar123DocChar125Route: typeof LegalChar123DocChar125Route
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   OpengraphImageOwnerRoute: typeof OpengraphImageOwnerRoute
@@ -1579,6 +1592,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/tasks'
       fullPath: '/dashboard/tasks'
       preLoaderRoute: typeof DashboardTasksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/legal/{-$doc}': {
+      id: '/legal/{-$doc}'
+      path: '/legal/{-$doc}'
+      fullPath: '/legal/{-$doc}'
+      preLoaderRoute: typeof LegalChar123DocChar125RouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -2362,6 +2382,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardPeopleRoute: DashboardPeopleRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,
   DashboardTasksRoute: DashboardTasksRoute,
+  LegalChar123DocChar125Route: LegalChar123DocChar125Route,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   OpengraphImageOwnerRoute: OpengraphImageOwnerRoute,

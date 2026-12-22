@@ -1,6 +1,6 @@
 //! The `stream` type.
 //!
-//! Redis stores a stream as a radix tree of listpacks: each tree key is a *master ID* and each
+//! Valkey stores a stream as a radix tree of listpacks: each tree key is a *master ID* and each
 //! listpack holds up to `stream-node-max-entries` entries (or `stream-node-max-bytes` bytes),
 //! delta-encoded against the master ID, with a *master entry* of field names that later entries
 //! reuse when they have the same fields. Deleted entries stay in their node as tombstones until
@@ -9,19 +9,16 @@
 //! We keep the same logical structure — a `BTreeMap` from master ID to a compact [`Node`] —
 //! because it is observable: node boundaries decide what approximate trimming (`MAXLEN ~`)
 //! removes and `XINFO STREAM` reports `radix-tree-keys` / `radix-tree-nodes`. A node's byte size
-//! is tracked exactly as the listpack Redis would build (`lp_bytes`), so nodes split where Redis'
+//! is tracked exactly as the listpack Valkey would build (`lp_bytes`), so nodes split where its
 //! do. Entries inside a node are a varint-encoded byte buffer (about 2–4 bytes of overhead per
 //! entry plus field values; field names are stored once per node when entries share them).
 //!
-//! Consumer groups ([`Group`]) keep the PEL (pending entries list) keyed by ID, a per-consumer
-//! index, and the time-ordered delivery list Redis uses for `XREADGROUP … CLAIM` (with the
-//! "NACK zone" of `XNACK`ed entries at its head).
+//! Consumer groups ([`Group`]) keep the PEL (pending entries list) keyed by ID, and a
+//! per-consumer index.
 
-use super::rax;
-use crate::client::jemalloc_size;
 use crate::pack::Pack;
 use crate::value::Str;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------------------------
 // IDs
@@ -341,22 +338,12 @@ pub enum TrimBy {
     MinId(StreamId),
 }
 
-/// What to do with consumer group references when entries go (`KEEPREF | DELREF | ACKED`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum RefPolicy {
-    #[default]
-    KeepRef,
-    DelRef,
-    Acked,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Trim {
     pub by: TrimBy,
     pub approx: bool,
     /// 0 = unlimited.
     pub limit: u64,
-    pub policy: RefPolicy,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,7 +354,8 @@ pub struct Trim {
 #[derive(Clone, Debug, Default)]
 pub struct Entries {
     nodes: BTreeMap<StreamId, Node>,
-    rax: RaxShape,
+    /// The nodes of Valkey's radix tree over `nodes`' keys, without its root.
+    rax_nodes: usize,
     length: u64,
     last_id: StreamId,
     first_id: StreamId,
@@ -414,11 +402,9 @@ impl Entries {
         self.nodes.len()
     }
 
-    /// `radix-tree-nodes`: the node count of Redis' rax holding these master IDs (fixed 16-byte
-    /// keys with inlined leaves): the root, every branching prefix, and every child of a
-    /// branching prefix that is not a full key.
+    /// `radix-tree-nodes`: the node count of the rax that holds these master IDs in Valkey.
     pub fn rax_nodes(&self) -> usize {
-        self.rax.live
+        1 + self.rax_nodes
     }
 
     pub fn mem(&self) -> usize {
@@ -462,7 +448,7 @@ impl Entries {
                 self.mem = self.mem + tail.mem() - before;
             }
             self.nodes.insert(id, node);
-            self.rax.insert(&id.to_be_bytes());
+            self.rax_nodes += rax_delta(&self.nodes, id);
         }
         let (&master, node) = self.nodes.iter_mut().next_back().expect("tail node");
         let old_mem = node.mem();
@@ -575,7 +561,7 @@ impl Entries {
         if node.count == 1 {
             let m = node.mem();
             self.nodes.remove(&master);
-            self.rax.remove(&master.to_be_bytes());
+            self.rax_nodes -= rax_delta(&self.nodes, master);
             self.mem -= m;
         } else {
             node.data[p] |= FLAG_DELETED;
@@ -634,14 +620,17 @@ impl Entries {
 
     /// A group's lag (`streamReplyWithCGLag`), `None` when unknown.
     pub fn lag(&self, g: &Group) -> Option<i64> {
-        if self.entries_added == 0 || self.length == 0 {
+        if self.entries_added == 0 {
             return Some(0);
         }
-        if g.last_id < self.first_id && self.max_deleted < self.first_id {
-            return Some(self.length as i64);
-        }
         if g.entries_read != -1 && !self.range_has_tombstones(Some(g.last_id), None) {
-            return Some(self.entries_added as i64 - g.entries_read);
+            // Before the first entry, what the group hasn't read may have been trimmed: what is
+            // left is all unread.
+            return Some(if self.length == 0 || g.last_id < self.first_id {
+                self.length as i64
+            } else {
+                self.entries_added as i64 - g.entries_read
+            });
         }
         let er = self.estimate_distance(g.last_id);
         if er != -1 { Some(self.entries_added as i64 - er) } else { None }
@@ -716,264 +705,45 @@ impl Entries {
         self.length += node.count as u64;
         self.mem += node.mem();
         self.nodes.insert(master, node);
-        self.rax.insert(&master.to_be_bytes());
+        self.rax_nodes += rax_delta(&self.nodes, master);
     }
 }
 
-/// The shape of Redis' radix tree holding the node master IDs (fixed 16-byte keys with values
-/// inlined into their leaf parents, as in 8.x). Only the structure is kept — enough to report
-/// `radix-tree-nodes` exactly, which depends on the insert/delete history (deletions don't
-/// always recompress). This mirrors `raxInsertAt` / `raxRemove` in `rax.c`.
-#[derive(Clone, Debug)]
-struct RaxShape {
-    nodes: Vec<RaxNode>,
-    free: Vec<u32>,
-    head: u32,
-    live: usize,
-    /// The head's allocation after its last key was removed in place (`raxRemove` empties a
-    /// leaf parent head without reallocating it); 0 while it is sized by its contents.
-    head_alloc: usize,
+/// The first differing byte of two 16-byte big-endian IDs (16 when they're equal).
+fn common_bytes(a: StreamId, b: StreamId) -> u32 {
+    let n = |i: StreamId| (i.ms as u128) << 64 | i.seq as u128;
+    (n(a) ^ n(b)).leading_zeros() / 8
 }
 
-#[derive(Clone, Debug, Default)]
-struct RaxNode {
-    compr: bool,
-    /// Edge bytes (sorted) or the compressed string.
-    data: Vec<u8>,
-    /// Child nodes; empty for leaf parents (whose slots hold the values).
-    kids: Vec<u32>,
-}
-
-const RAX_KEY_LEN: usize = 16;
-
-impl Default for RaxShape {
-    fn default() -> Self {
-        RaxShape { nodes: vec![RaxNode::default()], free: Vec::new(), head: 0, live: 1, head_alloc: 0 }
+/// How many nodes the master ID `k` adds to a compressed radix tree (`rax.c`) that holds the
+/// other `nodes`: the tree's shape follows from its keys alone, so its node count can be kept
+/// without the tree. Every key ends in a leaf of its own, and what lies between two branching
+/// bytes is one node.
+fn rax_delta(nodes: &BTreeMap<StreamId, Node>, k: StreamId) -> usize {
+    const KEY: u32 = 16;
+    let prev = nodes.range(..k).next_back().map(|(&i, _)| i);
+    let next = nodes.range(k..).map(|(&i, _)| i).find(|&i| i != k);
+    let shared = |o: Option<StreamId>| o.map(|o| common_bytes(o, k));
+    // The byte where `k` leaves the tree.
+    let Some(at) = shared(prev).max(shared(next)) else { return 1 };
+    let leaf = 1 + (at + 1 < KEY) as usize;
+    // The keys that share `k`'s first `at` bytes.
+    let n = (k.ms as u128) << 64 | k.seq as u128;
+    let below = u128::MAX.checked_shr(at * 8).unwrap_or(0);
+    let id = |n: u128| StreamId::new((n >> 64) as u64, n as u64);
+    let (lo, hi) = (id(n & !below), id(n | below));
+    let mut group = nodes.range(lo..=hi).map(|(&i, _)| i).filter(|&i| i != k);
+    let first = group.next().expect("a neighbour shares the prefix");
+    let last = group.next_back().unwrap_or(first);
+    let end = common_bytes(first, last);
+    if end == at {
+        return leaf;
     }
-}
-
-/// Where a walk stopped.
-struct RaxStop {
-    node: u32,
-    consumed: usize,
-    /// Split position in a compressed node, or the slot of a found key.
-    pos: usize,
-    found: bool,
-    /// Parents walked through, with the child index taken.
-    stack: Vec<(u32, usize)>,
-}
-
-impl RaxShape {
-    fn alloc(&mut self, n: RaxNode) -> u32 {
-        self.live += 1;
-        match self.free.pop() {
-            Some(i) => {
-                self.nodes[i as usize] = n;
-                i
-            }
-            None => {
-                self.nodes.push(n);
-                (self.nodes.len() - 1) as u32
-            }
-        }
-    }
-
-    fn release(&mut self, i: u32) {
-        self.live -= 1;
-        self.nodes[i as usize] = RaxNode::default();
-        self.free.push(i);
-    }
-
-    /// What Redis allocates for the tree's nodes.
-    fn alloc_size(&self) -> usize {
-        let mut total = 0;
-        let mut stack = vec![self.head];
-        while let Some(i) = stack.pop() {
-            let n = &self.nodes[i as usize];
-            total += match self.head_alloc {
-                a if a != 0 && i == self.head => a,
-                _ => rax::node_alloc(n.data.len(), n.compr, false),
-            };
-            stack.extend_from_slice(&n.kids);
-        }
-        total
-    }
-
-    fn step(&self, i: u32) -> usize {
-        let n = &self.nodes[i as usize];
-        if n.compr { n.data.len() } else { 1 }
-    }
-
-    /// `raxLowWalk`.
-    fn walk(&self, key: &[u8; RAX_KEY_LEN]) -> RaxStop {
-        let mut h = self.head;
-        let mut i = 0;
-        let mut j = 0;
-        let mut stack = Vec::new();
-        while !self.nodes[h as usize].data.is_empty() && i < RAX_KEY_LEN {
-            let n = &self.nodes[h as usize];
-            if n.compr {
-                j = 0;
-                while j < n.data.len() && i < RAX_KEY_LEN && n.data[j] == key[i] {
-                    j += 1;
-                    i += 1;
-                }
-                if j != n.data.len() {
-                    break;
-                }
-            } else {
-                match n.data.iter().position(|&c| c == key[i]) {
-                    Some(p) => j = p,
-                    None => {
-                        j = n.data.len();
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            let idx = if n.compr { 0 } else { j };
-            if i == RAX_KEY_LEN {
-                return RaxStop { node: h, consumed: i, pos: idx, found: true, stack };
-            }
-            stack.push((h, idx));
-            h = n.kids[idx];
-            j = 0;
-        }
-        RaxStop { node: h, consumed: i, pos: j, found: false, stack }
-    }
-
-    fn insert(&mut self, key: &[u8; RAX_KEY_LEN]) {
-        let stop = self.walk(key);
-        if stop.found {
-            return;
-        }
-        // Inserting into the emptied head compresses it, reallocating it to size.
-        self.head_alloc = 0;
-        let (mut h, mut i, j) = (stop.node, stop.consumed, stop.pos);
-        if self.nodes[h as usize].compr {
-            // Split the compressed node at `j` (ALGO 1).
-            let old = std::mem::take(&mut self.nodes[h as usize]);
-            let next = old.kids.first().copied();
-            let postfix_len = old.data.len() - j - 1;
-            let postfix = if postfix_len > 0 {
-                let n = RaxNode { compr: postfix_len > 1, data: old.data[j + 1..].to_vec(), kids: next.into_iter().collect() };
-                Some(self.alloc(n))
-            } else {
-                next
-            };
-            let split = RaxNode { compr: false, data: vec![old.data[j]], kids: postfix.into_iter().collect() };
-            if j == 0 {
-                self.nodes[h as usize] = split;
-            } else {
-                let sp = self.alloc(split);
-                self.nodes[h as usize] = RaxNode { compr: j > 1, data: old.data[..j].to_vec(), kids: vec![sp] };
-                h = sp;
-            }
-        }
-        loop {
-            let n = &mut self.nodes[h as usize];
-            if n.data.is_empty() && RAX_KEY_LEN - i > 1 {
-                n.compr = true;
-                n.data = key[i..].to_vec();
-                n.kids.clear();
-                return;
-            }
-            let pos = n.data.iter().position(|&c| c > key[i]).unwrap_or(n.data.len());
-            if i + 1 == RAX_KEY_LEN {
-                n.data.insert(pos, key[i]);
-                return;
-            }
-            let child = self.alloc(RaxNode::default());
-            let n = &mut self.nodes[h as usize];
-            n.data.insert(pos, key[i]);
-            n.kids.insert(pos, child);
-            h = child;
-            i += 1;
-        }
-    }
-
-    fn remove(&mut self, key: &[u8; RAX_KEY_LEN]) {
-        let RaxStop { node: h, pos: slot, found, mut stack, .. } = self.walk(key);
-        if !found {
-            return;
-        }
-        {
-            let n = &mut self.nodes[h as usize];
-            if !n.compr && n.data.len() > 1 {
-                n.data.remove(slot);
-                return;
-            }
-            if h == self.head {
-                self.head_alloc = rax::node_alloc(n.data.len(), n.compr, false);
-            }
-            *n = RaxNode::default();
-        }
-        let mut cur = h;
-        let mut child = None;
-        while cur != self.head {
-            child = Some(cur);
-            self.release(cur);
-            cur = stack.pop().expect("non-head node has a parent").0;
-            let n = &self.nodes[cur as usize];
-            if !n.compr && n.data.len() != 1 {
-                break;
-            }
-        }
-        let Some(child) = child else { return };
-        {
-            let n = &mut self.nodes[cur as usize];
-            if n.compr {
-                *n = RaxNode::default();
-            } else {
-                let p = n.kids.iter().position(|&k| k == child).expect("child of parent");
-                n.kids.remove(p);
-                n.data.remove(p);
-            }
-            if n.data.len() != 1 {
-                return;
-            }
-        }
-        // Recompression: climb to the topmost single-child ancestor, then merge the chain below
-        // it, stopping before a multi-child node or a leaf parent.
-        let mut start = cur;
-        let parent = loop {
-            match stack.pop() {
-                None => break None,
-                Some((p, _)) => {
-                    let n = &self.nodes[p as usize];
-                    if !n.compr && n.data.len() != 1 {
-                        break Some(p);
-                    }
-                    start = p;
-                }
-            }
-        };
-        let mut depth: usize = stack.iter().map(|&(n, _)| self.step(n)).sum();
-        if let Some(p) = parent {
-            depth += self.step(p);
-        }
-        let mut chain = vec![start];
-        let mut h = start;
-        while !self.nodes[h as usize].data.is_empty() {
-            depth += self.step(h);
-            h = self.nodes[h as usize].kids[0];
-            let n = &self.nodes[h as usize];
-            if (!n.compr && n.data.len() != 1) || depth + self.step(h) == RAX_KEY_LEN {
-                break;
-            }
-            chain.push(h);
-        }
-        if chain.len() > 1 {
-            let mut data = Vec::new();
-            for &c in &chain {
-                data.extend_from_slice(&self.nodes[c as usize].data);
-            }
-            for &c in &chain[1..] {
-                self.release(c);
-            }
-            self.nodes[start as usize] = RaxNode { compr: true, data, kids: vec![h] };
-        }
-    }
+    // `k` splits the node that covers byte `at`: `start..end`.
+    let before = nodes.range(..lo).next_back().map(|(&i, _)| i);
+    let after = nodes.range(hi..).map(|(&i, _)| i).find(|&i| i > hi);
+    let start = shared(before).max(shared(after)).map_or(0, |b| b + 1);
+    leaf + (at > start) as usize + (at + 1 < end) as usize
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1081,18 +851,13 @@ impl<'a> Iterator for RevRange<'a> {
 // Consumer groups
 // ---------------------------------------------------------------------------------------------
 
-/// Position in the time-ordered PEL list: NACK zone first (FIFO), then by delivery time with
-/// insertion order breaking ties.
-type OrderKey = (bool, i64, u64);
-
 /// A pending entry (`streamNACK`).
 #[derive(Clone, Debug)]
 pub struct Nack {
     pub delivery_time: i64,
     pub delivery_count: u64,
-    /// `None` for entries released with `XNACK` or created by `XCLAIM … FORCE` before assignment.
+    /// `None` only until the command or load creating it assigns one.
     pub consumer: Option<Str>,
-    key: OrderKey,
 }
 
 #[derive(Clone, Debug)]
@@ -1101,8 +866,6 @@ pub struct Consumer {
     /// -1 until the consumer successfully read or claimed something.
     pub active_time: i64,
     pel: BTreeSet<StreamId>,
-    /// Has had pending entries (its emptied PEL tree keeps a node's allocation).
-    had_pending: bool,
 }
 
 impl Consumer {
@@ -1127,13 +890,8 @@ pub struct Group {
     /// -1 when invalid (`SCG_INVALID_ENTRIES_READ`).
     pub entries_read: i64,
     pel: BTreeMap<StreamId, Nack>,
-    order: BTreeMap<OrderKey, StreamId>,
-    seq: u64,
-    nacked: usize,
     consumers: BTreeMap<Str, Consumer>,
     mem: usize,
-    /// Has had pending entries (Redis then keeps the stream's `cgroups_ref` tree).
-    nacked_ever: bool,
 }
 
 impl Group {
@@ -1142,12 +900,8 @@ impl Group {
             last_id,
             entries_read,
             pel: BTreeMap::new(),
-            order: BTreeMap::new(),
-            seq: 0,
-            nacked: 0,
             consumers: BTreeMap::new(),
             mem: GROUP_OVERHEAD,
-            nacked_ever: false,
         }
     }
 
@@ -1177,39 +931,6 @@ impl Group {
         self.pel.get(&id)
     }
 
-    /// Pending entries in delivery order (NACK zone first, then oldest delivery first).
-    pub fn by_time(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.order.values().copied()
-    }
-
-    /// The `n`-th entry in delivery order after `key` — used to walk the list while editing it.
-    fn order_after(&self, key: Option<OrderKey>) -> Option<(OrderKey, StreamId)> {
-        match key {
-            None => self.order.iter().next().map(|(k, v)| (*k, *v)),
-            Some(k) => self.order.range((std::ops::Bound::Excluded(k), std::ops::Bound::Unbounded)).next().map(|(k, v)| (*k, *v)),
-        }
-    }
-
-    /// The time-order position of a pending entry (for walking with [`Group::by_time_after`]).
-    pub fn order_key(&self, id: StreamId) -> Option<(bool, i64, u64)> {
-        self.pel.get(&id).map(|n| n.key)
-    }
-
-    /// The pending entry following position `key` in delivery order (`None` = from the head).
-    pub fn by_time_after(&self, key: Option<(bool, i64, u64)>) -> Option<((bool, i64, u64), StreamId)> {
-        self.order_after(key)
-    }
-
-    /// The last position in delivery order (the list tail).
-    pub fn order_tail(&self) -> Option<(bool, i64, u64)> {
-        self.order.keys().next_back().copied()
-    }
-
-    /// Entries in the NACK zone (`nacked-count`).
-    pub fn nacked_count(&self) -> usize {
-        self.nacked
-    }
-
     pub fn consumers(&self) -> impl Iterator<Item = (&[u8], &Consumer)> {
         self.consumers.iter().map(|(k, v)| (k.as_slice(), v))
     }
@@ -1231,7 +952,7 @@ impl Group {
         if self.consumers.contains_key(name) {
             return false;
         }
-        self.consumers.insert(Str::from_slice(name), Consumer { seen_time: now, active_time: -1, pel: BTreeSet::new(), had_pending: false });
+        self.consumers.insert(Str::from_slice(name), Consumer { seen_time: now, active_time: -1, pel: BTreeSet::new() });
         self.mem += CONSUMER_OVERHEAD + name.len();
         true
     }
@@ -1241,70 +962,33 @@ impl Group {
         let c = self.consumers.remove(name)?;
         self.mem -= CONSUMER_OVERHEAD + name.len();
         for id in &c.pel {
-            if let Some(n) = self.pel.remove(id) {
-                self.unlink(&n);
+            if self.pel.remove(id).is_some() {
                 self.mem -= NACK_OVERHEAD;
             }
         }
         Some(c.pel.len())
     }
 
-    fn unlink(&mut self, n: &Nack) {
-        self.order.remove(&n.key);
-        if !n.key.0 {
-            self.nacked -= 1;
-        }
-    }
-
-    fn next_key(&mut self, nacked: bool, time: i64) -> OrderKey {
-        self.seq += 1;
-        if nacked { (false, 0, self.seq) } else { (true, time, self.seq) }
-    }
-
-    /// Add a new pending entry at the tail of the delivery list (delivery count 1).
+    /// Add a new pending entry (delivery count 1).
     pub fn add_nack(&mut self, id: StreamId, consumer: Option<&[u8]>, time: i64) {
-        self.nacked_ever = true;
-        let key = self.next_key(false, time);
-        self.order.insert(key, id);
+        self.load_nack(id, consumer, time, 1);
+    }
+
+    /// Add a pending entry with explicit state (RDB load).
+    pub fn load_nack(&mut self, id: StreamId, consumer: Option<&[u8]>, delivery_time: i64, delivery_count: u64) {
         if let Some(c) = consumer
             && let Some(cons) = self.consumers.get_mut(c)
         {
             cons.pel.insert(id);
-            cons.had_pending = true;
         }
-        if let Some(old) = self.pel.insert(id, Nack { delivery_time: time, delivery_count: 1, consumer: consumer.map(Str::from_slice), key }) {
-            self.order.remove(&old.key);
-            if !old.key.0 {
-                self.nacked -= 1;
-            }
-        } else {
+        if self.pel.insert(id, Nack { delivery_time, delivery_count, consumer: consumer.map(Str::from_slice) }).is_none() {
             self.mem += NACK_OVERHEAD;
-        }
-    }
-
-    /// Add a pending entry straight into the NACK zone (`XNACK … FORCE`, RDB load).
-    pub fn add_nacked(&mut self, id: StreamId, delivery_count: u64) {
-        self.nacked_ever = true;
-        let key = self.next_key(true, 0);
-        self.order.insert(key, id);
-        self.nacked += 1;
-        if self.pel.insert(id, Nack { delivery_time: 0, delivery_count, consumer: None, key }).is_none() {
-            self.mem += NACK_OVERHEAD;
-        }
-    }
-
-    /// Insert a pending entry with explicit state, sorted by delivery time (RDB load).
-    pub fn load_nack(&mut self, id: StreamId, consumer: Option<&[u8]>, delivery_time: i64, delivery_count: u64) {
-        self.add_nack(id, consumer, delivery_time);
-        if let Some(n) = self.pel.get_mut(&id) {
-            n.delivery_count = delivery_count;
         }
     }
 
     /// Remove a pending entry (XACK and friends).
     pub fn remove_nack(&mut self, id: StreamId) -> Option<Nack> {
         let n = self.pel.remove(&id)?;
-        self.unlink(&n);
         if let Some(c) = &n.consumer
             && let Some(cons) = self.consumers.get_mut(c.as_slice())
         {
@@ -1328,47 +1012,13 @@ impl Group {
         n.consumer = Some(Str::from_slice(consumer));
         if let Some(cons) = self.consumers.get_mut(consumer) {
             cons.pel.insert(id);
-            cons.had_pending = true;
         }
     }
 
-    /// Detach a pending entry from its consumer and move it to the end of the NACK zone
-    /// (`XNACK`): delivery time becomes 0.
-    pub fn release(&mut self, id: StreamId) {
-        let Some(n) = self.pel.get(&id) else { return };
-        let old_key = n.key;
-        let consumer = n.consumer.clone();
-        if let Some(c) = consumer
-            && let Some(cons) = self.consumers.get_mut(c.as_slice())
-        {
-            cons.pel.remove(&id);
-        }
-        self.order.remove(&old_key);
-        if !old_key.0 {
-            self.nacked -= 1;
-        }
-        let key = self.next_key(true, 0);
-        self.order.insert(key, id);
-        self.nacked += 1;
-        let n = self.pel.get_mut(&id).unwrap();
-        n.consumer = None;
-        n.delivery_time = 0;
-        n.key = key;
-    }
-
-    /// Set the delivery time and reposition in the delivery list (`pelListUpdate`).
     pub fn touch_nack(&mut self, id: StreamId, time: i64) {
-        let Some(n) = self.pel.get(&id) else { return };
-        let old = n.key;
-        self.order.remove(&old);
-        if !old.0 {
-            self.nacked -= 1;
+        if let Some(n) = self.pel.get_mut(&id) {
+            n.delivery_time = time;
         }
-        let key = self.next_key(false, time);
-        self.order.insert(key, id);
-        let n = self.pel.get_mut(&id).unwrap();
-        n.delivery_time = time;
-        n.key = key;
     }
 
     pub fn set_delivery_count(&mut self, id: StreamId, count: u64) {
@@ -1377,12 +1027,9 @@ impl Group {
         }
     }
 
-    /// Increment the delivery count, saturating at `i64::MAX` like Redis.
     pub fn bump_delivery_count(&mut self, id: StreamId) {
-        if let Some(n) = self.pel.get_mut(&id)
-            && n.delivery_count != i64::MAX as u64
-        {
-            n.delivery_count += 1;
+        if let Some(n) = self.pel.get_mut(&id) {
+            n.delivery_count = n.delivery_count.wrapping_add(1);
         }
     }
 }
@@ -1392,10 +1039,6 @@ impl Group {
 pub struct Groups {
     map: BTreeMap<Str, Group>,
     mem: usize,
-    /// Redis made the groups tree (`s->cgroups`, kept once made).
-    made: bool,
-    /// A removed group had pending entries (`s->cgroups_ref` is kept once made).
-    refs_made: bool,
 }
 
 /// Mutable access to one group; keeps the groups' memory total in sync on drop.
@@ -1451,14 +1094,12 @@ impl Groups {
             return false;
         }
         let g = Group::new(last_id, entries_read);
-        self.made = true;
         self.mem += g.mem + name.len();
         self.map.insert(Str::from_slice(name), g);
         true
     }
     /// Insert a fully built group (RDB load), replacing any with the same name.
     pub fn insert(&mut self, name: &[u8], group: Group) {
-        self.made = true;
         self.mem += group.mem + name.len();
         if let Some(old) = self.map.insert(Str::from_slice(name), group) {
             self.mem -= old.mem + name.len();
@@ -1467,211 +1108,16 @@ impl Groups {
     pub fn remove(&mut self, name: &[u8]) -> Option<Group> {
         let g = self.map.remove(name)?;
         self.mem -= g.mem + name.len();
-        self.refs_made |= g.nacked_ever;
         Some(g)
     }
 
-    /// What Redis allocates for the groups: the groups tree, each group with its PEL and
-    /// consumers trees, pending entries and consumers (with their names and PELs), and the
-    /// `cgroups_ref` tree indexing every pending ID. PEL and name trees are sized in the shape
-    /// insertions give them.
-    fn alloc_size(&self) -> usize {
-        // `sizeof(streamCG)`, `streamNACK` and `streamConsumer`.
-        const GROUP: usize = 64;
-        const NACK: usize = 64;
-        const CONSUMER: usize = 32;
-        // A PEL tree; one that lost its last entry keeps the head that held it (`raxRemove`
-        // empties a leaf parent head in place).
-        fn ids<'a>(ids: impl Iterator<Item = &'a StreamId>, used: bool) -> usize {
-            let keys: Vec<[u8; 16]> = ids.map(|id| id.to_be_bytes()).collect();
-            if keys.is_empty() && used {
-                return rax::RAX + rax::node_alloc(16, true, false);
-            }
-            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-            rax::alloc(&refs, Some(16))
-        }
-        if !self.made {
-            return 0;
-        }
-        let names: Vec<&[u8]> = self.map.keys().map(|k| k.as_slice()).collect();
-        let mut total = rax::alloc(&names, None);
-        let mut pending = BTreeSet::new();
-        let mut refs = self.refs_made;
-        for g in self.map.values() {
-            let consumers: Vec<&[u8]> = g.consumers.keys().map(|k| k.as_slice()).collect();
-            total += GROUP + ids(g.pel.keys(), g.nacked_ever) + rax::alloc(&consumers, None) + g.pel.len() * NACK;
-            for (name, c) in &g.consumers {
-                total += CONSUMER + crate::object::sds_alloc(name.len()) + ids(c.pel.iter(), c.had_pending);
-            }
-            pending.extend(g.pel.keys().copied());
-            refs |= g.nacked_ever;
-        }
-        if refs {
-            total += ids(pending.iter(), true);
-        }
-        total
-    }
-
-    /// The smallest `last_id` across groups (`min_cgroup_last_id`).
-    pub fn min_last_id(&self) -> Option<StreamId> {
-        self.map.values().map(|g| g.last_id).min()
-    }
-
-    /// `streamEntryIsReferenced`: not yet delivered to some group, or pending in one.
-    pub fn is_referenced(&self, id: StreamId) -> bool {
-        let Some(min) = self.min_last_id() else { return false };
-        if min < id {
-            return true;
-        }
-        self.map.values().any(|g| g.pel.contains_key(&id))
-    }
-
-    /// `streamCleanupEntryCGroupRefs`: drop `id` from every group's PEL.
-    pub fn cleanup_refs(&mut self, id: StreamId) {
-        let mut total = self.mem;
-        for g in self.map.values_mut() {
+    /// Every group, to change them (keeps the memory total in sync).
+    pub fn iter_mut(&mut self, mut f: impl FnMut(&[u8], &mut Group)) {
+        for (name, g) in &mut self.map {
             let old = g.mem;
-            g.remove_nack(id);
-            total = total + g.mem - old;
+            f(name.as_slice(), g);
+            self.mem = (self.mem + g.mem).saturating_sub(old);
         }
-        self.mem = total;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// IDMP (idempotent producers)
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Default)]
-pub struct Producer {
-    map: HashMap<Box<[u8]>, StreamId>,
-    order: VecDeque<(Box<[u8]>, StreamId)>,
-}
-
-impl Producer {
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-    pub fn get(&self, iid: &[u8]) -> Option<StreamId> {
-        self.map.get(iid).copied()
-    }
-    /// Tracked IIDs, oldest first.
-    pub fn entries(&self) -> impl Iterator<Item = (&[u8], StreamId)> {
-        self.order.iter().map(|(k, v)| (&k[..], *v))
-    }
-}
-
-/// Idempotency tracking: producer ID -> recent idempotent IDs and the entries they created.
-#[derive(Clone, Debug, Default)]
-pub struct Idmp {
-    producers: BTreeMap<Str, Producer>,
-    mem: usize,
-    /// Redis made the producers tree (it stays once made).
-    made: bool,
-}
-
-const IID_OVERHEAD: usize = 64;
-
-impl Idmp {
-    pub fn is_empty(&self) -> bool {
-        self.producers.is_empty()
-    }
-
-    /// What Redis allocates for IDMP: the producers tree, each producer and its IIDs.
-    fn alloc_size(&self) -> usize {
-        if !self.made {
-            return 0;
-        }
-        // `sizeof(idmpProducer)` and `idmpEntry` before the IID.
-        const PRODUCER: usize = 24;
-        const ENTRY: usize = 32;
-        let pids: Vec<&[u8]> = self.producers.keys().map(|k| k.as_slice()).collect();
-        rax::alloc(&pids, None)
-            + self.producers.values().map(|p| PRODUCER + p.order.iter().map(|(iid, _)| jemalloc_size(ENTRY + iid.len())).sum::<usize>()).sum::<usize>()
-    }
-
-    pub fn producers(&self) -> impl Iterator<Item = (&[u8], &Producer)> {
-        self.producers.iter().map(|(k, v)| (k.as_slice(), v))
-    }
-    pub fn lookup(&self, pid: &[u8], iid: &[u8]) -> Option<StreamId> {
-        self.producers.get(pid).and_then(|p| p.get(iid))
-    }
-    /// Record `iid -> id` for producer `pid`, evicting the oldest beyond `max`.
-    pub fn insert(&mut self, pid: &[u8], iid: &[u8], id: StreamId, max: u64) {
-        self.made = true;
-        if !self.producers.contains_key(pid) {
-            self.producers.insert(Str::from_slice(pid), Producer::default());
-            self.mem += 96 + pid.len();
-        }
-        let p = self.producers.get_mut(pid).unwrap();
-        let k: Box<[u8]> = iid.into();
-        p.map.insert(k.clone(), id);
-        p.order.push_back((k, id));
-        self.mem += 2 * (IID_OVERHEAD + iid.len());
-        if p.map.len() as u64 > max
-            && let Some((old, _)) = p.order.pop_front()
-        {
-            p.map.remove(&old);
-            self.mem -= 2 * (IID_OVERHEAD + old.len());
-        }
-    }
-    /// Make sure a producer exists (Redis creates it before the duplicate check).
-    pub fn ensure_producer(&mut self, pid: &[u8]) {
-        self.made = true;
-        if !self.producers.contains_key(pid) {
-            self.producers.insert(Str::from_slice(pid), Producer::default());
-            self.mem += 96 + pid.len();
-        }
-    }
-    /// Drop expired IIDs from the head of each producer's list, and empty producers
-    /// (`handleExpiredIdmpEntries`). `cutoff_ms`: entries with `id.ms <= cutoff_ms` expire.
-    pub fn expire(&mut self, cutoff_ms: u64) -> bool {
-        let mut changed = false;
-        let mut freed = 0;
-        self.producers.retain(|pid, p| {
-            while let Some((_, id)) = p.order.front() {
-                if id.ms > cutoff_ms {
-                    break;
-                }
-                let (k, _) = p.order.pop_front().unwrap();
-                p.map.remove(&k);
-                freed += 2 * (IID_OVERHEAD + k.len());
-                changed = true;
-            }
-            if p.order.is_empty() {
-                freed += 96 + pid.len();
-                changed = true;
-                false
-            } else {
-                true
-            }
-        });
-        self.mem -= freed;
-        changed
-    }
-    /// What `expire(cutoff_ms)` would leave: (producers, IIDs).
-    pub fn live_counts(&self, cutoff_ms: u64) -> (usize, usize) {
-        let mut pids = 0;
-        let mut iids = 0;
-        for p in self.producers.values() {
-            let gone = p.order.iter().take_while(|(_, id)| id.ms <= cutoff_ms).count();
-            let left = p.map.len() - gone.min(p.map.len());
-            if left > 0 {
-                pids += 1;
-                iids += left;
-            }
-        }
-        (pids, iids)
-    }
-    pub fn clear(&mut self) {
-        self.producers.clear();
-        self.mem = 0;
-    }
-    pub fn mem(&self) -> usize {
-        self.mem
     }
 }
 
@@ -1679,30 +1125,10 @@ impl Idmp {
 // Stream
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Stream {
     pub entries: Entries,
     pub groups: Groups,
-    pub idmp: Idmp,
-    /// Per-stream IDMP settings (`XCFGSET`), seeded from `stream-idmp-*` on creation.
-    pub idmp_duration: u64,
-    pub idmp_maxsize: u64,
-    pub iids_added: u64,
-    pub iids_duplicates: u64,
-}
-
-impl Default for Stream {
-    fn default() -> Self {
-        Stream {
-            entries: Entries::default(),
-            groups: Groups::default(),
-            idmp: Idmp::default(),
-            idmp_duration: 100,
-            idmp_maxsize: 100,
-            iids_added: 0,
-            iids_duplicates: 0,
-        }
-    }
 }
 
 impl Stream {
@@ -1721,16 +1147,7 @@ impl Stream {
 
     /// Heap bytes owned, maintained incrementally so this is O(1).
     pub fn mem(&self) -> usize {
-        self.entries.mem() + self.groups.mem() + self.idmp.mem()
-    }
-
-    /// `s->alloc_size`: the stream, its tree of nodes and their listpacks, consumer groups and
-    /// IDMP producers.
-    pub fn alloc_size(&self) -> usize {
-        // `sizeof(stream)`.
-        const STREAM: usize = 160;
-        let e = &self.entries;
-        STREAM + rax::RAX + e.rax.alloc_size() + e.nodes.values().map(|n| n.lp_bytes() as usize).sum::<usize>() + self.groups.alloc_size() + self.idmp.alloc_size()
+        self.entries.mem() + self.groups.mem()
     }
 
     pub fn encoding(&self) -> &'static str {
@@ -1742,23 +1159,13 @@ impl Stream {
         (&mut self.entries, &mut self.groups)
     }
 
-    /// Trim (`streamTrim`), returning how many entries were removed. With `KeepRef` and
-    /// `approx`, only whole nodes go.
+    /// Trim (`streamTrim`), returning how many entries were removed. With `approx`, only whole
+    /// nodes go.
     pub fn trim(&mut self, t: &Trim) -> u64 {
         let ent = &mut self.entries;
-        let groups = &mut self.groups;
         let mut deleted: u64 = 0;
-        let mut cursor: Option<StreamId> = None;
-        loop {
-            let next = match cursor {
-                None => ent.nodes.keys().next().copied(),
-                Some(k) => ent.nodes.range((std::ops::Bound::Excluded(k), std::ops::Bound::Unbounded)).next().map(|(k, _)| *k),
-            };
-            let Some(master) = next else { break };
-            cursor = Some(master);
-            if let TrimBy::MaxLen(m) = t.by
-                && ent.length <= m
-            {
+        while let Some(master) = ent.nodes.keys().next().copied() {
+            if matches!(t.by, TrimBy::MaxLen(m) if ent.length <= m) {
                 break;
             }
             let node = &ent.nodes[&master];
@@ -1766,71 +1173,47 @@ impl Stream {
             if t.limit != 0 && deleted + entries > t.limit {
                 break;
             }
-            let eligible = match t.by {
+            let whole = match t.by {
                 TrimBy::MaxLen(m) => ent.length - entries >= m,
                 TrimBy::MinId(id) => node.last < id,
             };
-            if eligible && t.policy == RefPolicy::KeepRef {
+            if whole {
                 let n = ent.nodes.remove(&master).unwrap();
-                ent.rax.remove(&master.to_be_bytes());
+                ent.rax_nodes -= rax_delta(&ent.nodes, master);
                 ent.mem -= n.mem();
                 ent.length -= entries;
                 deleted += entries;
                 continue;
             }
-            if t.approx && t.policy == RefPolicy::KeepRef {
+            if t.approx {
                 break;
             }
-            // Trim entries inside the node.
+            // Entries inside the node.
             let mut marks: Vec<usize> = Vec::new();
-            {
-                let node = &ent.nodes[&master];
-                let mut p = 0;
-                let mut length = ent.length;
-                while p < node.data.len() {
-                    let (e, next) = node.decode(master, p);
-                    let stop = match t.by {
-                        TrimBy::MaxLen(m) => length <= m,
-                        TrimBy::MinId(id) => e.id >= id,
-                    };
-                    if stop {
-                        break;
-                    }
-                    if !e.deleted {
-                        let can = match t.policy {
-                            RefPolicy::Acked => !groups.is_referenced(e.id),
-                            RefPolicy::DelRef => {
-                                groups.cleanup_refs(e.id);
-                                true
-                            }
-                            RefPolicy::KeepRef => true,
-                        };
-                        if can {
-                            marks.push(p);
-                            length -= 1;
-                        }
-                    }
-                    p = next;
+            let mut p = 0;
+            while p < node.data.len() {
+                let (e, next) = node.decode(master, p);
+                let stop = match t.by {
+                    TrimBy::MaxLen(m) => ent.length - marks.len() as u64 <= m,
+                    TrimBy::MinId(id) => e.id >= id,
+                };
+                if stop {
+                    break;
                 }
+                if !e.deleted {
+                    marks.push(p);
+                }
+                p = next;
             }
-            let dfl = marks.len() as u64;
-            ent.length -= dfl;
-            deleted += dfl;
-            if eligible && dfl == entries {
-                let n = ent.nodes.remove(&master).unwrap();
-                ent.rax.remove(&master.to_be_bytes());
-                ent.mem -= n.mem();
-                continue;
-            }
+            let n = marks.len() as u64;
+            ent.length -= n;
+            deleted += n;
             let node = ent.nodes.get_mut(&master).unwrap();
             for p in marks {
                 node.data[p] |= FLAG_DELETED;
             }
-            node.count -= dfl as u32;
-            node.deleted += dfl as u32;
-            if eligible {
-                continue;
-            }
+            node.count -= n as u32;
+            node.deleted += n as u32;
             break;
         }
         if ent.length == 0 {
@@ -1862,7 +1245,7 @@ mod tests {
         }
         assert_eq!(s.len(), 250);
         assert_eq!(s.entries.node_count(), 3);
-        assert_eq!(s.entries.rax_nodes(), 5);
+        assert_eq!(s.entries.rax_nodes(), 8);
         let all: Vec<_> = s.entries.range(StreamId::MIN, StreamId::MAX).map(|e| e.id.ms).collect();
         assert_eq!(all, (1..=250).collect::<Vec<_>>());
         let rev: Vec<_> = s.entries.rev_range(id(10, 0), id(20, 0)).map(|e| e.id.ms).collect();
@@ -1914,31 +1297,20 @@ mod tests {
 
     #[test]
     fn rax_count_shapes() {
-        let key = |ms: u64| StreamId::new(ms, 0).to_be_bytes();
-        let mut r = RaxShape::default();
-        assert_eq!(r.live, 1);
-        r.insert(&key(1));
-        assert_eq!(r.live, 1);
-        r.insert(&key(11));
-        assert_eq!(r.live, 4);
-        r.insert(&key(21));
-        assert_eq!(r.live, 5);
-        // Deleting doesn't fold the leaf parent back into the compressed prefix.
-        r.remove(&key(1));
-        assert_eq!(r.live, 4);
-        r.remove(&key(11));
-        assert_eq!(r.live, 2);
-        r.remove(&key(21));
-        assert_eq!(r.live, 1);
-        r.insert(&key(5));
-        assert_eq!(r.live, 1);
-        // Keys differing in the last byte share one leaf parent.
-        let mut r = RaxShape::default();
-        r.insert(&StreamId::new(1, 1).to_be_bytes());
-        r.insert(&StreamId::new(1, 2).to_be_bytes());
-        assert_eq!(r.live, 2);
-        r.remove(&StreamId::new(1, 1).to_be_bytes());
-        assert_eq!(r.live, 2);
+        let mut s = Stream::new();
+        let nodes = |s: &mut Stream, ms: u64, seq: u64| {
+            s.entries.append(id(ms, seq), &["f", "v"], 4096, 1);
+            s.entries.rax_nodes()
+        };
+        assert_eq!(nodes(&mut s, 1, 0), 2);
+        assert_eq!(nodes(&mut s, 11, 0), 6);
+        assert_eq!(nodes(&mut s, 21, 0), 8);
+        // Two keys that differ in their last byte only.
+        assert_eq!(nodes(&mut s, 21, 1), 10);
+        for (ms, seq, left) in [(11, 0, 8), (21, 1, 6), (21, 0, 2), (1, 0, 1)] {
+            assert!(s.entries.delete(id(ms, seq)));
+            assert_eq!(s.entries.rax_nodes(), left);
+        }
     }
 
     /// Randomized model check of ranges, deletes and exact trimming against a BTreeMap.
@@ -1968,7 +1340,7 @@ mod tests {
                     }
                     7 => {
                         let keep = rng.below(model.len() + 2) as u64;
-                        let n = s.trim(&Trim { by: TrimBy::MaxLen(keep), approx: false, limit: 0, policy: RefPolicy::KeepRef });
+                        let n = s.trim(&Trim { by: TrimBy::MaxLen(keep), approx: false, limit: 0 });
                         let mut removed = 0;
                         while model.len() as u64 > keep {
                             let k = *model.keys().next().unwrap();
@@ -1979,7 +1351,7 @@ mod tests {
                     }
                     8 => {
                         let min = StreamId::new(rng.below(ms as usize + 1) as u64, 0);
-                        let n = s.trim(&Trim { by: TrimBy::MinId(min), approx: false, limit: 0, policy: RefPolicy::KeepRef });
+                        let n = s.trim(&Trim { by: TrimBy::MinId(min), approx: false, limit: 0 });
                         let before = model.len();
                         model.retain(|k, _| *k >= min);
                         assert_eq!(n as usize, before - model.len());
@@ -2010,29 +1382,24 @@ mod tests {
         for i in 1..=300 {
             add(&mut s, id(i, 0), &["f", "v"]);
         }
-        let n = s.trim(&Trim { by: TrimBy::MaxLen(150), approx: true, limit: 10000, policy: RefPolicy::KeepRef });
+        let n = s.trim(&Trim { by: TrimBy::MaxLen(150), approx: true, limit: 10000 });
         assert_eq!(n, 100);
         assert_eq!(s.len(), 200);
         assert_eq!(s.entries.first_id(), id(101, 0));
     }
 
     #[test]
-    fn pel_order() {
+    fn pending_entries_follow_their_consumer() {
         let mut g = Group::new(StreamId::MIN, 0);
         g.create_consumer(b"c", 0);
-        g.add_nack(id(1, 0), Some(b"c"), 10);
-        g.add_nack(id(2, 0), Some(b"c"), 5);
-        g.add_nack(id(3, 0), Some(b"c"), 10);
-        assert_eq!(g.by_time().collect::<Vec<_>>(), vec![id(2, 0), id(1, 0), id(3, 0)]);
-        g.release(id(3, 0));
-        g.release(id(1, 0));
-        assert_eq!(g.by_time().collect::<Vec<_>>(), vec![id(3, 0), id(1, 0), id(2, 0)]);
-        assert_eq!(g.nacked_count(), 2);
-        assert_eq!(g.consumer(b"c").unwrap().pending(), 1);
-        g.touch_nack(id(3, 0), 20);
-        assert_eq!(g.nacked_count(), 1);
-        assert_eq!(g.by_time().collect::<Vec<_>>(), vec![id(1, 0), id(2, 0), id(3, 0)]);
+        g.create_consumer(b"d", 0);
+        for i in 1..=3 {
+            g.add_nack(id(i, 0), Some(b"c"), 10);
+        }
+        g.assign(id(2, 0), b"d");
+        assert_eq!((g.consumer(b"c").unwrap().pending(), g.consumer(b"d").unwrap().pending()), (2, 1));
+        assert!(g.remove_nack(id(1, 0)).is_some());
         assert_eq!(g.delete_consumer(b"c"), Some(1));
-        assert_eq!(g.pel_len(), 2);
+        assert_eq!(g.pel().map(|(i, _)| i).collect::<Vec<_>>(), [id(2, 0)]);
     }
 }

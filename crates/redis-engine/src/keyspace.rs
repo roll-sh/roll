@@ -1,15 +1,15 @@
 //! The keyspace of one database: keys and their entries, reached through views ([`KvRef`],
 //! [`KvMut`]) rather than references to stored structs, so entries can be laid out compactly
-//! (Redis 8's `kvobj`: key, metadata and a small string value in one allocation).
+//! (key, metadata and a small string value in one allocation, as Valkey embeds them in its objects).
 //!
-//! Each key is one allocation: a 12-byte header (LRU, keysizes slot, Redis' object bits,
+//! Each key is one allocation: a 12-byte header (LRU, how Valkey would hold the object, flags,
 //! lengths), the expiry when there is one, the key's bytes, then a string value of up to
 //! [`PACK_MAX`] bytes in place (else a [`Value`]). The allocation is sized to the allocator's
 //! class and the slack becomes room for the string to grow in place. A 16-byte key holding a
 //! short string is one 32-byte allocation.
 //!
 //! Two of Redis' dicts index the nodes ([`PtrDict`]): all keys, and the keys with a TTL (as
-//! Redis 8's `expires` holds the same kvobjs). Neither copies keys; a node that has to move
+//! Valkey's `expires` holds the same objects). Neither copies keys; a node that has to move
 //! (its value outgrew it, it gained an expiry) is re-pointed in both.
 
 use crate::dict::DictStats;
@@ -26,12 +26,8 @@ pub trait Fields {
     /// Absolute expiry in Unix ms; 0 means no TTL.
     fn expire(&self) -> i64;
     fn lru(&self) -> u32;
-    /// The keysizes slot it is counted in.
-    fn sized(&self) -> u16;
     /// How Redis would hold the object ([`crate::object`]).
     fn obj(&self) -> u8;
-    /// A grown raw string's sds size class.
-    fn sds(&self) -> u8;
 
     #[inline]
     fn expired(&self, now: i64) -> bool {
@@ -43,9 +39,7 @@ pub trait Fields {
 /// Changing an entry's metadata.
 pub trait FieldsMut: Fields {
     fn set_lru(&mut self, v: u32);
-    fn set_sized(&mut self, v: u16);
     fn set_obj(&mut self, v: u8);
-    fn set_sds(&mut self, v: u8);
 }
 
 impl Fields for Entry {
@@ -62,16 +56,8 @@ impl Fields for Entry {
         self.lru
     }
     #[inline]
-    fn sized(&self) -> u16 {
-        self.sized
-    }
-    #[inline]
     fn obj(&self) -> u8 {
         self.obj
-    }
-    #[inline]
-    fn sds(&self) -> u8 {
-        self.sds
     }
 }
 
@@ -81,16 +67,8 @@ impl FieldsMut for Entry {
         self.lru = v;
     }
     #[inline]
-    fn set_sized(&mut self, v: u16) {
-        self.sized = v;
-    }
-    #[inline]
     fn set_obj(&mut self, v: u8) {
         self.obj = v;
-    }
-    #[inline]
-    fn set_sds(&mut self, v: u8) {
-        self.sds = v;
     }
 }
 
@@ -108,9 +86,7 @@ const LONG_KEY: u8 = 4;
 #[repr(C)]
 pub struct Head {
     lru: u32,
-    sized: u16,
     obj: u8,
-    sds: u8,
     flags: u8,
     /// A packed string's length and the room for it.
     vlen: u8,
@@ -127,9 +103,7 @@ const _: () = assert!(HEAD == 12 && SLOT == 24 && std::mem::align_of::<Value>() 
 #[derive(Clone, Copy)]
 struct Meta {
     lru: u32,
-    sized: u16,
     obj: u8,
-    sds: u8,
 }
 
 /// Offsets of a node's parts.
@@ -235,7 +209,7 @@ impl<'a> NodeRef<'a> {
     #[inline]
     fn meta(self) -> Meta {
         let h = self.head();
-        Meta { lru: h.lru, sized: h.sized, obj: h.obj, sds: h.sds }
+        Meta { lru: h.lru, obj: h.obj }
     }
 
     #[inline]
@@ -316,9 +290,7 @@ fn node_new(key: &[u8], meta: Meta, expire: i64, value: Value) -> NonNull<Head> 
         let Some(p) = NonNull::new(base as *mut Head) else { std::alloc::handle_alloc_error(layout) };
         p.as_ptr().write(Head {
             lru: meta.lru,
-            sized: meta.sized,
             obj: meta.obj,
-            sds: meta.sds,
             flags,
             vlen,
             vcap,
@@ -342,7 +314,7 @@ fn node_new(key: &[u8], meta: Meta, expire: i64, value: Value) -> NonNull<Head> 
 }
 
 fn node_from_entry(key: &[u8], e: Entry) -> NonNull<Head> {
-    node_new(key, Meta { lru: e.lru, sized: e.sized, obj: e.obj, sds: e.sds }, e.expire, e.value)
+    node_new(key, Meta { lru: e.lru, obj: e.obj }, e.expire, e.value)
 }
 
 /// Free a node and its value.
@@ -376,7 +348,7 @@ unsafe fn node_into_entry(p: NonNull<Head>) -> (Str, Entry) {
     };
     // SAFETY: allocated with this layout; nothing in it is used again.
     unsafe { dealloc(n.base(), layout(size)) };
-    (key, Entry { value, expire, lru: m.lru, sized: m.sized, obj: m.obj, sds: m.sds })
+    (key, Entry { value, expire, lru: m.lru, obj: m.obj })
 }
 
 /// A stored entry, read (or an owned entry seen the same way).
@@ -439,7 +411,7 @@ impl<'a> KvRef<'a> {
         match self {
             KvRef::Node(n) => {
                 let m = n.meta();
-                Entry { value: n.value().to_value(), expire: n.expire(), lru: m.lru, sized: m.sized, obj: m.obj, sds: m.sds }
+                Entry { value: n.value().to_value(), expire: n.expire(), lru: m.lru, obj: m.obj }
             }
             KvRef::Entry(e) => e.clone(),
         }
@@ -476,22 +448,8 @@ impl Fields for KvRef<'_> {
         (*self).lru()
     }
     #[inline]
-    fn sized(&self) -> u16 {
-        match self {
-            KvRef::Node(n) => n.head().sized,
-            KvRef::Entry(e) => e.sized,
-        }
-    }
-    #[inline]
     fn obj(&self) -> u8 {
         (*self).obj()
-    }
-    #[inline]
-    fn sds(&self) -> u8 {
-        match self {
-            KvRef::Node(n) => n.head().sds,
-            KvRef::Entry(e) => e.sds,
-        }
     }
 }
 
@@ -688,16 +646,8 @@ impl Fields for KvMut<'_> {
         self.node().head().lru
     }
     #[inline]
-    fn sized(&self) -> u16 {
-        self.node().head().sized
-    }
-    #[inline]
     fn obj(&self) -> u8 {
         self.node().head().obj
-    }
-    #[inline]
-    fn sds(&self) -> u8 {
-        self.node().head().sds
     }
 }
 
@@ -707,16 +657,8 @@ impl FieldsMut for KvMut<'_> {
         self.head_mut().lru = v;
     }
     #[inline]
-    fn set_sized(&mut self, v: u16) {
-        self.head_mut().sized = v;
-    }
-    #[inline]
     fn set_obj(&mut self, v: u8) {
         self.head_mut().obj = v;
-    }
-    #[inline]
-    fn set_sds(&mut self, v: u8) {
-        self.head_mut().sds = v;
     }
 }
 
@@ -951,7 +893,7 @@ mod tests {
     use crate::dict::Dict;
 
     fn snap(e: &Entry) -> String {
-        format!("{:?}/{}/{}/{}/{}/{}", e.value, e.expire, e.lru, e.sized, e.obj, e.sds)
+        format!("{:?}/{}/{}/{}", e.value, e.expire, e.lru, e.obj)
     }
 
     fn value(r: &mut Rng) -> Value {
@@ -1014,7 +956,7 @@ mod tests {
                         if r.next_u64().is_multiple_of(3) {
                             e.expire = 1_000 + (r.next_u64() % 1_000_000) as i64;
                         }
-                        (e.sized, e.obj, e.sds) = (r.next_u64() as u16, r.next_u64() as u8, r.next_u64() as u8);
+                        e.obj = r.next_u64() as u8;
                         ks.insert_new(&k, e.clone());
                         if e.expire != 0 {
                             m.vol.insert_new(Str::from_slice(&k), ());
@@ -1049,12 +991,12 @@ mod tests {
                     let lru = r.next_u64() as u32;
                     if let Some(e) = m.keys.get_mut(&k) {
                         e.lru = lru;
-                        e.sds = e.sds.wrapping_add(1);
+                        e.obj = e.obj.wrapping_add(1);
                     }
                     if let Some(mut e) = ks.get_mut(&k) {
                         e.set_lru(lru);
-                        let s = e.sds();
-                        e.set_sds(s.wrapping_add(1));
+                        let o = e.obj();
+                        e.set_obj(o.wrapping_add(1));
                     }
                 }
                 7 => {
@@ -1086,11 +1028,11 @@ mod tests {
         }
         let mut n = 0;
         ks.for_each_mut(|mut e| {
-            e.set_sized(1);
+            e.set_obj(1);
             n += 1;
         });
         assert_eq!(n, m.keys.len());
-        assert!(ks.iter().all(|(_, e)| Fields::sized(&e) == 1));
+        assert!(ks.iter().all(|(_, e)| e.obj() == 1));
         ks.clear();
         assert!(ks.is_empty() && ks.expires_is_empty());
     }
@@ -1148,7 +1090,7 @@ mod tests {
     #[test]
     fn node_sizes() {
         assert_eq!(std::mem::size_of::<Head>(), 12);
-        let meta = Meta { lru: 0, sized: 0, obj: 0, sds: 0 };
+        let meta = Meta { lru: 0, obj: 0 };
         let size = |key: &[u8], exp: i64, v: &[u8]| {
             let p = node_new(key, meta, exp, Value::str(v));
             let n = NodeRef::new(p).shape().size;

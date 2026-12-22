@@ -190,46 +190,6 @@ RPUSH mp1 a b c
 LRANGE mp1 0 -1
 DEL mp1
 
-# ---- BLMOVEM: EXACTLY waits until the source has enough elements ----
-@conn 1
-!send BLMOVEM e1 e2 LEFT RIGHT 0 EXACTLY 3 BULK
-@sleep 50
-@conn 2
-RPUSH e1 a
-RPUSH e1 b
-LLEN e1
-RPUSH e1 c d
-@conn 1
-@recv
-@conn 2
-LRANGE e1 0 -1
-LRANGE e2 0 -1
-DEL e1 e2
-@conn 1
-!send BLMOVEM e3 e4 RIGHT LEFT 0 COUNT 5 OBO
-@sleep 50
-@conn 2
-RPUSH e3 a b c
-@conn 1
-@recv
-@conn 2
-LRANGE e4 0 -1
-EXISTS e3
-DEL e4
-@conn 1
-!send BLMOVEM e5 e6 LEFT LEFT 0
-@sleep 50
-@conn 2
-RPUSH e5 a b
-@conn 1
-@recv
-@conn 2
-RPUSH e7 1
-@conn 1
-BLMOVEM e7 e8 LEFT LEFT 0.05 EXACTLY 2 OBO
-LRANGE e7 0 -1
-DEL e5 e6 e7
-
 # ---- a key of another type doesn't wake list waiters ----
 @conn 1
 !send BLPOP w1 w2 0
@@ -270,8 +230,6 @@ BRPOP nokey nokey2 0.05
 BLMPOP 0.05 2 nokey nokey2 LEFT
 BLMOVE nokey d LEFT LEFT 0.05
 BRPOPLPUSH nokey d 0.05
-BLMOVEM nokey d LEFT LEFT 0.05
-BLMOVEM nokey d LEFT LEFT 0.05 EXACTLY 2 OBO
 BLPOP nokey 0.001
 !send BRPOP nokey 0.1
 @recv
@@ -287,7 +245,6 @@ BLPOP nokey 0.05
 BLMPOP 0.05 1 nokey RIGHT COUNT 3
 BLMOVE nokey d LEFT LEFT 0.05
 BRPOPLPUSH nokey d 0.05
-BLMOVEM nokey d LEFT LEFT 0.05
 !send BLPOP rq 0
 @sleep 50
 @conn 2

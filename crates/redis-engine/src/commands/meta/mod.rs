@@ -1,5 +1,5 @@
-//! Command metadata exactly as Redis 8.10.2 reports it: its `COMMAND` and `COMMAND DOCS` replies
-//! (RESP3, captured from `redis:8-alpine` with its bundled modules), decoded once. `COMMAND INFO`
+//! Command metadata exactly as Valkey reports it: its `COMMAND` and `COMMAND DOCS` replies
+//! (RESP3, captured by `scripts/valkey-command-meta.py`), decoded once. `COMMAND INFO`
 //! takes the tips and key specs from here and `COMMAND DOCS` everything; arity, flags and ACL
 //! categories come from roll's own table, which a test keeps identical to these.
 
@@ -108,13 +108,7 @@ enum SubKey {
 static INDEX: OnceLock<HashMap<String, Loc>> = OnceLock::new();
 
 fn norm(full: &str) -> String {
-    let mut full = full.to_ascii_lowercase();
-    // The internal `_FT.CURSOR` (hidden from COMMAND, so not captured) has FT.CURSOR's
-    // subcommands, plus PROFILE, which is declared like GC.
-    if let Some(sub) = full.strip_prefix("_ft.cursor|") {
-        full = format!("ft.cursor|{}", if sub == "profile" { "gc" } else { sub });
-    }
-    full
+    full.to_ascii_lowercase()
 }
 
 /// Metadata of a command or subcommand by full name (`get`, `config|get`, `ft.search`),
@@ -124,12 +118,12 @@ pub fn get(full: &str) -> Option<Meta> {
     Some(Meta { info: loc.info.as_ref().and_then(|p| decode_at(INFO_RESP, p)), docs: loc.docs.as_ref().and_then(|p| decode_at(DOCS_RESP, p)) })
 }
 
-/// Whether Redis has this command (no decoding).
+/// Whether Valkey has this command (no decoding).
 pub fn exists(full: &str) -> bool {
     INDEX.get_or_init(build).contains_key(&norm(full))
 }
 
-/// Every full name Redis has, lowercase.
+/// Every full name Valkey has, lowercase.
 pub fn names_all() -> impl Iterator<Item = &'static String> {
     INDEX.get_or_init(build).keys()
 }

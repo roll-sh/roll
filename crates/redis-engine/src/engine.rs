@@ -76,17 +76,10 @@ pub struct Stats {
     pub failed_calls: u64,
     pub unexpected_error_replies: u64,
     pub total_blocking_keys: u64,
-    /// Keys deleted by the active-expiry cycle (also counted in `expired_keys`).
-    pub expired_keys_active: u64,
-    /// Hash fields expired, and those expired by the active cycle.
-    pub expired_subkeys: u64,
-    pub expired_subkeys_active: u64,
+    /// Hash fields expired.
+    pub expired_fields: u64,
     /// Microseconds spent in active expiry.
     pub expire_cycle_us: u64,
-    /// Commands that went to the slowlog, their total and longest duration (µs).
-    pub slowlog_count: u64,
-    pub slowlog_us_sum: u64,
-    pub slowlog_us_max: u64,
     /// SAVE / BGSAVE runs.
     pub rdb_saves: u64,
     /// Error replies sent (`total_error_replies`).
@@ -116,93 +109,60 @@ pub struct CmdStat {
     pub usec: u64,
     pub rejected: u64,
     pub failed: u64,
-    pub slowlog_count: u64,
-    pub slowlog_us_sum: u64,
-    pub slowlog_us_max: u64,
     /// Latency distribution (INFO latencystats), while `latency-tracking` is on.
     pub latency: Option<Box<crate::commands::info::Histogram>>,
 }
 
+/// The command logs, as `COMMANDLOG` names them (SLOWLOG is the first).
+pub const COMMANDLOGS: [&str; 3] = ["slow", "large-request", "large-reply"];
+
+/// Arguments kept of a logged command, and bytes kept of each.
+const COMMANDLOG_MAX_ARGC: usize = 32;
+const COMMANDLOG_MAX_STRING: usize = 128;
+
 #[derive(Clone, Debug)]
-pub struct SlowEntry {
+pub struct LogEntry {
     pub id: u64,
     pub at: i64,
-    pub micros: u64,
+    /// Microseconds, or bytes of the request or the reply.
+    pub value: u64,
     pub args: Vec<Bytes>,
     pub addr: String,
     pub name: String,
-    /// The command's full argument count.
-    pub argc: usize,
+}
+
+/// One command log (`server.commandlog[type]`), newest first.
+#[derive(Clone, Debug, Default)]
+pub struct CommandLog {
+    pub entries: VecDeque<LogEntry>,
+    next_id: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct Signals {
-    /// Record modified keys (someone watches, blocks or tracks).
+    /// Record modified keys (someone watches, blocks on or tracks keys).
     pub track: bool,
-    /// Someone watches, blocks on or tracks keys: a change whose keysizes slot is already
-    /// updated needs recording only then.
-    pub observed: bool,
-    /// Keys changed (with whether their keysizes slot is already updated).
-    pub touched: Vec<(u16, Str, bool)>,
+    /// Keys changed.
+    pub touched: Vec<(u16, Str)>,
     /// Aggregates that may have become empty and must be deleted.
     pub empty: Vec<(u16, Str)>,
-    /// Keyspace notifications to publish: (class, event, db, key, subkeys).
-    pub events: Vec<(u32, &'static str, u16, Str, Vec<Bytes>)>,
+    /// Keyspace notifications to publish: (event, db, key).
+    pub events: Vec<(&'static str, u16, Str)>,
     pub notify: u32,
     /// Changes made (Redis' `server.dirty`); drives propagation.
     pub dirty: u64,
     /// The running command's own count of changes, replacing its touches (`server.dirty += n`).
     pub counted: Option<u64>,
-    /// RedisTimeSeries subscribed to keyspace events (its first series was made): the events it
-    /// listens to are queued for it whatever `notify-keyspace-events` says.
-    pub ts_hook: bool,
-    pub ts_events: Vec<(&'static str, u16, Str)>,
-    /// RediSearch subscribed to keyspace events (its first index was created): the events of
-    /// its classes are queued for it.
-    pub search_hook: bool,
-    pub search_events: Vec<(&'static str, u16, Str)>,
 }
 
 impl Signals {
     #[inline]
     pub fn notify(&mut self, class: u32, event: &'static str, db: u16, key: &[u8]) {
-        if self.ts_hook && crate::ts::hooked(event) {
-            self.ts_events.push((event, db, Str::from_slice(key)));
-        }
-        if self.search_hook && class & crate::search::global::EVENT_CLASSES != 0 {
-            self.search_event(event, db, key);
-        }
         if self.notify & class != 0 && self.notify & (notify::KEYSPACE | notify::KEYEVENT) != 0 {
-            self.events.push((class, event, db, Str::from_slice(key), Vec::new()));
+            self.events.push((event, db, Str::from_slice(key)));
         }
     }
 
-    /// Queue an event for RediSearch's handler. Modules are called before the event is published,
-    /// so where the handler opens the key with effects (a `keymiss`, the hit/miss stats) a probe
-    /// holds the place ahead of the event.
-    fn search_event(&mut self, event: &'static str, db: u16, key: &[u8]) {
-        if crate::commands::ft::probes_key(event) {
-            self.events.push((notify::SEARCH_PROBE, "", 0, Str::from_slice(key), Vec::new()));
-        }
-        self.search_events.push((event, db, Str::from_slice(key)));
-    }
-
-    /// An event about some of the key's fields (`notifyKeyspaceEventWithSubkeys`): also published
-    /// on the subkey channels when those are enabled.
-    pub fn notify_fields<F: AsRef<[u8]>>(&mut self, class: u32, event: &'static str, db: u16, key: &[u8], fields: impl IntoIterator<Item = F>) {
-        if self.search_hook && class & crate::search::global::EVENT_CLASSES != 0 {
-            self.search_event(event, db, key);
-        }
-        if self.notify & class == 0 || self.notify & (notify::KEYSPACE | notify::KEYEVENT | notify::SUBKEY_ALL) == 0 {
-            return;
-        }
-        let subkeys = if self.notify & notify::SUBKEY_ALL != 0 {
-            fields.into_iter().map(|f| Bytes::copy_from_slice(f.as_ref())).collect()
-        } else {
-            Vec::new()
-        };
-        self.events.push((class, event, db, Str::from_slice(key), subkeys));
-    }
     #[inline]
     pub fn touch(&mut self, db: u16, key: &[u8]) {
         self.dirty += 1;
@@ -214,16 +174,7 @@ impl Signals {
     #[inline]
     pub fn touch_quiet(&mut self, db: u16, key: &[u8]) {
         if self.track {
-            self.touched.push((db, Str::from_slice(key), false));
-        }
-    }
-
-    /// [`Signals::touch`] for a key whose keysizes slot is already up to date.
-    #[inline]
-    pub fn touch_sized(&mut self, db: u16, key: &[u8]) {
-        self.dirty += 1;
-        if self.track && self.observed {
-            self.touched.push((db, Str::from_slice(key), true));
+            self.touched.push((db, Str::from_slice(key)));
         }
     }
 }
@@ -246,14 +197,8 @@ pub(crate) struct Waiter {
     pub deadline: i64,
     /// Also re-run when the key is deleted (XREADGROUP: the group is gone).
     pub unblock_on_nokey: bool,
-    /// Re-run at this absolute Unix ms even if no key changed (XREADGROUP CLAIM: a pending
-    /// entry becomes claimable); 0 = never.
-    pub wake_at: i64,
     /// Execution time of the attempts so far: Redis charges it with the call that ends the block.
     pub micros: u64,
-    /// A module block: a timeout (or CLIENT UNBLOCK) re-runs the command to answer instead of
-    /// sending `timeout_reply` ([`Engine::timing_out`] is set meanwhile).
-    pub rerun_on_timeout: bool,
 }
 
 #[derive(Default)]
@@ -262,8 +207,6 @@ pub(crate) struct Blocking {
     pub waiters: HashMap<u64, Waiter>,
     pub ready: Vec<(u16, Str)>,
     pub ready_set: HashSet<(u16, Str)>,
-    /// A blocked command is being re-run because its block timed out.
-    pub timing_out: bool,
 }
 
 /// What a handler asks for when it can't complete yet.
@@ -274,8 +217,6 @@ pub(crate) struct BlockReq {
     /// Arguments to re-run with instead of the original ones (XREAD rewrites `$`).
     pub args: Option<Vec<Bytes>>,
     pub unblock_on_nokey: bool,
-    pub wake_at: i64,
-    pub rerun_on_timeout: bool,
 }
 
 pub struct Engine {
@@ -291,11 +232,8 @@ pub struct Engine {
     exec_depth: u32,
     pub stats: Stats,
     pub cmdstats: CmdStats,
-    /// The server's `modules` dict (MODULE LIST's order).
-    pub modules: crate::modules::ModuleDict,
     pub errorstats: HashMap<String, u64>,
-    pub slowlog: VecDeque<SlowEntry>,
-    pub slowlog_next_id: u64,
+    pub commandlog: [CommandLog; 3],
     pub rng: Rng,
     /// Read-only replica: writes are rejected and keys are expired only by the primary's DELs.
     pub replica: bool,
@@ -329,8 +267,6 @@ pub struct Engine {
     pub(crate) migrate_sockets: crate::commands::migrate::Sockets,
     /// Connected clients, CLIENT PAUSE and client-side caching.
     pub clients: crate::clients::Clients,
-    /// The HOTKEYS session, if one was started and not reset.
-    pub hotkeys: Option<crate::commands::hotkeys::Stats>,
     /// Reply bytes of the EXEC running now, so far (Redis counts them per queued command).
     pub(crate) exec_out_bytes: u64,
     /// What the server around the engine reports for INFO (connections, network, replication).
@@ -341,13 +277,10 @@ pub struct Engine {
     /// A copy made for a debugging session (Redis' forked child): it runs the session itself.
     pub ldb_child: bool,
     /// The `configs` dict's order and rehashing (CONFIG GET).
-    pub config_dict: crate::config::ConfigDict,
     /// The last command a script called was refused before running (`scriptCall`'s errors).
     pub(crate) last_rejected: bool,
-    /// INFO memory: the peak of `used_memory` and when it was reached (Unix s), and the usage
-    /// right after startup.
+    /// INFO memory: the peak of `used_memory`, and the usage right after startup.
     pub peak_memory: usize,
-    pub peak_time: i64,
     pub startup_memory: usize,
     /// INFO `instantaneous_*` samples.
     pub metrics: crate::commands::info::Metrics,
@@ -358,13 +291,9 @@ pub struct Engine {
     call_start_us: i64,
     /// DEBUG's switches.
     pub debug: crate::commands::debug::Switches,
-    /// RedisTimeSeries' global state: the label index (over every database).
-    pub ts: crate::ts::Global,
-    /// RediSearch's global state: the indexes, their prefixes, aliases and dictionaries.
-    pub search: crate::search::global::Global,
 }
 
-/// The arguments as SLOWLOG and MONITOR show them: secrets replaced by `(redacted)`, like Redis'
+/// The arguments as SLOWLOG and MONITOR show them: secrets replaced by `(redacted)`, like Valkey'
 /// `redactClientCommandArgument` (passwords, ACL rules, sensitive configs).
 pub(crate) fn redacted<'a>(full: &str, args: &'a [Bytes]) -> std::borrow::Cow<'a, [Bytes]> {
     let hide: Vec<usize> = match full {
@@ -422,8 +351,6 @@ impl Engine {
     pub fn new(cfg: Config, hub: Arc<Hub>) -> Self {
         let dbs = (0..cfg.databases).map(|_| Db::default()).collect();
         let now = now_ms();
-        // `srand(time(NULL) ^ getpid())` at startup: top-k decay draws from it.
-        crate::bloom::topk::crand::srand(((now / 1000) as u32) ^ std::process::id());
         let mut e = Self {
             dbs,
             cfg,
@@ -433,10 +360,8 @@ impl Engine {
             exec_depth: 0,
             stats: Stats::default(),
             cmdstats: CmdStats::default(),
-            modules: Default::default(),
             errorstats: HashMap::new(),
-            slowlog: VecDeque::new(),
-            slowlog_next_id: 0,
+            commandlog: Default::default(),
             rng: Rng::new(),
             replica: false,
             dirty_mark: 0,
@@ -457,22 +382,17 @@ impl Engine {
             pre_oom: false,
             migrate_sockets: Default::default(),
             clients: Default::default(),
-            hotkeys: None,
             exec_out_bytes: 0,
             host: None,
             server_actions: Vec::new(),
             ldb_child: false,
-            config_dict: Default::default(),
             last_rejected: false,
             peak_memory: 0,
-            peak_time: now / 1000,
             startup_memory: 0,
             metrics: Default::default(),
             prev_errors: 0,
             call_start_us: 0,
             debug: Default::default(),
-            ts: Default::default(),
-            search: Default::default(),
         };
         e.startup_memory = e.used_memory();
         e.peak_memory = e.startup_memory;
@@ -623,6 +543,12 @@ impl Engine {
         Some(end)
     }
 
+    /// May this server decide by itself that a key expired? Not a replica, nor in `import-mode`,
+    /// where the source of the import sends the deletions.
+    pub(crate) fn expires_keys(&self) -> bool {
+        !self.replica && !self.cfg.import_mode
+    }
+
     /// Paused clients also pause expiry and eviction.
     pub(crate) fn pause_active(&self, now: i64) -> bool {
         self.clients.failover_pause || self.clients.pause.is_some_and(|(end, _)| end > now)
@@ -688,9 +614,6 @@ impl Engine {
             tail.extend_from_slice(b"' ");
         }
         let name = redis_proto::escape_prefix(&args[0], 128);
-        if args.len() == 1 {
-            return Reply::Error(format!("ERR unknown command '{name}'"));
-        }
         Reply::Error(format!("ERR unknown command '{name}', with args beginning with: {}", redis_proto::escape(&tail)))
     }
 
@@ -775,18 +698,10 @@ impl Engine {
             self.lending = Lending::Off;
         }
         let start_us = if top { std::mem::take(&mut self.call_start_us) } else { 0 };
-        // RediSearch: events from outside commands (expiry, eviction), then its command filter
-        // (which runs as the command is read, so at queue time inside MULTI).
-        if !self.sig.search_events.is_empty() {
-            crate::commands::ft::drain(self);
-        }
-        // Keys those lookups (or anything before) changed belong before this command: a WATCH
+        // Keys anything before changed belong before this command: a WATCH
         // must not see them as changes made after it.
         if top {
             self.process_touched();
-        }
-        if matches!(mode, Mode::Top | Mode::Script { .. } | Mode::Replay) {
-            crate::commands::ft::command_filter(self, args);
         }
         let resolved = Self::resolve_as(args, client.internal || mode == Mode::Replay);
         if top {
@@ -823,16 +738,22 @@ impl Engine {
             }
         };
 
-        if top && !cmd.has(commands::TXN_CONTROL) && cmd.has(commands::NO_MULTI) && let Some(m) = client.multi.as_mut() {
+        if top && cmd.has(commands::NO_MULTI) && let Some(m) = client.multi.as_mut() {
             m.error = true;
-            return Outcome::Reply(self.reject(full_name, Reply::error("ERR Command not allowed inside a transaction")));
+            return Outcome::Reply(self.reject(full_name, Reply::Error(format!("ERR Command '{full_name}' not allowed inside a transaction"))));
         }
 
         if client.user.is_placeholder() {
             client.user = self.acl.read().default_user();
         }
         if mode != Mode::Replay
-            && let Err(d) = client.user.check(cmd, args) {
+            && let Err(d) = {
+                let mut dbs = client.databases(self.cfg.databases);
+                if full_name == "exec" {
+                    dbs.current = client.db;
+                }
+                client.user.check(cmd, args, dbs)
+            } {
                 if top && let Some(m) = client.multi.as_mut() {
                     m.error = true;
                 }
@@ -855,6 +776,11 @@ impl Engine {
                 m.error = true;
                 return Outcome::Reply(self.reject(full_name, commands::OOM.into()));
             }
+            if full_name == "select"
+                && let Some(db) = crate::util::parse_i64(&args[1]).filter(|n| (0..self.cfg.databases as i64).contains(n))
+            {
+                m.db = db as usize;
+            }
             m.queued.push(args.to_vec());
             return Outcome::Reply(Reply::status("QUEUED"));
         }
@@ -870,7 +796,7 @@ impl Engine {
 
         if let Mode::Script { read_only } = mode {
             if cmd.has(commands::NOSCRIPT) && !self.debug.disable_deny_scripts {
-                return Outcome::Reply(self.reject(full_name, Reply::error("ERR This Redis command is not allowed from script")));
+                return Outcome::Reply(self.reject(full_name, Reply::error("ERR This Valkey command is not allowed from script")));
             }
             // May-replicate commands count as writes here, so read-only scripts can't publish.
             if read_only && (cmd.is_write() || cmd.has(commands::MAY_REPLICATE)) {
@@ -914,9 +840,7 @@ impl Engine {
 
         // ---- execute ----
         self.sig.notify = self.cfg.notify;
-        // Always: touched keys also update the keysizes histogram.
-        self.sig.track = true;
-        self.sig.observed = self.keys_observed();
+        self.sig.track = self.keys_observed();
         let db_at_start = client.db as u16;
         let effects_before = self.effects.len();
         let dirty_before = self.sig.dirty;
@@ -928,12 +852,6 @@ impl Engine {
             let mut cx = Cx::new(self, client, now, cmd, mode);
             cx.read_stats = crate::cx::read_lookups(cmd, args);
             let res = (cmd.handler)(&mut cx, args);
-            if !cx.eng.sig.ts_events.is_empty() {
-                crate::commands::ts::drain(&mut cx);
-            }
-            if !cx.eng.sig.search_events.is_empty() {
-                crate::commands::ft::drain(cx.eng);
-            }
             (res, cx.rewrite.take(), cx.block.take(), cx.no_propagate, cx.force_propagate)
         };
         let micros = (crate::util::now_us() - started).max(0) as u64;
@@ -1006,58 +924,30 @@ impl Engine {
                         if let Some(a) = b.args {
                             w.args = a;
                         }
-                        w.wake_at = b.wake_at;
                         w.micros += micros;
                     }
                     return Outcome::Blocked;
                 }
                 _ => {
-                    self.count_call(client, full_name, cmd, args, micros, now, mode);
+                    self.count_call(client, full_name, cmd, args, micros, &b.timeout_reply, now, mode);
                     return Outcome::Reply(b.timeout_reply);
                 }
             }
         }
         let micros = if mode == Mode::Unblock { micros + self.blocking.waiters.get(&client.id).map_or(0, |w| w.micros) } else { micros };
-        self.count_call(client, full_name, cmd, args, micros, now, mode);
-
-        let reply = match res {
-            Ok(r) => r,
-            Err(e) => {
-                let r: Reply = e.into();
-                self.count_error(&r);
-                r
-            }
-        };
+        let failed = res.is_err();
+        let reply = res.unwrap_or_else(Reply::from);
+        self.count_call(client, full_name, cmd, args, micros, &reply, now, mode);
+        if failed {
+            self.count_error(&reply);
+        }
         // `incrCommandStatsOnError`: errors since the last check (nested calls check their own).
         if self.stats.error_replies > self.prev_errors {
             self.cmdstats.get_mut(full_name).unwrap().failed += 1;
             self.stats.failed_calls += 1;
         }
         self.prev_errors = self.stats.error_replies;
-        if self.hotkeys.as_ref().is_some_and(|h| h.active) && matches!(mode, Mode::Top | Mode::Exec | Mode::Unblock) {
-            self.track_hotkeys(client, cmd, full_name, args, micros, &reply, mode);
-        }
         Outcome::Reply(reply)
-    }
-
-    /// Feed HOTKEYS: the command's CPU time and its request and reply bytes. Inside EXEC, Redis
-    /// charges each queued command EXEC's own 14 request bytes and the transaction's reply so far.
-    #[allow(clippy::too_many_arguments)]
-    fn track_hotkeys(&mut self, client: &Client, cmd: &Command, full: &str, args: &[Bytes], micros: u64, reply: &Reply, mode: Mode) {
-        let mut out = bytes::BytesMut::new();
-        reply.encode(client.resp, &mut out);
-        let bytes = if mode == Mode::Exec {
-            self.exec_out_bytes += out.len() as u64;
-            14 + self.exec_out_bytes
-        } else {
-            let mut req = bytes::BytesMut::new();
-            redis_proto::encode_command(args, &mut req);
-            (req.len() + out.len()) as u64
-        };
-        let keys: Vec<usize> = commands::keyspec::keys_with_flags(cmd, full, args).into_iter().map(|(i, _)| i).collect();
-        if let Some(h) = self.hotkeys.as_mut() {
-            h.track(args, &keys, micros, bytes);
-        }
     }
 
     /// Account for a command the server layer executed itself (AUTH, WAIT…): MONITOR, SLOWLOG
@@ -1081,8 +971,8 @@ impl Engine {
             self.count_error(reply);
         }
         self.stats.commands += 1;
-        if !cmd.has(commands::SKIP_SLOWLOG) {
-            self.slowlog_push(client, &shown, micros, now);
+        if !cmd.has(commands::SKIP_COMMANDLOG) {
+            self.log_command(client, &shown, [micros, redis_proto::command_len(args) as u64, reply.encoded_len(client.resp) as u64], now);
         }
     }
 
@@ -1146,9 +1036,9 @@ impl Engine {
         self.hub.monitor(&line);
     }
 
-    /// Command stats for one finished call: calls and time, latency histogram, slowlog.
+    /// Command stats for one finished call: calls and time, latency histogram, command logs.
     #[allow(clippy::too_many_arguments)]
-    fn count_call(&mut self, client: &Client, full: &'static str, cmd: &Command, args: &[Bytes], micros: u64, now: i64, mode: Mode) {
+    fn count_call(&mut self, client: &Client, full: &'static str, cmd: &Command, args: &[Bytes], micros: u64, reply: &Reply, now: i64, mode: Mode) {
         let tracking = self.cfg.latency_tracking;
         // The monitor's "command"/"fast-command" spike (an unblocked command's is its reply's,
         // "command-unblocking").
@@ -1165,21 +1055,17 @@ impl Engine {
             stat.latency.get_or_insert_with(Default::default).record(micros as i64 * 1000);
         }
         self.stats.commands += 1;
-        let slow = self.cfg.slowlog_log_slower_than;
-        if mode != Mode::Replay
-            && !cmd.has(commands::SKIP_SLOWLOG)
-            && slow >= 0
-            && micros >= slow as u64
-            && self.slowlog_push(client, &redacted(full, args), micros, now)
-        {
-            let st = &mut self.stats;
-            st.slowlog_count += 1;
-            st.slowlog_us_sum += micros;
-            st.slowlog_us_max = st.slowlog_us_max.max(micros);
-            let stat = self.cmdstats.get_mut(full).unwrap();
-            stat.slowlog_count += 1;
-            stat.slowlog_us_sum += micros;
-            stat.slowlog_us_max = stat.slowlog_us_max.max(micros);
+        if mode != Mode::Replay && !cmd.has(commands::SKIP_COMMANDLOG) {
+            // Every command comes through here: bounds first, the exact sizes for one that's logged.
+            let [slow, request, answer] = self.cfg.commandlog_threshold;
+            let reached = |threshold: i64, value: u64| threshold >= 0 && value >= threshold as u64;
+            if reached(slow, micros)
+                || (request >= 0 && reached(request, redis_proto::command_len(args) as u64))
+                || (answer >= 0 && reached(answer, reply.encoded_len_bound(client.resp) as u64))
+            {
+                let sizes = [micros, redis_proto::command_len(args) as u64, reply.encoded_len(client.resp) as u64];
+                self.log_command(client, &redacted(full, args), sizes, now);
+            }
         }
     }
 
@@ -1210,53 +1096,56 @@ impl Engine {
 
     /// A blocked command ends without running again (timeout, CLIENT UNBLOCK): account for it
     /// now (`updateStatsOnUnblock`).
-    fn count_unblocked(&mut self, w: &Waiter, failed: bool) {
+    fn count_unblocked(&mut self, w: &Waiter, rejected: bool) {
         let Ok((cmd, full)) = Self::resolve_as(&w.args, true) else { return };
-        self.count_call(&w.client, full, cmd, &w.args, w.micros, now_ms(), Mode::Unblock);
-        if failed {
-            self.cmdstats.get_mut(full).unwrap().failed += 1;
-            self.stats.failed_calls += 1;
+        self.count_call(&w.client, full, cmd, &w.args, w.micros, &w.timeout_reply, now_ms(), Mode::Unblock);
+        if rejected {
+            self.cmdstats.get_mut(full).unwrap().rejected += 1;
+            self.stats.rejected_calls += 1;
         }
         if let Some(e) = self.clients.by_id.get(&w.client.id) {
             e.stats.cmds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    /// Log the command if it ran for at least `slowlog-log-slower-than`. Returns whether it did.
-    fn slowlog_push(&mut self, client: &Client, args: &[Bytes], micros: u64, now: i64) -> bool {
-        let threshold = self.cfg.slowlog_log_slower_than;
-        if threshold < 0 || micros < threshold as u64 {
-            return false;
-        }
-        let mut kept: Vec<Bytes> = Vec::new();
-        let (max_args, max_len) = (self.cfg.slowlog_max_argc, self.cfg.slowlog_max_string_len);
-        for (i, a) in args.iter().enumerate() {
-            if i == max_args - 1 && args.len() > max_args {
-                kept.push(Bytes::from(format!("... ({} more arguments)", args.len() - max_args + 1)));
-                break;
+    /// `commandlogPushCurrentCommand`: log a command that ran for `values[0]` microseconds, on
+    /// `values[1]` bytes of request, answering `values[2]` bytes, in each log it reaches the
+    /// threshold of.
+    fn log_command(&mut self, client: &Client, args: &[Bytes], values: [u64; 3], now: i64) {
+        for (i, value) in values.into_iter().enumerate() {
+            let (threshold, max_len) = (self.cfg.commandlog_threshold[i], self.cfg.commandlog_max_len[i]);
+            if threshold < 0 || max_len == 0 {
+                continue;
             }
-            if a.len() > max_len {
-                let mut s = a[..max_len].to_vec();
-                s.extend_from_slice(format!("... ({} more bytes)", a.len() - max_len).as_bytes());
-                kept.push(Bytes::from(s));
-            } else {
-                kept.push(a.clone());
+            let log = &mut self.commandlog[i];
+            if value >= threshold as u64 {
+                let mut kept: Vec<Bytes> = Vec::with_capacity(args.len().min(COMMANDLOG_MAX_ARGC));
+                for (i, a) in args.iter().enumerate() {
+                    if i == COMMANDLOG_MAX_ARGC - 1 && args.len() > COMMANDLOG_MAX_ARGC {
+                        kept.push(Bytes::from(format!("... ({} more arguments)", args.len() - COMMANDLOG_MAX_ARGC + 1)));
+                        break;
+                    }
+                    if a.len() > COMMANDLOG_MAX_STRING {
+                        let mut s = a[..COMMANDLOG_MAX_STRING].to_vec();
+                        s.extend_from_slice(format!("... ({} more bytes)", a.len() - COMMANDLOG_MAX_STRING).as_bytes());
+                        kept.push(Bytes::from(s));
+                    } else {
+                        // A copy: an argument can share the buffer of a whole pipeline.
+                        kept.push(Bytes::copy_from_slice(a));
+                    }
+                }
+                log.entries.push_front(LogEntry {
+                    id: log.next_id,
+                    at: now / 1000,
+                    value,
+                    args: kept,
+                    addr: client.addr.clone(),
+                    name: client.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
+                });
+                log.next_id += 1;
             }
+            log.entries.truncate(max_len.min(usize::MAX as u64) as usize);
         }
-        self.slowlog.push_front(SlowEntry {
-            id: self.slowlog_next_id,
-            at: now / 1000,
-            micros,
-            args: kept,
-            addr: client.addr.clone(),
-            argc: args.len(),
-            name: client.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
-        });
-        self.slowlog_next_id += 1;
-        while self.slowlog.len() as u64 > self.cfg.slowlog_max_len {
-            self.slowlog.pop_back();
-        }
-        true
     }
 
     // ---- key lifecycle ----
@@ -1273,18 +1162,12 @@ impl Engine {
         }
     }
 
-    /// The clock keys are checked against (`keyIsExpired`): before every expiry while DEBUG
-    /// SET-ALLOW-ACCESS-EXPIRED is on.
-    pub(crate) fn expiry_clock(&self, now: i64) -> i64 {
-        if self.debug.allow_access_expired { i64::MIN } else { now }
-    }
-
     /// If `key` is logically expired, delete it (on a primary) and report true.
     pub(crate) fn expire_if_needed(&mut self, db: usize, key: &[u8], now: i64, mode: Mode) -> bool {
         let d = &self.dbs[db];
-        // Only keys with a TTL (all in `volatile`) and hashes with field TTLs (`subexpires`) can
+        // Only keys with a TTL (all in `volatile`) and hashes with field TTLs (`field_expires`) can
         // be due.
-        if self.debug.allow_access_expired || (d.keys.expires_is_empty() && d.subexpires.is_empty()) {
+        if d.keys.expires_is_empty() && d.field_expires.is_empty() {
             return false;
         }
         let Some(e) = d.keys.get(key) else { return false };
@@ -1294,13 +1177,14 @@ impl Engine {
             // active expiry is off (DEBUG SET-ACTIVE-EXPIRE 0) or paused, like the cron. True if
             // that deleted the whole hash.
             if let ValueRef::Hash(h) = e.value()
-                && h.subexpiry_due(now)
+                && h.has_expiring()
+                && h.min_expire() <= now
                 && mode != Mode::Replay
-                && !self.replica
+                && self.expires_keys()
                 && self.debug.active_expire
                 && !self.pause_active(now)
             {
-                return commands::hashes::expire_fields(self, db, key, now);
+                return commands::hashes::expire_fields(self, db, key, now).1;
             }
             return false;
         }
@@ -1308,8 +1192,9 @@ impl Engine {
             // The primary decides when keys expire; it will send the DEL.
             return false;
         }
-        // Replicas, and a primary during CLIENT PAUSE, hide the key without deleting it.
-        if self.replica || self.pause_active(now) {
+        // Replicas, a server importing data and a primary during CLIENT PAUSE hide the key
+        // without deleting it.
+        if !self.expires_keys() || self.pause_active(now) {
             return true;
         }
         self.delete_expired(db, key);
@@ -1341,10 +1226,7 @@ impl Engine {
         // one change for WATCH.
         let mut seen: HashSet<(u16, Str)> = HashSet::new();
         let mut touched = std::mem::take(&mut self.sig.touched);
-        for (db, key, sized) in touched.drain(..) {
-            if !sized {
-                self.dbs[db as usize].resize(&key);
-            }
+        for (db, key) in touched.drain(..) {
             let k = (db, key);
             if let Some(ids) = self.watches.keys.get(&k).filter(|_| seen.insert(k.clone())) {
                 // A key already expired when watched and now deleted is logically unchanged,
@@ -1378,12 +1260,9 @@ impl Engine {
         if self.sig.events.is_empty() {
             return;
         }
-        if self.sig.events.iter().any(|e| e.0 == notify::SEARCH_PROBE) {
-            crate::commands::ft::resolve_probes(self);
-        }
         let events = std::mem::take(&mut self.sig.events);
         let flags = self.cfg.notify;
-        for (_, event, db, key, subkeys) in events {
+        for (event, db, key) in events {
             if flags & notify::KEYSPACE != 0 {
                 let mut ch = format!("__keyspace@{db}__:").into_bytes();
                 ch.extend_from_slice(&key);
@@ -1392,52 +1271,6 @@ impl Engine {
             if flags & notify::KEYEVENT != 0 {
                 let ch = format!("__keyevent@{db}__:{event}");
                 self.hub.publish(ch.as_bytes(), &key);
-            }
-            if subkeys.is_empty() {
-                continue;
-            }
-            // `<len>:<subkey>[,<len>:<subkey>…]`
-            let list = || {
-                let mut p = Vec::new();
-                for (i, f) in subkeys.iter().enumerate() {
-                    if i > 0 {
-                        p.push(b',');
-                    }
-                    p.extend_from_slice(format!("{}:", f.len()).as_bytes());
-                    p.extend_from_slice(f);
-                }
-                p
-            };
-            // A '|' in the event name would make the separator ambiguous.
-            let plain = !event.contains('|');
-            if flags & notify::SUBKEYSPACE != 0 && plain {
-                let mut ch = format!("__subkeyspace@{db}__:").into_bytes();
-                ch.extend_from_slice(&key);
-                let mut p = format!("{event}|").into_bytes();
-                p.extend(list());
-                self.hub.publish(&ch, &p);
-            }
-            if flags & notify::SUBKEYEVENT != 0 {
-                let ch = format!("__subkeyevent@{db}__:{event}");
-                let mut p = format!("{}:", key.len()).into_bytes();
-                p.extend_from_slice(&key);
-                p.push(b'|');
-                p.extend(list());
-                self.hub.publish(ch.as_bytes(), &p);
-            }
-            if flags & notify::SUBKEYSPACEITEM != 0 && !key.contains(&b'\n') {
-                for f in &subkeys {
-                    let mut ch = format!("__subkeyspaceitem@{db}__:").into_bytes();
-                    ch.extend_from_slice(&key);
-                    ch.push(b'\n');
-                    ch.extend_from_slice(f);
-                    self.hub.publish(&ch, event.as_bytes());
-                }
-            }
-            if flags & notify::SUBKEYSPACEEVENT != 0 && plain {
-                let mut ch = format!("__subkeyspaceevent@{db}__:{event}|").into_bytes();
-                ch.extend_from_slice(&key);
-                self.hub.publish(&ch, &list());
             }
         }
     }
@@ -1460,7 +1293,6 @@ impl Engine {
     // ---- WATCH ----
 
     pub(crate) fn watch(&mut self, client: &Client, key: &[u8], now: i64) {
-        let now = self.expiry_clock(now);
         let db = client.db as u16;
         let list = self.watches.by_client.entry(client.id).or_default();
         if list.iter().any(|(d, k, ..)| *d == db && k.as_slice() == key) {
@@ -1492,7 +1324,6 @@ impl Engine {
         if self.watches.dirty.contains(&client_id) {
             return true;
         }
-        let now = self.expiry_clock(now);
         self.watches.by_client.get(&client_id).is_some_and(|list| {
             list.iter().any(|(db, key, missing, _)| {
                 !missing && self.dbs[*db as usize].keys.get(key).is_some_and(|e| e.expired(now))
@@ -1519,9 +1350,7 @@ impl Engine {
             timeout_reply: b.timeout_reply,
             deadline: b.deadline,
             unblock_on_nokey: b.unblock_on_nokey,
-            wake_at: b.wake_at,
             micros,
-            rerun_on_timeout: b.rerun_on_timeout,
         };
         self.blocking.waiters.insert(client.id, w);
     }
@@ -1544,64 +1373,24 @@ impl Engine {
         self.blocking.waiters.len()
     }
 
-    /// When a blocked client times out or must be re-run (absolute Unix ms, 0 = never).
+    /// When a blocked client times out (absolute Unix ms, 0 = never).
     pub fn block_deadline(&self, client_id: u64) -> Option<i64> {
-        self.blocking.waiters.get(&client_id).map(|w| match (w.deadline, w.wake_at) {
-            (d, 0) => d,
-            (0, wk) => wk,
-            (d, wk) => d.min(wk),
-        })
+        self.blocking.waiters.get(&client_id).map(|w| w.deadline)
     }
 
     pub fn is_blocked(&self, client_id: u64) -> bool {
         self.blocking.waiters.contains_key(&client_id)
     }
 
-    /// The client's block timed out: returns the reply to send, if it was still blocked. A
-    /// client with a wake-up time before its deadline is re-run instead (and may stay blocked:
-    /// `None`, with [`Engine::block_deadline`] giving the next time).
+    /// The client's block timed out: returns the reply to send, if it was still blocked.
     pub fn block_timeout(&mut self, client_id: u64) -> Option<Reply> {
-        let w = self.blocking.waiters.get(&client_id)?;
-        let now = now_ms();
-        if w.wake_at != 0 && (w.deadline == 0 || now < w.deadline) {
-            let mut client = w.client.clone();
-            let args = w.args.clone();
-            match self.dispatch(&mut client, &args, now, Mode::Unblock) {
-                Outcome::Blocked => return None,
-                Outcome::Reply(r) => {
-                    self.unregister_waiter(client_id);
-                    self.serve_blocked(now);
-                    return Some(r);
-                }
-            }
-        }
-        if w.rerun_on_timeout {
-            return self.rerun_timed_out(client_id, now);
-        }
         let w = self.unregister_waiter(client_id)?;
         self.count_unblocked(&w, false);
-        self.serve_blocked(now);
+        self.serve_blocked(now_ms());
         Some(w.timeout_reply)
     }
 
-    /// A module's timeout callback: the command runs once more to answer with what it has.
-    fn rerun_timed_out(&mut self, client_id: u64, now: i64) -> Option<Reply> {
-        let w = self.blocking.waiters.get(&client_id)?;
-        let mut client = w.client.clone();
-        let args = w.args.clone();
-        self.blocking.timing_out = true;
-        let out = self.dispatch(&mut client, &args, now, Mode::Unblock);
-        self.blocking.timing_out = false;
-        self.unregister_waiter(client_id);
-        self.serve_blocked(now);
-        match out {
-            Outcome::Reply(r) => Some(r),
-            Outcome::Blocked => Some(Reply::NilArray),
-        }
-    }
-
-    /// `CLIENT UNBLOCK id [TIMEOUT|ERROR]`.
-    /// Redis' disconnectAllBlockedClients, when the instance becomes a replica: every blocked
+    /// `disconnectAllBlockedClients`, when the instance becomes a replica: every blocked
     /// command ends with an error and its connection closes after the reply.
     pub fn unblock_all_for_role_change(&mut self) {
         let ids: Vec<u64> = self.blocking.waiters.keys().copied().collect();
@@ -1619,10 +1408,8 @@ impl Engine {
         }
     }
 
+    /// `CLIENT UNBLOCK id [TIMEOUT|ERROR]`.
     pub fn unblock(&mut self, client_id: u64, error: bool) -> Option<Reply> {
-        if !error && self.blocking.waiters.get(&client_id).is_some_and(|w| w.rerun_on_timeout) {
-            return self.rerun_timed_out(client_id, now_ms());
-        }
         let w = self.unregister_waiter(client_id)?;
         self.count_unblocked(&w, error);
         if !error {
@@ -1692,9 +1479,6 @@ impl Engine {
     }
 
     pub(crate) fn touch_entry(cfg: &Config, rng: &mut Rng, e: &mut (impl crate::keyspace::FieldsMut + ?Sized), now: i64) {
-        if cfg.maxmemory_policy.is_lrm() {
-            return;
-        }
         if cfg.maxmemory_policy.is_lfu() {
             let counter = lfu_decr(cfg, e.lru(), now);
             let counter = lfu_incr(cfg, rng, counter);
@@ -1747,7 +1531,7 @@ impl Engine {
         if max == 0 || self.used_memory() <= max {
             return true;
         }
-        if self.cfg.maxmemory_policy == Policy::NoEviction || self.pause_active(now) {
+        if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {
             return false;
         }
         let start = Instant::now();
@@ -1828,15 +1612,12 @@ impl Engine {
 
     /// One active-expiry pass (call ~`hz` times a second). Returns keys expired.
     pub fn active_expire(&mut self, budget_us: u64) -> usize {
-        if self.replica || !self.debug.active_expire {
+        if !self.expires_keys() || !self.debug.active_expire {
             return 0;
         }
         let now = now_ms();
         if self.exec_depth == 0 {
             self.exec_time = now;
-        }
-        if let Some(h) = self.hotkeys.as_mut() {
-            h.expire(now);
         }
         if self.pause_active(now) {
             return 0;
@@ -1845,8 +1626,7 @@ impl Engine {
         let per_loop = 20 + 5 * (self.cfg.active_expire_effort as usize - 1).min(9);
         let mut total = 0;
         self.sig.notify = self.cfg.notify;
-        self.sig.track = true;
-        self.sig.observed = self.keys_observed();
+        self.sig.track = self.keys_observed();
         for db in 0..self.dbs.len() {
             loop {
                 if self.dbs[db].keys.expires_is_empty() {
@@ -1883,7 +1663,6 @@ impl Engine {
                 for k in expired {
                     self.delete_expired(db, &k);
                 }
-                self.stats.expired_keys_active += n as u64;
                 total += n;
                 if start.elapsed().as_micros() as u64 > budget_us {
                     self.stats.expired_time_cap_reached += 1;
@@ -1894,9 +1673,8 @@ impl Engine {
                     break;
                 }
             }
-            // Hash fields with a TTL (Redis' activeSubexpiresCycle).
+            // Hash fields with a TTL.
             let fields = commands::hashes::active_expire_fields(self, db, now, start, budget_us);
-            self.stats.expired_subkeys_active += fields as u64;
             total += fields;
         }
         let us = start.elapsed().as_micros() as u64;
@@ -1912,15 +1690,10 @@ impl Engine {
 
     /// Incremental rehashing of the main tables (call from the cron).
     /// Timed work the cron has besides what clients and keys need: a background save or
-    /// rewrite in progress, search indexes (their GC and expiry), a HOTKEYS session, MIGRATE's
-    /// cached sockets (closed after 10 idle seconds). While there
-    /// is, the cron keeps ticking with nobody connected.
+    /// rewrite in progress, MIGRATE's cached sockets (closed after 10 idle seconds). While there is, the cron keeps ticking with nobody connected.
     pub fn cron_busy(&self) -> bool {
         self.persist.child.is_some()
             || self.persist.aof_rewrite_scheduled
-            || self.persist.backup.in_progress()
-            || !self.search.indexes.is_empty()
-            || self.hotkeys.as_ref().is_some_and(|h| h.active)
             || !self.migrate_sockets.is_empty()
             || self.debug.pause_cron
     }
@@ -1933,7 +1706,7 @@ impl Engine {
             || self.cfg.timeout > 0
             || self.clients.pause.is_some()
             || self.clients.failover_pause
-            || self.dbs.iter().any(|d| !d.keys.expires_is_empty() || !d.subexpires.is_empty() || d.keys.is_rehashing() || d.keys.expires_is_rehashing())
+            || self.dbs.iter().any(|d| !d.keys.expires_is_empty() || !d.field_expires.is_empty() || d.keys.is_rehashing() || d.keys.expires_is_rehashing())
     }
 
     pub fn rehash(&mut self, steps: usize) {
@@ -1943,29 +1716,7 @@ impl Engine {
         }
     }
 
-    /// A key was loaded (RDB, full resync): RedisTimeSeries' `loaded` event indexes a series
-    /// (`IndexMetricFromName`, a counted lookup once it listens).
-    pub fn ts_loaded(&mut self, db: usize, key: &[u8]) {
-        let Some(e) = self.dbs[db].keys.get(key) else { return };
-        let labels = match e.value() {
-            crate::value::ValueRef::Ts(s) => {
-                self.sig.ts_hook = true;
-                Some(s.labels.clone())
-            }
-            _ => None,
-        };
-        if !self.sig.ts_hook {
-            return;
-        }
-        self.stats.keyspace_hits += 1;
-        if let Some(labels) = labels {
-            self.ts.index.remove(key);
-            self.ts.index.add(key, &labels);
-        }
-    }
-
     pub fn flush_all(&mut self) {
-        self.ts.index.clear();
         self.touch_all_watched(None);
         self.clients.flushed();
         for d in &mut self.dbs {

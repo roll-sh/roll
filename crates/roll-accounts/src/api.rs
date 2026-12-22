@@ -50,6 +50,10 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/policy", get(account_policy).put(set_account_policy))
         .route("/v1/accounts/network-policy", get(network_policy).put(set_network_policy))
         .route("/v1/accounts/domain-policy", get(domain_policy).put(set_domain_policy))
+        .route("/v1/accounts/beta", get(list_beta))
+        .route("/v1/accounts/beta/{id}", delete(forget_beta))
+        .route("/v1/accounts/beta/{id}/approve", post(approve_beta))
+        .route("/v1/accounts/beta/{id}/decline", post(decline_beta))
         .route("/v1/accounts/reset-requests/{id}/approve", post(approve_reset))
         .route("/v1/accounts/reset-requests/{id}/deny", post(deny_reset))
         .route("/v1/accounts/me", get(me).patch(update_me).delete(delete_me))
@@ -252,7 +256,8 @@ fn signed_in_response(a: &Accounts, user: &str, issued: Issued) -> Result<Respon
 async fn info(State(a): S, me: Me, op: Op) -> Json<Value> {
     let sso = blocking(&a, |a| a.sso_connections()).await.is_ok_and(|c| !c.is_empty());
     let passkey = a.webauthn_site().is_ok();
-    let mut out = json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey } });
+    let beta = blocking(&a, |a| a.domain_policy()).await.is_ok_and(|p| p.beta);
+    let mut out = json!({ "providers": { "email": a.mail_on(), "github": a.config.github.is_some(), "google": a.config.google.is_some(), "sso": sso, "passkey": passkey }, "beta": beta });
     // The reseal under the current deployment key (docs/accounts.md, "Key rotation"): whether the
     // previous key can go is an admin's question, so only an admin sees it.
     if admin(&a, &me, &op).is_ok() {
@@ -300,13 +305,13 @@ struct EmailStart {
     return_to: Option<String>,
 }
 
-async fn email_start(State(a): S, b: Bytes) -> Result<Response> {
+async fn email_start(State(a): S, ip: Ip, b: Bytes) -> Result<Response> {
     if !a.mail_on() {
         return Err(Error::Unavailable("email sign-in isn't configured on this server".into(), "email_off"));
     }
     let EmailStart { email, invite, return_to } = body(&b)?;
     let email = crate::normalize_email(&email)?;
-    // An address outside the allowed domains is told roll is invite-only, by its domain alone.
+    // An address outside the allowed domains is told it can't sign in, by its domain alone.
     let e2 = email.clone();
     blocking(&a, move |a| a.domain_ok(&e2)).await?;
     // A domain whose SSO connection enforces it signs in only there (its domain alone decides:
@@ -322,8 +327,9 @@ async fn email_start(State(a): S, b: Bytes) -> Result<Response> {
     // request (lookups, the throttle, argon2, the write, the mail): the answer's timing can't
     // say which it was.
     let (a2, id, b2) = (a.clone(), challenge.clone(), browser.clone());
+    let ip = ip.map(|Extension(roll_auth::ClientIp(ip))| ip);
     tokio::spawn(async move {
-        match blocking(&a2, move |a| a.email_start(&id, &email, invite.as_deref(), Some(&b2), return_to.as_deref())).await {
+        match blocking(&a2, move |a| a.email_start_from(&id, &email, invite.as_deref(), Some(&b2), return_to.as_deref(), ip)).await {
             Ok(Some(mail)) => a2.send_later(mail, "sign-in link and code"),
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "accounts: starting an email sign-in failed"),
@@ -907,8 +913,36 @@ async fn set_domain_policy(State(a): S, me: Me, op: Op, b: Bytes) -> Result<Resp
     let from = me.map(|Extension(u)| u.user);
     let p = blocking(&a, move |a| a.set_domain_policy(p, from.as_deref())).await?;
     let who = if p.domains.is_empty() { "any address".to_string() } else { p.domains.iter().map(|d| format!("@{d}")).collect::<Vec<_>>().join(", ") };
-    alert(&a, by, format!("who can sign in changed: {who}; {}", if p.open { "anyone there can join" } else { "only people an admin added" })).await;
+    alert(&a, by, format!("who can sign in changed: {who}; {}", match (p.open, p.beta) {
+        (true, false) => "anyone there can join",
+        (true, true) => "anyone there can join, and anyone else can ask to (the beta)",
+        (false, true) => "anyone can ask to join (the beta), and an admin lets them in",
+        (false, false) => "only people an admin added",
+    })).await;
     Ok(Json(p).into_response())
+}
+
+/// The beta (docs/accounts.md, "The beta"): who asked to join, and letting them in. As with an
+/// invite that makes no admin, no sudo mode.
+async fn list_beta(State(a): S, me: Me, op: Op) -> Result<Response> {
+    admin(&a, &me, &op)?;
+    Ok(Json(blocking(&a, |a| a.beta_requests()).await?).into_response())
+}
+
+async fn approve_beta(State(a): S, me: Me, op: Op, Path(id): Path<String>) -> Result<Response> {
+    let by = admin(&a, &me, &op)?;
+    Ok(Json(blocking(&a, move |a| a.decide_beta(&id, true, &by)).await?).into_response())
+}
+
+async fn decline_beta(State(a): S, me: Me, op: Op, Path(id): Path<String>) -> Result<Response> {
+    let by = admin(&a, &me, &op)?;
+    Ok(Json(blocking(&a, move |a| a.decide_beta(&id, false, &by)).await?).into_response())
+}
+
+async fn forget_beta(State(a): S, me: Me, op: Op, Path(id): Path<String>) -> Result<StatusCode> {
+    admin(&a, &me, &op)?;
+    blocking(&a, move |a| a.forget_beta(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_resets(State(a): S, me: Me, op: Op) -> Result<Response> {
@@ -1299,11 +1333,11 @@ async fn create_invite(State(a): S, me: Me, op: Op, b: Bytes) -> Result<Response
 fn invite_sent(a: &Arc<Accounts>, invite: crate::Invite, token: String, url: String, status: StatusCode) -> Result<Response> {
     if a.mail_on() {
         let foot = format!(
-            "The link works once, within 7 days, for {}. Or go to {}/signin and sign in with that address, by a link we mail you or a provider that knows it: you're on the list either way.",
+            "The link works once, within 7 days, for {}. Or go to {}/signin and sign in with that address, by a link we mail you or a provider that knows it: you're invited either way.",
             invite.email, a.config.web_url
         );
         let text = format!("You're invited to roll.\n\nSign in here: {url}\n\n{foot}\n");
-        let html = crate::mail::page(&crate::mail::Page { web: &a.config.web_url, heading: "You're invited to roll", lead: "Databases, storage, agents: your projects in one place.", button: ("Accept and sign in", &url), code: None, foot: &foot });
+        let html = crate::mail::page(&crate::mail::Page { web: &a.config.web_url, heading: "You're invited to roll", lead: "The cloud your agents ship to.", button: Some(("Accept and sign in", &url)), code: None, foot: &foot });
         a.send_later(crate::Mail { to: invite.email.clone(), subject: "You're invited to roll".into(), text, html: Some(html) }, "invite");
     }
     let mut v = serde_json::to_value(&invite).map_err(|e| Error::Internal(e.to_string()))?;
