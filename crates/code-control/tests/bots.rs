@@ -1858,8 +1858,15 @@ async fn a_bot_never_adopts_a_sandbox_it_didnt_make() {
     };
     let mine = list["sandboxes"].as_array().unwrap().iter().find(|s| s["id"] != theirs.as_str()).unwrap().clone();
     assert!(mine["name"].as_str().unwrap().starts_with("bot-rev-"), "{list}");
-    let (_, b) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
-    assert_eq!(b["home"]["id"].as_str(), mine["machine"].as_str(), "{b}");
+    // The sandbox is there a moment before the bot's home names it.
+    loop {
+        let (_, b) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
+        if b["home"]["id"].as_str() == mine["machine"].as_str() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the bot never moved to its own sandbox: {b}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let chat = w
         .chat_with_until("ana", "rev", "the chat says it moved", |v| {
             v["turns"].as_array().into_iter().flatten().flat_map(|t| t["actions"].as_array().into_iter().flatten()).any(|a| a["kind"] == "home.moved")
@@ -6668,6 +6675,65 @@ async fn crossing_into_another_space_is_the_persons_yes() {
     assert_eq!(chat_space().await, Value::Null, "answered after a fresh start: no place");
 }
 
+/// §4.4, §4.5: a person's own bot makes a bot in an org they manage: their card, saying who sees
+/// the bot and what it's told, and it's made as them on their yes, with the bot woken by it. What a
+/// yes couldn't make work is refused before any card: a taken handle, an org they don't manage or
+/// aren't in, an org that takes no members' bots. It sees and changes nothing else of the org's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_own_bot_makes_a_bot_in_their_org_on_their_yes() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    w.a.code.create_org_owner("globex", "Globex", false).unwrap();
+    let ana = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "make a work bot in acme", "key": "h1" }))).await;
+    let (_, token) = turn_of(&ana, "helper", 1).await;
+    let work = json!({ "owner": "acme", "handle": "workbot", "display_name": "Workbot", "instructions": "Only acme's work." });
+    // Ana is only a member of acme: no card she couldn't make work.
+    let (failed, e) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
+    assert!(failed && e.as_str().unwrap().contains("@ana doesn't manage acme's bots"), "{e}");
+    w.admin("ana", true);
+    // Outside and private reads both marked on its token (its chat holds them): the card still
+    // goes, since nothing it makes is public.
+    let marked = "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what, private_at, private_what) SELECT hash, ?1, 'an issue', ?1, 'read_file' FROM owner_tokens WHERE turn_id IS NOT NULL";
+    assert_eq!(w.a.code.db.sql().execute(marked, code_sql::params![code_sql::now_ms()]).unwrap(), 1);
+    // §7.9: a note from such a conversation goes to its card too, which says what it holds; it's
+    // pending until Ana keeps those exact words. A preference, which her bots follow, doesn't.
+    let note = json!({ "owner": "ana", "bot": "helper", "kind": "note", "text": "Works at Acme; acme is for company work." });
+    let (failed, asked) = turn_tool(&w.a, &token, "save_to_profile", note).await;
+    let body = asked["approval"]["body"].as_str().unwrap_or_else(|| panic!("{asked}"));
+    assert!(!failed && asked["entry"]["pending"] == true && body.contains("holds words from outside (an issue)") && body.contains("> Works at Acme"), "{asked}");
+    let (failed, e) = turn_tool(&w.a, &token, "save_to_profile", json!({ "owner": "ana", "bot": "helper", "kind": "preference", "text": "prefers yarn" })).await;
+    assert!(failed && e.as_str().unwrap().contains("until they press Start fresh"), "{e}");
+    let (failed, card) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
+    let a = &card["approval"];
+    let options: Vec<&str> = a["options"].as_array().unwrap_or_else(|| panic!("{card}")).iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert!(!failed && options == ["space:acme", "decline"] && a["place"]["what"] == "the bot @workbot" && a["place"]["visibility"] == "members", "{card}");
+    assert!(a["body"].as_str().unwrap().contains("Only acme's work."), "what it's told is on the card: {card}");
+    let bot = |h: &'static str| w.a.req("GET", format!("/v1/code/agents/acme/bots/{h}").leak(), None, A);
+    assert_eq!(bot("workbot").await.0, StatusCode::NOT_FOUND, "nothing until Ana says so");
+    let (s, v) = w.answer("ana", "ana", &a["id"], "space:acme").await;
+    assert_eq!((s, v["answer"]["place"]["made"]["bot"].as_str()), (StatusCode::OK, Some("acme/workbot")), "{v}");
+    let (s, made) = bot("workbot").await;
+    assert_eq!((s, made["owner"].as_str(), made["personal"].as_bool(), made["visibility"].as_str()), (StatusCode::OK, Some("acme"), Some(false), Some("members")), "{made}");
+    // Taken now, another org, and an org that takes no members' bots: refused, no card.
+    let (failed, e) = turn_tool(&w.a, &token, "make_bot", work.clone()).await;
+    assert!(failed && e.as_str().unwrap().contains("already has a bot named workbot"), "{e}");
+    let (failed, e) = turn_tool(&w.a, &token, "make_bot", json!({ "owner": "globex", "handle": "spy" })).await;
+    assert!(failed && e.as_str().unwrap().contains("never in another org"), "{e}");
+    // acme's bots stay acme's: it's told what it can do instead, never "not found"; an org Ana
+    // isn't in still says nothing.
+    let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/workbot/pause", Some(json!({})), Some(token.as_str())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_its_owner")), "{e}");
+    assert_eq!(w.a.req("GET", "/v1/code/agents/globex/bots", None, Some(token.as_str())).await.0, StatusCode::NOT_FOUND);
+    w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "personal_bots": false })), A).await;
+    let (failed, e) = turn_tool(&w.a, &token, "make_bot", json!({ "owner": "acme", "handle": "later" })).await;
+    assert!(failed && e.as_str().unwrap().contains("doesn't let members' own bots"), "{e}");
+    ana.finish("thr_bot1", 1, "completed");
+    let (prompt, _) = turn_of(&ana, "helper", 2).await;
+    assert!(prompt.contains("roll made the bot @acme/workbot as them"), "woken with it: {prompt}");
+}
+
 /// §4.5, §5.14 "Parked steps": a turn that ends with a placement card open parks on it (no second
 /// card asking again), and the person's yes, once roll made the thing as them, wakes the bot with
 /// what was made, to finish what depended on it.
@@ -7024,13 +7090,15 @@ async fn a_turn_that_read_outside_text_asks_before_anything_of_its_persons() {
     // no mark on its token.
     let set_row = |u: i64| w.a.code.db.sql().execute("UPDATE bot_turns SET untrusted = ? WHERE id = ?", code_sql::params![u, turn]).unwrap();
     set_row(1);
-    let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/profile", Some(json!({ "kind": "note", "text": "x" })), Some(token.as_str())).await;
+    let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/profile", Some(json!({ "kind": "preference", "text": "x" })), Some(token.as_str())).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("untrusted_turn")), "{e}");
     set_row(0);
     let (failed, read) = turn_tool(&w.a, &token, "get_work", json!({ "work": format!("acme/web#{}", issue.number) })).await;
     assert!(!failed, "{read}");
     let (failed, e) = turn_tool(&w.a, &token, "save_to_profile", json!({ "owner": "acme", "bot": "rev", "kind": "preference", "text": "prefers yarn" })).await;
     assert!(failed && e.as_str().unwrap().contains("changes what a person's bots follow"), "held by the flow guard: {e}");
+    // It lasts as long as the conversation (its next turn starts marked again), so no time is given.
+    assert!(e.as_str().unwrap().contains("until they press Start fresh") && !e.as_str().unwrap().contains("an hour after"), "{e}");
     let (s, e) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/profile", Some(json!({ "kind": "preference", "text": "prefers yarn" })), Some(token.as_str())).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("untrusted_turn")), "{e}");
     assert_eq!(w.as_person("ana", "GET", "/v1/code/me/profile", None).await.1["preferences"], json!([]));

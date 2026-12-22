@@ -66,14 +66,29 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
 // ── who ──
 
 /// The owner, for one of its members (§8: in the org, the person, or one of its bots). Anyone
-/// else gets a 404, so a private bot list says nothing about who may read it.
+/// else gets a 404, so a private bot list says nothing about who may read it. A bot of another
+/// owner whose person is one of these is told what it can do instead (403 `not_its_owner`): its
+/// person sees them anyway, and a 404 reads as an org that isn't there.
 pub(crate) fn member_owner(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = code.owner_or_404(owner)?;
-    match caller {
-        _ if Code::bot_member(caller, &o.id) => Ok(o),
-        Caller::Anonymous => Err(Error::Unauthorized),
-        _ => Err(Error::NotFound(format!("bots of {owner}"))),
+    if Code::bot_member(caller, &o.id) {
+        return Ok(o);
     }
+    if matches!(caller, Caller::Anonymous) {
+        return Err(Error::Unauthorized);
+    }
+    if let Some(me) = caller.bot()
+        && let Some(p) = me.principal.as_deref().filter(|p| *p != super::OPERATOR)
+        && code.person_caller(p)?.is_some_and(|c| Code::bot_member(&c, &o.id))
+    {
+        let (who, name, person) = (&me.bot.handle, &o.name, code.owner_name_of(p));
+        return Err(Error::Coded(
+            403,
+            "not_its_owner",
+            format!("@{who} isn't one of {name}'s bots, so it doesn't see or change them. It can make one there (@{person} says yes on a card first); anything else is @{person}'s to do, or one of {name}'s own bots'."),
+        ));
+    }
+    Err(Error::NotFound(format!("bots of {owner}")))
 }
 
 /// The owner, for its admins: members who don't manage it get a 403.
@@ -1163,13 +1178,69 @@ pub(crate) fn name_from_handle(handle: &str) -> String {
 }
 
 async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    if let Some(me) = caller.bot() {
+        let o = code.owner_or_404(&owner)?;
+        if o.id != me.bot.owner_id {
+            return ask_to_make(&code, &caller, me, &o, b);
+        }
+    }
     let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Create)?;
     if let Some(a) = &acting {
         super::manage::check_create_input(a, &b)?;
     }
-    let b = fill_defaults(&code, &o, b)?;
+    let bot = make(&code, &caller, &o, acting.as_ref(), b, false)?.ok_or_else(|| Error::Internal(anyhow::anyhow!("a made bot is gone")))?;
+    Ok((StatusCode::CREATED, Json(bot_json(&code, &bot)?)))
+}
+
+/// A bot's turn makes a bot in another owner than its own (§4.5): always its person's card, made
+/// as them on their yes ([`make_approved`]). Everything a yes couldn't make work is refused first:
+/// an owner it never makes things in, a person who doesn't manage it or isn't waiting, a taken or
+/// bad handle, choices that are a person's. Only its owner's people see it unless it asks for
+/// `public`, and a narrowed bot passes on only its own repos there.
+fn ask_to_make(code: &Code, caller: &Caller, me: &super::BotCaller, o: &Owner, mut b: Value) -> Result<(StatusCode, Json<Value>)> {
+    let turn = me.turn.as_deref().ok_or_else(|| Error::Coded(403, "not_a_turn", format!("@{} makes bots only from one of its turns, for the person waiting on it.", me.bot.handle)))?;
+    let place = super::place::of_turn(code, &me.bot, turn)?;
+    super::place::may_place(code, &me.bot, &place.person, &o.id)?;
+    let acting = super::manage::acting(code, &me.bot, Some(turn), o)?;
+    super::manage::check_create_input(&acting, &b)?;
+    if !b.is_object() {
+        return Err(bad("a bot is an object"));
+    }
+    if b.get("visibility").is_none_or(Value::is_null) {
+        b["visibility"] = json!("members");
+    }
+    if !me.bot.full_access && b.get("access").is_none_or(Value::is_null) {
+        let there = me.access.repos(code)?.into_iter().filter(|r| r.owner == o.id);
+        b["access"] = there.map(|r| json!({ "repo": r.name, "level": level_name(r.permission) })).collect();
+    }
+    make(code, caller, o, None, b.clone(), true)?;
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
-    check_handle(&code, &o, &handle)?;
+    let told = b["instructions"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| {
+        let shown: String = t.chars().take(CARD_INSTRUCTIONS).collect();
+        let more = t.chars().count() - shown.chars().count();
+        format!(" Its instructions: “{shown}”{}", if more > 0 { format!(" … and {more} more characters, on its settings once it's made.") } else { String::new() })
+    });
+    let what = format!("the bot @{handle}");
+    super::place::card(code, me, &place, Some(&o.id), &what, json!({ "make": "bot", "what": what, "about": told, "input": b }))
+}
+
+/// How much of a new bot's instructions its card quotes.
+const CARD_INSTRUCTIONS: usize = 400;
+
+/// The bot of a card [`ask_to_make`] raised, made as the person who said yes, within their rights
+/// now: `owner/handle`.
+pub(crate) fn make_approved(code: &Code, caller: &Caller, o: &Owner, b: Value) -> Result<String> {
+    let o = admin_owner(code, caller, &o.name)?;
+    let bot = make(code, caller, &o, None, b, false)?.ok_or_else(|| Error::Internal(anyhow::anyhow!("a made bot is gone")))?;
+    Ok(format!("{}/{}", o.name, bot.handle))
+}
+
+/// Make a bot of `o` from a `BotCreate`, every unsaid choice defaulted; with `check_only`, only
+/// whether it could be made now (`None`).
+fn make(code: &Code, caller: &Caller, o: &Owner, acting: Option<&super::manage::Acting>, b: Value, check_only: bool) -> Result<Option<BotRow>> {
+    let b = fill_defaults(code, o, b)?;
+    let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
+    check_handle(code, o, &handle)?;
     let display_name = one_line(b.get("display_name"), "display_name", 64)?.filter(|d| !d.is_empty()).unwrap_or_else(|| name_from_handle(&handle));
     let role = one_line(b.get("role"), "role", 120)?.unwrap_or_default();
     let visibility = one_of(b.get("visibility"), "visibility", &["public", "members"])?.unwrap_or_else(|| "public".into());
@@ -1181,27 +1252,35 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     let endpoint_id = nullable(b.get("endpoint_id"), "endpoint_id")?.flatten();
     let teammates = one_of(b.get("teammates"), "teammates", TEAMMATES)?.unwrap_or_else(|| "ask_owner".into());
     let github_signin = flag(b.get("github_signin"), "github_signin")?.unwrap_or(true);
-    let (home, providers) = home_input(&code, &o, b.get("home").unwrap_or(&Value::Null))?;
+    let (home, providers) = home_input(code, o, b.get("home").unwrap_or(&Value::Null))?;
     check_model(providers.as_deref(), &provider, model.as_deref())?;
     let instructions = instructions_input(b.get("instructions"))?;
     let avatar = avatar_input(b.get("avatar"))?.unwrap_or_else(|| json!({ "kind": "generated" }).to_string());
-    let access = AccessInput::for_creation(&code, &caller, &o, &b["access"])?;
+    let access = AccessInput::for_creation(code, caller, o, &b["access"])?;
     let budget = budget_input("{}", b.get("budget"))?;
     let owner_user = (o.kind == OwnerKind::User).then(|| o.id.clone());
-    let actor = code.bot_actor(&caller);
+    let actor = code.bot_actor(caller);
     let id = new_id("bot");
-    code.db.sql().write(|c| {
+    let free = |c: &code_sql::Conn<'_>| -> Result<()> {
         let taken: Option<String> = c.query_row("SELECT id FROM bots WHERE owner_id = ? AND handle_lower = ?", params![o.id, handle], |r| r.get(0)).optional()?;
-        if taken.is_some() {
-            return Err(handle_taken(&o, &handle));
-        }
+        if taken.is_some() { Err(handle_taken(o, &handle)) } else { Ok(()) }
+    };
+    if check_only {
+        code.db.sql().read(|c| {
+            free(c)?;
+            reports_to_input(c, &o.id, None, b.get("reports_to")).map(|_| ())
+        })?;
+        return Ok(None);
+    }
+    code.db.sql().write(|c| {
+        free(c)?;
         // A lead's turn that makes a bot is its lead, unless it says otherwise (§5.11).
-        let reports_to = match (reports_to_input(c, &o.id, None, b.get("reports_to"))?, &acting) {
+        let reports_to = match (reports_to_input(c, &o.id, None, b.get("reports_to"))?, acting) {
             (Some(r), _) => r,
             (None, Some(a)) if a.bot.can_lead && a.bot.owner_id == o.id => Some(a.bot.id.clone()),
             (None, _) => None,
         };
-        if let Some(a) = &acting {
+        if let Some(a) = acting {
             super::manage::check_creates(c, a)?;
             super::manage::receipt(c, a, "bot.created", &id, &format!("Made @{handle}"), &json!({}))?;
         }
@@ -1221,10 +1300,9 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
             AccessInput::Selected(rows) => json!({ "handle": handle, "mode": "selected", "repos": rows.len() }),
         };
         audit(c, &o.id, Some(&id), &actor, "created", &detail)?;
-        Ok(())
+        Ok::<_, Error>(())
     })?;
-    let bot = super::bot_by_id(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("bot {id}")))?;
-    Ok((StatusCode::CREATED, Json(bot_json(&code, &bot)?)))
+    Ok(super::bot_by_id(code.db.sql(), &id)?)
 }
 
 async fn show(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {

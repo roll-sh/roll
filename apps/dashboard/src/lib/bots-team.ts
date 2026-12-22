@@ -280,6 +280,15 @@ export async function afterManage(owner: string, m: ManageRequest) {
   } catch {}
 }
 
+/** A bot (`owner/handle`) made on the viewer's yes to a card (§4.5): in the roster at once. */
+export async function afterPlaced(made: string) {
+  const [owner, handle] = made.split("/");
+  try {
+    const { viewerBots } = await import("./bots-api");
+    addTeamBot(await viewerBots.appBot(owner, handle));
+  } catch {}
+}
+
 /** Put a session in at once (it was read or answered), as an event would. */
 export function putTeamSession(s: SessionView) {
   applyTeamEvent({ type: "bot_session", session: s });

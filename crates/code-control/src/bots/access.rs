@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Grant {
     pub id: String,
-    owner: String,
-    name: String,
+    pub owner: String,
+    pub name: String,
     pub permission: RepoPermission,
 }
 

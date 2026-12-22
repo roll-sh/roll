@@ -182,9 +182,13 @@ pub(crate) fn card(code: &Code, me: &BotCaller, place: &Place, target: Option<&s
         true => "In your own space".to_string(),
         false => format!("In {}", code.owner_name_of(id)),
     };
-    let shown = |o: &str| match data["input"]["visibility"].as_str() {
-        Some("public") => format!("{o} Anyone can read it: it's public."),
-        _ => format!("{o} It's private."),
+    let shown = |o: &str| {
+        let who = match data["input"]["visibility"].as_str() {
+            Some("public") => "Anyone can read it: it's public.",
+            Some("members") => "Only its owner's people see it.",
+            _ => "It's private.",
+        };
+        format!("{o} {who}{}", data["about"].as_str().unwrap_or_default())
     };
     let (title, body, options) = match target {
         None => {
@@ -332,6 +336,8 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, session: &str, p
             )?;
         }
         made = json!({ "repo": repo.full_name() });
+    } else if data["data"]["make"] == "bot" {
+        made = json!({ "bot": super::api::make_approved(code, caller, &target, data["data"]["input"].clone())? });
     }
     // Only a card from after the chat's last fresh start sets its place (a fresh start marks the
     // newest turn that had started: the card's own, or a later one).
@@ -353,7 +359,7 @@ pub(crate) fn prompt_part(code: &Code, bot: &BotRow, turn: &str) -> Option<Strin
     };
     let here = match &place.space {
         Some(s) => format!(
-            "You're working in {}: new things you make (repos, projects, databases, secrets, routines) go there by default.",
+            "You're working in {}: new things you make (repos, bots, projects, databases, secrets, routines) go there by default.",
             name(s)
         ),
         None => {
