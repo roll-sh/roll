@@ -2119,15 +2119,45 @@ impl Store {
         false
     }
 
+    /// A failed WAL sync closes the store. A later sync can succeed after EIO even
+    /// though the data was lost. Only the already durable prefix can be acknowledged.
+    fn check_wal_open(&self, ts: u64) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) && self.durable.load(Ordering::Acquire) < ts {
+            return Err(internal("database is closed"));
+        }
+        Ok(())
+    }
+
+    /// Direct commits and rotations sync under the commit lock. First wait for any
+    /// group leader syncing outside it, in the same lock order as `wait_durable`.
+    /// Once we hold the commit lock the next leader cannot flush or sync until we
+    /// release it. Wake any waiters that mistook us for a leader, even if the
+    /// operation about to run fails before syncing.
+    fn commit_for_sync(&self) -> parking_lot::MutexGuard<'_, CommitState> {
+        if !self.opts.sync {
+            return self.commit.lock();
+        }
+        let leader = self.sync_lock.lock();
+        let c = self.commit.lock();
+        drop(leader);
+        if self.durable.load(Ordering::Acquire) < self.assigned.load(Ordering::Acquire) {
+            self.wake_durable();
+        }
+        c
+    }
+
     /// Wait until commit `ts` is fsynced (and so visible), fsyncing the WAL for every commit
     /// appended so far when no other commit is doing it.
     fn wait_durable(&self, ts: u64) -> Result<()> {
         while self.durable.load(Ordering::Acquire) < ts {
+            self.check_wal_open(ts)?;
             // Another commit is fsyncing: sleep until it is done (it may cover this one),
             // then sync if it didn't.
             let Some(_g) = self.sync_lock.try_lock() else {
                 let mut w = self.durable_wait.0.0.lock();
-                while self.durable.load(Ordering::Acquire) < ts && self.sync_lock.is_locked() {
+                while self.durable.load(Ordering::Acquire) < ts && self.sync_lock.is_locked()
+                    && !self.closed.load(Ordering::Acquire)
+                {
                     // (A bound on the sleep: a store closed meanwhile wakes no one.)
                     self.durable_wait.1.wait_for(&mut w, std::time::Duration::from_millis(50));
                 }
@@ -2140,6 +2170,11 @@ impl Store {
             // the commits appending them are: the file's writes go in commit order.)
             let written = {
                 let mut c = self.commit.lock();
+                // A previous leader or a direct sync may have failed since the
+                // first check. Recheck the durable prefix on the closed path.
+                if self.closed.load(Ordering::Acquire) {
+                    continue;
+                }
                 c.wal.flush().map(|_| (c.wal.handle(), self.assigned.load(Ordering::Acquire)))
             };
             let (file, upto) = match written {
@@ -2333,6 +2368,7 @@ impl Store {
         if self.durable.load(Ordering::Acquire) < before {
             self.wait_durable(before)?;
         }
+        self.check_wal_open(ts)?;
         self.visible.fetch_max(ts, Ordering::AcqRel);
         self.wal_writer_delay.store(wal_writer_delay_ms.max(1), Ordering::Relaxed);
         self.wal_writer();
@@ -2340,6 +2376,8 @@ impl Store {
             self.rotate_full(m);
             self.schedule_background();
         }
+        // The WAL writer's synchronous fallback or rotation may have failed.
+        self.check_wal_open(ts)?;
         Ok(ts)
     }
 
@@ -2399,7 +2437,7 @@ impl Store {
         let mut ranged = false;
         let ingest = self.ingests(&writes);
         {
-            let mut c = self.commit.lock();
+            let mut c = self.commit_for_sync();
             // (Checked under the commit lock: `close` rotates under it, so no commit lands
             // in a WAL or memtable after the store's last flush.)
             if self.closed.load(Ordering::Acquire) {
@@ -2485,7 +2523,7 @@ impl Store {
     ) -> Result<u64> {
         let ts;
         {
-            let mut c = self.commit.lock();
+            let mut c = self.commit_for_sync();
             if self.closed.load(Ordering::Acquire) {
                 return Err(internal("database is closed"));
             }
@@ -2881,7 +2919,11 @@ impl Store {
 
     /// Freeze the memtable and start a new one (with its own WAL file).
     fn rotate(&self) -> Result<()> {
-        self.rotate_inner(false)
+        let mut c = self.commit_for_sync();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.rotate_locked(&mut c)
     }
 
     /// `rotate` of memtable `mem`, which a commit found full, unless it was frozen already.
@@ -2894,23 +2936,13 @@ impl Store {
     /// WAL file) fails no commit, and the next commit to find the memtable full tries again.
     /// (It made a durable, visible commit report an error: retried, it was made twice.)
     fn rotate_full(&self, mem: &Arc<Memtable>) {
-        let mut c = self.commit.lock();
+        let mut c = self.commit_for_sync();
         if self.closed.load(Ordering::Acquire) || !Arc::ptr_eq(&self.view.load().mem, mem) {
             return;
         }
         if let Err(e) = self.rotate_locked(&mut c) {
             warn!(dir = %self.dir.display(), error = %e, "starting a new memtable failed");
         }
-    }
-
-    /// `rotate`; but once the store is closed only `close`'s own rotation (`closing`) runs:
-    /// the database's files may belong to a store opened after it.
-    fn rotate_inner(&self, closing: bool) -> Result<()> {
-        let mut c = self.commit.lock();
-        if self.closed.load(Ordering::Acquire) && !closing {
-            return Ok(());
-        }
-        self.rotate_locked(&mut c)
     }
 
     /// `rotate` under the commit lock.
@@ -2921,7 +2953,11 @@ impl Store {
         // The memtable frozen here holds only durable commits (group commits waiting for an
         // fsync of the old file get it now).
         if self.opts.sync {
-            c.wal.sync()?;
+            if let Err(e) = c.wal.sync() {
+                self.closed.store(true, Ordering::Release);
+                self.wake_durable();
+                return Err(e);
+            }
         } else {
             c.wal.flush()?;
         }
@@ -4050,10 +4086,16 @@ impl Store {
         // the threads writing some, which `closing` stops, are waited for.)
         self.drop_rewrites();
         drop(self.rewriting.write());
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        {
+            // Wait out any in-flight sync before deciding to do the final one.
+            let mut c = self.commit_for_sync();
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let rotated = self.rotate_locked(&mut c);
+            self.closed.store(true, Ordering::Release);
+            rotated?;
         }
-        self.rotate_inner(true)?;
         self.flush_all()?;
         let mut m = self.manifest.lock();
         m.last_ts = self.visible_ts();
@@ -7593,6 +7635,61 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} values never freed: {:?}", LIVE.load(Ordering::SeqCst), ALIVE.lock().unwrap().keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn failed_wal_sync_fences_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let s = &store;
+        let prefix = put(s, "prefix", Some("ok"));
+        let wal = s.commit.lock().wal.handle();
+        // Only the first sync reports EIO. A retry could succeed without persisting the data.
+        wal.fail_next_sync_data.store(true, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let leader = s.sync_lock.lock();
+            let mut commits = Vec::new();
+            for i in 0..8 {
+                let tx = tx.clone();
+                commits.push(scope.spawn(move || {
+                    s.commit_grouped(
+                        vec![(vec![b'a' + i], Some(Bytes::from_static(b"v")))],
+                        |_, _| Ok(()), |_| tx.send(()).unwrap(), |_| {},
+                    )
+                }));
+            }
+            // Put all eight appends in the same group before letting a leader sync it.
+            for _ in 0..8 {
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
+            drop(leader);
+            s.wake_durable();
+            for commit in commits {
+                assert!(commit.join().unwrap().is_err(), "acknowledged a failed WAL group");
+            }
+        });
+        assert!(!wal.fail_next_sync_data.load(Ordering::Relaxed));
+        assert_eq!(s.assigned_ts(), prefix + 8);
+        assert!(s.wait_durable(prefix).is_ok());
+        assert!(s.wait_durable(prefix + 1).is_err());
+        assert!(s.commit(vec![(b"later".to_vec(), None)], |_| Ok(())).is_err());
+        s.close().unwrap();
+        assert_eq!(s.durable_ts(), prefix);
+        assert_eq!(s.visible_ts(), prefix);
+    }
+
+    #[test]
+    fn failed_rotation_sync_fences_pending_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let prefix = s.durable_ts();
+        let pending = s.commit_async(vec![(b"a".to_vec(), None)], |_, _| Ok(()), 60_000).unwrap();
+        s.commit.lock().wal.handle().fail_next_sync_data.store(true, Ordering::Relaxed);
+        assert!(s.rotate().is_err());
+        assert!(s.wait_durable(pending).is_err());
+        assert!(s.commit_with(vec![(b"b".to_vec(), None)], |_, _| Ok(()), |_| {}).is_err());
+        assert_eq!(s.durable_ts(), prefix);
     }
 
     /// An asynchronous commit is visible as soon as it returns, and the WAL writer makes it
