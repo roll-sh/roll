@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "private": true,
   "publisher": "roll",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "vscode": "^1.90.0"

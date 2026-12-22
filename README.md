@@ -880,3 +880,8 @@ How it works:
 It skips itself when nothing storage-related changed. `--force` runs anyway, and `--unit` skips
 Docker. CI is `.github/workflows/storage.yml`, which also runs the store and server suites
 against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
+
+## License
+
+roll is licensed under the [Apache License 2.0](LICENSE). Third-party code and data in this repository
+keep their own licences, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

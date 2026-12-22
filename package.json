@@ -1,6 +1,7 @@
 {
   "name": "roll",
   "private": true,
+  "license": "Apache-2.0",
   "scripts": {
     "dev": "pnpm --filter dashboard dev",
     "dev:rolld": "bash scripts/dev-compact.sh --auto",
