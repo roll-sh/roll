@@ -1409,6 +1409,32 @@ impl LockManager {
         drop(s);
     }
 
+    /// MinimumActiveBackends, only for a positive commit_delay. An assigned
+    /// top-level XID already owns an exclusive transaction lock until release.
+    /// A subtransaction's owner differs from its holder, a prepared transaction
+    /// has no backend pid, and a virtual transaction alone has no xid.
+    pub(crate) fn commit_siblings(&self, me: u64, limit: u32) -> u32 {
+        let s = self.state.lock();
+        let mut count = 0;
+        for (key, entry) in &s.locks {
+            if entry.xid == 0 {
+                continue;
+            }
+            let Some(holder) = xact_key_owner(key) else { continue };
+            if entry.holds.iter().any(|h| {
+                h.owner == holder && h.mode == LockMode::Exclusive && h.proc != me
+                    && pid_of(h.proc).is_some()
+                    && !s.waiters.get(&h.proc).is_some_and(|w| w.status == Status::Waiting)
+            }) {
+                count += 1;
+                if count == limit {
+                    break;
+                }
+            }
+        }
+        count
+    }
+
     /// Hold (sub)transaction `holder`'s own lock from when it gets a transaction id
     /// (`xid`), so others can wait for it to end.
     pub fn hold_xact_lock(&self, holder: u64, owner: u64, proc: u64, xid: u64) {

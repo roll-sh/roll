@@ -659,6 +659,8 @@ static TRIM_SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 #[cfg(test)]
 thread_local! {
+    /// Interval requested by this thread's last WAL sync, independent of scheduler latency.
+    static LAST_DELAY_US: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     /// For tests: this thread's commits prune hot-chain trims at once, searching (as before
     /// `Store::trim_after`).
     static PLAIN_TRIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -953,6 +955,16 @@ struct CommitState {
     wal: WalWriter,
 }
 
+/// The calling session supplies a sibling check only for nonzero
+/// commit_delay. Internal commits use the server's current settings.
+#[derive(Default)]
+pub(crate) enum CommitDelay {
+    #[default]
+    Server,
+    Off,
+    Session(Box<dyn Fn() -> u32 + Send + Sync>),
+}
+
 pub struct Store {
     dir: PathBuf,
     opts: StoreOptions,
@@ -1005,6 +1017,7 @@ pub struct Store {
     closed: AtomicBool,
     /// A sync failure also forbids the manifest writes a normal close still makes.
     fenced: AtomicBool,
+    pub(crate) server_delay: std::sync::OnceLock<Box<dyn Fn() -> u32 + Send + Sync>>,
     pub(crate) on_fence: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     fail_manifest_sync: AtomicUsize,
@@ -1329,6 +1342,7 @@ impl Store {
             rewriting: parking_lot::RwLock::new(()),
             closed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
+            server_delay: Default::default(),
             on_fence: Default::default(),
             #[cfg(test)]
             fail_manifest_sync: AtomicUsize::new(0),
@@ -2213,6 +2227,10 @@ impl Store {
     /// Wait until commit `ts` is fsynced (and so visible), fsyncing the WAL for every commit
     /// appended so far when no other commit is doing it.
     fn wait_durable(&self, ts: u64) -> Result<()> {
+        self.wait_group(ts, &CommitDelay::Off)
+    }
+
+    fn wait_group(&self, ts: u64, delay: &CommitDelay) -> Result<()> {
         while self.durable.load(Ordering::Acquire) < ts {
             self.check_wal_open(ts)?;
             // Another commit is fsyncing: sleep until it is done (it may cover this one),
@@ -2229,6 +2247,19 @@ impl Store {
             };
             if self.durable.load(Ordering::Acquire) >= ts {
                 break;
+            }
+            // XLogFlush: only the leader delays. Leave the commit lock free
+            // for followers to append, then choose the file and sync prefix
+            // together, even if an async commit already emptied the buffer.
+            let micros = match delay {
+                CommitDelay::Off => 0,
+                CommitDelay::Server => self.server_delay.get().map_or(0, |get| get()),
+                CommitDelay::Session(get) => get(),
+            };
+            #[cfg(test)]
+            LAST_DELAY_US.set(micros);
+            if micros != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(micros.into()));
             }
             // (Every record appended so far written in one write, under the commit lock as
             // the commits appending them are: the file's writes go in commit order.)
@@ -2293,6 +2324,19 @@ impl Store {
     /// commit lock through their own fsync, so they took turns at the disk's latency.
     pub fn commit_grouped(
         self: &Arc<Self>,
+        writes: Vec<(Vec<u8>, Option<Bytes>)>,
+        check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
+        appended: impl FnOnce(u64),
+        after: impl FnOnce(u64),
+    ) -> Result<u64> {
+        // Storage writes (e.g. index pages during a statement) are not
+        // transaction boundaries. Only a transaction passes its delay.
+        self.commit_in_group(&CommitDelay::Off, writes, check, appended, after)
+    }
+
+    pub(crate) fn commit_in_group(
+        self: &Arc<Self>,
+        delay: &CommitDelay,
         mut writes: Vec<(Vec<u8>, Option<Bytes>)>,
         check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
         appended: impl FnOnce(u64),
@@ -2314,7 +2358,7 @@ impl Store {
                 return Ok(self.visible_ts());
             }
             ts = self.assigned.load(Ordering::Acquire) + 1;
-            // (Written by the fsync that makes it durable, `wait_durable`, into space taken
+            // (Written by the fsync that makes it durable, `wait_group`, into space taken
             // now: a full disk fails this commit alone, cleanly.)
             c.wal.append_reserved(ts, &writes)?;
             self.assigned.store(ts, Ordering::Release);
@@ -2372,7 +2416,7 @@ impl Store {
             appended(ts);
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
         }
-        self.wait_durable(ts).map_err(|e| e.uncertain(ts))?;
+        self.wait_group(ts, delay).map_err(|e| e.uncertain(ts))?;
         after(ts);
         if let Some(m) = &rotate {
             self.rotate_full(m);
@@ -7766,6 +7810,138 @@ mod tests {
             assert!(s.get(b"later", ts).unwrap().is_none());
             assert!(put(&s, "next", Some("ok")) > ts);
         }
+    }
+
+    #[test]
+    fn commit_delay_uses_the_flushing_session_and_other_assigned_backends() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(EngineOptions {
+            data_dir: dir.path().into(),
+            max_prepared_transactions: 1,
+            settings: vec![("commit_delay".into(), "50".into()), ("commit_siblings".into(), "0".into())],
+            ..Default::default()
+        }).unwrap();
+        let mut a = engine.connect(1, "postgres", "postgres", "leader").unwrap();
+        let mut b = engine.connect(2, "postgres", "postgres", "other").unwrap();
+        let store = a.state.db.store.clone();
+        let delay = || LAST_DELAY_US.replace(u32::MAX);
+        a.query("CREATE TABLE t (i int); SET commit_delay = 0").unwrap();
+        b.query("BEGIN; SELECT 1").unwrap();
+        a.query("BEGIN; INSERT INTO t VALUES (1); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 1; COMMIT").unwrap();
+        assert_eq!(delay(), 0); // Neither the leader nor a reader counts.
+        b.query("SAVEPOINT s; INSERT INTO t VALUES (2)").unwrap();
+        a.query("BEGIN; INSERT INTO t VALUES (2); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 2; COMMIT").unwrap();
+        assert_eq!(delay(), 0); // Multiple XIDs of one backend still count once.
+        b.query("RELEASE s").unwrap();
+        a.query("BEGIN; INSERT INTO t VALUES (3); SET LOCAL commit_delay = 70; SET LOCAL commit_siblings = 1; COMMIT").unwrap();
+        assert_eq!(delay(), 70);
+        a.query("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(delay(), 0);
+        b.query("SET LOCAL commit_delay = 80; PREPARE TRANSACTION 'p'").unwrap();
+        assert_eq!(delay(), 80);
+        a.query("SET commit_delay = 90; SET commit_siblings = 1; INSERT INTO t VALUES (5)").unwrap();
+        assert_eq!(delay(), 0); // A prepared transaction is no longer a sibling.
+        b.query("BEGIN; INSERT INTO t VALUES (6)").unwrap();
+        assert!(b.query("SELECT 1 / 0").is_err());
+        a.query("INSERT INTO t VALUES (7)").unwrap();
+        assert_eq!(delay(), 0); // Nor is an aborted top-level block.
+        b.query("ROLLBACK").unwrap();
+        a.query("SET commit_siblings = 0").unwrap();
+        a.query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(delay(), 90);
+        let mut internal = a.state.db.begin(crate::txn::Isolation::ReadCommitted, false, Default::default());
+        internal.put(b"internal".to_vec(), vec![1]).unwrap();
+        internal.commit().unwrap();
+        assert_eq!(delay(), 50);
+        let am = crate::ext::index_am::AmStore { store, instance: a.state.db.instance, prefix: b"index".to_vec() };
+        am.write(vec![(vec![1], Some(vec![2]))]).unwrap();
+        assert_eq!(delay(), 0);
+        am.mark_updated(b"row").unwrap();
+        assert_eq!(delay(), 0);
+    }
+
+    #[test]
+    fn internal_transaction_excludes_the_current_session_from_commit_siblings() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(EngineOptions {
+            data_dir: dir.path().into(),
+            settings: vec![("commit_delay".into(), "50".into()), ("commit_siblings".into(), "1".into())],
+            ..Default::default()
+        }).unwrap();
+        let mut a = engine.connect(1, "postgres", "postgres", "writer").unwrap();
+        a.query("BEGIN; SELECT pg_current_xact_id()").unwrap();
+        let db = &a.state.db;
+        let server_delay = db.store.server_delay.get().unwrap();
+        assert_eq!(server_delay(), 50); // A backend without a session sees the writer.
+        let txn = std::cell::RefCell::new(db.begin(crate::txn::Isolation::ReadCommitted, false, Default::default()));
+        let ctx = crate::exec::ExecCtx::new(&txn, &a.state, &[], 0, 0);
+        let _entered = crate::session::current::enter(&ctx);
+        assert_eq!(server_delay(), 0); // The writer's own statement does not.
+    }
+
+    #[test]
+    fn delayed_leader_fences_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let s = &store;
+        let prefix = put(s, "prefix", Some("ok"));
+        let wal = s.commit.lock().wal.handle();
+        wal.fail_next_sync_data.store(true, Ordering::Relaxed);
+        let timeout = std::time::Duration::from_secs(5);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (appended, followers) = std::sync::mpsc::channel();
+        let followers = parking_lot::Mutex::new(followers);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(move || {
+                let delay = CommitDelay::Session(Box::new(move || {
+                    // Hold the leader in the delay path until every follower
+                    // has appended. No timing assumption about the actual sleep.
+                    entered.send(()).unwrap();
+                    for _ in 0..4 {
+                        followers.lock().recv_timeout(timeout).unwrap();
+                    }
+                    1000
+                }));
+                s.commit_in_group(&delay, vec![(b"lead".to_vec(), None)], |_, _| Ok(()), |_| {}, |_| {})
+            });
+            waiting.recv_timeout(timeout).unwrap();
+            let mut commits = vec![leader];
+            for i in 0..4 {
+                let tx = appended.clone();
+                commits.push(scope.spawn(move || {
+                    s.commit_grouped(vec![(vec![b'a' + i], None)], |_, _| Ok(()), |_| tx.send(()).unwrap(), |_| {})
+                }));
+            }
+            for commit in commits {
+                assert_eq!(commit.join().unwrap().unwrap_err().severity, crate::error::Severity::Fatal);
+            }
+        });
+        assert!(!wal.fail_next_sync_data.load(Ordering::Relaxed));
+        assert_eq!(s.assigned_ts(), prefix + 5);
+        assert!(s.wait_durable(prefix + 1).is_err());
+        assert!(s.commit(vec![(b"later".to_vec(), None)], |_| Ok(())).is_err());
+        s.close().unwrap();
+        assert_eq!(s.durable_ts(), prefix);
+        assert_eq!(s.visible_ts(), prefix);
+    }
+
+    #[test]
+    fn store_fenced_during_delay_fails_the_sleeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let prefix = put(&s, "prefix", Some("ok"));
+        let store = s.clone();
+        let delay = CommitDelay::Session(Box::new(move || {
+            // Simulate a concurrent background sync failure before the leader flushes.
+            store.fence();
+            1000
+        }));
+        let result = s.commit_in_group(&delay, vec![(b"lead".to_vec(), None)], |_, _| Ok(()), |_| {}, |_| {});
+        assert_eq!(result.unwrap_err().severity, crate::error::Severity::Fatal);
+        assert_eq!(s.durable_ts(), prefix);
+        assert_eq!(s.visible_ts(), prefix);
     }
 
     #[test]
