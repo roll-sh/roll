@@ -1220,6 +1220,30 @@ async fn github_deliveries_survive_their_owner_dying() {
     }
 }
 
+/// A delivery stuck on its owner doesn't hold the repo's handoff until it times out (a deploy
+/// counts that as a failure and rolls back): it's dropped, and the next owner handles it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stuck_github_delivery_gives_way_to_a_handoff() {
+    let (net, repo_id) = github_net("github-handoff").await;
+    let o = net.owner(&repo_id).unwrap();
+    let p = (o + 1) % 3;
+    net.nodes[o].code.github_hang_deliveries(true);
+    let started = net.nodes[o].code.github_deliveries_started();
+    let send = {
+        let (http, url) = (net.http.clone(), net.nodes[p].url.clone());
+        tokio::spawn(async move { github_hook(&http, &url, "issues", "h-1", &issue_opened(1)).await })
+    };
+    until("the owner starts on it", Duration::from_secs(20), || net.nodes[o].code.github_deliveries_started() > started).await;
+    net.nodes[o].cluster().drain(Duration::from_secs(20)).await;
+    assert_eq!(net.nodes[o].cluster().stats().handoff_failures, 0, "the handoff didn't time out");
+    assert_eq!(send.await.unwrap(), StatusCode::ACCEPTED);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while issue_items(&net, p, 1).await != 1 {
+        assert!(Instant::now() < deadline, "the next owner never handled it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 // ── membership ──
 
 /// Landings on many repos through every node never stop while a fourth node joins and the

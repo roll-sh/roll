@@ -12,6 +12,8 @@
 //! - **The owner couldn't be reached, or died mid-way**: the rows stay and GitHub gets 202. The
 //!   owner (whoever takes the repo next) handles them: on taking the repo over, when it's woken,
 //!   and every few seconds.
+//! - **The repo is handed to another node** while the handler runs: it has a quarter of a claim's
+//!   length (5 s) to finish, then it's dropped and the row is due at once for the next owner.
 //! - **Too slow** (past `WEBHOOK_BUDGET`, 1 s): GitHub gets 202 and the part finishes in the
 //!   background; if it fails then, it's retried with backoff.
 //!
@@ -141,11 +143,13 @@ pub(super) fn release(code: &Code, ids: &[String], claimed_until: i64) {
 
 /// On the repo's owner: handle part `id` if it's still `expected` (its claim when it was sent
 /// here, or the `next_at` it was due at). `Ok` if it's done (or someone else has it, or did it).
-/// A failure is retried later with backoff (and reported).
+/// A failure is retried later with backoff (and reported). `Unavailable` while the repo is being
+/// handed to another node: its next owner handles the part.
 pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected: i64) -> Result<()> {
     let Some(hub) = code.github_hub().cloned() else { return Err(Error::NotFound("GitHub App".into())) };
     let lock = hub.inbox_locks.lock().entry(repo_id.to_string()).or_default().clone();
     let _one = lock.lock().await;
+    let guard = code.cluster().map(|c| c.guard(repo_id).ok_or_else(|| Error::Unavailable("the repository is moving to another node".into()))).transpose()?;
     let now = code.db.sql().now_ms()?;
     let until = now + claim_ms(&hub);
     let row: Option<(String, String, i64, String)> = code.db.write(|c| {
@@ -169,12 +173,27 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
         super::sync::handle_for_repo(code, repo_id, &event, payload.as_bytes(), &receipt).await
     };
     let mut work = std::pin::pin!(work);
+    // A handoff waits for this only so long: a delivery that took 40 s held one until it timed
+    // out, and that failed the deploy (2026-12-22). Cut short, it's as if this node had died.
+    let ending = guard.as_ref().map(|g| g.ending());
+    let cut = async {
+        match ending {
+            Some(e) => e.await,
+            None => std::future::pending().await,
+        }
+        tokio::time::sleep(Duration::from_millis((claim_ms(&hub) / 4) as u64)).await;
+    };
+    let mut cut = std::pin::pin!(cut);
     let mut until = until;
     let mut renew = tokio::time::interval(Duration::from_millis((claim_ms(&hub) / 3).max(10) as u64));
     renew.tick().await;
     let result = loop {
         tokio::select! {
             r = &mut work => break r,
+            _ = &mut cut => {
+                release(code, &[id.to_string()], until);
+                return Err(Error::Unavailable("the repository moved to another node".into()));
+            }
             _ = renew.tick() => {
                 let next = code.db.sql().now_ms().unwrap_or(until) + claim_ms(&hub);
                 match code.db.sql().execute("UPDATE github_inbox SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at = ?", params![next, id, until]) {
