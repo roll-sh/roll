@@ -67,6 +67,14 @@ import { demoSandboxPrice } from "./sandbox-sizes";
 // Standard shared machine on roll's fleet (docs/billing.md, "Machine prices"). No credits or plan fees.
 export const SANDBOX_RATE = demoSandboxPrice("shared", 2, 4, 8);
 
+/** Sleeping disk each plan has for free, in GB kept all month (`asleep_free_gb`, crates/roll-billing/src/plans.rs). */
+export const ASLEEP_FREE_GB = [
+  { plan: "Free", gb: 16 },
+  { plan: "Pro", gb: 40 },
+  { plan: "Team", gb: 200 },
+  { plan: "Scale", gb: 1000 },
+];
+
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
@@ -571,7 +579,7 @@ export const PRODUCTS: Product[] = [
       { icon: Laptop, title: "Your machines", body: "roll agent up turns a laptop or a build box into a machine roll can run agents on. Provider logins never leave it." },
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
-      { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Only the disk costs money while it sleeps.` },
+      { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Asleep it's free, up to ${ASLEEP_FREE_GB[0].gb} GB of disk on Free and ${ASLEEP_FREE_GB[1].gb} GB on Pro.` },
     ],
     scenes: [
       {

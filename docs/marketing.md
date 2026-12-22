@@ -64,7 +64,7 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
 dashboard on autopilot. Pip, Nova and Kit, the bots in that dashboard's sidebar, sit on its top
 edge. Each bot is in its own sandbox with its size and hourly price on the front. The boxes come up one
 after another on load. When the shop goes idle, the bots sleep and
-the price drops to the disk's.
+the price drops to free.
 
 The boxes lead with the hourly rate, since a month's price alone reads as rent. On a wide screen they
 add what a month costs if it runs 24/7. The calculator also has presets for a 40-hour workweek
@@ -78,6 +78,9 @@ hidden tab. With reduced motion it shows the live shop.
 
 Compare prices links to `#pricing`. The calculator uses `SANDBOX_RATE` for roll and the published
 compute rates for E2B and Daytona. Verify those prices before changing their date.
+Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
+(`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
+the claim, and change both together.
 
 The hero uses the `valley` setting of `DitherScape` to frame the bots with hills.
 
@@ -262,7 +265,7 @@ Keep a backdrop behind or below the words and the screenshots, never under dense
   The other bots look over the top of the windows, in front of `DitherShore` (`dither-shore.tsx`):
   a shore in the hills' dots, twice as big and in the accent. It's a band that thins out to nothing,
   never a background for the whole section, and each push sends a ripple over it.
-- `#pricing` starts with a 40-hour workweek. The estimate includes disk during sleep for the
+- `#pricing` starts with a 40-hour workweek. The estimate charges running hours only, since sleep is free for the
   remainder of a 730-hour month. Plan fees and credits are separate. The bot at its edge works for
   the share of a month the slider says, and sleeps the rest.
 - The closing section offers the dashboard and the CLI install command above the landscape.

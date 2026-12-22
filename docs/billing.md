@@ -21,7 +21,7 @@ roll's repo is public. Plans and list prices are here; what anything costs roll 
 | --- | --- | --- |
 | Vercel | a plan per team; the Pro price comes back as usage credit; on-demand usage past it, with a spend limit that pauses projects | the price as included usage, and a cap that stops new paid usage instead of a surprise bill |
 | Railway | a subscription that counts toward usage; usage billed per second at list; hard and soft limits | per-second machine usage at list price; the plan's price spent on any product |
-| Fly.io | per-second machines, stopped machines pay for their disk only, reservations | asleep and stopped pay for the disk alone; reserved machines are a commitment to run, not a discount |
+| Fly.io | per-second machines, stopped machines pay for their disk only, reservations | asleep and stopped pay for the disk alone, and only past the plan's free amount; reserved machines are a commitment to run, not a discount |
 | Neon | plans with included usage, then overage per unit | included usage, then list price |
 
 What roll does differently: **no discounts anywhere**. A reserved machine pays list price for the
@@ -46,17 +46,28 @@ says ([below](#rolls-own-accounts)).
 
 ### Plans
 
-| plan | price / month | included usage | spend cap by default | bought |
-| --- | --- | --- | --- | --- |
-| free | $0 | $0.132 (20 awake hours of a shared 2 vCPU / 4 GB with an 8 GB disk) | none: it stops at its included usage | — |
-| pro | $20 | $20 | $40 (2× price) | Checkout |
-| team | $100 | $100 | $200 | Checkout |
-| scale | $500 | $500 | $1,000 | Checkout |
-| enterprise | per contract | per contract | none unless set | the operator |
-| internal | $0 | none: nothing is charged | none | never: roll's own accounts are on it by themselves |
+| plan | price / month | included usage | free while asleep | spend cap by default | bought |
+| --- | --- | --- | --- | --- | --- |
+| free | $0 | $0.132 (20 awake hours of a shared 2 vCPU / 4 GB with an 8 GB disk) | 16 GB | none: it stops at its included usage | — |
+| pro | $20 | $20 | 40 GB | $40 (2× price) | Checkout |
+| team | $100 | $100 | 200 GB | $200 | Checkout |
+| scale | $500 | $500 | 1,000 GB | $1,000 | Checkout |
+| enterprise | per contract | per contract | 1,000 GB | none unless set | the operator |
+| internal | $0 | none: nothing is charged | none | none | never: roll's own accounts are on it by themselves |
 
 Included usage is spent at list price on any product. It doesn't roll over, and nothing is refunded
 for what's left.
+
+**Free while asleep** (`asleep_free_gb`) is the disk that asleep and stopped machines keep for free.
+It comes off before included usage is spent, so on free, sleep never uses up the 20 awake hours.
+
+- It's GB kept for the whole month, added up over the account's machines: 40 GB asleep all month and
+  160 GB asleep for a quarter of it both fit pro's 40 GB. Nothing counts days, and waking a machine
+  resets nothing.
+- Past it, sleeping disk is list price, and every sleeping machine is discounted by the same share
+  (`machines::asleep_free`). Each statement line says what was free of it.
+- A running machine's disk and a reserved machine aren't in it.
+- A month settles on the plan it ended on, like included usage.
 
 A plan's limits on roll's machines (pushed to machines on every plan change and at boot):
 
@@ -135,7 +146,7 @@ Per hour, billed per millisecond ("a month" below is 730 hours):
 
 - **Size premium** on vCPU and memory (not disk), by the machine's memory: ×1.00 up to 32 GB, ×1.05
   up to 64 GB.
-- **Asleep or stopped** pays for its disk alone.
+- **Asleep or stopped** pays for its disk alone, past the plan's [free amount](#plans).
 - **Reserved** pays the full list rate (compute and disk) for every millisecond it's reserved,
   whatever its state: a whole month, prorated in the first and last months. No discount.
 - **A VM of 64 GB or more** pays at least **10 minutes per start**. A start is machines' `run`: the
@@ -143,7 +154,8 @@ Per hour, billed per millisecond ("a month" below is 730 hours):
 
 Examples: a shared 2/4 with 8 GB of disk is $0.0066 an hour ($0.00011 a minute), $4.82 a month if it
 never sleeps; a VM 2/4/8 is $0.0162, $11.83 a month; a VM 16 vCPU / 64 GB / 128 GB is $177.36 a
-month; a VM 16 / 64 / 256 is $186.70. Asleep, the shared 2/4/8 is $0.0008 an hour, $0.58 a month.
+month; a VM 16 / 64 / 256 is $186.70. Asleep, the shared 2/4/8
+is free within the plan's amount, and past it $0.0008 an hour, $0.58 a month.
 
 `GET /v1/billing/plans` answers all of this.
 
@@ -203,6 +215,7 @@ pub struct Usage {
     pub quantity: f64,
     pub unit: String,
     pub amount_nanos: i64,    // at list price, rounded once; never negative
+    pub asleep_gb_ms: i64,    // GB × ms of a sleeping machine's disk, which a plan has some of for free; else 0
     pub at_ms: i64,           // which month it falls in
     pub floor: Option<Floor>, // a minimum it counts toward (a big VM's 10 minutes per start)
 }
@@ -372,7 +385,7 @@ is a session's alone; `/v1/billing/accounts` is the operator's.
 ```json
 {
   "account": "org_…", "kind": "org", "plan": "pro", "plan_name": "Pro",
-  "price_usd": "20.000000000", "included_usd": "20.000000000", "period": "2026-12",
+  "price_usd": "20.000000000", "included_usd": "20.000000000", "asleep_free_gb": 40, "period": "2026-12",
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
   "past_due_since": null, "on_free_limits": false, "big_vms": false, "custom": false,
@@ -386,7 +399,8 @@ then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd
 list (`GET /v1/billing/accounts`) has `internal` too.
 
 **Statement**: `account, period, plan, state` (`open` | `settled`), `lines` (`product, resource,
-description, quantity, unit, amount_usd`), `usage_usd, price_usd, included_usd,
+description, quantity, unit, amount_usd, free_usd`: `free_usd` is already off `amount_usd`),
+`asleep_free_gb, asleep_free_usd` (the plan's free sleeping disk, and the lines' `free_usd` added up), `usage_usd, price_usd, included_usd,
 included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_usd`, and `invoice`
 (`{state: "pending" | "sent" | "manual", stripe_item}` or `null`).
 
@@ -438,11 +452,11 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 | table | |
 | --- | --- |
 | `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
-| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount |
+| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |
 | `billing_stripe_events` | webhook events applied, by id |
-| `billing_settled` | a month frozen per account: terms, overage, cents due, invoice state and item |
+| `billing_settled` | a month frozen per account: terms (the free sleeping disk too), overage, cents due, invoice state and item |
 
 Every read-then-write is one code_sql write; a write closure only touches the database, and calls to
 machines and Stripe happen after it returns.
@@ -450,7 +464,7 @@ machines and Stripe happen after it returns.
 ## Tests
 
 `crates/roll-billing/tests/billing.rs` (a fake Stripe, a fake machines server, no outside call):
-list prices to the nano-dollar, included usage then overage, a big VM's 10 minutes per start counted
+list prices to the nano-dollar, sleeping disk free up to the plan's, included usage then overage, a big VM's 10 minutes per start counted
 by run, the spend cap suspending and resuming, quotas pushed on change and at boot, Checkout and the
 portal, the webhook refused unsigned and applied once, past due falling to free's limits after 7
 days, overage invoiced once and equal to the statement, and roll's own accounts free and held to
@@ -499,6 +513,8 @@ curl -s -X POST http://127.0.0.1:12112/fake/usage -H 'content-type: application/
 
 ## Deferred
 
+- **Deleting free accounts' unused disks**: free keeps every sleeping disk for good, even when its
+  owner never comes back. Planned: deleted after 30 days without use, emails first.
 - **Other products' usage and 402s**: storage, apps, Postgres, search, streams, queues and code
   reviews report `Usage` and call `check_spend` ([Products that plug in next](#products-that-plug-in-next)).
 - **Plan changes mid-month** take effect at once with the new plan's included usage for the whole

@@ -103,6 +103,10 @@ pub struct Plan {
     pub price_nanos: Nanos,
     /// Usage at list prices included each month.
     pub included_nanos: Nanos,
+    /// Disk asleep or stopped machines keep for free, in GB kept for a whole month: it's added up
+    /// over the month, so twice as much for half of it is free too. Past it, list price.
+    #[serde(default)]
+    pub asleep_free_gb: u32,
     pub cap: CapDefault,
     /// Bought through Stripe Checkout (`ROLL_STRIPE_PRICE_<ID>`); the rest are the operator's to set.
     pub checkout: bool,
@@ -160,6 +164,7 @@ impl Default for Plans {
                     name: &str,
                     price: Nanos,
                     included: Nanos,
+                    asleep_free_gb: u32,
                     cap: CapDefault,
                     checkout: bool,
                     quotas: Quotas| Plan {
@@ -167,6 +172,7 @@ impl Default for Plans {
             name: name.into(),
             price_nanos: price,
             included_nanos: included,
+            asleep_free_gb,
             cap,
             checkout,
             quotas,
@@ -188,6 +194,8 @@ impl Default for Plans {
                 "Free",
                 0,
                 FREE_INCLUDED,
+                // Both of its machines, asleep all month.
+                16,
                 CapDefault::Included,
                 false,
                 free,
@@ -197,6 +205,7 @@ impl Default for Plans {
                 "Pro",
                 usd(20),
                 usd(20),
+                40,
                 CapDefault::TwicePrice,
                 true,
                 disk(64, quotas(25, 100, 10, 500, (4, 16), Some((4, 8)), 32)),
@@ -206,6 +215,7 @@ impl Default for Plans {
                 "Team",
                 usd(100),
                 usd(100),
+                200,
                 CapDefault::TwicePrice,
                 true,
                 disk(
@@ -218,6 +228,7 @@ impl Default for Plans {
                 "Scale",
                 usd(500),
                 usd(500),
+                1_000,
                 CapDefault::TwicePrice,
                 true,
                 disk(
@@ -232,6 +243,7 @@ impl Default for Plans {
                 "Enterprise",
                 0,
                 0,
+                1_000,
                 CapDefault::None,
                 false,
                 disk(MAX_DISK_GB, Quotas::default()),
@@ -250,6 +262,7 @@ pub fn internal_plan() -> Plan {
         name: "Internal".into(),
         price_nanos: 0,
         included_nanos: 0,
+        asleep_free_gb: 0,
         cap: CapDefault::None,
         checkout: false,
         quotas: Quotas {

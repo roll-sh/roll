@@ -26,6 +26,7 @@ const plan = (id: string, name: string, price: string, included: string, checkou
   name,
   price_usd: price,
   included_usd: included,
+  asleep_free_gb: 40,
   cap: id === "free" ? "included" : id === "enterprise" ? "none" : "twice_price",
   checkout,
   quotas: { awake: 2, machines: 10 },
@@ -54,6 +55,7 @@ const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): Billin
   plan_name: p === "free" ? "Free" : "Team",
   price_usd: p === "free" ? "0.000000000" : "100.000000000",
   included_usd: p === "free" ? "5.000000000" : "100.000000000",
+  asleep_free_gb: 40,
   period: "2026-12",
   usage_usd: "42.123456789",
   included_applied_usd: "42.123456789",
@@ -88,9 +90,11 @@ const november: Statement = {
   plan: "team",
   state: "settled",
   lines: [
-    { product: "machines", resource: "mch_web", description: "shared-1x, 512 MB", quantity: 2_592_000, unit: "second", amount_usd: "96.330000001" },
-    { product: "machines", resource: "mch_db", description: "vm-2x, 4 GB", quantity: 1_296_000, unit: "second", amount_usd: "31.001234567" },
+    { product: "machines", resource: "mch_web", description: "shared-1x, 512 MB", quantity: 2_592_000, unit: "second", amount_usd: "96.330000001", free_usd: "0.000000000" },
+    { product: "machines", resource: "mch_db", description: "vm-2x, 4 GB", quantity: 1_296_000, unit: "second", amount_usd: "31.001234567", free_usd: "1.500000000" },
   ],
+  asleep_free_gb: 200,
+  asleep_free_usd: "1.500000000",
   usage_usd: "127.331234568",
   price_usd: "100.000000000",
   included_usd: "100.000000000",
@@ -102,7 +106,7 @@ const november: Statement = {
   total_due_usd: "127.330000000",
   invoice: { state: "sent", stripe_item: "ii_1" },
 };
-const empty = (period: string): Statement => ({ ...november, period, state: "open", lines: [], usage_usd: "0", overage_usd: "0", overage_due_usd: "0", total_due_usd: "0" });
+const empty = (period: string): Statement => ({ ...november, period, state: "open", lines: [], asleep_free_usd: "0", usage_usd: "0", overage_usd: "0", overage_due_usd: "0", total_due_usd: "0" });
 
 const show = () =>
   render(
@@ -206,6 +210,7 @@ describe("an org's billing page", () => {
     expect(screen.getByText("mch_db")).toBeInTheDocument();
     // A machine the owner's sandbox runs as is named by it, its id under the name.
     expect(screen.getAllByText("web-sandbox").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Sleeping machines kept \$1\.50 of disk for free/)).toBeInTheDocument();
     const total = (label: string) => document.querySelector(`[data-total="${label}"]`) as HTMLElement;
     // Each figure is the API's own amount (in its title) shown rounded to the cent, never re-added.
     expect(total("Usage")).toHaveAttribute("title", "$127.331234568");

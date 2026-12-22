@@ -2678,7 +2678,10 @@ shows is a `machine` event. Times are milliseconds.
 GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
        /* the first is the default; hourly: what an hour of it is charged now */,
        max /* per owner; roll's own account (roll billing's `internal`): as many as an owner's machines */,
-       unlimited /* true for roll's own: no limit worth showing */, enabled /* false: sandboxes are off (creating one is a 503) */,
+       unlimited /* true for roll's own: no limit worth showing */,
+       asleep_free_gb /* sleeping disk the owner's plan has for free, GB kept all month (docs/billing.md, "Plans"); past it
+         hourly.stopped is charged; null where roll billing doesn't charge for sandboxes */,
+       enabled /* false: sandboxes are off (creating one is a 503) */,
        local /* they run in this server's own Docker, so they reach its network (a gateway, docs/code/gateway.md) */}
        Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},

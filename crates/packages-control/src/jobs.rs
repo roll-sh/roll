@@ -344,6 +344,7 @@ async fn meter_days(pk: &Packages, now: i64) -> anyhow::Result<usize> {
                     quantity: gb_hours,
                     unit: "GB-hour".into(),
                     amount_nanos: (gb_hours * STORED_NANOS_PER_GB_HOUR).round() as i64,
+                    asleep_gb_ms: 0,
                     at_ms,
                     floor: None,
                 });
@@ -359,6 +360,7 @@ async fn meter_days(pk: &Packages, now: i64) -> anyhow::Result<usize> {
                     quantity: gb,
                     unit: "GB".into(),
                     amount_nanos: (gb * EGRESS_NANOS_PER_GB).round() as i64,
+                    asleep_gb_ms: 0,
                     at_ms,
                     floor: None,
                 });

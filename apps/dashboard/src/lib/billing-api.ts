@@ -65,6 +65,8 @@ export interface Plan {
   name: string;
   price_usd: Usd;
   included_usd: Usd;
+  /** Disk that asleep or stopped machines keep for free, in GB kept all month; past it, list price. */
+  asleep_free_gb: number;
   cap: CapDefault;
   /** Bought through Checkout; the rest are the operator's to set. */
   checkout: boolean;
@@ -107,6 +109,8 @@ export interface BillingSummary {
   plan_name: string;
   price_usd: Usd;
   included_usd: Usd;
+  /** Its plan's free sleeping disk, in GB kept all month. */
+  asleep_free_gb: number;
   period: string;
   usage_usd: Usd;
   included_applied_usd: Usd;
@@ -141,6 +145,8 @@ export interface StatementLine {
   quantity: number;
   unit: string;
   amount_usd: Usd;
+  /** What was free of it (sleeping disk within the plan's), already off `amount_usd`. */
+  free_usd: Usd;
 }
 
 /** A month's statement, exact to the nano-dollar. */
@@ -151,6 +157,9 @@ export interface Statement {
   /** `settled`: frozen an hour after the month ended, its overage invoiced. */
   state: "open" | "settled";
   lines: StatementLine[];
+  /** The plan's free sleeping disk that month, and what it took off the lines. */
+  asleep_free_gb: number;
+  asleep_free_usd: Usd;
   usage_usd: Usd;
   price_usd: Usd;
   included_usd: Usd;

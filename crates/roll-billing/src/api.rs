@@ -147,7 +147,7 @@ async fn plans(State(b): S) -> R {
         // roll's own plan isn't one to buy or pick: it's never listed.
         "plans": b.plans().0.iter().filter(|p| !p.internal).map(|p| json!({
             "id": p.id, "name": p.name, "price_usd": crate::money::usd(p.price_nanos), "included_usd": crate::money::usd(p.included_nanos),
-            "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas,
+            "asleep_free_gb": p.asleep_free_gb, "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas,
         })).collect::<Vec<_>>(),
         "machines": {
             "per": "hour, billed per millisecond",

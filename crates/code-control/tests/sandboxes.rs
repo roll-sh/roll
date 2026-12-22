@@ -1910,6 +1910,35 @@ async fn an_orgs_sandbox_is_made_in_the_orgs_account() {
     assert!(quotas < create, "the account's quotas before its first machine");
 }
 
+/// Asleep is free up to the plan's (free: 16 GB): the list says how much, and a sandbox's month
+/// leaves it out, as roll billing's statement does. Past it, or where billing charges nothing for
+/// sandboxes, it's the list price.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sleeping_sandbox_is_free_up_to_the_plans() {
+    let b = billed("org_acme").await;
+    let id = b.w.create(json!({ "name": "box" })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    let (_, list) = b.w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!(list["asleep_free_gb"], 16, "{list}");
+    // 10 hours running ($0.066) and 500 asleep ($0.40) of a standard sandbox's 8 GB.
+    let hour = 3_600_000i64;
+    let owner = b.w.a.code.owner_or_404("acme").unwrap().id;
+    let month = async |asleep: i64| {
+        let price = 10 * 6_600_000 + asleep * 800_000;
+        b.w.a.code.db.sql().execute(
+            "INSERT INTO agent_sandbox_usage (sandbox_id, month, owner_id, size, running_ms, stopped_ms, cost_nanos, price_nanos) VALUES (?, '2026-10', ?, 'standard', ?, ?, ?, ?) \
+             ON CONFLICT (sandbox_id, month) DO UPDATE SET stopped_ms = excluded.stopped_ms, price_nanos = excluded.price_nanos",
+            code_sql::params![id, owner, 10 * hour, asleep * hour, price, price],
+        ).unwrap();
+        b.w.req("GET", "/v1/code/agents/acme/sandboxes/usage?month=2026-10", None).await.1["totals"]["price_usd"].as_f64().unwrap()
+    };
+    assert_eq!(month(500).await, 0.066);
+    // 16 GB for October's 744 hours is 8 GB for 1,488: half of 2,976 is charged.
+    assert_eq!(month(2_976).await, 0.066 + 1.1904);
+
+    let (w, _, _) = machines_world(|_| {}).await;
+    assert_eq!(w.req("GET", "/v1/code/agents/acme/sandboxes", None).await.1["asleep_free_gb"], Value::Null);
+}
+
 /// At startup an agents lease can arrive before the workspace. A pending create
 /// waits for the namespace instead of provisioning in roll's account and moving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1946,6 +1975,7 @@ async fn a_reached_spend_cap_refuses_a_sandbox_with_402() {
         quantity: 1.0,
         unit: "month".into(),
         amount_nanos: 1_000_000_000_000,
+        asleep_gb_ms: 0,
         at_ms: b.billing.now(),
         floor: None,
     };
@@ -1971,6 +2001,7 @@ async fn rolls_own_account_is_held_to_no_sandbox_limit() {
         quantity: 1.0,
         unit: "month".into(),
         amount_nanos: 1_000_000_000_000,
+        asleep_gb_ms: 0,
         at_ms: b.billing.now(),
         floor: None,
     };

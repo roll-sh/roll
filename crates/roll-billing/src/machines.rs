@@ -130,6 +130,17 @@ impl Prices {
     }
 }
 
+/// What's free of `amount`, the list price of a month's sleeping disk (`gb_ms`: each machine's GB
+/// times its milliseconds asleep or stopped): all of it up to `free_gb` kept for the whole month
+/// (`month_ms`), and the same share of it past that. Never more than `amount`.
+pub fn asleep_free(amount: Nanos, gb_ms: i64, free_gb: u32, month_ms: i64) -> Nanos {
+    let free = free_gb as i128 * month_ms as i128;
+    if gb_ms as i128 <= free {
+        return amount;
+    }
+    (amount as i128 * free / gb_ms as i128) as Nanos
+}
+
 /// One closed interval of machines' usage feed (`GET /v1/usage`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Interval {
@@ -356,7 +367,8 @@ fn ms_of(rfc3339: &str) -> Option<i64> {
 
 /// An interval as line items, one per calendar month it falls in (UTC): priced at list, per
 /// millisecond. Running, or reserved in any state, pays compute and disk; asleep or stopped pays
-/// the disk alone. A running VM of 64 GB or more that isn't reserved adds to its run's 10-minute
+/// the disk alone, which a plan has some of for free ([`asleep_free`], taken off each month's
+/// statement). A running VM of 64 GB or more that isn't reserved adds to its run's 10-minute
 /// minimum (a [`Floor`] keyed by machine and run, so the intervals a move splits a run into count
 /// as one start).
 pub fn price(prices: &Prices, i: &Interval) -> Result<Vec<Usage>, String> {
@@ -411,6 +423,7 @@ pub fn price(prices: &Prices, i: &Interval) -> Result<Vec<Usage>, String> {
             quantity: ms as f64 / 3_600_000.0,
             unit: "hours".into(),
             amount_nanos: rate.amount(ms),
+            asleep_gb_ms: if compute { 0 } else { ms * i.disk_gb as i64 },
             at_ms: at,
             floor: floor_due.then(|| Floor {
                 key: format!("machines:run:{}:{}", i.machine, i.run),
@@ -492,6 +505,16 @@ mod tests {
             "0.584000000",
             "asleep: the disk"
         );
+    }
+
+    #[test]
+    fn sleeping_disk_is_free_up_to_the_plans() {
+        // 8 GB asleep for a whole month, against 16, 8, 4 and 0 GB free.
+        let (month, amount) = (30 * 24 * HOUR_MS, 576_000_000);
+        for (free, off) in [(16, amount), (8, amount), (4, amount / 2), (0, 0)] {
+            assert_eq!(asleep_free(amount, 8 * month, free, month), off, "{free} GB");
+        }
+        assert_eq!(asleep_free(0, 0, 0, month), 0);
     }
 
     #[test]

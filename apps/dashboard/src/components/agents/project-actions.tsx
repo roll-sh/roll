@@ -345,7 +345,7 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
         />
         <input value={sbName} onChange={(e) => setSbName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
         {chosen && (
-          <SandboxCheckout size={chosen}>
+          <SandboxCheckout size={chosen} freeGb={list.asleep_free_gb}>
             <button type="submit" className={`${primary} shrink-0`} disabled={full}>
               Rent and clone
             </button>
