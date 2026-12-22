@@ -47419,6 +47419,19 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Prepared transaction witnesses** (a364-35, 2026-12-23).
+Each new R2PC v2 PREPARE stores its database, timestamp and GID under a
+second key ending in the full transaction ID. Either finish deletes both
+records atomically. Recovery checks both directions before restoring locks,
+filtering unlogged writes or replaying logical changes. A lone v2 GID warns
+and stays out of pg_prepared_xacts. An orphan or mismatch blocks recovery.
+The finishing session rechecks the witness while holding the exclusive claim.
+A read error allows retry. Loss of a live witness fences the store until restart.
+Older readers refuse v2 records. Finish all prepared transactions before downgrade.
+Legacy v1 records still open with a warning and require independent verification.
+No outcome history is kept. Loss of both deletions remains undetectable.
+See BENCH for the WAL costs and downgrade checks.
+
 **User keys that are prefixes of other keys** (a364-34b, 2026-12-23).
 Compare the full key before the inverted timestamp in memory, seeks and
 merges. Split an SST block before a strict extension so byte seeks still work.
@@ -47432,7 +47445,7 @@ Older compactions could lose newer values or deletes, reverting updates or
 resurrecting finished GIDs and stale names. Warnings name surviving suspect
 GIDs and relations even across files. The directory cannot reveal every lost version.
 Check prepared outcomes against an external transaction log before finishing them.
-Audit aliases and restore from backup if needed. See BENCH for costs. A separate 2PC guard is pending.
+Audit aliases and restore from backup if needed. See BENCH for costs.
 
 **Synchronous WAL groups on fresh sectors** (a364-32, 2026-12-22).
 On Linux glibc with 512-byte statx direct I/O alignment, write each

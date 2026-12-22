@@ -36317,6 +36317,31 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Prepared transaction witness (a364-35, 2026-12-23)
+
+The verify build's `prepared_wal_pairs_the_state_and_witness` replayed the two
+WAL records of each read-only prepare and finish. It re-encoded the same
+entries with and without the witness using WalWriter::append. Byte counts
+include framing and exclude sector padding.
+
+| GID bytes | Action | Without witness | With witness | Added |
+|---:|---|---:|---:|---:|
+| 4 | PREPARE | 145 | 179 | 34 |
+| 4 | COMMIT PREPARED | 31 | 49 | 18 |
+| 199 | PREPARE | 537 | 767 | 230 |
+| 199 | ROLLBACK PREPARED | 227 | 245 | 18 |
+
+PREPARE adds 30 bytes plus the GID length and another byte at 115 bytes.
+Either finish adds 18 bytes and one point read. The entry count can also
+cross a varint boundary. Both entries share the same durability decision.
+An SST ingest uses the extra entry directly. Physical writes depend on padding.
+
+Downgrade probe with the unmodified reader from `4be66b0943`. Both a copy
+after durable PREPARE before shutdown and the cleanly closed directory
+failed with “corrupt prepared transaction state” at open. With the database
+removed from `prepared_dbs` both failed on first connection. The older v1
+fixture in `prefix_catalog_keys_and_prepared_gids_survive_restart` still loads.
+
 ## MVCC user-key order follow-up (a364-34b, 2026-12-23)
 
 | Plain dist base / revised fix | Ops/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB | Cycles change |
