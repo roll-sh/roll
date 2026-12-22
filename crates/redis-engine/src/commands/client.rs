@@ -134,18 +134,18 @@ pub struct Mem {
 /// it), the client struct, the static reply buffer, argv, MULTI state, watched keys, pub/sub
 /// and tracking prefix dictionaries, and the reply list.
 pub fn mem(v: &View, d: &Derived, stats: Option<&crate::client::ConnStats>, current: Option<&[Bytes]>) -> Mem {
-    const CLIENT_STRUCT: u64 = 1280;
+    const CLIENT_STRUCT: u64 = 640;
     let load = |f: fn(&crate::client::ConnStats) -> u64| stats.map_or(0, f);
     let unparsed = load(|s| s.qbuf.load(Ordering::Relaxed));
     let parsed = load(|s| s.pending_input.load(Ordering::Relaxed));
-    // The command being run is still in the query buffer, parsed into argv (a connection counts
-    // it among its parsed input already).
+    // The command being run, parsed into argv (a connection counts it among its parsed input).
     let (cur_qbuf, argv_mem, argc) = current.map_or((0, 0, 0), |a| {
         (redis_proto::command_len(a) as u64, a.iter().map(|x| x.len() as u64).sum::<u64>(), a.len() as u64)
     });
     // The arguments of a command still being read have left the query buffer for argv.
     let argv_mem = argv_mem + load(|s| s.partial_argv.load(Ordering::Relaxed));
-    let qbuf = unparsed + if parsed > 0 { parsed } else { cur_qbuf };
+    // A command that used the buffer up has left it empty; one with more behind it hasn't yet.
+    let qbuf = if unparsed == 0 && parsed <= cur_qbuf { 0 } else { unparsed + parsed.max(cur_qbuf) };
     // The query buffer while there's input or the client keeps its own (see `qbuf_owned`).
     let owned = load(|s| u64::from(s.qbuf_owned.load(Ordering::Relaxed))) == 1;
     let (qbuf_free, qbuf_alloc) = if qbuf == 0 && !owned {

@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn matches_redis_bytes() {
-        // PFADD h a b c on redis:8 gives these bytes.
+        // PFADD h a b c on Valkey gives these bytes.
         let mut s = new_sparse();
         for e in [b"a", b"b", b"c"] {
             assert_eq!(hll_add(&mut s, e, 3000), 1);

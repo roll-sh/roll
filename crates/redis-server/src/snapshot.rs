@@ -1,5 +1,5 @@
 //! The production snapshot format: an RDB file (version [`rdb::RDB_VERSION`]), the same bytes
-//! `SAVE` would write in Redis 8.
+//! `SAVE` would write in Valkey 9.2.
 
 use crate::Database;
 use crate::persist::SnapshotCodec;

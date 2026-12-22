@@ -8192,7 +8192,6 @@ dependencies = [
  "roll-crypto",
  "rustc_apfloat",
  "tracing",
- "xxhash-rust",
 ]
 
 [[package]]

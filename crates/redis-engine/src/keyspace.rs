@@ -1,6 +1,6 @@
 //! The keyspace of one database: keys and their entries, reached through views ([`KvRef`],
 //! [`KvMut`]) rather than references to stored structs, so entries can be laid out compactly
-//! (Redis 8's `kvobj`: key, metadata and a small string value in one allocation).
+//! (key, metadata and a small string value in one allocation, as Valkey embeds them in its objects).
 //!
 //! Each key is one allocation: a 12-byte header (LRU, how Valkey would hold the object, flags,
 //! lengths), the expiry when there is one, the key's bytes, then a string value of up to
@@ -9,7 +9,7 @@
 //! short string is one 32-byte allocation.
 //!
 //! Two of Redis' dicts index the nodes ([`PtrDict`]): all keys, and the keys with a TTL (as
-//! Redis 8's `expires` holds the same kvobjs). Neither copies keys; a node that has to move
+//! Valkey's `expires` holds the same objects). Neither copies keys; a node that has to move
 //! (its value outgrew it, it gained an expiry) is re-pointed in both.
 
 use crate::dict::DictStats;

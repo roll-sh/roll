@@ -286,7 +286,7 @@ CONFIG REWRITE extra
 !sort CONFIG GET slaveof replicaof REPLICAOF
 !sort CONFIG GET hz *hz* nosuch
 
-# Redis 8.10.3 replication compression settings.
+# Replication compression settings.
 !sort CONFIG GET repl-compression repl-compression-max-latency
 CONFIG SET repl-compression 1
 CONFIG SET repl-compression-max-latency 0

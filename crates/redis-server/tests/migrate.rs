@@ -1,5 +1,5 @@
-//! MIGRATE between two roll servers; every reply is what Redis 8.10.2 answers in the same
-//! situation (recorded with two `redis:8.10.3-alpine` containers).
+//! MIGRATE between two roll servers; every reply is what Valkey 9.2.2 answers in the same
+//! situation (recorded with two containers).
 
 use redis_engine::{Config, Reply};
 use redis_server::client::RespClient;
@@ -10,7 +10,7 @@ async fn cmd(c: &mut RespClient, line: &str) -> Reply {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn migrate_like_redis() {
+async fn migrate_like_valkey() {
     let a = start_single(Database::new("a", Config::default(), 1), None).await.unwrap();
     let b = start_single(Database::new("b", Config::default(), 1), None).await.unwrap();
     let mut ca = RespClient::connect(a).await.unwrap();

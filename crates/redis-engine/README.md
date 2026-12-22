@@ -4,9 +4,9 @@ The Redis-compatible data engine behind roll's serverless Redis. It is pure and 
 `Engine` is one shard (16 logical databases). `redis-server` wraps each shard in a mutex and adds
 networking, tenancy, persistence and replication.
 
-The goal is **byte-for-byte reply compatibility with Redis 8**. Every reply, error message,
-encoding name (`OBJECT ENCODING`), keyspace notification and edge case should match. When in doubt,
-ask a real Redis (see Testing).
+The reference is **Valkey 9.2**, and the goal is byte-for-byte reply compatibility with it. Every
+reply, error message, encoding name (`OBJECT ENCODING`), keyspace notification and edge case should
+match. When in doubt, ask a real Valkey (see Testing) or read its source (BSD-3-Clause).
 
 ## Layout
 
@@ -17,11 +17,11 @@ ask a real Redis (see Testing).
 | `commands/*.rs` | one module per family, each exports `pub static COMMANDS: &[Command]` |
 | `commands/mod.rs` | `Command`, flags, `cmd!` / `container!` macros, `Error`, arg helpers |
 | `types/*.rs` | aggregate types (`List`, `Hash`, `Set`, `ZSet`, `Stream`) |
-| `dict.rs` | chained hash table with incremental rehash and Redis-exact SCAN cursors |
+| `dict.rs` | chained hash table with incremental rehash and SCAN cursors that survive it |
 | `pack.rs` | `Pack`, a listpack-like compact encoding for small aggregates |
 | `value.rs` | `Value`, `Entry`, `Kind`, `Str` (`SmallVec<[u8; 22]>`) |
 | `hub.rs` | pub/sub and MONITOR (`Sink` is how out-of-band data reaches a client) |
-| `acl/` | users, selectors, permission bitmaps (`index.rs`; `spec.rs` is generated from Redis' commands.def), ACL LOG; `commands/acl.rs` is the `ACL` command |
+| `acl/` | users, selectors, permission bitmaps (`index.rs`; `spec.rs` is generated from Valkey's commands), ACL LOG; `commands/acl.rs` is the `ACL` command |
 | `config.rs` | `CONFIG GET/SET` parameters |
 | `notify.rs` | keyspace notification classes |
 | `decimal.rs` | INCRBYFLOAT arithmetic (quad-precision behaviour of Redis on arm64) |
@@ -107,8 +107,8 @@ it does). `mem()` must be O(1).
 
 1. **Unit tests** next to the code (`cargo test -p redis-engine`). Use `Engine::standalone()` and
    `Client::new(1)`; call `engine.call(&mut client, &args)`.
-2. **Differential tests against real Redis**: scripts in `crates/redis-server/tests/compat/*.txt`
-   run against `redis:8-alpine` in Docker and against roll; every reply must be identical. See the
+2. **Differential tests against real Valkey**: scripts in `crates/redis-server/tests/compat/*.txt`
+   run against `valkey/valkey:9.2.2-alpine` in Docker and against roll; every reply must be identical. See the
    syntax at the top of `crates/redis-server/tests/compat.rs`.
 
    ```sh
@@ -116,7 +116,19 @@ it does). `mem()` must be O(1).
    cargo test -p redis-server --test compat                            # all
    ```
 
-   Each run starts its own throwaway container. To poke at real Redis by hand, start your own
-   (`docker run -d --rm --name <unique-name> redis:8-alpine`, then `docker exec <name> redis-cli …`).
+   Each run starts its own throwaway container. To poke at real Valkey by hand, start your own
+   (`docker run -d --rm --name <unique-name> valkey/valkey:9.2.2-alpine`, then `docker exec <name> valkey-cli …`).
 
-`docs/redis-8.10-commands.txt` is the full command list of the reference server.
+3. **Fuzzing**: `crates/redis-server/tests/fuzz_diff.rs` sends random commands to both servers and
+   prints where they differ (`ROLL_FUZZ_REDIS=<host:port of a Valkey>`).
+
+## Not like Valkey
+
+- Path hashes (`PHSET`, `PHGET`, … `PHSCAN`) and `HOTKEYS` aren't implemented.
+- Valkey's modules (JSON, Bloom filters, search) aren't part of this engine.
+- A number a script stores with `SET` is `embstr` in Valkey, `int` here (`OBJECT ENCODING`).
+- `MEMORY USAGE` and `MEMORY STATS` report roll's own memory.
+- Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
+
+A feature comes from Valkey's documentation, source or behaviour. Don't read or port the source of
+Redis 7.4 or later, or of its modules: it is under another licence.

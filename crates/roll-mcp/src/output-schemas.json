@@ -13869,12 +13869,6 @@
      "null"
     ]
    },
-   "redis_version": {
-    "type": [
-     "string",
-     "null"
-    ]
-   },
    "region": {
     "type": [
      "string",
@@ -13896,6 +13890,12 @@
    "tls": {
     "type": [
      "boolean",
+     "null"
+    ]
+   },
+   "valkey_version": {
+    "type": [
+     "string",
      "null"
     ]
    }
