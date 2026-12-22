@@ -530,6 +530,12 @@ commit that has an image, which includes its own, and that commit's own run find
 deploy. If both push, the first immutable tag wins. Unset the variable to build on GitHub only,
 and stop the VM as well (`builder/provision.sh stop`) to return all publication to Actions.
 
+**Its size** (`builder/machine.json`: 10 vCPUs, 32 GB) is what the host can spare, not what the
+build could use. roll machines places or wakes nothing on a host that was over 65% busy in the last
+ten minutes, and the fleet has one 24-thread host: a 16-vCPU builder (tried 2026-12-22) kept every
+sandbox and bot asleep with `no_capacity` for as long as it compiled. Raise it only with a host
+of its own.
+
 **When it's down.** Each deploy that compiles Rust also runs `builder/provision.sh ensure`: a
 stopped or failed VM is started, and one that won't start is replaced by a new one (at most one
 in six hours; its disk holds only caches). A builder that runs but published nothing while GitHub

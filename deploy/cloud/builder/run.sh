@@ -32,6 +32,9 @@ if [[ -z ${SHIPPING:-} && -s /root/.aws/credentials ]]; then
   export SHIPPING=1
   exec > >(ship) 2>&1
 fi
+# .cargo/config.toml holds a checkout to 4 jobs; this is a machine of its own.
+CARGO_BUILD_JOBS=$(nproc)
+export CARGO_BUILD_JOBS
 echo "builder: $(nproc) CPUs, $(free -g | awk '/^Mem/ {print $2}') GB of memory, $(df -Pm . | awk 'END {print $4}') MB of disk free"
 
 url=https://github.com/roll-sh/roll
