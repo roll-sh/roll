@@ -47299,6 +47299,21 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Explicit WAL commit delays** (cand/a364-27f, 2026-12-22).
+Default zero skips sibling tracking, allocation and sleep. A synchronous
+WAL leader with positive commit_delay counts top-level XID locks across
+open databases. Idle writers count. Lock waiters, prepared transactions
+and aborted blocks do not. Like MinimumActiveBackends this is a hint.
+SET LOCAL applies through COMMIT. Two-phase operations use the issuing
+session. Internal transactions use server settings and skip the current
+backend. Index-AM and sizing writes request no delay. The leader sleeps
+with WAL append open, then takes the file and sync prefix together.
+Tests cover EIO with four followers and fencing during the delay.
+Dropped automatic gathering after four writers with 16 idle transactions
+on four busy CPUs fell from 8820 to 1773 TPS. BENCH has the 27e costs.
+Open for positive delays with siblings required: session commits pin
+open databases through the flush and scan locks under the sync lock.
+
 **Recover after a failed storage sync** (cand/a364-30, 2026-12-22).
 Serialize the WAL directory sync with MANIFEST publication and fence on
 EIO. A failed file open can still retry. The failing client sees PANIC
