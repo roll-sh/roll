@@ -237,7 +237,7 @@ pub fn data_key(t: &Table, row: &[Value], rowid: Option<i64>) -> Vec<u8> {
                 encode_value(&mut k, &row[*c], false);
             }
         }
-        None => encode_value(&mut k, &Value::Int8(rowid.unwrap_or(0)), false),
+        None => crate::storage::keys::put_int_key(&mut k, rowid.unwrap_or(0)),
     }
     k
 }

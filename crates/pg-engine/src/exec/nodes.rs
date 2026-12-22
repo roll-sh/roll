@@ -2928,8 +2928,20 @@ fn merge_moves<'p>(mut input: &'p Arc<Plan>, exprs: &[Expr], ctx: &ExecCtx) -> (
     if !exprs.iter().all(plain) {
         return (input, exprs);
     }
+    // INSERT SELECT can add a projection just to give unknown literals
+    // their target types. Apply those replacements to the generated row
+    // itself. Every other expression must still run once, in its position.
+    let assigns_literals = |outputs: &[Expr], generated: &[Expr]| {
+        generated.len() == outputs.len()
+            && outputs.iter().zip(generated).enumerate().all(|(i, (out, src))| match out {
+                Expr::Col(j, _) => *j == i && plain(src),
+                Expr::Const(..) => matches!(src, Expr::Const(..)),
+                _ => false,
+            })
+    };
     while let Plan::Project { input: below, exprs: moves } = &**input
-        && moves.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+        && (moves.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+            || matches!(&**below, Plan::FunctionScan { .. }) && assigns_literals(&exprs, moves))
         && let Some(merged) = exprs.iter().map(|e| super::agg::through_projection(e, moves)).collect::<Option<Vec<_>>>()
     {
         exprs = merged;
