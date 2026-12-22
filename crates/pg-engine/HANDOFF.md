@@ -47419,6 +47419,21 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**User keys that are prefixes of other keys** (a364-34, 2026-12-22).
+Compare the full key before the inverted timestamp in memory, seeks and
+merges. Split an SST block before a strict extension so byte seeks still work.
+On first open, check unmarked files and sort affected blocks in memory.
+Recheck those blocks on reopen until compaction. WAL and SST codecs are unchanged.
+**One-way upgrade** on the next MANIFEST write, including a flush,
+compaction or clean shutdown. Older binaries refuse version 6. Even files
+without prefix pairs can form one across files. Column blocks stay off by default.
+Older compactions could discard a tombstone, resurrecting a finished GID
+or a stale relation name. Surviving versions resolve by timestamp. An erased
+delete cannot be detected from the directory alone. Warnings name suspect
+GIDs and relations. Check prepared outcomes against an external transaction
+log before finishing them, audit catalog aliases and restore from backup if needed.
+See BENCH for upgrade and steady-state costs. A separate durable 2PC guard is pending.
+
 **Synchronous WAL groups on fresh sectors** (a364-32, 2026-12-22).
 On Linux glibc with 512-byte statx direct I/O alignment, write each
 group to new sectors. Pad inside the last record's length and CRC,

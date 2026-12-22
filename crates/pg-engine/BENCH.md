@@ -36317,6 +36317,53 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## MVCC user-key order (a364-34, 2026-12-22)
+
+| Plain dist base / candidate | Rows, transactions or queries/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB |
+|---|---:|---:|---:|---:|---:|
+| pgbench load | 294536 / 281162 | 1.59 / 1.56 | 10966 / 10976 | 4333 / 4344 | — |
+| TPC-B 8 | 3884 / 3914 | 536.12 / 533.26 | 309554 / 310368 | 690578 / 689667 | 59.1 / 59.3 |
+| OLTP load | 251092 / 230672 | 3.36 / 3.53 | 22668 / 22678 | 11129 / 11725 | — |
+| Indexed UPDATE 8 | 37257 / 37416 | 83.94 / 84.22 | 85478 / 85489 | 196667 / 198928 | 97.5 / 97.7 |
+| Indexed UPDATE 32 | 37072 / 36234 | 94.86 / 97.40 | 98032 / 98514 | 224231 / 232166 | 174.8 / 174.1 |
+| INSERT 8 | 39196 / 37193 | 77.88 / 81.34 | 80161 / 81240 | 175263 / 181708 | 176.1 / 176.1 |
+| Point 8 | 105660 / 99218 | 34.46 / 36.76 | 39163 / 39233 | 82364 / 88335 | 127.7 / 128.7 |
+| Range 100, c8 | 21829 / 21566 | 171.49 / 172.89 | 535471 / 537342 | 580517 / 591099 | 128.9 / 130.1 |
+| Analytic load | 237699 / 230766 | 4.52 / 4.61 | 38261 / 38362 | 16190 / 16259 | — |
+| Text sort | 15.6 / 14.8 | 64368.00 / 67649.04 | 498596369 / 498639640 | 219842268 / 230168203 | 156.9 / 161.1 |
+| Hash aggregate | 45.0 / 43.0 | 63498.75 / 66966.21 | 305008591 / 305027918 | 215094990 / 221899358 | 147.9 / 148.1 |
+| Index range | 152.5 / 143.1 | 6564.00 / 7024.21 | 65244549 / 65709222 | 20425762 / 21609447 | 136.8 / 138.1 |
+
+| Mean cumulative SST totals | Files | Blocks | Bytes | Records | Files marked for prefix search |
+|---|---:|---:|---:|---:|---:|
+| pgbench load | 7 / 7 | 980 / 980 | 1240283.5 / 1240284.5 | 200116.0 / 200116.0 | — / 0 |
+| OLTP load | 12 / 12 | 2076 / 2076 | 5485994.0 / 5485994.5 | 556242.0 / 556242.0 | — / 0 |
+| Analytic load | 20 / 20 | 8904 / 8904.5 | 25032707.0 / 25042106.0 | 1608250.0 / 1608250.0 | — / 0 |
+| After shutdown | 24 / 24 | 14417 / 14417.5 | 31038333.5 / 31050341.5 | 1608358.0 / 1608358.0 | — / 0 |
+
+| Conditions | Details |
+|---|---|
+| Lane B, plain dist | `9de507923e` vs `5759b6ce32`, base/new/new/base, fresh server per pass with `--cache-mb 2048`, default row blocks, fsync and synchronous commits on. Foreign load 0.19 cores (peak 0.56). |
+| Loads | Timed through CHECKPOINT, per account for pgbench scale 1 and OLTP 100k, per fact for analytic 200k. SST totals across databases include preceding cells. The old manifest has no flag. Neither candidate run marked a file for prefix search. The final means differ by 0.5 blocks and 0.039% bytes. |
+| Transactions | 28k prepared TPC-B at c8 j4 (connection instructions 300635 / 302728), 160k and 192k indexed updates at c8 and c32, 160k inserts, then restore balances before 128k point and 16k range reads at c8. Server counters through CHECKPOINT, TPS excludes it. |
+| Queries | One warmup then 12 repetitions per pass. Throughput from mean psql query time. CPU and counters from the server cgroup, peak anon + shmem sampled every 200 ms. |
+| Validation | Zero transaction errors. Account signatures, insert counts and analytic results agreed. INSERT p99 rose from 0.426 to 0.479 ms and point p99 from 0.155 to 0.164 ms. |
+| Cost | Both pairs lost throughput on INSERT (5.0%, 5.2%) and point reads (4.9%, 7.3%). INSERT used 1.35% more instructions. Point reads used 0.18% more but took 7.25% more cycles. The relative contributions of the comparator and binary layout remain unmeasured. |
+| Comparisons | Plain dist disassembly of Merge::min shows one memcmp for equal lengths, one over the shorter user part for different lengths. A tie on unequal version lengths is possible only for short codec inputs. |
+
+| Legacy open, plain dist on lane B, warm filesystem | Start through first row, ms | Peak RSS through first row, KiB | Reordered blocks and source map, bytes |
+|---|---:|---:|---:|
+| Original on independent copies | 35.9 / 36.8 | 53916 / 52968 | — |
+| Candidate on independent copies | 487.2 / 479.0 | 54368 / 54368 | 9680 |
+| Candidate reopen with v6 manifest | 32.8 | 53332 | 9680 |
+
+| Upgrade check | Result |
+|---|---|
+| 10M rows, 128 MiB cache, 0.21 foreign cores | 11 SSTs, 37907 blocks, 105620261 bytes. All opens returned 10M rows and GIDs x and xx. Warnings named both GIDs and public.t and public.tbb. |
+| Kill during second upgrade after 12640859 bytes read | Original v4 MANIFEST and SST checksums unchanged, restart completed. Original binary refused v6 on startup. |
+| Old `7a928238c8` fixture | Both prepared transactions committed on the new binary. Repaired view used 15600 bytes. |
+| Forced boundaries on the original binary | Old compaction lost 7 of 9 tombstones. Finishing xx again succeeded for both outcomes. ROLLBACK then COMMIT exposed a rolled-back insert. RENAME left both names readable. |
+
 ## Direct WAL sectors (a364-32, 2026-12-22)
 
 | Plain dist base / split writes | TPS | CPU µs/op | User instructions/op | User kcycles/op | Charged B/op | Peak MiB | p99 ms |
