@@ -15,7 +15,8 @@ pub static COMMANDS: &[Command] = &[
 ];
 
 pub fn multi(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    cx.client.multi = Some(Multi::default());
+    cx.client.used_multi = true;
+    cx.client.multi = Some(Multi { db: cx.client.db, ..Multi::default() });
     Ok(Reply::Ok)
 }
 
@@ -30,6 +31,7 @@ pub fn discard(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 
 pub fn watch(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let now = cx.now;
+    cx.client.used_multi = true;
     for k in &args[1..] {
         cx.eng.watch(cx.client, k, now);
     }
@@ -121,7 +123,7 @@ pub fn exec(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let start = cx.eng.effects.len();
     let mut replies = Vec::with_capacity(m.queued.len());
     cx.eng.exec_out_bytes = format!("*{}\r\n", m.queued.len()).len() as u64;
-    cx.client.executing = Some((m.queued.len() as i64, m.queued.iter().flatten().map(|a| a.len()).sum()));
+    cx.client.executing = Some((m.queued.len() as i64, m.argument_memory()));
     // A debugging session ending inside the transaction closes the client after its reply:
     // the rest still runs, but its replies are dropped (a forked session's child has only the
     // ones before it).

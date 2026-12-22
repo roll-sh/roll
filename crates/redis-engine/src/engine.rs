@@ -297,7 +297,7 @@ pub struct Engine {
     pub debug: crate::commands::debug::Switches,
 }
 
-/// The arguments as SLOWLOG and MONITOR show them: secrets replaced by `(redacted)`, like Redis'
+/// The arguments as SLOWLOG and MONITOR show them: secrets replaced by `(redacted)`, like Valkey'
 /// `redactClientCommandArgument` (passwords, ACL rules, sensitive configs).
 pub(crate) fn redacted<'a>(full: &str, args: &'a [Bytes]) -> std::borrow::Cow<'a, [Bytes]> {
     let hide: Vec<usize> = match full {
@@ -548,6 +548,12 @@ impl Engine {
         Some(end)
     }
 
+    /// May this server decide by itself that a key expired? Not a replica, nor in `import-mode`,
+    /// where the source of the import sends the deletions.
+    pub(crate) fn expires_keys(&self) -> bool {
+        !self.replica && !self.cfg.import_mode
+    }
+
     /// Paused clients also pause expiry and eviction.
     pub(crate) fn pause_active(&self, now: i64) -> bool {
         self.clients.failover_pause || self.clients.pause.is_some_and(|(end, _)| end > now)
@@ -613,9 +619,6 @@ impl Engine {
             tail.extend_from_slice(b"' ");
         }
         let name = redis_proto::escape_prefix(&args[0], 128);
-        if args.len() == 1 {
-            return Reply::Error(format!("ERR unknown command '{name}'"));
-        }
         Reply::Error(format!("ERR unknown command '{name}', with args beginning with: {}", redis_proto::escape(&tail)))
     }
 
@@ -749,7 +752,13 @@ impl Engine {
             client.user = self.acl.read().default_user();
         }
         if mode != Mode::Replay
-            && let Err(d) = client.user.check(cmd, args) {
+            && let Err(d) = {
+                let mut dbs = client.databases(self.cfg.databases);
+                if full_name == "exec" {
+                    dbs.current = client.db;
+                }
+                client.user.check(cmd, args, dbs)
+            } {
                 if top && let Some(m) = client.multi.as_mut() {
                     m.error = true;
                 }
@@ -771,6 +780,11 @@ impl Engine {
             if deny_oom {
                 m.error = true;
                 return Outcome::Reply(self.reject(full_name, commands::OOM.into()));
+            }
+            if full_name == "select"
+                && let Some(db) = crate::util::parse_i64(&args[1]).filter(|n| (0..self.cfg.databases as i64).contains(n))
+            {
+                m.db = db as usize;
             }
             m.queued.push(args.to_vec());
             return Outcome::Reply(Reply::status("QUEUED"));
@@ -1082,12 +1096,12 @@ impl Engine {
 
     /// A blocked command ends without running again (timeout, CLIENT UNBLOCK): account for it
     /// now (`updateStatsOnUnblock`).
-    fn count_unblocked(&mut self, w: &Waiter, failed: bool) {
+    fn count_unblocked(&mut self, w: &Waiter, rejected: bool) {
         let Ok((cmd, full)) = Self::resolve_as(&w.args, true) else { return };
         self.count_call(&w.client, full, cmd, &w.args, w.micros, &w.timeout_reply, now_ms(), Mode::Unblock);
-        if failed {
-            self.cmdstats.get_mut(full).unwrap().failed += 1;
-            self.stats.failed_calls += 1;
+        if rejected {
+            self.cmdstats.get_mut(full).unwrap().rejected += 1;
+            self.stats.rejected_calls += 1;
         }
         if let Some(e) = self.clients.by_id.get(&w.client.id) {
             e.stats.cmds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1166,7 +1180,7 @@ impl Engine {
                 && h.has_expiring()
                 && h.min_expire() <= now
                 && mode != Mode::Replay
-                && !self.replica
+                && self.expires_keys()
                 && self.debug.active_expire
                 && !self.pause_active(now)
             {
@@ -1178,8 +1192,9 @@ impl Engine {
             // The primary decides when keys expire; it will send the DEL.
             return false;
         }
-        // Replicas, and a primary during CLIENT PAUSE, hide the key without deleting it.
-        if self.replica || self.pause_active(now) {
+        // Replicas, a server importing data and a primary during CLIENT PAUSE hide the key
+        // without deleting it.
+        if !self.expires_keys() || self.pause_active(now) {
             return true;
         }
         self.delete_expired(db, key);
@@ -1516,7 +1531,7 @@ impl Engine {
         if max == 0 || self.used_memory() <= max {
             return true;
         }
-        if self.cfg.maxmemory_policy == Policy::NoEviction || self.pause_active(now) {
+        if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {
             return false;
         }
         let start = Instant::now();
@@ -1597,7 +1612,7 @@ impl Engine {
 
     /// One active-expiry pass (call ~`hz` times a second). Returns keys expired.
     pub fn active_expire(&mut self, budget_us: u64) -> usize {
-        if self.replica || !self.debug.active_expire {
+        if !self.expires_keys() || !self.debug.active_expire {
             return 0;
         }
         let now = now_ms();

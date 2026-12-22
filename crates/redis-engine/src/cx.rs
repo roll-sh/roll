@@ -243,6 +243,10 @@ impl<'a> Cx<'a> {
         if !self.eng.sig.empty.is_empty() {
             self.eng.flush_empty();
         }
+        // The source of an import sees expired keys as they are.
+        if self.client.import_source && self.eng.cfg.import_mode {
+            return false;
+        }
         self.eng.expire_if_needed(self.client.db, key, self.now, self.mode)
     }
 

@@ -113,7 +113,7 @@ fn expire_generic(cx: &mut Cx, args: &[Bytes], secs: bool, absolute: bool) -> Cm
     if !ok {
         return Ok(Reply::Int(0));
     }
-    if when <= cx.now && !cx.eng.replica && cx.mode != crate::engine::Mode::Replay {
+    if when <= cx.now && cx.eng.expires_keys() && cx.mode != crate::engine::Mode::Replay {
         // Expiring in the past deletes the key.
         cx.delete(key);
         cx.notify(notify::GENERIC, "del", key);
@@ -249,13 +249,12 @@ pub struct ScanOpts {
     pub count: usize,
     pub kind: Option<Kind>,
     /// Type name given but unknown: return nothing (Redis 7.x behaviour).
-    pub bad_type: bool,
     pub novalues: bool,
 }
 
 impl ScanOpts {
     pub fn parse(args: &[Bytes], allow_type: bool) -> Result<Self, Error> {
-        let mut o = ScanOpts { pattern: None, count: 10, kind: None, bad_type: false, novalues: false };
+        let mut o = ScanOpts { pattern: None, count: 10, kind: None, novalues: false };
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
@@ -273,8 +272,7 @@ impl ScanOpts {
             } else if allow_type && eq(a, "type") && i + 1 < args.len() {
                 match Kind::parse(&args[i + 1]) {
                     Some(k) => o.kind = Some(k),
-                    // Redis 8 returns no keys for an unknown type name.
-                    None => o.bad_type = true,
+                    None => return Err(Error::msg(format!("ERR unknown type name '{}'", String::from_utf8_lossy(&args[i + 1])))),
                 }
                 i += 2;
             } else if !allow_type && eq(a, "novalues") {
@@ -312,7 +310,7 @@ pub fn scan_db(cx: &mut Cx, cursor: u64, o: &ScanOpts) -> (u64, Vec<Str>) {
             cx.peek(&k);
             continue;
         }
-        if o.bad_type || o.kind.is_some_and(|t| t != kind) || !o.matches(&k) {
+        if o.kind.is_some_and(|t| t != kind) || !o.matches(&k) {
             continue;
         }
         out.push(k);
@@ -521,7 +519,7 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         Err(_) => return Err(Error::new("ERR Bad data format")),
     };
     let deleted = replace && cx.delete(key);
-    if at != 0 && at <= now && !cx.eng.replica && cx.mode != crate::engine::Mode::Replay {
+    if at != 0 && at <= now && cx.eng.expires_keys() && cx.mode != crate::engine::Mode::Replay {
         // Already expired: nothing is created; a replaced key is deleted.
         if deleted {
             let del = if cx.cfg().lazyfree_lazy_server_del { "UNLINK" } else { "DEL" };

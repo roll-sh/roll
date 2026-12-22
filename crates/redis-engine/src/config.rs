@@ -135,6 +135,7 @@ pub struct Config {
     pub timeout: u64,
     pub lazyfree_lazy_eviction: bool,
     pub lazyfree_lazy_expire: bool,
+    pub import_mode: bool,
     pub lazyfree_lazy_server_del: bool,
     pub lazyfree_lazy_user_del: bool,
     pub lazyfree_lazy_user_flush: bool,
@@ -201,6 +202,7 @@ impl Default for Config {
             timeout: 0,
             lazyfree_lazy_eviction: true,
             lazyfree_lazy_expire: true,
+            import_mode: false,
             lazyfree_lazy_server_del: true,
             lazyfree_lazy_user_del: true,
             lazyfree_lazy_user_flush: true,
@@ -240,7 +242,22 @@ pub const DENY_LOADING: u16 = 1 << 4;
 pub const MULTI_ARG: u16 = 1 << 5;
 pub const VOLATILE: u16 = 1 << 6;
 const MODIFIABLE: u16 = 0;
-const DEBUG: u16 = 0;
+const DEBUG: u16 = 1 << 7;
+
+/// CONFIG INFO's names of the flags, in its order (an alias has one more, `alias`).
+pub const FLAG_NAMES: &[(u16, &str)] = &[
+    (IMMUTABLE, "immutable"),
+    (SENSITIVE, "sensitive"),
+    (DEBUG, "debug"),
+    (MULTI_ARG, "multi-arg"),
+    (HIDDEN, "hidden"),
+    (PROTECTED, "protected"),
+    (DENY_LOADING, "deny-loading"),
+    (ALIAS, "alias"),
+    (VOLATILE, "volatile"),
+];
+/// Not on a [`Param`]: added for the name an alias is asked by.
+pub const ALIAS: u16 = 1 << 8;
 
 /// Numeric parse/print flags.
 const INTEGER: u8 = 0;
@@ -481,8 +498,7 @@ pub fn memtoull(s: &str) -> Option<u64> {
     if digits.is_empty() || digits.len() >= 128 {
         return None;
     }
-    let val = digits.parse::<u64>().unwrap_or(u64::MAX);
-    Some(if val > u64::MAX / mul { u64::MAX } else { val * mul })
+    Some(digits.parse::<u64>().ok()?.wrapping_mul(mul))
 }
 
 /// `memtoull` with Redis' error text, for callers outside the table.
@@ -700,7 +716,7 @@ pub static PARAMS: &[Param] = &[
     boolean("lua-enable-insecure-api", Some("lua-enable-deprecated-api"), MODIFIABLE | HIDDEN | PROTECTED, false),
     boolean("extended-redis-compatibility", None, MODIFIABLE, false),
     boolean("enable-debug-assert", None, IMMUTABLE | HIDDEN, false),
-    boolean("import-mode", None, DEBUG | MODIFIABLE, false),
+    at!(boolean("import-mode", None, DEBUG | MODIFIABLE, false), b!(import_mode)),
     boolean("io-threads-always-active", None, MODIFIABLE | HIDDEN, false),
     boolean("mptcp", None, IMMUTABLE, false),
     // String configs
@@ -833,7 +849,7 @@ pub static PARAMS: &[Param] = &[
     signed("watchdog-period", None, MODIFIABLE | HIDDEN, 0, INT_MAX, 0, INTEGER),
     signed("shutdown-timeout", None, MODIFIABLE, 0, INT_MAX, 10, INTEGER),
     signed("repl-diskless-sync-max-replicas", None, MODIFIABLE, 0, INT_MAX, 0, INTEGER),
-    signed("rdma-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
+    signed("rdma-port", None, MODIFIABLE, 0, 65535, 0, INTEGER).apply(|_| Err(NO_RDMA.into())),
     signed("rdma-rx-size", None, IMMUTABLE, 64 << 10, 16 << 20, 1 << 20, INTEGER),
     signed("rdma-completion-vector", None, IMMUTABLE, -1, 1024, -1, INTEGER),
     signed("cluster-message-gossip-perc", None, MODIFIABLE | HIDDEN, 1, 100, 10, INTEGER),
@@ -947,6 +963,7 @@ pub static PARAMS: &[Param] = &[
         c.notify = notify::parse_flags(argv[0]).ok_or("Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.")?;
         Ok(true)
     }),
+    special("rdma-bind", None, MODIFIABLE | MULTI_ARG, |_| String::new(), |_, _| Err(NO_RDMA.into())),
     special("bind", None, MODIFIABLE | MULTI_ARG, get_bind, |c, argv| {
         if argv.len() > 16 {
             return Err("Too many bind addresses specified.".into());
@@ -960,6 +977,7 @@ pub static PARAMS: &[Param] = &[
     special("latency-tracking-info-percentiles", None, MODIFIABLE | MULTI_ARG, get_percentiles, set_percentiles),
 ];
 
+const NO_RDMA: &str = "No RDMA building support.";
 pub const DIR: &str = "/data";
 
 fn extra_str(c: &Config, name: &str, default: &str) -> String {
@@ -1205,6 +1223,29 @@ fn set_percentiles(c: &mut Config, argv: &[&str]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The parameters any of `patterns` matches, by name, aliases included. A name without glob
+/// characters is looked up directly (hidden parameters too).
+pub fn matching(patterns: &[&[u8]]) -> BTreeMap<&'static str, &'static Param> {
+    let mut out = BTreeMap::new();
+    for pattern in patterns {
+        if !pattern.iter().any(|c| b"[*?".contains(c)) {
+            if let Some((name, p)) = std::str::from_utf8(pattern).ok().and_then(|n| find(n).map(|p| (n, p))) {
+                // An alias answers to the name it was asked by.
+                out.insert(p.alias.filter(|a| a.eq_ignore_ascii_case(name)).unwrap_or(p.name), p);
+            }
+            continue;
+        }
+        for p in PARAMS.iter().filter(|p| p.flags & HIDDEN == 0) {
+            for name in std::iter::once(p.name).chain(p.alias) {
+                if crate::util::glob_match(pattern, name.as_bytes(), true) {
+                    out.insert(name, p);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The parameter named `name` (or one of its aliases), case-insensitively.
 pub fn find(name: &str) -> Option<&'static Param> {
     /// Lowercase names and aliases, the first parameter claiming a name winning.
@@ -1285,33 +1326,14 @@ impl Config {
         }
     }
 
-    /// `CONFIG GET pattern`: matching `(name, value)` pairs by name, aliases included. A name
-    /// without glob characters is looked up directly (hidden parameters too).
+    /// `CONFIG GET pattern`: matching `(name, value)` pairs (see [`matching`]).
     pub fn get(&self, pattern: &[u8]) -> Vec<(&'static str, String)> {
         self.get_all(&[pattern])
     }
 
     /// `configGetCommand`: what any of `patterns` matches, once each.
     pub fn get_all(&self, patterns: &[&[u8]]) -> Vec<(&'static str, String)> {
-        let mut out: BTreeMap<&'static str, String> = BTreeMap::new();
-        for pattern in patterns {
-            if !pattern.iter().any(|c| b"[*?".contains(c)) {
-                if let Some((name, p)) = std::str::from_utf8(pattern).ok().and_then(|n| find(n).map(|p| (n, p))) {
-                    // An alias answers to the name it was asked by.
-                    let name = p.alias.filter(|a| a.eq_ignore_ascii_case(name)).unwrap_or(p.name);
-                    out.entry(name).or_insert_with(|| p.get(self));
-                }
-                continue;
-            }
-            for p in PARAMS.iter().filter(|p| p.flags & HIDDEN == 0) {
-                for name in std::iter::once(p.name).chain(p.alias) {
-                    if crate::util::glob_match(pattern, name.as_bytes(), true) {
-                        out.entry(name).or_insert_with(|| p.get(self));
-                    }
-                }
-            }
-        }
-        out.into_iter().collect()
+        matching(patterns).into_iter().map(|(name, p)| (name, p.get(self))).collect()
     }
 
     /// One parameter, like a one-pair CONFIG SET.
@@ -1338,7 +1360,8 @@ impl Config {
                 first_err = Some(SetError::Failed(name.to_string(), why.into()));
                 continue;
             }
-            if params.iter().any(|q| std::ptr::eq(*q, p)) {
+            // A parameter and its alias count as two.
+            if params.iter().zip(pairs).any(|(q, (n, _))| std::ptr::eq(*q, p) && n.eq_ignore_ascii_case(name)) {
                 first_err = Some(SetError::Failed(name.to_string(), "duplicate parameter".into()));
             }
             params.push(p);
@@ -1432,6 +1455,6 @@ mod tests {
         assert_eq!(memtoull("5k"), Some(5000));
         assert_eq!(memtoull(""), None);
         assert_eq!(memtoull("-1"), None);
-        assert_eq!(memtoull("99999999999999999999gb"), Some(u64::MAX));
+        assert_eq!(memtoull("99999999999999999999gb"), None);
     }
 }

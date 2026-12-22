@@ -92,7 +92,7 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
     let mut sortby: Option<&Bytes> = None;
     let mut store: Option<&Bytes> = None;
     let mut gets: Vec<&Bytes> = Vec::new();
-    let full_access = cx.mode == Mode::Replay || cx.client.user.clone().full_key_access(cx.cmd, args);
+    let full_access = cx.mode == Mode::Replay || cx.client.user.clone().full_key_access(cx.cmd, args, cx.client.databases(cx.cfg().databases));
     let mut j = 2;
     while j < args.len() {
         let left = args.len() - j - 1;

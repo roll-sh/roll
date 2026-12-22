@@ -53,6 +53,7 @@ pub static COMMANDS: &[Command] = &[
     cmd!("readwrite", 1, LOADING | STALE | FAST, 0, 0, 0, readwrite, Cluster),
     cmd!("asking", 1, FAST, 0, 0, 0, asking, Cluster),
     container!("cluster", 0, Cluster, CLUSTER),
+    cmd!("clusterscan", -2, READONLY, 1, 1, 1, cluster_disabled, Cluster),
     container!("client", 0, Connection, super::client::CLIENT),
     container!("config", 0, Server, CONFIG),
     // Bare COMMAND lists every command (arity -1, unlike other containers).
@@ -65,24 +66,28 @@ pub static COMMANDS: &[Command] = &[
     cmd!("debug", -2, ADMIN | NOSCRIPT | LOADING | STALE | DANGEROUS, 0, 0, 0, super::debug::debug, Server),
 ];
 
-/// Cluster mode is disabled (as on a standalone Redis): every subcommand answers so.
+/// Cluster mode is disabled (as on a standalone Valkey): every subcommand answers so.
 static CLUSTER: &[Command] = &[
     cmd!("addslots", -3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("addslotsrange", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("bumpepoch", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("cancelslotmigrations", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("count-failure-reports", 3, ADMIN | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("countkeysinslot", 3, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("delslots", -3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("delslotsrange", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("failover", -2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("flushslot", -3, WRITE | ADMIN | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("flushslots", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("forget", 3, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("getkeysinslot", 4, STALE, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("getslotmigrations", 2, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("info", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("keyslot", 3, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("links", 2, STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("meet", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
+    cmd!("migrateslots", -4, ADMIN | STALE | NO_ASYNC_LOADING, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("myid", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("myshardid", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
     cmd!("nodes", 2, LOADING | STALE, 0, 0, 0, cluster_disabled, Cluster),
@@ -105,6 +110,7 @@ static CONFIG: &[Command] = &[
     cmd!("resetstat", 2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, config_resetstat, Server),
     cmd!("rewrite", 2, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, config_rewrite, Server),
     cmd!("help", 2, LOADING | STALE, 0, 0, 0, config_help, Server),
+    cmd!("info", -3, ADMIN | NOSCRIPT | LOADING | STALE, 0, 0, 0, config_info, Server),
 ];
 
 static COMMAND: &[Command] = &[
@@ -456,6 +462,7 @@ pub fn reset(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     cx.client.name = None;
     cx.client.no_touch = false;
     cx.client.no_evict = false;
+    cx.client.import_source = false;
     cx.client.readonly = false;
     cx.client.reply_mode = ReplyMode::On;
     cx.eng.clients.disable_tracking(id);
@@ -522,6 +529,34 @@ pub fn config_resetstat(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 /// CONFIG SET values persist with the database anyway.
 pub fn config_rewrite(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     Err(Error::new("ERR The server is running without a config file"))
+}
+
+/// CONFIG INFO pattern [pattern ...]: each parameter's type, flags and what it takes.
+fn config_info(_cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    use crate::config::Ty;
+    let list = |v: Vec<String>| Reply::Array(v.into_iter().map(Reply::bulk_str).collect());
+    let patterns: Vec<&[u8]> = args[2..].iter().map(|p| &p[..]).collect();
+    let infos = crate::config::matching(&patterns).into_iter().map(|(name, p)| {
+        let other = if name == p.name { p.alias } else { Some(p.name) };
+        let flags = p.flags | if name == p.name { 0 } else { crate::config::ALIAS };
+        let (ty, takes) = match &p.ty {
+            Ty::Bool(_) => ("bool", None),
+            Ty::Str { .. } => ("string", None),
+            Ty::Special { .. } => ("special", None),
+            Ty::Enum { values, .. } => ("enum", Some(("values", values.iter().map(|(n, _)| n.to_string()).collect()))),
+            Ty::Num { min, max, .. } => ("numeric", Some(("range", vec![min.to_string(), max.to_string()]))),
+        };
+        let flags = crate::config::FLAG_NAMES.iter().filter(|(bit, _)| flags & bit != 0).map(|(_, n)| n.to_string()).collect();
+        let mut out = vec![
+            (Reply::bulk("name"), Reply::bulk(name)),
+            (Reply::bulk("type"), Reply::bulk(ty)),
+            (Reply::bulk("flags"), list(flags)),
+        ];
+        out.extend(other.map(|o| (Reply::bulk("alias"), Reply::bulk(o))));
+        out.extend(takes.map(|(k, v)| (Reply::bulk(k), list(v))));
+        Reply::Map(out)
+    });
+    Ok(Reply::Array(infos.collect()))
 }
 
 pub fn config_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {

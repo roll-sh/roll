@@ -677,7 +677,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
              rdb_last_load_keys_expired:{}\r\nrdb_last_load_keys_loaded:{}\r\naof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:{}\r\n\
              aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:{}\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:{}\r\naof_rewrites_consecutive_failures:0\r\n\
              aof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\n\
-             slot_migration_fork_in_progress:0\r\nforkless_estimated_seconds_remaining:-1\r\n",
+             slot_migration_fork_in_progress:0\r\n",
             p.child.as_ref().map_or(0, |c| c.keys),
             eng.dirty(),
             p.in_progress(ChildKind::Rdb) as i32,
@@ -704,6 +704,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
                 p.aof_rewrite_scheduled as i32,
             );
         }
+        s.push_str("forkless_estimated_seconds_remaining:-1\r\n");
     }
 
     if want.has("stats") {
@@ -730,7 +731,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
              client_query_buffer_limit_disconnections:{qbuf_disconnections}\r\nclient_output_buffer_limit_disconnections:{obuf_disconnections}\r\nreply_buffer_shrinks:{}\r\nreply_buffer_expands:{}\r\n\
              eventloop_cycles:{}\r\neventloop_duration_sum:{}\r\neventloop_duration_cmd_sum:{}\r\ninstantaneous_eventloop_cycles_per_sec:{}\r\ninstantaneous_eventloop_duration_usec:{}\r\n\
              eventloop_priority_cycles:0\r\neventloop_priority_duration_sum:0\r\neventloop_priority_duration_cmd_sum:0\r\n\
-             acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n",
+             acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\nacl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:{}\r\n",
             counters.connections,
             st.commands,
             m.command.get(),
@@ -781,6 +782,7 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             acl[1],
             acl[2],
             acl[3],
+            acl[4],
         );
     }
 
@@ -940,7 +942,11 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
         let _ = write!(
             s,
             "used_memory_module_external:0\r\neventloop_duration_aof_sum:0\r\neventloop_duration_cron_sum:{}\r\neventloop_duration_max:{}\r\neventloop_cmd_per_cycle_max:{}\r\n\
-             eventloop_priority_duration_max:0\r\neventloop_priority_cmd_per_cycle_max:0\r\nio_threaded_reads_pending:0\r\nio_threaded_writes_pending:0\r\n",
+             eventloop_priority_duration_max:0\r\neventloop_priority_cmd_per_cycle_max:0\r\nio_threaded_reads_pending:0\r\nio_threaded_writes_pending:0\r\n\
+             forkless_fallbacks_module:0\r\nforkless_fallbacks_slot_import:0\r\nforkless_fallbacks_exclude_data:0\r\nforkless_fallbacks_missing_inband_repl:0\r\n\
+             forkless_fallbacks_compression:0\r\nforkless_current_item_ms:-1\r\nforkless_current_queue_length:0\r\nforkless_queue_length_target:0\r\n\
+             forkless_dbentries_queued:0\r\nforkless_dbentries_processed:0\r\n\
+             repl_throttle_more_events:0\r\nrepl_throttle_less_events:0\r\nrepl_throttle_current_clients:0\r\n",
             m.cron_us, m.duration_max_us, m.cmds_per_cycle_max,
         );
     }

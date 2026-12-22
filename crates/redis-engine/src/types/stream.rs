@@ -354,7 +354,8 @@ pub struct Trim {
 #[derive(Clone, Debug, Default)]
 pub struct Entries {
     nodes: BTreeMap<StreamId, Node>,
-    rax: RaxShape,
+    /// The nodes of Valkey's radix tree over `nodes`' keys, without its root.
+    rax_nodes: usize,
     length: u64,
     last_id: StreamId,
     first_id: StreamId,
@@ -401,11 +402,9 @@ impl Entries {
         self.nodes.len()
     }
 
-    /// `radix-tree-nodes`: the node count of Redis' rax holding these master IDs (fixed 16-byte
-    /// keys with inlined leaves): the root, every branching prefix, and every child of a
-    /// branching prefix that is not a full key.
+    /// `radix-tree-nodes`: the node count of the rax that holds these master IDs in Valkey.
     pub fn rax_nodes(&self) -> usize {
-        self.rax.live
+        1 + self.rax_nodes
     }
 
     pub fn mem(&self) -> usize {
@@ -449,7 +448,7 @@ impl Entries {
                 self.mem = self.mem + tail.mem() - before;
             }
             self.nodes.insert(id, node);
-            self.rax.insert(&id.to_be_bytes());
+            self.rax_nodes += rax_delta(&self.nodes, id);
         }
         let (&master, node) = self.nodes.iter_mut().next_back().expect("tail node");
         let old_mem = node.mem();
@@ -562,7 +561,7 @@ impl Entries {
         if node.count == 1 {
             let m = node.mem();
             self.nodes.remove(&master);
-            self.rax.remove(&master.to_be_bytes());
+            self.rax_nodes -= rax_delta(&self.nodes, master);
             self.mem -= m;
         } else {
             node.data[p] |= FLAG_DELETED;
@@ -706,241 +705,45 @@ impl Entries {
         self.length += node.count as u64;
         self.mem += node.mem();
         self.nodes.insert(master, node);
-        self.rax.insert(&master.to_be_bytes());
+        self.rax_nodes += rax_delta(&self.nodes, master);
     }
 }
 
-/// The shape of Redis' radix tree holding the node master IDs (fixed 16-byte keys with values
-/// inlined into their leaf parents, as in 8.x). Only the structure is kept — enough to report
-/// `radix-tree-nodes` exactly, which depends on the insert/delete history (deletions don't
-/// always recompress). This mirrors `raxInsertAt` / `raxRemove` in `rax.c`.
-#[derive(Clone, Debug)]
-struct RaxShape {
-    nodes: Vec<RaxNode>,
-    free: Vec<u32>,
-    head: u32,
-    live: usize,
+/// The first differing byte of two 16-byte big-endian IDs (16 when they're equal).
+fn common_bytes(a: StreamId, b: StreamId) -> u32 {
+    let n = |i: StreamId| (i.ms as u128) << 64 | i.seq as u128;
+    (n(a) ^ n(b)).leading_zeros() / 8
 }
 
-#[derive(Clone, Debug, Default)]
-struct RaxNode {
-    compr: bool,
-    /// Edge bytes (sorted) or the compressed string.
-    data: Vec<u8>,
-    /// Child nodes; empty for leaf parents (whose slots hold the values).
-    kids: Vec<u32>,
-}
-
-const RAX_KEY_LEN: usize = 16;
-
-impl Default for RaxShape {
-    fn default() -> Self {
-        RaxShape { nodes: vec![RaxNode::default()], free: Vec::new(), head: 0, live: 1 }
+/// How many nodes the master ID `k` adds to a compressed radix tree (`rax.c`) that holds the
+/// other `nodes`: the tree's shape follows from its keys alone, so its node count can be kept
+/// without the tree. Every key ends in a leaf of its own, and what lies between two branching
+/// bytes is one node.
+fn rax_delta(nodes: &BTreeMap<StreamId, Node>, k: StreamId) -> usize {
+    const KEY: u32 = 16;
+    let prev = nodes.range(..k).next_back().map(|(&i, _)| i);
+    let next = nodes.range(k..).map(|(&i, _)| i).find(|&i| i != k);
+    let shared = |o: Option<StreamId>| o.map(|o| common_bytes(o, k));
+    // The byte where `k` leaves the tree.
+    let Some(at) = shared(prev).max(shared(next)) else { return 1 };
+    let leaf = 1 + (at + 1 < KEY) as usize;
+    // The keys that share `k`'s first `at` bytes.
+    let n = (k.ms as u128) << 64 | k.seq as u128;
+    let below = u128::MAX.checked_shr(at * 8).unwrap_or(0);
+    let id = |n: u128| StreamId::new((n >> 64) as u64, n as u64);
+    let (lo, hi) = (id(n & !below), id(n | below));
+    let mut group = nodes.range(lo..=hi).map(|(&i, _)| i).filter(|&i| i != k);
+    let first = group.next().expect("a neighbour shares the prefix");
+    let last = group.next_back().unwrap_or(first);
+    let end = common_bytes(first, last);
+    if end == at {
+        return leaf;
     }
-}
-
-/// Where a walk stopped.
-struct RaxStop {
-    node: u32,
-    consumed: usize,
-    /// Split position in a compressed node, or the slot of a found key.
-    pos: usize,
-    found: bool,
-    /// Parents walked through, with the child index taken.
-    stack: Vec<(u32, usize)>,
-}
-
-impl RaxShape {
-    fn alloc(&mut self, n: RaxNode) -> u32 {
-        self.live += 1;
-        match self.free.pop() {
-            Some(i) => {
-                self.nodes[i as usize] = n;
-                i
-            }
-            None => {
-                self.nodes.push(n);
-                (self.nodes.len() - 1) as u32
-            }
-        }
-    }
-
-    fn release(&mut self, i: u32) {
-        self.live -= 1;
-        self.nodes[i as usize] = RaxNode::default();
-        self.free.push(i);
-    }
-
-    fn step(&self, i: u32) -> usize {
-        let n = &self.nodes[i as usize];
-        if n.compr { n.data.len() } else { 1 }
-    }
-
-    /// `raxLowWalk`.
-    fn walk(&self, key: &[u8; RAX_KEY_LEN]) -> RaxStop {
-        let mut h = self.head;
-        let mut i = 0;
-        let mut j = 0;
-        let mut stack = Vec::new();
-        while !self.nodes[h as usize].data.is_empty() && i < RAX_KEY_LEN {
-            let n = &self.nodes[h as usize];
-            if n.compr {
-                j = 0;
-                while j < n.data.len() && i < RAX_KEY_LEN && n.data[j] == key[i] {
-                    j += 1;
-                    i += 1;
-                }
-                if j != n.data.len() {
-                    break;
-                }
-            } else {
-                match n.data.iter().position(|&c| c == key[i]) {
-                    Some(p) => j = p,
-                    None => {
-                        j = n.data.len();
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            let idx = if n.compr { 0 } else { j };
-            if i == RAX_KEY_LEN {
-                return RaxStop { node: h, consumed: i, pos: idx, found: true, stack };
-            }
-            stack.push((h, idx));
-            h = n.kids[idx];
-            j = 0;
-        }
-        RaxStop { node: h, consumed: i, pos: j, found: false, stack }
-    }
-
-    fn insert(&mut self, key: &[u8; RAX_KEY_LEN]) {
-        let stop = self.walk(key);
-        if stop.found {
-            return;
-        }
-        let (mut h, mut i, j) = (stop.node, stop.consumed, stop.pos);
-        if self.nodes[h as usize].compr {
-            // Split the compressed node at `j` (ALGO 1).
-            let old = std::mem::take(&mut self.nodes[h as usize]);
-            let next = old.kids.first().copied();
-            let postfix_len = old.data.len() - j - 1;
-            let postfix = if postfix_len > 0 {
-                let n = RaxNode { compr: postfix_len > 1, data: old.data[j + 1..].to_vec(), kids: next.into_iter().collect() };
-                Some(self.alloc(n))
-            } else {
-                next
-            };
-            let split = RaxNode { compr: false, data: vec![old.data[j]], kids: postfix.into_iter().collect() };
-            if j == 0 {
-                self.nodes[h as usize] = split;
-            } else {
-                let sp = self.alloc(split);
-                self.nodes[h as usize] = RaxNode { compr: j > 1, data: old.data[..j].to_vec(), kids: vec![sp] };
-                h = sp;
-            }
-        }
-        loop {
-            let n = &mut self.nodes[h as usize];
-            if n.data.is_empty() && RAX_KEY_LEN - i > 1 {
-                n.compr = true;
-                n.data = key[i..].to_vec();
-                n.kids.clear();
-                return;
-            }
-            let pos = n.data.iter().position(|&c| c > key[i]).unwrap_or(n.data.len());
-            if i + 1 == RAX_KEY_LEN {
-                n.data.insert(pos, key[i]);
-                return;
-            }
-            let child = self.alloc(RaxNode::default());
-            let n = &mut self.nodes[h as usize];
-            n.data.insert(pos, key[i]);
-            n.kids.insert(pos, child);
-            h = child;
-            i += 1;
-        }
-    }
-
-    fn remove(&mut self, key: &[u8; RAX_KEY_LEN]) {
-        let RaxStop { node: h, pos: slot, found, mut stack, .. } = self.walk(key);
-        if !found {
-            return;
-        }
-        {
-            let n = &mut self.nodes[h as usize];
-            if !n.compr && n.data.len() > 1 {
-                n.data.remove(slot);
-                return;
-            }
-            *n = RaxNode::default();
-        }
-        let mut cur = h;
-        let mut child = None;
-        while cur != self.head {
-            child = Some(cur);
-            self.release(cur);
-            cur = stack.pop().expect("non-head node has a parent").0;
-            let n = &self.nodes[cur as usize];
-            if !n.compr && n.data.len() != 1 {
-                break;
-            }
-        }
-        let Some(child) = child else { return };
-        {
-            let n = &mut self.nodes[cur as usize];
-            if n.compr {
-                *n = RaxNode::default();
-            } else {
-                let p = n.kids.iter().position(|&k| k == child).expect("child of parent");
-                n.kids.remove(p);
-                n.data.remove(p);
-            }
-            if n.data.len() != 1 {
-                return;
-            }
-        }
-        // Recompression: climb to the topmost single-child ancestor, then merge the chain below
-        // it, stopping before a multi-child node or a leaf parent.
-        let mut start = cur;
-        let parent = loop {
-            match stack.pop() {
-                None => break None,
-                Some((p, _)) => {
-                    let n = &self.nodes[p as usize];
-                    if !n.compr && n.data.len() != 1 {
-                        break Some(p);
-                    }
-                    start = p;
-                }
-            }
-        };
-        let mut depth: usize = stack.iter().map(|&(n, _)| self.step(n)).sum();
-        if let Some(p) = parent {
-            depth += self.step(p);
-        }
-        let mut chain = vec![start];
-        let mut h = start;
-        while !self.nodes[h as usize].data.is_empty() {
-            depth += self.step(h);
-            h = self.nodes[h as usize].kids[0];
-            let n = &self.nodes[h as usize];
-            if (!n.compr && n.data.len() != 1) || depth + self.step(h) == RAX_KEY_LEN {
-                break;
-            }
-            chain.push(h);
-        }
-        if chain.len() > 1 {
-            let mut data = Vec::new();
-            for &c in &chain {
-                data.extend_from_slice(&self.nodes[c as usize].data);
-            }
-            for &c in &chain[1..] {
-                self.release(c);
-            }
-            self.nodes[start as usize] = RaxNode { compr: true, data, kids: vec![h] };
-        }
-    }
+    // `k` splits the node that covers byte `at`: `start..end`.
+    let before = nodes.range(..lo).next_back().map(|(&i, _)| i);
+    let after = nodes.range(hi..).map(|(&i, _)| i).find(|&i| i > hi);
+    let start = shared(before).max(shared(after)).map_or(0, |b| b + 1);
+    leaf + (at > start) as usize + (at + 1 < end) as usize
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1376,7 +1179,7 @@ impl Stream {
             };
             if whole {
                 let n = ent.nodes.remove(&master).unwrap();
-                ent.rax.remove(&master.to_be_bytes());
+                ent.rax_nodes -= rax_delta(&ent.nodes, master);
                 ent.mem -= n.mem();
                 ent.length -= entries;
                 deleted += entries;
@@ -1442,7 +1245,7 @@ mod tests {
         }
         assert_eq!(s.len(), 250);
         assert_eq!(s.entries.node_count(), 3);
-        assert_eq!(s.entries.rax_nodes(), 5);
+        assert_eq!(s.entries.rax_nodes(), 8);
         let all: Vec<_> = s.entries.range(StreamId::MIN, StreamId::MAX).map(|e| e.id.ms).collect();
         assert_eq!(all, (1..=250).collect::<Vec<_>>());
         let rev: Vec<_> = s.entries.rev_range(id(10, 0), id(20, 0)).map(|e| e.id.ms).collect();
@@ -1494,31 +1297,20 @@ mod tests {
 
     #[test]
     fn rax_count_shapes() {
-        let key = |ms: u64| StreamId::new(ms, 0).to_be_bytes();
-        let mut r = RaxShape::default();
-        assert_eq!(r.live, 1);
-        r.insert(&key(1));
-        assert_eq!(r.live, 1);
-        r.insert(&key(11));
-        assert_eq!(r.live, 4);
-        r.insert(&key(21));
-        assert_eq!(r.live, 5);
-        // Deleting doesn't fold the leaf parent back into the compressed prefix.
-        r.remove(&key(1));
-        assert_eq!(r.live, 4);
-        r.remove(&key(11));
-        assert_eq!(r.live, 2);
-        r.remove(&key(21));
-        assert_eq!(r.live, 1);
-        r.insert(&key(5));
-        assert_eq!(r.live, 1);
-        // Keys differing in the last byte share one leaf parent.
-        let mut r = RaxShape::default();
-        r.insert(&StreamId::new(1, 1).to_be_bytes());
-        r.insert(&StreamId::new(1, 2).to_be_bytes());
-        assert_eq!(r.live, 2);
-        r.remove(&StreamId::new(1, 1).to_be_bytes());
-        assert_eq!(r.live, 2);
+        let mut s = Stream::new();
+        let mut nodes = |s: &mut Stream, ms: u64, seq: u64| {
+            s.entries.append(id(ms, seq), &["f", "v"], 4096, 1);
+            s.entries.rax_nodes()
+        };
+        assert_eq!(nodes(&mut s, 1, 0), 2);
+        assert_eq!(nodes(&mut s, 11, 0), 6);
+        assert_eq!(nodes(&mut s, 21, 0), 8);
+        // Two keys that differ in their last byte only.
+        assert_eq!(nodes(&mut s, 21, 1), 10);
+        for (ms, seq, left) in [(11, 0, 8), (21, 1, 6), (21, 0, 2), (1, 0, 1)] {
+            assert!(s.entries.delete(id(ms, seq)));
+            assert_eq!(s.entries.rax_nodes(), left);
+        }
     }
 
     /// Randomized model check of ranges, deletes and exact trimming against a BTreeMap.

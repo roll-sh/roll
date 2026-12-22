@@ -29,7 +29,7 @@ fn bit_offset(cx: &Cx, a: &[u8], hash: bool, bits: u32) -> Result<u64, Error> {
     let use_hash = hash && bits > 0 && a.first() == Some(&b'#');
     let mut v = parse_i64(&a[use_hash as usize..]).ok_or(OFFSET_ERR)?;
     if use_hash {
-        v = v.checked_mul(bits as i64).ok_or(OFFSET_ERR)?;
+        v = v.wrapping_mul(bits as i64);
     }
     if v < 0 || (cx.mode != Mode::Replay && (v as u64 >> 3) >= cx.cfg().proto_max_bulk_len) {
         return Err(OFFSET_ERR);
@@ -134,15 +134,17 @@ fn popcount(s: &[u8]) -> i64 {
 pub fn bitcount(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let ranged = match args.len() {
         2 => false,
-        4 | 5 => true,
+        3..=5 => true,
         _ => return Err(SYNTAX),
     };
-    let (mut start, mut end, mut isbit) = (0i64, 0i64, false);
+    let (mut start, mut end, mut isbit) = (0i64, -1i64, false);
     if ranged {
         start = int(&args[2])?;
-        end = int(&args[3])?;
         if args.len() == 5 {
             isbit = parse_unit(&args[4])?;
+        }
+        if args.len() >= 4 {
+            end = int(&args[3])?;
         }
     }
     let Some(s) = cx.get_str(&args[1])? else { return Ok(Reply::Int(0)) };
@@ -260,13 +262,9 @@ enum BitOp {
     Or,
     Xor,
     Not,
-    Diff,
-    Diff1,
-    AndOr,
-    One,
 }
 
-/// BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE destkey key [key …]
+/// BITOP AND|OR|XOR|NOT destkey key [key …]
 pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let o = &args[1];
     let op = if eq(o, "and") {
@@ -277,24 +275,12 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         BitOp::Xor
     } else if eq(o, "not") {
         BitOp::Not
-    } else if eq(o, "diff") {
-        BitOp::Diff
-    } else if eq(o, "diff1") {
-        BitOp::Diff1
-    } else if eq(o, "andor") {
-        BitOp::AndOr
-    } else if eq(o, "one") {
-        BitOp::One
     } else {
         return Err(SYNTAX);
     };
     let keys = &args[3..];
     if op == BitOp::Not && keys.len() != 1 {
         return Err(Error::new("ERR BITOP NOT must be called with a single source key."));
-    }
-    if matches!(op, BitOp::Diff | BitOp::Diff1 | BitOp::AndOr) && keys.len() < 2 {
-        let name = String::from_utf8_lossy(o).to_uppercase();
-        return Err(Error::msg(format!("ERR BITOP {name} must be called with at least two source keys.")));
     }
     let mut exists = Vec::with_capacity(keys.len());
     for k in keys {
@@ -315,24 +301,11 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         let mut out = vec![0u8; maxlen];
         for (i, o) in out.iter_mut().enumerate() {
             let x = at(srcs[0], i);
-            let rest = || srcs[1..].iter().fold(0u8, |acc, s| acc | at(s, i));
             *o = match op {
                 BitOp::And => srcs[1..].iter().fold(x, |acc, s| acc & at(s, i)),
                 BitOp::Or => srcs[1..].iter().fold(x, |acc, s| acc | at(s, i)),
                 BitOp::Xor => srcs[1..].iter().fold(x, |acc, s| acc ^ at(s, i)),
                 BitOp::Not => !x,
-                BitOp::Diff => x & !rest(),
-                BitOp::Diff1 => !x & rest(),
-                BitOp::AndOr => x & rest(),
-                BitOp::One => {
-                    let (mut one, mut many) = (0u8, 0u8);
-                    for s in &srcs {
-                        let v = at(s, i);
-                        many |= one & v;
-                        one = (one ^ v) & !many;
-                    }
-                    one
-                }
             };
         }
         out

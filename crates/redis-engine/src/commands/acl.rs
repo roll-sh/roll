@@ -11,14 +11,19 @@ pub static COMMANDS: &[Command] = &[container!("acl", 0, Server, SUBCOMMANDS)];
 
 static SUBCOMMANDS: &[Command] = &[
     cmd!("cat", -2, ACL_FLAGS, 0, 0, 0, acl_cat, Server),
+    cmd!("delrole", -3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_delrole, Server),
     cmd!("deluser", -3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_deluser, Server),
+    cmd!("digest", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_digest, Server),
     cmd!("dryrun", -4, ADMIN | ACL_FLAGS, 0, 0, 0, acl_dryrun, Server),
     cmd!("genpass", -2, ACL_FLAGS, 0, 0, 0, acl_genpass, Server),
+    cmd!("getrole", 3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_getrole, Server),
     cmd!("getuser", 3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_getuser, Server),
     cmd!("list", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_list, Server),
     cmd!("load", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_no_file, Server),
     cmd!("log", -2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_log, Server),
+    cmd!("roles", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_roles, Server),
     cmd!("save", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_no_file, Server),
+    cmd!("setrole", -3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_setrole, Server),
     cmd!("setuser", -3, ADMIN | ACL_FLAGS, 0, 0, 0, acl_setuser, Server),
     cmd!("users", 2, ADMIN | ACL_FLAGS, 0, 0, 0, acl_users, Server),
     cmd!("whoami", 2, ACL_FLAGS, 0, 0, 0, acl_whoami, Server),
@@ -69,18 +74,41 @@ pub fn acl_getuser(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 pub fn acl_list(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
-    let acl = cx.eng.acl.read();
-    Ok(Reply::Array(
-        acl.users()
-            .map(|(name, u)| {
-                let mut line = b"user ".to_vec();
-                line.extend_from_slice(name);
-                line.push(b' ');
-                line.extend_from_slice(&u.rules().describe());
-                Reply::Bulk(line.into())
-            })
-            .collect(),
-    ))
+    Ok(Reply::Array(cx.eng.acl.read().list().into_iter().map(|l| Reply::Bulk(l.into())).collect()))
+}
+
+pub fn acl_digest(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
+    Ok(Reply::bulk_str(cx.eng.acl.read().digest()))
+}
+
+pub fn acl_setrole(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    if let Some(e) = acl::role_name_error(&args[2]) {
+        return Err(Error::msg(format!("ERR {e}")));
+    }
+    cx.eng.acl.write().set_role(&args[2], &args[3..]).map_err(safe_err)?;
+    // Durable, like the users that hold it.
+    if cx.mode != crate::engine::Mode::Replay {
+        cx.also_propagate(0, args.to_vec());
+    }
+    cx.no_propagate();
+    Ok(Reply::Ok)
+}
+
+pub fn acl_delrole(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let n = cx.eng.acl.write().del_roles(&args[2..]).map_err(safe_err)?;
+    if n > 0 && cx.mode != crate::engine::Mode::Replay {
+        cx.also_propagate(0, args.to_vec());
+    }
+    cx.no_propagate();
+    Ok(Reply::Int(n))
+}
+
+pub fn acl_getrole(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    Ok(cx.eng.acl.read().getrole_reply(&args[2]))
+}
+
+pub fn acl_roles(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
+    Ok(Reply::Array(cx.eng.acl.read().roles().map(|(name, _)| Reply::bulk(name)).collect()))
 }
 
 pub fn acl_users(cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
@@ -168,7 +196,7 @@ pub fn acl_dryrun(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !cmd.check_arity(sub.len()) {
         return Err(Error::msg(format!("ERR wrong number of arguments for '{full}' command")));
     }
-    Ok(match user.check(cmd, sub) {
+    Ok(match user.check(cmd, sub, cx.client.databases(cx.cfg().databases)) {
         Ok(()) => Reply::Ok,
         Err(d) => Reply::bulk_str(acl::dryrun_message(&user.name, full, sub, d)),
     })

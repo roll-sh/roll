@@ -43,6 +43,7 @@ static SCRIPT: &[Command] = &[
     Command { since: "5.0.0", ..cmd!("help", 2, LOADING | STALE, 0, 0, 0, script_help, Scripting) },
     Command { since: "2.6.0", ..cmd!("kill", 2, NOSCRIPT | ALLOW_BUSY, 0, 0, 0, script_kill, Scripting) },
     Command { since: "2.6.0", ..cmd!("load", 3, DENYOOM | NOSCRIPT | STALE, 0, 0, 0, script_load, Scripting) },
+    Command { since: "8.0.0", ..cmd!("show", 3, NOSCRIPT | STALE, 0, 0, 0, script_show, Scripting) },
 ];
 
 static FUNCTION: &[Command] = &[
@@ -109,12 +110,9 @@ fn shebang_flags(body: &[u8]) -> Result<(u64, usize), String> {
     }
     let end = body.iter().position(|&c| c == b'\n').ok_or("Invalid script shebang")?;
     let parts = match redis_proto::split_args(&body[..end]) {
-        Some(p) if !p.is_empty() => p,
+        Some(p) if p.first().is_some_and(|e| e.len() >= 2) => p,
         _ => return Err("Invalid engine in script shebang".into()),
     };
-    if parts[0] != b"#!lua" {
-        return Err(format!("Unexpected engine in script shebang: {}", redis_proto::escape(&parts[0])));
-    }
     let mut flags = 0;
     for p in &parts[1..] {
         let Some(list) = p.strip_prefix(b"flags=") else {
@@ -126,6 +124,10 @@ fn shebang_flags(body: &[u8]) -> Result<(u64, usize), String> {
         for f in list.split(|&c| c == b',') {
             flags |= script_flag(f).ok_or_else(|| format!("Unexpected flag in script shebang: {}", String::from_utf8_lossy(f)))?;
         }
+    }
+    let engine = &parts[0][2..];
+    if !engine.eq_ignore_ascii_case(b"lua") {
+        return Err(format!("Could not find scripting engine '{}'", redis_proto::escape(engine)));
     }
     Ok((flags, end))
 }
@@ -447,14 +449,22 @@ impl Scripting {
     fn compile_library(&mut self, name: &str, code: &Bytes, body: &[u8], timeout_ms: u64) -> Result<Library, String> {
         let vm = self.fn_vm();
         let functions = unsafe { run_library(vm, body, timeout_ms)? };
-        let mut fdict = ServerDict::default();
-        for f in &functions {
-            fdict.find(f.name.as_bytes());
-            fdict.add(f.name.as_bytes());
+        let mut lib = Library { name: name.to_string(), code: code.clone(), functions, fdict: ServerDict::default() };
+        let mut bad = lib.functions.is_empty().then_some("No functions registered");
+        for f in &lib.functions {
+            if !valid_name(f.name.as_bytes()) {
+                bad = Some("Function names can only contain letters, numbers, or underscores(_) and must be at least one character long");
+            } else if lib.fdict.find(f.name.as_bytes()).is_some() {
+                bad = Some("Function already exists in the library");
+            } else {
+                lib.fdict.add(f.name.as_bytes());
+                continue;
+            }
+            break;
         }
-        let lib = Library { name: name.to_string(), code: code.clone(), functions, fdict };
-        if lib.functions.is_empty() {
-            return Err("No functions registered".into());
+        if let Some(e) = bad {
+            self.release(&lib);
+            return Err(e.into());
         }
         Ok(lib)
     }
@@ -698,13 +708,13 @@ impl Run {
 
     /// redis.acl_check_cmd: may the caller's user run this?
     pub fn acl_check(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
-        let cmd = match crate::engine::Engine::resolve_as(args, true) {
-            Ok((c, _)) => c,
-            Err(Reply::Error(e)) if e.starts_with("ERR wrong number") => return Err("Wrong number of args for server.acl_check_cmd()"),
-            Err(_) => return Err("Invalid command passed to server.acl_check_cmd()"),
-        };
+        let cmd = crate::commands::lookup(&args[0])
+            .and_then(|c| if c.subs.is_empty() || args.len() == 1 { Some(c) } else { crate::commands::lookup_sub(c, &args[1]) })
+            .ok_or("Invalid command passed to server.acl_check_cmd()")?;
         let user = self.cx().client.user.clone();
-        Ok(user.check(cmd, args).is_ok())
+        let cx = self.cx();
+        let dbs = cx.client.databases(cx.cfg().databases);
+        Ok(user.check(cmd, args, dbs).is_ok())
     }
 
     /// Called every 100k instructions: past the busy threshold the script becomes killable.
@@ -863,13 +873,13 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
         let reply = if rc != 0 {
             let r = if lua_type(l, -1) != LUA_TTABLE {
                 let msg = vm::to_bytes(l, -1).map(|b| redis_proto::escape_prefix(b, 100)).unwrap_or_else(|| "execution failure".into());
-                Reply::Error(format!("ERR Error running script {name}, {msg}").replace(['\r', '\n'], " ").trim_end().to_string())
+                Reply::Error(format!("ERR Error running script, {msg}").replace(['\r', '\n'], " ").trim_end().to_string())
             } else {
                 let info = vm::error_info(l);
                 run.error_counted = info.counted;
                 let mut msg = redis_proto::escape(&info.msg);
                 if let (Some(line), Some(source)) = (&info.line, &info.source) {
-                    msg.push_str(&format!(" script: {name}, on {}:{}.", redis_proto::escape(source), redis_proto::escape(line)));
+                    msg.push_str(&format!(" script: on {}:{}.", redis_proto::escape(source), redis_proto::escape(line)));
                 }
                 Reply::Error(msg.replace(['\r', '\n'], " "))
             };
@@ -918,7 +928,7 @@ fn evalsha_ro(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     eval_generic(cx, args, true, true)
 }
 
-const NOSCRIPT_ERR: Error = Error::new("NOSCRIPT No matching script. Please use EVAL.");
+const NOSCRIPT_ERR: Error = Error::new("NOSCRIPT No matching script.");
 
 fn feed_monitor(cx: &mut Cx, args: &[Bytes]) {
     if cx.eng.hub.has_monitors() {
@@ -1061,6 +1071,12 @@ fn script_flush(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 fn script_exists(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let s = &cx.eng.scripting.scripts;
     Ok(Reply::Array(args[2..].iter().map(|a| Reply::Int(s.contains_key(&String::from_utf8_lossy(a).to_ascii_lowercase()) as i64)).collect()))
+}
+
+/// SCRIPT SHOW sha1: a cached script's source.
+fn script_show(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
+    let sha = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
+    cx.eng.scripting.scripts.get(&sha).map(|s| Reply::Bulk(s.body.clone())).ok_or(NOSCRIPT_ERR)
 }
 
 fn script_load(cx: &mut Cx, args: &[Bytes]) -> CmdResult {

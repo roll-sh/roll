@@ -148,9 +148,13 @@ impl LexRange {
 
 #[inline]
 fn enc_score(s: f64) -> [u8; 8] {
-    // Listpack stores integral scores as integers, which loses the sign of zero.
-    let s = if s == 0.0 { 0.0 } else { s };
-    s.to_le_bytes()
+    unsigned_zero(s).to_le_bytes()
+}
+
+/// A stored score never keeps the sign of zero.
+#[inline]
+fn unsigned_zero(s: f64) -> f64 {
+    s + 0.0
 }
 
 #[inline]
@@ -443,6 +447,7 @@ impl SkipList {
     }
 
     fn alloc(&mut self, score: f64, ele: &[u8], height: usize) -> u32 {
+        let score = unsigned_zero(score);
         let extra = height.saturating_sub(2);
         let up = if extra == 0 { 0 } else { self.alloc_levels(extra) };
         let ele = Str::from_slice(ele);
@@ -606,6 +611,7 @@ impl SkipList {
     /// place), both searches run interleaved, one step each in turn: their pointer chases are
     /// independent, so their cache misses overlap.
     fn update_score(&mut self, x: u32, score: f64) {
+        let score = unsigned_zero(score);
         let n = self.node(x);
         if (n.back == NIL || self.node(n.back).score < score) && (n.next == NIL || self.node(n.next).score > score) {
             self.nodes[x as usize].score = score;
@@ -1794,13 +1800,13 @@ mod tests {
         let mut z = ZSet::new();
         z.insert(&[b'a'; 65], 1.0, lim);
         assert_eq!(z.encoding(), "btree");
-        // -0 becomes 0 in a listpack, stays -0 in a skiplist.
+        // -0 is stored as 0 in both encodings.
         let mut z = ZSet::new();
         z.insert(b"a", -0.0, lim);
         assert!(z.score(b"a").unwrap().is_sign_positive());
         let mut z = ZSet::with_hint(200, 0, lim);
         z.insert(b"a", -0.0, lim);
-        assert!(z.score(b"a").unwrap().is_sign_negative());
+        assert!(z.score(b"a").unwrap().is_sign_positive());
         let items: Vec<(Vec<u8>, f64)> = (0..10).map(|i| (format!("{i}").into_bytes(), i as f64)).collect();
         let z = ZSet::from_sorted(items.iter().map(|(m, s)| (m.as_slice(), *s)), lim);
         assert_eq!(z.encoding(), "listpack");

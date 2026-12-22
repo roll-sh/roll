@@ -25,11 +25,14 @@ pub struct View {
     pub psub: usize,
     pub ssub: usize,
     /// Queued commands in MULTI, -1 outside.
+    pub in_multi: bool,
     pub multi: i64,
     pub multi_mem: usize,
     pub readonly: bool,
     pub no_evict: bool,
     pub no_touch: bool,
+    pub capa_redirect: bool,
+    pub import_source: bool,
     pub monitor: bool,
     pub last_cmd: &'static str,
     pub addr: String,
@@ -37,12 +40,13 @@ pub struct View {
     pub created_ms: i64,
 }
 
-/// Queued commands and their argument bytes (-1 outside MULTI).
+/// Queued commands and the memory of their arguments (no commands for a client that never used
+/// MULTI or WATCH: -1).
 fn multi_of(c: &Client) -> (i64, usize) {
     match (&c.multi, c.executing) {
-        (Some(m), _) => (m.queued.len() as i64, m.queued.iter().flatten().map(|a| a.len()).sum()),
+        (Some(m), _) => (m.queued.len() as i64, m.argument_memory()),
         (None, Some(e)) => e,
-        (None, None) => (-1, 0),
+        (None, None) => (if c.used_multi { 0 } else { -1 }, 0),
     }
 }
 
@@ -58,11 +62,14 @@ impl View {
             sub: c.subs.len(),
             psub: c.psubs.len(),
             ssub: c.ssubs.len(),
+            in_multi: c.multi.is_some() || c.executing.is_some(),
             multi: multi_of(c).0,
             multi_mem: multi_of(c).1,
             readonly: c.readonly,
             no_evict: c.no_evict,
             no_touch: c.no_touch,
+            capa_redirect: c.capa_redirect,
+            import_source: c.import_source,
             monitor: c.monitor,
             last_cmd: c.last_cmd,
             addr: c.addr.clone(),
@@ -88,6 +95,8 @@ impl View {
         self.readonly = c.readonly;
         self.no_evict = c.no_evict;
         self.no_touch = c.no_touch;
+        self.capa_redirect = c.capa_redirect;
+        self.import_source = c.import_source;
         self.monitor = c.monitor;
         self.last_cmd = c.last_cmd;
     }

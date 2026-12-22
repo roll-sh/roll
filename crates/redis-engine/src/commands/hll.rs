@@ -281,7 +281,7 @@ fn sparse_set(s: &mut Str, index: usize, count: u8, max_bytes: usize) -> i32 {
         p += oplen;
         first += span;
     }
-    if span == 0 || p >= end {
+    if span == 0 || p >= end || (is_xzero(s[p]) && p + 2 > end) {
         return -1;
     }
     let op = s[p];
@@ -330,14 +330,10 @@ fn sparse_set(s: &mut Str, index: usize, count: u8, max_bytes: usize) -> i32 {
         if seq.len() > oldlen && s.len() + (seq.len() - oldlen) > max_bytes {
             return promote_and_set(s, index, count);
         }
-        // A truncated XZERO at the very end: Redis writes the sequence but the string only grows
-        // by the length difference, cutting it short.
-        let new_len = s.len() + seq.len() - oldlen;
-        let tail: Str = Str::from_slice(&s[(p + oldlen).min(s.len())..]);
+        let tail: Str = Str::from_slice(&s[p + oldlen..]);
         s.truncate(p);
         s.extend_from_slice(&seq);
         s.extend_from_slice(&tail);
-        s.truncate(new_len);
     }
     // Step 4: merge adjacent VAL opcodes with the same value, scanning up to 5 opcodes from the
     // previous one.
@@ -576,43 +572,41 @@ pub fn pfadd(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !exists {
         *e.str() = new_sparse();
     }
-    let res = {
+    let (updated, corrupt) = {
         let s = e.str();
         let mut updated = 0;
         if !exists {
             updated += 1;
         }
-        let mut corrupt = false;
-        for ele in &args[2..] {
+        let mut corrupt = None;
+        for (i, ele) in args.iter().enumerate().skip(2) {
             match hll_add(s, ele, max_bytes) {
                 1 => updated += 1,
                 -1 => {
-                    corrupt = true;
+                    corrupt = Some(i);
                     break;
                 }
                 _ => {}
             }
         }
-        if !corrupt && updated > 0 {
+        if updated > 0 {
             invalidate_cache(s);
         }
-        if corrupt { Err(INVALIDOBJ) } else { Ok(updated) }
+        (updated, corrupt)
     };
-    match res {
-        Ok(n) if n > 0 => {
-            e.notify(notify::STRING, "pfadd");
-            e.changes(n);
-            Ok(Reply::Int(1))
-        }
-        Ok(_) => {
-            e.unchanged();
-            Ok(Reply::Int(0))
-        }
-        Err(err) => {
-            e.unchanged();
-            Err(err)
-        }
+    if updated > 0 {
+        e.notify(notify::STRING, "pfadd");
+        e.changes(updated);
+    } else {
+        e.unchanged();
     }
+    drop(e);
+    let Some(at) = corrupt else { return Ok(Reply::Int((updated > 0) as i64)) };
+    // What was added before the bad opcode stays: only that is propagated.
+    if updated > 0 {
+        cx.propagate_as(args[..at].to_vec());
+    }
+    Err(INVALIDOBJ)
 }
 
 pub fn pfcount(cx: &mut Cx, args: &[Bytes]) -> CmdResult {

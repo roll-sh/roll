@@ -295,3 +295,9 @@ CONFIG SET repl-compression-max-latency -1
 CONFIG SET repl-compression-max-latency 2147483648
 CONFIG SET repl-compression-max-latency abc
 CONFIG SET repl-compression-max-latency 100
+
+# ---- CONFIG INFO: what every parameter is and takes ----
+!sort CONFIG INFO *
+CONFIG INFO maxmemory lua-time-limit nosuch
+CONFIG INFO nosuch*
+CONFIG INFO

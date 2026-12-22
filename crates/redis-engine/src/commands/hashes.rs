@@ -100,7 +100,7 @@ fn clock(cx: &Cx) -> Clock {
 
 /// `checkAlreadyExpired`: a field with this expiry goes right away.
 fn already_expired(cx: &Cx, at: i64) -> bool {
-    at <= cx.now && !cx.eng.replica && cx.mode != Mode::Replay
+    at <= cx.now && cx.eng.expires_keys() && cx.mode != Mode::Replay
 }
 
 fn limits(cx: &Cx) -> Limits {

@@ -127,8 +127,9 @@ fn strtod_full(s: &[u8]) -> Option<f64> {
 /// `zslParseRange`.
 pub(crate) fn parse_score_range(min: &[u8], max: &[u8]) -> Result<ScoreRange, Error> {
     let one = |a: &[u8]| -> Option<(f64, bool)> {
-        match a.first() {
-            Some(b'(') => Some((strtod_full(&a[1..])?, true)),
+        match a {
+            [] | [b'('] => None,
+            [b'(', rest @ ..] => Some((strtod_full(rest)?, true)),
             _ => Some((strtod_full(a)?, false)),
         }
     };
@@ -395,7 +396,6 @@ enum Agg {
     Sum,
     Min,
     Max,
-    Count,
 }
 
 #[derive(Clone, Copy)]
@@ -432,14 +432,14 @@ impl<'a> Src<'a> {
 }
 
 #[inline]
-fn weighted(score: f64, weight: f64, agg: Agg) -> f64 {
-    if agg == Agg::Count { weight } else { weight * score }
+fn weighted(score: f64, weight: f64) -> f64 {
+    weight * score
 }
 
 #[inline]
 fn aggregate(target: &mut f64, val: f64, agg: Agg) {
     match agg {
-        Agg::Sum | Agg::Count => {
+        Agg::Sum => {
             *target += val;
             if target.is_nan() {
                 *target = 0.0;
@@ -497,8 +497,6 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
                 Agg::Min
             } else if eq(v, "max") {
                 Agg::Max
-            } else if eq(v, "count") {
-                Agg::Count
             } else {
                 return Err(SYNTAX);
             };
@@ -543,14 +541,14 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
         SetOp::Inter => {
             if srcs[0].0.len() > 0 {
                 for (m, s0) in srcs[0].0.iter() {
-                    let mut score = weighted(s0, srcs[0].1, agg);
+                    let mut score = weighted(s0, srcs[0].1);
                     if score.is_nan() {
                         score = 0.0;
                     }
                     let mut all = true;
                     for (src, w, _) in &srcs[1..] {
                         match src.find(&m) {
-                            Some(v) => aggregate(&mut score, weighted(v, *w, agg), agg),
+                            Some(v) => aggregate(&mut score, weighted(v, *w), agg),
                             None => {
                                 all = false;
                                 break;
@@ -575,7 +573,7 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
             let mut acc: HashMap<Cow<[u8]>, f64> = HashMap::with_capacity(srcs.last().map_or(0, |s| s.0.len()));
             for (src, w, _) in &srcs {
                 for (m, s) in src.iter() {
-                    let mut score = weighted(s, *w, agg);
+                    let mut score = weighted(s, *w);
                     if score.is_nan() {
                         score = 0.0;
                     }
@@ -603,6 +601,10 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
     }
     if card_only {
         return Ok(Reply::Int(card as i64));
+    }
+    // Scores are stored without the sign of zero, and the result is a set even when it's only read.
+    for (_, s) in &mut out {
+        *s += 0.0;
     }
     sort_pairs(&mut out);
     match dst {

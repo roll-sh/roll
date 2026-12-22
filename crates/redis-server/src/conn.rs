@@ -1145,7 +1145,7 @@ impl Conn {
             });
         }
         let db = self.db()?.clone();
-        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args) {
+        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args, db.engine(0).cfg.databases) {
             return Some(r);
         }
         if eq(name, "monitor") {

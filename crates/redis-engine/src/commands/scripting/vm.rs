@@ -354,7 +354,7 @@ unsafe fn take_args(l: *mut lua_State) -> Option<Vec<Bytes>> {
     unsafe {
         let argc = lua_gettop(l);
         if argc == 0 {
-            push_error(l, b"Please specify at least one argument for this redis lib call");
+            push_error(l, b"Please specify at least one argument for this call");
             return None;
         }
         let mut args = Vec::with_capacity(argc as usize);
@@ -369,7 +369,7 @@ unsafe fn take_args(l: *mut lua_State) -> Option<Vec<Bytes>> {
         }
         lua_pop(l, argc);
         if args.len() != argc as usize {
-            push_error(l, b"Lua redis lib command arguments must be strings or integers");
+            push_error(l, b"Command arguments must be strings or integers");
             return None;
         }
         Some(args)
@@ -928,18 +928,6 @@ unsafe extern "C" fn register_function(l: *mut lua_State) -> c_int {
                     return RAISE;
                 }
             };
-            let err = if !super::valid_name(def.name.as_bytes()) {
-                Some("Library names can only contain letters, numbers, or underscores(_) and must be at least one character long")
-            } else if load.functions.iter().any(|f| f.name == def.name) {
-                Some("Function already exists in the library")
-            } else {
-                None
-            };
-            if let Some(e) = err {
-                luaL_unref(l, LUA_REGISTRYINDEX, def.lua_ref);
-                push_error(l, e.as_bytes());
-                return RAISE;
-            }
             load.functions.push(def);
             0
         })

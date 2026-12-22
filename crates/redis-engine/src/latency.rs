@@ -196,7 +196,7 @@ impl Monitor {
     /// (fork, AOF fsync and rename, …) keep their advice for completeness.
     pub fn doctor(&self, cx: &ReportCtx) -> String {
         if self.events.is_empty() && cx.threshold_ms == 0 {
-            return "I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n".to_string();
+            return "I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Valkey instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it.\n".to_string();
         }
         #[derive(Default)]
         struct Advice {

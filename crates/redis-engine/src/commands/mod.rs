@@ -13,6 +13,7 @@ pub mod hll;
 pub mod keys;
 pub mod meta;
 pub mod client;
+mod client_filter;
 pub mod info;
 pub mod lolwut;
 pub mod persist;

@@ -9,8 +9,7 @@ use foldhash::fast::RandomState;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Category names in Redis' order (`ACL CAT`, `COMMAND INFO`). The trailing ones are the module
-/// categories `redis:8` ships with (they exist but contain no command here).
+/// Category names in Valkey's order (`ACL CAT`, `COMMAND INFO`).
 pub const CATEGORIES: &[&str] = &[
     "keyspace",
     "read",
@@ -62,6 +61,7 @@ const fn const_eq(a: &str, b: &str) -> bool {
     true
 }
 
+pub const C_KEYSPACE: u32 = cat("keyspace");
 pub const C_WRITE: u32 = cat("write");
 pub const C_READ: u32 = cat("read");
 pub const C_SLOW: u32 = cat("slow");
