@@ -3495,6 +3495,48 @@ G (-21.7%).
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
 
+## DDL memory and connection authentication (cand/a367-21, 2026-12-22)
+
+| Quick scoreboard with SCRAM, fresh clusters, DDL then connect | PostgreSQL 18.6 | roll | roll | PostgreSQL 18.6 |
+|---|---:|---:|---:|---:|
+| DDL start / peak / after CHECKPOINT, MiB | 95.06 / 101.59 / 97.81 | 12.48 / 34.73 / 34.44 | 14.16 / 34.88 / 34.46 | 95.06 / 100.07 / 97.80 |
+| 50 connects with SELECT 1, ms each | 16.339 | 5.522 | 5.960 | 17.022 |
+| Whole connect phase, s | 6.873 | 4.221 | 4.267 | 6.913 |
+| Server CPU, s | 2.569 | 0.340 | 0.340 | 2.556 |
+| Peak anon + shmem, MiB | 247.48 | 68.04 | 68.13 | 246.67 |
+
+| Fresh 100-table DDL, plain dist | Base | Candidate | Candidate | Base | Mean change |
+|---|---:|---:|---:|---:|---:|
+| Peak anon + shmem, MiB | 35.215 | 30.102 | 29.816 | 34.570 | −14.1% |
+| After CHECKPOINT, MiB | 34.83 | 29.70 | 29.41 | 34.36 | −14.6% |
+| Parse and template cache estimates, MiB | 6.58 | 1.16 | 1.16 | 6.58 | −82.4% |
+| User instructions, millions | 789.87 | 783.75 | 783.44 | 788.67 | −0.72% |
+| User cycles, millions | 652.45 | 638.12 | 621.58 | 638.10 | −2.39% |
+| Server CPU, ms | 243 | 219 | 261 | 260 | −4.6% |
+| Whole phase, ms | 786 | 807 | 848 | 804 | +4.1% |
+
+| Warm quick history, DDL, MiB | Before | Peak | After CHECKPOINT | Next idle baseline |
+|---|---:|---:|---:|---:|
+| 18.6 before base | 288.41 | 291.71 | 288.55 | 288.6 |
+| Base | 319.27 | 331.38 | 330.45 | 330.6 |
+| Candidate | 325.86 | 330.21 | 328.23 | 328.2 |
+| 18.6 after candidate | 288.34 | 292.37 | 288.48 | 288.5 |
+
+| DDL attribution before the admission change | Before | After |
+|---|---:|---:|
+| Diagnostic replay after analytic, TPC-H and bulk, block cache bytes | 93,581,696 | 93,581,696 |
+| Same replay, bench / tpch size models, bytes | 18,301,756 / 43,414,854 | 18,301,756 / 43,414,854 |
+| Same replay, bench memtables, bytes | 18,983 | 2,268,083 |
+
+| Conditions | Reading |
+|---|---|
+| Connection pair | Plain dist `08dab077cd` with the harness fix, lane A 0.40 and 0.38 foreign cores. Both servers used SCRAM over TCP. Whole phase includes 100 warmed sessions, ten databases, settling and CHECKPOINT. |
+| DDL pair | Plain dist `08dab077cd` and `a640dad36f`, 0.55 and 0.69 foreign cores. Server cgroup through CHECKPOINT, 500 ms peak samples. The parse and template caches recorded 1,711 and 25 hits in each arm. |
+| Timing control | Three DDL rounds per server in each order, 0.58 and 0.81 foreign cores. Client command mean 337.2 → 339.9 ms, Docker CHECKPOINT command 451.1 → 459.9 ms. Total 788.3 → 799.8 ms, mixed by order. |
+| History | One quick round each through pgbench, OLTP, analytic, TPC-H and bulk before DDL. Lane A 0.86 and 0.89 foreign cores. Prior timed workloads did different amounts of work. During candidate DDL, resident no-huge-page mappings fell 4.09 MiB. Warm connect 6.061 ms on candidate and 17.385 ms on 18.6. |
+| Probe | Shorter replay with temporary counters in a verify build, 0.59 foreign cores. Before TPC-H the block cache held 19,606,384 bytes and the tpch database had no models. |
+| Settings | Tuned 18.6 Alpine and roll with 2 GiB caches, 8 GiB container limit, synchronous commit and fsync. DDL creates 100 tables and indexes, alters them, runs ten catalog queries three times and drops the tables. |
+
 ## Eight-client OLTP inserts (cand/a367-20, 2026-12-22)
 
 | Plain dist, format 5 off | PostgreSQL 18.6 mean | Base | Candidate | Candidate | Base | Mean change |
