@@ -13932,6 +13932,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Fresh unique index key reuse (cand/a367-18, 2026-12-22)
+
+For a bulk load's initially empty unique btrees, keep a buffer per index.
+Build the key once, use it for the lock and append the hidden row ID after
+checks. A NULL that skips locking still gets its own entry. The existing
+transaction writer handles both direct and buffered writes.
+Plain dist on e13d0cb05b including a367-16 and -17. OLTP instructions 2.237 → 2.207 G,
+analytic 6.420 → 6.392 G, init flat 1.091 G. OLTP and init client times rose in the pair
+and fell in the control. OLTP cycles flat, init mixed. No timing claim. Nothing dropped.
+PostgreSQL 18.6 matched on mixed indexes, savepoint rollback, duplicate errors, COPY,
+NULLS NOT DISTINCT and TRUNCATE reload. After reopen a mutant lost 2,400 NULL entries.
+Remaining above PG in instructions, OLTP 0.159 G and init 0.037 G. Next look at the
+model's repeated integer encoding and the heap row allocations in plain_row.
+
 ## Generated rows and btree entry checks (cand/a367-17, 2026-12-22)
 
 Generated rows take typed literals in one projection. Staged row IDs use fixed-stride keys.
@@ -41585,6 +41599,34 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
+
+A cast error on the third match charged all 16 ties of the first probe.
+For serial modelled nonunique lookups, count the scan on its first step
+and each fetch as the join consumes it. Let the ordinary scan count a batch
+with a NULL key or a discarded row. Keep worker accounting unchanged.
+PostgreSQL 18.6 and the regression test agree on 3 reads and fetches in
+the first probe, 39 through the third and 3 with the first row filtered.
+Plain dist at SF 0.05 kept the q06 and q09 gains. q09 instructions rose
+0.14%. Neither query took longer on average.
+Next, remeasure all 22 on origin and revisit q05's composite index probes.
+
+## Bitmap aggregates and full-key joins (agent 365, cand/a365-11, 2026-12-22)
+
+SF 0.05 q06 spent 71.5% of its instructions collecting bitmap keys. For a whole
+ungrouped, order-independent aggregate over an unprunable heap, check a single
+btree bitmap on its entries and feed the exact row keys to the scan chunks.
+Keep the serial path and its statistics intact until the chunks start.
+q09 spent 79.8% in nested loops. Batch full equality probes on all-visible heaps
+and sort equal keys by HOT root before the multi-get. The order test starts at
+5533 without the sort and 12901 with it, matching PostgreSQL 18.6.
+At SF 0.05, merged PGO cut q06 to 119.5 M instructions, 22.9 M above PG despite
+13.45 vs 15.1 ms. q09 reached 515.9 M vs PG's 517.4 M but took 103 vs 70 ms.
+See BENCH "TPC-H bitmap aggregates and full-key joins". All 22 SF1 hashes match.
+SF1 PGO cycles +0.09%, elapsed −0.68%. Watch q03 and q13. In a separate 16-run
+counter pair cycles rose 1.62% and 2.12%. Both fell under sampling. q13's two
+counter deltas were −8.77% and +15.74%. Follow up on q06 key selection and q09 probes.
 
 ## Grouped index scans on modelled heaps (agent 365, cand/a365-10b, 2026-12-21)
 

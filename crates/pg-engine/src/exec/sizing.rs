@@ -2093,6 +2093,10 @@ pub fn toast_index_rebuilt(t: &Table, ctx: &ExecCtx) {
     btrees.insert(t.toast + 1, Btree::build(toast_index_opts(), ents));
 }
 
+thread_local! {
+    static KEY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The btree entry of `row` for index `bix`, given its key values: encoded in a buffer
 /// kept per thread, so the key's is the only allocation.
 fn index_key(
@@ -2103,7 +2107,30 @@ fn index_key(
     ctx: &ExecCtx,
 ) -> Key {
     let ty = |n: usize| bix.keys.get(n).map(|k| k.ty());
-    index_key_of(t, &bix.index, &ty, &bix.colls, vals, row, ctx.fmt())
+    let general = || index_key_of(t, &bix.index, &ty, &bix.colls, vals, row, ctx.fmt());
+    // A single non-null integer or date always takes 16 bytes (8-byte
+    // IndexTupleData plus one MAXALIGNed datum), in either direction.
+    if bix.index.include.is_empty() && bix.colls.is_empty()
+        && let [Expr::Col(_, DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Date)] = bix.keys.as_slice()
+    {
+        let v = match vals {
+            [Value::Int2(v)] => *v as i64,
+            [Value::Int4(v) | Value::Date(v)] => *v as i64,
+            [Value::Int8(v)] => *v,
+            _ => return general(),
+        };
+        let desc = bix.index.columns.first().is_some_and(|c| c.desc);
+        let key = KEY_BUF.with(|b| {
+            let Ok(mut buf) = b.try_borrow_mut() else { return general() };
+            Key::build_in(&mut buf, 1, |_, out| {
+                crate::storage::keys::encode_index_int(out, v, desc);
+                16
+            })
+        });
+        debug_assert_eq!(key.as_bytes(), general().as_bytes());
+        return key;
+    }
+    general()
 }
 
 /// `index_key` from the index's parts: its key columns' types (`key_ty`), collations, and
@@ -2117,9 +2144,6 @@ pub fn index_key_of(
     row: &[Value],
     fmt: &crate::types::text::FormatCtx,
 ) -> Key {
-    thread_local! {
-        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let nkey = vals.len();
     let natts = nkey + index.include.len();
     let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
@@ -2144,7 +2168,7 @@ pub fn index_key_of(
         size.push(v, &ty, &text);
         size.size()
     };
-    BUF.with(|b| match b.try_borrow_mut() {
+    KEY_BUF.with(|b| match b.try_borrow_mut() {
         Ok(mut buf) => Key::build_in(&mut buf, natts, &mut att),
         Err(_) => Key::build_in(&mut Vec::new(), natts, &mut att),
     })
@@ -4211,6 +4235,25 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
 pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
     let rf = db.relfiles.of(table).read();
     rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks())
+}
+
+/// Restore a forward btree scan's order within one equal key. On an
+/// all-visible heap the current TID identifies the visible version. As in
+/// `row_roots`, HOT updates keep the index entry at its chain's root.
+/// Leave the scan to the executor if the model changed or lacks a row.
+pub(super) fn order_lookup(db: &Database, table: u32, keys: &[u8], spans: &mut [(u32, u32)]) -> bool {
+    let rf = db.relfiles.of(table).read();
+    let Some(h) = rf.heaps.get(&table) else { return false };
+    if h.all_visible_pages() < h.nblocks() {
+        return false;
+    }
+    let mut placed = true;
+    spans.sort_by_cached_key(|&(a, b)| {
+        let tid = h.tid_of(&keys[a as usize..b as usize]);
+        placed &= tid.is_some();
+        tid.map(|t| h.hot_root(t))
+    });
+    placed
 }
 
 /// What an index or bitmap heap scan needs to note its fetches (`Fetcher::fetched`),

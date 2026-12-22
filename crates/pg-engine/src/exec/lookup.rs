@@ -120,6 +120,12 @@ impl LookupScratch {
         self.fetched
     }
 
+    /// Can the serial join count one scan per outer row and one fetch per
+    /// match? NULL probes skip a scan and a filter can discard fetched rows.
+    pub(super) fn counts_match(&self, probes: usize, matches: usize) -> bool {
+        self.loops == probes as u64 && self.fetched == matches as u64
+    }
+
     /// `max` as a count no batch reaches when there is none.
     #[inline]
     fn cap(&self) -> usize {
@@ -395,7 +401,9 @@ pub struct Lookup {
     /// The inner scan is index-only: its entries past the model are no heap fetches while
     /// the table's visibility map since a VACUUM has every page (`flush`).
     index_only: bool,
-    /// Keep looked-up keys' rows (the table is small: modelled).
+    /// Equal keys of a modelled, nonunique btree need the heap's TID order.
+    order: Option<Arc<crate::txn::Database>>,
+    /// Keep a modelled unique index's single row per key.
     cache: bool,
     /// A unique index's every key column equated: its one visible entry read without a
     /// merging scan (`Store::first_with`), as the serial point path reads it.
@@ -460,6 +468,7 @@ impl Lookup {
         nleft: usize,
         nright: usize,
         keep: Option<Box<[bool]>>,
+        whole: bool,
         ctx: &super::ExecCtx,
     ) -> super::Result<Option<Lookup>> {
         let Plan::Scan(s) = right else { return Ok(None) };
@@ -512,13 +521,19 @@ impl Lookup {
             let ks: Vec<&K> = ks.iter().collect();
             StoredCmps::of_joined(&ks, nleft).map(|(c, n)| (c, n == parts.len()))
         });
-        // (Equal index keys' rows in the model's heap order: only a unique index's single
-        // row, or a table not modelled, whose entries are in storage order.)
         let modelled = super::sizing::heap_modelled_or_kept(&s.table, ctx);
-        if modelled && !(ix.unique && b.eq.len() == ix.columns.len()) {
+        if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db) {
             return Ok(None);
         }
-        if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db) {
+        // A whole inner or left join reads all the ties. Require one equality
+        // per index column so each lookup is a single run to put in TID order.
+        let order = modelled && !(ix.unique && b.eq.len() == ix.columns.len());
+        if order && (!whole || !matches!(kind, JoinKind::Inner | JoinKind::Left)
+            || b.eq.len() != ix.columns.len() || b.skip.is_some() || ix.predicate.is_some()
+            || !matches!(s.access, Access::Index { only: false, .. })
+            || store.colblocks() || super::sizing::tracked(s.table.oid)
+            || !super::sizing::heap_unprunable(&s.table, ctx))
+        {
             return Ok(None);
         }
         // The inner columns read: the joined row's, the filter's and the condition's.
@@ -605,9 +620,16 @@ impl Lookup {
             index: ix.oid,
             table: s.table.oid,
             index_only: matches!(s.access, Access::Index { only: true, .. }),
-            cache: modelled,
+            order: order.then(|| ctx.sess.db.clone()),
+            cache: modelled && !order,
             unique: (ix.unique || ix.primary) && b.eq.len() == ix.columns.len(),
         }))
+    }
+
+    /// A modelled scan that can return many ties for one probe. Its serial
+    /// caller counts them as consumed, even when a parent stops on an error.
+    pub(super) fn tie_index(&self) -> Option<u32> {
+        self.order.as_ref().map(|_| self.index)
     }
 
     /// The inner rows outer row `l` joins (its index entries' rows passing the scan's
@@ -616,6 +638,10 @@ impl Lookup {
     /// executor's thread, which runs it as the serial join does). `sc`: the worker's counts
     /// and cache.
     pub fn rows(&self, l: &[Value], out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
+        // Only batch() restores heap order for a nonunique modelled index.
+        if self.order.is_some() {
+            return false;
+        }
         if self.cols.is_some() {
             return self.rows_cols(l, out, sc);
         }
@@ -1240,6 +1266,10 @@ impl Lookup {
         }
         got.clear();
         truncate_row(out, 0);
+        // Bound both the tie sort and the rows it can hand to a worker.
+        if self.order.is_some() && sc.max == 0 {
+            sc.bound(4096);
+        }
         // (The stage after, when it is a probe a fetched row's stored bytes can be turned away
         // by: `take_ahead`.)
         let mut ahead = sc.ahead.take().unwrap_or_else(|| next.and_then(|n| self.ahead(n)));
@@ -1306,6 +1336,16 @@ impl Lookup {
             sc.batch = b;
             sc.ahead = Some(ahead);
             return;
+        }
+        // The multi-get sorts keys independently, then takes each run's rows
+        // in span order. A lost model or a failed read goes back to the scan.
+        if let Some(db) = &self.order {
+            for w in wants.iter_mut().filter(|w| w.how == How::Batch) {
+                let run = &mut espans[span(&w.ents)];
+                if !ok || (run.len() > 1 && !super::sizing::order_lookup(db, self.table, ekeys, run)) {
+                    w.how = How::Left;
+                }
+            }
         }
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<bytes::Bytes>> = Vec::new();
