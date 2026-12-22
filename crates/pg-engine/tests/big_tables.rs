@@ -428,6 +428,102 @@ fn prune_once_per_page_visit() {
     });
 }
 
+/// A TID fetch goes straight to the tuple. A TID range scan reads and
+/// prunes the page, even when none of the requested offsets is live.
+#[test]
+fn prune_tid_range_but_not_direct_fetches() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        for (sql, expected) in [
+            ("SELECT i FROM p WHERE ctid='(0,5)'", "[Tid(1, 4)]"),
+            ("SELECT i FROM p WHERE ctid=ANY(ARRAY['(0,5)'::tid,'(0,60)'])", "[Tid(1, 4)]"),
+            ("DELETE FROM p WHERE ctid='(0,50)'", "[Tid(1, 4)]"),
+            ("UPDATE p SET v=v+1 WHERE ctid='(0,50)'", "[Tid(1, 5)]"),
+            ("SELECT i FROM p WHERE ctid >= '(0,5)' AND ctid < '(0,7)'", "[Tid(0, 230)]"),
+        ] {
+            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off);
+                INSERT INTO p SELECT i,i FROM generate_series(1,200) i;
+                UPDATE p SET v=v+1 WHERE i<=10");
+            run(&mut s, sql);
+            let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(201,220) i RETURNING ctid");
+            assert_eq!(placed[19], expected, "{sql}");
+            run(&mut s, "DROP TABLE p");
+        }
+    });
+}
+
+/// Only workers fetching rows on the last page make room there.
+#[test]
+fn parallel_index_prunes_visited_pages() {
+    use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        for (sql, aggregate, expected) in [
+            ("SELECT sum(v) FROM pi WHERE i >= 19889", "[Int8(2233886)]", "[Tid(88, 244)]"),
+            ("SELECT sum(v) FROM pi WHERE i < 1500", "[Int8(1124250)]", "[Tid(89, 18)]"),
+            ("SELECT sum(i) FROM pi WHERE i >= 19889", "[Int8(2233784)]", "[Tid(88, 244)]"),
+            ("SELECT count(*) FROM pi WHERE i >= 19889", "[Int8(112)]", "[Tid(88, 244)]"),
+            ("SELECT sum(v) FROM pi WHERE i >= 19889 AND v < 0", "[Null]", "[Tid(88, 244)]"),
+        ] {
+            run(&mut s, "CREATE TABLE pi(i int,v int) WITH (autovacuum_enabled=off);
+                INSERT INTO pi SELECT i,i FROM generate_series(1,20000) i;
+                CREATE INDEX pi_i ON pi(i);
+                VACUUM ANALYZE pi;
+                UPDATE pi SET v=v+1 WHERE i BETWEEN 19889 AND 19990;
+                SET max_parallel_workers_per_gather=2;
+                SET parallel_setup_cost=0;
+                SET parallel_tuple_cost=0;
+                SET min_parallel_table_scan_size=0;
+                SET min_parallel_index_scan_size=0;
+                SET enable_seqscan=off;
+                SET enable_bitmapscan=off");
+            let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+            let before = workers();
+            assert_eq!(rows(&mut s, sql), [aggregate], "{sql}");
+            assert!(workers() > before, "{sql}");
+            run(&mut s, "RESET ALL");
+            let placed = rows(&mut s, "INSERT INTO pi SELECT i,i FROM generate_series(20001,20030) i RETURNING ctid");
+            assert_eq!(placed[29], expected, "{sql}");
+            run(&mut s, "DROP TABLE pi");
+        }
+    });
+}
+
+#[test]
+fn vacuum_with_an_old_snapshot_still_needs_heap_fetches() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut reader = eng.connect(1, "postgres", "postgres", "r").unwrap();
+        run(&mut s, "CREATE TABLE rv(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO rv SELECT i,i FROM generate_series(1,1000) i;
+            CREATE INDEX rv_i ON rv(i);
+            VACUUM rv;
+            SET enable_seqscan=off;
+            SET enable_bitmapscan=off");
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(1000)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i%50=0;
+            VACUUM rv");
+        let all_visible = |s: &mut Session| {
+            let plan = rows(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(i) FROM rv WHERE i<900");
+            assert!(plan.iter().any(|l| l.contains("Index Only Scan")), "{plan:?}");
+            plan.iter().find(|l| l.contains("Heap Fetches")).unwrap().contains("Heap Fetches: 0")
+        };
+        assert!(!all_visible(&mut s));
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(1000)]"]);
+        run(&mut reader, "COMMIT");
+        assert!(!all_visible(&mut s));
+        run(&mut s, "VACUUM rv");
+        assert!(all_visible(&mut s));
+    });
+}
+
 /// A SELECT can make space for a later INSERT. With no intervening
 /// page read the last four tuples instead go to a new page.
 #[test]

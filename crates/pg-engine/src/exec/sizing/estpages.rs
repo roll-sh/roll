@@ -313,6 +313,12 @@ impl Record {
         (set..set + WAYS).find(|&i| self.pages.get(i).is_some_and(|p| p.table == table && p.page == page))
     }
 
+    /// A shared check before taking either write lock. Recheck the
+    /// page's identity in prune_on in case another writer evicted it.
+    pub(super) fn pending_at(&self, table: u32, page: u32) -> bool {
+        self.page_at(table, page).is_some_and(|i| self.pages[i].pending())
+    }
+
     /// The slot for `table`'s page `page`: its own, else an empty one of its set, else the
     /// one of the set updated least recently (its newest updater's xid the lowest), emptied.
     fn page_slot(&mut self, table: u32, page: u32) -> (usize, bool) {

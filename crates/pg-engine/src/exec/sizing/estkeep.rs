@@ -630,7 +630,7 @@ fn save_layout(t: &Table, ctx: &ExecCtx, reloading: bool) {
     let indexes = btree_oids(t).into_iter().map(|i| (i, rf.est_btrees.remove(&i))).collect();
     let pages = heap.as_ref().map(|h| {
         gone(db, &mut rf, oid);
-        db.relfiles.pages.lock().take_table(oid, h)
+        db.relfiles.pages.write().take_table(oid, h)
     }).unwrap_or_default();
     ctx.txn.borrow_mut().est_undo.push(Replaced { oid, first, was_gone, heap, indexes, saved, pages });
 }
@@ -651,7 +651,7 @@ pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commi
             }
             let discarded = rf.estimated.remove(&oid).is_some();
             if old.heap.is_some() || discarded {
-                db.relfiles.pages.lock().restore_table(oid, old.pages);
+                db.relfiles.pages.write().restore_table(oid, old.pages);
             }
             if let Some(heap) = old.heap {
                 rf.heaps.remove(&oid);

@@ -124,9 +124,9 @@ pub struct Models {
     /// model, made its visibility map known (`EstHeap::vm`): deletes and index-only scans of
     /// the others look no further.
     vm_maybe: [std::sync::atomic::AtomicU64; 16],
-    /// The pages updates past the model changed, for all tables (`estpages`). Taken under a
-    /// shard's lock, never the other way round.
-    pages: parking_lot::Mutex<estpages::Record>,
+    /// The pages updates past the model changed, for all tables (`estpages`).
+    /// When both locks are needed, always take the shard first.
+    pages: parking_lot::RwLock<estpages::Record>,
 }
 
 /// (A power of two: hot tables' oids are usually close together, and land in shards of
@@ -628,7 +628,7 @@ impl EstHeap {
     fn insert(&mut self, db: &Database, bulk: BulkOf<'_>, key: &[u8], len: usize, fillfactor: usize, rowid: bool) {
         if self.search_fsm && self.order != EstOrder::Unplaced {
             let (_, (table, _)) = bulk;
-            let tid = db.relfiles.pages.lock().fsm_page(self, table, len, fillfactor, None);
+            let tid = db.relfiles.pages.write().fsm_page(self, table, len, fillfactor, None);
             if let Some(tid) = tid {
                 self.reusable = self.reusable.saturating_sub(heapsim::maxalign(len) + heapsim::ITEM_ID);
                 self.run_next = None;
@@ -2415,7 +2415,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // crash, its versions' places and its btrees' leaves too.
     if cold && let Some((mut est, btrees, saved)) = estkeep::restore(t, ctx) {
         estlocks::loaded(db, t.oid, &mut est);
-        est.prune_pages = db.relfiles.pages.lock().pending(t.oid).count();
+        est.prune_pages = db.relfiles.pages.read().pending(t.oid).count();
         let mut rf = db.relfiles.of(t.oid).write();
         db.relfiles.note_untracked(t.oid);
         rf.untracked.insert(t.oid);
@@ -2700,7 +2700,7 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
         }
     }
     forget(&mut rf, t);
-    db.relfiles.pages.lock().forget(t.oid);
+    db.relfiles.pages.write().forget(t.oid);
     let pages = est.pages;
     rf.estimated.insert(t.oid, EstHeap { limit: max_limit(), ..est });
     full_next(db, &mut rf, t.oid);
@@ -3132,7 +3132,7 @@ fn untracked_write(
         match upd {
             Some((k, h, stored, xid, hot_ok)) => {
                 let tid;
-                let mut rec = db.relfiles.pages.lock();
+                let mut rec = db.relfiles.pages.write();
                 // Only a known offset can be reused. The row cache
                 // alone says which page to try, never which slot to free.
                 let at = e.moved.get(&h).copied().or(stored.flatten()).or_else(|| e.rowid_tid(k));
@@ -3997,7 +3997,7 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
     let mut rf = db.relfiles.of(t.oid).write();
     let Some(e) = rf.estimated.get_mut(&t.oid) else { return };
     e.vm = false;
-    let mut rec = db.relfiles.pages.lock();
+    let mut rec = db.relfiles.pages.write();
     // (The run and the record's page slot the previous row was in: the next is likely there.)
     let (mut run, mut slot) = (0, 0);
     for (key, len, stored) in rows {
@@ -4159,6 +4159,45 @@ pub(super) struct EstPrune {
     last: Option<u32>,
     minfree: usize,
     run: usize,
+    index: Option<Arc<EstIndexPages>>,
+}
+
+/// Workers mark the pending heap pages reached by their entries before
+/// applying filters or partial aggregates. The leader prunes each one
+/// once, so workers sharing a page never compete for the cleanup lock.
+pub(super) struct EstIndexPages {
+    db: Arc<Database>,
+    table: u32,
+    visited: FastMap<u32, std::sync::atomic::AtomicBool>,
+}
+
+impl EstIndexPages {
+    pub(super) fn mark(&self, rows: &crate::storage::batch::RowBatch, first: usize, headers: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let files = &self.db.relfiles;
+        let mut shard = None;
+        let mut run = 0;
+        let mut last = None;
+        for i in first..rows.len() {
+            let tid = if headers { super::scan::stored_tid(rows.get(i).1) } else { None };
+            let page = tid.map(|t| t.0).or_else(|| {
+                let rf = shard.get_or_insert_with(|| files.of(self.table).read());
+                rf.estimated.get(&self.table)?.scan_page(rows.key(i), &mut run, files)
+            });
+            if page != last && let Some(p) = page && let Some(seen) = self.visited.get(&p) {
+                seen.store(true, Relaxed);
+            }
+            last = page;
+        }
+    }
+}
+
+impl EstHeap {
+    fn scan_page(&self, key: &[u8], run: &mut usize, files: &Models) -> Option<u32> {
+        let h = key_hash(key);
+        self.moved.get(&h).copied().or_else(|| self.run_tid(key, run)).map(|t| t.0)
+            .or_else(|| files.pages.read().row(h).map(|r| r.0))
+    }
 }
 
 impl EstPrune {
@@ -4167,7 +4206,7 @@ impl EstPrune {
         if !files.maybe_untracked(t.oid) || files.of(t.oid).read().estimated.get(&t.oid)?.prune_pages == 0 {
             return None;
         }
-        Some(Self { last: None, minfree: heapsim::prune_minfree(heap_fillfactor(t)), run: 0 })
+        Some(Self { last: None, minfree: heapsim::prune_minfree(heap_fillfactor(t)), run: 0, index: None })
     }
 
     pub(super) fn read(&mut self, table: u32, key: &[u8], tid: Option<Tid>, ctx: &ExecCtx) {
@@ -4178,23 +4217,41 @@ impl EstPrune {
             None => {
                 let rf = shard.read();
                 let Some(e) = rf.estimated.get(&table) else { return };
-                let h = key_hash(key);
-                let at = e.moved.get(&h).copied().or_else(|| e.run_tid(key, &mut self.run));
-                match at.or_else(|| db.relfiles.pages.lock().row(h).map(|r| (r.0, 0))) {
-                    Some((b, _)) => b,
-                    None => return,
-                }
+                let Some(b) = e.scan_page(key, &mut self.run, &db.relfiles) else { return };
+                b
             }
         };
         self.visit(table, page, ctx);
     }
 
-    /// The workers exhausted a full heap scan. They can filter or
-    /// aggregate every row before returning anything to the leader.
-    pub(super) fn complete(mut self, table: u32, ctx: &ExecCtx) {
-        let pages: Vec<_> = ctx.sess.db.relfiles.pages.lock().pending(table).collect();
-        for page in pages {
-            self.visit(table, page, ctx);
+    /// Bound the workers' shared set by the retained page record, even
+    /// for a scan of a much larger index. Later writers are too recent
+    /// for the scan's snapshot to permit pruning.
+    pub(super) fn index_pages(&mut self, table: u32, ctx: &ExecCtx) -> Option<Arc<EstIndexPages>> {
+        let db = ctx.sess.db.clone();
+        let visited: FastMap<_, _> = db.relfiles.pages.read().pending(table).map(|p| (p, false.into())).collect();
+        if visited.is_empty() {
+            return None;
+        }
+        let pages = Arc::new(EstIndexPages { db, table, visited });
+        self.index = Some(pages.clone());
+        Some(pages)
+    }
+
+    /// Workers can filter or aggregate every row before the leader
+    /// sees it. Only a full sequential scan visits every pending page.
+    pub(super) fn complete(mut self, table: u32, full: bool, ctx: &ExecCtx) {
+        if let Some(index) = self.index.take() {
+            for (&page, seen) in &index.visited {
+                if seen.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.visit(table, page, ctx);
+                }
+            }
+        } else if full {
+            let pages: Vec<_> = ctx.sess.db.relfiles.pages.read().pending(table).collect();
+            for page in pages {
+                self.visit(table, page, ctx);
+            }
         }
     }
 
@@ -4202,13 +4259,16 @@ impl EstPrune {
         if self.last.replace(page) == Some(page) {
             return;
         }
-        // As with the model, skip a busy page rather than wait for a
-        // cleanup lock. Take the shard before the database's page cache.
+        // Drop the shared check before locking the shard. Writers
+        // always take the shard before the database's page cache.
         let db = &ctx.sess.db;
+        if !db.relfiles.pages.read().pending_at(table, page) {
+            return;
+        }
         let Some(mut rf) = db.relfiles.of(table).try_write() else { return };
         let Some(e) = rf.estimated.get_mut(&table) else { return };
         let before = e.page_left(page);
-        let reclaimed = db.relfiles.pages.lock().prune_on(e, table, page, self.minfree, db.xids());
+        let reclaimed = db.relfiles.pages.write().prune_on(e, table, page, self.minfree, db.xids());
         if e.page_left(page) != before {
             estkeep::touched(db, table, e);
         }
@@ -5170,7 +5230,7 @@ pub fn truncated(t: &Table, db: &Database) {
     rf.untracked.remove(&t.oid);
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(db, &mut rf, t.oid);
-        db.relfiles.pages.lock().forget(t.oid);
+        db.relfiles.pages.write().forget(t.oid);
     }
     for i in t.indexes.iter().chain(&t.pkey_index) {
         rf.est_btrees.remove(i);
@@ -5999,7 +6059,7 @@ pub fn dropped(oids: &[u32], db: &Database) {
         let mut rf = shard.write();
         for o in oids {
             if rf.estimated.contains_key(o) {
-                db.relfiles.pages.lock().forget(*o);
+                db.relfiles.pages.write().forget(*o);
             }
             forget_dropped(&mut rf, o);
         }
@@ -6238,7 +6298,7 @@ impl<'t> Loading<'t> {
         rf.untracked.remove(&t.oid);
         if rf.estimated.remove(&t.oid).is_some() {
             estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
-            ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+            ctx.sess.db.relfiles.pages.write().forget(t.oid);
         }
         forget(&mut rf, t);
         let RelFiles {
@@ -6457,7 +6517,7 @@ fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     estlocks::loaded(&ctx.sess.db, t.oid, &mut est);
     let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
     rf.estimated.insert(t.oid, est);
-    ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+    ctx.sess.db.relfiles.pages.write().forget(t.oid);
     full_next(&ctx.sess.db, &mut rf, t.oid);
 }
 
@@ -7130,7 +7190,7 @@ pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
     report.heap.rel_pages = e.pages;
     report.heap.scanned = e.pages;
     *e = EstHeap { limit: max_limit(), order: EstOrder::InOrder, vm: true, ..Default::default() };
-    db.relfiles.pages.lock().forget(t.oid);
+    db.relfiles.pages.write().forget(t.oid);
     full_next(db, &mut rf, t.oid);
     Some(report)
 }
@@ -7146,11 +7206,13 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         estlocks::vacuumed(t, freeze, skip != heapsim::Skip::AllVisible, ctx)?;
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
-        // (Every page it counts all-visible, as its relallvisible: the map known again.)
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
-            ctx.sess.db.relfiles.note_vm(t.oid);
-            e.vm = true;
-            e.prune_pages = ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
+            e.prune_pages = ctx.sess.db.relfiles.pages.write().vacuumed(t.oid, horizon, ctx.sess.db.xids());
+            // An old snapshot can still need versions on these pages.
+            e.vm = e.prune_pages == 0;
+            if e.vm {
+                ctx.sess.db.relfiles.note_vm(t.oid);
+            }
             e.search_fsm = true;
             e.fsm_target = None;
         }
