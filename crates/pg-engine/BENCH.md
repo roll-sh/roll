@@ -36188,6 +36188,27 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Direct WAL sectors (a364-32, 2026-12-22)
+
+| Plain dist base / split writes | TPS | CPU µs/op | User instructions/op | User kcycles/op | Charged B/op | Peak MiB | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2836 / 2737 | 337.55 / 350.40 | 423389 / 420725 | 595 / 603 | 9427 / 2097 | 51.0 / 49.7 | — |
+| TPC-B 8 | 3685 / 3695 | 561.12 / 563.51 | 308229 / 309535 | 693 / 701 | 9305 / 2097 | 71.1 / 70.4 | — |
+| Indexed UPDATE 8 | 36002 / 36325 | 86.61 / 86.29 | 85258 / 85076 | 201 / 204 | 4293 / 1041 | 100.0 / 99.3 | .401 / .407 |
+| Indexed UPDATE 32 | 35585 / 35779 | 98.68 / 98.02 | 98219 / 98757 | 234 / 235 | 3317 / 921 | 178.2 / 177.4 | 2.961 / 2.938 |
+| INSERT 8 | 37319 / 38007 | 81.38 / 81.28 | 80434 / 80805 | 181 / 181 | 4641 / 1358 | 179.5 / 177.7 | .435 / .453 |
+| TPC-B 1, interleaved separately | 2813 / 2788 | 341.26 / 345.31 | 412525 / 419547 | 600 / 598 | 9303 / 2098 | 62.5 / 62.6 | — |
+
+| Conditions | Details |
+|---|---|
+| Lane B 0.20 foreign cores, peak 0.68 | 46fb514619 vs 2ec4066f68 on 1a0a0768d4 (same base source). Storage diff identical after replay on 7a928238c8. Base/new/new/base, format 4, 2 GiB cache, fsync and synchronous_commit on, commit_delay zero. |
+| Per fresh server | Prepared scale 1, 16k c1 j1 then 28k c8 j4. Load 100k accounts, 160k and 192k indexed updates then 160k inserts. Zero errors, equal account checksums and insert counts. |
+| Server cgroup through final CHECKPOINT, TPS excludes it | Sampled peak anon + shmem every 200 ms. Charged bytes sum io.stat as in scoreboard (md2 and both member disks). On md2 alone UPDATE 32 fell from 1658 to 460 B/op. Prior PG 18.6 target 2352 charged B/op. |
+| TPC-B per-connection user instructions | 413732 / 410996 c1, 303548 / 303524 c8. Separate c1 on two live servers, equal seeds, 8k warm and 16k per pass, 0.16 foreign cores, peak 0.41. Connection instructions 406511 / 411887. TPS −1.95% and +0.20%. |
+| Unsplit direct writes | INSERT 8 lost 4.0% TPS over four interleaved 160k comparisons (0.00 foreign). A traced 1 KiB pwrite averaged 27 µs within a 4 KiB block, 161 µs across one, 46.5 µs split at the boundary. Diagnostic runs 0.00 and 0.02 foreign cores. |
+| Per-write data sync instead of a separate fdatasync, 0.19 foreign cores | Dropped. INSERT 8 lost 2.5% and indexed UPDATE 32 lost 2.3% TPS. |
+| WAL footprint | Padding adds 0–511 bytes per group and can increase recovery memory. SIGKILL and reopen with the other binary twice, 4,096 inserts per pass. New WAL records occupied 1,312,256 bytes with 1,704 padded. Old records occupied 948,587 bytes. Both readers recovered all rows. |
+
 ## Branch-row handoff in TPC-B-like, scale 1 (a364-32, 2026-12-22)
 
 | Mean µs per linked transaction | PostgreSQL 18.6 | Plain dist 46fb514619 |

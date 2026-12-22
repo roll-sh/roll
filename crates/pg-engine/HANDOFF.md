@@ -47345,6 +47345,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Synchronous WAL groups on fresh sectors** (a364-32, 2026-12-22).
+On Linux glibc with 512-byte statx direct I/O alignment, write each
+group to new sectors. Pad inside the last record's length and CRC,
+after its counted entries. Older readers skip the padding. Detach the
+reserved prefix under commit, then write and fdatasync under sync_lock.
+A failure fences the store. Small writes crossing a 4 KiB boundary
+split there before the sync. No added wait. The first immediate write
+drains direct I/O and switches that WAL to buffered writes.
+UPDATE 32 charged bytes fell 3317 to 921. TPS roughly level. INSERT 8
+p99 rose 3.9%. TPC-B 1 lost 3.5% TPS, 0.9% interleaved. See BENCH.
+WAL files can grow faster and replay reads a whole file into memory.
+Consider streaming recovery. Dropped unsplit writes (INSERT −4%) and
+RWF_DSYNC (~/.cache/a364/patches/w32-rwf-dsync.patch).
+
 **Branch-row lock hold time at scale 1** (a364-32, 2026-12-22).
 Linked the wake after each WAL sync to the next branch writer's
 wait return. In roll vs PG 18.6 the handoff took 21.5 vs 11.1 µs,
