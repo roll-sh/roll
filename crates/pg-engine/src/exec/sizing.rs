@@ -307,9 +307,9 @@ struct EstHeap {
     /// The last inserter's cached FSM page (session, block). A new
     /// session or a relcache invalidation resumes at the next page.
     fsm_target: Option<(u64, u32)>,
-    /// UPDATE or DELETE left versions a scan might prune. A fresh heap
-    /// and one VACUUM cleaned completely have no work for readers.
-    may_prune: bool,
+    /// Upper bound on retained pages with dead versions. Eviction can
+    /// leave it high until VACUUM. At zero, scans skip placement lookups.
+    prune_pages: usize,
     /// The pages a bulk extension added at the end and nothing used yet: filled before the
     /// file grows (the free space map has them), as new pages, not as space a VACUUM freed.
     fresh: u32,
@@ -493,7 +493,7 @@ impl EstHeap {
             reusable: 0,
             search_fsm: false,
             fsm_target: None,
-            may_prune: false,
+            prune_pages: 0,
             fresh,
             order,
             writes: 0,
@@ -2415,7 +2415,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // crash, its versions' places and its btrees' leaves too.
     if cold && let Some((mut est, btrees, saved)) = estkeep::restore(t, ctx) {
         estlocks::loaded(db, t.oid, &mut est);
-        est.may_prune = db.relfiles.pages.lock().pending(t.oid).next().is_some();
+        est.prune_pages = db.relfiles.pages.lock().pending(t.oid).count();
         let mut rf = db.relfiles.of(t.oid).write();
         db.relfiles.note_untracked(t.oid);
         rf.untracked.insert(t.oid);
@@ -3997,7 +3997,6 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
     let mut rf = db.relfiles.of(t.oid).write();
     let Some(e) = rf.estimated.get_mut(&t.oid) else { return };
     e.vm = false;
-    e.may_prune = true;
     let mut rec = db.relfiles.pages.lock();
     // (The run and the record's page slot the previous row was in: the next is likely there.)
     let (mut run, mut slot) = (0, 0);
@@ -4005,7 +4004,7 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
         let h = key_hash(key);
         let at = e.moved.get(&h).copied().or(stored).or_else(|| e.run_tid(key, &mut run));
         if let Some(at) = at.or_else(|| rec.row(h).map(|r| (r.0, 0))) {
-            rec.deleted_on(t.oid, at, len, xid, &mut slot, e.page_left(at.0));
+            rec.deleted_on(e, t.oid, at, len, xid, &mut slot);
         }
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);
@@ -4165,7 +4164,7 @@ pub(super) struct EstPrune {
 impl EstPrune {
     pub(super) fn start(t: &Table, ctx: &ExecCtx) -> Option<Self> {
         let files = &ctx.sess.db.relfiles;
-        if !files.maybe_untracked(t.oid) || !files.of(t.oid).read().estimated.get(&t.oid)?.may_prune {
+        if !files.maybe_untracked(t.oid) || files.of(t.oid).read().estimated.get(&t.oid)?.prune_pages == 0 {
             return None;
         }
         Some(Self { last: None, minfree: heapsim::prune_minfree(heap_fillfactor(t)), run: 0 })
@@ -7145,7 +7144,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);
             e.vm = true;
-            e.may_prune = ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
+            e.prune_pages = ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon, ctx.sess.db.xids());
             e.search_fsm = true;
             e.fsm_target = None;
         }
