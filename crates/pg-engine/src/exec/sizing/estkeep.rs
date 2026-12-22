@@ -650,7 +650,8 @@ pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commi
             if !old.was_gone {
                 rf.est_gone.retain(|&o| o != oid);
             }
-            if old.heap.is_some() || rf.estimated.remove(&oid).is_some() {
+            let discarded = rf.estimated.remove(&oid).is_some();
+            if old.heap.is_some() || discarded {
                 db.relfiles.pages.lock().restore_table(oid, old.pages);
             }
             if let Some(heap) = old.heap {

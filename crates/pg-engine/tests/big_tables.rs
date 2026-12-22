@@ -2058,6 +2058,7 @@ fn vacuum_failed_load_removes_empty_tail() {
         let e = open(dir.path());
         let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
         assert_eq!(rows(&mut s, "INSERT INTO dst VALUES (1,'x') RETURNING ctid"), ["[Tid(0, 1)]"]);
+        assert_eq!(rows(&mut s, "SELECT ctid FROM dst"), ["[Tid(0, 1)]"]);
     });
 }
 
