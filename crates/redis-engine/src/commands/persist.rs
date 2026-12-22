@@ -87,7 +87,7 @@ impl Persist {
 impl Engine {
     /// The dataset as an RDB file, the bytes Valkey's SAVE writes: aux fields, the function
     /// libraries, then every database with expiries and each key's idle time
-    /// (LRU/LRM policies) or frequency counter (LFU policies).
+    /// (LRU policies) or frequency counter (LFU policies).
     pub fn write_rdb(&self, out: &mut Vec<u8>, now: i64) -> std::io::Result<()> {
         use crate::config::Policy;
         use crate::rdb::{Lru, RdbWriter};
