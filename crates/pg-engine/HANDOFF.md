@@ -47187,11 +47187,12 @@ Raw output alone took 2.081 G and tripled SST bytes. Raw input too took
 1.479 G. Keep compression. The gap to 18.6 is 0.413 G, 28% of that raw run.
 Next try skipping filters for dense row ids and reducing per-row encoding.
 
-**Fence failed WAL syncs** (cand/a364-28, 2026-12-22).
+**Fence failed WAL syncs** (cand/a364-28b, 2026-12-22).
 After EIO, Linux can report success on a second fdatasync despite lost
 writes. Group followers now check for closure before electing a leader
-and the leader checks again under the commit lock. A closed store can
-acknowledge only the prefix that was already durable.
+and the leader checks again under the commit lock. Only the durable prefix
+passes a durability wait after failure. An async commit already visible
+when rotation fails remains successful. The store rejects later writes.
 Direct commits, rotations and final shutdown wait for an outstanding
 group sync before taking the commit lock, so none can race a retry.
 A failed rotation sync also closes the store. A failed allocation of
