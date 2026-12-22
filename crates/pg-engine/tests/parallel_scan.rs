@@ -2595,16 +2595,22 @@ fn ordered_after_updates_body() {
     let per_scan = (HEAP_ORDER_HELD.load(Relaxed) - held) / (HEAP_ORDER_STREAMED.load(Relaxed) - streamed).max(1);
     assert!(per_scan < 12_000, "the stream held {per_scan} rows a scan");
     assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: rescanned, many rows out of place");
-    // (Rows whose places aren't known, space a VACUUM freed taken by new rows: the rows come
-    // as stored, nothing listed and nothing handed over.)
+    // The new rows take known slots freed by VACUUM. PostgreSQL 18.6
+    // reads them before the surviving rows, starting on page zero.
     s.query("DELETE FROM u WHERE id % 5 = 1").unwrap();
     s.query("VACUUM u").unwrap();
     s.query("INSERT INTO u SELECT i, i % 9000, i % 1000, 0.25, 'late' FROM generate_series(40001, 42000) i").unwrap();
+    assert_eq!(out(&mut s, "SELECT id, ctid FROM u LIMIT 3"), [
+        "[Int4(40001), Tid(0, 1)]", "[Int4(40002), Tid(0, 3)]", "[Int4(40003), Tid(0, 4)]",
+    ]);
+    assert_eq!(out(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM u"), ["[Int8(31571), Int8(31571)]"]);
+    assert_eq!(out(&mut s, "SELECT id FROM u"), out(&mut s, "SELECT id FROM u ORDER BY ctid"), "scan in slot order");
     let (listed, handed) = (EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed));
     for q in ordered {
         assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: after a VACUUM");
     }
-    assert_eq!((EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed)), (listed, handed), "unplaced rows: as stored");
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "too many reused slots to list");
+    assert!(EST_RANKS_HANDED.load(Relaxed) >= handed + ordered.len() as u64, "each scan handed its ranks over after VACUUM");
     // (Few keys among a table's first rows and many after: the keys are counted again
     // further on, and the float sum left to the serial path with the ranks made.)
     s.query("CREATE TABLE adv (id int, k int, f float8, g int)").unwrap();
@@ -2630,6 +2636,22 @@ fn ordered_after_updates_body() {
     let q = "SELECT g, count(*), sum(f) FROM den GROUP BY g";
     assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: one row in 80 out of place, listed");
+
+    // Reopen above the saved estimate's limit but below u's live row
+    // count. Only the page count is known, so scans use storage order.
+    drop(s);
+    engine.shutdown();
+    pg_engine::exec::sizing::with_max_versions(20_000, || {
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        assert_eq!(out(&mut s, "SELECT id FROM u LIMIT 3"), ["[Int4(2)]", "[Int4(3)]", "[Int4(4)]"]);
+        let (listed, handed) = (EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed));
+        for q in ordered {
+            assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: unplaced rows");
+        }
+        assert_eq!((EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed)), (listed, handed), "unplaced rows: as stored");
+    });
 }
 
 /// A sequential scan with no filter makes the rows the projection above it reads

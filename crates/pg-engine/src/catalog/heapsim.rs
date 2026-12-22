@@ -28,7 +28,7 @@ const MAX_EXTEND_BY: usize = 64;
 
 /// The running session, as a key: sessions run on threads of their own. (Made once a thread:
 /// every row a heap places asks.)
-fn session_key() -> u64 {
+pub(crate) fn session_key() -> u64 {
     thread_local! {
         static KEY: u64 = {
             use std::hash::{Hash, Hasher};

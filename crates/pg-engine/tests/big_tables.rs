@@ -334,6 +334,65 @@ fn update_past_vacuum_holes_preserves_other_ctids() {
     });
 }
 
+/// PostgreSQL 18.6 fills the released slots on page zero before the
+/// wider row needs page eight. New and surviving rows stay addressable.
+#[test]
+fn insert_into_vacuum_holes() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE holes(id int, pad text) WITH (autovacuum_enabled=off);
+            INSERT INTO holes SELECT i,'p' FROM generate_series(1,2000) i;
+            DELETE FROM holes WHERE id%7=0;
+            VACUUM holes;
+            CREATE TABLE c(id int, pad text) WITH (autovacuum_enabled=off);
+            INSERT INTO c SELECT i,'p' FROM generate_series(1,2000) i;
+            DELETE FROM c WHERE id%7=0;
+            VACUUM c");
+        let put = rows(&mut s, "INSERT INTO holes SELECT i,'a' FROM generate_series(2001,2006) i RETURNING id,ctid");
+        assert_eq!(put, [
+            "[Int4(2001), Tid(0, 7)]", "[Int4(2002), Tid(0, 14)]", "[Int4(2003), Tid(0, 21)]",
+            "[Int4(2004), Tid(0, 28)]", "[Int4(2005), Tid(0, 35)]", "[Int4(2006), Tid(0, 42)]",
+        ]);
+        assert_eq!(rows(&mut s, "INSERT INTO holes VALUES(2007,repeat('w',1600)) RETURNING id,ctid"), ["[Int4(2007), Tid(8, 5)]"]);
+        assert_eq!(rows(&mut s, "INSERT INTO holes VALUES(2008,'x') RETURNING ctid"), ["[Tid(8, 12)]"]);
+        let check = |s: &mut Session| {
+            assert_eq!(rows(s, "SELECT id FROM holes WHERE id IN (2005,36)"), ["[Int4(2005)]", "[Int4(36)]"]);
+            assert_eq!(rows(s, "SELECT id FROM holes WHERE ctid='(0,35)'::tid"), ["[Int4(2005)]"]);
+            assert_eq!(rows(s, "SELECT id FROM holes WHERE ctid='(0,36)'::tid"), ["[Int4(36)]"]);
+            assert_eq!(rows(s, "SELECT id,ctid FROM holes WHERE id > 2000 ORDER BY id LIMIT 6"), put);
+            assert_eq!(rows(s, "SELECT count(*), count(DISTINCT ctid) FROM holes"), ["[Int8(1723), Int8(1723)]"]);
+        };
+        check(&mut s);
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s);
+
+        // A restored map serves both stored COPY and indexed COPY.
+        // CREATE INDEX drops the cached target, so the next search
+        // starts on page one.
+        s.query_copy("COPY c FROM STDIN", b"2001\ta\n2002\ta\n2003\ta\n2004\ta\n2005\ta\n2006\ta\n").unwrap();
+        assert_eq!(rows(&mut s, "SELECT id,ctid FROM c WHERE id>=2001 ORDER BY id"), put);
+        run(&mut s, "CREATE INDEX ci ON c(id)");
+        s.query_copy("COPY c FROM STDIN", b"2007\ta\n2008\ta\n2009\ta\n").unwrap();
+        assert_eq!(rows(&mut s, "SELECT id,ctid FROM c WHERE id>=2007 ORDER BY id"), [
+            "[Int4(2007), Tid(1, 5)]", "[Int4(2008), Tid(1, 12)]", "[Int4(2009), Tid(1, 19)]",
+        ]);
+
+        // A single released slot on the fill page, even though the
+        // live rows take as many pages as before VACUUM.
+        run(&mut s, "CREATE TABLE small(id int, v int) WITH (autovacuum_enabled=off);
+            INSERT INTO small SELECT i,i FROM generate_series(1,200) i;
+            DELETE FROM small WHERE id=35;
+            VACUUM small");
+        assert_eq!(rows(&mut s, "INSERT INTO small VALUES(201,42) RETURNING ctid"), ["[Tid(0, 35)]"]);
+        assert_eq!(rows(&mut s, "INSERT INTO small VALUES(202,42) RETURNING ctid"), ["[Tid(0, 201)]"]);
+    });
+}
+
 /// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
 /// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
 /// RETURNING and a later scan see the same version even when its TID

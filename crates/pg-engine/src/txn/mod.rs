@@ -354,6 +354,18 @@ impl Database {
         }))
     }
 
+    /// As in MinimumActiveBackends this is a hint. Backends may come
+    /// and go while the WAL leader counts them, one database at a time.
+    pub(crate) fn enough_siblings(dbs: &[Arc<Database>], me: u64, mut minimum: u32) -> bool {
+        for db in dbs {
+            if minimum == 0 {
+                break;
+            }
+            minimum -= db.locks.commit_siblings(me, minimum);
+        }
+        minimum == 0
+    }
+
     /// Take part in the cluster's WAL positions and slots (`repl`).
     pub fn set_repl(&self, r: Arc<crate::repl::Repl>) {
         *self.repl.write() = Some(r);
@@ -609,6 +621,7 @@ impl Database {
             lo_descs: Vec::new(),
             publish: false,
             async_commit: None,
+            commit_delay: Default::default(),
             new_storage: HashMap::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
@@ -1243,6 +1256,7 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
+    pub(crate) commit_delay: crate::storage::CommitDelay,
     /// Storage replacements (TRUNCATE, rewrite) by relation.
     new_storage: HashMap<u32, StorageChanges>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
@@ -5349,7 +5363,7 @@ impl TxnState {
                     *db3.pending.lock() = Some((ts, c));
                 }
             };
-            self.db.store.commit_grouped(writes, check, appended, publish_catalog)
+            self.db.store.commit_in_group(&self.commit_delay, writes, check, appended, publish_catalog)
         } else if let Some(delay) = self.async_commit.filter(|_| !self.prepared && !decoded) {
             // (RecordTransactionCommit: asynchronous unless it changed the catalog; COMMIT
             // PREPARED always waits.)
@@ -5359,7 +5373,7 @@ impl TxnState {
             // it left in their versions' xmax (`multixact`) needn't wait for an fsync.
             self.db.store.commit_async(writes, check, STATE_ONLY_DELAY_MS)
         } else {
-            self.db.store.commit_grouped(writes, check, |_| {}, |_| {})
+            self.db.store.commit_in_group(&self.commit_delay, writes, check, |_| {}, |_| {})
         };
         // (Other commits move the WAL position by what the statistics count them writing:
         // `exec::pgstat`.)
