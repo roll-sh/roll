@@ -2,6 +2,7 @@
   "name": "@roll/storage",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "TypeScript client for roll storage's developer API (Supabase Storage compatible)",
   "type": "module",
   "sideEffects": false,

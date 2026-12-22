@@ -11,6 +11,12 @@
 
   <name>roll secrets for Spring Boot</name>
   <description>roll secrets in a Spring Boot app's Environment: spring.config.import=roll-secrets:ENV[/FOLDER], refreshed when the folder changes if asked.</description>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
