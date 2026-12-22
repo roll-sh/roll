@@ -24,14 +24,10 @@ pub(super) fn take_over(dir: &Path) -> Result<PathBuf> {
     // (Upgraded under the lock, closed and dropped outside it.)
     let open = OPEN.lock().get(&key).and_then(Weak::upgrade);
     if let Some(s) = open
-        && (!s.closed.load(Ordering::Acquire) || s.fenced())
+        && !s.closed.load(Ordering::Acquire)
     {
         tracing::warn!(dir = %dir.display(), "a store left open on the directory is closed first");
         s.close()?;
-        // A fence skips the final flush. Drain any file writer still in it.
-        if s.fenced() {
-            drop(s.bg.lock());
-        }
     }
     Ok(key)
 }

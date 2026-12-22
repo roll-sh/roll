@@ -473,6 +473,7 @@ impl crate::txn::TxnState {
     /// own dummy backend, its snapshot goes (a prepared transaction holds none), and its
     /// commit later skips the checks `prepare_checks` made.
     pub fn detach_prepared(&mut self) {
+        self.writer = None;
         self.prepared = true;
         self.db.locks.transfer(self.id, self.id);
         self.fast_slot = std::sync::OnceLock::from(None);

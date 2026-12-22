@@ -572,6 +572,7 @@ pub struct Hot {
     /// synchronous_commit off: commits return before their WAL fsync, which the WAL writer
     /// does every wal_writer_delay (ms).
     pub async_commit: Option<u64>,
+    pub(crate) commit_delay: crate::storage::CommitDelay,
     /// default_transaction_deferrable.
     pub default_deferrable: bool,
     /// application_name, as SHOW gives it.
@@ -1534,6 +1535,18 @@ impl Settings {
                         .get_str("synchronous_commit")
                         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0"))
                         .then(|| self.int("wal_writer_delay").max(1) as u64),
+                    commit_delay: if self.values.contains_key("commit_delay")
+                        || self.defaults.contains_key("commit_delay")
+                        || self.config.contains_key("commit_delay")
+                        || self.file.values.contains_key("commit_delay")
+                    {
+                        crate::storage::CommitDelay::Set {
+                            micros: self.int("commit_delay") as u32,
+                            siblings: self.int("commit_siblings") as u32,
+                        }
+                    } else {
+                        crate::storage::CommitDelay::Auto
+                    },
                     default_deferrable: self.bool("default_transaction_deferrable"),
                     application_name: self.show("application_name").unwrap_or_default(),
                     parallel_workers: {
@@ -2792,6 +2805,22 @@ fn search_path_items(v: &str) -> Vec<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_delay_follows_set_local_and_reset() {
+        use crate::storage::CommitDelay;
+        let mut s = Settings::new();
+        assert_eq!(s.hot().commit_delay, CommitDelay::Auto);
+        s.set_granted("commit_delay", Some("0"), false, false, true).unwrap();
+        assert_eq!(s.hot().commit_delay, CommitDelay::Set { micros: 0, siblings: 5 });
+        s.set_granted("commit_delay", Some("100"), true, true, true).unwrap();
+        s.set("commit_siblings", Some("2"), true, true).unwrap();
+        assert_eq!(s.hot().commit_delay, CommitDelay::Set { micros: 100, siblings: 2 });
+        s.end_transaction(true);
+        assert_eq!(s.hot().commit_delay, CommitDelay::Set { micros: 0, siblings: 5 });
+        s.set_granted("commit_delay", None, false, false, true).unwrap();
+        assert_eq!(s.hot().commit_delay, CommitDelay::Auto);
+    }
 
     #[test]
     fn units() {

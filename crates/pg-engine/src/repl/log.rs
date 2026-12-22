@@ -506,7 +506,7 @@ impl DbLog {
 }
 
 /// Seal a transaction's log: its commit record, at positions taken now (under the store's
-/// commit lock, so in this database's commit order). `finish_sealed` must follow, whatever
+/// commit lock, so in this database's commit order). `committed` must follow, whatever
 /// becomes of the commit. Returns the record and its position.
 pub fn seal(log: &DbLog, wal: &super::lsn::WalPos, mut m: Marker, bytes: u64) -> ((Vec<u8>, Option<Bytes>), u64) {
     let mut p = log.pending.lock();
@@ -520,16 +520,7 @@ pub fn seal(log: &DbLog, wal: &super::lsn::WalPos, mut m: Marker, bytes: u64) ->
     ((commit_key(m.commit_lsn), Some(Bytes::from(m.encode()))), m.commit_lsn)
 }
 
-/// Decoders can pass a visible commit or a definite abort. Keep the position
-/// pending on a sync failure, since recovery may find the commit after all.
-pub(crate) fn finish_sealed(db: &crate::txn::Database, lsn: u64, result: &Result<u64>) {
-    if result.is_err() && db.store.fenced() {
-        return;
-    }
-    committed(&db.log, lsn);
-}
-
-/// The commit sealed at `lsn` is visible or definitely aborted.
+/// The commit sealed at `lsn` is visible (or failed): decoders may read past it.
 pub fn committed(log: &DbLog, lsn: u64) {
     log.pending.lock().remove(&lsn);
     log.wake();
@@ -1004,7 +995,7 @@ fn commit_sealed(db: &crate::txn::Database, mut m: Marker, bytes: u64, writes: V
         Ok(())
     }, |_| {}, |_| {});
     if sealed.get() != 0 {
-        finish_sealed(db, sealed.get(), &res);
+        committed(&db.log, sealed.get());
     }
     res?;
     Ok(super::lsn::align(sealed.get() + COMMIT_SIZE))

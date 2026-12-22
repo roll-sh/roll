@@ -609,6 +609,8 @@ impl Database {
             lo_descs: Vec::new(),
             publish: false,
             async_commit: None,
+            commit_delay: Default::default(),
+            writer: None,
             new_storage: HashMap::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
@@ -1243,6 +1245,8 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
+    pub(crate) commit_delay: crate::storage::CommitDelay,
+    writer: Option<crate::storage::Writer>,
     /// Storage replacements (TRUNCATE, rewrite) by relation.
     new_storage: HashMap<u32, StorageChanges>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
@@ -2543,6 +2547,7 @@ impl TxnState {
     pub fn xid(&mut self) -> u64 {
         if self.xid == 0 {
             self.xid = self.db.xids().assign();
+            self.writer = self.db.store.writer();
             // (After the id is running: a slot being made either sees this transaction
             // running, and waits for it, or this transaction sees the slot.)
             if self.db.log.capture.load(Ordering::SeqCst) {
@@ -2660,6 +2665,7 @@ impl TxnState {
 
     /// Record how the transaction ended (its subtransactions' ids end with it).
     fn finish_xid(&mut self, committed: bool) {
+        self.writer = None;
         self.subxid_cache.clear();
         self.subxid_overflowed = false;
         self.report_subxacts();
@@ -5349,7 +5355,7 @@ impl TxnState {
                     *db3.pending.lock() = Some((ts, c));
                 }
             };
-            self.db.store.commit_grouped(writes, check, appended, publish_catalog)
+            self.db.store.commit_in_group(self.writer.take(), self.commit_delay, writes, check, appended, publish_catalog)
         } else if let Some(delay) = self.async_commit.filter(|_| !self.prepared && !decoded) {
             // (RecordTransactionCommit: asynchronous unless it changed the catalog; COMMIT
             // PREPARED always waits.)
@@ -5359,12 +5365,12 @@ impl TxnState {
             // it left in their versions' xmax (`multixact`) needn't wait for an fsync.
             self.db.store.commit_async(writes, check, STATE_ONLY_DELAY_MS)
         } else {
-            self.db.store.commit_grouped(writes, check, |_| {}, |_| {})
+            self.db.store.commit_in_group(self.writer.take(), self.commit_delay, writes, check, |_| {}, |_| {})
         };
         // (Other commits move the WAL position by what the statistics count them writing:
         // `exec::pgstat`.)
         if let Some(lsn) = sealed.get() {
-            crate::repl::log::finish_sealed(&self.db, lsn, &result);
+            crate::repl::log::committed(&self.db.log, lsn);
         }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those

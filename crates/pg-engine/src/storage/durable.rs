@@ -172,7 +172,7 @@ pub fn create_dir_all_synced(path: &Path) -> io::Result<()> {
 /// Replace `path` with `data` durably: written to `<path>.tmp`, fsynced, renamed over it,
 /// and the directory fsynced. (Without `sync`, the same steps less the fsyncs.)
 pub fn replace(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
-    replace_with(path, data, |f| if sync { f.sync_all() } else { Ok(()) }, sync)
+    replace_with(path, data, sync, sync)
 }
 
 /// Replace `path` with `data` atomically but not yet durably: `<path>.tmp` is fsynced before it
@@ -180,20 +180,20 @@ pub fn replace(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
 /// one, whole. (A rename over a file whose bytes no fsync covered can reach the disk before
 /// them once anything else fsyncs the directory, and leave an empty file: the case this is for.)
 pub fn replace_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, data, DFile::sync_all, false)
+    replace_with(path, data, true, false)
 }
 
-/// Let the manifest writer distinguish a sync failure from a failed create or write.
-pub(super) fn replace_with(
-    path: &Path, data: &[u8], sync_file: impl FnOnce(&DFile) -> io::Result<()>, sync_parent: bool,
-) -> io::Result<()> {
+fn replace_with(path: &Path, data: &[u8], sync_file: bool, sync_parent: bool) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = Path::new(&tmp);
     let write = || {
         let mut f = DFile::create(tmp)?;
         f.write_all(data)?;
-        sync_file(&f)
+        if sync_file {
+            f.sync_all()?;
+        }
+        Ok(())
     };
     // (What a write that failed got in, a full disk's, goes again: it stayed until the file
     // was next replaced.)

@@ -259,7 +259,7 @@ impl Store {
                 // (Only compaction and this change L1, under `bg`: the view's is the manifest's.)
                 next.l1 = l1.iter().map(|s| s.meta.clone()).collect();
                 next.next_id = self.next_id.load(Ordering::Relaxed);
-                if let Err(u) = write_manifest(self, &next) {
+                if let Err(u) = write_manifest(&self.dir, &next) {
                     if u.old {
                         undo(&replaced);
                     }
