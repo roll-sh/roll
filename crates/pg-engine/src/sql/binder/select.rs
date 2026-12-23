@@ -3384,15 +3384,16 @@ impl Binder<'_, '_> {
             } else {
                 rt.name.clone()
             };
+            let mut origin = (0, 0);
             let expr = if reads.is_some_and(|r| r.unread(out.len(), &name)) {
                 let skip = std::mem::replace(&mut self.skip_procs, true);
-                let e = self.bind_expr(val);
+                let e = self.bind_expr_with_origin(val, &mut origin);
                 self.skip_procs = skip;
                 e?
             } else {
-                self.bind_expr(val)?
+                self.bind_expr_with_origin(val, &mut origin)?
             };
-            let (table, attnum) = self.column_origin(&expr);
+            let (table, attnum) = if origin.0 == 0 { self.column_origin(&expr) } else { origin };
             let domain = self.declared_domain(&expr);
             out.push(Target {
                 name,
@@ -5262,13 +5263,7 @@ impl Binder<'_, '_> {
                             p => (p, Vec::new()),
                         };
                         self.view_raised = raised;
-                        for (i, (c, vc)) in cols.iter_mut().zip(&vcols).enumerate() {
-                            // A query over a view depends on the view's columns.
-                            (c.table, c.attnum) = if self.deps.is_some() || self.refs.is_some() {
-                                (v.oid, i as i16 + 1)
-                            } else {
-                                (vc.table, vc.attnum)
-                            };
+                        for (c, vc) in cols.iter_mut().zip(&vcols) {
                             c.collation = vc.collation.clone().map(super::Coll::implicit);
                             // The domain the view's query gives the column (a cast to one, a
                             // domain column that isn't a plain table column any more): the
@@ -5292,6 +5287,9 @@ impl Binder<'_, '_> {
                 rel.src = Some(rv.location);
                 rel.rel = Some(v.oid);
                 for (i, c) in rel.cols.iter_mut().enumerate() {
+                    // RowDescription names the view, including its computed columns.
+                    c.table = v.oid;
+                    c.attnum = i as i16 + 1;
                     c.src = (i >= colnames.len() || implicit_cols).then_some(rv.location);
                 }
                 for (c, n) in rel.cols.iter_mut().zip(&colnames) {
@@ -6688,16 +6686,16 @@ impl Binder<'_, '_> {
                         _ => false,
                     };
                     // The side's column, coerced to the merged type when it isn't of it.
-                    let value = match kind {
+                    let (value, table, attnum) = match kind {
                         JoinKind::Full => {
                             let l = self.coerce_implicit(lc.clone(), &ty)?;
                             let r = self.coerce_implicit(rc.clone(), &ty)?;
-                            Expr::Coalesce(vec![l, r], ty.clone())
+                            (Expr::Coalesce(vec![l, r], ty.clone()), 0, 0)
                         }
-                        _ if right && rt != ty => self.coerce_implicit(rc.clone(), &ty)?,
-                        _ if right => rc.clone(),
-                        _ if lt != ty => self.coerce_implicit(lc.clone(), &ty)?,
-                        _ => lc.clone(),
+                        _ if right && rt != ty => (self.coerce_implicit(rc.clone(), &ty)?, 0, 0),
+                        _ if right => (rc.clone(), rcol.table, rcol.attnum),
+                        _ if lt != ty => (self.coerce_implicit(lc.clone(), &ty)?, 0, 0),
+                        _ => (lc.clone(), lcol.table, lcol.attnum),
                     };
                     // Not FULL: the column of the side it comes from, with its collation.
                     let collation = match kind {
@@ -6710,14 +6708,21 @@ impl Binder<'_, '_> {
                     {
                         r.dangerous = true;
                     }
+                    // A stored definition tracks the USING name through the join
+                    // (merged_src). Renaming one input must not rename that name.
+                    let (table, attnum) = if self.refs.is_some() || self.deps.is_some() || self.deparse {
+                        (0, 0)
+                    } else {
+                        (table, attnum)
+                    };
                     let i = merged.cols.len();
                     merged.cols.push(ScopeCol {
                         name: n.clone(),
                         expr: value,
                         hidden: false,
                         merged: false,
-                        table: 0,
-                        attnum: 0,
+                        table,
+                        attnum,
                         collation,
                         src: index.map(|j| super::refs::merged_src(j, i)),
                         rowtype_col: None,

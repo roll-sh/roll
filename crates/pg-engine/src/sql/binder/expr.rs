@@ -70,8 +70,14 @@ pub(super) fn unsettled(out: &mut Vec<&'static str>) {
 
 impl Binder<'_, '_> {
     pub fn bind_expr(&mut self, n: &Node) -> Result<Expr> {
+        self.bind_expr_with_origin(n, &mut (0, 0))
+    }
+
+    /// Only a direct column reference supplies an origin. Bind subexpressions
+    /// through bind_expr so their columns cannot become the target's origin.
+    pub(super) fn bind_expr_with_origin(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         if self.levels.last().is_none_or(|l| l.st.pass_marks.is_empty()) {
-            return self.bind_expr_unmarked(n);
+            return self.bind_expr_unmarked(n, origin);
         }
         // (A grouping key's occurrence inside a select-list item or HAVING, not the whole
         // item: `SelectState::pass_marks`. Marked as `SqlSyntax(SqlSyntax(_))`, which is
@@ -85,22 +91,22 @@ impl Binder<'_, '_> {
             && !matches!(inner(n), Some(NodeEnum::AConst(_)))
             && lv.st.pass_marks.contains(&super::select::strip_locations(&format!("{n:?}")));
         self.level().st.pass_depth += 1;
-        let r = self.bind_expr_unmarked(n);
+        let r = self.bind_expr_unmarked(n, origin);
         self.level().st.pass_depth -= 1;
         let e = r?;
         Ok(if mark { Expr::SqlSyntax(Box::new(Expr::SqlSyntax(Box::new(e)))) } else { e })
     }
 
-    fn bind_expr_unmarked(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_expr_unmarked(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         // Collations are checked once per expression, when the whole of it is bound
         // (assign_query_collations), not for each subexpression again: that was quadratic
         // in the expression's depth.
         let lvl = self.levels.len();
         if self.expr_top == lvl {
-            return self.bind_node(n);
+            return self.bind_node(n, origin);
         }
         let outer = std::mem::replace(&mut self.expr_top, lvl);
-        let r = self.bind_node(n);
+        let r = self.bind_node(n, origin);
         self.expr_top = outer;
         let e = r?;
         // Different explicit collations meeting is an error (assign_collations).
@@ -112,20 +118,20 @@ impl Binder<'_, '_> {
         Ok(e)
     }
 
-    fn bind_node(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_node(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         // (transformExprRecurse's check_stack_depth.)
-        crate::stack::guard(|| self.bind_node_here(n))
+        crate::stack::guard(|| self.bind_node_here(n, origin))
     }
 
-    fn bind_node_here(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_node_here(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         let Some(e) = inner(n) else {
             return Err(crate::error::internal("empty expression node"));
         };
         match e {
-            NodeEnum::ColumnRef(c) => self.bind_column_ref(c),
+            NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
             NodeEnum::AConst(c) => Ok(self.bind_const(c)?),
-            NodeEnum::TypeCast(tc) => self.bind_type_cast(tc),
+            NodeEnum::TypeCast(tc) => self.bind_type_cast(tc, origin),
             NodeEnum::AExpr(a) => self.bind_aexpr(a),
             NodeEnum::BoolExpr(b) => self.bind_bool_expr(b),
             NodeEnum::NullTest(t) => {
@@ -315,7 +321,7 @@ impl Binder<'_, '_> {
                 let ty = self.with_field_types(DataType::row(fields), &args);
                 Ok(Expr::Row(args, ty))
             }
-            NodeEnum::AIndirection(ind) => self.bind_indirection(ind),
+            NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
                 let coll = names(&c.collname);
                 let arg = self.bind_expr(c.arg.as_deref().unwrap())?;
@@ -420,7 +426,7 @@ impl Binder<'_, '_> {
 
     // ── names ──
 
-    fn bind_column_ref(&mut self, c: &pb::ColumnRef) -> Result<Expr> {
+    fn bind_column_ref(&mut self, c: &pb::ColumnRef, origin: &mut (u32, i16)) -> Result<Expr> {
         let fs = fields(c);
         let loc = c.location;
         let names: Vec<&str> = fs
@@ -445,7 +451,7 @@ impl Binder<'_, '_> {
                     loc,
                 ));
             }
-            if let Some(e) = self.find_rel_row(&names, loc)? {
+            if let Some(e) = self.find_rel_row(&names, loc, origin)? {
                 return Ok(e);
             }
             // A PL/pgSQL row or record variable: `new.*` is the variable itself.
@@ -479,17 +485,17 @@ impl Binder<'_, '_> {
         }
         match names.as_slice() {
             [col] => {
-                if let Some(e) = self.find_column(None, col, loc)? {
+                if let Some(e) = self.find_column_with_origin(None, col, loc, origin)? {
                     return Ok(e);
                 }
                 // A bare relation name is a whole-row reference.
-                if let Some(e) = self.find_rel_row(&[col], loc)? {
+                if let Some(e) = self.find_rel_row(&[col], loc, origin)? {
                     return Ok(e);
                 }
                 Err(self.missing_column(None, col, loc))
             }
             [rel, col] => {
-                if let Some(e) = self.find_column(Some(&[rel]), col, loc)? {
+                if let Some(e) = self.find_column_with_origin(Some(&[rel]), col, loc, origin)? {
                     return Ok(e);
                 }
                 // As in Postgres, `a.b` is never `column.field` (that's `(a).b` or `t.a.b`).
@@ -503,7 +509,7 @@ impl Binder<'_, '_> {
                 Err(self.missing_rel(rel, loc))
             }
             [schema, rel, col] => {
-                if let Some(e) = self.find_column(Some(&[schema, rel]), col, loc)? {
+                if let Some(e) = self.find_column_with_origin(Some(&[schema, rel]), col, loc, origin)? {
                     return Ok(e);
                 }
                 if let Some(base) = self.find_column(Some(&[schema]), rel, loc)? {
@@ -536,7 +542,7 @@ impl Binder<'_, '_> {
                         loc,
                     ));
                 }
-                match self.find_column(Some(&[schema, rel]), col, loc)? {
+                match self.find_column_with_origin(Some(&[schema, rel]), col, loc, origin)? {
                     Some(e) => Ok(e),
                     None => Err(self.missing_rel(rel, loc)),
                 }
@@ -820,6 +826,16 @@ impl Binder<'_, '_> {
         qual: Option<&[&str]>,
         col: &str,
         loc: i32,
+    ) -> Result<Option<Expr>> {
+        self.find_column_with_origin(qual, col, loc, &mut (0, 0))
+    }
+
+    fn find_column_with_origin(
+        &mut self,
+        qual: Option<&[&str]>,
+        col: &str,
+        loc: i32,
+        origin: &mut (u32, i16),
     ) -> Result<Option<Expr>> {
         // PL/pgSQL variables visible from here, and how they compete with columns.
         let pl = self
@@ -1112,6 +1128,9 @@ impl Binder<'_, '_> {
                 return Err(lateral_ref_error(refname, lat, loc));
             }
             if let Some(e) = found {
+                // Capture the named column before a virtual generation expression
+                // or an updatable view's RETURNING expression hides its identity.
+                *origin = used;
                 self.note_col(used.0, used.1);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
@@ -1206,7 +1225,12 @@ impl Binder<'_, '_> {
     }
 
     /// Whole-row reference to a relation.
-    fn find_rel_row(&mut self, qual: &[&str], loc: i32) -> Result<Option<Expr>> {
+    fn find_rel_row(
+        &mut self,
+        qual: &[&str],
+        loc: i32,
+        origin: &mut (u32, i16),
+    ) -> Result<Option<Expr>> {
         for lvl in self.visible_levels().collect::<Vec<_>>() {
             let Some(r) = self.levels[lvl]
                 .scope
@@ -1265,6 +1289,7 @@ impl Binder<'_, '_> {
                 }
                 return Ok(Some(self.lift(lvl, e)));
             }
+            *origin = (table.unwrap_or(0), 0);
             self.whole_var_ref = r.whole_var;
             let row_ref = super::refs::RowRef {
                 loc,
@@ -1537,7 +1562,7 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn bind_type_cast(&mut self, tc: &pb::TypeCast) -> Result<Expr> {
+    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
         let tn = tc.type_name.as_ref().unwrap();
         let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
         if self.refs.is_some() {
@@ -1617,7 +1642,8 @@ impl Binder<'_, '_> {
                 .map_err(|e| with_pos(e, tc.location))?;
             return Ok(Expr::Relabel(Box::new(e), ty));
         }
-        let e = self.bind_expr(arg)?;
+        let mut source = (0, 0);
+        let e = self.bind_expr_with_origin(arg, &mut source)?;
         // coerce_type: an unknown NULL cast to anyarray / anyrange / ... is a constant of that
         // pseudo-type (anyelement and the other "any" types leave it unknown).
         if matches!(e, Expr::Const(Value::Null, DataType::Unknown))
@@ -1654,6 +1680,10 @@ impl Binder<'_, '_> {
             && self.declared_domain(&e).is_some();
         if relabel {
             return Ok(Expr::Relabel(Box::new(e), ty));
+        }
+        // A no-op cast leaves the original Var in the target list.
+        if source.0 != 0 && domain.is_none() && e.ty() == ty {
+            *origin = source;
         }
         Self::record_to_composite(&e, &ty).map_err(|x| with_pos(x, if tc.location >= 0 { tc.location } else { ast::location(arg) }))?;
         let out = self.cast_explicit(e, &ty).map_err(|e| {
@@ -4349,8 +4379,20 @@ impl Binder<'_, '_> {
         Ok(Expr::Array(items, arr_ty))
     }
 
-    fn bind_indirection(&mut self, ind: &pb::AIndirection) -> Result<Expr> {
-        let mut base = self.bind_expr(ind.arg.as_deref().unwrap())?;
+    fn bind_indirection(&mut self, ind: &pb::AIndirection, origin: &mut (u32, i16)) -> Result<Expr> {
+        let mut source = (0, 0);
+        let mut base = self.bind_expr_with_origin(ind.arg.as_deref().unwrap(), &mut source)?;
+        // (table).field is a column Var. A field of a composite column isn't.
+        if source.0 != 0 && source.1 == 0
+            && let [item] = ind.indirection.as_slice()
+            && let Some(NodeEnum::String(field)) = inner(item)
+            && let DataType::Row(fields) = base.ty()
+            && let Some(i) = fields.iter().position(|(n, _)| n == &field.sval)
+            && let Some((rel, attnums)) = self.rowtype_attnums(fields.oid)
+            && let Some(&attnum) = attnums.get(i)
+        {
+            *origin = (rel, attnum);
+        }
         let arg_loc = ind.arg.as_deref().map_or(-1, super::ast::location);
         // Where the first slice's bound is (for "does not support slices").
         let slice_loc = ind

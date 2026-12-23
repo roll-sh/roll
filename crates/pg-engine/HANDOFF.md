@@ -13947,6 +13947,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## RowDescription column origins (cand/a367-40, 2026-12-23)
+
+Keep the relation OID and attribute number from name lookup, even for
+virtual columns with identical expressions. Views, including
+pg_prepared_statements, report their own columns. JOIN USING reports
+the uncoerced input when possible. Stored definitions still track the
+join for renames. PostgreSQL 18.6 matches rose from 815/844 to 844/844 wire
+cases and from 12/82 to 82/82 origin checks (Query and Parse/Describe).
+All 891 goldens passed in process and over the wire. No performance claim.
+
+The -38b review found an open issue. An AFTER UPDATE trigger named
+`"Afix"` can repair a duplicate before `Unique_ConstraintTrigger_*` in
+PostgreSQL (UPDATE 1). roll checks first and raises 23505. A fix needs
+per-row unique rechecks ordered with user triggers by trigger name.
+
 ## Immediate rechecks after CTEs and referential actions (cand/a367-38b, 2026-12-23)
 
 WithNode already holds AFTER events while the main query and modifying

@@ -4091,6 +4091,45 @@ fn sequence_columns_and_unplanned_on_conflict_describe() {
     s.engine.shutdown();
 }
 
+/// RowDescription carries the analyzed column's relation and attribute number,
+/// even if rewriting expands the column to an expression.
+#[test]
+fn describe_view_and_generated_columns() {
+    let s = server(AuthMethod::Trust);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute(
+            "CREATE TABLE t(id int, n int, g int GENERATED ALWAYS AS (n + 1) VIRTUAL,
+                      h int GENERATED ALWAYS AS (n + 1) VIRTUAL);
+             CREATE VIEW v AS SELECT n, id, n*2 AS doubled, g FROM t",
+        )
+        .await
+        .unwrap();
+        let ids = c.query_one(
+            "SELECT 't'::regclass::oid, 'v'::regclass::oid, 'pg_prepared_statements'::regclass::oid",
+            &[],
+        ).await.unwrap();
+        let (t, v, p): (u32, u32, u32) = (ids.get(0), ids.get(1), ids.get(2));
+        for (sql, expected) in [
+            ("SELECT * FROM v", vec![(v, 1), (v, 2), (v, 3), (v, 4)]),
+            ("UPDATE v SET n = 1 RETURNING n, doubled, g", vec![(v, 1), (v, 3), (v, 4)]),
+            ("SELECT g, h, n+1 FROM t", vec![(t, 3), (t, 4), (0, 0)]),
+            ("SELECT t, (t).g, g::int, n::text FROM t", vec![(t, 0), (t, 3), (t, 3), (0, 0)]),
+            ("SELECT id FROM v JOIN t USING(id)", vec![(v, 2)]),
+            ("SELECT id FROM v FULL JOIN t USING(id)", vec![(0, 0)]),
+            ("UPDATE t SET n = g RETURNING old.g, new.g, h", vec![(t, 3), (t, 3), (t, 4)]),
+            ("SELECT name, result_types FROM pg_prepared_statements", vec![(p, 1), (p, 5)]),
+        ] {
+            let st = c.prepare(sql).await.unwrap();
+            let origins: Vec<_> = st.columns().iter()
+                .map(|col| (col.table_oid().unwrap_or(0), col.column_id().unwrap_or(0)))
+                .collect();
+            assert_eq!(origins, expected, "{sql}");
+        }
+    });
+    s.engine.shutdown();
+}
+
 /// Binary date / timestamp / timestamptz input takes what the output function can print, or
 /// infinity (date_recv's IS_VALID_DATE, timestamp_recv's IS_VALID_TIMESTAMP).
 #[test]
