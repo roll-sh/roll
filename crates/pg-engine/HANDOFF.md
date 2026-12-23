@@ -47834,6 +47834,22 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**The lock behind a sequence's new file** (a364-47b, 2026-12-23, after review).
+new_seq_file fails unless the transaction holds the sequence's lock: ALTER
+SEQUENCE ... SET LOGGED took none, and its commit put its copy over others'
+draws (660 of 2403 came again, now 0 of 112132). Owned sequences follow ALTER
+TABLE ... SET LOGGED under their lock. Cached values are told by
+SeqState::file, not the catalog's file number, which comes with the statement's
+end and stays pinned after own DDL. persist_sequences leaves a newer record.
+TRUNCATE of a partition no longer restarts its parent's identity.
+Two ALTER SEQUENCEs merge in lock order (one failed at COMMIT with 40001). Any
+other catalog conflict fails at PREPARE: COMMIT PREPARED could never succeed.
+nextval compares one pointer instead of loading the catalog three times.
+tests/sequence_model.rs draws from random transactions and catches no lock,
+kept savepoints and shared file ids. Spec roll-ios-modelled-fetches forced its
+flush in the transaction that read the counts: on either server it could miss.
+Left: ALTER TABLE seq SET UNLOGGED fails, pg_sequences doesn't wait.
+
 **A sequence's new file belongs to its transaction** (a364-47, 2026-12-23).
 18.6 gives a sequence a new file for every ALTER SEQUENCE option but OWNED BY,
 for identity options and TRUNCATE ... RESTART IDENTITY. Rolling one back left
@@ -47847,9 +47863,8 @@ second ALTER SEQUENCE applies on the first (it failed as a schema change).
 Also logged now: the first value after a CYCLE wrap, and draws of a session
 still running when a clean shutdown saved the positions. Both came again.
 Golden a364_sequence_new_file, spec roll-sequence-new-file, power cuts, twophase.
-No speed cell: nextval gains one lookup in an empty map.
-Left: pg_sequences shows the old value where 18.6 waits. roll-ios-modelled-fetches
-differed once in the compact pass of a loaded run, then matched 9 of 9.
+Cost: SELECT nextval +1.00% instructions, taken back in -47b.
+Left: pg_sequences shows the old value where 18.6 waits.
 
 **nextval logs ahead without a sync** (a364-46, 2026-12-23).
 Every 32nd value synced the WAL under the mutex all sessions' nextval takes.
