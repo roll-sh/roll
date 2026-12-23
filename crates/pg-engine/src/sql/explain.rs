@@ -21519,6 +21519,14 @@ fn sort_dir(sfx: &str) -> (bool, bool) {
     (desc, nulls_first)
 }
 
+/// What costing a sub-select's runs reads of its plan's estimate (`estimate_subquery`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubqueryEstimate {
+    pub rows: f64,
+    pub startup: f64,
+    pub total: f64,
+}
+
 /// A plan's estimates as EXPLAIN makes them (the planner sizes FROM items it can't plan
 /// itself this way).
 pub struct PlanEstimate {
@@ -22940,8 +22948,25 @@ fn gather_nodes(n: &ExNode, leader: bool, out: &mut Vec<GatherAt>) {
 /// `estimate` of a sub-select's plan (a level of its own): every `Outer(d, ..)` in it is a
 /// value of an enclosing level, so a sub-select of it reading only those is an InitPlan its
 /// top node pays for once (SS_charge_for_initplans), not a SubPlan run per row.
-pub fn estimate_subquery(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
-    estimate_in(plan, ctx, true, true)
+/// Made once a statement for each plan (`ExecCtx::subquery_estimates`).
+pub fn estimate_subquery(plan: &Arc<Plan>, ctx: &ExecCtx) -> SubqueryEstimate {
+    let make = || {
+        let e = estimate_in(plan, ctx, true, true);
+        SubqueryEstimate { rows: e.rows, startup: e.startup, total: e.total }
+    };
+    if !ctx.estimates_settled() {
+        return make();
+    }
+    let kept = ctx.subquery_estimates.borrow().iter().find(|(p, _)| std::ptr::eq(p.as_ptr(), Arc::as_ptr(plan))).map(|(_, e)| *e);
+    if let Some(e) = kept {
+        debug_assert_eq!(e, make(), "a sub-select's estimate changed within a statement");
+        return e;
+    }
+    let e = make();
+    if ctx.estimates_settled() {
+        ctx.subquery_estimates.borrow_mut().push((Arc::downgrade(plan), e));
+    }
+    e
 }
 
 /// `estimate` of the plan Postgres would make without parallel workers (its serial plan).

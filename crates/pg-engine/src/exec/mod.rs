@@ -676,6 +676,11 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// Sub-selects' plans estimated so far (`explain::estimate_subquery`): the planner costs
+    /// the filter they are in once per path of its relation. By address: a plan changed in
+    /// place moves (`Arc::make_mut` under a `Weak`), and one's address isn't used again
+    /// while its entry is here.
+    pub(crate) subquery_estimates: RefCell<Vec<(std::sync::Weak<Plan>, crate::sql::explain::SubqueryEstimate)>>,
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,
@@ -1309,6 +1314,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            subquery_estimates: Default::default(),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
@@ -1448,6 +1454,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            subquery_estimates: Default::default(),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
@@ -2050,6 +2057,12 @@ impl<'a> ExecCtx<'a> {
         let rows = self.subquery_rows(s, &[], Some(2))?;
         self.bound_calls.borrow_mut().insert(s.id, (args, rows));
         Ok(())
+    }
+
+    /// Whether an estimate made now is the statement's: not while it is only prepared
+    /// (`defer_estimates`), nor once a function's call failed (`estimate_call`).
+    pub(crate) fn estimates_settled(&self) -> bool {
+        !self.est_defer.get().0 && self.est_error.borrow().is_none()
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate
