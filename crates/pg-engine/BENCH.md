@@ -14081,6 +14081,46 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Sparse bitmaps read by key under hash joins, TPC-H SF 0.05 (agent 365, cand/a365-19, 2026-12-23)
+
+Plain dist, cand/a365-20's code (37353e6401 on f0f8026280) → e173145f37 (on 1873dfec15; measured as badb6ef3dc), lane C at
+2.993 GHz, format 4, workers 2/8. 11 alternating executions per query and build, each on a fresh
+connection, two passes with the builds swapped, 0.05/0.03 foreign cores. Every query not shown is
+within 0.11% instructions.
+
+| Query | M ins | Δ | M cycles | Δ | ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q09 | 420.54 → 420.38 | -0.04% | 325.60 → 325.89 | +0.09% | 110.55 → 110.35 | -0.18% |
+| q14 | 97.41 → 49.36 | -49.33% | 69.06 → 37.97 | -45.02% | 23.40 → 12.55 | -46.37% |
+| q16 | 131.59 → 131.71 | +0.09% | 96.11 → 96.35 | +0.25% | 16.60 → 16.55 | -0.30% |
+| All | 4377.37 → 4329.30 | -1.10% | 3122.57 → 3082.40 | -1.29% | 645.30 → 632.55 | -1.98% |
+
+| q14 on one warm connection, 4 × 21 executions, 0.10 foreign | M ins | M cycles | ms |
+|---|---:|---:|---:|
+| PostgreSQL 18.6 | 36.95 | 20.91 | 7.53 |
+| cand/a365-20 | 96.65 | 57.22 | 19.20 |
+| cand/a365-19 | 48.81 | 29.68 | 9.98 |
+
+On a fresh connection each time (2 × 31): PostgreSQL 47.36 M, 32.33 M cycles, 12.50 ms; -19 50.42 M,
+34.97 M, 11.55 ms. SF1 q14, two passes at 0.00 foreign: 974.45 → 974.43 M, 138.65 → 138.95 ms (lineitem
+is past the model there); PostgreSQL 1,119.88 M and 200.90 ms (one pass).
+
+q14's statement over windows of l_shipdate from 1995-06-01, index and sequential scans, nested loops
+and merge joins off, 2 × 12 executions a cell, 0.05 foreign. 1/32 of the table (3.13%) is where the
+rows go from being fetched by key to being picked out of a scan; from 8,192 rows workers read them.
+
+| Days | Rows | Share | Plan | M ins | Δ | M cycles | Δ | ms | Δ |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 129 | 0.04% | bitmap | 30.57 → 22.36 | -26.9% | 15.77 → 12.60 | -20.1% | 5.40 → 4.33 | -19.7% |
+| 3 | 402 | 0.13% | bitmap | 36.27 → 25.52 | -29.6% | 20.33 → 15.43 | -24.1% | 6.92 → 5.29 | -23.6% |
+| 6 | 795 | 0.27% | bitmap | 42.53 → 28.89 | -32.1% | 24.32 → 17.51 | -28.0% | 8.27 → 5.98 | -27.6% |
+| 12 | 1609 | 0.54% | bitmap | 55.46 → 34.43 | -37.9% | 33.42 → 21.29 | -36.3% | 11.34 → 7.26 | -35.9% |
+| 30 | 4026 | 1.34% | bitmap | 94.38 → 48.32 | -48.8% | 59.08 → 34.98 | -40.8% | 19.96 → 11.88 | -40.5% |
+| 60 | 8246 | 2.75% | bitmap | 160.38 → 73.49 | -54.2% | 103.84 → 62.85 | -39.5% | 36.03 → 10.98 | -69.5% |
+| 75 | 10291 | 3.43% | bitmap | 191.44 → 88.45 | -53.8% | 124.46 → 73.65 | -40.8% | 43.05 → 12.19 | -71.7% |
+| 90 | 12213 | 4.07% | bitmap | 220.29 → 97.27 | -55.8% | 141.88 → 79.86 | -43.7% | 48.89 → 12.94 | -73.5% |
+| 250 | 33387 | 11.13% | bitmap | 563.87 → 197.65 | -64.9% | 365.14 → 153.89 | -57.9% | 127.32 → 22.99 | -81.9% |
+
 ## A serial hash build read in batches, TPC-H SF 0.05 (agent 365, cand/a365-20, 2026-12-23)
 
 Plain dist f0f8026280 → 37353e6401, lane C at 2.993 GHz, format 4, workers 2/8. Two servers side by

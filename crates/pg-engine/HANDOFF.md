@@ -42064,6 +42064,22 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Sparse bitmaps read by key under hash joins and exact sums (agent 365, cand/a365-19, 2026-12-23)
+
+TPC-H q14 at SF 0.05 (same plan as 18.6) fetched and rechecked each row, restored heap order, joined
+and summed a row at a time. `pipeline_bitmap` now takes a global aggregate of exact numeric sums over
+inner hash joins, and `dense_bitmap_scan` bitmaps under 1/32 of the table, their rows read by key
+(`IndexChunk::keyed`), on this thread under 8,192 rows. Modelled heaps only, and max workers over 0.
+- No recheck: entries and rows are versions committed together, read from one store at one timestamp
+  (`store_reader`: a transaction that wrote is refused), so an entry's value is its row's. That doesn't
+  rest on `heap_unprunable`, which keeps the counters.
+- Any order: only sums no row can fail (`AggNode::total_sum`). Float sums, string_agg, integer
+  arithmetic, casts and division stay on the row path with their counts at an error.
+q14 on a warm connection: 19.20 -> 9.98 ms, 18.6 7.53. Left, of 29.7 M cycles: fetching rows from the
+store 22% (18.6's whole heap scan is 22% of 20.9 M), part's hash build 27%. 12,652 statements at 0 and 2
+workers: none changed from base. `Heap`'s free-space sum no longer underflows on an overfull page.
+Not added: checking the order of a restored B-tree leaf's items (about 1.2 M compares at a first load).
+
 ## A serial hash build reads its table in batches (agent 365, cand/a365-20, 2026-12-23)
 
 A serial Hash asked its scan for a row at a time where a Sort or an aggregate asks for the whole
