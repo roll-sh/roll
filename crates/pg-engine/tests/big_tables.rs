@@ -1365,6 +1365,59 @@ fn cluster_past_the_model() {
     });
 }
 
+/// More than one batch of inline tuples. Compare a spilled index-order
+/// rewrite with a forced sort, including after undo and reopen. A wider
+/// last row makes the copy switch to decoded rows after a compact prefix.
+#[test]
+fn cluster_inline_batches() {
+    let copy = |scan, wide| with_max_versions(100, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE cl (id int, k int, v text) WITH (fillfactor=65, autovacuum_enabled=off);
+            CREATE UNIQUE INDEX cl_id ON cl (id);
+            CREATE INDEX cl_k ON cl (k DESC NULLS LAST, id)");
+        let data: String = (1..=4500).map(|i| {
+            let k = if i % 23 == 0 { "\\N".into() } else { (i % 31).to_string() };
+            format!("{i}\t{k}\tvalue {i}\n")
+        }).collect();
+        s.query_copy("COPY cl FROM STDIN", data.as_bytes()).unwrap();
+        if wide {
+            run(&mut s, "INSERT INTO cl VALUES (4501, 13, repeat('w', 200))");
+        }
+        run(&mut s, "DELETE FROM cl WHERE id % 17 = 0;
+            SET min_parallel_table_scan_size = 0;
+            SET max_parallel_maintenance_workers = 1");
+        let all = "SELECT id, k, v, xmin FROM cl WHERE id > 0 ORDER BY id";
+        let before = rows(&mut s, all);
+        run(&mut s, &format!("SET enable_indexscan = {scan};\nBEGIN;\nSAVEPOINT p;\nCLUSTER cl USING cl_k;\nROLLBACK TO p;\nCOMMIT"));
+        assert_eq!(rows(&mut s, all), before);
+        drop(s);
+        eng.shutdown();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, &format!("SET enable_indexscan = {scan};
+            SET min_parallel_table_scan_size = 0;
+            SET max_parallel_maintenance_workers = 1"));
+        let builds = pg_engine::exec::parscan::index_builds();
+        run(&mut s, "CLUSTER cl USING cl_k");
+        assert_eq!(pg_engine::exec::parscan::index_builds() - builds, 2);
+        let places = rows(&mut s, "SELECT id, ctid FROM cl ORDER BY ctid");
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('cl','cl_id','cl_k') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+        assert_eq!(rows(&mut s, all), before);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM cl ORDER BY k DESC NULLS LAST, id"), places);
+        (places, stats)
+    });
+    for wide in [false, true] {
+        assert_eq!(copy("on", wide), copy("off", wide));
+    }
+}
+
 /// Keys whose first 16 bytes tie, with NULLs and mixed directions. The index-order
 /// copy past the model must give each row the same TID as the modelled heap sort.
 #[test]

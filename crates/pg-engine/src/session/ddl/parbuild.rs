@@ -1006,11 +1006,26 @@ impl Plan<'_> {
 
 /// CLUSTER's current versions under their new keys, and their packed heap pages.
 pub(super) struct ClusterRows {
-    pub rows: Vec<(Vec<u8>, crate::exec::Row)>,
+    pub rows: ClusterData,
     pub live: i32,
 }
 
+pub(super) enum ClusterData {
+    Decoded(Vec<(Vec<u8>, crate::exec::Row)>),
+    Stored(Vec<crate::storage::batch::RowBatch>),
+}
+
+impl ClusterData {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Decoded(rows) => rows.len(),
+            Self::Stored(batches) => batches.iter().map(|b| b.len()).sum(),
+        }
+    }
+}
+
 enum BuildChunk<'a> {
+    Batch(&'a crate::storage::batch::RowBatch, Range<usize>),
     Scan(Box<Rows>),
     Cluster(std::slice::Iter<'a, (Vec<u8>, crate::exec::Row)>),
 }
@@ -1023,6 +1038,10 @@ enum BuildRow<'a> {
 impl BuildChunk<'_> {
     fn next(&mut self) -> Result<Option<BuildRow<'_>>> {
         Ok(match self {
+            Self::Batch(batch, range) => range.next().map(|i| {
+                let (k, v) = batch.get(i);
+                BuildRow::Stored(k, v)
+            }),
             Self::Scan(rows) => rows.next()?.map(|(k, v)| BuildRow::Stored(k, v)),
             Self::Cluster(rows) => rows.next().map(|(k, r)| BuildRow::Cluster(k, r)),
         })
@@ -1247,10 +1266,14 @@ impl Ddl<'_, '_> {
             crate::exec::parscan::count_index_build();
         }
         let chunks = match given {
-            Some(g) => {
-                let size = g.rows.len().div_ceil((got + 1) * 8);
-                g.rows.chunks(size).enumerate().map(|(i, rows)| (i, BuildChunk::Cluster(rows.iter()))).collect()
-            }
+            Some(g) => match &g.rows {
+                ClusterData::Decoded(rows) => {
+                    let size = rows.len().div_ceil((got + 1) * 8);
+                    rows.chunks(size).enumerate().map(|(i, rows)| (i, BuildChunk::Cluster(rows.iter()))).collect()
+                }
+                ClusterData::Stored(batches) => batches.iter().enumerate()
+                    .map(|(i, b)| (i, BuildChunk::Batch(b, 0..b.len()))).collect(),
+            },
             None if workers == 0 => {
                 // As scan_rows_need: the serial statement's own writes too.
                 let end = crate::storage::keys::prefix_end(&start);

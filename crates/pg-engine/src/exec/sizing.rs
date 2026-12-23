@@ -6668,21 +6668,45 @@ pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecC
         return Ok(None);
     }
     debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
-    let ff = heap_fillfactor(t);
-    let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
+    let mut layout = ClusterLayout::new(t);
     let mut tids = Vec::with_capacity(rows.len());
-    let mut packer = relsize::HeapPacker::default();
     for (k, r) in rows {
         ctx.check()?;
         let raw = write_len(t, r, Some(k), ctx);
         let len = unpinned_layout(t, r, ctx, raw).0;
-        packer.push(relsize::heap_tuple_of_len(len));
-        est.writes += 1;
-        tids.push(est.add_in(len, ff, None, Put::Row(Some(k)))
-            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?);
+        tids.push(layout.place(k, len)?);
     }
-    untrack(&ctx.sess.db, t, Some(est));
-    Ok(Some((tids, packer.pages())))
+    Ok(Some((tids, layout.finish(t, ctx))))
+}
+
+/// The physical heap respects fillfactor. The live-page count for
+/// measuring indexes packs the same tuples without that reserve.
+pub(crate) struct ClusterLayout {
+    est: EstHeap,
+    ff: usize,
+    packer: relsize::HeapPacker,
+}
+
+impl ClusterLayout {
+    pub(crate) fn new(t: &Table) -> Self {
+        Self {
+            est: EstHeap { order: EstOrder::InOrder, ..EstHeap::default() },
+            ff: heap_fillfactor(t),
+            packer: relsize::HeapPacker::default(),
+        }
+    }
+
+    pub(crate) fn place(&mut self, k: &[u8], len: usize) -> Result<Tid> {
+        self.packer.push(relsize::heap_tuple_of_len(len));
+        self.est.writes += 1;
+        self.est.add_in(len, self.ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))
+    }
+
+    pub(crate) fn finish(self, t: &Table, ctx: &ExecCtx) -> i32 {
+        untrack(&ctx.sess.db, t, Some(self.est));
+        self.packer.pages()
+    }
 }
 
 /// `rewritten` (no `order`: storage order) of a heap whose rows aren't stored yet, `rows` in

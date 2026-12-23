@@ -1617,11 +1617,10 @@ impl Ddl<'_, '_> {
                 crate::sql::expr::Expr::Col(i, _) if *i < t.columns.len() => Some(*i),
                 _ => None,
             }).collect();
-            let (rows, kept, copied) = if !both && !sort && bix.predicate.is_none() && ix.method == "btree"
+            let input = if !both && !sort && bix.predicate.is_none() && ix.method == "btree"
                 && let Some(cols) = plain
             {
-                let (rows, kept) = self.cluster_index_order(t, bix, &cols)?;
-                (rows, kept, Vec::new())
+                self.cluster_index_order(t, bix, &cols)?
             } else {
                 let items = self.cluster_items(t, bix, sort, both)?;
                 let mut copied = Vec::with_capacity(items.len());
@@ -1632,23 +1631,35 @@ impl Ddl<'_, '_> {
                     copied.push(c);
                     (r, x)
                 }).unzip();
-                (rows, kept, copied)
+                ClusterInput::Decoded(rows, kept, copied)
             };
             // New row ids put the rows in index order. reform_and_rewrite_tuple keeps each
             // version's xmin, including versions held for the commit.
             crate::exec::dml::truncate(t, self.ctx)?;
-            let newer: Vec<crate::exec::Row> =
-                rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
-            // (Rows copied as the snapshot and the newest version alike: nothing reads them back
-            // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
-            // its place in the rewritten heap.)
-            let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
-            let (written, live);
-            (written, laid, live) = self.write_rows_clustered(t, rows, &kept, bulk)?;
-            let held = self.hold_for_commit(&written, &copied, newer)?;
-            drop((kept, copied));
-            let given = match live {
-                Some(live) if self.builds_from_copy(t, &bixs)? => Some(super::parbuild::ClusterRows { rows: written, live }),
+            let (given, held) = match input {
+                ClusterInput::Stored(packed, order) => {
+                    laid = true;
+                    (Some(self.write_cluster_batches(t, packed, order)?), None)
+                }
+                ClusterInput::Decoded(rows, kept, copied) => {
+                    let newer: Vec<crate::exec::Row> =
+                        rows.iter().zip(&copied).filter(|(_, c)| matches!(c, Copied::Newer(_))).map(|(r, _)| r.clone()).collect();
+                    // (Rows copied as the snapshot and the newest version alike: nothing reads them back
+                    // from the buffer, `hold_for_commit`, so they go in through the sink, each once with
+                    // its place in the rewritten heap.)
+                    let bulk = copied.iter().all(|c| matches!(c, Copied::Both(_)));
+                    let (written, live);
+                    (written, laid, live) = self.write_rows_clustered(t, rows, &kept, bulk)?;
+                    let held = self.hold_for_commit(&written, &copied, newer)?;
+                    drop((kept, copied));
+                    let given = live.map(|live| super::parbuild::ClusterRows {
+                        rows: super::parbuild::ClusterData::Decoded(written), live,
+                    });
+                    (given, held)
+                }
+            };
+            let given = match given {
+                Some(g) if self.builds_from_copy(t, &bixs)? => Some(g),
                 _ => None,
             };
             measured = given.as_ref().map(|g| RowMeasure::new(g.rows.len(), g.live, Vec::new()));
@@ -1690,13 +1701,28 @@ impl Ddl<'_, '_> {
         t: &Table,
         bix: &crate::sql::plan::BoundIndex,
         cols: &[usize],
-    ) -> Result<(Vec<crate::exec::Row>, Vec<u64>)> {
+    ) -> Result<ClusterInput> {
+        use crate::exec::sizing;
+        // For these scalar types the stored representation survives a
+        // decode/encode unchanged. Leave tracked compression and schema
+        // changes to the ordinary row writer.
+        // A cold heap may have no estimate in memory yet. Decide from
+        // the scanned count before actually bypassing the model.
+        let mut packed = (!sizing::within_model(t.oid, &self.ctx.sess.db)
+            && !sizing::reads_tracked(t)
+            && t.columns.iter().all(|c| !c.dropped && !c.virtual_gen && matches!(c.ty,
+                DataType::Bool | DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Date
+                | DataType::Float4 | DataType::Float8 | DataType::Timestamp(_) | DataType::Timestamptz(_)
+                | DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))))
+            .then(ClusterPacked::default);
+        let types: Vec<_> = t.columns.iter().map(|c| c.ty.clone()).collect();
         let start = crate::storage::keys::index_prefix(t.oid, 0);
         let mut scan = self.ctx.txn.borrow().scan(&start, &crate::storage::keys::prefix_end(&start));
         let mut batch = crate::storage::batch::RowBatch::default();
         let mut rows = Vec::new();
         let mut order = Vec::new();
         let mut keys = Vec::new();
+        let mut ends = vec![0];
         loop {
             batch.clear();
             scan.fill_batch(&mut batch, 256)?;
@@ -1707,19 +1733,74 @@ impl Ddl<'_, '_> {
                 self.ctx.check()?;
                 let (k, bytes) = batch.get(i);
                 let row = crate::exec::scan::decode_table_row(t, bytes)?;
-                let xmin = crate::exec::scan::row_xmin(bytes)?;
                 let at = keys.len();
                 crate::exec::scan::index_entry_key_of(&mut keys, t, &bix.index, cols.iter().map(|&i| &row[i]), k, &bix.colls);
                 let prefix = crate::exec::sizing::btest::key_prefix(&keys[at + 8..]);
-                order.push(([(prefix >> 64) as u64, prefix as u64], rows.len()));
-                rows.push((row, xmin, at..keys.len()));
+                order.push(([(prefix >> 64) as u64, prefix as u64], order.len()));
+                ends.push(keys.len());
+                if let Some(copy) = &mut packed {
+                    if copy.push(bytes, &types)? {
+                        debug_assert_eq!(crate::exec::scan::row_data(bytes)?, crate::storage::row::encode_row(&row));
+                        continue;
+                    }
+                    // One row needs the ordinary rewrite. Expand the prefix
+                    // already scanned, without starting a second heap scan.
+                    rows = packed.take().expect("compact prefix").decode(t, self.ctx)?;
+                }
+                rows.push((row, crate::exec::scan::row_xmin(bytes)?));
             }
         }
         drop((scan, batch));
-        let key = |i: usize| &keys[rows[i].2.clone()];
+        let key = |i: usize| &keys[ends[i]..ends[i + 1]];
         crate::sort::radix_sort_by(&mut order, |e| e.0, |a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
-        drop(keys);
-        Ok(order.into_iter().map(|(_, i)| (std::mem::take(&mut rows[i].0), rows[i].1)).unzip())
+        drop((keys, ends));
+        if let Some(copy) = packed {
+            if order.len() > sizing::max_versions() {
+                return Ok(ClusterInput::Stored(copy, order.into_iter().map(|(_, i)| i).collect()));
+            }
+            rows = copy.decode(t, self.ctx)?;
+        }
+        let (rows, kept) = order.into_iter().map(|(_, i)| std::mem::take(&mut rows[i])).unzip();
+        Ok(ClusterInput::Decoded(rows, kept, Vec::new()))
+    }
+
+    /// New row ids, the old xmins and the new heap locations. Keep the
+    /// exact bytes sent to the sink for the index builds. Short batches
+    /// bound the offsets in RowBatch even for a multi-gigabyte rewrite.
+    fn write_cluster_batches(&self, t: &Table, packed: ClusterPacked, order: Vec<usize>) -> Result<super::parbuild::ClusterRows> {
+        let mut ids = Vec::with_capacity(order.len());
+        self.ctx.sess.db.nextval_by_one_n(t.oid, order.len(), || super::table::rowid_sequence(t), &mut ids)?;
+        crate::exec::pgstat::io_insert(self.ctx, t, order.len() as i64, "bulkwrite");
+        let mut layout = crate::exec::sizing::ClusterLayout::new(t);
+        let mut batches = Vec::new();
+        let mut key = crate::storage::keys::index_prefix(t.oid, 0);
+        super::table::with_bulk_sink(self.ctx, true, |sink| {
+            let mut batch = crate::storage::batch::RowBatch::default();
+            for (id, i) in ids.into_iter().zip(order) {
+                self.ctx.check()?;
+                key.truncate(8);
+                crate::storage::keys::put_int_key(&mut key, id);
+                let (range, len) = &packed.rows[i];
+                let tid = layout.place(&key, *len)?;
+                let row = crate::exec::scan::with_tid(&packed.data[range.clone()], tid)?;
+                batch.push_copy(&key, &row);
+                if batch.len() == 4096 {
+                    batches.push(std::mem::take(&mut batch));
+                }
+                let mut txn = self.ctx.txn.borrow_mut();
+                if sink {
+                    txn.put_fresh_parts(&key, &row, &[])?;
+                } else {
+                    txn.put(key.clone(), row)?;
+                }
+            }
+            if !batch.is_empty() {
+                batches.push(batch);
+            }
+            Ok(())
+        })?;
+        let live = layout.finish(t, self.ctx);
+        Ok(super::parbuild::ClusterRows { rows: super::parbuild::ClusterData::Stored(batches), live })
     }
 
     /// The general copy also handles expressions, heap-order sorting, primary-key
@@ -2347,7 +2428,7 @@ impl Ddl<'_, '_> {
         // (`fast`, storage format 5) and for one without, format 4's, in which every format 5
         // branch folds away and its code is as it was.)
         macro_rules! measure_loop {
-            ($fast:expr) => {
+            ($fast:expr, $full:expr) => {
                 loop {
                     if batch.pos() >= batch.len() {
                         batch.clear();
@@ -2399,7 +2480,7 @@ impl Ddl<'_, '_> {
                     };
                     let raw = bytes;
                     let resolved;
-                    let bytes = if repack.is_some() && crate::storage::toast::has_external(raw) {
+                    let bytes = if $full && crate::storage::toast::has_external(raw) {
                         resolved = scan.source().expect("heap scan").splice(dkey, raw, None)?;
                         &resolved[..]
                     } else {
@@ -2498,7 +2579,7 @@ impl Ddl<'_, '_> {
                                 } else {
                                     size = self.row_tuple_size(t, &types, &virt, &mut row);
                                 }
-                                if let Some(copy) = &mut repack {
+                                if $full && let Some(copy) = &mut repack {
                                     // add_in aligns the tuple length, so the packed
                                     // size less the line pointer suffices.
                                     let len = size - crate::catalog::heapsim::ITEM_ID;
@@ -2516,7 +2597,7 @@ impl Ddl<'_, '_> {
                             }
                         }
                     }
-                    if plain {
+                    if $full && plain {
                         measure_plain(&mut ixs, &row);
                     } else {
                         measure_indexes!(dkey, row, tid);
@@ -2524,10 +2605,13 @@ impl Ddl<'_, '_> {
                 }
             };
         }
-        match (given_done, fast) {
-            (true, _) => {}
-            (false, true) => measure_loop!(true),
-            (false, false) => measure_loop!(false),
+        // Ordinary VACUUM never stamps rows or resolves raw TOAST
+        // pointers here. Keep both tests outside its row loop.
+        match (given_done, fast, repack.is_some()) {
+            (true, _, _) => {}
+            (false, true, _) => measure_loop!(true, false),
+            (false, false, false) => measure_loop!(false, false),
+            (false, false, true) => measure_loop!(false, true),
         }
         if let Some(copy) = repack {
             copy.finish(t, self.ctx)?;
@@ -2898,6 +2982,49 @@ fn builtin_toast_index(rv: &pb::RangeVar, index: &str) -> bool {
     };
     named(&rv.relname, b't')
         && (index.is_empty() || (index == format!("{}_index", rv.relname) && named(index, b'i')))
+}
+
+enum ClusterInput {
+    Decoded(Vec<crate::exec::Row>, Vec<u64>, Vec<Copied>),
+    Stored(ClusterPacked, Vec<usize>),
+}
+
+#[derive(Default)]
+struct ClusterPacked {
+    data: Vec<u8>,
+    rows: Vec<(std::ops::Range<usize>, usize)>,
+}
+
+impl ClusterPacked {
+    /// Only complete, inline tuples that need neither TOAST processing
+    /// nor a missing value. The ordinary decoder already validated them.
+    fn push(&mut self, bytes: &[u8], types: &[DataType]) -> Result<bool> {
+        let data = crate::exec::scan::row_data(bytes)?;
+        let mut pos = 0;
+        if data.len() >= crate::exec::toast::MIN_THRESHOLD || crate::storage::toast::has_external(bytes)
+            || crate::storage::sst::get_varint(data, &mut pos)? as usize != types.len()
+        {
+            return Ok(false);
+        }
+        let Some(len) = crate::storage::row::stored_tuple_len(data, types, &[]) else {
+            return Ok(false);
+        };
+        if len > crate::exec::sizing::TOAST_THRESHOLD {
+            return Ok(false);
+        }
+        let start = self.data.len();
+        self.data.extend_from_slice(bytes);
+        self.rows.push((start..self.data.len(), len));
+        Ok(true)
+    }
+
+    fn decode(self, t: &Table, ctx: &crate::exec::ExecCtx) -> Result<Vec<(crate::exec::Row, u64)>> {
+        self.rows.into_iter().map(|(range, _)| {
+            ctx.check()?;
+            let bytes = &self.data[range];
+            Ok((crate::exec::scan::decode_table_row(t, bytes)?, crate::exec::scan::row_xmin(bytes)?))
+        }).collect()
+    }
 }
 
 /// Which rows a CLUSTER copy holds a row as (`Ddl::snapshot_and_latest`), with its xmin.

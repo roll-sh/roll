@@ -23,7 +23,7 @@ const THRESHOLD: usize = 2032;
 /// TOAST_TUPLE_TARGET_MAIN: the threshold of a column whose storage is MAIN.
 const THRESHOLD_MAIN: usize = 8160;
 /// toast_tuple_target's least value: no threshold is lower.
-const MIN_THRESHOLD: usize = 128;
+pub(crate) const MIN_THRESHOLD: usize = 128;
 
 /// Out-of-line values' numbers, unique within a transaction (with its xid, a value's id).
 static SEQ: AtomicU64 = AtomicU64::new(1);
