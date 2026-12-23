@@ -1263,9 +1263,17 @@ impl Session {
 
     pub(super) fn close_cursor(&mut self, s: &pb::ClosePortalStmt) -> Result<QueryResult> {
         if s.portalname.is_empty() {
+            // (PortalHashTableDeleteAll: the protocol's portals too.)
+            for name in self.portals.names() {
+                self.close_portal(&name)?;
+            }
             let cursors = std::mem::take(&mut *self.state.cursors.borrow_mut());
             cursors.into_values().try_for_each(super::cursor::Cursor::close)?;
             return Ok(QueryResult::command("CLOSE CURSOR ALL"));
+        }
+        if self.portals.contains_key(&s.portalname) {
+            self.close_portal(&s.portalname)?;
+            return Ok(QueryResult::command("CLOSE CURSOR"));
         }
         let cursor = self.state.cursors.borrow_mut().remove(&s.portalname);
         // (Its postgres_fdw scans' remote cursors: EndForeignScan.)
@@ -1303,6 +1311,7 @@ impl Session {
                 self.prepared.retain(|n, _| n.is_empty());
                 self.prepared_listed = false;
                 self.state.prepared_sql.borrow_mut().clear();
+                self.portals.clear();
                 self.state.cursors.borrow_mut().clear();
                 self.state.listen_actions.borrow_mut().clear();
                 self.state.db.notify.unlisten(self.state.pid, None);

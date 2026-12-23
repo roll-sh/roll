@@ -47,6 +47,9 @@ pub struct Cursor {
     at_start: bool,
     at_end: bool,
     pub hold: bool,
+    /// A holdable one whose transaction committed: later ones, and their rollbacks, leave it
+    /// (its createSubid is invalid).
+    pub held: bool,
     /// Read by a PL/pgSQL FOR loop: survives a COMMIT inside the loop.
     pub pinned: bool,
     pub scroll: bool,
@@ -573,6 +576,28 @@ fn temp_buffers(ctx: &ExecCtx) -> usize {
     }
 }
 
+/// The cursors after their transaction ended (PreCommit_Portals, AtCleanup_Portals): those
+/// held since an earlier one stay, a holdable one is held once it commits (unless its query
+/// failed), and one a PL/pgSQL loop reads stays through what a routine ends (`midway`).
+pub fn end_transaction(sess: &crate::session::state::SessionState, commit: bool, midway: bool) {
+    sess.txn_ends.set(sess.txn_ends.get() + 1);
+    sess.cursors.borrow_mut().retain(|_, c| {
+        c.held |= commit && c.hold && !c.failed;
+        c.held || midway && c.pinned
+    });
+}
+
+/// The cursors after the subtransactions from level `depth` on ended: released, theirs are
+/// their parent's (AtSubCommit_Portals); rolled back, gone (AtSubCleanup_Portals).
+pub fn end_subtransactions(sess: &crate::session::state::SessionState, depth: usize, released: bool) {
+    let mut cursors = sess.cursors.borrow_mut();
+    if released {
+        cursors.values_mut().for_each(|c| c.subxact = c.subxact.min(depth.saturating_sub(1)));
+    } else {
+        cursors.retain(|_, c| c.held || c.subxact < depth);
+    }
+}
+
 /// Whether `persist_for_commit` has a cursor to run into a store.
 pub fn any_to_persist(sess: &crate::session::state::SessionState, commit: bool) -> bool {
     sess.cursors.borrow().values().any(|c| persisted(c, commit))
@@ -644,6 +669,7 @@ impl Cursor {
             at_start: true,
             at_end: false,
             hold,
+            held: false,
             pinned: false,
             scroll,
             text,

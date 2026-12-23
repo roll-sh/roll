@@ -2981,6 +2981,11 @@ fn simple_batch(
         send_notices(c, s);
         s.set_ps(p);
         let mut out = streamed(c, s, &[], true, |s| s.execute(p));
+        if out.is_ok()
+            && let Err(e) = s.drop_unnamed_portal()
+        {
+            out = Err(e);
+        }
         // Like Postgres, an implicit transaction commits before the last command tag goes out,
         // so deferred constraint failures replace it.
         if i + 1 == stmts.len()

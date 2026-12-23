@@ -13947,6 +13947,23 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Portals go with their transaction (cand/a367-47, 2026-12-23)
+
+A bound portal outlived a simple-protocol ROLLBACK, ROLLBACK TO, PREPARE TRANSACTION and the Execute of its own
+COMMIT, so binding its name again gave 42P03. finish_txn, prepare_txn and end_txn_midway now end portals and
+cursors in one place (`cursor::end_transaction`), portals carry a savepoint level as cursors do, and a cursor is
+`held` by a commit (it was read off its executor being gone). A portal that ran COMMIT or ROLLBACK goes with it.
+A PL/pgSQL block's exception drops the cursors the block opened. CLOSE, CLOSE ALL and DISCARD ALL reach bound
+portals, and a simple query replaces the unnamed one.
+
+Against 18.6 over the wire (verify): 336/337 hand cases (base 230), random message sequences 1411/1499 (base
+1239) and, second seed, 1409/1499.
+
+Open: a simple query inside an extended pipeline ends the implicit block (18.6 keeps it to the Sync); pg_cursors
+doesn't list bound portals; DECLARE, FETCH or CLOSE of the portal that is running (18.6: 42P03, 55000); a failed
+simple query leaves no portal behind; the "skipping cleanup for portal" warning; CREATE DATABASE and the like in
+a pipeline don't drop the other portals at their Execute. Some sequences (~1 in 1500) crash 18.6 itself.
+
 ## Built-in function declarations (cand/a367-45, 2026-12-23)
 
 The five pg_proc fields already matched PostgreSQL 18.6. Registration now

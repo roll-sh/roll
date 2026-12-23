@@ -12,7 +12,7 @@ impl Session {
     /// transaction `gid`. On an error it rolls back, as Postgres's does.
     pub(super) fn prepare_txn(&mut self, gid: &str) -> Result<()> {
         // PreCommit_Portals: a holdable cursor of this transaction can't be kept.
-        if self.state.cursors.borrow().values().any(|c| c.hold && c.lazy.is_some()) {
+        if self.state.cursors.borrow().values().any(|c| c.hold && !c.held && !c.failed) {
             let _ = self.finish_txn(false);
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -63,7 +63,8 @@ impl Session {
         self.implicit = false;
         self.status = TxnStatus::Idle;
         self.txn_opts = None;
-        self.state.cursors.borrow_mut().retain(|_, c| c.hold && c.lazy.is_none());
+        self.portals.clear();
+        super::cursor::end_transaction(&self.state, false, false);
         self.state.listen_actions.borrow_mut().clear();
         self.state.settings.borrow_mut().end_transaction(true);
         self.state.db.touch();

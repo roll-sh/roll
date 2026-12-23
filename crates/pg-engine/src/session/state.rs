@@ -429,6 +429,9 @@ pub struct SessionState {
     /// pg_prepared_statements' statements, by name: name, text, prepare time, from SQL
     /// PREPARE, the statement (`Prepared::listing` reads the rest as the view is read).
     pub prepared_list: RefCell<Vec<(String, String, i64, bool, Arc<super::Prepared>)>>,
+    /// The transactions this session has ended: a portal goes with the one it was made in
+    /// (one a statement ended itself, COMMIT in a procedure, too).
+    pub txn_ends: Cell<u64>,
     /// Open cursors (portals) by name.
     pub cursors: RefCell<HashMap<String, super::cursor::Cursor>>,
     /// Names given to unnamed PL/pgSQL cursors (`<unnamed portal N>`).
@@ -620,6 +623,7 @@ impl SessionState {
             prepared_sql: RefCell::new(HashMap::new()),
             pgss: RefCell::default(),
             prepared_list: RefCell::new(Vec::new()),
+            txn_ends: Cell::new(0),
             cursors: RefCell::new(HashMap::new()),
             pl_conflicts: RefCell::new(HashMap::new()),
             pl_strict_params: RefCell::new(HashMap::new()),

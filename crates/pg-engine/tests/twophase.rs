@@ -52,6 +52,28 @@ fn on_thread(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap();
 }
 
+/// PREPARE TRANSACTION takes the portals bound in the transaction, as COMMIT does
+/// (PreCommit_Portals).
+#[test]
+fn prepare_transaction_drops_portals() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 1);
+        let mut s = e.connect(1, "postgres", "postgres", "postgres").unwrap();
+        let bind = |s: &mut Session| {
+            s.parse_message("", "SELECT 1", &[]).unwrap();
+            s.bind_message("p", "", Vec::new(), &[], Vec::new(), false).unwrap();
+        };
+        s.query("BEGIN").unwrap();
+        bind(&mut s);
+        s.query("PREPARE TRANSACTION 'g'").unwrap();
+        s.query("BEGIN").unwrap();
+        bind(&mut s);
+        s.query("ROLLBACK").unwrap();
+        s.query("ROLLBACK PREPARED 'g'").unwrap();
+    });
+}
+
 /// Within the public namespace (2200), t and tbb hash to the same
 /// persistent map bucket (99), so the shorter catalog key is a prefix.
 /// The old directory was closed by 7a928238c8 after the same writes.

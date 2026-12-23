@@ -330,6 +330,8 @@ pub struct Portal {
     lazy: Option<Box<cursor::Lazy>>,
     /// The plan the Bind made (GetCachedPlan), when it planned: the Execute runs it.
     planned: Option<Arc<BoundQuery>>,
+    /// The savepoint level it was bound at, as a cursor's (`Cursor::subxact`).
+    subxact: usize,
 }
 
 /// The session's bound portals: the unnamed one in a slot of its own (each Bind naming no
@@ -377,6 +379,19 @@ impl Portals {
     pub fn clear(&mut self) {
         self.unnamed = None;
         self.named.clear();
+    }
+
+    /// Those bound at savepoint level `depth` or below it go.
+    fn roll_back_to(&mut self, depth: usize) {
+        self.unnamed.take_if(|p| p.subxact >= depth);
+        self.named.retain(|_, p| p.subxact < depth);
+    }
+
+    /// The levels past `depth` are released: their portals are its.
+    fn release_to(&mut self, depth: usize) {
+        for p in self.unnamed.iter_mut().chain(self.named.values_mut()) {
+            p.subxact = p.subxact.min(depth);
+        }
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Portal> {
@@ -518,6 +533,8 @@ pub struct Session {
     /// An Execute completed since the last Sync (XACT_FLAGS_PIPELINING): what follows in
     /// the pipeline is in an implicit transaction block.
     pipelining: bool,
+    /// The Execute just run ended the transaction (`note_executed`).
+    exec_ended_txn: bool,
     /// An Execute ran since the last Sync: the extended protocol's transaction is open
     /// (start_xact_command) until the Sync ends it, or an error aborts it.
     extended: bool,
@@ -703,6 +720,7 @@ impl Session {
             defer_procs: false,
             multi_stmt: false,
             pipelining: false,
+            exec_ended_txn: false,
             extended: false,
             generic_failed: false,
             portal_plan: None,
@@ -860,8 +878,9 @@ impl Session {
     }
 
     /// An Execute message completed (exec_execute_message's XACT_FLAGS_PIPELINING).
+    /// (One that ended the transaction leaves a new one's first statement next.)
     pub fn note_executed(&mut self) {
-        self.pipelining = true;
+        self.pipelining = !std::mem::take(&mut self.exec_ended_txn);
     }
 
     /// Statements of one simple-query message run in one implicit transaction block.
@@ -1095,11 +1114,9 @@ impl Session {
         self.implicit = false;
         self.status = TxnStatus::Idle;
         self.txn_opts = None;
-        // Those the transaction declared go with it when it rolls back.
-        self.state
-            .cursors
-            .borrow_mut()
-            .retain(|_, c| c.hold && (commit || c.lazy.is_none()));
+        // The portals go with their transaction, whichever way it ends.
+        self.portals.clear();
+        crate::session::cursor::end_transaction(&self.state, commit, false);
         let mut stats = crate::exec::pgstat::XactStats::default();
         let had_txn = txn.is_some();
         let r = match txn {
@@ -1305,6 +1322,7 @@ impl Session {
             // An implicit block that never needed a transaction of the engine's (SETs, SHOWs)
             // commits what it set; SET TRANSACTION's options were its transaction's.
             self.txn_opts = None;
+            self.portals.clear();
             let mut st = self.state.settings.borrow_mut();
             if st.in_transaction() {
                 st.end_transaction(true);
@@ -3546,6 +3564,7 @@ impl Session {
                 cols,
                 lazy: None,
                 planned,
+                subxact: self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth()),
             },
         );
         Ok(())
@@ -3629,7 +3648,26 @@ impl Session {
             self.fetch_limit = max_rows;
         }
         self.portal_plan = pt.planned.take();
+        let ends = self.state.txn_ends.get();
         let out = self.execute_with(&stmt, &params, max_rows);
+        // A transaction the statement ended itself (a procedure's COMMIT) took the other
+        // portals; COMMIT, ROLLBACK and the like end theirs after the run, this one with it
+        // (exec_execute_message's finish_xact_command), as an error does out of a block.
+        // (VACUUM commits as it goes; DISCARD ALL is committed at once.)
+        let node = stmt.stmt.as_ref().and_then(inner);
+        let ended = self.state.txn_ends.get() != ends
+            || out.is_ok() && matches!(node, Some(NodeEnum::VacuumStmt(v)) if v.is_vacuumcmd);
+        if ended {
+            self.portals.clear();
+        }
+        let gone = match node {
+            Some(NodeEnum::TransactionStmt(t)) if out.is_ok() => {
+                self.exec_ended_txn = ended;
+                ended || self.leaves_savepoint(t, &mut pt)
+            }
+            Some(NodeEnum::DiscardStmt(d)) if out.is_ok() => d.target == pb::DiscardMode::DiscardAll as i32,
+            _ => ended && out.is_err(),
+        };
         pt.params = params;
         self.portal_plan = None;
         self.fetch_limit = 0;
@@ -3638,7 +3676,9 @@ impl Session {
             Ok(o) => o,
             Err(e) => {
                 pt.run = PortalRun::Done;
-                self.portals.insert(portal.to_string(), pt);
+                if !gone {
+                    self.portals.insert(portal.to_string(), pt);
+                }
                 return Err(e);
             }
         };
@@ -3666,8 +3706,25 @@ impl Session {
                 (o, false)
             }
         };
-        self.portals.insert(portal.to_string(), pt);
+        if !gone {
+            self.portals.insert(portal.to_string(), pt);
+        }
         Ok(r)
+    }
+
+    /// Portal `pt` has run `t`: whether a ROLLBACK TO took the portal with the savepoint levels
+    /// it left (one RELEASE leaves is its parent's).
+    fn leaves_savepoint(&self, t: &pb::TransactionStmt, pt: &mut Portal) -> bool {
+        use pb::TransactionStmtKind as K;
+        let depth = self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth());
+        match K::try_from(t.kind) {
+            Ok(K::TransStmtRollbackTo) => pt.subxact >= depth,
+            Ok(K::TransStmtRelease) => {
+                pt.subxact = pt.subxact.min(depth);
+                false
+            }
+            _ => false,
+        }
     }
 
     /// FETCH / MOVE on a portal the protocol bound (one namespace with cursors): forward
@@ -3704,6 +3761,9 @@ impl Session {
             let lazy = pt.lazy.take().unwrap();
             let n = if count >= i32::MAX as i64 { 0 } else { count as usize };
             let r = self.execute_suspended(&mut pt, lazy, n);
+            if r.is_err() {
+                pt.run = PortalRun::Done;
+            }
             let cols = pt.cols.clone().unwrap_or_default();
             self.portals.insert(s.portalname.clone(), pt);
             let rows = match r? {
@@ -3841,6 +3901,16 @@ impl Session {
         Ok(())
     }
 
+    /// A simple query's statement ran: it did in the unnamed portal, replacing the one bound
+    /// (exec_simple_query's CreatePortal and PortalDrop).
+    #[inline]
+    pub fn drop_unnamed_portal(&mut self) -> Result<()> {
+        if self.portals.unnamed.is_none() {
+            return Ok(());
+        }
+        self.close_portal("").inspect_err(|_| self.on_error())
+    }
+
     /// Sync: end an implicit transaction, and with it its portals (the unnamed one too). In
     /// a transaction block the portals stay till its end: an Execute after the Sync goes on
     /// with a suspended unnamed portal.
@@ -3962,9 +4032,8 @@ impl Session {
                 crate::ext::postgres_fdw::connection::subxacts_end(&self.state, before + 1, depth + 2, true)?;
                 self.state.settings.borrow_mut().subxact_commit(depth);
                 self.restore_read_only(depth, depth);
-                for c in self.state.cursors.borrow_mut().values_mut() {
-                    c.subxact = c.subxact.min(depth);
-                }
+                self.portals.release_to(depth);
+                cursor::end_subtransactions(&self.state, depth + 1, true);
                 Ok(QueryResult::command("RELEASE"))
             }
             K::TransStmtRollbackTo => {
@@ -3980,11 +4049,8 @@ impl Session {
                 let _ = crate::ext::postgres_fdw::connection::subxacts_end(&self.state, before + 1, depth + 1, false);
                 self.state.settings.borrow_mut().subxact_abort(depth);
                 self.restore_read_only(depth.saturating_sub(1), depth);
-                // Cursors opened in the subtransactions rolled back are gone.
-                self.state
-                    .cursors
-                    .borrow_mut()
-                    .retain(|_, c| c.subxact < depth || c.hold && c.lazy.is_none());
+                self.portals.roll_back_to(depth);
+                cursor::end_subtransactions(&self.state, depth, false);
                 self.status = TxnStatus::InBlock;
                 Ok(QueryResult::command("ROLLBACK"))
             }
@@ -4672,10 +4738,7 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
     crate::exec::pgstat::clear_snapshot(ctx.sess);
     txn_settings(ctx.sess, iso, ro);
     // Cursors end with the transaction, except holdable ones and those a loop is reading.
-    ctx.sess
-        .cursors
-        .borrow_mut()
-        .retain(|_, c| c.pinned || (c.hold && (commit || c.lazy.is_none())));
+    crate::session::cursor::end_transaction(ctx.sess, commit, true);
     ctx.sess.db.touch();
     ctx.set_txn_time(Session::now());
     ctx.txn.borrow_mut().begin_statement(true)?;

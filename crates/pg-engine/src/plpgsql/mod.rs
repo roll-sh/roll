@@ -3360,6 +3360,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 self.cx().sess.settings.borrow_mut().subxact_leave(level, true);
                 let depth = self.cx().txn.borrow().subtxn_depth();
                 self.cx().txn.borrow_mut().release_savepoint(&sp)?;
+                crate::session::cursor::end_subtransactions(self.cx().sess, depth, true);
                 crate::ext::postgres_fdw::connection::subxacts_end(self.cx().sess, depth + 1, depth + 1, true)?;
                 return Ok(f);
             }
@@ -3372,6 +3373,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             txn.rollback_to(&sp)?;
             txn.release_savepoint(&sp)?;
             drop(txn);
+            crate::session::cursor::end_subtransactions(self.cx().sess, depth, false);
             let _ = crate::ext::postgres_fdw::connection::subxacts_end(self.cx().sess, depth + 1, depth + 1, false);
         }
         if e.severity == crate::error::Severity::Fatal {
@@ -4845,7 +4847,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let name = named.unwrap_or_else(|| self.next_portal());
         let scroll = scroll.or(def.and_then(|d| d.2)).unwrap_or(backward);
         let now = crate::session::Session::now();
-        let c = match rows {
+        let mut c = match rows {
             Ok(lazy) => {
                 let lazy = lazy.for_cursor(&self.cx(), scroll)?;
                 crate::session::cursor::Cursor::new_lazy(cols, lazy, keyed, false, scroll, text, now)
@@ -4854,6 +4856,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 crate::session::cursor::Cursor::new(cols, rows, keyed, false, scroll, text, now)
             }
         };
+        c.subxact = self.cx().txn.borrow().subtxn_depth();
         self.cx().sess.cursors.borrow_mut().insert(name.clone(), c);
         self.vars[slot].value = Value::Text(name.as_str().into());
         Ok(name)

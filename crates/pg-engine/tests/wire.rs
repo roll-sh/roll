@@ -451,6 +451,74 @@ fn transactions_and_portals() {
     s.engine.shutdown();
 }
 
+/// A portal goes with the transaction or savepoint it was bound in, whichever way that ends
+/// (AtCleanup_Portals, PreCommit_Portals, AtSubCleanup_Portals): its name can be bound again.
+#[test]
+fn portals_end_with_their_transaction() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    c.query("CREATE PROCEDURE ends() LANGUAGE plpgsql AS $$BEGIN COMMIT; END$$");
+    let bind = |c: &mut raw::Raw, name: &str| {
+        c.parse("", "SELECT i FROM generate_series(1,3) i");
+        c.bind(name, "");
+    };
+    // Ended by a simple query, then by a portal that goes with it, bound again without a Sync.
+    for end in ["COMMIT", "ROLLBACK"] {
+        for simple in [true, false] {
+            c.query("BEGIN");
+            bind(&mut c, "p");
+            c.execute("p", 1);
+            assert_eq!(c.sync(), ["D 1", "s"]);
+            let mut want = vec!["D 1".to_string(), "s".into()];
+            if simple {
+                assert_eq!(c.query(end), [format!("C {end}")]);
+            } else {
+                c.parse("", end);
+                c.bind("end", "");
+                c.execute("end", 0);
+                bind(&mut c, "end");
+                want.insert(0, format!("C {end}"));
+            }
+            bind(&mut c, "p");
+            c.execute("p", 1);
+            assert_eq!(c.sync(), want, "{end} {simple}");
+        }
+    }
+    // ROLLBACK TO: those bound since the savepoint, or since one released into it.
+    c.query("BEGIN");
+    bind(&mut c, "old");
+    c.sync();
+    c.query("SAVEPOINT a");
+    bind(&mut c, "new");
+    c.sync();
+    c.query("SAVEPOINT b");
+    bind(&mut c, "inner");
+    c.sync();
+    c.query("RELEASE b");
+    c.query("ROLLBACK TO a");
+    bind(&mut c, "new");
+    bind(&mut c, "inner");
+    c.execute("old", 1);
+    assert_eq!(c.sync(), ["D 1", "s"]);
+    // CLOSE reaches a bound portal; a simple query replaces the unnamed one.
+    assert_eq!(c.query("CLOSE new"), ["C CLOSE CURSOR"]);
+    bind(&mut c, "new");
+    bind(&mut c, "");
+    c.sync();
+    c.query("SELECT 1");
+    c.execute("", 0);
+    assert_eq!(c.sync(), ["E 34000"]);
+    c.query("ROLLBACK");
+    // A procedure's COMMIT ends the transaction its caller's portals were bound in.
+    bind(&mut c, "p");
+    c.parse("", "CALL ends()");
+    c.bind("call", "");
+    c.execute("call", 0);
+    c.execute("p", 0);
+    assert_eq!(c.sync(), ["C CALL", "E 34000"]);
+    s.engine.shutdown();
+}
+
 /// pg_export_snapshot() / SET TRANSACTION SNAPSHOT, as `pg_dump -j` uses them: workers
 /// importing the leader's snapshot see its data as of the export, not later commits, until
 /// the exporting transaction ends.
