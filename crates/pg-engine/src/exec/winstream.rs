@@ -49,10 +49,12 @@ enum Func {
     Ntile,
     /// lag (negative) or lead by a constant offset: the row that many after the current.
     Offset(i64),
+    VariableOffset { lag: bool },
     First,
     Last,
     /// nth_value's constant position (from 1).
     Nth(usize),
+    VariableNth,
     Agg(AggMode),
 }
 
@@ -94,8 +96,8 @@ pub(super) struct Spec {
 
 impl Spec {
     /// The calls (one window) when this runs each of them: any frame (an exclusion of peers
-    /// only with an ORDER BY), ranking functions, lag / lead / nth_value with constant
-    /// offsets and no IGNORE NULLS, aggregates without DISTINCT or ORDER BY. None: the
+    /// only with an ORDER BY), ranking functions, lag / lead / nth_value
+    /// without IGNORE NULLS, aggregates without DISTINCT or ORDER BY. None: the
     /// partition is computed whole.
     pub(super) fn of(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Spec> {
         let c0 = calls.first()?;
@@ -158,12 +160,18 @@ impl Spec {
                         WinKind::CumeDist => Func::CumeDist,
                         WinKind::Ntile => Func::Ntile,
                         WinKind::Lag | WinKind::Lead => {
-                            let k0 = const_arg(c, 1, Some(1))?;
-                            Func::Offset(if *k == WinKind::Lag { k0.checked_neg()? } else { k0 })
+                            let lag = *k == WinKind::Lag;
+                            match const_arg(c, 1, Some(1)) {
+                                Some(n) => Func::Offset(if lag { n.checked_neg()? } else { n }),
+                                None => Func::VariableOffset { lag },
+                            }
                         }
                         WinKind::FirstValue => Func::First,
                         WinKind::LastValue => Func::Last,
-                        WinKind::NthValue => Func::Nth(usize::try_from(const_arg(c, 1, None)?).ok().filter(|n| *n > 0)?),
+                        WinKind::NthValue => match const_arg(c, 1, None) {
+                            Some(n) if n > 0 => Func::Nth(n as usize),
+                            _ => Func::VariableNth,
+                        },
                     }
                 }
                 WinFunc::Agg(a) => {
@@ -323,6 +331,7 @@ pub(super) struct Part {
     gkeys: Vec<Value>,
     next_keys: Option<Vec<Value>>,
     dense: i64,
+    ntile: Vec<Option<(usize, usize)>>,
     /// The frame's head and tail pointers (RANGE / GROUPS offsets).
     head: Ptr,
     tail: Ptr,
@@ -369,6 +378,7 @@ impl Part {
             gkeys: Vec::new(),
             next_keys: None,
             dense: 0,
+            ntile: vec![None; n],
             head: Ptr::default(),
             tail: Ptr::default(),
             states: (0..n).map(|_| None).collect(),
@@ -698,6 +708,154 @@ impl Part {
         let e = e.max(s);
         // The results.
         let mut out: Vec<Value> = Vec::with_capacity(spec.funcs.len());
+        // PostgreSQL evaluates builtins before transitions, even if a
+        // failing aggregate appears first in the SELECT list.
+        for (ci, (f, c)) in spec.funcs.iter().zip(calls).enumerate() {
+            let size = || m.expect("the partition read whole");
+            let v = match *f {
+                Func::RowNumber => Value::Int8(r as i64 + 1),
+                Func::Rank => Value::Int8(if spec.ordered { self.gs as i64 + 1 } else { 1 }),
+                Func::DenseRank => Value::Int8(if spec.ordered { self.dense } else { 1 }),
+                Func::PercentRank => {
+                    let gs = if spec.ordered { self.gs } else { 0 };
+                    Value::Float8(if size() <= 1 { 0.0 } else { gs as f64 / (size() - 1) as f64 })
+                }
+                Func::CumeDist => Value::Float8(if spec.ordered { self.ge } else { size() } as f64 / size() as f64),
+                Func::Ntile => {
+                    let mut state = self.ntile[ci];
+                    let v = super::window::ntile_value(&mut state, c, self.at(CUR, r)?, size(), r, ctx)?;
+                    self.ntile[ci] = state;
+                    v
+                }
+                Func::Offset(_) | Func::VariableOffset { .. } => {
+                    let d = match *f {
+                        Func::Offset(d) => d,
+                        Func::VariableOffset { lag } => {
+                            let Some(n) = eval(&c.args[1], self.at(CUR, r)?, ctx)?.as_i64() else {
+                                out.push(Value::Null);
+                                continue;
+                            };
+                            if lag { -n } else { n }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let t = (r as i64).saturating_add(d);
+                    if t >= 0 && self.has(t as usize, io, ctx)? {
+                        let row = self.at(CALLS + ci, t as usize)?;
+                        eval(&c.args[0], row, ctx)?
+                    } else {
+                        match c.args.get(2) {
+                            Some(dflt) => eval(dflt, self.at(CUR, r)?, ctx)?,
+                            None => Value::Null,
+                        }
+                    }
+                }
+                Func::First | Func::Last | Func::Nth(_) | Func::VariableNth => {
+                    let at = match *f {
+                        Func::First => self.kth(spec, s, e, 0, false),
+                        Func::Last => self.kth(spec, s, e, 0, true),
+                        Func::Nth(n) => self.kth(spec, s, e, n - 1, false),
+                        Func::VariableNth => match eval(&c.args[1], self.at(CUR, r)?, ctx)?.as_i64() {
+                            None => None,
+                            Some(n) if n > 0 => self.kth(spec, s, e, n as usize - 1, false),
+                            _ => return Err(Error::new(code::INVALID_ARGUMENT_FOR_NTH_VALUE,
+                                "argument of nth_value must be greater than zero")),
+                        },
+                        _ => unreachable!(),
+                    };
+                    match at {
+                        Some(p) if self.has(p, io, ctx)? => match &self.fixed[ci] {
+                            Some((q, v)) if *q == p && !c.args[0].is_volatile() => v.clone(),
+                            _ => {
+                                let v = eval(&c.args[0], self.at(CALLS + ci, p)?, ctx)?;
+                                self.fixed[ci] = Some((p, v.clone()));
+                                v
+                            }
+                        },
+                        _ => Value::Null,
+                    }
+                }
+                Func::Agg(_) => Value::Null,
+            };
+            out.push(v);
+        }
+        if spec.aggs {
+            self.aggregate_results(spec, calls, s, e, &mut out, ctx)?;
+        }
+        // The row goes up with them.
+        let mut row = match &mut self.disk {
+            None => self.rows[r - self.deleted].clone(),
+            Some(_) => {
+                self.at(CUR, r)?;
+                self.disk.as_ref().unwrap().cursors[CUR].row.clone()
+            }
+        };
+        row.reserve_exact(out.len());
+        row.extend(out);
+        // The read pointers' oldest row, and the trim after this row (`count_store`,
+        // `WinStore::partition`).
+        let m_now = m.unwrap_or(usize::MAX);
+        let excl = spec.exclude != FrameExclude::NoOthers;
+        let mut old = r + 1;
+        if spec.tail_ptr {
+            old = old.min(e.saturating_add(1));
+        }
+        if spec.head_ptr {
+            old = old.min(s + 1);
+        }
+        if spec.aggs {
+            old = old.min(e.saturating_add(1).min(m_now));
+            if spec.agg_mark {
+                old = old.min(s);
+            }
+        }
+        for (ci, f) in spec.funcs.iter().enumerate() {
+            let mark = &mut self.marks[ci];
+            match *f {
+                Func::RowNumber | Func::Rank | Func::DenseRank | Func::PercentRank | Func::CumeDist => *mark = (*mark).max(r),
+                // A later variable offset can reach any earlier row.
+                Func::Ntile | Func::VariableOffset { .. } | Func::VariableNth | Func::Agg(_) => {}
+                Func::Offset(d) => {
+                    let t = (r as i64).saturating_add(d);
+                    if t >= 0 && (t as usize) < m_now {
+                        *mark = (*mark).max(t as usize);
+                    }
+                }
+                Func::First => {
+                    if s < e {
+                        *mark = (*mark).max(s);
+                    }
+                }
+                Func::Last => {
+                    if s < e {
+                        *mark = (*mark).max(if excl { s } else { e - 1 });
+                    }
+                }
+                Func::Nth(n) => {
+                    let a = s.saturating_add(n - 1);
+                    if a < e {
+                        *mark = (*mark).max(if excl { s } else { a });
+                    }
+                }
+            }
+            if !matches!(f, Func::Agg(_)) {
+                old = old.min(*mark);
+            }
+        }
+        self.trim(old, r, io.mem);
+        self.r += 1;
+        Ok(Some(row))
+    }
+
+    fn aggregate_results(
+        &mut self,
+        spec: &Spec,
+        calls: &[WindowCall],
+        s: usize,
+        e: usize,
+        out: &mut [Value],
+        ctx: &ExecCtx,
+    ) -> Result<()> {
         if spec.funcs.contains(&Func::Agg(AggMode::Grow)) && self.fed < e {
             while self.fed < e {
                 let p = self.fed;
@@ -741,62 +899,7 @@ impl Part {
             }
         }
         for (ci, (f, c)) in spec.funcs.iter().zip(calls).enumerate() {
-            let size = || m.expect("the partition read whole");
-            let v = match *f {
-                Func::RowNumber => Value::Int8(r as i64 + 1),
-                Func::Rank => Value::Int8(if spec.ordered { self.gs as i64 + 1 } else { 1 }),
-                Func::DenseRank => Value::Int8(if spec.ordered { self.dense } else { 1 }),
-                Func::PercentRank => {
-                    let gs = if spec.ordered { self.gs } else { 0 };
-                    Value::Float8(if size() <= 1 { 0.0 } else { gs as f64 / (size() - 1) as f64 })
-                }
-                Func::CumeDist => Value::Float8(if spec.ordered { self.ge } else { size() } as f64 / size() as f64),
-                Func::Ntile => {
-                    let k = eval(&c.args[0], self.at(CUR, r)?, ctx)?;
-                    if k.is_null() {
-                        Value::Null
-                    } else {
-                        let k = k.as_i64().unwrap_or(0);
-                        if k <= 0 {
-                            return Err(Error::new(code::INVALID_ARGUMENT_FOR_NTILE, "argument of ntile must be greater than zero"));
-                        }
-                        let (m, k) = (size(), k as usize);
-                        let (base, extra) = (m / k, m % k);
-                        let bucket = if r < extra * (base + 1) { r / (base + 1) } else { extra + (r - extra * (base + 1)) / base.max(1) };
-                        Value::Int8(bucket as i64 + 1)
-                    }
-                }
-                Func::Offset(d) => {
-                    let t = (r as i64).saturating_add(d);
-                    if t >= 0 && (t as usize) < self.spooled {
-                        let row = self.at(CALLS + ci, t as usize)?;
-                        eval(&c.args[0], row, ctx)?
-                    } else {
-                        match c.args.get(2) {
-                            Some(dflt) => eval(dflt, self.at(CUR, r)?, ctx)?,
-                            None => Value::Null,
-                        }
-                    }
-                }
-                Func::First | Func::Last | Func::Nth(_) => {
-                    let at = match *f {
-                        Func::First => self.kth(spec, s, e, 0, false),
-                        Func::Last => self.kth(spec, s, e, 0, true),
-                        Func::Nth(n) => self.kth(spec, s, e, n - 1, false),
-                        _ => unreachable!(),
-                    };
-                    match at {
-                        Some(p) if self.has(p, io, ctx)? => match &self.fixed[ci] {
-                            Some((q, v)) if *q == p => v.clone(),
-                            _ => {
-                                let v = eval(&c.args[0], self.at(CALLS + ci, p)?, ctx)?;
-                                self.fixed[ci] = Some((p, v.clone()));
-                                v
-                            }
-                        },
-                        _ => Value::Null,
-                    }
-                }
+            out[ci] = match *f {
                 Func::Agg(AggMode::Grow) => {
                     let WinFunc::Agg(agg) = &c.func else { unreachable!() };
                     match &self.results[ci] {
@@ -816,71 +919,10 @@ impl Part {
                     finish(agg, restarted[ci].take().expect("a restarted aggregate"), ctx)?
                 }
                 Func::Agg(AggMode::Moving) => self.moving_next(spec, c, ci, s, e, ctx)?,
+                _ => continue,
             };
-            out.push(v);
         }
-        // The row goes up with them.
-        let mut row = match &mut self.disk {
-            None => self.rows[r - self.deleted].clone(),
-            Some(_) => {
-                self.at(CUR, r)?;
-                self.disk.as_ref().unwrap().cursors[CUR].row.clone()
-            }
-        };
-        row.reserve_exact(out.len());
-        row.extend(out);
-        // The read pointers' oldest row, and the trim after this row (`count_store`,
-        // `WinStore::partition`).
-        let m_now = m.unwrap_or(usize::MAX);
-        let excl = spec.exclude != FrameExclude::NoOthers;
-        let mut old = r + 1;
-        if spec.tail_ptr {
-            old = old.min(e.saturating_add(1));
-        }
-        if spec.head_ptr {
-            old = old.min(s + 1);
-        }
-        if spec.aggs {
-            old = old.min(e.saturating_add(1).min(m_now));
-            if spec.agg_mark {
-                old = old.min(s);
-            }
-        }
-        for (ci, f) in spec.funcs.iter().enumerate() {
-            let mark = &mut self.marks[ci];
-            match *f {
-                Func::RowNumber | Func::Rank | Func::DenseRank | Func::PercentRank | Func::CumeDist => *mark = (*mark).max(r),
-                Func::Ntile | Func::Agg(_) => {}
-                Func::Offset(d) => {
-                    let t = (r as i64).saturating_add(d);
-                    if t >= 0 && (t as usize) < m_now {
-                        *mark = (*mark).max(t as usize);
-                    }
-                }
-                Func::First => {
-                    if s < e {
-                        *mark = (*mark).max(s);
-                    }
-                }
-                Func::Last => {
-                    if s < e {
-                        *mark = (*mark).max(if excl { s } else { e - 1 });
-                    }
-                }
-                Func::Nth(n) => {
-                    let a = s.saturating_add(n - 1);
-                    if a < e {
-                        *mark = (*mark).max(if excl { s } else { a });
-                    }
-                }
-            }
-            if !matches!(f, Func::Agg(_)) {
-                old = old.min(*mark);
-            }
-        }
-        self.trim(old, r, io.mem);
-        self.r += 1;
-        Ok(Some(row))
+        Ok(())
     }
 
     /// A moving aggregate's result for the current row's frame [head, tail): `moving_aggregate`'s

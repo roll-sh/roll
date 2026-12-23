@@ -400,6 +400,30 @@ fn rows_before_an_error() {
 }
 
 #[test]
+fn window_rows_before_an_error() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    let sum = "SELECT sum(10/(i-3)) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM generate_series(1,5) i";
+    assert_eq!(c.query(sum), ["T sum:20/-1", "D -5", "D -15", "E 22012"]);
+    assert_eq!(c.query(&format!("{sum} LIMIT 1")), ["T sum:20/-1", "D -5", "C SELECT 1"]);
+    assert_eq!(c.query(&format!("{sum} ORDER BY i DESC")), ["T sum:20/-1", "E 22012"]);
+    c.parse("", "SELECT array_agg(a) OVER (ORDER BY i) FROM (VALUES (1, ARRAY[1]), (2, '{}'::int[])) v(i,a) ORDER BY i");
+    c.bind("", "");
+    c.execute("", 0);
+    assert_eq!(c.sync(), ["D {{1}}", "E 2202E"]);
+    assert_eq!(
+        c.query("SELECT nth_value(i,3-i) OVER w, sum(10/(i-4)) OVER w FROM generate_series(1,5) i WINDOW w AS (ORDER BY i)"),
+        ["T nth_value:23/-1 sum:20/-1", "D NULL|-3", "D 1|-8", "E 22016"]
+    );
+    // Builtins run before aggregate transitions even when the partition spills.
+    assert_eq!(c.query("SET work_mem = '64kB'"), ["C SET"]);
+    assert_eq!(
+        c.query("SELECT sum(10/(i-3)) OVER w, nth_value(i,3-i) OVER w FROM generate_series(1,3000) i WINDOW w AS (ORDER BY i ROWS UNBOUNDED PRECEDING)"),
+        ["T sum:20/-1 nth_value:23/-1", "D -5|NULL", "D -15|1", "E 22016"]
+    );
+}
+
+#[test]
 fn transactions_and_portals() {
     let s = server(AuthMethod::ScramSha256);
     runtime().block_on(async {

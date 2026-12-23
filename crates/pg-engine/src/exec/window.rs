@@ -37,6 +37,8 @@ pub struct WindowNode {
     /// (`winstream`); the partition being streamed.
     big: Option<Big>,
     streamed: Option<Streamed>,
+    /// Volatile arguments and user transitions must run only when pulled.
+    on_demand: bool,
 }
 
 #[derive(Default)]
@@ -186,7 +188,10 @@ fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>
                 return o;
             }
         }
-        unique_orders[b].len().cmp(&unique_orders[a].len())
+        // Named windows precede inline OVER clauses for equal keys.
+        unique_orders[b].len().cmp(&unique_orders[a].len()).then_with(|| {
+            calls[wins[b].1[0]].name.is_some().cmp(&calls[wins[a].1[0]].name.is_some())
+        })
     });
     let mut out = Vec::with_capacity(wins.len());
     for wi in sequence {
@@ -255,6 +260,9 @@ impl Chain {
                 sorted = need.iter().map(|k| k.repr.clone()).collect();
             }
             let mut w = WindowNode::new(node, cs.iter().map(|&c| self.calls[c].clone()).collect());
+            // The upper node may need just the current row or may look ahead
+            // into a lower window's error, depending on its frame.
+            w.on_demand = at > 0;
             w.presorted = sorted.clone();
             w.shape = Shape { input: None, types: Some(types.clone()), keep: None };
             for &c in &cs {
@@ -368,6 +376,7 @@ impl WindowNode {
             shape: Shape::default(),
             big: None,
             streamed: None,
+            on_demand: false,
         }
     }
 
@@ -413,6 +422,15 @@ impl Node for WindowNode {
         if !self.started {
             self.started = true;
             self.stream = streamed_partitions(&self.calls, &self.presorted, ctx);
+            self.on_demand |= self.calls.iter().any(|c| match &c.func {
+                WinFunc::Builtin(_) => c.args.iter().any(|e| e.is_volatile()),
+                WinFunc::Agg(a) => a.user.is_some() || a.args.iter().chain(&a.filter).any(|e| e.is_volatile()),
+            });
+            // Stack distinct windows so that a lower error reaches the
+            // upper window precisely when it pulls the failing row.
+            if self.stream.is_none() && self.calls.len() > 1 && !ctx.instrumented() {
+                self.on_demand |= window_keys(&self.calls, true, ctx).is_none();
+            }
             // (EXPLAIN ANALYZE counts the store of a partition that fits by `count_store`, of
             // one streamed as the stream holds it: `Streamed::record`.)
             self.big = Some(Big { allowed: None, est: 0, on: None });
@@ -420,6 +438,9 @@ impl Node for WindowNode {
         loop {
             if let Some(r) = self.out.next() {
                 return Ok(Some(r));
+            }
+            if let Some(error) = self.out.error.take() {
+                return Err(error);
             }
             if self.streamed.is_some() {
                 match self.stream_next(ctx)? {
@@ -431,11 +452,31 @@ impl Node for WindowNode {
             if let Some(b) = self.big.as_mut() {
                 b.est = 0;
             }
+            if self.on_demand {
+                let first = match self.pending.take() {
+                    Some(r) => r,
+                    None => match input.next(ctx)? {
+                        Some(r) => r,
+                        None => return Ok(None),
+                    },
+                };
+                self.shape.types.get_or_insert_with(|| {
+                    self.shape.input.as_ref().map(|p| crate::sql::paths::analyzejoins::col_types(p)).unwrap_or_default()
+                });
+                if Big::resolve(&mut self.big, &self.calls, &self.presorted, &self.stream, ctx) {
+                    let part = self.stream.iter().flatten().map(|k| eval(&k.key.expr, &first, ctx)).collect::<Result<_>>()?;
+                    self.stream_rest(vec![first], part, ctx);
+                    continue;
+                }
+                self.on_demand = false;
+                self.pending = Some(first);
+            }
             // The whole input, or (streamed) the next partition: its rows until one whose
             // partition keys differ, kept for the next.
             let mut rows = Vec::new();
             match &self.stream {
                 None => {
+                    rows.extend(self.pending.take());
                     let mut past = false;
                     while let Some(r) = input.next(ctx)? {
                         ctx.check()?;
@@ -557,7 +598,7 @@ impl WindowNode {
         // (Call c's results at c * n.., one array for all rows.)
         let k = self.calls.len();
         let mut results: Vec<Value> = vec![Value::Null; n * k];
-        let order = run_windows(&self.calls, &rows, &mut results, &self.presorted, self.store.as_mut(), ctx)?;
+        let (order, error) = run_windows(&self.calls, &rows, &mut results, &self.presorted, self.store.as_mut(), ctx)?;
         if let Some(st) = &self.store
             && let Some(instr) = ctx.instr.borrow().clone()
         {
@@ -584,7 +625,7 @@ impl WindowNode {
                 instr.update(st.keys[1], |s| s.sort = Some(sort));
             }
         }
-        Ok(Held { rows, results, order: order.into_iter(), n, k })
+        Ok(Held { rows, results, error, order: order.into_iter(), n, k })
     }
 }
 
@@ -596,6 +637,8 @@ struct Held {
     rows: Vec<Row>,
     results: Vec<Value>,
     order: std::vec::IntoIter<usize>,
+    /// Raised on the pull after the last complete row. A LIMIT may never ask.
+    error: Option<Error>,
     n: usize,
     k: usize,
 }
@@ -650,6 +693,30 @@ pub(super) fn sort_keys_for(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<S
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// A matching ORDER BY consumes WindowAgg directly. Sorting its output
+/// again would hide completed rows when the next row fails.
+pub(super) fn ordered(input: &crate::sql::plan::Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
+    use crate::sql::expr::Expr;
+    use crate::sql::plan::Plan;
+    let (below, project) = match input {
+        Plan::Project { input, exprs } => (&**input, Some(exprs)),
+        _ => (input, None),
+    };
+    let Plan::Window { calls, .. } = below else { return false };
+    let Some(mut wins) = active_windows(calls, ctx) else { return false };
+    let Some((_, order)) = wins.pop() else { return false };
+    keys.len() <= order.len() && keys.iter().zip(order).all(|(k, w)| {
+        let w = &w.key;
+        let expr = match (project, &k.expr) {
+            (Some(proj), Expr::Col(i, _)) => proj.get(*i),
+            (None, e) => Some(e),
+            _ => None,
+        };
+        k.using.is_none() && w.using.is_none() && k.desc == w.desc && k.nulls_first == w.nulls_first
+            && expr.is_some_and(|e| e.same_as(&w.expr) && !e.is_volatile())
+    })
 }
 
 /// The tuple PostgreSQL's Sort below these windows holds: their input's target list
@@ -907,7 +974,7 @@ fn run_windows(
     presorted: &[String],
     mut store: Option<&mut Stores>,
     ctx: &ExecCtx,
-) -> Result<Vec<usize>> {
+) -> Result<(Vec<usize>, Option<Error>)> {
     use crate::sql::binder::optimize::pseudo_constant;
     let n = rows.len();
     // Windows: calls sharing partitioning, ordering and frame.
@@ -978,7 +1045,10 @@ fn run_windows(
                 return o;
             }
         }
-        unique_orders[b].len().cmp(&unique_orders[a].len())
+        // Named windows precede inline OVER clauses for equal keys.
+        unique_orders[b].len().cmp(&unique_orders[a].len()).then_with(|| {
+            calls[wins[b].1[0]].name.is_some().cmp(&calls[wins[a].1[0]].name.is_some())
+        })
     });
     let mut order: Vec<usize> = (0..n).collect();
     let mut sorted: Vec<String> = presorted.to_vec();
@@ -986,6 +1056,7 @@ fn run_windows(
     let mut first = true;
     // (The calls of the windows computed so far: the tuples of a WindowAgg above carry them.)
     let mut done: Vec<usize> = Vec::new();
+    let mut error = None;
     for (si, wi) in sequence.into_iter().enumerate() {
         let call0 = &calls[wins[wi].1[0]];
         let part_exprs: Vec<&crate::sql::expr::Expr> = call0
@@ -1140,22 +1211,46 @@ fn run_windows(
         // (Each partition's peer groups, found by its first call: the window's calls share
         // its ORDER BY.)
         let mut peers: Vec<Option<Vec<(usize, usize)>>> = vec![None; parts.len()];
+        // Each call writes one column at a time. A failure at row i still leaves
+        // rows 0..i available to the parent. Other calls must finish that prefix,
+        // with the original partition (lead and FOLLOWING can read beyond i).
+        let mut end = order.len();
+        // eval_windowfunction runs before eval_windowaggregates on a tie.
+        wins[wi].1.sort_by_key(|&ci| matches!(calls[ci].func, WinFunc::Agg(_)));
         for &ci in &wins[wi].1 {
             let call = &calls[ci];
             // (Call ci's results: its column of them, row i's at i.)
             let out = &mut results[ci * n..(ci + 1) * n];
             let at_place = frame_value_at_place(call);
             for (range, pp) in parts.iter().zip(peers.iter_mut()) {
+                if range.start >= end {
+                    break;
+                }
                 let part = &order[range.clone()];
                 if pp.is_none() {
                     *pp = Some(peer_groups(part, &okeys, &call.order_by, ctx)?);
                 }
-                if at_place {
-                    frame_values(call, rows, &okeys, part, pp.as_deref().unwrap_or_default(), out, ctx)?;
+                let mut column = Column { values: out, at: 0, end: end.min(range.end) - range.start };
+                let result = if at_place {
+                    frame_values(call, rows, &okeys, part, pp.as_deref().unwrap_or_default(), &mut column, ctx)
                 } else {
-                    compute_partition(call, rows, &okeys, part, pp.as_deref().unwrap_or_default(), out, ctx)?;
+                    compute_partition(call, rows, &okeys, part, pp.as_deref().unwrap_or_default(), &mut column, ctx)
+                };
+                if let Err(e) = result {
+                    // Only defer a data exception from a result row. A sort above
+                    // this window, cancellation or an executor failure stops here.
+                    if !e.code.starts_with("22") || si + 1 != wins.len() {
+                        return Err(e);
+                    }
+                    end = range.start + column.at;
+                    error = Some(e);
+                    break;
                 }
             }
+        }
+        if error.is_some() {
+            order.truncate(end);
+            break;
         }
         if let Some(st) = store.as_deref_mut() {
             let w = Win { si, calls: &wins[wi].1, done: &done, order: &order, parts: &parts, peers: &peers, okeys: &okeys };
@@ -1164,7 +1259,14 @@ fn run_windows(
         done.extend_from_slice(&wins[wi].1);
         first = false;
     }
-    Ok(order)
+    Ok((order, error))
+}
+
+/// A call's destination and the partition position being evaluated.
+struct Column<'a> {
+    values: &'a mut [Value],
+    at: usize,
+    end: usize,
 }
 
 /// One window of `run_windows`, as `count_store` reads it.
@@ -1823,7 +1925,7 @@ fn compute_partition(
     okeys: &OKeys,
     part: &[usize],
     peers: &[(usize, usize)],
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let m = part.len();
@@ -1848,6 +1950,36 @@ fn compute_partition(
     partition_with(call, rows, part, peers, frame, out, ctx)
 }
 
+/// NTILE reads its bucket count once per partition, retrying on the
+/// next row if the argument was NULL.
+pub(super) fn ntile_value(
+    state: &mut Option<(usize, usize)>,
+    call: &WindowCall,
+    row: &Row,
+    size: usize,
+    i: usize,
+    ctx: &ExecCtx,
+) -> Result<Value> {
+    if state.is_none() {
+        let Some(k) = eval(&call.args[0], row, ctx)?.as_i64() else {
+            return Ok(Value::Null);
+        };
+        if k <= 0 {
+            return Err(Error::new(code::INVALID_ARGUMENT_FOR_NTILE, "argument of ntile must be greater than zero"));
+        }
+        *state = Some((i, k as usize));
+    }
+    let (first, k) = state.unwrap();
+    let i = i - first;
+    let (base, extra) = (size / k, size % k);
+    let bucket = if i < extra * (base + 1) {
+        i / (base + 1)
+    } else {
+        extra + (i - extra * (base + 1)) / base.max(1)
+    };
+    Ok(Value::Int8(bucket as i64 + 1))
+}
+
 /// `compute_partition` for a RANGE or GROUPS frame with an offset bound: each row's frame from
 /// a `FrameSearch` (`frame_of` looks for those bounds from the partition's start each row:
 /// quadratic in the partition).
@@ -1860,7 +1992,7 @@ fn searched_partition(
     part: &[usize],
     peers: &[(usize, usize)],
     offsets: &(Option<Value>, Option<Value>),
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let mut fs = FrameSearch::new(call, part, peers, okeys, offsets);
@@ -1876,15 +2008,17 @@ fn partition_with(
     part: &[usize],
     peers: &[(usize, usize)],
     mut frame: impl FnMut(usize) -> Result<(usize, usize)>,
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let m = part.len();
     match &call.func {
         WinFunc::Builtin(kind) => {
+            let mut ntile = None;
             let mut dense = 0i64;
             let mut last_group = usize::MAX;
-            for i in 0..m {
+            for i in 0..out.end {
+                out.at = i;
                 let r = &rows[part[i]];
                 if peers[i].0 != last_group {
                     dense += 1;
@@ -1900,35 +2034,12 @@ fn partition_with(
                         peers[i].0 as f64 / (m - 1) as f64
                     }),
                     WinKind::CumeDist => Value::Float8(peers[i].1 as f64 / m as f64),
-                    WinKind::Ntile => {
-                        let k = eval(&call.args[0], r, ctx)?;
-                        if k.is_null() {
-                            Value::Null
-                        } else {
-                            let k = k.as_i64().unwrap_or(0);
-                            if k <= 0 {
-                                return Err(Error::new(
-                                    code::INVALID_ARGUMENT_FOR_NTILE,
-                                    "argument of ntile must be greater than zero",
-                                ));
-                            }
-                            let k = k as usize;
-                            let base = m / k;
-                            let extra = m % k;
-                            // The first `extra` buckets have base+1 rows.
-                            let bucket = if i < extra * (base + 1) {
-                                i / (base + 1)
-                            } else {
-                                extra + (i - extra * (base + 1)) / base.max(1)
-                            };
-                            Value::Int8(bucket as i64 + 1)
-                        }
-                    }
+                    WinKind::Ntile => ntile_value(&mut ntile, call, r, m, i, ctx)?,
                     WinKind::Lag | WinKind::Lead => {
                         let off = match call.args.get(1) {
                             Some(e) => match eval(e, r, ctx)? {
                                 Value::Null => {
-                                    out[part[i]] = Value::Null;
+                                    out.values[part[i]] = Value::Null;
                                     continue;
                                 }
                                 v => v.as_i64().unwrap_or(1),
@@ -1989,7 +2100,7 @@ fn partition_with(
                         if *kind == WinKind::NthValue {
                             let nth = eval(&call.args[1], r, ctx)?;
                             if nth.is_null() {
-                                out[part[i]] = Value::Null;
+                                out.values[part[i]] = Value::Null;
                                 continue;
                             }
                             want = nth.as_i64().unwrap_or(0);
@@ -2033,7 +2144,7 @@ fn partition_with(
                         found
                     }
                 };
-                out[part[i]] = v;
+                out.values[part[i]] = v;
             }
         }
         WinFunc::Agg(agg)
@@ -2055,7 +2166,8 @@ fn partition_with(
             if incremental {
                 let mut st = new_state(agg, direct.clone())?;
                 let mut fed = 0usize;
-                for i in 0..m {
+                for i in 0..out.end {
+                    out.at = i;
                     let (_, e) = frame(i)?;
                     while fed < e {
                         feed(agg, &mut st, &rows[part[fed]], ctx)?;
@@ -2063,10 +2175,11 @@ fn partition_with(
                     }
                     // finish() consumes buffered state only for DISTINCT/ORDER BY (not here).
                     let v = snapshot_result(agg, &mut st, ctx)?;
-                    out[part[i]] = v;
+                    out.values[part[i]] = v;
                 }
             } else {
-                for i in 0..m {
+                for i in 0..out.end {
+                    out.at = i;
                     let (s, e) = frame(i)?;
                     let mut st = new_state(agg, direct.clone())?;
                     for p in s..e {
@@ -2075,7 +2188,7 @@ fn partition_with(
                         }
                         feed(agg, &mut st, &rows[part[p]], ctx)?;
                     }
-                    out[part[i]] = finish(agg, st, ctx)?;
+                    out.values[part[i]] = finish(agg, st, ctx)?;
                 }
             }
         }
@@ -2103,7 +2216,7 @@ fn frame_values(
     okeys: &OKeys,
     part: &[usize],
     peers: &[(usize, usize)],
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let WinFunc::Builtin(kind) = &call.func else { unreachable!("a frame value call") };
@@ -2130,11 +2243,11 @@ fn frame_values_with(
     rows: &[Row],
     part: &[usize],
     mut frame: impl FnMut(usize) -> Result<(usize, usize)>,
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
-    let m = part.len();
-    for i in 0..m {
+    for i in 0..out.end {
+        out.at = i;
         let (s, e) = frame(i)?;
         let at = match kind {
             WinKind::FirstValue => (s < e).then_some(s),
@@ -2155,7 +2268,7 @@ fn frame_values_with(
                 }
             }
         };
-        out[part[i]] = match at {
+        out.values[part[i]] = match at {
             Some(p) => eval(&call.args[0], &rows[part[p]], ctx)?,
             None => Value::Null,
         };
@@ -2305,7 +2418,7 @@ fn moving_aggregate(
     part: &[usize],
     peers: &[(usize, usize)],
     mut frame: impl FnMut(usize) -> Result<(usize, usize)>,
-    out: &mut [Value],
+    out: &mut Column<'_>,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let m = part.len();
@@ -2322,11 +2435,12 @@ fn moving_aggregate(
     let mut st = init(ctx)?;
     let (mut base, mut upto) = (0usize, 0usize);
     let mut result = Value::Null;
-    for i in 0..m {
+    for i in 0..out.end {
+        out.at = i;
         let (head, tail) = frame(i)?;
         // The frame is the previous row's: its result stands.
         if i > 0 && base == head && end_reuses && !exclusion && base <= i && upto > i {
-            out[part[i]] = result.clone();
+            out.values[part[i]] = result.clone();
             continue;
         }
         let mut restart = i == 0 || exclusion || upto <= head;
@@ -2351,7 +2465,7 @@ fn moving_aggregate(
             upto += 1;
         }
         result = finalize(&st)?;
-        out[part[i]] = result.clone();
+        out.values[part[i]] = result.clone();
     }
     Ok(())
 }

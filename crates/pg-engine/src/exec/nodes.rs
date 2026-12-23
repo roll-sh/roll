@@ -719,6 +719,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         }
         Plan::Sort { input, keys } => {
             let bound = ctx.sort_bound.take();
+            if super::window::ordered(input, keys, ctx) {
+                return open_need(input, need.map(<[bool]>::to_vec), ctx);
+            }
             // (A level's Sort over its windows holds their hidden keys too: counted, not carried.)
             let target = ctx.sort_target.take().or_else(|| super::window::level_sort_tuple(input));
             // (A grouping below runs in the form this Sort's plan has of it.)
