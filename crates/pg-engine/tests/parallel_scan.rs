@@ -2370,6 +2370,72 @@ fn modelled_bitmap_aggregate() {
     });
 }
 
+/// A serial Hash reads its table in chunks on the statement's thread: the rows, their order
+/// among equal keys (rows an INSERT put in earlier pages included) and the scan's counts are
+/// the row path's. A key that can fail on a row keeps that path and its count, and so does a
+/// table whose displaced rows the heap model can't name (rows deleted).
+#[test]
+fn serial_hash_build_in_chunks() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::{inline_started, without_serial_inline};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE o (k int, n int, pad text); INSERT INTO o SELECT CASE WHEN i <= 200 THEN i % 40 ELSE -1 - i % 1500 END, i, repeat('y', 200) FROM generate_series(1, 20000) i; \
+             CREATE TABLE d (id int, k int, a text, b int, c int, e int, v numeric(15,2)); \
+             INSERT INTO d SELECT i, CASE WHEN i % 13 <> 0 THEN i % 1500 END, repeat('x', 700 + i % 90), i, i, i, i * 0.01 FROM generate_series(1, 3000) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) d").unwrap();
+        s.query("ANALYZE o").unwrap();
+        s.query("SET max_parallel_workers_per_gather = 0; SET enable_mergejoin = off; SET enable_nestloop = off").unwrap();
+        let run = |s: &mut Session, q: &str| {
+            out(s, "SELECT pg_stat_force_next_flush()");
+            s.query("SELECT pg_stat_reset()").unwrap();
+            let rows = out(s, q);
+            out(s, "SELECT pg_stat_force_next_flush()");
+            (rows, out(s, "SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'd'").remove(0))
+        };
+        // (The Hash's input is the line after it.)
+        let hashes_d = |s: &mut Session, q: &str| {
+            let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert!(plan.split("->  Hash\")").nth(1).and_then(|p| p.lines().nth(1)).is_some_and(|l| l.contains("Seq Scan on d")), "{plan}");
+        };
+        // A key that fails on one row: the build stops there, that many rows counted.
+        let q = "SELECT max(o.pad) FROM o JOIN d ON 10 / (d.id - 50) = o.k + 0";
+        hashes_d(&mut s, q);
+        let started = inline_started();
+        let (got, reads) = run(&mut s, q);
+        assert!(got[0].starts_with("ERROR: division by zero"), "{got:?}");
+        assert!(reads.contains("Int8(50)"), "{reads}");
+        assert_eq!(inline_started(), started);
+
+        s.query("INSERT INTO d SELECT i, i % 1500, '', i, i, i, i * 0.01 FROM generate_series(3001, 3300) i").unwrap();
+        s.query("VACUUM (ANALYZE) d").unwrap();
+        assert_eq!(out(&mut s, "SELECT count(*) > 100 FROM d WHERE id > 3000 AND ctid < (SELECT max(ctid) FROM d WHERE id <= 3000)"), ["[Bool(true)]"]);
+        for chunks in [true, false] {
+            for q in [
+                // Two of seven columns kept, all of them, the unmatched and NULL keys of the inner side.
+                "SELECT o.n, d.v FROM o JOIN d ON d.k = o.k",
+                "SELECT * FROM o JOIN d ON d.k = o.k",
+                "SELECT o.n, d.id FROM (SELECT * FROM o WHERE n % 90 = 9) o RIGHT JOIN d ON d.k = o.k",
+            ] {
+                hashes_d(&mut s, q);
+                let serial = without_serial_inline(|| run(&mut s, q));
+                assert!(serial.0.len() > 300, "{q}: {}", serial.0.len());
+                assert!(serial.1.contains(if chunks { "Int8(3300)" } else { "Int8(3000)" }), "{}", serial.1);
+                let started = inline_started();
+                assert_eq!(run(&mut s, q), serial, "{q}");
+                assert_eq!(inline_started() > started, chunks, "{q}");
+            }
+            if chunks {
+                s.query("DELETE FROM d WHERE id BETWEEN 1001 AND 1300").unwrap();
+                s.query("VACUUM (ANALYZE) d").unwrap();
+            }
+        }
+    });
+}
+
 /// The bitmap visits rows in heap order even when inserts fill earlier
 /// pages. Compare the hash groups in output order with a serial run.
 #[test]

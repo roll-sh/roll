@@ -10161,6 +10161,14 @@ impl HashJoinNode {
                     }
                     None => None,
                 },
+                // A serial Hash reads its table whole, in order: the scan's chunks on this thread
+                // (`Computed::whole`). Keys that are columns: an expression could fail on a row
+                // with rows after it read already. (An unfiltered table's: a filtered one starts
+                // its chunks itself.)
+                Plan::Scan(p) if st.is_none() && !ctx.instrumented() && p.filter.is_none() && rkeys.iter().all(|k| matches!(k, Expr::Col(..))) => {
+                    let proj = narrow.as_ref().map(|(n, ..)| n.cols.clone());
+                    node.compute_in_workers(super::Computed { whole: true, proj, ..Default::default() }, ctx)?
+                }
                 _ => None,
             };
             // (A scan whose workers make the narrowed rows says so by their length; a join
@@ -10191,7 +10199,8 @@ impl HashJoinNode {
             let mut run: Vec<Row> = Vec::new();
             while let Some(mut r) = match run.pop() {
                 Some(r) => Some(r),
-                None if base.is_some() => {
+                // (A serial Hash's a row at a time, each counted as it goes in: a spill can fail.)
+                None if base.is_some() && parallel => {
                     node.next_run(&mut run, ctx)?;
                     run.reverse();
                     run.pop()
