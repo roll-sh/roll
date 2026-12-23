@@ -41941,6 +41941,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## First-match lookups on composite keys (agent 365, cand/a365-15, 2026-12-23)
+
+q21 was 28.75 ms behind PostgreSQL 18.6 at SF 0.05. Nested loops took 61% of instruction samples.
+For a fully consumed aggregate, workers can probe a prefix of a modelled unique index in key order.
+Require non-null keys and immediate uniqueness. Reject bitmap inputs and fallible expressions.
+Semi and anti probes stop and charge statistics at the first qualifying entry. Keep serial fallback.
+Plain dist q21 73.10 → 24.15 ms. The other 21 rose 4.48% on wall with +0.01% instructions.
+Merged PGO q21 57.25 → 22.75 ms, all 22 down 6.42%, other 21 down 0.10%. Layout diff 0/300.
+The q02, q04, q07 and q14 increases reversed in cycle profiles. SF1 q21 already uses worker probes.
+Watch SF1 q13. Its profile rose 6% in cycles, then fell 0.89% alternating every execution.
+All ordered results matched PG. Costed plans and 12,022 statements matched base, including 840
+stats queries. Both arms differ from PG on 536 statements and q10’s plan. Next gap is q09.
+13b follow-ups include bounding replay keys by work_mem, resetting no_parts on rescan and
+avoiding a second index scan when stale estimates admit a sparse or oversized bitmap.
+
 ## Counts over unique index-only probes (agent 365, cand/a365-14, 2026-12-23)
 
 At SF 0.05, 15.7 ms of q16's 17 ms excess over PostgreSQL 18.6 was execution and delivery.

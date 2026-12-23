@@ -14081,6 +14081,21 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H first-match lookups on composite keys (agent 365, 2026-12-23)
+
+| Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | q13 | 240.80 → 240.84 | +0.02% | 191.60 → 197.28 | +2.96% | 24.30 → 26.25 | +8.02% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | q21 | 524.61 → 286.74 | -45.34% | 376.09 → 225.38 | -40.07% | 73.10 → 24.15 | -66.96% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | excluding q21 | 4229.46 → 4229.81 | +0.01% | 3040.13 → 3126.17 | +2.83% | 543.00 → 567.35 | +4.48% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | all | 4754.07 → 4516.55 | -5.00% | 3416.21 → 3351.56 | -1.89% | 616.10 → 591.50 | -3.99% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | q13 | 214.09 → 214.04 | -0.02% | 182.66 → 174.22 | -4.62% | 21.95 → 21.95 | -0.00% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | q21 | 477.87 → 270.68 | -43.36% | 347.70 → 215.35 | -38.07% | 57.25 → 22.75 | -60.26% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | excluding q21 | 3878.19 → 3878.42 | +0.01% | 2910.68 → 2898.86 | -0.41% | 488.30 → 487.80 | -0.10% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | all | 4356.06 → 4149.09 | -4.75% | 3258.38 → 3114.20 | -4.42% | 545.55 → 510.55 | -6.42% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 5 runs | 1 | q13 | 3148.88 → 3146.70 | -0.07% | 5252.66 → 5359.04 | +2.03% | 547.00 → 546.15 | -0.16% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 5 runs | 1 | q21 | 4346.58 → 4346.48 | -0.00% | 3422.65 → 3406.98 | -0.46% | 284.10 → 280.65 | -1.21% |
+
 ## TPC-H counts over unique index-only hash probes (agent 365, 2026-12-23)
 
 | Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
