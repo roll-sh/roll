@@ -36591,6 +36591,36 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Modeled B-tree writes (a364-41, 2026-12-23)
+
+Lane B, plain dist 8589bb1b7c → cb27d7bf68 → cb27d7bf68 → 8589bb1b7c,
+2.993 GHz server and client. Fresh servers, 2 GiB cache, synchronous commit
+and fsync on. The 100k bulk script ran once per server after idle.
+Counters and wall include the final checkpoint. Peak is sampled server
+anonymous plus shared memory. UPDATE and VACUUM are client step times.
+
+| Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB | UPDATE ms | VACUUM ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 6.482 | 3.056 | 1021.9 | 1071.7 | 83.2 | 32.2 | 385.5 | 75.5 |
+| new | 6.348 | 2.963 | 989.3 | 1052.1 | 85.4 | 32.2 | 354.0 | 72.5 |
+
+INSERT used 100k accounts, 40k commits at c1 then 120k at c8, with
+a checkpoint after each. TPS and p99 cover the client loop. Counters
+include checkpoint. Row counts, distinct IDs, timestamps present and
+delta sums matched across builds and PostgreSQL 18.6.
+
+| Clients | Build | User ins/op | Cycles/op | CPU µs/op | TPS | Peak MiB | Bytes/op | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 71928 | 208335 | 72.82 | 11836 | 51.2 | 2129 | 0.1280 |
+| 1 | new | 72073 | 207243 | 72.48 | 11857 | 50.8 | 2129 | 0.1270 |
+| 8 | base | 71894 | 274394 | 95.31 | 34238 | 106.2 | 1219 | 0.5080 |
+| 8 | new | 71547 | 273693 | 95.22 | 34252 | 105.1 | 1219 | 0.5145 |
+
+Mean / peak foreign cores (5 s peaks) were 0.38 / 0.79 for
+bulk and 0.25 / 0.54 for INSERT. Separate cycle profiles of roll
+and PostgreSQL 18.6 used period 4,000,003. Those holds averaged 2.13
+and 1.02 foreign cores respectively and are excluded from timings.
+
 ## CLUSTER of inline tuples (a364-40, 2026-12-23)
 
 Lane B at 2.993 GHz, same setup as the equal-clock scoreboard. Plain dist

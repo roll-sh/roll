@@ -47614,6 +47614,22 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Modeled B-tree writes** (a364-41, 2026-12-23).
+A unique probe also finds the insertion position on the starting leaf.
+Bottom-up deletion sorts compact TIDs, selects six heap blocks with the
+same tie order and looks up space only for dead tuples. VACUUM keeps
+surviving TIDs packed. Tests cover cross-leaf duplicates, cutoff ties
+and LP_DEAD marks. Changing placement and taking five blocks both failed.
+Bulk 100k UPDATE 386 → 354 ms, total CPU 1022 → 989 ms, peak +2.2 MiB.
+INSERT c1 and c8 throughput level. Next inspect plain VACUUM on TOAST
+tables, then INSERT socket polling at c1 and memtable searches at c8.
+As reviewed for a364-39, new_heap_run calls cur_xid once per run so
+Repack assigns an XID on its first write. ALTER and CTAS already have
+one from the logging check or open_sink, with no savepoints on either path.
+VACUUM FULL has long omitted RECENTLY_DEAD versions still held
+by an old snapshot. Results agree but ctids and stats can differ
+(roll 401 pages / 16100 tuples, PG 18.6 449 / 18100).
+
 **CLUSTER of inline tuples** (a364-40, 2026-12-23).
 For a plain btree copy past the heap model, keep short complete scalar
 rows packed instead of retaining decoded values in index order. Keep
