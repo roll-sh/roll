@@ -3054,49 +3054,38 @@ impl Binder<'_, '_> {
                 };
             }
         } else if !on_cols.is_empty() {
-            // Sort by the DISTINCT ON keys (then the rest of ORDER BY), keep the first per key.
-            let mut keys: Vec<SortKey> = Vec::new();
-            for (i, c) in on_cols.iter().enumerate() {
-                match sort_keys.get(i) {
-                    Some(k)
-                        if matches!(&k.expr, Expr::Col(x, _) if x == c)
-                            || on_cols.contains(&match &k.expr {
-                                Expr::Col(x, _) => *x,
-                                _ => usize::MAX,
-                            }) =>
-                    {
-                        keys.push(k.clone())
+            // The ORDER BY prefix may permute the DISTINCT ON keys or
+            // omit some of them. Add each missing key under its own ordering.
+            let mut keys: Vec<SortKey> = sort_keys
+                .iter()
+                .filter(|k| matches!(k.expr, Expr::Col(c, _) if on_cols.contains(&c)) || !constant_key(k))
+                .cloned()
+                .collect();
+            let mut on = Vec::with_capacity(on_cols.len());
+            for &c in &on_cols {
+                let col = Expr::Col(c, proj[c].ty());
+                let key = match keys.iter().position(|k| matches!(k.expr, Expr::Col(i, _) if i == c)) {
+                    Some(i) => &keys[i],
+                    None => {
+                        let default = pb::SortBy { location: -1, ..Default::default() };
+                        let key = self.sort_key_for(proj[c].clone(), &default)?;
+                        keys.push(SortKey { expr: col.clone(), ..key });
+                        keys.last().unwrap()
                     }
-                    _ => keys.push(SortKey {
-                        expr: Expr::Col(*c, proj[*c].ty()),
-                        desc: false,
-                        nulls_first: false,
-                        using: None,
-                    }),
-                }
-            }
-            for k in sort_keys.iter().skip(on_cols.len()) {
-                if !constant_key(k) {
-                    keys.push(k.clone());
-                }
+                };
+                // The projected column alone has lost the expression's
+                // collation. Compare duplicates under the sort's collation.
+                on.push(match key.using.as_ref().and_then(|op| op.coll.as_ref()) {
+                    Some(k) if !k.deterministic && col.ty().collatable() => {
+                        Expr::Collate(Box::new(col), k.name.clone(), -1)
+                    }
+                    _ => col,
+                });
             }
             plan = Plan::Sort {
                 input: Arc::new(plan),
                 keys,
             };
-            // Keys under a nondeterministic collation carry it (see nondeterministic_key).
-            let on = on_cols
-                .iter()
-                .map(|c| {
-                    let col = Expr::Col(*c, proj[*c].ty());
-                    match self.nondeterministic_key(&proj[*c]) {
-                        Expr::Collate(_, n, l) if !matches!(&proj[*c], Expr::Collate(..)) => {
-                            Expr::Collate(Box::new(col), n, l)
-                        }
-                        _ => col,
-                    }
-                })
-                .collect();
             plan = Plan::Distinct {
                 input: Arc::new(plan),
                 on: Some(on),

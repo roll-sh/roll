@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## DISTINCT ON collations and array bounds (cand/a367-34, 2026-12-23)
+
+On d88e6d05c6, 2,801 of 2,808 queries matched PostgreSQL 18.6 (seed
+36734, 216 queries per area). Three DISTINCT ON results kept duplicates
+under a nondeterministic ICU collation. Preserve the ORDER BY prefix,
+bind omitted keys with their own ordering and compare projected keys
+under the sort's collation. Four array errors had different details.
+Reduced cases showed that concatenation accepted unequal inner lower
+bounds and only failed on a later row. Compare both lengths and lower
+bounds for matching dimensions, including when adding a subarray.
+All 2,808 now match, including 388 errors. So do 19 golden queries
+(13 differed on base) and 327 additional probes including views, 64 kB
+sorts and 100 array pairs. No other failures in this sample.
+
 ## Strict JSONPath recursive descent (cand/a367-33, 2026-12-23)
 
 On 508a5afb0f, 430/432 deterministic queries matched 18.6 (seed 36733,

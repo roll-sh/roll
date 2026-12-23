@@ -1,0 +1,108 @@
+> CREATE COLLATION ci34 (provider = icu, locale = 'en-US-u-ks-level1', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE letters(i int, g int, s text, t text COLLATE ci34)
+-- CREATE TABLE
+
+> INSERT INTO letters(i,g,s) VALUES
+>  (1,1,'a'),(2,1,'A'),(3,2,'á'),(4,1,'Z'),(5,2,'z'),
+>  (6,2,'ß'),(7,2,'SS'),(8,1,'é'),(9,1,'É'),(10,1,NULL),(11,1,NULL)
+-- INSERT 0 11
+
+> UPDATE letters SET t=s
+-- UPDATE 11
+
+> SELECT DISTINCT ON (s COLLATE ci34) i,s FROM letters ORDER BY s COLLATE ci34,i DESC
+i:int4 | s:text
+3 | á
+9 | É
+7 | SS
+5 | z
+11 | NULL
+-- SELECT 5
+
+> SELECT DISTINCT ON (s COLLATE ci34) i FROM letters ORDER BY s COLLATE ci34 DESC NULLS LAST,i LIMIT 3 OFFSET 1
+i:int4
+6
+8
+1
+-- SELECT 3
+
+> SELECT DISTINCT ON (s COLLATE ci34,g) i,s FROM letters ORDER BY g,s COLLATE ci34 DESC,i
+i:int4 | s:text
+10 | NULL
+4 | Z
+8 | é
+1 | a
+5 | z
+6 | ß
+3 | á
+-- SELECT 7
+
+> SELECT DISTINCT ON (v) s COLLATE ci34 AS v,i FROM letters ORDER BY v,i
+v:text | i:int4
+a | 1
+é | 8
+ß | 6
+Z | 4
+NULL | 10
+-- SELECT 5
+
+> SELECT DISTINCT ON (lower(s COLLATE ci34)) i FROM letters ORDER BY lower(s COLLATE ci34),i
+i:int4
+1
+8
+6
+4
+10
+-- SELECT 5
+
+> SELECT DISTINCT ON (t) i,s FROM letters ORDER BY t,i
+i:int4 | s:text
+1 | a
+8 | é
+6 | ß
+4 | Z
+10 | NULL
+-- SELECT 5
+
+> SELECT DISTINCT ON (t COLLATE "C") i FROM letters ORDER BY t COLLATE "C",i
+i:int4
+2
+7
+4
+1
+8
+5
+9
+6
+3
+10
+-- SELECT 10
+
+> SELECT count(*) FROM (SELECT DISTINCT ON (s COLLATE ci34) i FROM letters) d
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT ON (s COLLATE ci34,g) i FROM letters ORDER BY g) d
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT ON (g,s COLLATE ci34) i FROM letters ORDER BY g) d
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT DISTINCT ON (t) i FROM letters) d
+count:int8
+5
+-- SELECT 1
+
+> DROP TABLE letters
+-- DROP TABLE
+
+> DROP COLLATION ci34
+-- DROP COLLATION
+
