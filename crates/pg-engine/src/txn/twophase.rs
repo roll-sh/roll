@@ -192,7 +192,8 @@ impl TwoPhase {
         let g = if info.witnessed {
             // Keep the transaction and its locks attached until the check
             // succeeds. Disk I/O must not hold the cluster-wide registry.
-            let store = txn.db.store.clone();
+            let database = txn.db.clone();
+            let store = &database.store;
             drop(l);
             let pending = store.get(&info.pending_key(), store.visible_ts());
             l = self.list.lock();
@@ -204,7 +205,8 @@ impl TwoPhase {
                 // Keep it claimed until restart, never roll it back here.
                 drop(l);
                 store.fence();
-                return Err(invalid_pending("missing or mismatched live prepared transaction witness").fatal());
+                return Err(invalid_pending("missing or mismatched live prepared transaction witness",
+                    &database.name, Some(info.xid), Some(&info.gid)).fatal());
             }
             g
         } else {
@@ -334,8 +336,15 @@ impl<'a> Dec<'a> {
 const LEGACY: &[u8] = b"R2PC\x01";
 const MAGIC: &[u8] = b"R2PC\x02";
 
-fn invalid_pending(why: &str) -> Error {
-    Error::new(code::DATA_CORRUPTED, why)
+fn invalid_pending(why: &str, db: &str, xid: Option<u64>, gid: Option<&str>) -> Error {
+    let mut message = format!("{why} in database {db:?}");
+    if let Some(xid) = xid {
+        message.push_str(&format!(", xid {xid}"));
+    }
+    if let Some(gid) = gid.filter(|s| s.len() < GIDSIZE && !s.chars().any(char::is_control)) {
+        message.push_str(&format!(", GID {gid:?}"));
+    }
+    Error::new(code::DATA_CORRUPTED, message)
 }
 
 fn header(d: &mut Dec<'_>) -> Result<Info> {
@@ -365,10 +374,11 @@ pub(super) fn verified_records(db: &Database) -> Result<Vec<(Info, Bytes)>> {
     let mut pending = BTreeMap::new();
     for row in db.store.scan(PENDING, PENDING_END, ts) {
         let (key, value) = row?;
+        let gid = value.get(12..).filter(|s| s.len() < GIDSIZE).and_then(|s| std::str::from_utf8(s).ok());
         let xid = u64::from_be_bytes(key[PENDING.len()..].try_into()
-            .map_err(|_| invalid_pending("invalid prepared transaction witness key"))?);
-        if !(12..12 + GIDSIZE).contains(&value.len()) || std::str::from_utf8(&value[12..]).is_err() {
-            return Err(invalid_pending("invalid prepared transaction witness"));
+            .map_err(|_| invalid_pending("invalid prepared transaction witness key", &db.name, None, gid))?);
+        if gid.is_none() {
+            return Err(invalid_pending("invalid prepared transaction witness", &db.name, Some(xid), None));
         }
         pending.insert(xid, (value, false));
     }
@@ -376,8 +386,9 @@ pub(super) fn verified_records(db: &Database) -> Result<Vec<(Info, Bytes)>> {
     for row in db.store.scan(PREFIX, PREFIX_END, ts) {
         let (key, value) = row?;
         let info = header(&mut Dec::new(&value))?;
+        let invalid = |why| invalid_pending(why, &db.name, Some(info.xid), Some(&info.gid));
         if key.strip_prefix(PREFIX) != Some(info.gid.as_bytes()) {
-            return Err(invalid_pending("prepared transaction identifier does not match its key"));
+            return Err(invalid("prepared transaction identifier does not match its key"));
         }
         if info.db != db.oid {
             continue; // Copied from a template database.
@@ -391,7 +402,7 @@ pub(super) fn verified_records(db: &Database) -> Result<Vec<(Info, Bytes)>> {
                 continue;
             };
             if *matched || *found != info.identity() {
-                return Err(invalid_pending("mismatched prepared transaction witness"));
+                return Err(invalid("mismatched prepared transaction witness"));
             }
             *matched = true;
         } else {
@@ -402,8 +413,11 @@ pub(super) fn verified_records(db: &Database) -> Result<Vec<(Info, Bytes)>> {
     }
     // A witness can also be from the template. An unmatched local one
     // means we cannot restore its transaction's locks, so refuse to open.
-    if pending.values().any(|(v, matched)| !matched && v.starts_with(&db.oid.to_le_bytes())) {
-        return Err(invalid_pending("orphan prepared transaction witness"));
+    for (xid, (value, matched)) in pending {
+        if !matched && value.starts_with(&db.oid.to_le_bytes()) {
+            let gid = std::str::from_utf8(&value[12..]).ok();
+            return Err(invalid_pending("orphan prepared transaction witness", &db.name, Some(xid), gid));
+        }
     }
     Ok(records)
 }

@@ -47426,7 +47426,9 @@ records atomically. Recovery checks both directions before restoring locks,
 filtering unlogged writes or replaying logical changes. A lone v2 GID warns
 and stays out of pg_prepared_xacts. An orphan or mismatch blocks recovery.
 The finishing session rechecks the witness while holding the exclusive claim.
-A read error allows retry. Loss of a live witness fences the store until restart.
+A read error allows retry. Losing a live witness would require a storage bug.
+It fences the store. On restart the transaction is **discarded**. Its effects
+are absent and either finish returns 42704. A mismatch still blocks recovery.
 Older readers refuse v2 records. Finish all prepared transactions before downgrade.
 Legacy v1 records still open with a warning and require independent verification.
 No outcome history is kept. Loss of both deletions remains undetectable.
@@ -47437,6 +47439,7 @@ Compare the full key before the inverted timestamp in memory, seeks and
 merges. Split an SST block before a strict extension so byte seeks still work.
 Reuse range bounds and skip separator length checks at matching fixed widths.
 On upgrade, check unmarked files once and save the affected block ranges.
+No v6 build shipped without support for these ranges.
 Rebuild their sorted views in memory on open until compaction. Many overlapping
 L1 files can move to L0, making the first compaction large. SST and WAL bytes
 keep their codecs. **One-way upgrade** on the next MANIFEST write, including

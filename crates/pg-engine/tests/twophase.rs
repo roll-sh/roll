@@ -464,15 +464,83 @@ fn prepared_wal_pairs_the_state_and_witness() {
 }
 
 #[test]
+fn prepared_transaction_blocks_template_copy() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 5);
+        let mut admin = e.connect(1, "postgres", "postgres", "admin").unwrap();
+        admin.query("CREATE DATABASE tpl").unwrap();
+        for (db, sql) in [("tpl", "CREATE DATABASE d2 TEMPLATE tpl"), ("template1", "CREATE DATABASE d3")] {
+            let mut s = e.connect(2, db, "postgres", "prepare").unwrap();
+            s.query("BEGIN; CREATE TABLE t(i int); PREPARE TRANSACTION 'p'").unwrap();
+            drop(s);
+            let err = admin.query(sql).err().unwrap_or_else(|| panic!("copied {db} with a pending transaction"));
+            assert_eq!(err.code, "55006");
+            assert_eq!(err.message, format!("source database \"{db}\" is being accessed by other users"));
+            assert_eq!(err.detail.as_deref(), Some("There is 1 prepared transaction using the database."));
+            let mut s = e.connect(3, db, "postgres", "finish").unwrap();
+            s.query("ROLLBACK PREPARED 'p'").unwrap();
+            drop(s);
+            admin.query(sql).unwrap();
+        }
+        drop(admin);
+        e.shutdown();
+    });
+}
+
+#[test]
+fn failed_prepared_recovery_retries_the_unlogged_reset() {
+    use pg_engine::storage::{Store, StoreOptions};
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, identity) = {
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+            s.query("CREATE UNLOGGED TABLE u(i int); CREATE TABLE t(i int)").unwrap();
+            s.query("BEGIN; INSERT INTO u VALUES (1); INSERT INTO t VALUES (2); PREPARE TRANSACTION 'p'").unwrap();
+            let key = witness(s.state.db.twophase().list()[0].xid);
+            let store = &s.state.db.store;
+            let identity = store.get(&key, store.visible_ts()).unwrap().unwrap();
+            store.commit(vec![(key.clone(), Some(bytes::Bytes::new()))], |_| Ok(())).unwrap();
+            drop(s);
+            e.shutdown();
+            (key, identity)
+        };
+        // Simulate crash recovery on demand. Leave the database out of
+        // the eager-open list so the retry runs on the same engine.
+        let path = dir.path().join("databases.json");
+        let mut registry: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        registry["running"] = true.into();
+        registry["prepared_dbs"] = serde_json::json!([]);
+        std::fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        let e = engine(dir.path(), 5);
+        let err = e.connect(2, "postgres", "postgres", "first").err().unwrap();
+        assert_eq!(err.code, "XX001");
+        let opts = StoreOptions { background: false, sync: false, ..Default::default() };
+        let store = Store::open(&dir.path().join("base/5"), opts).unwrap();
+        store.commit(vec![(key, Some(identity))], |_| Ok(())).unwrap();
+        store.close().unwrap();
+        drop(store);
+        let mut s = e.connect(3, "postgres", "postgres", "retry").unwrap();
+        s.query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM u; SELECT i FROM t"), ["0", "2"]);
+        drop(s);
+        e.shutdown();
+    });
+}
+
+#[test]
 fn orphan_or_mismatched_prepared_identity_blocks_recovery() {
     on_thread(|| {
         for damage in ["orphan", "gid", "database", "time", "key"] {
             let dir = tempfile::tempdir().unwrap();
+            let xid;
             {
                 let e = engine(dir.path(), 5);
                 let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
                 s.query("BEGIN; CREATE TABLE t(i int); PREPARE TRANSACTION 'p'").unwrap();
                 let info = s.state.db.twophase().list().pop().unwrap();
+                xid = info.xid;
                 let key = witness(info.xid);
                 let name = pg_engine::txn::twophase::record_key("p");
                 let store = &s.state.db.store;
@@ -493,6 +561,7 @@ fn orphan_or_mismatched_prepared_identity_blocks_recovery() {
                 data_dir: dir.path().to_owned(), max_prepared_transactions: 5, ..Default::default()
             }).err().unwrap();
             assert_eq!(err.code, "XX001", "{damage}: {err:?}");
+            assert!(err.message.ends_with(&format!("in database \"postgres\", xid {xid}, GID \"p\"")), "{err:?}");
         }
     });
 }

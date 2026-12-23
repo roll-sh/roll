@@ -9364,6 +9364,12 @@ mod tests {
             let m: Manifest = serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST")).unwrap()).unwrap();
             assert!(m.l0.iter().chain(&m.l1).all(|f| f.prefixes.is_some() && f.legacy_spans.is_some()));
             assert_eq!(m.l0.iter().chain(&m.l1).any(|f| !f.legacy_spans.as_ref().unwrap().is_empty()), split < 3);
+            for f in m.l0.iter().chain(&m.l1).filter(|f| !f.legacy_spans.as_ref().unwrap().is_empty()) {
+                let mut meta = f.clone();
+                meta.prefixes = Some(false);
+                let file = SstReader::open(dir.path(), meta, StoreOptions::default().cache).unwrap();
+                assert_eq!(file.meta.prefixes, Some(true));
+            }
             let s = Store::open(dir.path(), StoreOptions { background: false, sync: false, ..Default::default() }).unwrap();
             assert_eq!(s.legacy_prefixes(&[(b"k", b"l")]).unwrap(), expected);
             for k in &keys {

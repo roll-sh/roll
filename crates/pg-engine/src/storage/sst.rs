@@ -236,6 +236,8 @@ pub struct SstMeta {
     pub prefixes: Option<bool>,
     /// Checked legacy file. Reconstruct only these physical block
     /// ranges [start, end) on reopen. Empty means already in order.
+    /// A repaired file must keep its physical block count and numbering
+    /// until compaction. Both mark_dead and clipped skip legacy_order() files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_spans: Option<Box<[(u32, u32)]>>,
     pub min_ts: u64,
@@ -5780,6 +5782,9 @@ impl SstReader {
             reader.check_order()?;
         }
         if reader.meta.legacy_spans.as_ref().is_some_and(|spans| !spans.is_empty()) {
+            // A recorded repair requires prefix-aware seeks even if
+            // the manifest's redundant flag disagrees.
+            reader.meta.prefixes = Some(true);
             reader.restore_order()?;
         }
         Ok(reader)
