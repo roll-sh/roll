@@ -1,0 +1,75 @@
+import { Suspense } from "react";
+import type { Service } from "@/lib/apps-api";
+import type { Repo } from "@/lib/code-api";
+import type { Upstream } from "@/lib/mcp-gateway-api";
+import type { WorkspaceProject } from "@/lib/workspace-api";
+import type { Staged } from "@/lib/workspace-store";
+import type { ServicePreset } from "../apps/new-service";
+import { MakeDialog, MakeLoading } from "./make-dialog";
+import { NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
+import { StagedSheet } from "./staged-sheet";
+
+type Spot = { x: number; y: number };
+
+/** What's being made on the canvas, and where its card goes. */
+export type Making =
+  | { what: "repo"; at: Spot }
+  | { what: "service"; at: Spot; /** What it was asked for with, from a card or the Add menu. */ preset?: ServicePreset }
+  | { what: "mcp"; at: Spot }
+  /** A resource whose card is there already: its name, before it's made. */
+  | { what: "staged"; staged: Staged; /** The service it's linked to once made. */ linked?: string };
+
+const LABEL = { repo: "Add a repository", service: "New service", mcp: "Add an MCP server", staged: "New resource" } as const;
+
+/** The canvas's one popup for making things: whichever `making` says. */
+export function MakePopup({
+  project,
+  making,
+  open,
+  onClose,
+  onExited,
+  onRepo,
+  onMcp,
+  onService,
+  onImported,
+  onRename,
+  onRemove,
+  onCreate,
+}: {
+  project: WorkspaceProject;
+  making: Making;
+  open: boolean;
+  onClose: () => void;
+  onExited: () => void;
+  onRepo: (r: Repo) => void;
+  onMcp: (u: Upstream, at: Spot) => Promise<void>;
+  onService: (s: Service, at: Spot) => void;
+  /** New service made several at once (a compose file, a platform's import). */
+  onImported: () => void;
+  onRename: (id: string, name: string) => void;
+  onRemove: (id: string) => void;
+  onCreate: (id: string) => void;
+}) {
+  return (
+    <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : 480} onClose={onClose} onExited={onExited}>
+      <Suspense fallback={<MakeLoading title={LABEL[making.what]} onClose={onClose} />}>
+        {making.what === "repo" ? (
+          <NewRepoSheet project={project} spot={making.at} onClose={onClose} onAdded={onRepo} />
+        ) : making.what === "service" ? (
+          <NewServiceSheet project={project} spot={making.at} preset={making.preset} onClose={onClose} onImported={onImported} onCreated={(s) => onService(s, making.at)} />
+        ) : making.what === "mcp" ? (
+          <NewMcpServerSheet project={project} onClose={onClose} onMade={(u) => onMcp(u, making.at)} />
+        ) : (
+          <StagedSheet
+            staged={making.staged}
+            linked={making.linked}
+            onClose={onClose}
+            onRename={(name) => onRename(making.staged.id, name)}
+            onRemove={() => onRemove(making.staged.id)}
+            onCreate={() => onCreate(making.staged.id)}
+          />
+        )}
+      </Suspense>
+    </MakeDialog>
+  );
+}

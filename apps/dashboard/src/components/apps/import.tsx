@@ -361,9 +361,7 @@ export function ImportPane({ project, spot, onDone, repo, git, template }: { pro
         </details>
       ) : (
       <>
-      <Label>
-        roll.toml, Compose file, render.yaml, fly.toml, railway.json or app.json <span className="font-normal">read by rolld; nothing is made until you apply</span>
-      </Label>
+      <p className="mb-2 text-[12px] leading-relaxed text-pretty text-muted">Paste a roll.toml, a Compose file, or a render.yaml, fly.toml, railway.json or app.json. You see what it makes before anything is made.</p>
       <textarea
         value={text}
         onChange={(e) => {

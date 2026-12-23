@@ -2540,7 +2540,7 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   `POST /v1/apps/quote {run}` answers what a service run so costs at most: an instance's hour
   at its whole CPU and memory (its sidecars' too), its `min_instances`' hour while idle (none
   when it sleeps), and a month at `min_instances` and at `max_instances`. A ceiling: instances
-  meter what they use. The new service sheet shows it, and MCP's `apps_quote` lets an agent say
+  meter what they use. New service shows it, and MCP's `apps_quote` lets an agent say
   it before it makes one. `api.rs::a_project_over_its_spend_limit_is_paused_until_the_limit_is_raised`.
 - **What roll pays for idle**: locally nothing but disk (images, stopped containers). On the
   fleet, the image in ECR ($0.10/GB-month) and the warm window's Fargate seconds.

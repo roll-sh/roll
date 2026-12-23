@@ -75,6 +75,16 @@ side (docs/code/bots.md §4.5): a canvas or a grant proves nothing about which s
 belongs to, so nothing moves across without the person's yes. A person's `profile` project holds
 the secrets of their own profile (docs/secrets.md, "Secrets"; docs/code/bots.md §7.9).
 
+### Making and looking on the canvas
+
+What isn't made yet is made in a popup in the middle of the canvas (`components/workspace/make-popup.tsx`):
+a repository, a service, an MCP server, and a staged resource's name. It's as tall as what it asks
+and eases as its steps change. Escape goes back a step, then closes. What's there already opens in
+the sheet at the right (`inspector.tsx`), beside its card: a resource's summary, and the project's
+secrets. Every list to pick from (Add, a card's "+", these popups) is made of the same header,
+search, row and foot (`pick-row.tsx`): a row is one line with one quiet note, and what a click does
+is said only on the row under the pointer.
+
 ### Repositories
 
 A repository is part of its project, like a database: the dashboard has no page where one is made

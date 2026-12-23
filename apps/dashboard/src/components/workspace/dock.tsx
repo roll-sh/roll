@@ -21,7 +21,7 @@ export function Dock({
   add,
   children,
 }: {
-  /** What the canvas's left and right don't offer it (the agents' panel and the zoom buttons; a sheet). */
+  /** What the canvas's left and right don't offer it (the zoom buttons; a sheet). */
   left: number;
   right: number;
   /** The kinds a click makes at once, in order. */

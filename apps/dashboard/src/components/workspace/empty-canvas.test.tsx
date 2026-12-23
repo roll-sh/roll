@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { workspace, type WorkspaceState } from "@/lib/workspace-store";
+import type { Making } from "./make-popup";
 import { ProjectPage } from "./project-page";
 
 const project = { id: "prj_1", name: "shop", description: "", icon: null, role: "admin", resources: [] } as unknown as WorkspaceProject;
@@ -31,10 +32,15 @@ vi.mock("../apps/live", async (orig) => ({
 }));
 vi.mock("../apps/project-drift", () => ({ ProjectDrift: () => null }));
 vi.mock("../apps/folder-deploy", () => ({ FolderDeploy: () => null }));
-vi.mock("./agents", () => ({ useAgents: () => null, threadsOf: () => [], ProjectAgents: () => null }));
 vi.mock("@/lib/secrets-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/secrets-api")>()),
   secretsApi: () => ({ overview: async () => Promise.reject(new Error("off")), health: async () => [] }),
+}));
+
+// The popup's insides have their own tests: here, only what it's opened for and where.
+vi.mock("./make-sheets", async (orig) => ({
+  ...(await orig<typeof import("./make-sheets")>()),
+  MakePopup: Object.assign(({ making }: { making: Making }) => <output>{JSON.stringify(making)}</output>, { warm: () => {} }),
 }));
 
 describe("an empty project's canvas", () => {
@@ -60,5 +66,12 @@ describe("a project's canvas with something on it", () => {
     fireEvent.click(screen.getByRole("button", { name: /^New Postgres.+/ }));
     // Made next to the service it's for, and linked to it once it exists.
     expect(vi.mocked(workspace.stage)).toHaveBeenLastCalledWith("prj_2", "postgres", "billing-db", { x: 352, y: 48 }, { service: "svc_1", kind: "postgres" });
+  });
+
+  it("adds a repository from the Add menu, its card at a free spot", () => {
+    render(<ProjectPage id="prj_2" />);
+    fireEvent.keyDown(document.body, { key: "a" });
+    fireEvent.click(screen.getByRole("button", { name: /^Repository.+/ }));
+    expect(JSON.parse(screen.getByRole("status").textContent!)).toEqual({ what: "repo", at: { x: expect.any(Number), y: expect.any(Number) } });
   });
 });

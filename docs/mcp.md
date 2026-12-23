@@ -2959,7 +2959,7 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   rather than the operator's. On the project's canvas it's a card of its own kind, MCP server,
   whose Open goes to it here (`?mcp=<id>`).
 - **A project's admin** registers a server in the project from its canvas: Add, then MCP server,
-  opens this register form in a sheet with the project filled in, and registering goes on to its
+  opens this register form in a popup with the project filled in, and registering goes on to its
   review here. On this page their "Add a server" offers the projects they're an admin of (the
   operator's also the whole deployment), and they review, curate, limit and remove their
   projects' servers as an admin does below.

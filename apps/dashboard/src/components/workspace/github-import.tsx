@@ -5,7 +5,7 @@ import { githubReturn, leaveFor, tidyGithubReturn, type GithubReturn } from "@/l
 import { GitHubMark } from "../code/shared";
 
 /** A GitHub repository as the picker lists it, whoever's access found it. */
-export type Listed = GithubRepo & { /** The person can't push to it on GitHub, so roll can't mirror it. */ readOnly?: boolean };
+export type Listed = GithubRepo & { /** The person can't push to it on GitHub, so roll can't mirror it. */ readOnly?: boolean; /** Unix seconds of the last push, where the listing says. */ pushed_at?: number | null };
 
 /**
  * Where GitHub's repositories come from. The owner's one GitHub connection (an installation of
@@ -182,7 +182,7 @@ export function GithubLead({
     hub.at === "disconnected" && hub.bind
       ? {
           title: "Connect GitHub",
-          sub: `Install roll's GitHub App for ${owner} once, and everyone in it imports from there: teammates and bots too.`,
+          sub: `Once for ${owner}: teammates and bots import from it too.`,
           act: "Install roll's GitHub App",
           onClick: onConnect,
           disabled: !owner || hub.canManage === false,
@@ -192,8 +192,8 @@ export function GithubLead({
       ? {
           title: hub.expired ? "Reconnect GitHub" : "Import from GitHub",
           sub: hub.expired
-            ? "roll's access to your GitHub lapsed. Continue, and you're back here with your repositories."
-            : "Pick from your repositories. roll brings in their history, issues and pull requests, and pushes what lands back to GitHub.",
+            ? "roll's access to your GitHub lapsed."
+            : "With its history, issues and pull requests.",
           act: "Continue with GitHub",
           onClick: onConnect,
           disabled: !owner,
@@ -203,8 +203,8 @@ export function GithubLead({
         ? {
             title: requested ? "Waiting for approval" : "Install roll on GitHub",
             sub: requested
-              ? "The organisation's owners were asked to approve roll on GitHub. Its repositories show here once they do; or install it on your own account."
-              : `Connected as ${hub.login}. Choose the repositories roll can reach, and GitHub brings you back here.`,
+              ? "Its repositories show here once the organisation's owners approve roll. Or install it on your own account."
+              : `Connected as ${hub.login}. Choose which repositories roll can reach.`,
             act: "Install on GitHub",
             onClick: onInstall,
             disabled: false,
@@ -216,36 +216,28 @@ export function GithubLead({
   if (!lead) return null;
   const retry = hub.at === "failed";
   return (
-    <section aria-label="GitHub" className="rise m-1 mb-2 rounded-xl border border-line-2 bg-raised p-3 inset-shadow-highlight">
-      <div className="flex items-start gap-2.5">
-        <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-canvas">
-          <GitHubMark className="size-4" />
-        </span>
+    <section aria-label="GitHub" className="rise @container mx-1.5 mt-1 mb-2 rounded-xl border border-line-2 bg-raised p-3 inset-shadow-highlight">
+      <div className="flex items-center gap-3 @max-[24rem]:flex-wrap">
+        <GitHubMark className="size-5 shrink-0" />
         <div className="min-w-0 flex-1 leading-tight">
-          <p className="text-[12.5px] font-medium">{lead.title}</p>
-          <p className="mt-1 text-[11.5px] leading-relaxed text-subtle">{lead.sub}</p>
+          <p className="text-[13px] font-medium">{lead.title}</p>
+          <p className="mt-0.5 text-[12px] leading-snug text-pretty text-muted">{lead.sub}</p>
         </div>
+        <button
+          type="button"
+          onClick={lead.onClick}
+          disabled={lead.disabled || leaving}
+          className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-opacity duration-150 disabled:opacity-50 @max-[24rem]:w-full ${
+            retry ? "border border-line-2 bg-canvas text-fg hover:bg-fg/[0.06]" : "bg-fg text-bg hover:opacity-90"
+          }`}
+        >
+          {leaving ? <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> : retry ? <RotateCw className="size-3.5" strokeWidth={1.5} /> : null}
+          {leaving ? "Opening GitHub…" : lead.act}
+        </button>
       </div>
-      <button
-        type="button"
-        onClick={lead.onClick}
-        disabled={lead.disabled || leaving}
-        className={`mt-3 flex h-8 w-full items-center justify-center gap-2 rounded-lg text-[12.5px] font-medium transition-opacity duration-150 disabled:opacity-50 ${
-          retry ? "border border-line-2 bg-canvas text-fg hover:bg-fg/[0.06]" : "bg-fg text-bg hover:opacity-90"
-        }`}
-      >
-        {leaving ? (
-          <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-        ) : retry ? (
-          <RotateCw className="size-3.5" strokeWidth={1.5} />
-        ) : (
-          <GitHubMark className="size-3.5" />
-        )}
-        {leaving ? "Opening GitHub…" : lead.act}
-      </button>
-      {lead.note && <p className="mt-2 text-[11px] text-subtle">{lead.note}</p>}
+      {lead.note && <p className="mt-2 text-[12px] text-subtle">{lead.note}</p>}
       {problem && (
-        <p role="alert" className="mt-2 text-[11.5px] text-danger">
+        <p role="alert" className="mt-2 text-[12px] text-danger">
           {problem}
         </p>
       )}
@@ -266,7 +258,7 @@ export function GithubPick({ owner, pending, onDone }: { owner: string; pending:
     });
   };
   return (
-    <section aria-label="GitHub" className="rise m-1 mb-2 rounded-xl border border-line-2 bg-raised p-3 inset-shadow-highlight">
+    <section aria-label="GitHub" className="rise mx-1.5 mt-1 mb-2 rounded-xl border border-line-2 bg-raised p-3 inset-shadow-highlight">
       <p className="text-[12.5px] font-medium">Which GitHub account is {owner}'s?</p>
       <p className="mt-1 text-[11.5px] leading-relaxed text-subtle">Everyone in {owner} imports from the one you pick.</p>
       <div className="mt-2 flex flex-col gap-1">

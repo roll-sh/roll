@@ -131,7 +131,7 @@ describe("the MCP servers panel", () => {
     await userEvent.click(screen.getByRole("radio", { name: /A service in this project/ }));
     expect(fake.services).toHaveBeenCalledWith("prj_shop");
     // No URL and no person's own sign-in for it.
-    await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveValue("svc_tracker"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /^Service/ })).toHaveTextContent("tracker"));
     expect(screen.queryByLabelText(/^URL/)).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: /Each person's own sign-in/ })).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/^Name/), "tracker");
@@ -167,7 +167,8 @@ describe("the MCP servers panel", () => {
     render(<McpServers admin />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: /^Start from/ }), "github");
+    await userEvent.click(screen.getByRole("combobox", { name: /^Start from/ }));
+    await userEvent.click(await screen.findByRole("option", { name: "GitHub" }));
     expect(screen.getByLabelText(/^Name/)).toHaveValue("github");
     expect(screen.getByLabelText(/^URL/)).toHaveValue("https://api.githubcopilot.com/mcp/");
     expect(screen.getByRole("radio", { name: /Each person's own sign-in/ })).toBeChecked();

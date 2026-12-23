@@ -86,7 +86,7 @@ function Gallery() {
     <div className="mx-auto max-w-2xl">
       <h1 className="text-2xl font-semibold tracking-[-0.04em]">Deploy to roll</h1>
       <p className="mt-2 text-[13px] text-muted">Start from a template, each a project with what it needs, made for you.</p>
-      <TemplateList className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2" />
+      <TemplateList />
       <p className="mt-6 text-[12.5px] text-subtle">
         A deploy link can also name a repo in roll code, <code className="font-mono text-muted">/dashboard/deploy?repo=owner/name</code>, or any public Git repository, <code className="font-mono text-muted">/dashboard/deploy?git=https://github.com/owner/name</code>. Its roll.toml says what to make.
       </p>
@@ -94,15 +94,15 @@ function Gallery() {
   );
 }
 
-/** The templates as cards linking to their deploy page (`project`: into that project). */
-export function TemplateList({ project, className }: { project?: string; className?: string }) {
+/** The templates as cards linking to their deploy page. */
+function TemplateList() {
   return (
-    <div className={className}>
+    <div className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2">
       {TEMPLATES.map((t: Template) => (
         <Link
           key={t.id}
           to="/dashboard/deploy"
-          search={{ template: t.id, ...(project ? { project } : {}) }}
+          search={{ template: t.id }}
           className="rounded-[10px] border border-line-2 bg-sheet px-3 py-2.5 text-left shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
         >
           <div className="text-[12.5px] font-medium">{t.name}</div>
