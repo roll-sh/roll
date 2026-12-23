@@ -33,6 +33,7 @@ pub mod walk;
 use crate::error::{Result, internal};
 use bytes::Bytes;
 use cache::BlockCache;
+#[cfg(test)]
 use crossbeam_skiplist::SkipMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -670,7 +671,7 @@ thread_local! {
 }
 
 pub struct Memtable {
-    map: SkipMap<MemKey, Option<Bytes>>,
+    map: crossbeam_skiplist::map::HintedMap<MemKey, Option<Bytes>>,
     size: AtomicUsize,
     max_ts: AtomicU64,
     /// The relations it holds keys of (`hot::PrefixBits`): a read of another relation's
@@ -727,7 +728,7 @@ impl Memtable {
     /// A memtable taking `bytes` before it is frozen (its key filter's size).
     fn new(wal_seq: u64, bytes: usize) -> Self {
         Memtable {
-            map: SkipMap::new(),
+            map: Default::default(),
             size: AtomicUsize::new(0),
             max_ts: AtomicU64::new(0),
             prefixes: hot::PrefixBits::default(),
@@ -753,7 +754,10 @@ impl Memtable {
         // its key.)
         self.prefixes.add(user);
         self.keys.add(sst::hash64_2(user));
-        let e = self.map.insert(MemKey(key), value);
+        // Interleaved heaps and indexes often each grow in order. Even
+        // a collision here leaves the same full-key, same-map search.
+        let slot = user.first_chunk::<8>().map_or(0, |p| p[3] ^ p[7]);
+        let e = self.map.insert_hinted(slot as usize, MemKey(key), value);
         self.size.fetch_add(n, Ordering::Relaxed);
         self.max_ts.fetch_max(ts, Ordering::Relaxed);
         e
