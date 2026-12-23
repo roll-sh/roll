@@ -4,6 +4,7 @@ use super::{BoxNode, ExecCtx, Node, Row, collect, eval_all};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::func::{FnCtx, SrfIter, call2};
+use crate::sql::paths::analyzejoins::row_types;
 use crate::sql::plan::{JoinKind, Plan, SetOpKind, SortKey, SrfCall};
 use crate::types::Value;
 use std::cell::RefCell;
@@ -6070,18 +6071,6 @@ struct DistinctNode {
     nondet: Vec<Option<String>>,
 }
 
-/// A plan's column types as far as its nodes say (`col_types`, through a UNION ALL's first
-/// arm too), for comparing its rows.
-fn row_types(p: &Plan) -> Vec<crate::types::DataType> {
-    match p {
-        Plan::Append { inputs, .. } if !inputs.is_empty() => row_types(&inputs[0]),
-        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => {
-            row_types(input)
-        }
-        _ => crate::sql::paths::analyzejoins::col_types(p),
-    }
-}
-
 /// How a hashed DISTINCT keys its groups: by the row itself (`WholeRow`), the row normalised
 /// (bpchar, nondeterministic collations: `Normed`), DISTINCT ON's expressions (`OnKeys`).
 trait DistinctKey {
@@ -6383,12 +6372,7 @@ fn hashed_input<K: DistinctKey + 'static>(
 /// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
 /// them.
 fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
-    // (A set operation's columns are its first arm's.)
-    let mut typed = plan;
-    while let Plan::SetOp { left, .. } = typed {
-        typed = left;
-    }
-    let types = row_types(typed);
+    let types = row_types(plan);
     let keys: Vec<SortKey> = cols
         .iter()
         .map(|&c| {
@@ -7157,11 +7141,7 @@ impl SetOpNode {
     /// Its columns' types: its first arm's (its left input may be a set operation itself), as
     /// `sort_rows_by` types them.
     fn col_types(&self) -> Vec<crate::types::DataType> {
-        let mut typed: &Plan = &self.left;
-        while let Plan::SetOp { left, .. } = typed {
-            typed = left;
-        }
-        row_types(typed)
+        row_types(&self.left)
     }
 
     fn nondet(mut self, nondet: &[Option<String>]) -> Self {

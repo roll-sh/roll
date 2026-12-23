@@ -2697,14 +2697,13 @@ impl Binder<'_, '_> {
         crate::types::collation::for_type(&self.cat, &ty)
     }
 
-    /// Capture the fields' collations and, for PL/pgSQL, their declared
-    /// domains while this query level still knows what its columns mean.
+    /// Capture field collations and declared domains before this query level
+    /// loses their source columns. Record comparisons need the declared OIDs.
     fn with_field_types(&self, mut ty: DataType, args: &[Expr]) -> DataType {
         let DataType::Row(rt) = &mut ty else { return ty };
-        if !self.deparse
-            && self.levels.first().is_some_and(|l| l.var_conflict.is_some())
-            && !self.cat.no_field_domains()
-        {
+        if !self.deparse && !self.cat.no_field_domains() {
+            // Even all-base fields are known here. A CASE or UNION of
+            // differing descriptors loses that information in unify_types.
             Arc::make_mut(rt).domains = Some(args.iter().map(|arg| self.declared_domain(arg)).collect());
         }
         let colls: Vec<Option<Arc<str>>> = args

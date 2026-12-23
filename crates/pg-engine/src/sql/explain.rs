@@ -9825,7 +9825,7 @@ impl Builder<'_, '_> {
                 // generate_union_paths: hashed when the columns' types hash; else, or when
                 // cheaper, sorted: a Unique over the Append sorted, or over a Merge Append
                 // of the arms each in order.
-                let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
+                let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
                 let can_hash = all_hashable(self.ctx, &types);
                 let can_sort = types.iter().all(setop_sortable);
                 // (Each column under its collation: the first arm's.)
@@ -10011,7 +10011,7 @@ impl Builder<'_, '_> {
                 // generate_nonunion_paths: hashed (enable_hashagg, the table fitting in
                 // hash_mem), or both inputs sorted (create_setop_path).
                 let g = crate::sql::paths::Gucs::read(self.ctx);
-                let types = crate::sql::paths::analyzejoins::col_types(left);
+                let types = crate::sql::paths::analyzejoins::row_types(left);
                 let can_hash = all_hashable(self.ctx, &types);
                 let can_sort = types.iter().all(setop_sortable);
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
@@ -12006,7 +12006,7 @@ impl Builder<'_, '_> {
             .collect();
         let mut hs = ExNode::new("Sort");
         self.sort_costs(&mut hs, &agg);
-        let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
+        let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
         let can_hash = all_hashable(self.ctx, &types);
         agg.disabled = !g.hashagg;
         agg.children.push(app.clone().child("Outer"));

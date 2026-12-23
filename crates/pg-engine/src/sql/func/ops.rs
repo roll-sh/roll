@@ -70,15 +70,19 @@ pub(crate) fn check_record_columns(
         crate::types::collation::field_collation(&cat, rt, i).unwrap_or_else(|| "default".into())
     };
     let fields = coll.and_then(|k| k.fields.as_ref());
+    // A missing descriptor can stand for several different constructors.
+    // Only compare domains when both records' declarations are known.
+    let domains = l.domains.as_deref().zip(r.domains.as_deref());
     let n = l.fields.len().min(r.fields.len());
     for i in 0..n {
         let ((_, ft), (_, gt)) = (&l.fields[i], &r.fields[i]);
-        if ft.oid() != gt.oid() {
+        let (ld, rd) = domains.and_then(|(l, r)| Some((*l.get(i)?, *r.get(i)?))).unwrap_or_default();
+        if ld.unwrap_or_else(|| ft.oid()) != rd.unwrap_or_else(|| gt.oid()) {
             return Err(err!(
                 DATATYPE_MISMATCH,
                 "cannot compare dissimilar column types {} and {} at record column {}",
-                ft.without_typmod().display(),
-                gt.without_typmod().display(),
+                cat.format_type(&ft.without_typmod(), ld, &ctx.search_path),
+                cat.format_type(&gt.without_typmod(), rd, &ctx.search_path),
                 i + 1
             ));
         }

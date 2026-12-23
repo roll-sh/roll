@@ -33,8 +33,8 @@ use std::cmp::Ordering;
 
 /// Anonymous records have one SQL type but each ROW constructor has its own field
 /// types. A set operation may compare two of those descriptors only once it has
-/// reached that key of two actual rows. Never infer one descriptor for a CASE,
-/// an append or another source whose rows can come from different constructors.
+/// reached that key of two actual rows. Only infer a descriptor through a set
+/// operation if all its possible sources have the same field types.
 pub(super) struct RecordKeys {
     types: Vec<Vec<Option<Arc<RowType>>>>,
 }
@@ -88,7 +88,7 @@ impl RecordKeys {
 
 /// record_cmp uses type OIDs, ignoring field names and typmods.
 fn different(a: &RowType, b: &RowType) -> bool {
-    a.colls != b.colls || a.fields.len() != b.fields.len()
+    a.colls != b.colls || a.domains != b.domains || a.fields.len() != b.fields.len()
         || a.fields.iter().zip(&b.fields).any(|((_, l), (_, r))| {
             l.oid() != r.oid() || matches!((l, r), (DataType::Row(x), DataType::Row(y)) if different(x, y))
         })
@@ -114,19 +114,23 @@ fn fixed_record(plan: &Plan, col: usize) -> Option<Arc<RowType>> {
             Expr::Col(i, _) => fixed_record(input, *i),
             e => constructor(e),
         },
-        Plan::Values { rows, .. } => {
-            let first = constructor(rows.first()?.get(col)?)?;
-            for row in &rows[1..] {
-                if different(&first, constructor(row.get(col)?)?.as_ref()) {
-                    return None;
-                }
-            }
-            Some(first)
-        }
+        Plan::Values { rows, .. } => common_record(rows.iter().map(|row| constructor(row.get(col)?))),
+        Plan::Append { inputs, .. } => common_record(inputs.iter().map(|p| fixed_record(p, col))),
+        Plan::SetOp { left, right, .. } => common_record([left, right].into_iter().map(|p| fixed_record(p, col))),
         Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. }
         | Plan::Barrier { input, .. } | Plan::Distinct { input, .. } => fixed_record(input, col),
         _ => None,
     }
+}
+
+fn common_record(mut inputs: impl Iterator<Item = Option<Arc<RowType>>>) -> Option<Arc<RowType>> {
+    let first = inputs.next()??;
+    for input in inputs {
+        if different(&first, input?.as_ref()) {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 /// The order of the Sorts PostgreSQL's plan has below a Unique or a SetOp: the set

@@ -156,7 +156,7 @@ pub struct RowType {
     /// identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colls: Vec<Option<Arc<str>>>,
-    /// Declared field domains of an anonymous PL/pgSQL result, known
+    /// Declared field domains of an anonymous record, known
     /// while binding a ROW or its caller's column definition list. Like
     /// colls, these describe a particular row, not its type identity.
     #[serde(skip)]

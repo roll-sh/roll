@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Nested set operations and domains in anonymous rows (cand/a367-32, 2026-12-23)
+
+Follow the first arm for the SQL column types used to choose hashing or
+sorting. An Append or SetOp used to hide a record as Unknown and allow
+hashing. For the individual fields, use a nested arm's descriptor only
+when its constructors agree. Capture declared domains when binding ROW
+and compare their OIDs only with both declarations known. Treating a
+mixed CASE as base fields raised a false 42804.
+The reviewed a367-31b missed 11 errors in the initial 22 SELECTs.
+The expanded 24 SELECTs, one EXPLAIN and 66 extra SELECTs match 18.6,
+including late errors with 64 kB work_mem. Five extra plans still differ
+on Sorts over constant Results or a subquery's flattened Append.
+Mixed runtime descriptors remain open. No change to merge or spill code.
+
 ## Scalar sort cost of record comparisons (cand/a367-31b, 2026-12-23)
 
 The record check on each comparison cost 2.15% more user instructions
