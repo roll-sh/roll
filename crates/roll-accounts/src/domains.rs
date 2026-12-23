@@ -8,6 +8,8 @@
 //! - `open` lets anyone at a listed domain join at their first sign-in, by a link or code mailed
 //!   to them or by Google when its Workspace vouches for the domain. Off, only people an admin
 //!   added do.
+//! - `beta` lets anyone else ask to join (`beta.rs`): an admin lets each of them in, whatever their
+//!   domain, so the list no longer stops anyone. It only says whose people `open` lets straight in.
 //! - The operator's token is never held to it.
 
 use crate::{Accounts, Error, Result};
@@ -23,26 +25,34 @@ pub struct DomainPolicy {
     /// Anyone at a listed domain gets an account at their first sign-in.
     #[serde(default)]
     pub open: bool,
+    /// Anyone can ask to join, and an admin lets them in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beta: bool,
 }
 
 /// How many domains a policy lists at most.
 const MAX_DOMAINS: usize = 50;
 
 impl DomainPolicy {
-    /// Whether `email` (as roll keeps addresses: lower case) is at a listed domain.
+    /// Whether `email` (as roll keeps addresses: lower case) may have an account that works: any
+    /// address in the beta, else one at a listed domain.
     pub fn allows(&self, email: &str) -> bool {
+        self.beta || self.at_listed(email)
+    }
+
+    fn at_listed(&self, email: &str) -> bool {
         self.domains.is_empty() || email.rsplit_once('@').is_some_and(|(_, d)| self.domains.iter().any(|a| a == d))
     }
 
     /// Whether someone at `email` with no account and no invite may join now.
     pub(crate) fn joins(&self, email: &str) -> bool {
-        self.open && !self.domains.is_empty() && self.allows(email)
+        self.open && !self.domains.is_empty() && self.at_listed(email)
     }
 
-    /// The refusal someone signing in from outside the list gets: roll is invite-only, and that's
+    /// The refusal someone signing in from outside the list gets: that the address can't, and that's
     /// all a stranger is told (which domains are let in is the admins' to know).
     pub(crate) fn refusal(&self) -> Error {
-        Error::Forbidden("roll is invite-only for now, and that address isn't invited".into(), "domain_not_allowed")
+        Error::Forbidden("that address can't sign in to this roll: ask one of its admins".into(), "domain_not_allowed")
     }
 
     /// The same refusal for an admin adding someone, or a member moving their address: it names
@@ -120,7 +130,7 @@ mod tests {
 
     #[test]
     fn a_policy_lists_whole_domains() {
-        let p = DomainPolicy { domains: vec![" @Roll.SH ".into(), "roll.sh".into()], open: true }.checked().unwrap();
+        let p = DomainPolicy { domains: vec![" @Roll.SH ".into(), "roll.sh".into()], open: true, beta: false }.checked().unwrap();
         assert_eq!(p.domains, ["roll.sh"]);
         assert!(p.allows("ada@roll.sh") && p.joins("ada@roll.sh"));
         // A domain is the whole of what follows the `@`: no subdomain and no look-alike passes.
@@ -128,8 +138,8 @@ mod tests {
             assert!(!p.allows(other), "{other}");
         }
         assert!(DomainPolicy::default().allows("anyone@example.com") && !DomainPolicy::default().joins("anyone@example.com"));
-        for bad in [DomainPolicy { domains: vec![], open: true }, DomainPolicy { domains: vec!["gmail.com".into()], open: true }, DomainPolicy { domains: vec!["roll".into()], open: false }] {
-            assert!(bad.checked().is_err());
+        for (domains, open) in [(vec![], true), (vec!["gmail.com".to_string()], true), (vec!["roll".to_string()], false)] {
+            assert!(DomainPolicy { domains, open, beta: false }.checked().is_err());
         }
     }
 }

@@ -29,13 +29,11 @@ pub static COMMANDS: &[Command] = &[
     cmd!("lpos", -3, READONLY, 1, 1, 1, lpos, List),
     cmd!("lmove", 5, WRITE | DENYOOM, 1, 2, 1, lmove, List),
     cmd!("rpoplpush", 3, WRITE | DENYOOM, 1, 2, 1, rpoplpush, List),
-    cmd!("lmovem", -5, WRITE | DENYOOM, 1, 2, 1, lmovem, List),
     cmd!("lmpop", -4, WRITE, keys = lmpop_keys, lmpop, List),
     cmd!("blpop", -3, WRITE | BLOCKING, 1, -2, 1, blpop, List),
     cmd!("brpop", -3, WRITE | BLOCKING, 1, -2, 1, brpop, List),
     cmd!("brpoplpush", 4, WRITE | DENYOOM | BLOCKING, 1, 2, 1, brpoplpush, List),
     cmd!("blmove", 6, WRITE | DENYOOM | BLOCKING, 1, 2, 1, blmove, List),
-    cmd!("blmovem", -6, WRITE | DENYOOM | BLOCKING, 1, 2, 1, blmovem, List),
     cmd!("blmpop", -5, WRITE | BLOCKING, keys = blmpop_keys, blmpop, List),
 ];
 
@@ -467,117 +465,6 @@ pub fn rpoplpush(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     Ok(move_one(cx, &args[1], &args[2], false, true)?.map_or(Reply::Nil, bulk))
 }
 
-/// Parsed `[COUNT n | EXACTLY n] [OBO | BULK]` of [B]LMOVEM.
-struct MoveM {
-    exactly: bool,
-    count: usize,
-    obo: bool,
-}
-
-/// The trailer is either absent or exactly `COUNT|EXACTLY n OBO|BULK`.
-fn lmovem_opts(args: &[Bytes], at: usize) -> Result<MoveM, Error> {
-    if at == args.len() {
-        return Ok(MoveM { exactly: false, count: 1, obo: false });
-    }
-    if args.len() - at != 3 {
-        return Err(SYNTAX);
-    }
-    let exactly = if eq(&args[at], "count") {
-        false
-    } else if eq(&args[at], "exactly") {
-        true
-    } else {
-        return Err(SYNTAX);
-    };
-    let count = long_in(&args[at + 1], 1, i64::MAX, Some(COUNT_GT0))? as usize;
-    let obo = if eq(&args[at + 2], "obo") {
-        true
-    } else if eq(&args[at + 2], "bulk") {
-        false
-    } else {
-        return Err(SYNTAX);
-    };
-    Ok(MoveM { exactly, count, obo })
-}
-
-/// LMOVEM semantics: move a block of elements. `None` when nothing can be moved.
-fn move_many(cx: &mut Cx, src: &[u8], dst: &[u8], from_left: bool, to_left: bool, m: &MoveM) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    let fill = fill(cx);
-    let srclen = list_len(cx, src)?.unwrap_or(0);
-    let n = if m.exactly {
-        if srclen < m.count {
-            return Ok(None);
-        }
-        m.count
-    } else {
-        m.count.min(srclen)
-    };
-    if n == 0 {
-        return Ok(None);
-    }
-    cx.check_type(dst, Kind::List)?;
-    // Destination order: OBO pushes one by one (reversed at the head), BULK keeps source order.
-    let reverse = if m.obo { to_left } else { !from_left };
-    let push_all = |l: &mut crate::types::List, vals: &[Vec<u8>], quick: bool| {
-        l.grow(fill, popped_bytes(vals, quick), vals.len());
-        if to_left {
-            vals.iter().rev().for_each(|v| l.push_front(v));
-        } else {
-            vals.iter().for_each(|v| l.push_back(v));
-        }
-    };
-    if src == dst {
-        let mut e = cx.get_mut(src).expect("checked");
-        let l = e.list();
-        let quick = l.is_quicklist();
-        let mut vals = l.pop_n(from_left, n);
-        if reverse {
-            vals.reverse();
-        }
-        push_all(l, &vals, quick);
-        // Unlike LMOVE, an in-place LMOVEM rotation reports the pop first.
-        e.notify(notify::LIST, pop_event(from_left));
-        e.notify(notify::LIST, push_event(to_left));
-        e.changes(n);
-        return Ok(Some(vals));
-    }
-    let (mut vals, quick) = match cx.peek(src).map(|e| e.value()) {
-        Some(ValueRef::List(l)) => {
-            let vals: Vec<Vec<u8>> =
-                if from_left { l.iter().take(n).map(<[u8]>::to_vec).collect() } else { l.iter().rev().take(n).map(<[u8]>::to_vec).collect() };
-            (vals, l.is_quicklist())
-        }
-        _ => unreachable!("checked"),
-    };
-    if reverse {
-        vals.reverse();
-    }
-    {
-        let mut d = cx.get_or_create(dst, Kind::List)?;
-        push_all(d.list(), &vals, quick);
-        d.notify(notify::LIST, push_event(to_left));
-    }
-    let mut s = cx.get_mut(src).expect("checked");
-    let l = s.list();
-    let at = if from_left { 0 } else { l.len() - n };
-    l.remove_range(at, n);
-    l.shrink(fill);
-    s.notify(notify::LIST, pop_event(from_left));
-    s.changes(n);
-    Ok(Some(vals))
-}
-
-/// LMOVEM source destination LEFT | RIGHT LEFT | RIGHT [COUNT n | EXACTLY n OBO | BULK]
-pub fn lmovem(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let from = side(&args[3])?;
-    let to = side(&args[4])?;
-    let m = lmovem_opts(args, 5)?;
-    Ok(match move_many(cx, &args[1], &args[2], from, to, &m)? {
-        Some(vals) => Reply::Array(vals.into_iter().map(bulk).collect()),
-        None => Reply::NilArray,
-    })
-}
-
 // ---- multi-key pops ----
 
 fn mpop_keys(args: &[Bytes], numkeys_at: usize) -> Vec<usize> {
@@ -708,37 +595,6 @@ pub fn brpoplpush(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     bmove(cx, args, false, true, timeout, rewrite)
 }
 
-/// BLMOVEM source destination LEFT | RIGHT LEFT | RIGHT timeout [COUNT n | EXACTLY n OBO | BULK]
-///
-/// EXACTLY waits until the source holds `n` elements. Served moves propagate as
-/// `LMOVEM … EXACTLY moved OBO|BULK`.
-pub fn blmovem(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let from = side(&args[3])?;
-    let to = side(&args[4])?;
-    let timeout = timeout_secs(&args[5])?;
-    let m = lmovem_opts(args, 6)?;
-    let src = &args[1..2];
-    if still_waiting(cx, src) {
-        return Ok(block(cx, src, timeout, Reply::NilArray));
-    }
-    let needed = if m.exactly { m.count } else { 1 };
-    if list_len(cx, &args[1])?.unwrap_or(0) < needed {
-        return Ok(block(cx, src, timeout, Reply::NilArray));
-    }
-    let vals = move_many(cx, &args[1], &args[2], from, to, &m)?.expect("source has enough elements");
-    cx.propagate_as(vec![
-        b("LMOVEM"),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        args[4].clone(),
-        b("EXACTLY"),
-        Bytes::from(fmt_i64(vals.len() as i64)),
-        b(if m.obo { "OBO" } else { "BULK" }),
-    ]);
-    Ok(Reply::Array(vals.into_iter().map(bulk).collect()))
-}
-
 #[cfg(test)]
 mod tests {
     use crate::client::Client;
@@ -799,11 +655,11 @@ mod tests {
         run(&mut e, &mut c, "RPUSH s 1 2 3 4");
         e.take_effects();
         assert_eq!(run(&mut e, &mut c, "LMOVE s d RIGHT LEFT"), Reply::bulk("4"));
-        assert_eq!(run(&mut e, &mut c, "LMOVEM s d LEFT RIGHT COUNT 2 BULK"), bulks(&["1", "2"]));
-        assert_eq!(run(&mut e, &mut c, "LRANGE d 0 -1"), bulks(&["4", "1", "2"]));
-        assert_eq!(run(&mut e, &mut c, "LMPOP 2 x d RIGHT COUNT 9"), Reply::Array(vec![Reply::bulk("d"), bulks(&["2", "1", "4"])]));
+        assert_eq!(run(&mut e, &mut c, "LMOVE s d LEFT RIGHT"), Reply::bulk("1"));
+        assert_eq!(run(&mut e, &mut c, "LRANGE d 0 -1"), bulks(&["4", "1"]));
+        assert_eq!(run(&mut e, &mut c, "LMPOP 2 x d RIGHT COUNT 9"), Reply::Array(vec![Reply::bulk("d"), bulks(&["1", "4"])]));
         let fx: Vec<String> = e.take_effects().iter().map(|f| f.args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>().join(" ")).collect();
-        assert_eq!(fx, ["LMOVE s d RIGHT LEFT", "LMOVEM s d LEFT RIGHT COUNT 2 BULK", "RPOP d 3"]);
+        assert_eq!(fx, ["LMOVE s d RIGHT LEFT", "LMOVE s d LEFT RIGHT", "RPOP d 2"]);
     }
 
     #[test]

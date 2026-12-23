@@ -202,6 +202,24 @@ export interface DomainPolicy {
   domains: string[];
   /** Anyone at a listed domain gets an account at their first sign-in; off: only people an admin added. */
   open: boolean;
+  /** Anyone else can ask to join, and an admin lets them in, whatever their domain. Absent: off. */
+  beta?: boolean;
+}
+
+/** Someone who asked to join the beta (docs/accounts.md, "The beta"). */
+export interface BetaRequest {
+  id: string;
+  email: string;
+  /** What GitHub or Google calls them. */
+  name: string | null;
+  /** Their GitHub login, when they came by GitHub. */
+  login: string | null;
+  via: "email" | "github" | "google";
+  asked_at: number;
+  /** `approved`: let in, and hasn't signed in since. */
+  state: "waiting" | "approved" | "declined";
+  decided_by: string | null;
+  decided_at: number | null;
 }
 
 /** "@roll.sh" or "@roll.sh, @roll.dev": the allowed domains as people write addresses. */
@@ -226,7 +244,7 @@ export interface Tester {
 /** People and the invites still open for people who haven't signed in, as one list: those waiting
  * first (newest first), then accounts, oldest first. */
 export function testers(users: User[], invites: Invite[], policy: DomainPolicy | null, now = Date.now()): Tester[] {
-  const allowed = (email: string) => !policy || policy.domains.length === 0 || policy.domains.includes(email.slice(email.lastIndexOf("@") + 1));
+  const allowed = (email: string) => !policy || policy.beta || policy.domains.length === 0 || policy.domains.includes(email.slice(email.lastIndexOf("@") + 1));
   const has = new Set(users.map((u) => u.email));
   const waiting: Tester[] = invites
     .filter((i) => i.used_at == null && !has.has(i.email))
@@ -352,7 +370,7 @@ export interface SsoConnection {
 }
 
 export const accountsApi = {
-  info: () => call<{ providers: Providers }>("GET", ""),
+  info: () => call<{ providers: Providers; beta?: boolean }>("GET", ""),
   /** Sign in through the SSO connection for the email's domain (`no_sso` when none answers). */
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */
@@ -409,6 +427,9 @@ export const accountsApi = {
   setAccountPolicy: (p: AccountPolicy) => call<AccountPolicy>("PUT", "/policy", p),
   domainPolicy: () => call<DomainPolicy>("GET", "/domain-policy"),
   setDomainPolicy: (p: DomainPolicy) => call<DomainPolicy>("PUT", "/domain-policy", p),
+  betaRequests: () => call<BetaRequest[]>("GET", "/beta"),
+  decideBeta: (id: string, letIn: boolean) => call<BetaRequest>("POST", `/beta/${encodeURIComponent(id)}/${letIn ? "approve" : "decline"}`),
+  forgetBeta: (id: string) => call<void>("DELETE", `/beta/${encodeURIComponent(id)}`),
   networkPolicy: () => call<NetworkPolicy>("GET", "/network-policy"),
   setNetworkPolicy: (p: NetworkPolicy) => call<NetworkPolicy>("PUT", "/network-policy", p),
   requestReset: (reason: string) => call<{ id: string; state: string }>("POST", "/signin/reset-request", { reason }),

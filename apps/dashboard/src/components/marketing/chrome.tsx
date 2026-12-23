@@ -3,14 +3,16 @@ import { useLocation } from "@tanstack/react-router";
 import { ArrowUpRight, ChevronDown } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
+import { COMPANY_LINE } from "@/lib/company";
 import { api } from "@/lib/roll-api";
 import { GROUPS, PRODUCTS, productHref } from "@/lib/marketing";
 import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
-import { FOOTER, PINNED } from "./nav";
+import { FOOTER, LEGAL_LINKS, PINNED, revisitSection } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
+import { SourceLinks, useOwnStars } from "./source-links";
 
 export { InstallCommand };
 
@@ -27,7 +29,8 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
 
 /**
  * The marketing pages' header, the same on every one of them: Horizon, the Products and
- * Developers menus, the two products asked for by name, and the ways in.
+ * Developers menus, the two products asked for by name, roll's own code on roll and on GitHub
+ * with its stars, and the ways in.
  *
  * - At the top of a page it's clear, so the hero's backdrop runs under it; once the page has
  *   moved it takes a hairline and a blurred backdrop.
@@ -38,6 +41,7 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
  * - Below `lg` the menus are one sheet under the bar.
  */
 export function MarketingHeader() {
+  const stars = useOwnStars();
   const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const [open, setOpen] = useState<MenuId | null>(null);
@@ -205,6 +209,7 @@ export function MarketingHeader() {
           </nav>
 
           <div className="ml-auto flex items-center gap-2" onPointerEnter={leave}>
+            <SourceLinks stars={stars} className="max-sm:hidden" />
             <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
               Sign in
             </Link>
@@ -260,7 +265,7 @@ export function MarketingHeader() {
         onClick={close}
         className={`fixed inset-0 z-40 hidden bg-bg/60 transition-opacity duration-200 motion-reduce:transition-none lg:block ${open ? "opacity-100" : "pointer-events-none opacity-0"}`}
       />
-      <MobileSheet open={sheet} id="nav-sheet" onNavigate={() => setSheet(false)} />
+      <MobileSheet open={sheet} id="nav-sheet" stars={stars} onNavigate={() => setSheet(false)} />
     </>
   );
 }
@@ -303,7 +308,7 @@ function Deployed() {
 }
 
 /** The marketing pages' footer: Horizon and the install line, every product by family, and the rest of the site. */
-export function MarketingFooter() {
+export function MarketingFooter({ showInstall = true }: { showInstall?: boolean }) {
   const { state } = useMarkState();
   return (
     <footer className="border-t border-line">
@@ -315,7 +320,7 @@ export function MarketingFooter() {
           <p className="mt-4 max-w-sm text-[13.5px] leading-relaxed text-muted text-pretty">
             Serverless infrastructure for everything. One daemon, every primitive, nothing running when nothing's asked.
           </p>
-          <InstallCommand className="mt-6 max-w-[26rem]" />
+          {showInstall && <InstallCommand className="mt-6 max-w-[26rem]" />}
         </div>
         <div className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-6">
           {GROUPS.map((g) => (
@@ -339,7 +344,7 @@ export function MarketingFooter() {
                       <ArrowUpRight className="size-3 text-subtle" strokeWidth={1.5} />
                     </a>
                   ) : (
-                    <Link href={l.href} className={FOOT_LINK}>
+                    <Link href={l.href} onClick={revisitSection} className={FOOT_LINK}>
                       {l.title}
                     </Link>
                   )}
@@ -350,10 +355,23 @@ export function MarketingFooter() {
         </div>
       </div>
       <div className="border-t border-line">
-        <div className={`${WRAP} flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-6 text-[12.5px] text-subtle`}>
-          <span>© {new Date().getFullYear()} roll</span>
-          <Deployed />
-          <span className="font-mono text-[11px] tracking-wide">keep the code rolling</span>
+        <div className={`${WRAP} space-y-4 py-6 text-[12.5px] text-subtle`}>
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+            <nav aria-label="Legal" className="flex flex-wrap gap-x-5 gap-y-2">
+              {LEGAL_LINKS.map((l) => (
+                <Link key={l.href} href={l.href} className={FOOT_LINK}>
+                  {l.title}
+                </Link>
+              ))}
+            </nav>
+            <span className="font-mono text-[11px] tracking-wide">keep the code rolling</span>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+            <p className="leading-relaxed">
+              © {new Date().getFullYear()} {COMPANY_LINE}
+            </p>
+            <Deployed />
+          </div>
         </div>
       </div>
     </footer>

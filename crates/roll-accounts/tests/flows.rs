@@ -266,7 +266,7 @@ fn read_codes(outbox: &std::path::Path, to: &str) -> Vec<(String, String)> {
             d.filter_map(|e| e.ok())
                 .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
                 .map(|e| (e.file_name().to_string_lossy().into_owned(), serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).unwrap()))
-                .filter(|(_, m)| m["to"] == to && m["subject"].as_str().unwrap().contains("sign-in code"))
+                .filter(|(_, m)| m["to"] == to && ["sign-in code", "code to join"].iter().any(|s| m["subject"].as_str().unwrap().contains(s)))
                 .map(|(name, m)| (name, m["subject"].as_str().unwrap()[..6].to_string()))
                 .collect()
         })
@@ -363,7 +363,7 @@ async fn allowed_domains_decide_who_signs_in() {
     for email in ["ada@example.com", "nobody@example.com"] {
         let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/start", Some(json!({ "email": email }))).await;
         assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::FORBIDDEN, Some("domain_not_allowed")), "{}", a.json);
-        assert!(!a.json["error"].as_str().unwrap().contains("roll.sh"), "a stranger is told only that roll is invite-only: {}", a.json);
+        assert!(!a.json["error"].as_str().unwrap().contains("roll.sh"), "a stranger is told only that they can't: {}", a.json);
     }
     assert_eq!(location(&env.oauth(&mut Browser::default(), "github", json!({})).await), "https://roll.test/signin?error=domain_not_allowed");
     let a = add("eve@example.com", false).await;
@@ -389,6 +389,87 @@ async fn allowed_domains_decide_who_signs_in() {
     // The list taken away: the account it stopped works again.
     assert_eq!(policy(json!({ "domains": [] })).await.status, StatusCode::OK);
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::OK);
+}
+
+/// The beta: anyone can ask to join by signing in; an admin lets them in, and their next sign-in
+/// makes their account. Admins hear of new names once a day, not once each.
+#[tokio::test]
+async fn the_beta_takes_names_and_an_admin_lets_them_in() {
+    let env = Env::new().await;
+    // How many mails `to` has with `subject` in theirs, once there are at least `least`.
+    let mails = async |to: &str, subject: &str, least: usize| {
+        let count = || {
+            std::fs::read_dir(&env.outbox)
+                .unwrap()
+                .filter_map(|e| e.ok().filter(|e| !e.file_name().to_string_lossy().starts_with('.')))
+                .filter_map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).ok())
+                .filter(|m| m["to"] == to && m["subject"].as_str().unwrap().contains(subject))
+                .count()
+        };
+        for _ in 0..400 {
+            if count() >= least {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        count()
+    };
+    assert_eq!(env.operator(Method::POST, "/v1/accounts/invites", json!({ "email": "boss@roll.sh", "admin": true })).await.status, StatusCode::CREATED);
+    let mut boss = Browser::default();
+    assert_eq!(env.email_sign_in(&mut boss, "boss@roll.sh", None).await.status, StatusCode::OK);
+    let a = env.call(&mut boss, Method::PUT, "/v1/accounts/domain-policy", Some(json!({ "domains": ["roll.sh"], "beta": true }))).await;
+    assert_eq!(a.json, json!({ "domains": ["roll.sh"], "open": false, "beta": true }));
+    assert_eq!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json["beta"], true);
+
+    // Someone new, by email and by GitHub: on the list, with no session, and mailed so once.
+    for _ in 0..2 {
+        let a = env.email_sign_in(&mut Browser::default(), "eve@example.org", None).await;
+        assert_eq!((a.status, a.json["code"].as_str()), (StatusCode::FORBIDDEN, Some("beta_requested")), "{}", a.json);
+        assert!(a.headers.get(header::SET_COOKIE).is_none());
+    }
+    let mut ada = Browser::default();
+    assert_eq!(location(&env.oauth(&mut ada, "github", json!({})).await), "https://roll.test/signin?error=beta_requested");
+    assert_eq!(mails("eve@example.org", "on the list", 1).await, 1);
+    assert_eq!(mails("boss@roll.sh", "waiting to join", 1).await, 1, "one mail for the day, not one each");
+
+    // The list is the admins' alone.
+    assert_eq!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts/beta", None).await.status, StatusCode::UNAUTHORIZED);
+    let list = env.call(&mut boss, Method::GET, "/v1/accounts/beta", None).await.json;
+    let find = |email: &str| list.as_array().unwrap().iter().find(|r| r["email"] == email).cloned().unwrap();
+    let (eve, gh) = (find("eve@example.org"), find("ada@example.com"));
+    assert_eq!((&eve["state"], &eve["via"], &gh["via"], &gh["login"], &gh["name"]), (&json!("waiting"), &json!("email"), &json!("github"), &json!("Ada-L"), &json!("Ada Lovelace")));
+
+    // Let in: mailed, and the next sign-in makes the account, never an admin's, and leaves the list.
+    let decide = async |boss: &mut Browser, r: &Value, how: &str| env.call(boss, Method::POST, &format!("/v1/accounts/beta/{}/{how}", r["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(decide(&mut boss, &gh, "approve").await.json["state"], "approved");
+    assert_eq!(mails("ada@example.com", "You're in", 1).await, 1);
+    assert_eq!(location(&env.oauth(&mut ada, "github", json!({})).await), "https://roll.test/dashboard");
+    let me = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json;
+    assert_eq!((&me["email"], &me["handle"], &me["admin"]), (&json!("ada@example.com"), &json!("ada-l"), &json!(false)));
+    assert_eq!(decide(&mut ada, &eve, "approve").await.status, StatusCode::FORBIDDEN, "a tester lets nobody in");
+
+    // Declined: they read what they read before, and get no mail about it. Let in after all, they join.
+    assert_eq!(decide(&mut boss, &eve, "decline").await.json["state"], "declined");
+    assert_eq!(env.email_sign_in(&mut Browser::default(), "eve@example.org", None).await.json["code"], "beta_requested");
+    let list = env.call(&mut boss, Method::GET, "/v1/accounts/beta", None).await.json;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["state"]), (1, &json!("declined")), "{list}");
+    assert_eq!(decide(&mut boss, &eve, "approve").await.status, StatusCode::OK);
+    assert_eq!(env.email_sign_in(&mut Browser::default(), "eve@example.org", None).await.json["user"]["email"], "eve@example.org");
+
+    // One network's made-up addresses: only so many mails an hour.
+    let mut far = Browser { ip: Some("203.0.113.9".into()), ..Browser::default() };
+    for n in 0..25 {
+        assert_eq!(env.call(&mut far, Method::POST, "/v1/accounts/email/start", Some(json!({ "email": format!("made-up-{n}@example.net") }))).await.status, StatusCode::ACCEPTED);
+    }
+    let made_up = || (0..25).filter(|n| count_codes(&env.outbox, &format!("made-up-{n}@example.net")) > 0).count();
+    for _ in 0..400 {
+        if made_up() >= 20 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(made_up(), 20);
 }
 
 #[tokio::test]

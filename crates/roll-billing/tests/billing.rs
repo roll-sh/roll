@@ -412,10 +412,11 @@ async fn prices_to_the_nanodollar() {
     w.b.tick().await.unwrap();
     let st = w.statement("org_acme", "2026-12");
     assert_eq!(line(&st, "m_run", "running")["amount_usd"], "4.818000000");
+    // Asleep is its disk alone, and free's 16 GB covers it.
+    let asleep = line(&st, "m_sleep", "disk only");
     assert_eq!(
-        line(&st, "m_sleep", "disk only")["amount_usd"],
-        "0.584000000",
-        "asleep pays its disk"
+        (&asleep["amount_usd"], &asleep["free_usd"]),
+        (&json!("0.000000000"), &json!("0.584000000"))
     );
     assert_eq!(
         line(&st, "m_res", "reserved")["amount_usd"],
@@ -427,7 +428,7 @@ async fn prices_to_the_nanodollar() {
     assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001833");
     // 360 hours at $0.0066.
     assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.376000000");
-    assert_eq!(st["usage_usd"], "199.300801833", "{st}");
+    assert_eq!(st["usage_usd"], "198.716801833", "{st}");
     // An interval over a month's end is split: each part its own month's.
     w.feed(vec![iv(
         7,
@@ -487,6 +488,57 @@ async fn prices_to_the_nanodollar() {
     w.b.tick().await.unwrap();
     assert!(!w.b.list().unwrap().to_string().contains("\"roll\""));
     assert!(!w.machines.lock().unwrap().quotas.contains_key("roll"));
+}
+
+/// Sleeping disk is free up to the plan's, added up over the month; past it, every sleeping
+/// machine pays the same share, and a settled month keeps the plan it ended on.
+#[tokio::test]
+async fn sleeping_disk_is_free_up_to_the_plans() {
+    let w = world().await;
+    let (dec, days31) = (at("2026-12", 0), 31 * 24 * HOUR);
+    let asleep = |cursor, account: &str, machine: &str, disk, state: &str, ms| {
+        iv(cursor, account, machine, "shared", 2, 4, disk, state, false, 1, dec, ms)
+    };
+    w.feed(vec![
+        // Free: both of its machines asleep all month.
+        asleep(1, "usr_ada", "m_a", 8, "asleep", days31),
+        asleep(2, "usr_ada", "m_b", 8, "stopped", days31),
+        // Pro (40 GB): 160 GB for a quarter of the month is free, 80 GB all month half of it.
+        asleep(3, "org_burst", "m_big", 160, "asleep", days31 / 4),
+        asleep(4, "org_acme", "m_c", 60, "asleep", days31),
+        asleep(5, "org_acme", "m_d", 20, "stopped", days31),
+    ]);
+    for org in ["org_burst", "org_acme"] {
+        w.set_plan(org, "pro").await;
+    }
+    w.b.tick().await.unwrap();
+    for account in ["usr_ada", "org_burst"] {
+        let st = w.statement(account, "2026-12");
+        assert_eq!(st["usage_usd"], "0.000000000", "{st}");
+        w.b.check_spend(account).unwrap();
+    }
+    // 744 hours at $0.0001 a GB.
+    let st = w.statement("org_acme", "2026-12");
+    let amounts = |st: &Value| {
+        ["m_c", "m_d"].map(|m| line(st, m, "disk only")["amount_usd"].as_str().unwrap().to_string())
+    };
+    assert_eq!(amounts(&st), ["2.232000000", "0.744000000"]);
+    assert_eq!(
+        (&st["asleep_free_gb"], &st["asleep_free_usd"], &st["usage_usd"]),
+        (&json!(40), &json!("2.976000000"), &json!("2.976000000"))
+    );
+    // Settled on pro: a bigger plan later changes nothing in it.
+    w.b.set_now(Some(at("2027-01", 2 * HOUR)));
+    w.b.tick().await.unwrap();
+    w.set_plan("org_acme", "team").await;
+    let settled = w.statement("org_acme", "2026-12");
+    assert_eq!((&settled["state"], &settled["asleep_free_gb"]), (&json!("settled"), &json!(40)));
+    assert_eq!(settled["usage_usd"], st["usage_usd"]);
+    // Its days are charged as the month was: December's 29 in the last 30, half of each free.
+    let days = |account| w.b.days(account).unwrap()["usd"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let charged = [vec!["0.096000000"; 29], vec!["0.000000000"]].concat();
+    assert_eq!(days("org_acme"), charged);
+    assert_eq!(days("usr_ada"), ["0.000000000"; 30]);
 }
 
 #[tokio::test]

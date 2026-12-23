@@ -736,6 +736,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - several nodes (forwarding, takeover, handoff, fencing, events across a takeover): `crates/s3-server/tests/cluster.rs`
     - `/v1/storage`: `crates/s3-control/tests/`
   - Set `ROLL_E2E_S3_BUCKET` (plus `ROLL_E2E_S3_ENDPOINT` and AWS credentials) to run the store and server tests against S3.
+- **Redis (Valkey compatible):**
+  - The reference is Valkey (`valkey/valkey:9.2.2-alpine`), byte for byte; `crates/redis-engine/README.md`
+    is the guide and lists what differs. Valkey's source (BSD-3-Clause) may be read and ported. Never
+    read or port the source of Redis 7.4 or later, or of its modules, and don't use them as a reference.
+  - After touching anything Redis-related, run `pnpm test:redis`. New replies go in the compat scripts
+    (`crates/redis-server/tests/compat/*.txt`), which run against Valkey in Docker.
 - **NoSQL (ScyllaDB / Cassandra compatible):**
   - The design is in `docs/nosql/`. Start with `contracts.md`.
   - The target is 1:1 client-visible behaviour with `scylladb/scylla:2026.3.3` and `cassandra:5.0.9`. Each database has a dialect (`scylla` or `cassandra`); where the two products differ, gate on `Dialect`, never on a guess.

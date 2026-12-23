@@ -73,6 +73,9 @@ pub struct Usage {
     pub unit: String,
     /// At list price, rounded once; never negative.
     pub amount_nanos: Nanos,
+    /// GB of disk times the milliseconds a machine kept it asleep or stopped: what a plan's free
+    /// sleeping disk covers. 0 for everything else.
+    pub asleep_gb_ms: i64,
     pub at_ms: i64,
     /// A minimum this item counts toward (a VM's 10 minutes per start).
     pub floor: Option<Floor>,
@@ -91,7 +94,7 @@ impl Usage {
                 self.key
             )));
         }
-        if self.amount_nanos < 0 || !self.quantity.is_finite() {
+        if self.amount_nanos < 0 || self.asleep_gb_ms < 0 || !self.quantity.is_finite() {
             return Err(Error::BadRequest(format!(
                 "usage {:?} has a negative amount",
                 self.key
@@ -213,6 +216,11 @@ pub fn next_period(p: &str) -> String {
     }
 }
 
+/// How long a period is, in milliseconds.
+pub fn period_ms(p: &str) -> i64 {
+    period_start_ms(&next_period(p)).zip(period_start_ms(p)).map_or(0, |(end, start)| end - start)
+}
+
 fn previous_period(p: &str) -> String {
     match parse_period(p) {
         Some((y, 1)) => format!("{:04}-12", y - 1),
@@ -293,6 +301,8 @@ pub struct Terms {
     pub plan: Plan,
     pub price: Nanos,
     pub included: Nanos,
+    /// Sleeping disk that's free, in GB kept all month.
+    pub asleep_free_gb: u32,
     /// Overage allowed past the included usage; `None` is no cap.
     pub cap: Option<Nanos>,
     /// roll's own account, and why: never charged, never capped, no plan limits.
@@ -317,6 +327,8 @@ impl Billing {
     ) -> Result<Arc<Billing>> {
         db.ensure_schema(store::SCHEMA)?;
         db.add_column("billing_accounts", "internal", "INTEGER")?;
+        db.add_column("billing_usage", "asleep_gb_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("billing_settled", "asleep_free_gb", "INTEGER NOT NULL DEFAULT 0")?;
         let machines = cfg.machines.clone();
         let prices = cfg.prices;
         let b = Arc::new(Billing {
@@ -404,6 +416,7 @@ impl Billing {
                 plan: self.cfg.plans.internal().clone(),
                 price: 0,
                 included: 0,
+                asleep_free_gb: 0,
                 cap: None,
                 internal: Some(why),
             };
@@ -422,6 +435,7 @@ impl Billing {
             CapDefault::None => a.cap_nanos,
         };
         Terms {
+            asleep_free_gb: plan.asleep_free_gb,
             plan,
             price,
             included,
@@ -469,7 +483,7 @@ impl Billing {
         t: &Terms,
         period: &str,
     ) -> Result<Standing> {
-        let usage = store::usage_total(c, &a.id, period)?;
+        let usage = store::usage_total(c, &a.id, period, t.asleep_free_gb)?;
         if t.internal.is_some() {
             return Ok(Standing {
                 usage,
@@ -724,8 +738,8 @@ impl Billing {
                     (_, None) => "manual",
                 };
                 c.execute(
-                    "INSERT INTO billing_settled (account, period, plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, period) DO NOTHING",
-                    code_sql::params![account, period, t.plan.id, t.price, t.included, t.cap, s.overage, cents, state, now],
+                    "INSERT INTO billing_settled (account, period, plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, at, asleep_free_gb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, period) DO NOTHING",
+                    code_sql::params![account, period, t.plan.id, t.price, t.included, t.cap, s.overage, cents, state, now, t.asleep_free_gb],
                 )?;
                 Ok::<_, Error>(())
             })?;
@@ -761,7 +775,8 @@ impl Billing {
     /// A period's statement (`period`: `YYYY-MM`), exact to the nano-dollar.
     pub fn days(&self, account: &str) -> Result<Value> {
         let first = self.now().div_euclid(DAY_MS) - (DAYS - 1);
-        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize))?;
+        let t = self.terms(&self.account_or_free(account)?);
+        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize, t.asleep_free_gb))?;
         Ok(json!({ "account": account, "start": first, "usd": days.into_iter().map(usd).collect::<Vec<_>>() }))
     }
 
@@ -773,11 +788,14 @@ impl Billing {
         }
         let a = self.account_or_free(account)?;
         let t = self.terms(&a);
-        let (lines, settled, live) = self.db.read(|c| {
+        let (lines, settled, live, asleep_free_gb) = self.db.read(|c| {
+            let settled = store::settled(c, account, period)?;
+            let free = settled.as_ref().map_or(t.asleep_free_gb, |s| s.asleep_free_gb);
             Ok::<_, Error>((
-                store::lines(c, account, period)?,
-                store::settled(c, account, period)?,
+                store::lines(c, account, period, free)?,
+                settled,
                 self.standing_in(c, &a, &t, period)?,
+                free,
             ))
         })?;
         let (plan, price, included, cap) = match &settled {
@@ -785,6 +803,7 @@ impl Billing {
             None => (t.plan.id.clone(), t.price, t.included, t.cap),
         };
         let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
+        let asleep_free: Nanos = lines.iter().map(|l| l.free_nanos).sum();
         let applied = settled
             .as_ref()
             .map_or(live.included_applied, |_| usage.min(included));
@@ -801,8 +820,10 @@ impl Billing {
             "state": settled.as_ref().map_or("open", |_| "settled"),
             "lines": lines.iter().map(|l| json!({
                 "product": l.product, "resource": l.resource, "description": l.description,
-                "quantity": l.quantity, "unit": l.unit, "amount_usd": usd(l.amount_nanos),
+                "quantity": l.quantity, "unit": l.unit, "amount_usd": usd(l.amount_nanos), "free_usd": usd(l.free_nanos),
             })).collect::<Vec<_>>(),
+            "asleep_free_gb": asleep_free_gb,
+            "asleep_free_usd": usd(asleep_free),
             "usage_usd": usd(usage),
             "price_usd": usd(price),
             "included_usd": usd(included),
@@ -831,6 +852,7 @@ impl Billing {
             "plan_name": t.plan.name,
             "price_usd": usd(t.price),
             "included_usd": usd(t.included),
+            "asleep_free_gb": t.asleep_free_gb,
             "period": period,
             "usage_usd": usd(s.usage),
             "included_applied_usd": usd(s.included_applied),

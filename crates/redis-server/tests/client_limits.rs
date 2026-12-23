@@ -182,11 +182,11 @@ async fn idle_reply_buffers_shrink_and_grow_back() {
         line.split(' ').find_map(|t| t.strip_prefix(f).and_then(|v| v.strip_prefix('='))).unwrap().to_string()
     };
     let list = text(c.cmd(["CLIENT", "LIST"]).await.unwrap());
-    assert_eq!((field(&list, "rbs"), field(&list, "tot-mem")), ("16384".into(), "17664".into()));
+    assert_eq!((field(&list, "rbs"), field(&list, "tot-mem")), ("16384".into(), "17024".into()));
     // Unused, the 16KB buffer shrinks to 1KB within a couple of cron passes (Redis' exact sizes).
     tokio::time::sleep(Duration::from_millis(400)).await;
     let list = text(c.cmd(["CLIENT", "LIST"]).await.unwrap());
-    assert_eq!((field(&list, "rbs"), field(&list, "tot-mem")), ("1024".into(), "2304".into()));
+    assert_eq!((field(&list, "rbs"), field(&list, "tot-mem")), ("1024".into(), "1664".into()));
     // The peak is reset by the first cron pass: 0, or SETNAME's +OK when that pass came first.
     assert!(["0", "5"].contains(&field(&list, "rbp").as_str()), "{list}");
     assert!(stat(&mut c, "reply_buffer_shrinks").await >= 1);
@@ -198,29 +198,10 @@ async fn idle_reply_buffers_shrink_and_grow_back() {
     assert!(stat(&mut c, "reply_buffer_expands").await >= 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn himport_fieldsets_count_in_client_memory() {
-    let (_addr, mut c) = start().await;
-    let tot = |r: Reply| -> u64 {
-        let s = text(r);
-        s.split(' ').find_map(|t| t.strip_prefix("tot-mem=")).unwrap().trim().parse().unwrap()
-    };
-    let base = tot(c.cmd(["CLIENT", "INFO"]).await.unwrap());
-    c.cmd(["HIMPORT", "PREPARE", "fs", "b", "a", "ccc", "dd"]).await.unwrap();
-    let one = tot(c.cmd(["CLIENT", "INFO"]).await.unwrap());
-    c.cmd(["HIMPORT", "PREPARE", "fs2", "x"]).await.unwrap();
-    let two = tot(c.cmd(["CLIENT", "INFO"]).await.unwrap());
-    c.cmd(["HIMPORT", "PREPARE", "fs2", "xyz"]).await.unwrap();
-    let replaced = tot(c.cmd(["CLIENT", "INFO"]).await.unwrap());
-    c.cmd(["HIMPORT", "DISCARDALL"]).await.unwrap();
-    let none = tot(c.cmd(["CLIENT", "INFO"]).await.unwrap());
-    // Redis 8.10's figures: the fieldset container and dict, each fieldset and its template.
-    assert_eq!((one - base, two - one, replaced, none), (272, 160, two, base));
-}
-
-/// A command still being read: Redis parses its header lines and complete arguments out of the
+/// A command still being read: Valkey parses its header lines and complete arguments out of the
 /// query buffer (`qbuf` is what is left, no buffer at all when nothing is), the arguments into
-/// argv (`argv-mem`, counted in `tot-mem`). Figures from Redis 8.10.
+/// argv (`argv-mem`, counted in `tot-mem`). Figures from Valkey 9.2, but for argv's own pointers
+/// (8 bytes an argument in its `tot-mem`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_commands_keep_parsed_arguments_in_argv() {
     let (addr, mut c) = start().await;
@@ -265,14 +246,14 @@ async fn partial_commands_keep_parsed_arguments_in_argv() {
         };
         assert_eq!(got, want, "{:?}", String::from_utf8_lossy(&req[..req.len().min(40)]));
         // The client struct and the static reply buffer (16KB, or 1KB once shrunk).
-        assert!(base == 2304 || base == 17664, "tot-mem {tot}, base {base}");
+        assert!(base == 1664 || base == 17024, "tot-mem {tot}, base {base}");
     }
 }
 
 /// A client whose read ended mid-command keeps that query buffer, even emptied, until the cron
 /// finds it idle for over 2 seconds: then it is freed, or shrunk to what's left. The query
 /// buffer limit only sees unparsed input, so a long command of small arguments stays within
-/// it (they are in argv). Figures from Redis 8.10.
+/// it (they are in argv). Figures from Valkey 9.2, as above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_buffers_are_kept_until_idle_and_limit_only_unparsed_input() {
     let (addr, mut c) = start().await;
@@ -292,8 +273,8 @@ async fn query_buffers_are_kept_until_idle_and_limit_only_unparsed_input() {
         }
     };
     for (tail, after, idle) in [
-        (&b""[..], [0, 20474, 0, 22784], [0, 0, 0, 2304]),
-        (&b"*2\r\n$4\r\nECHO\r\n$3\r\nab"[..], [2, 20472, 4, 22788], [2, 2, 4, 2316]),
+        (&b""[..], [0, 20474, 0, 22144], [0, 0, 0, 1664]),
+        (&b"*2\r\n$4\r\nECHO\r\n$3\r\nab"[..], [2, 20472, 4, 22148], [2, 2, 4, 1676]),
     ] {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(b"CLIENT SETNAME probe\r\n").await.unwrap();

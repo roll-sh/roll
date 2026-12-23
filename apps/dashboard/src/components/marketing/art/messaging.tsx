@@ -19,7 +19,7 @@ export function StreamsArt() {
               d={`M47,${y + 11} H340`}
               strokeWidth={10}
               strokeDasharray="8 5"
-              className={i === 1 ? "stroke-subtle" : "stroke-subtle/55"}
+              className={i === 1 ? "stroke-subtle" : "art-partition stroke-subtle/55"}
               {...flow(1.5 + i * 0.5, 13, { reverse: true, scaled: true })}
             />
           </g>
@@ -128,9 +128,9 @@ export function TasksArt() {
             cy={132}
             r={10}
             strokeDasharray={i === 3 ? "3 3" : undefined}
-            className={i < 2 ? "stroke-fg" : i === 2 ? "stroke-accent" : "stroke-line-2"}
+            className={i < 2 ? "art-success stroke-fg" : i === 2 ? "stroke-accent" : "stroke-line-2"}
           />
-          {i < 2 && <Check cx={s.x} cy={132} />}
+          {i < 2 && <Check cx={s.x} cy={132} className="art-success stroke-fg" />}
           {i === 2 && <circle cx={s.x} cy={132} r={3} className="fill-accent" {...pulse(1.8)} />}
           <T x={s.x} y={160} tone={i < 2 ? "muted" : i === 2 ? "fg" : "faint"} anchor="middle">
             {s.name}

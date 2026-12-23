@@ -37,12 +37,10 @@ impl Series {
     }
 }
 
-/// `server.latency_events`: the series, and the dict holding them (its order is LATENCY
-/// LATEST's and DOCTOR's).
+/// `server.latency_events`: the series, in the order the events first happened.
 #[derive(Clone, Debug, Default)]
 pub struct Monitor {
     events: Vec<(String, Box<Series>)>,
-    dict: crate::sdict::ServerDict,
 }
 
 /// What `createLatencyReport` reads from the rest of the server.
@@ -69,15 +67,8 @@ pub fn anon_huge_pages_bytes() -> u64 {
 }
 
 impl Monitor {
-    /// `dictFetchValue` (a rehash step).
-    fn get(&mut self, event: &str) -> Option<&Series> {
-        self.dict.find(event.as_bytes())?;
+    fn get(&self, event: &str) -> Option<&Series> {
         self.events.iter().find(|(e, _)| e == event).map(|(_, s)| &**s)
-    }
-
-    /// The events in the dict's iteration order.
-    fn ordered(&self) -> impl Iterator<Item = &(String, Box<Series>)> {
-        self.dict.iter().filter_map(|k| self.events.iter().find(|(e, _)| e.as_bytes() == k))
     }
 
     /// `latencyAddSampleIfNeeded`: record `ms` for `event` when the monitor is on and the
@@ -92,11 +83,9 @@ impl Monitor {
     pub fn add(&mut self, event: &str, ms: u64, now_secs: i64) {
         let latency = ms.min(u32::MAX as u64) as u32;
         let now = now_secs as i32;
-        let found = self.dict.find(event.as_bytes()).is_some();
-        let ts = match self.events.iter().position(|(e, _)| e == event).filter(|_| found) {
+        let ts = match self.events.iter().position(|(e, _)| e == event) {
             Some(i) => &mut self.events[i].1,
             None => {
-                self.dict.add(event.as_bytes());
                 self.events.push((event.to_string(), Box::default()));
                 &mut self.events.last_mut().unwrap().1
             }
@@ -119,13 +108,14 @@ impl Monitor {
     /// `latencyResetEvent`: drop one event (case-insensitively) or all; how many were dropped.
     pub fn reset(&mut self, event: Option<&[u8]>) -> usize {
         let pick = |name: &[u8]| event.is_none_or(|e| name.eq_ignore_ascii_case(e));
+        let before = self.events.len();
         self.events.retain(|(name, _)| !pick(name.as_bytes()));
-        self.dict.delete_while_iterating(pick)
+        before - self.events.len()
     }
 
     /// LATENCY LATEST: `(event, last time, last latency, all-time max)` per event.
     pub fn latest(&self) -> Vec<(&str, i64, u64, u64)> {
-        self.ordered()
+        self.events.iter()
             .map(|(e, ts)| {
                 let last = ts.samples[(ts.idx + TS_LEN - 1) % TS_LEN];
                 (e.as_str(), last.time as i64, last.latency as u64, ts.max as u64)
@@ -196,7 +186,7 @@ impl Monitor {
     /// (fork, AOF fsync and rename, …) keep their advice for completeness.
     pub fn doctor(&self, cx: &ReportCtx) -> String {
         if self.events.is_empty() && cx.threshold_ms == 0 {
-            return "I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n".to_string();
+            return "I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Valkey instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it.\n".to_string();
         }
         #[derive(Default)]
         struct Advice {
@@ -218,9 +208,9 @@ impl Monitor {
         let mut a = Advice::default();
         let mut advices = 0;
         let mut report = String::new();
-        for (num, (event, ts)) in self.ordered().enumerate() {
+        for (num, (event, ts)) in self.events.iter().enumerate() {
             if num == 0 {
-                report.push_str("Dave, I have observed latency spikes in this Redis instance. You don't mind talking about it, do you Dave?\n\n");
+                report.push_str("Latency spikes are observed in this Valkey instance.\n\n");
             }
             let (n, avg, mad, period) = Self::analyze(ts, cx.now);
             report.push_str(&format!(
@@ -309,37 +299,37 @@ impl Monitor {
             advices += 1;
         }
         if eventnum == 0 && advices == 0 {
-            report.push_str("Dave, no latency spike was observed during the lifetime of this Redis instance, not in the slightest bit. I honestly think you ought to sit down calmly, take a stress pill, and think things over.\n");
+            report.push_str("No latency spike was observed during the lifetime of this Valkey instance, not in the slightest bit.\n");
             return report;
         }
         if advices == 0 {
-            report.push_str("\nWhile there are latency events logged, I'm not able to suggest any easy fix. Please use the Redis community to get some help, providing this report in your help request.\n");
+            report.push_str("\nThere are latency events logged that are not easy to fix. Please get some help from Valkey community, providing this report in your help request.\n");
             return report;
         }
-        report.push_str("\nI have a few advices for you:\n\n");
+        report.push_str("\nHere is some advice for you:\n\n");
         if a.slowlog_enabled {
-            report.push_str(&format!("- There are latency issues with potentially slow commands you are using. Try to enable the Slow Log Redis feature using the command 'CONFIG SET slowlog-log-slower-than {}'. If the Slow log is disabled Redis is not able to log slow commands execution for you.\n", cx.threshold_ms * 1000));
+            report.push_str(&format!("- There are latency issues with potentially slow commands you are using. Try to enable the Slow Log Valkey feature using the command 'CONFIG SET slowlog-log-slower-than {}'. If the Slow log is disabled Valkey is not able to log slow commands execution for you.\n", cx.threshold_ms * 1000));
         }
         if a.slowlog_tuning {
             report.push_str(&format!("- Your current Slow Log configuration only logs events that are slower than your configured latency monitor threshold. Please use 'CONFIG SET slowlog-log-slower-than {}'.\n", cx.threshold_ms * 1000));
         }
         if a.slowlog_inspect {
-            report.push_str("- Check your Slow Log to understand what are the commands you are running which are too slow to execute. Please check https://redis.io/commands/slowlog for more information.\n");
+            report.push_str("- Check your Slow Log to understand what are the commands you are running which are too slow to execute. Please check https://valkey.io/commands/slowlog for more information.\n");
         }
         if a.scheduler {
-            report.push_str("- The system is slow to execute Redis code paths not containing system calls. This usually means the system does not provide Redis CPU time to run for long periods. You should try to:\n  1) Lower the system load.\n  2) Use a computer / VM just for Redis if you are running other software in the same system.\n  3) Check if you have a \"noisy neighbour\" problem.\n  4) Check with 'redis-cli --intrinsic-latency 100' what is the intrinsic latency in your system.\n  5) Check if the problem is allocator-related by recompiling Redis with MALLOC=libc, if you are using Jemalloc. However this may create fragmentation problems.\n");
+            report.push_str("- The system is slow to execute Valkey code paths not containing system calls. This usually means the system does not provide Valkey CPU time to run for long periods. You should try to:\n  1) Lower the system load.\n  2) Use a computer / VM just for Valkey if you are running other software in the same system.\n  3) Check if you have a \"noisy neighbour\" problem.\n  4) Check with 'valkey-cli --intrinsic-latency 100' what is the intrinsic latency in your system.\n  5) Check if the problem is allocator-related by recompiling Valkey with MALLOC=libc, if you are using Jemalloc. However this may create fragmentation problems.\n");
         }
         if a.local_disk {
             report.push_str("- It is strongly advised to use local disks for persistence, especially if you are using AOF. Remote disks provided by platform-as-a-service providers are known to be slow.\n");
         }
         if a.ssd {
-            report.push_str("- SSD disks are able to reduce fsync latency, and total time needed for snapshotting and AOF log rewriting (resulting in smaller memory usage). With extremely high write load SSD disks can be a good option. However Redis should perform reasonably with high load using normal disks. Use this advice as a last resort.\n");
+            report.push_str("- SSD disks are able to reduce fsync latency, and total time needed for snapshotting and AOF log rewriting (resulting in smaller memory usage). With extremely high write load SSD disks can be a good option. However Valkey should perform reasonably with high load using normal disks. Use this advice as a last resort.\n");
         }
         if a.data_writeback {
-            report.push_str("- Mounting ext3/4 filesystems with data=writeback can provide a performance boost compared to data=ordered, however this mode of operation provides less guarantees, and sometimes it can happen that after a hard crash the AOF file will have a half-written command at the end and will require to be repaired before Redis restarts.\n");
+            report.push_str("- Mounting ext3/4 filesystems with data=writeback can provide a performance boost compared to data=ordered, however this mode of operation provides less guarantees, and sometimes it can happen that after a hard crash the AOF file will have a half-written command at the end and will require to be repaired before Valkey restarts.\n");
         }
         if a.disk_contention {
-            report.push_str("- Try to lower the disk contention. This is often caused by other disk intensive processes running in the same computer (including other Redis instances).\n");
+            report.push_str("- Try to lower the disk contention. This is often caused by other disk intensive processes running in the same computer (including other Valkey instances).\n");
         }
         if a.no_appendfsync {
             report.push_str("- Assuming from the point of view of data safety this is viable in your environment, you could try to enable the 'no-appendfsync-on-rewrite' option, so that fsync will not be performed while there is a child rewriting the AOF file or producing an RDB file (the moment where there is high disk contention).\n");
@@ -351,16 +341,16 @@ impl Monitor {
             report.push_str("- Latency during the AOF atomic rename operation or when the final difference is flushed to the AOF file at the end of the rewrite, sometimes is caused by very high write load, causing the AOF buffer to get very large. If possible try to send less commands to accomplish the same work, or use Lua scripts to group multiple operations into a single EVALSHA call.\n");
         }
         if a.hz && cx.hz < 100 {
-            report.push_str("- In order to make the Redis keys expiring process more incremental, try to set the 'hz' configuration parameter to 100 using 'CONFIG SET hz 100'.\n");
+            report.push_str("- In order to make the Valkey keys expiring process more incremental, try to set the 'hz' configuration parameter to 100 using 'CONFIG SET hz 100'.\n");
         }
         if a.large_objects {
             report.push_str("- Deleting, expiring or evicting (because of maxmemory policy) large objects is a blocking operation. If you have very large objects that are often deleted, expired, or evicted, try to fragment those objects into multiple smaller objects.\n");
         }
         if a.mass_eviction {
-            report.push_str("- Sudden changes to the 'maxmemory' setting via 'CONFIG SET', or allocation of large objects via sets or sorted sets intersections, STORE option of SORT, Redis Cluster large keys migrations (RESTORE command), may create sudden memory pressure forcing the server to block trying to evict keys. \n");
+            report.push_str("- Sudden changes to the 'maxmemory' setting via 'CONFIG SET', or allocation of large objects via sets or sorted sets intersections, STORE option of SORT, Valkey Cluster large keys migrations (RESTORE command), may create sudden memory pressure forcing the server to block trying to evict keys. \n");
         }
         if thp {
-            report.push_str("- I detected a non zero amount of anonymous huge pages used by your process. This creates very serious latency events in different conditions, especially when Redis is persisting on disk. To disable THP support use the command 'echo never > /sys/kernel/mm/transparent_hugepage/enabled', make sure to also add it into /etc/rc.local so that the command will be executed again after a reboot. Note that even if you have already disabled THP, you still need to restart the Redis process to get rid of the huge pages already created.\n");
+            report.push_str("- I detected a non zero amount of anonymous huge pages used by your process. This creates very serious latency events in different conditions, especially when Valkey is persisting on disk. To disable THP support use the command 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled', make sure to also add it into /etc/rc.local so that the command will be executed again after a reboot. Note that even if you have already disabled THP (set to 'madvise' or 'never'), you still need to restart the Valkey process to get rid of the huge pages already created.\n");
         }
         report
     }

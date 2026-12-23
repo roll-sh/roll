@@ -29,7 +29,7 @@ fn bit_offset(cx: &Cx, a: &[u8], hash: bool, bits: u32) -> Result<u64, Error> {
     let use_hash = hash && bits > 0 && a.first() == Some(&b'#');
     let mut v = parse_i64(&a[use_hash as usize..]).ok_or(OFFSET_ERR)?;
     if use_hash {
-        v = v.checked_mul(bits as i64).ok_or(OFFSET_ERR)?;
+        v = v.wrapping_mul(bits as i64);
     }
     if v < 0 || (cx.mode != Mode::Replay && (v as u64 >> 3) >= cx.cfg().proto_max_bulk_len) {
         return Err(OFFSET_ERR);
@@ -59,22 +59,14 @@ pub fn setbit(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(BIT_ERR);
     }
     let byte = (off >> 3) as usize;
-    let old_len = str_len(cx, &args[1]);
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
-    let s = if old_len.is_some() { e.str_in_place(byte + 1) } else { e.str_new_raw() };
+    let s = e.str_in_place();
     let grown = grow_zero(s, byte + 1);
-    let new_len = s.len();
     let bit = 7 - (off & 7) as u32;
     let old = (s[byte] >> bit) & 1;
     if grown || old as i64 != on {
         s[byte] = (s[byte] & !(1 << bit)) | ((on as u8) << bit);
         e.notify(notify::STRING, "setbit");
-        drop(e);
-        // An existing empty string grown keeps its keysizes bin in Redis (`strOldSize > 0`).
-        if old_len == Some(0) {
-            let db = cx.db_index();
-            cx.eng.dbs[db].keysizes_skip_move(0, new_len);
-        }
     } else {
         e.unchanged();
     }
@@ -142,15 +134,17 @@ fn popcount(s: &[u8]) -> i64 {
 pub fn bitcount(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let ranged = match args.len() {
         2 => false,
-        4 | 5 => true,
+        3..=5 => true,
         _ => return Err(SYNTAX),
     };
-    let (mut start, mut end, mut isbit) = (0i64, 0i64, false);
+    let (mut start, mut end, mut isbit) = (0i64, -1i64, false);
     if ranged {
         start = int(&args[2])?;
-        end = int(&args[3])?;
         if args.len() == 5 {
             isbit = parse_unit(&args[4])?;
+        }
+        if args.len() >= 4 {
+            end = int(&args[3])?;
         }
     }
     let Some(s) = cx.get_str(&args[1])? else { return Ok(Reply::Int(0)) };
@@ -268,13 +262,9 @@ enum BitOp {
     Or,
     Xor,
     Not,
-    Diff,
-    Diff1,
-    AndOr,
-    One,
 }
 
-/// BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE destkey key [key …]
+/// BITOP AND|OR|XOR|NOT destkey key [key …]
 pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let o = &args[1];
     let op = if eq(o, "and") {
@@ -285,24 +275,12 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         BitOp::Xor
     } else if eq(o, "not") {
         BitOp::Not
-    } else if eq(o, "diff") {
-        BitOp::Diff
-    } else if eq(o, "diff1") {
-        BitOp::Diff1
-    } else if eq(o, "andor") {
-        BitOp::AndOr
-    } else if eq(o, "one") {
-        BitOp::One
     } else {
         return Err(SYNTAX);
     };
     let keys = &args[3..];
     if op == BitOp::Not && keys.len() != 1 {
         return Err(Error::new("ERR BITOP NOT must be called with a single source key."));
-    }
-    if matches!(op, BitOp::Diff | BitOp::Diff1 | BitOp::AndOr) && keys.len() < 2 {
-        let name = String::from_utf8_lossy(o).to_uppercase();
-        return Err(Error::msg(format!("ERR BITOP {name} must be called with at least two source keys.")));
     }
     let mut exists = Vec::with_capacity(keys.len());
     for k in keys {
@@ -323,24 +301,11 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         let mut out = vec![0u8; maxlen];
         for (i, o) in out.iter_mut().enumerate() {
             let x = at(srcs[0], i);
-            let rest = || srcs[1..].iter().fold(0u8, |acc, s| acc | at(s, i));
             *o = match op {
                 BitOp::And => srcs[1..].iter().fold(x, |acc, s| acc & at(s, i)),
                 BitOp::Or => srcs[1..].iter().fold(x, |acc, s| acc | at(s, i)),
                 BitOp::Xor => srcs[1..].iter().fold(x, |acc, s| acc ^ at(s, i)),
                 BitOp::Not => !x,
-                BitOp::Diff => x & !rest(),
-                BitOp::Diff1 => !x & rest(),
-                BitOp::AndOr => x & rest(),
-                BitOp::One => {
-                    let (mut one, mut many) = (0u8, 0u8);
-                    for s in &srcs {
-                        let v = at(s, i);
-                        many |= one & v;
-                        one = (one ^ v) & !many;
-                    }
-                    one
-                }
             };
         }
         out
@@ -348,7 +313,7 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let dst = &args[2];
     let n = res.len();
     if n > 0 {
-        cx.set_encoded(dst, Value::Str(Str::from_vec(res)), false, true, crate::object::ENC_RAW);
+        cx.set_encoded(dst, Value::Str(Str::from_vec(res)), false, crate::object::ENC_RAW);
         cx.notify(notify::STRING, "set", dst);
     } else if cx.delete(dst) {
         cx.notify(notify::GENERIC, "del", dst);
@@ -558,11 +523,9 @@ fn bitfield_generic(cx: &mut Cx, args: &[Bytes], read_only_cmd: bool) -> CmdResu
     }
 
     let need = (highest >> 3) as usize + 1;
-    let old_len = str_len(cx, &args[1]);
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
-    let s = if old_len.is_some() { e.str_in_place(need) } else { e.str_new_raw() };
+    let s = e.str_in_place();
     let grown = grow_zero(s, need);
-    let new_len = s.len();
     let mut changes = 0;
     let mut out = Vec::with_capacity(fields.len());
     for f in &fields {
@@ -606,31 +569,17 @@ fn bitfield_generic(cx: &mut Cx, args: &[Bytes], read_only_cmd: bool) -> CmdResu
             }
         }
     }
+    // Every write may have failed with OVERFLOW FAIL on a value created or grown for them.
+    if grown {
+        changes = changes.max(1);
+    }
     if changes > 0 {
         e.notify(notify::STRING, "setbit");
-    } else if !grown {
+    } else {
         e.unchanged();
     }
     e.changes(changes);
-    drop(e);
-    // Redis moves an existing string's keysizes bin only when it had bytes and something
-    // changed (`changes && strOldSize > 0`), though the string grew either way.
-    if let Some(old_len) = old_len
-        && grown
-        && (changes == 0 || old_len == 0)
-    {
-        let db = cx.db_index();
-        cx.eng.dbs[db].keysizes_skip_move(old_len, new_len);
-    }
     Ok(Reply::Array(out))
-}
-
-/// The length of the string at `key` (`None` if missing; other types are refused after).
-fn str_len(cx: &mut Cx, key: &[u8]) -> Option<usize> {
-    cx.peek(key).map(|e| match e.value() {
-        ValueRef::Str(s) => s.len(),
-        _ => 0,
-    })
 }
 
 /// BITFIELD key [GET type offset | [OVERFLOW WRAP|SAT|FAIL] SET type offset value |
@@ -676,13 +625,7 @@ mod tests {
         call(&mut e, &mut c, &[b"SET", b"b", b"\xf0"]);
         call(&mut e, &mut c, &[b"SET", b"c", b"\x01\x02\x03"]);
         let get = |e: &mut Engine, c: &mut Client| call(e, c, &[b"GET", b"d"]);
-        for (op, want) in [
-            (&b"DIFF"[..], &b"\x0e\r\x00"[..]),
-            (b"DIFF1", b"\x00\x00\x03"),
-            (b"ANDOR", b"\xf1\x02\x00"),
-            (b"ONE", b"\x0e\r\x03"),
-            (b"XOR", b"\x0e\r\x03"),
-        ] {
+        for (op, want) in [(&b"AND"[..], &b"\x00\x00\x00"[..]), (b"OR", b"\xff\x0f\x03"), (b"XOR", b"\x0e\r\x03")] {
             assert_eq!(call(&mut e, &mut c, &[b"BITOP", op, b"d", b"a", b"b", b"c"]), Reply::Int(3));
             assert_eq!(get(&mut e, &mut c), Reply::bulk(want));
         }

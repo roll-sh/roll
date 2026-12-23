@@ -58,10 +58,11 @@ fn cstr(s: &[u8]) -> &[u8] {
     s.iter().position(|&c| c == 0).map_or(s, |i| &s[..i])
 }
 
-/// `string2d` over the whole value: the empty string, surrounding spaces, NaN and overflow or
-/// underflow fail.
+/// `valkey_strtod` over the whole value: leading spaces are skipped; the empty string, trailing
+/// spaces, NaN and overflow or underflow fail.
 fn sort_score(s: &[u8]) -> Option<f64> {
-    super::zsets::zfloat(s)
+    let start = s.iter().position(|c| !c.is_ascii_whitespace() && *c != 0x0b)?;
+    super::zsets::zfloat(&s[start..])
 }
 
 /// `lookupKeyByPattern`: `#` is the element itself; otherwise the first `*` is replaced by the
@@ -81,7 +82,7 @@ fn lookup_by_pattern(cx: &mut Cx, pattern: &[u8], elem: &[u8]) -> Option<Vec<u8>
     match (cx.get(&key)?, field) {
         (ValueRef::Str(s), None) => Some(s.to_vec()),
         // `hashTypeGetValueObject(HFE_LAZY_EXPIRE)`: an expired field is deleted.
-        (ValueRef::Hash(_), Some(f)) => super::hashes::lazy_get(cx, &key, &pattern[f + 2..]).map(|v| v.to_vec()),
+        (ValueRef::Hash(_), Some(f)) => super::hashes::field_value(cx, &key, &pattern[f + 2..]),
         _ => None,
     }
 }
@@ -92,7 +93,7 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
     let mut sortby: Option<&Bytes> = None;
     let mut store: Option<&Bytes> = None;
     let mut gets: Vec<&Bytes> = Vec::new();
-    let full_access = cx.mode == Mode::Replay || cx.client.user.clone().full_key_access(cx.cmd, args);
+    let full_access = cx.mode == Mode::Replay || cx.client.user.clone().full_key_access(cx.cmd, args, cx.client.databases(cx.cfg().databases));
     let mut j = 2;
     while j < args.len() {
         let left = args.len() - j - 1;

@@ -442,7 +442,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
       <SandboxLookFields value={look} onChange={setLook} />
       <NewSandboxGatewayNotice local={list.local} />
       {chosen && (
-        <SandboxCheckout size={chosen}>
+        <SandboxCheckout size={chosen} freeGb={list.asleep_free_gb}>
           <button type="submit" className={`${primary} shrink-0`} disabled={busy || full || !chosen}>
             {busy ? <span className="shimmer">Renting…</span> : "Rent sandbox"}
           </button>

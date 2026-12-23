@@ -897,6 +897,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 let a = a.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     a.run_deletions();
+                    a.prune_beta();
                     a.run_offboardings();
                 })
                 .await;

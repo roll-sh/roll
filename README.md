@@ -287,9 +287,10 @@ compression), and pooling comes next. The query engine itself is stock Postgres;
 
 ## Redis
 
-Serverless Redis, written in Rust and compatible with Redis 8 clients. It speaks RESP2/RESP3 over TCP
-or TLS, and also has an Upstash-compatible REST API, so serverless and edge functions need no connection.
-Data is durable in object storage (S3), so a database that nobody uses costs nothing but storage.
+Serverless Redis, written in Rust. It behaves like Valkey 9.2, so any Redis or Valkey client works. It
+speaks RESP2/RESP3 over TCP or TLS, and also has an Upstash-compatible REST API, so serverless and edge
+functions need no connection. Data is durable in object storage (S3), so a database that nobody uses
+costs nothing but storage.
 
 ```sh
 pnpm dev:rolld redis                                # RESP on :56380, REST on :58080
@@ -300,7 +301,7 @@ cargo run -p roll-cli -- redis branch cache dev --at 15m
 cargo run -p roll-cli -- redis usage cache        # cost, next to ElastiCache Serverless
 ```
 
-Any Redis client works with the `redis://` URL. The REST endpoint works with `@upstash/redis` or plain
+Every client works with the `redis://` URL. The REST endpoint works with `@upstash/redis` or plain
 `curl` (`curl $URL/incr/n -H "Authorization: Bearer $TOKEN"`).
 
 How it works:
@@ -313,7 +314,7 @@ How it works:
 - **Scale to zero.** A database is loaded on its first `AUTH` or HTTP request. It is unloaded after
   `idle_timeout_s` with no clients, and after that it costs nothing but S3.
 - **Bottomless durability.**
-  - Every write becomes a deterministic effect. Effects are written in Redis's replication format:
+  - Every write becomes a deterministic effect. Effects are written in Redis' replication format:
     `EXPIRE` becomes `PEXPIREAT`, `SPOP` becomes `SREM`, and so on.
   - Each node group-commits the effects of all its tenants into one zstd segment per second. S3 PUTs
     therefore scale with the number of nodes, not tenants.
@@ -346,11 +347,12 @@ Commands:
   - HyperLogLog and bitmaps.
 - **Transactions:** MULTI/EXEC and `WATCH`.
 - **Pub/sub,** including sharded pub/sub.
-- **Server:** ACLs, `CLIENT`, `CONFIG`, `INFO` and `SCAN`.
+- **Scripting:** Lua scripts and functions.
+- **Server:** ACLs, `CLIENT`, `CONFIG`, `INFO`, `SCAN`, `DUMP`/`RESTORE` and `MIGRATE`.
 - **Behaviour:** blocking ops, eviction policies and keyspace notifications.
 
-Still in progress: Lua scripting and functions, `DUMP`/`RESTORE` and RDB import/export, JSON, and the Bloom
-family.
+Not there yet: path hashes (`PHSET` and the rest), `HOTKEYS`, and what Valkey's modules add (JSON, Bloom
+filters, search).
 
 Storage stays bounded:
 
@@ -372,7 +374,7 @@ Storage stays bounded:
 - the control plane.
 
 It also runs a differential compatibility suite. That suite sends the same scripts to roll and to
-`redis:8.10.3-alpine` in Docker and compares the replies byte for byte.
+`valkey/valkey:9.2.2-alpine` in Docker and compares the replies byte for byte.
 
 The script skips itself when nothing relevant changed. Pass `--force` to run anyway, or `--unit` to skip
 Docker. CI is in `.github/workflows/redis.yml`. To run the durability tests against S3, set
@@ -878,3 +880,8 @@ How it works:
 It skips itself when nothing storage-related changed. `--force` runs anyway, and `--unit` skips
 Docker. CI is `.github/workflows/storage.yml`, which also runs the store and server suites
 against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
+
+## License
+
+roll is licensed under the [Apache License 2.0](LICENSE). Third-party code and data in this repository
+keep their own licences, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

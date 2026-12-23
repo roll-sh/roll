@@ -127,8 +127,9 @@ fn strtod_full(s: &[u8]) -> Option<f64> {
 /// `zslParseRange`.
 pub(crate) fn parse_score_range(min: &[u8], max: &[u8]) -> Result<ScoreRange, Error> {
     let one = |a: &[u8]| -> Option<(f64, bool)> {
-        match a.first() {
-            Some(b'(') => Some((strtod_full(&a[1..])?, true)),
+        match a {
+            [] | [b'('] => None,
+            [b'(', rest @ ..] => Some((strtod_full(rest)?, true)),
             _ => Some((strtod_full(a)?, false)),
         }
     };
@@ -179,7 +180,7 @@ fn push_scored(out: &mut Vec<Reply>, resp3: bool, withscores: bool, m: &[u8], s:
 /// Read-only access to a zset without going through the `Cx` lookup again (call after a
 /// `cx.get*` did expiry, stats and type checks).
 pub(crate) fn zset_ref<'b>(cx: &'b Cx<'_>, key: &[u8]) -> Option<&'b ZSet> {
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     match cx.eng.dbs[cx.client.db].keys.get(key) {
         Some(e) if !e.expired(now) => match e.value() {
             ValueRef::ZSet(z) => Some(z),
@@ -395,7 +396,6 @@ enum Agg {
     Sum,
     Min,
     Max,
-    Count,
 }
 
 #[derive(Clone, Copy)]
@@ -432,14 +432,14 @@ impl<'a> Src<'a> {
 }
 
 #[inline]
-fn weighted(score: f64, weight: f64, agg: Agg) -> f64 {
-    if agg == Agg::Count { weight } else { weight * score }
+fn weighted(score: f64, weight: f64) -> f64 {
+    weight * score
 }
 
 #[inline]
 fn aggregate(target: &mut f64, val: f64, agg: Agg) {
     match agg {
-        Agg::Sum | Agg::Count => {
+        Agg::Sum => {
             *target += val;
             if target.is_nan() {
                 *target = 0.0;
@@ -497,8 +497,6 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
                 Agg::Min
             } else if eq(v, "max") {
                 Agg::Max
-            } else if eq(v, "count") {
-                Agg::Count
             } else {
                 return Err(SYNTAX);
             };
@@ -516,7 +514,7 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
 
     let lim = limits(cx);
     let resp3 = cx.resp() >= 3;
-    let now = cx.eng.expiry_clock(cx.now);
+    let now = cx.now;
     let db = &cx.eng.dbs[cx.client.db];
     let mut srcs: Vec<(Src, f64, &Bytes)> = keys
         .iter()
@@ -543,14 +541,14 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
         SetOp::Inter => {
             if srcs[0].0.len() > 0 {
                 for (m, s0) in srcs[0].0.iter() {
-                    let mut score = weighted(s0, srcs[0].1, agg);
+                    let mut score = weighted(s0, srcs[0].1);
                     if score.is_nan() {
                         score = 0.0;
                     }
                     let mut all = true;
                     for (src, w, _) in &srcs[1..] {
                         match src.find(&m) {
-                            Some(v) => aggregate(&mut score, weighted(v, *w, agg), agg),
+                            Some(v) => aggregate(&mut score, weighted(v, *w), agg),
                             None => {
                                 all = false;
                                 break;
@@ -575,7 +573,7 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
             let mut acc: HashMap<Cow<[u8]>, f64> = HashMap::with_capacity(srcs.last().map_or(0, |s| s.0.len()));
             for (src, w, _) in &srcs {
                 for (m, s) in src.iter() {
-                    let mut score = weighted(s, *w, agg);
+                    let mut score = weighted(s, *w);
                     if score.is_nan() {
                         score = 0.0;
                     }
@@ -603,6 +601,10 @@ fn zsetop(cx: &mut Cx, args: &[Bytes], dst: Option<&Bytes>, numkeys_idx: usize, 
     }
     if card_only {
         return Ok(Reply::Int(card as i64));
+    }
+    // Scores are stored without the sign of zero, and the result is a set even when it's only read.
+    for (_, s) in &mut out {
+        *s += 0.0;
     }
     sort_pairs(&mut out);
     match dst {
@@ -732,7 +734,7 @@ fn walk_in(
 fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>, mut kind: RangeType, mut dir: Dir) -> CmdResult {
     let key = &args[start];
     let (mut minidx, mut maxidx) = (start + 1, start + 2);
-    let mut withscores = false;
+    let (mut withscores, mut xx) = (false, false);
     let (mut offset, mut limit) = (0i64, -1i64);
     let mut j = start + 3;
     while j < args.len() {
@@ -740,6 +742,8 @@ fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>
         let left = args.len() - j - 1;
         if dst.is_none() && eq(a, "withscores") {
             withscores = true;
+        } else if dst.is_none() && eq(a, "xx") {
+            xx = true;
         } else if eq(a, "limit") && left >= 2 {
             offset = int(&args[j + 1])?;
             limit = int(&args[j + 2])?;
@@ -779,7 +783,10 @@ fn zrange_generic(cx: &mut Cx, args: &[Bytes], start: usize, dst: Option<&Bytes>
     let resp3 = cx.resp() >= 3;
     match dst {
         None => {
-            let Some(z) = cx.get_zset(key)? else { return Ok(Reply::Array(vec![])) };
+            let Some(z) = cx.get_zset(key)? else {
+                // XX tells a missing key from an empty range.
+                return Ok(if xx { Reply::NilArray } else { Reply::Array(vec![]) });
+            };
             let mut out = Vec::new();
             walk(z, &spec, rev, offset, limit, &mut |m, s| push_scored(&mut out, resp3, withscores, m, s));
             Ok(Reply::Array(out))
@@ -1544,7 +1551,7 @@ mod tests {
         for i in 0..300 {
             run(&mut e, &mut c, &format!("ZADD z {i} m{i}"));
         }
-        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING z"), Reply::bulk("skiplist"));
+        assert_eq!(run(&mut e, &mut c, "OBJECT ENCODING z"), Reply::bulk("btree"));
         assert_eq!(run(&mut e, &mut c, "ZRANK z m150"), Reply::Int(150));
         assert_eq!(run(&mut e, &mut c, "ZRANGEBYSCORE z 10 12"), Reply::bulks(["m10", "m11", "m12"]));
         assert_eq!(run(&mut e, &mut c, "ZREVRANGE z 0 1"), Reply::bulks(["m299", "m298"]));

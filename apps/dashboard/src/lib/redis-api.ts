@@ -26,7 +26,8 @@ export interface RedisPricing {
 }
 
 export interface RedisInfo {
-  redis_version: string;
+  /** The Valkey version databases answer as. */
+  valkey_version: string;
   region: string;
   /** host:port of the RESP endpoint. */
   resp: string;

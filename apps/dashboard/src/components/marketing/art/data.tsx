@@ -18,7 +18,7 @@ export function PostgresArt() {
         now
       </T>
 
-      <path d="M-10,62 H330" className="stroke-muted" />
+      <path d="M-10,62 H330" className="branch-main stroke-muted" />
       {[28, 72, 116, 160, 204, 248, 292].map((x) => (
         <circle key={x} cx={x} cy={62} r={2.6} className="fill-fg" />
       ))}
@@ -26,9 +26,9 @@ export function PostgresArt() {
         main
       </T>
 
-      <path d="M116,62 C146,62 146,112 176,112 H330" className="stroke-subtle" />
+      <path d="M116,62 C146,62 146,112 176,112 H330" className="branch-dev stroke-subtle" />
       {[212, 266].map((x) => (
-        <circle key={x} cx={x} cy={112} r={2.4} className="fill-muted" />
+        <circle key={x} cx={x} cy={112} r={2.4} className="branch-dev fill-muted" />
       ))}
       <T x={182} y={102}>
         dev
@@ -69,7 +69,7 @@ export function RedisArt() {
         const hit = i === 0;
         return (
           <g key={k.key}>
-            <rect x={16} y={y} width={330} height={24} rx={6} className={hit ? "stroke-subtle" : "stroke-line-2"} />
+            <rect x={16} y={y} width={330} height={24} rx={6} className={hit ? "art-hit stroke-subtle" : "stroke-line-2"} />
             <T x={30} y={y + 16} tone={hit ? "fg" : "subtle"}>
               {k.key}
             </T>
@@ -105,7 +105,7 @@ export function NosqlArt() {
         const on = r === 2;
         return (
           <g key={r}>
-            <rect x={16} y={y} width={64} height={20} rx={5} className={on ? "stroke-fg" : "stroke-subtle"} />
+            <rect x={16} y={y} width={64} height={20} rx={5} className={on ? "art-hit stroke-fg" : "stroke-subtle"} />
             <T x={26} y={y + 14} tone={on ? "fg" : "subtle"}>
               user:{r + 1}
             </T>
@@ -157,7 +157,7 @@ export function SearchArt() {
             {r.words.map((w, k) => {
               const at = x;
               x += w + 6;
-              return <rect key={k} x={at} y={y + 2} width={w} height={5} rx={2.5} className={r.hit.includes(k) ? "fill-fg/80" : "fill-line-2"} />;
+              return <rect key={k} x={at} y={y + 2} width={w} height={5} rx={2.5} className={r.hit.includes(k) ? "art-match fill-fg/80" : "fill-line-2"} />;
             })}
             <rect x={40} y={y + 14} width={r.line} height={4} rx={2} className="fill-line-2" />
             <rect x={250} y={y + 7} width={54} height={4} rx={2} className="fill-line-2" />
@@ -186,7 +186,7 @@ export function StorageArt() {
           const undo = r === 1 && c === 2;
           const lit = r === 0 && c === 1;
           return (
-            <g key={`${r}${c}`}>
+            <g key={`${r}${c}`} data-file={undo ? undefined : ["image", "document", "video"][r]}>
               {r === 0 && c === 3 && <Dither x={x + 4} y={y + 4} width={44} height={44} rx={7} level={25} />}
               <rect
                 x={x}

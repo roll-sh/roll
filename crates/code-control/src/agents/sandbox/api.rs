@@ -143,6 +143,8 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
         "sandboxes": sandboxes,
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
         "max": max,
+        // Sleeping disk the owner's plan has for free (GB, kept all month); past it, `stopped`.
+        "asleep_free_gb": code.asleep_free_gb(&o.id),
         // roll's own (roll billing's `internal`): no limit to show, past what an owner may have of machines.
         "unlimited": max >= crate::agents::store::MAX_MACHINES as u32,
         "enabled": code.sandboxes.backend.is_some(),
@@ -425,6 +427,27 @@ struct MonthQuery {
     month: Option<String>,
 }
 
+/// Takes the plan's free sleeping disk (`free_gb`) off a month's rows, as roll billing's statement
+/// does (`roll_billing::machines::asleep_free`), every sandbox by the same share.
+fn free_asleep(code: &Code, rows: &mut [store::UsageRow], free_gb: u32, month: &str) {
+    let month_ms = roll_billing::period_ms(month);
+    let sizes = code.sandboxes.sizes();
+    // Each one's GB-milliseconds asleep, and what they come to at list price.
+    let asleep: Vec<(i64, i64)> = rows
+        .iter()
+        .map(|u| {
+            sizes.iter().find(|s| s.name == u.size).map_or((0, 0), |s| {
+                let list = code.sandboxes.rates(s).stopped().price() as i128 * u.stopped_ms as i128 / 3_600_000;
+                (s.disk_gb as i64 * u.stopped_ms, list as i64)
+            })
+        })
+        .collect();
+    let used = asleep.iter().map(|(gb_ms, _)| gb_ms).sum();
+    for (u, (_, list)) in rows.iter_mut().zip(asleep) {
+        u.price_nanos -= roll_billing::machines::asleep_free(list, used, free_gb, month_ms).min(u.price_nanos);
+    }
+}
+
 /// `GET …/sandboxes/usage?month=YYYY-MM`: each sandbox's time and what it's charged.
 async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<MonthQuery>) -> Result<Json<Value>> {
     let o = chat::owner(&code, &caller, &owner)?;
@@ -433,7 +456,10 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
         Some(m) => return Err(Error::Invalid(format!("month is YYYY-MM, not {m}"))),
         None => crate::ai::month_of(crate::db::now()),
     };
-    let rows = store::usage(code.db.sql(), &o.id, &month)?;
+    let mut rows = store::usage(code.db.sql(), &o.id, &month)?;
+    if let Some(gb) = code.asleep_free_gb(&o.id) {
+        free_asleep(&code, &mut rows, gb, &month);
+    }
     let hours = |ms: i64| (ms as f64 / 36_000.0).round() / 100.0;
     // Amounts are summed in nano-dollars and rounded once, so the totals are the rows' sums.
     let amounts = |running: i64, stopped: i64, price: i64| {

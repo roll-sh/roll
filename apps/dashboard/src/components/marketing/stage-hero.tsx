@@ -14,8 +14,8 @@ import { CREW, CrewBot, CrewLand } from "./crew";
 import { SCENES, Screen } from "./deploy-demo";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
+import { revisitSection } from "./nav";
 import { FOCUS } from "./nav-panels";
-import { PriceRow, SandboxPrice } from "./sandbox-price";
 
 const IDLE = SCENES.length - 1;
 const LIVE = IDLE - 1;
@@ -64,7 +64,6 @@ const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14
 
 /** The hourly rate leads, since a month's price alone reads as rent. */
 const AWAKE = `$${SANDBOX_RATE.running.price_usd.toFixed(4)}`;
-const ASLEEP = `$${SANDBOX_RATE.stopped.price_usd.toFixed(4)}`;
 const MONTH = `$${(SANDBOX_RATE.running.price_usd * HOURS_A_MONTH).toFixed(2)}`;
 
 /** A bot at its laptop in its own sandbox: an open box that stands on the dashboard's top edge. */
@@ -84,8 +83,11 @@ function Seat({ seat, activity, asleep, paused }: { seat: number; activity: Acti
           <span>2 vCPU · 4 GB<span className="max-sm:hidden"> RAM</span></span>
         </p>
         <p className="items-baseline justify-between xl:flex">
-          <span><span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? ASLEEP : AWAKE}</span>/h<span className="max-[379px]:hidden">ou</span>r</span>
-          <span className="hidden xl:inline">{asleep ? "while asleep" : `${MONTH}/mo if 24/7`}</span>
+          <span>
+            <span className="text-[12px] font-medium text-fg tabular-nums sm:text-[13px]">{asleep ? "Free" : AWAKE}</span>
+            {asleep ? " asleep" : <>/h<span className="max-[379px]:hidden">ou</span>r</>}
+          </span>
+          {!asleep && <span className="hidden xl:inline">{MONTH}/mo if 24/7</span>}
         </p>
       </div>
     </li>
@@ -131,9 +133,8 @@ export function StageHero() {
   const demo = useDemo();
   const { play } = useMarkActions();
   const { state } = useMarkState();
-  const [pricing, setPricing] = useState(false);
   const [at, setAt] = useState(0);
-  const running = demo.running && !pricing;
+  const { running } = demo;
   const scene = SCENES[at];
 
   // Reduced motion shows the shop once it's live.
@@ -154,7 +155,7 @@ export function StageHero() {
 
   return (
     <section ref={demo.scene} className="sandbox-demo relative isolate overflow-hidden" data-live={running}>
-      <div className={`${WRAP} pt-9 pb-20 text-center sm:pt-[clamp(2.5rem,8svh,6rem)] sm:pb-28`}>
+      <div className={`${WRAP} pt-9 pb-12 text-center sm:pt-[clamp(2.5rem,8svh,6rem)] sm:pb-16`}>
       <div className="relative">
       <Sky />
       <h1 className="mx-auto max-w-[20ch] text-[clamp(2.5rem,11vw,4.25rem)] leading-[1.03] font-semibold tracking-[-0.05em] text-balance lg:max-w-none lg:text-[min(5.4vw,5rem)]">
@@ -166,9 +167,9 @@ export function StageHero() {
       </p>
       <div className="mx-auto mt-7 grid w-full max-w-[20.5rem] grid-cols-2 gap-2.5">
         <Link href="/dashboard" className={`${BUTTON} bg-fg text-bg hover:bg-fg/85`}>Start rolling</Link>
-        <SandboxPrice onOpenChange={setPricing} className={`${BUTTON} border border-line-2 bg-panel hover:border-subtle`}>
+        <Link href="/#pricing" onClick={revisitSection} className={`${BUTTON} border border-line-2 bg-panel hover:border-subtle`}>
           Compare prices
-        </SandboxPrice>
+        </Link>
       </div>
       </div>
 
@@ -187,8 +188,6 @@ export function StageHero() {
           <DemoPause demo={demo} />
         </figcaption>
       </figure>
-
-      <PriceRow className="mt-14 sm:mt-20" />
       </div>
     </section>
   );

@@ -17,7 +17,6 @@ ACL DRYRUN "\xffu" GET k
 HELLO 3 "\xff"
 HGETEX k "\xff" FIELDS 1 a
 LATENCY GRAPH "\xff"
-FT.SUGGET k p "\xff"
 EVAL "return {err='\xff bad'}" 0
 EVAL "return redis.error_reply('E\xfe')" 0
 EVAL "return redis.status_reply('S\xfe')" 0

@@ -1,12 +1,14 @@
-//! ACL users, permission checks and the ACL LOG, with Redis 8 semantics.
+//! ACL users, permission checks and the ACL LOG, with Valkey's semantics.
 //!
 //! # Model
 //!
 //! - [`Acl`] is one database's registry: users by name (always including `default`) and the ACL
 //!   LOG. All shard engines of a database share it (`Engine::acl`, an `Arc<RwLock<Acl>>`).
+//! - A [`Role`] is a named set of selectors that users hold (`role=<name>`): a command is allowed
+//!   if one of the user's own selectors or of its roles' allows it, as the roles are then.
 //! - [`User`] is shared by the registry and every client authenticated as it (`client.user`).
 //!   Its rules live behind a lock inside the `User`, so `ACL SETUSER` changes them in place and
-//!   connected clients see the new permissions on their next command, like Redis.
+//!   connected clients see the new permissions on their next command, as in Valkey.
 //!   `ACL DELUSER` marks the user deleted and notifies the connections watching it
 //!   ([`User::watch`] / [`crate::hub::Sink::acl_changed`]); they disconnect (see
 //!   [`must_disconnect`]). Pub/Sub clients whose subscriptions are no longer allowed are
@@ -15,7 +17,7 @@
 //! # Hot path
 //!
 //! [`User::check`] runs before every command. Users whose root selector allows every command,
-//! key and channel (the default user) are recognised with a single atomic load. Otherwise the
+//! key, channel and database (the default user) are recognised with a single atomic load. Otherwise the
 //! check takes the user's read lock and tests a precomputed bitmap (one bit per command and
 //! subcommand, see [`index`]) and the key/channel patterns; key positions of range-key commands
 //! are computed without allocating.
@@ -25,7 +27,7 @@ mod selector;
 mod spec;
 
 pub use index::{CATEGORIES, categories_of, category_bit, category_names};
-pub use selector::{Reason, RuleError};
+pub use selector::{Databases, Reason, RuleError};
 
 use crate::client::Client;
 use crate::commands::Command;
@@ -45,21 +47,75 @@ pub const LOG_MAX_LEN: usize = 128;
 /// Entries similar to an existing one within this window update it instead (ms).
 const LOG_GROUPING_MS: i64 = 60_000;
 
-/// A user's rules: flags, passwords and selectors (`selectors[0]` is the root selector).
+/// A named set of permissions users can hold.
+#[derive(Debug)]
+pub struct Role {
+    pub name: String,
+    /// `selectors[0]` is the root selector.
+    selectors: RwLock<Vec<Selector>>,
+}
+
+type Roles = BTreeMap<Vec<u8>, Arc<Role>>;
+
+/// A user's rules: flags, passwords, selectors (`selectors[0]` is the root selector) and roles.
 #[derive(Clone, Debug)]
 pub struct Rules {
     pub enabled: bool,
     pub nopass: bool,
-    pub skip_sanitize: bool,
     /// SHA-256 hex digests.
     pub passwords: Vec<String>,
     selectors: Vec<Selector>,
+    /// In the order they were assigned.
+    roles: Vec<Arc<Role>>,
+}
+
+/// Apply a rule about permissions, which users and roles both have.
+fn apply_permission(selectors: &mut Vec<Selector>, op: &[u8]) -> Result<(), RuleError> {
+    if op[0] == b'(' && op[op.len() - 1] == b')' {
+        let inner = &op[1..op.len() - 1];
+        let mut s = Selector::new(false);
+        for rule in redis_proto::split_args(inner).unwrap_or_default() {
+            s.apply(&rule)?;
+        }
+        selectors.push(s);
+    } else if op.eq_ignore_ascii_case(b"clearselectors") {
+        selectors.truncate(1);
+    } else {
+        selectors[0].apply(op)?;
+    }
+    Ok(())
+}
+
+fn describe_selectors(selectors: &[Selector]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in selectors {
+        if s.root {
+            out.extend_from_slice(&s.describe());
+        } else {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(&s.describe());
+            out.push(b')');
+        }
+    }
+    out
+}
+
+/// The `selectors` field of `ACL GETUSER` and `ACL GETROLE`: all but the root one.
+fn selectors_reply(selectors: &[Selector]) -> (Reply, Reply) {
+    (Reply::bulk("selectors"), Reply::Array(selectors[1..].iter().map(|s| Reply::Map(s.reply())).collect()))
+}
+
+impl Role {
+    /// The rules as `ACL LIST` shows them (after `role <name> `).
+    pub fn describe(&self) -> Vec<u8> {
+        describe_selectors(&self.selectors.read())
+    }
 }
 
 impl Rules {
-    /// A new user: `off sanitize-payload resetchannels -@all`.
+    /// A new user: `off resetchannels -@all`.
     pub fn new() -> Self {
-        Self { enabled: false, nopass: false, skip_sanitize: false, passwords: Vec::new(), selectors: vec![Selector::new(true)] }
+        Self { enabled: false, nopass: false, passwords: Vec::new(), selectors: vec![Selector::new(true)], roles: Vec::new() }
     }
 
     /// The default user: `on nopass ~* &* +@all`.
@@ -79,8 +135,13 @@ impl Rules {
         self.root().unrestricted()
     }
 
-    /// Apply one rule (`ACLSetUser`).
+    /// Apply one rule that names no role.
     pub fn apply(&mut self, op: &[u8]) -> Result<(), RuleError> {
+        self.apply_with(op, &Roles::new())
+    }
+
+    /// Apply one rule (`ACLSetUser`).
+    fn apply_with(&mut self, op: &[u8], roles: &Roles) -> Result<(), RuleError> {
         if op.is_empty() {
             return Ok(());
         }
@@ -89,10 +150,8 @@ impl Rules {
             self.enabled = true;
         } else if is("off") {
             self.enabled = false;
-        } else if is("skip-sanitize-payload") {
-            self.skip_sanitize = true;
-        } else if is("sanitize-payload") {
-            self.skip_sanitize = false;
+        } else if is("skip-sanitize-payload") || is("sanitize-payload") {
+            // Deprecated, without effect.
         } else if is("nopass") {
             self.nopass = true;
             self.passwords.clear();
@@ -109,32 +168,51 @@ impl Rules {
             let hash = if op[0] == b'<' { hash_password(&op[1..]) } else { valid_hash(&op[1..])? };
             let i = self.passwords.iter().position(|p| *p == hash).ok_or(RuleError::NoSuchPassword)?;
             self.passwords.remove(i);
-        } else if op[0] == b'(' && op[op.len() - 1] == b')' {
-            let inner = &op[1..op.len() - 1];
-            let mut s = Selector::new(false);
-            for rule in redis_proto::split_args(inner).unwrap_or_default() {
-                s.apply(&rule)?;
-            }
-            self.selectors.push(s);
-        } else if is("clearselectors") {
-            self.selectors.truncate(1);
         } else if is("reset") {
-            for r in ["resetpass", "resetkeys", "resetchannels", "off", "sanitize-payload", "clearselectors", "-@all"] {
+            for r in ["resetpass", "resetkeys", "resetchannels", "alldbs", "off", "clearselectors", "-@all", "resetroles"] {
                 self.apply(r.as_bytes()).expect("reset rules");
             }
+        } else if is("resetroles") {
+            self.roles.clear();
+        } else if op.len() >= 5 && op[..5].eq_ignore_ascii_case(b"role=") {
+            let mut held: Vec<Arc<Role>> = Vec::new();
+            for name in op[5..].split(|&c| c == b',') {
+                if name.is_empty() {
+                    return Err(RuleError::Syntax);
+                }
+                let role = roles.get(name).ok_or(RuleError::NoSuchRole)?;
+                if !held.iter().any(|r| Arc::ptr_eq(r, role)) {
+                    held.push(role.clone());
+                }
+            }
+            self.roles = held;
         } else {
-            self.selectors[0].apply(op)?;
+            apply_permission(&mut self.selectors, op)?;
         }
         Ok(())
     }
 
-    /// Flag names, in Redis' order.
+    /// Does one of the user's selectors, its own or its roles', pass `test`?
+    fn any_selector(&self, mut test: impl FnMut(&Selector) -> bool) -> bool {
+        self.selectors.iter().any(&mut test) || self.roles.iter().any(|r| r.selectors.read().iter().any(&mut test))
+    }
+
+    /// `ACLUserGetChannels`: every channel pattern the user has, `None` for all channels.
+    fn channels(&self) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        let all = self.any_selector(|s| {
+            out.extend(s.channels.iter().cloned());
+            s.allchannels
+        });
+        (!all).then_some(out)
+    }
+
+    /// Flag names, in Valkey's order.
     pub fn flags(&self) -> Vec<&'static str> {
         let mut f = vec![if self.enabled { "on" } else { "off" }];
         if self.nopass {
             f.push("nopass");
         }
-        f.push(if self.skip_sanitize { "skip-sanitize-payload" } else { "sanitize-payload" });
         f
     }
 
@@ -150,67 +228,54 @@ impl Rules {
             out.extend_from_slice(p.as_bytes());
             out.push(b' ');
         }
-        for s in &self.selectors {
-            if s.root {
-                out.extend_from_slice(&s.describe());
-            } else {
-                out.extend_from_slice(b" (");
-                out.extend_from_slice(&s.describe());
-                out.push(b')');
-            }
+        out.extend_from_slice(&describe_selectors(&self.selectors));
+        for (i, r) in self.roles.iter().enumerate() {
+            out.extend_from_slice(if i == 0 { b" role=" } else { b"," });
+            out.extend_from_slice(r.name.as_bytes());
         }
         out
     }
 
     /// `ACL GETUSER` reply.
     pub fn getuser_reply(&self) -> Reply {
-        fn sel(s: &Selector) -> Vec<(Reply, Reply)> {
-            vec![
-                (Reply::bulk("commands"), Reply::Bulk(s.describe_commands().into())),
-                (Reply::bulk("keys"), Reply::Bulk(s.describe_keys().into())),
-                (Reply::bulk("channels"), Reply::Bulk(s.describe_channels().into())),
-            ]
-        }
         let mut m = vec![
             (Reply::bulk("flags"), Reply::Set(self.flags().into_iter().map(Reply::bulk).collect())),
             (Reply::bulk("passwords"), Reply::Array(self.passwords.iter().map(Reply::bulk).collect())),
         ];
-        m.extend(sel(self.root()));
-        m.push((Reply::bulk("selectors"), Reply::Array(self.selectors[1..].iter().map(|s| Reply::Map(sel(s))).collect())));
+        m.extend(self.root().reply());
+        m.push(selectors_reply(&self.selectors));
+        m.push((Reply::bulk("roles"), Reply::Array(self.roles.iter().map(|r| Reply::bulk(&r.name)).collect())));
         Reply::Map(m)
     }
 
     /// `ACLCheckAllUserCommandPerm`.
-    fn check(&self, cmd: &Command, args: &[Bytes]) -> Result<(), Denied> {
+    fn check(&self, cmd: &Command, args: &[Bytes], dbs: Databases) -> Result<(), Denied> {
         if self.unrestricted() {
             return Ok(());
         }
         let Some(m) = index().meta(cmd) else { return Err(Denied { reason: Reason::Command, pos: 0 }) };
         let mut keys = Keys::default();
-        let mut worst = (Reason::Command, 0usize);
-        for s in &self.selectors {
-            match s.check(m, args, &mut keys) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if e.0 > worst.0 || (e.0 == worst.0 && e.1 > worst.1) {
-                        worst = e;
-                    }
-                }
+        let mut worst = (Reason::Database, 0usize);
+        let allowed = self.any_selector(|s| match s.check(m, args, dbs, &mut keys) {
+            Ok(()) => true,
+            Err(e) => {
+                worst = worst.max(e);
+                false
             }
-        }
-        Err(Denied { reason: worst.0, pos: worst.1 })
+        });
+        if allowed { Ok(()) } else { Err(Denied { reason: worst.0, pos: worst.1 }) }
     }
 
     /// `ACLUserCheckCmdWithUnrestrictedKeyAccess` for reads: does a selector that allows the
     /// command also allow reading every key (`allkeys`, or a `*` pattern with read access)?
-    fn full_key_access(&self, cmd: &Command, args: &[Bytes]) -> bool {
+    fn full_key_access(&self, cmd: &Command, args: &[Bytes], dbs: Databases) -> bool {
         if self.unrestricted() {
             return true;
         }
         let Some(m) = index().meta(cmd) else { return false };
         let mut keys = Keys::default();
-        self.selectors.iter().any(|s| {
-            s.check(m, args, &mut keys).is_ok() && (s.allkeys || s.keys.iter().any(|k| k.perm & index::PERM_R != 0 && k.pattern == b"*"))
+        self.any_selector(|s| {
+            s.check(m, args, dbs, &mut keys).is_ok() && (s.allkeys || s.keys.iter().any(|k| k.perm & index::PERM_R != 0 && k.pattern == b"*"))
         })
     }
 
@@ -221,24 +286,23 @@ impl Rules {
 
     /// `ACLUserCheckKeyPerm`: does a selector grant every permission in `need` on `key`?
     fn key_perm(&self, key: &[u8], need: u8) -> bool {
-        self.selectors.iter().any(|s| s.allkeys || s.keys.iter().any(|k| k.perm & need == need && crate::util::glob_match(&k.pattern, key, false)))
+        self.any_selector(|s| s.allkeys || s.keys.iter().any(|k| k.perm & need == need && crate::util::glob_match(&k.pattern, key, false)))
     }
 
     /// `ACLUserCheckKeyPerm` with `CMD_KEY_PREFIX`: does a selector grant `need` on every key
     /// starting with `prefix` (a pattern matching the prefix itself and ending in an unescaped `*`)?
     fn prefix_perm(&self, prefix: &[u8], need: u8) -> bool {
         let open_ended = |p: &[u8]| p.last() == Some(&b'*') && p[..p.len() - 1].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0;
-        self.selectors.iter().any(|s| {
+        self.any_selector(|s| {
             s.allkeys || s.keys.iter().any(|k| k.perm & need == need && crate::util::glob_match(&k.pattern, prefix, false) && open_ended(&k.pattern))
         })
     }
 
     /// May a client subscribed to these channels keep its subscriptions?
     fn subscriptions_allowed(&self, client: &Client) -> bool {
-        let s = &self.selectors;
-        client.psubs.iter().all(|p| selector::channels_allow(s, p, true))
-            && client.subs.iter().all(|c| selector::channels_allow(s, c, false))
-            && client.ssubs.iter().all(|c| selector::channels_allow(s, c, false))
+        let Some(allowed) = self.channels() else { return true };
+        client.psubs.iter().all(|p| selector::channel_allowed(&allowed, p, true))
+            && client.subs.iter().chain(&client.ssubs).all(|c| selector::channel_allowed(&allowed, c, false))
     }
 }
 
@@ -249,10 +313,19 @@ impl Default for Rules {
 }
 
 pub fn hash_password(p: &[u8]) -> String {
+    hex(&sha256(p))
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
     use roll_crypto::sha2::Digest;
-    let digest = roll_crypto::sha2::Sha256::digest(p);
-    let mut out = String::with_capacity(64);
-    for b in digest.iter() {
+    let mut out = [0; 32];
+    out.copy_from_slice(&roll_crypto::sha2::Sha256::digest(b)[..]);
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() * 2);
+    for b in b {
         out.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));
         out.push(char::from(b"0123456789abcdef"[(b & 15) as usize]));
     }
@@ -329,16 +402,16 @@ impl User {
 
     /// May this user run `cmd` (the resolved command or subcommand) with `args`?
     #[inline]
-    pub fn check(&self, cmd: &Command, args: &[Bytes]) -> Result<(), Denied> {
+    pub fn check(&self, cmd: &Command, args: &[Bytes], dbs: Databases) -> Result<(), Denied> {
         if self.open.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.rules.read().check(cmd, args)
+        self.rules.read().check(cmd, args, dbs)
     }
 
     /// May this user's `cmd` read keys it names only indirectly (SORT's BY and GET patterns)?
-    pub fn full_key_access(&self, cmd: &Command, args: &[Bytes]) -> bool {
-        self.open.load(Ordering::Acquire) || self.rules.read().full_key_access(cmd, args)
+    pub fn full_key_access(&self, cmd: &Command, args: &[Bytes], dbs: Databases) -> bool {
+        self.open.load(Ordering::Acquire) || self.rules.read().full_key_access(cmd, args, dbs)
     }
 
     /// May this user read `key` (BCAST invalidations are filtered by it)?
@@ -436,6 +509,7 @@ pub enum LogReason {
     Key,
     Channel,
     Auth,
+    Database,
 }
 
 impl LogReason {
@@ -445,6 +519,7 @@ impl LogReason {
             LogReason::Key => "key",
             LogReason::Channel => "channel",
             LogReason::Auth => "auth",
+            LogReason::Database => "database",
         }
     }
 }
@@ -455,6 +530,7 @@ impl From<Reason> for LogReason {
             Reason::Command => LogReason::Command,
             Reason::Key => LogReason::Key,
             Reason::Channel => LogReason::Channel,
+            Reason::Database => LogReason::Database,
         }
     }
 }
@@ -479,13 +555,13 @@ pub struct AclLog {
     pub entries: VecDeque<LogEntry>,
     next_id: u64,
     pub max_len: usize,
-    /// INFO `acl_access_denied_*` counters: auth, cmd, key, channel.
-    pub denied: [u64; 4],
+    /// INFO `acl_access_denied_*` counters: auth, cmd, key, channel, db.
+    pub denied: [u64; 5],
 }
 
 impl Default for AclLog {
     fn default() -> Self {
-        Self { entries: VecDeque::new(), next_id: 0, max_len: LOG_MAX_LEN, denied: [0; 4] }
+        Self { entries: VecDeque::new(), next_id: 0, max_len: LOG_MAX_LEN, denied: [0; 5] }
     }
 }
 
@@ -497,6 +573,7 @@ impl AclLog {
             LogReason::Command => 1,
             LogReason::Key => 2,
             LogReason::Channel => 3,
+            LogReason::Database => 4,
         }] += 1;
         if self.max_len == 0 {
             self.entries.clear();
@@ -548,7 +625,7 @@ impl AclLog {
     }
 }
 
-/// Authentication failures, with Redis' error text.
+/// Authentication failures, with Valkey's error text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthFailure {
     /// Unknown user, disabled user or wrong password.
@@ -568,8 +645,9 @@ impl std::fmt::Display for AuthFailure {
     }
 }
 
-/// One database's users and ACL LOG.
+/// One database's users, roles and ACL LOG.
 pub struct Acl {
+    roles: Roles,
     users: BTreeMap<Vec<u8>, Arc<User>>,
     default: Arc<User>,
     pub log: Mutex<AclLog>,
@@ -586,7 +664,7 @@ impl Acl {
         let default = User::new(b"default", Rules::default_user());
         let mut users = BTreeMap::new();
         users.insert(b"default".to_vec(), default.clone());
-        Self { users, default, log: Mutex::new(AclLog::default()) }
+        Self { roles: Roles::new(), users, default, log: Mutex::new(AclLog::default()) }
     }
 
     pub fn default_user(&self) -> Arc<User> {
@@ -675,17 +753,21 @@ impl Acl {
     /// `ACL SETUSER name rules…` (the name was validated by the caller). Returns the error
     /// message (without `ERR`).
     pub fn set_user(&mut self, name: &[u8], ops: &[Bytes]) -> Result<(), String> {
-        let ops = merge_selectors(ops)?;
+        let ops = merge_selectors(ops).map_err(|at| format!("Unmatched parenthesis in acl selector starting at '{at}'."))?;
         let existing = self.users.get(name).cloned();
         let mut rules = existing.as_ref().map_or_else(Rules::new, |u| u.rules());
         for op in &ops {
-            if let Err(e) = rules.apply(op) {
+            if let Err(e) = rules.apply_with(op, &self.roles) {
                 return Err(format!("Error in ACL SETUSER modifier '{}': {}", redis_proto::escape(cstr(op)), e.message()));
             }
         }
         match existing {
             Some(u) => {
-                let lost_channels = !selector::channels_superset(&rules.selectors, &u.rules.read().selectors);
+                let lost_channels = match (rules.channels(), u.rules.read().channels()) {
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                    (Some(new), Some(old)) => !old.iter().all(|c| new.contains(c)),
+                };
                 u.set_rules(rules);
                 if lost_channels {
                     u.notify();
@@ -714,18 +796,100 @@ impl Acl {
         Ok(n)
     }
 
+    pub fn role(&self, name: &[u8]) -> Option<&Arc<Role>> {
+        self.roles.get(name)
+    }
+
+    /// Roles in name order.
+    pub fn roles(&self) -> impl Iterator<Item = (&[u8], &Arc<Role>)> {
+        self.roles.iter().map(|(k, v)| (k.as_slice(), v))
+    }
+
+    fn holders<'a>(&'a self, role: &'a Arc<Role>) -> impl Iterator<Item = &'a Arc<User>> {
+        self.users.values().filter(move |u| u.rules.read().roles.iter().any(|r| Arc::ptr_eq(r, role)))
+    }
+
+    /// `ACL SETROLE name rules…` (the name was validated by the caller). Returns the error
+    /// message (without `ERR`).
+    pub fn set_role(&mut self, name: &[u8], ops: &[Bytes]) -> Result<(), String> {
+        const USERS_ONLY: &[&str] = &["on", "off", "nopass", "resetpass", "reset", "skip-sanitize-payload", "sanitize-payload", "resetroles"];
+        let ops = merge_selectors(ops).map_err(|at| format!("Unmatched parenthesis in selector definition starting at '{at}'."))?;
+        let mut selectors = self.roles.get(name).map_or_else(|| vec![Selector::new(true)], |r| r.selectors.read().clone());
+        for op in ops.iter().filter(|op| !op.is_empty()) {
+            let users_only = USERS_ONLY.iter().any(|o| op.eq_ignore_ascii_case(o.as_bytes()))
+                || b"><#!".contains(&op[0])
+                || (op.len() >= 5 && op[..5].eq_ignore_ascii_case(b"role="));
+            let applied = if users_only { Err(RuleError::Syntax) } else { apply_permission(&mut selectors, op) };
+            if let Err(e) = applied {
+                return Err(format!("Error in ACL SETROLE modifier '{}': {}", redis_proto::escape(cstr(op)), e.message()));
+            }
+        }
+        match self.roles.get(name) {
+            Some(r) => {
+                *r.selectors.write() = selectors;
+                self.holders(r).for_each(|u| u.notify());
+            }
+            None => {
+                let role = Role { name: String::from_utf8_lossy(name).into_owned(), selectors: RwLock::new(selectors) };
+                self.roles.insert(name.to_vec(), Arc::new(role));
+            }
+        }
+        Ok(())
+    }
+
+    /// `ACL DELROLE`: the number of roles deleted, none if a user holds one of them.
+    pub fn del_roles(&mut self, names: &[Bytes]) -> Result<i64, String> {
+        for name in names {
+            if self.roles.get(&name[..]).is_some_and(|r| self.holders(r).next().is_some()) {
+                let name = redis_proto::escape(cstr(name));
+                return Err(format!("Role '{name}' is assigned to one or more users. Remove it from them first."));
+            }
+        }
+        Ok(names.iter().filter(|n| self.roles.remove(&n[..]).is_some()).count() as i64)
+    }
+
+    /// `ACL GETROLE` reply.
+    pub fn getrole_reply(&self, name: &[u8]) -> Reply {
+        let Some(role) = self.roles.get(name) else { return Reply::Nil };
+        let selectors = role.selectors.read();
+        let mut m = selectors[0].reply();
+        m.push(selectors_reply(&selectors));
+        m.push((Reply::bulk("users"), Reply::Array(self.holders(role).map(|u| Reply::bulk(&u.name)).collect())));
+        Reply::Map(m)
+    }
+
+    /// The lines of `ACL LIST`: roles, then users.
+    pub fn list(&self) -> Vec<Vec<u8>> {
+        let line = |kind: &[u8], name: &[u8], rules: Vec<u8>| [kind, name, b" ", &rules].concat();
+        let roles = self.roles().map(|(n, r)| line(b"role ", n, r.describe()));
+        roles.chain(self.users().map(|(n, u)| line(b"user ", n, u.rules.read().describe()))).collect()
+    }
+
+    /// `ACLDigest`: a fingerprint of the rules in effect, the SHA-256 of every `ACL LIST` line
+    /// combined with XOR.
+    pub fn digest(&self) -> String {
+        let mut digest = [0u8; 32];
+        for l in self.list() {
+            for (d, b) in digest.iter_mut().zip(sha256(&l)) {
+                *d ^= b;
+            }
+        }
+        hex(&digest)
+    }
+
     /// Delete every user but `default` and reset it to `on nopass ~* &* +@all` (tests, tenant
     /// reset).
     pub fn reset(&mut self) {
         let names: Vec<Bytes> = self.users.keys().filter(|k| &k[..] != b"default").map(|k| Bytes::copy_from_slice(k)).collect();
         let _ = self.del_users(&names);
         self.default.set_rules(Rules::default_user());
+        self.roles.clear();
         let mut log = self.log.lock();
         log.entries.clear();
     }
 }
 
-/// C-string view (Redis formats rules with `%s`).
+/// C-string view (Valkey formats rules with `%s`).
 fn cstr(b: &[u8]) -> &[u8] {
     b.iter().position(|&c| c == 0).map_or(b, |i| &b[..i])
 }
@@ -734,7 +898,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// `ACLMergeSelectorArguments`: a selector may be spread over several arguments.
+/// `ACLMergeSelectorArguments`: a selector may be spread over several arguments. The error is
+/// where one starts that never ends.
 fn merge_selectors(ops: &[Bytes]) -> Result<Vec<Vec<u8>>, String> {
     let mut out = Vec::with_capacity(ops.len());
     let mut open: Option<(usize, Vec<u8>)> = None;
@@ -754,7 +919,7 @@ fn merge_selectors(ops: &[Bytes]) -> Result<Vec<Vec<u8>>, String> {
         out.push(op.to_vec());
     }
     if let Some((i, _)) = open {
-        return Err(format!("Unmatched parenthesis in acl selector starting at '{}'.", redis_proto::escape(cstr(&ops[i]))));
+        return Err(redis_proto::escape(cstr(&ops[i])));
     }
     Ok(out)
 }
@@ -762,6 +927,19 @@ fn merge_selectors(ops: &[Bytes]) -> Result<Vec<Vec<u8>>, String> {
 /// Validate a user name for ACL SETUSER.
 pub fn valid_username(name: &[u8]) -> bool {
     !has_spaces(name)
+}
+
+/// Why a name can't be a role's (`ACLRoleNameError`).
+pub fn role_name_error(name: &[u8]) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("Role names can't be empty");
+    }
+    name.iter().find_map(|c| match c {
+        b',' => Some("Role names can't contain commas"),
+        b'"' | b'\'' | b'\\' => Some("Role names can't contain quotes or backslashes"),
+        b'!'..=b'~' => None,
+        _ => Some("Role names can only contain printable ASCII characters"),
+    })
 }
 
 /// The error reply for a denied command, after recording it in ACL LOG.
@@ -774,6 +952,7 @@ pub fn deny(acl: &RwLock<Acl>, client: &Client, full_name: &str, args: &[Bytes],
     };
     let object = match d.reason {
         Reason::Command => Bytes::copy_from_slice(full_name.as_bytes()),
+        Reason::Database if d.pos == 0 => Bytes::copy_from_slice(full_name.as_bytes()),
         _ => args[d.pos].clone(),
     };
     acl.read().log_entry(client, d.reason.into(), context, object, Bytes::copy_from_slice(client.user.name.as_bytes()));
@@ -781,6 +960,7 @@ pub fn deny(acl: &RwLock<Acl>, client: &Client, full_name: &str, args: &[Bytes],
         Reason::Command => format!("User {} has no permissions to run the '{}' command", client.user.name, full_name),
         Reason::Key => "No permissions to access a key".to_string(),
         Reason::Channel => "No permissions to access a channel".to_string(),
+        Reason::Database => "No permissions to access database".to_string(),
     };
     Reply::Error(match mode {
         Mode::Exec => format!(
@@ -789,6 +969,7 @@ pub fn deny(acl: &RwLock<Acl>, client: &Client, full_name: &str, args: &[Bytes],
                 Reason::Command => "no permission to execute the command or subcommand",
                 Reason::Key => "no permission to touch the specified keys",
                 Reason::Channel => "no permission to access one of the channels used as arguments",
+                Reason::Database => "no permission",
             }
         ),
         Mode::Script { .. } => format!("ERR ACL failure in script: {msg}"),
@@ -802,14 +983,15 @@ pub fn dryrun_message(user: &str, full_name: &str, args: &[Bytes], d: Denied) ->
         Reason::Command => format!("User {user} has no permissions to run the '{full_name}' command"),
         Reason::Key => format!("User {user} has no permissions to access the '{}' key", String::from_utf8_lossy(&args[d.pos])),
         Reason::Channel => format!("User {user} has no permissions to access the '{}' channel", String::from_utf8_lossy(&args[d.pos])),
+        Reason::Database => format!("User {user} has no permissions to access database {}", String::from_utf8_lossy(&args[d.pos])),
     }
 }
 
 /// Check (and log) a command the server layer executes itself (MONITOR, WAIT, SAVE…). `Err` is
 /// the reply to send instead.
-pub fn check_command(acl: &RwLock<Acl>, client: &Client, args: &[Bytes]) -> Result<(), Reply> {
+pub fn check_command(acl: &RwLock<Acl>, client: &Client, args: &[Bytes], databases: usize) -> Result<(), Reply> {
     let (cmd, full) = crate::engine::Engine::resolve_as(args, true)?;
-    match client.user.check(cmd, args) {
+    match client.user.check(cmd, args, client.databases(databases)) {
         Ok(()) => Ok(()),
         Err(d) => Err(deny(acl, client, full, args, d, Mode::Top)),
     }
@@ -817,7 +999,6 @@ pub fn check_command(acl: &RwLock<Acl>, client: &Client, args: &[Bytes]) -> Resu
 
 /// `ACL CAT <category>`: commands and subcommands in a category (`aclCatWithFlags`).
 pub fn commands_in_category(bit: u32) -> Vec<&'static str> {
-    // `aclCatWithFlags`: the command table's iteration order.
     let idx = index();
     let mut out = Vec::new();
     for e in crate::commands::order::commands() {
@@ -835,7 +1016,7 @@ pub fn commands_in_category(bit: u32) -> Vec<&'static str> {
 /// The full name (`config|get`) of a resolved command.
 pub fn full_name(cmd: &Command) -> Option<&'static str> {
     // A table of its own: resolving a subcommand (CONFIG GET) mustn't build the whole ACL index,
-    // whose key specs decode Redis' command metadata; only ACL checks of restricted users,
+    // whose key specs decode Valkey's command metadata; only ACL checks of restricted users,
     // ACL commands and key-spec lookups need that.
     static NAMES: std::sync::OnceLock<std::collections::HashMap<usize, &'static str, foldhash::fast::RandomState>> = std::sync::OnceLock::new();
     let names = NAMES.get_or_init(|| {

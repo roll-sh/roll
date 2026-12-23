@@ -67,6 +67,14 @@ import { demoSandboxPrice } from "./sandbox-sizes";
 // Standard shared machine on roll's fleet (docs/billing.md, "Machine prices"). No credits or plan fees.
 export const SANDBOX_RATE = demoSandboxPrice("shared", 2, 4, 8);
 
+/** Sleeping disk each plan has for free, in GB kept all month (`asleep_free_gb`, crates/roll-billing/src/plans.rs). */
+export const ASLEEP_FREE_GB = [
+  { plan: "Free", gb: 16 },
+  { plan: "Pro", gb: 40 },
+  { plan: "Team", gb: 200 },
+  { plan: "Scale", gb: 1000 },
+];
+
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
@@ -176,13 +184,13 @@ export const PRODUCTS: Product[] = [
     name: "Redis",
     group: "data",
     icon: Zap,
-    compat: "Redis 8 clients, RESP2 and RESP3",
+    compat: "Redis and Valkey clients, RESP2 and RESP3",
     what: "A Redis cache and key-value store.",
     insteadOf: "ElastiCache, Upstash, Redis Cloud",
     connect: "any Redis client, or its REST API",
     headline: "The Redis client you already have.",
     tagline: "Redis, durable on object storage, at zero when idle.",
-    blurb: "Tested byte for byte against Redis 8. Many tenants share a node, and an idle database costs only its storage.",
+    blurb: "Tested byte for byte against Valkey 9.2. Many tenants share a node, and an idle database costs only its storage.",
     features: [
       { icon: Plug, title: "Any client", body: "RESP2 and RESP3 over TCP or TLS with SNI, and an Upstash-compatible REST API for the edge." },
       { icon: HardDrive, title: "Durable", body: "Writes are kept on object storage, with an optional sync mode that acknowledges only once they're there." },
@@ -478,15 +486,15 @@ export const PRODUCTS: Product[] = [
     name: "Previews",
     group: "build",
     icon: Eye,
-    compat: "Every pull request, the whole project",
-    what: "A full copy of the project for every pull request.",
+    compat: "On demand, from a change or your working tree",
+    what: "Start a full-stack preview for the change you choose.",
     insteadOf: "a shared staging environment",
-    connect: "a pull request; roll does the rest",
-    headline: "One command, or every pull request.",
-    tagline: "A copy of the whole project for every pull request.",
-    blurb: "Services plus branches of Postgres, Redis, buckets, NoSQL, streams, queues, tasks and search, for each pull request, sleeping when nobody looks.",
+    connect: "roll preview up or a change you select",
+    headline: "Choose a change to preview.",
+    tagline: "Preview the change you choose.",
+    blurb: "Start a preview from your working tree or a specific pull request. Try the app at its own URL with isolated branches of your data, then stop it when you’re done.",
     features: [
-      { icon: Layers, title: "The whole stack", body: "Not just the app: every database and bucket the project uses is branched for the preview." },
+      { icon: Layers, title: "The whole stack", body: "Run the app alongside branches of its databases, buckets, queues and streams." },
       { icon: EyeOff, title: "Safe data", body: "Branch schema only, or mask the data on the way, so a preview never shows a real customer." },
       { icon: Moon, title: "It sleeps", body: "The whole preview sleeps, databases included, and wakes on the first request." },
       { icon: MessageSquare, title: "Where you review", body: "Statuses and comments on GitHub pull requests, and notes that turn into issues." },
@@ -571,7 +579,7 @@ export const PRODUCTS: Product[] = [
       { icon: Laptop, title: "Your machines", body: "roll agent up turns a laptop or a build box into a machine roll can run agents on. Provider logins never leave it." },
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
-      { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Only the disk costs money while it sleeps.` },
+      { icon: Box, title: "Sandboxes", body: `A shared sandbox with 2 vCPUs, 4 GB of RAM and 8 GB of disk runs for $${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour. Asleep it's free, up to ${ASLEEP_FREE_GB[0].gb} GB of disk on Free and ${ASLEEP_FREE_GB[1].gb} GB on Pro.` },
     ],
     scenes: [
       {

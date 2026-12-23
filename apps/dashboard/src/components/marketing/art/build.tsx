@@ -53,7 +53,7 @@ function Project({ x, y, copy = false }: { x: number; y: number; copy?: boolean 
       <path d="M64,50 C64,66 34,60 34,74 M64,50 C64,66 94,60 94,74" className={copy ? "stroke-subtle" : "stroke-line-2"} />
       {PROJECT.map((n) => (
         <g key={n.x}>
-          <rect x={n.x - 14} y={n.y - 14} width={28} height={28} rx={7} className={copy ? "stroke-muted" : "stroke-subtle"} />
+          <rect x={n.x - 14} y={n.y - 14} width={28} height={28} rx={7} className={copy ? "art-hit stroke-muted" : "stroke-subtle"} />
           <Glyph icon={n.icon} cx={n.x} cy={n.y} className={copy ? "text-fg" : "text-muted"} />
         </g>
       ))}
@@ -99,7 +99,7 @@ export function CodeArt() {
         <path key={y} d={`M-10,${y} C60,${y} 76,96 128,96`} className="stroke-subtle" strokeDasharray="4 4" {...flow(1.6 + i * 0.3, 8)} />
       ))}
       <path d="M-10,162 C40,162 60,162 92,162" className="stroke-line-2" strokeDasharray="3 4" />
-      <Cross cx={102} cy={162} />
+      <Cross cx={102} cy={162} className="art-failure stroke-subtle" />
       <T x={114} y={165} tone="faint" size={8.5}>
         failed its checks
       </T>
@@ -110,7 +110,7 @@ export function CodeArt() {
       <circle cx={174} cy={96} r={3} className="fill-accent" {...pulse(1.8)} />
       <circle cx={190} cy={96} r={3} className="fill-accent" {...pulse(1.8, 0.3)} />
       <circle cx={227} cy={96} r={9} className="stroke-fg" />
-      <Check cx={227} cy={96} />
+      <Check cx={227} cy={96} className="art-success stroke-fg" />
       <path d="M236,96 H330" className="stroke-fg" />
       {[258, 284, 310].map((x) => (
         <circle key={x} cx={x} cy={96} r={2.6} className="fill-fg" />
@@ -152,7 +152,7 @@ export function AgentsArt() {
               strokeDasharray={t.state === "done" ? undefined : "3 4"}
               {...(t.state === "done" ? {} : flow(1.5 + i * 0.25, 7))}
             />
-            <rect x={140} y={t.y} width={190} height={32} rx={8} className={waiting ? "fill-panel stroke-accent/70" : "fill-panel stroke-line-2"} />
+            <rect x={140} y={t.y} width={190} height={32} rx={8} className={waiting ? "art-hit fill-panel stroke-accent/70" : "fill-panel stroke-line-2"} />
             <T x={166} y={t.y + 14} tone={waiting ? "fg" : "muted"} size={9}>
               {t.agent}
             </T>
@@ -163,7 +163,7 @@ export function AgentsArt() {
             {waiting ? (
               <Beacon cx={153} cy={t.y + 16} r={2.6} />
             ) : t.state === "done" ? (
-              <Check cx={153} cy={t.y + 16} s={2.6} className="stroke-muted" />
+              <Check cx={153} cy={t.y + 16} s={2.6} className="art-success stroke-muted" />
             ) : (
               <circle cx={153} cy={t.y + 16} r={2.6} className="fill-muted" {...pulse(1.8, i * 0.4)} />
             )}

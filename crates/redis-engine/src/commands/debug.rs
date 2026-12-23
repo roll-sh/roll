@@ -16,7 +16,6 @@ pub struct Switches {
     /// SET-ACTIVE-EXPIRE: background expiry of keys and hash fields.
     pub active_expire: bool,
     /// SET-ALLOW-ACCESS-EXPIRED: logically expired keys and fields are served, not deleted.
-    pub allow_access_expired: bool,
     /// SET-SKIP-CHECKSUM-VALIDATION: RESTORE payloads and RDB files aren't checksummed.
     pub skip_checksum: bool,
     /// PAUSE-CRON: no background work.
@@ -37,7 +36,6 @@ impl Default for Switches {
     fn default() -> Self {
         Switches {
             active_expire: true,
-            allow_access_expired: false,
             skip_checksum: false,
             pause_cron: false,
             disable_deny_scripts: false,
@@ -64,27 +62,19 @@ const HELP: &[&str] = &[
     "    Hard crash and restart after a <milliseconds> delay (default 0).",
     "DIGEST",
     "    Output a hex signature representing the current DB content.",
-    "INTERNAL_SECRET",
-    "    Return the cluster internal secret (hashed with crc16) or error if not in cluster mode.",
     "DIGEST-VALUE <key> [<key> ...]",
     "    Output a hex signature of the values of all the specified keys.",
     "ERROR <string>",
-    "    Return a Redis protocol error with <string> as message. Useful for clients",
-    "    unit tests to simulate Redis errors.",
+    "    Return a RESP protocol error with <string> as message. Useful for clients",
+    "    unit tests to simulate error replies.",
     "LEAK <string>",
     "    Create a memory leak of the input string.",
     "LOG <message>",
     "    Write <message> to the server log.",
-    "DEFRAG-FRAG-CACHE-STATS",
-    "    Return hits counters for the defrag-side fragmentation cache.",
     "HTSTATS <dbid> [full]",
-    "    Return hash table statistics of the specified Redis database.",
+    "    Return hash table statistics of the specified database.",
     "HTSTATS-KEY <key> [full]",
     "    Like HTSTATS but for the hash table stored at <key>'s value.",
-    "KEYSIZES-HIST-ASSERT <0|1>",
-    "    Enable/disable keysizes histogram assertion after each command.",
-    "KEYMETA-AOF-DUMP <key>",
-    "    Return a DUMP payload without KeyMeta for an AOF rewrite.",
     "LOADAOF",
     "    Flush the AOF buffers on disk and reload the AOF in memory.",
     "REPLICATE <string>",
@@ -93,12 +83,27 @@ const HELP: &[&str] = &[
     "    Get or set a malloc tuning integer.",
     "MALLCTL-STR <key> [<val>]",
     "    Get or set a malloc tuning string.",
-    "OBJECT <key>",
+    "OBJECT <key> [fast]",
     "    Show low level info about `key` and associated value.",
+    "    Some fields of the default behavior may be time consuming to fetch,",
+    "    and `fast` can be passed to avoid fetching them.",
     "DROP-CLUSTER-PACKET-FILTER <packet-type>",
-    "    Drop all packets that match the filtered type. Set to -1 allow all packets.",
-    "ENABLE-KEYMETA-RUNTIME-REGISTRATION <0|1>",
-    "    Allow keymeta class registration outside server startup (for testing).",
+    "    Drop all packets that match the filtered type. Set to -1 allow all packets or -2 to drop all packets.",
+    "CLOSE-CLUSTER-LINK-ON-PACKET-DROP <0|1>",
+    "    This is valid only when DROP-CLUSTER-PACKET-FILTER is set to a valid packet type.",
+    "    When set to 1, the cluster link is closed after dropping a packet based on the filter.",
+    "DISABLE-CLUSTER-RANDOM-PING <0|1>",
+    "    Disable sending cluster ping to a random node every second.",
+    "DISABLE-CLUSTER-RECONNECTION <0|1>",
+    "    Disable cluster reconnection of cluster nodes.",
+    "CLUSTER-FAILOVER-DELAY <delay-ms>",
+    "    Override the failover delay. -1 is the default value, meaning don't",
+    "    override, values >= 0 will be used for the failover delay.",
+    "CLUSTER-FAILOVER-EPOCH <epoch>",
+    "    Force the next failover election started by this replica to run in",
+    "    the given epoch instead of currentEpoch+1. -1 (default) disables the",
+    "    override. It is consumed once: subsequent retries use currentEpoch+1",
+    "    again. Useful to make several replicas contend in the same epoch.",
     "OOM",
     "    Crash the server simulating an out-of-memory error.",
     "PANIC",
@@ -132,13 +137,16 @@ const HELP: &[&str] = &[
     "SEGFAULT",
     "    Crash the server with sigsegv.",
     "SET-ACTIVE-EXPIRE <0|1>",
-    "    Setting it to 0 disables expiring keys (and hash-fields) in background ",
-    "    when they are not accessed (otherwise the Redis behavior). Setting it",
-    "    to 1 reenables back the default.",
-    "SET-ALLOW-ACCESS-EXPIRED <0|1>",
-    "    Setting it to 0 prevents access to expired keys (and hash-fields),",
-    "    simulating the standard Redis behavior. Setting it to 1 allows",
-    "    access to expired keys (and hash-fields) without triggering deletion.",
+    "    Setting it to 0 disables expiring keys in background when they are not",
+    "    accessed (otherwise the behavior). Setting it to 1 reenables back the",
+    "    default.",
+    "SWEEP-TRACKING-TABLE",
+    "    Synchronously sweep the whole tracking table until every ID left in it",
+    "    references a connected client.",
+    "SET-DISABLE-DENY-SCRIPTS <0|1>",
+    "    Setting it to 1 allows scripts to run commands marked with the NOSCRIPT",
+    "    flag, which are normally not allowed from scripts. Setting it to 0",
+    "    restores the default behavior.",
     "QUICKLIST-PACKED-THRESHOLD <size>",
     "    Sets the threshold for elements to be inserted as plain vs packed nodes",
     "    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.",
@@ -149,7 +157,7 @@ const HELP: &[&str] = &[
     "STRINGMATCH-TEST",
     "    Run a fuzz tester against the stringmatchlen() function.",
     "STRUCTSIZE",
-    "    Return the size of different Redis core C structures.",
+    "    Return the size of different core C structures.",
     "LISTPACK <key>",
     "    Show low level info about the listpack encoding of <key>.",
     "QUICKLIST <key> [<0|1>]",
@@ -165,24 +173,37 @@ const HELP: &[&str] = &[
     "    In case RESET is provided the peak reset time will be restored to the default value",
     "REPLYBUFFER RESIZING <0|1>",
     "    Enable or disable the reply buffer resize cron job",
-    "REPLY-COPY-AVOIDANCE <0|1>",
-    "    Enable/disable reply copy avoidance optimization.",
-    "REPL-PAUSE <clear|after-fork|before-rdb-channel|on-streaming-repl-buf>",
-    "    Pause the server's main process during various replication steps.",
+    "PAUSE-AFTER-FORK <0|1>",
+    "    Stop the server's main process after fork.",
+    "PAUSE-BEFORE-PSYNC <0|1>",
+    "    Stop the server's main process before sending PSYNC.",
+    "DELAY-RDB-CLIENT-FREE-SECONDS <seconds>",
+    "    Grace period in seconds for replica main channel to establish psync.",
     "DICT-RESIZING <0|1>",
     "    Enable or disable the main dict and expire dict resizing.",
-    "SCRIPT <LIST|<sha>>",
-    "    Output SHA and content of all scripts or of a specific script with its SHA.",
-    "MARK-INTERNAL-CLIENT [UNMARK]",
-    "    Promote the current connection to an internal connection.",
-    "ASM-FAILPOINT <channel> <state>",
-    "    Set a fail point for the specified channel and state for cluster atomic slot migration.",
-    "ASM-TRIM-METHOD <default|none|active|bg> <active-trim-delay> ",
-    "    Disable trimming or force active/background trimming for cluster atomic slot migration.",
-    "    Active trim delay is used only when method is 'active'. If it is negative,",
-    "    active trim is disabled.",
+    "HASHTABLE-CAN-ABORT-SHRINK <0|1>",
+    "    Enable or disable the hashtable shrink abort.",
+    "CLIENT-ENFORCE-REPLY-LIST <0|1>",
+    "    When set to 1, it enforces the use of the client reply list directly",
+    "    and avoids using the client's static buffer.",
+    "SLOTMIGRATION PREVENT-PAUSE <0|1>",
+    "    When set to 1, slot migrations will be prevented from pausing on the source node.",
+    "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
+    "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
+    "FORCE-FREE-PRIMARY-ASYNC <0|1>",
+    "    Force freeClient on primary to use async path.",
+    "PROTECT-CLIENT <id>",
+    "    Protect a client from being freed, forcing deferred close.",
+    "FORCE-TLS-WRITE-ERROR <0|1>",
+    "    Force TLS write error for testing.",
+    "BIO-DRAIN <type>",
+    "    Wait for the specified bio job queue to become empty.",
+    "SET-CLOSE-AFTER-REPLY <id>",
+    "    Mark a client to be closed after its pending replies are written.",
     "CLUSTERLINK KILL <to|from|all> <node-id>",
     "    Kills the link based on the direction to/from (both) with the provided node.",
+    "CLUSTER-REPLICA-PRIORITY <node-id>",
+    "    Return the replica priority this node knows about <node-id>.",
     "HELP",
     "    Print this help.",
 ];
@@ -243,8 +264,26 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             let delay = if n >= 3 { int(&args[2])?.max(0) as u64 } else { 0 };
             restart(cx, delay)
         }
-        _ if (is("keysizes-hist-assert") || is("allocsize-slots-assert") || is("drop-cluster-packet-filter")) && n == 3 => {
+        _ if is("drop-cluster-packet-filter") && n == 3 => {
             int(&args[2])?;
+            Ok(Reply::Ok)
+        }
+        _ if is("cluster-failover-delay") && n == 3 => {
+            if super::lists::long_in(&args[2], i32::MIN as i64, i32::MAX as i64, None)? < -1 {
+                return Err(Error::new("ERR delay-ms must be -1 (default) or a non-negative value in ms"));
+            }
+            Ok(Reply::Ok)
+        }
+        _ if is("cluster-failover-epoch") && n == 3 => {
+            if int(&args[2])? < -1 {
+                return Err(Error::new("ERR epoch must be -1 (default) or a non-negative value"));
+            }
+            Ok(Reply::Ok)
+        }
+        _ if is("slotmigration") && n == 4 => {
+            if !eq(&args[2], "prevent-pause") && !eq(&args[2], "prevent-failover") {
+                return Err(syntax(args));
+            }
             Ok(Reply::Ok)
         }
         _ if is("log") && n == 3 => {
@@ -255,24 +294,23 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         _ if is("reload") => reload(cx, args),
         _ if is("loadaof") => loadaof(cx),
         _ if is("object") && n == 3 => object(cx, &args[2]),
-        _ if is("keymeta-aof-dump") && n == 3 => {
-            let now = cx.now;
-            Ok(match cx.eng.dbs[cx.client.db].keys.get(&args[2]) {
-                Some(e) => Reply::Bulk(crate::rdb::dump(e.value(), now).into()),
-                None => Reply::Nil,
-            })
-        }
         _ if is("sdslen") && n == 3 => {
             let key = &args[2];
             let Some(e) = cx.eng.dbs[cx.client.db].keys.get(key) else { return Err(NO_KEY) };
             match e.value() {
-                ValueRef::Str(s) => crate::object::sdslen(&e, key.len(), s).map(Reply::Status).ok_or(Error::new("ERR Not an sds encoded string.")),
+                ValueRef::Str(s) if e.encoding(key.len()) != "int" => Ok(Reply::Status(format!(
+                    "key_sds_len:{} key_sds_avail:0 obj_alloc:{} val_sds_len:{} val_sds_avail:0 val_alloc:{}",
+                    key.len(),
+                    crate::value::KEY_OVERHEAD + key.len(),
+                    s.len(),
+                    e.value_mem()
+                ))),
                 _ => Err(Error::new("ERR Not an sds encoded string.")),
             }
         }
         _ if is("listpack") && n == 3 => {
             let Some(e) = cx.get_entry(&args[2]) else { return Err(NO_KEY) };
-            if !matches!(e.value().encoding(), "listpack" | "listpackex") {
+            if e.value().encoding() != "listpack" {
                 return Err(Error::new("ERR Not a listpack encoded object."));
             }
             Ok(Reply::status("Listpack structure printed on stdout"))
@@ -286,7 +324,6 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         }
         _ if is("populate") && (3..=5).contains(&n) => populate(cx, args),
         _ if is("digest") && n == 2 => Ok(Reply::Status(hex(&dataset_digest(cx.eng)))),
-        _ if is("internal_secret") && n == 2 => Err(Error::new("ERR Internal secret is missing")),
         _ if is("digest-value") => {
             let db = &cx.eng.dbs[cx.client.db];
             Ok(Reply::Array(
@@ -314,10 +351,7 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             cx.eng.debug.active_expire = flag();
             Ok(Reply::Ok)
         }
-        _ if is("set-allow-access-expired") && n == 3 => {
-            cx.eng.debug.allow_access_expired = flag();
-            Ok(Reply::Ok)
-        }
+        _ if is("sweep-tracking-table") && n == 2 => Ok(Reply::Ok),
         _ if is("quicklist-packed-threshold") && n == 3 => {
             match std::str::from_utf8(&args[2]).ok().and_then(crate::config::memtoull) {
                 Some(sz) if sz <= (1 << 32) - (1 << 20) => cx.eng.debug.packed_threshold = sz as usize,
@@ -329,7 +363,26 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             cx.eng.debug.skip_checksum = flag();
             Ok(Reply::Ok)
         }
-        _ if (is("enable-keymeta-runtime-registration") || is("aof-flush-sleep") || is("reply-copy-avoidance")) && n == 3 => Ok(Reply::Ok),
+        // What roll's server has no such machinery for: accepted, as the cluster bus and
+        // replication tests set them.
+        _ if n == 3
+            && [
+                "aof-flush-sleep",
+                "close-cluster-link-on-packet-drop",
+                "disable-cluster-random-ping",
+                "disable-cluster-reconnection",
+                "pause-after-fork",
+                "pause-before-psync",
+                "delay-rdb-client-free-seconds",
+                "hashtable-can-abort-shrink",
+                "client-enforce-reply-list",
+                "force-free-primary-async",
+            ]
+            .iter()
+            .any(|s| is(s)) =>
+        {
+            Ok(Reply::Ok)
+        }
         // `dictResizeAllowed`: the keyspace and expires tables stop growing and shrinking.
         _ if is("dict-resizing") && n == 3 => {
             let on = flag();
@@ -352,8 +405,7 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             out.extend_from_slice(b"\r\n");
             Ok(Reply::Raw(out.into()))
         }
-        _ if is("structsize") && n == 2 => Ok(Reply::bulk("bits:64 robj:16 dictentry:24 sdshdr5:1 sdshdr8:3 sdshdr16:5 sdshdr32:9 sdshdr64:17 ")),
-        _ if is("defrag-frag-cache-stats") => Ok(Reply::Verbatim("txt", Bytes::from_static(b"defrag_frag_cache_hits:0\r\n"))),
+        _ if is("structsize") && n == 2 => Ok(Reply::bulk("bits:64 robj:16 dictentry:16 sdshdr5:1 sdshdr8:3 sdshdr16:5 sdshdr32:9 sdshdr64:17 ")),
         _ if is("htstats") && n >= 3 => {
             let dbid = int(&args[2])?;
             if dbid < 0 || dbid >= cx.eng.dbs.len() as i64 {
@@ -385,7 +437,7 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             cx.eng.server_actions.push(ServerAction::ChangeReplId);
             Ok(Reply::Ok)
         }
-        _ if is("stringmatch-test") && n == 2 => Ok(Reply::status("Apparently Redis did not crash: test passed")),
+        _ if is("stringmatch-test") && n == 2 => Ok(Reply::status("Apparently the server did not crash: test passed")),
         _ if is("set-disable-deny-scripts") && n == 3 => {
             cx.eng.debug.disable_deny_scripts = flag();
             Ok(Reply::Ok)
@@ -418,27 +470,9 @@ pub fn debug(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             }
             Ok(Reply::Ok)
         }
-        _ if is("repl-pause") && n == 3 => {
-            if !["clear", "after-fork", "before-rdb-channel", "on-streaming-repl-buf"].iter().any(|p| eq(&args[2], p)) {
-                return Err(syntax(args));
-            }
-            Ok(Reply::Ok)
-        }
-        _ if is("script") && n == 3 => script(cx, args),
-        _ if is("mark-internal-client") && n < 4 => {
-            if n == 2 {
-                cx.client.internal = true;
-            } else if eq(&args[2], "unmark") {
-                cx.client.internal = false;
-            } else {
-                return Err(syntax(args));
-            }
-            Ok(Reply::Ok)
-        }
-        _ if is("asm-failpoint") && n == 4 => Err(Error::new("ERR Failed to set ASM fail point")),
-        _ if is("asm-trim-method") && n >= 3 => Err(Error::new("ERR Failed to set ASM trim method")),
-        _ if is("clusterlink") && n == 5 && eq(&args[2], "kill") => Err(Error::new("ERR Debug option only available for cluster mode enabled setup!")),
-        _ => Err(syntax(args)),
+        _ if (is("clusterlink") && n == 5 && eq(&args[2], "kill")) || (is("cluster-replica-priority") && n == 3) => Err(Error::new("ERR Debug option only available for cluster mode enabled setup!")),
+        // What no other subcommand took goes to the cluster's.
+        _ => Err(Error::new("ERR Debug option only available for cluster mode enabled setup!")),
     }
 }
 
@@ -450,10 +484,7 @@ fn kvstore_stats(len: usize, stats: Vec<DictStats>, full: bool) -> String {
 /// DEBUG OBJECT key
 fn object(cx: &mut Cx, key: &[u8]) -> CmdResult {
     let now = cx.now;
-    let Some(mut e) = cx.eng.dbs[cx.client.db].keys.get_mut(key) else { return Err(NO_KEY) };
-    if let Some(v) = e.aggregate_mut() {
-        v.prepare_save();
-    }
+    let Some(e) = cx.eng.dbs[cx.client.db].keys.get_mut(key) else { return Err(NO_KEY) };
     let e = e.into_ref();
     let mut extra = String::new();
     if let ValueRef::List(l) = e.value()
@@ -471,7 +502,7 @@ fn object(cx: &mut Cx, key: &[u8]) -> CmdResult {
         "Value at:{:p} refcount:1 encoding:{} serializedlength:{} lru:{} lru_seconds_idle:{}{extra}",
         e.addr(),
         e.encoding(key.len()),
-        crate::rdb::saved_len(e.value(), now),
+        crate::rdb::saved_len(e.value()),
         e.lru() & crate::engine::LRU_CLOCK_MAX,
         Engine::idle_secs(&e, now),
     )))
@@ -498,7 +529,7 @@ fn populate(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         if size != 0 {
             val.resize(size, 0);
         }
-        cx.set_encoded(&key, Value::Str(Str::from_slice(&val)), false, true, crate::object::ENC_STR);
+        cx.set_encoded(&key, Value::Str(Str::from_slice(&val)), false, crate::object::ENC_STR);
     }
     cx.changes(0);
     Ok(Reply::Ok)
@@ -519,7 +550,6 @@ fn reload(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             return Err(Error::new("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options."));
         }
     }
-    cx.eng.backup_failed("debug reload executed");
     let now = cx.now;
     let mut image = Vec::new();
     cx.eng.write_rdb(&mut image, now).map_err(|_| Error::new("ERR"))?;
@@ -534,7 +564,6 @@ fn reload(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 /// DEBUG LOADAOF: with the AOF on, the dataset reloaded from it (an image of the current data,
 /// which the AOF holds); with it off there is nothing to load, after emptying the dataset.
 fn loadaof(cx: &mut Cx) -> CmdResult {
-    cx.eng.backup_failed("debug loadaof executed");
     let aof = cx.eng.persist.aof != persist::AofState::Off || cx.eng.host.as_ref().is_some_and(|h| h.aof_enabled());
     let mut image = Vec::new();
     if aof {
@@ -550,10 +579,8 @@ fn loadaof(cx: &mut Cx) -> CmdResult {
     r
 }
 
-/// `emptyData(-1, …)`: every database and the function libraries (its FLUSHDB event takes the
-/// search indexes and dictionaries, RediSearch's `onFlush`).
+/// `emptyData(-1, …)`: every database and the function libraries.
 fn empty_data(cx: &mut Cx) {
-    cx.eng.search.flush();
     cx.eng.flush_all();
     cx.eng.scripting.flush_functions();
 }
@@ -624,28 +651,6 @@ fn protocol(cx: &mut Cx, name: &[u8]) -> CmdResult {
     } else {
         return Err(Error::new("ERR Wrong protocol type name. Please use one of the following: string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false"));
     })
-}
-
-/// DEBUG SCRIPT LIST | sha: the EVAL scripts' bodies go to the log.
-fn script(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    if cx.cfg().get(b"hide-user-data-from-log").first().is_some_and(|(_, v)| v == "yes") {
-        return Err(Error::new("ERR DEBUG SCRIPT is disabled when hide-user-data-from-log is enabled"));
-    }
-    let a = &args[2];
-    if eq(a, "list") {
-        for (sha, body) in cx.eng.scripting.eval_scripts() {
-            tracing::warn!("SCRIPT SHA: {sha}\n{}", String::from_utf8_lossy(body));
-        }
-    } else if a.len() == 40 {
-        let sha = String::from_utf8_lossy(a);
-        let Some(body) = cx.eng.scripting.eval_script(&sha) else {
-            return Err(Error::new("NOSCRIPT No matching script. Please use EVAL."));
-        };
-        tracing::warn!("SCRIPT SHA: {sha}\n{}", String::from_utf8_lossy(body));
-    } else {
-        return Err(syntax(args));
-    }
-    Ok(Reply::Ok)
 }
 
 /// `CLIENT_MEM_USAGE_BUCKET_MIN_LOG` / `MAX_LOG`.
@@ -732,8 +737,6 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
         ValueRef::ZSet(_) => 3,
         ValueRef::Hash(_) => 4,
         ValueRef::Stream(_) => 6,
-        ValueRef::Array(_) => 7,
-        ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::VSet(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => 5,
     };
     mix_digest(d, &ty.to_be_bytes());
     match v {
@@ -749,13 +752,10 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
             }
         }
         ValueRef::Hash(h) => {
-            for (f, v, ttl) in h.iter() {
+            for (f, v, _) in h.iter() {
                 let mut ed = [0u8; 20];
                 mix_digest(&mut ed, f);
                 mix_digest(&mut ed, v);
-                if ttl != 0 {
-                    xor_digest(&mut ed, b"!!hexpire!!");
-                }
                 xor_digest(d, &ed);
             }
         }
@@ -767,36 +767,6 @@ fn object_digest(d: &mut [u8; 20], v: ValueRef<'_>, expire: i64) {
                     mix_digest(d, v);
                 }
             }
-        }
-        ValueRef::Array(a) => {
-            let mut next = 0;
-            for (idx, v) in a.iter() {
-                for _ in next..idx {
-                    mix_digest(d, b"(null)");
-                }
-                mix_digest(d, &v.text());
-                next = idx + 1;
-            }
-            for _ in next..a.len() {
-                mix_digest(d, b"(null)");
-            }
-        }
-        // RedisJSON, RedisBloom, RedisTimeSeries and RediSearch's tries have no digest callback:
-        // only the type counts.
-        ValueRef::Json(_) | ValueRef::Sketch(_) | ValueRef::Ts(_) | ValueRef::Sug(_) => {}
-        // A module digest: each sequence mixed from zero, the sequences xor'ed together.
-        ValueRef::VSet(v) => {
-            let mut x = [0u8; 20];
-            v.digest_sequences(|seq| {
-                let mut o = [0u8; 20];
-                for part in seq {
-                    mix_digest(&mut o, part);
-                }
-                for (a, b) in x.iter_mut().zip(o) {
-                    *a ^= b;
-                }
-            });
-            xor_digest(d, &x);
         }
     }
     if expire != 0 {

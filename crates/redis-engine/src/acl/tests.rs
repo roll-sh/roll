@@ -26,7 +26,7 @@ fn describe(r: &Rules) -> String {
 fn check(r: &Rules, line: &str) -> Result<(), Denied> {
     let a = args(line);
     let (cmd, _) = Engine::resolve(&a).unwrap_or_else(|e| panic!("{line}: {e:?}"));
-    r.check(cmd, &a)
+    r.check(cmd, &a, crate::acl::Databases { current: 0, count: 16 })
 }
 
 fn denied(reason: Reason, pos: usize) -> Result<(), Denied> {
@@ -35,8 +35,8 @@ fn denied(reason: Reason, pos: usize) -> Result<(), Denied> {
 
 #[test]
 fn describe_new_and_default_users() {
-    assert_eq!(describe(&Rules::new()), "off sanitize-payload resetchannels -@all");
-    assert_eq!(describe(&Rules::default_user()), "on nopass sanitize-payload ~* &* +@all");
+    assert_eq!(describe(&Rules::new()), "off resetchannels -@all");
+    assert_eq!(describe(&Rules::default_user()), "on nopass ~* &* +@all");
 }
 
 #[test]
@@ -45,23 +45,23 @@ fn describe_keeps_rule_order_and_normalises() {
     assert_eq!(
         describe(&r),
         format!(
-            "on sanitize-payload #{} %R~r* %W~w* ~a* resetchannels &ch* -@all +get +@string -set +config|get +select|0 (~x* resetchannels -@all +@keyspace)",
+            "on #{} %R~r* %W~w* ~a* resetchannels &ch* -@all +get +@string -set +config|get +select|0 (~x* resetchannels -@all +@keyspace)",
             hash_password(b"p1")
         )
     );
     // A later rule for the same command replaces the earlier one; a command rule drops its
     // subcommand rules; +@all / -@all reset the list.
     let r = rules("+@all -@string +get -get +set");
-    assert_eq!(describe(&r), "off sanitize-payload resetchannels +@all -@string -get +set");
+    assert_eq!(describe(&r), "off resetchannels +@all -@string -get +set");
     let r = rules("+config|get +config|set -config");
-    assert_eq!(describe(&r), "off sanitize-payload resetchannels -@all -config");
+    assert_eq!(describe(&r), "off resetchannels -@all -config");
     let r = rules("nocommands +get allcommands");
-    assert_eq!(describe(&r), "off sanitize-payload resetchannels +@all");
+    assert_eq!(describe(&r), "off resetchannels +@all");
     let r = rules("-@all +GET +Config|Get +@STRING +SELECT|1 +select|2 +select|1");
-    assert_eq!(describe(&r), "off sanitize-payload resetchannels -@all +get +config|get +@string +select|2 +select|1");
+    assert_eq!(describe(&r), "off resetchannels -@all +get +config|get +@string +select|2 +select|1");
     // Pattern flags merge; `%RW` with no `~` is an empty pattern.
     let r = rules("%R~k %W~k %RW &");
-    assert_eq!(describe(&r), "off sanitize-payload ~k ~ resetchannels & -@all");
+    assert_eq!(describe(&r), "off ~k ~ resetchannels & -@all");
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn set_user_is_atomic_and_reports_redis_errors() {
     let e = acl.set_user(b"bob", &args("(~x +get")).unwrap_err();
     assert_eq!(e, "Unmatched parenthesis in acl selector starting at '(~x'.");
     acl.set_user(b"bob", &args("on ( ~x +get )")).unwrap();
-    assert_eq!(describe(&acl.user(b"bob").unwrap().rules()), "on sanitize-payload resetchannels -@all (~x resetchannels -@all +get)");
+    assert_eq!(describe(&acl.user(b"bob").unwrap().rules()), "on resetchannels -@all (~x resetchannels -@all +get)");
     let e = acl.set_user(b"bob", &args("off (~y +nosuch)")).unwrap_err();
     assert_eq!(e, "Error in ACL SETUSER modifier '(~y +nosuch)': Unknown command or category name in ACL");
     assert!(acl.user(b"bob").unwrap().enabled());
@@ -206,7 +206,7 @@ fn selectors_pick_the_most_specific_error() {
 }
 
 #[test]
-fn categories_match_redis() {
+fn categories_match_valkey() {
     let cats = |name: &str| categories_of(lookup(name.as_bytes()).unwrap());
     assert_eq!(cats("get"), ["read", "string", "fast"]);
     assert_eq!(cats("set"), ["write", "string", "slow"]);
@@ -218,9 +218,7 @@ fn categories_match_redis() {
     assert_eq!(full_name(lookup_sub(config, b"get").unwrap()), Some("config|get"));
     let string = commands_in_category(category_bit(b"STRING").unwrap());
     assert!(string.contains(&"get") && string.contains(&"set") && !string.contains(&"del"));
-    let json = commands_in_category(category_bit(b"json").unwrap());
-    assert!(json.contains(&"json.get") && json.contains(&"json.set") && json.len() == 25);
-    assert_eq!(CATEGORIES.len(), 30);
+    assert_eq!(CATEGORIES.len(), 22);
 }
 
 #[test]
@@ -346,12 +344,14 @@ fn dryrun_and_getuser_replies() {
     assert_eq!(
         run(&mut eng, &mut c, "ACL GETUSER bob"),
         Reply::Map(vec![
-            (Reply::bulk("flags"), Reply::Set(vec![Reply::bulk("on"), Reply::bulk("nopass"), Reply::bulk("sanitize-payload")])),
+            (Reply::bulk("flags"), Reply::Set(vec![Reply::bulk("on"), Reply::bulk("nopass")])),
             (Reply::bulk("passwords"), Reply::Array(vec![])),
             (Reply::bulk("commands"), Reply::bulk("-@all +get +publish")),
             (Reply::bulk("keys"), Reply::bulk("~k*")),
             (Reply::bulk("channels"), Reply::bulk("&ch")),
+            (Reply::bulk("databases"), Reply::bulk("alldbs")),
             (Reply::bulk("selectors"), Reply::Array(vec![])),
+            (Reply::bulk("roles"), Reply::Array(vec![])),
         ])
     );
     match run(&mut eng, &mut c, "ACL GENPASS 5") {

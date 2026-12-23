@@ -2,6 +2,7 @@
   "name": "@roll/previews",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "For a team's own tests against roll previews: the CI bypass on the preview's own origin, and snapshots for its visual review",
   "type": "module",
   "sideEffects": false,

@@ -12,6 +12,7 @@
 mod alerts;
 pub mod api;
 pub mod audit;
+pub mod beta;
 mod deletion;
 pub mod domains;
 pub mod ema;
@@ -203,6 +204,17 @@ CREATE TABLE IF NOT EXISTS domain_policy (
     id INTEGER PRIMARY KEY,
     policy TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS beta_requests (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    login TEXT,
+    via TEXT NOT NULL,
+    asked_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at INTEGER
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS passkey_challenges (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -276,6 +288,10 @@ const CODE_TRIES: i64 = 5;
 /// Sign-in mails an hour to addresses with no account and no invite, all together (people
 /// joining by their domain): a made-up address costs a mail, so they're few.
 const JOIN_MAILS_PER_HOUR: i64 = 60;
+/// The same while the beta lets anyone ask to join (`beta.rs`), and how many of them one network
+/// (`places::network_of`) may ask for.
+const BETA_MAILS_PER_HOUR: i64 = 300;
+const BETA_MAILS_PER_NETWORK: i64 = 20;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -1197,6 +1213,7 @@ impl Accounts {
                 params![id, email, handle, name, admin, claim, by, now],
             )?;
             c.execute("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ?", params![now, id, new.invite_id])?;
+            beta::joined(c, &email)?;
             if let Some((provider, subject, login)) = new.identity {
                 c.execute(
                     "INSERT INTO identities (provider, subject, user_id, email, login, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1234,11 +1251,12 @@ impl Accounts {
     }
 
     /// A new account for a person an SSO connection vouched for (its sign-in with `provision`, or
-    /// its SCIM), or one who joined by their address's domain (`by` `domain`): never an admin,
-    /// invited by `by`, linked to `identity` (`(provider, subject, login)`) when there is one.
-    pub(crate) fn provision_user(&self, email: &str, name: Option<&str>, identity: Option<(&str, &str, &str)>, by: &str) -> Result<String> {
+    /// its SCIM), one who joined by their address's domain (`by` `domain`), or one an admin let into
+    /// the beta (`beta`): never an admin, invited by `by`, linked to `identity` (`(provider,
+    /// subject, login)`) when there is one. `hint`: a handle to try first (a GitHub login).
+    pub(crate) fn provision_user(&self, email: &str, name: Option<&str>, identity: Option<(&str, &str, &str)>, by: &str, hint: Option<&str>) -> Result<String> {
         self.domain_ok(email)?;
-        let handle = self.pick_handle(None, email)?;
+        let handle = self.pick_handle(hint, email)?;
         let id = new_id("usr");
         let now = self.db.now_ms()?;
         let name: String = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&handle).chars().take(100).collect();
@@ -1250,6 +1268,7 @@ impl Accounts {
                 "INSERT INTO users (id, email, handle, name, admin, disabled, code_owner_id, invited_by, created_at) VALUES (?, ?, ?, ?, 0, 0, NULL, ?, ?)",
                 params![id, email, handle, name, by, now],
             )?;
+            beta::joined(c, email)?;
             if let Some((provider, subject, login)) = identity {
                 c.execute("INSERT INTO identities (provider, subject, user_id, email, login, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![provider, subject, id, email, login, now])?;
             }
@@ -1416,23 +1435,31 @@ impl Accounts {
     /// which it was. `browser` is the asking browser's binding cookie (kept as its hash): the link
     /// signs that browser in at once, and asks any other first. `return_to` is where the link lands.
     pub fn email_start(&self, challenge: &str, email: &str, invite: Option<&str>, browser: Option<&str>, return_to: Option<&str>) -> Result<Option<Mail>> {
-        self.email_challenge(challenge, email, invite, Some((browser, return_to)))
+        self.email_start_from(challenge, email, invite, browser, return_to, None)
+    }
+
+    /// [`Self::email_start`], asked for from `ip`: someone new asking to join the beta is counted
+    /// against their network.
+    pub(crate) fn email_start_from(&self, challenge: &str, email: &str, invite: Option<&str>, browser: Option<&str>, return_to: Option<&str>, ip: Option<std::net::IpAddr>) -> Result<Option<Mail>> {
+        self.email_challenge(challenge, email, invite, Some((browser, return_to)), ip)
     }
 
     /// A code alone, to a person's own address, to confirm it's them (sudo mode): no link, since
     /// nothing is signing in.
     pub(crate) fn email_code(&self, challenge: &str, email: &str) -> Result<Option<Mail>> {
-        self.email_challenge(challenge, email, None, None)
+        self.email_challenge(challenge, email, None, None, None)
     }
 
     /// `link`: the mail carries a sign-in link too, for the browser and the way back given.
-    fn email_challenge(&self, challenge: &str, email: &str, invite: Option<&str>, link: Option<(Option<&str>, Option<&str>)>) -> Result<Option<Mail>> {
+    fn email_challenge(&self, challenge: &str, email: &str, invite: Option<&str>, link: Option<(Option<&str>, Option<&str>)>, ip: Option<std::net::IpAddr>) -> Result<Option<Mail>> {
         let email = normalize_email(email)?;
         let policy = self.domain_policy()?;
         if !policy.allows(&email) {
             return Ok(None);
         }
         let user = self.db.read(|c| c.query_row("SELECT id, disabled FROM users WHERE email = ?", [email.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).optional())?;
+        // Someone new asking to join the beta: their mail says so.
+        let mut asking = false;
         let (user_id, invite_id) = match (user, invite.map(str::trim).filter(|t| !t.is_empty())) {
             (Some((_, true)), _) => return Ok(None),
             (Some((u, false)), _) => (Some(u), None),
@@ -1442,14 +1469,26 @@ impl Accounts {
             },
             (None, None) => match self.invite_for(&email)? {
                 Some(inv) => (None, Some(inv)),
-                // Nobody added them: their domain alone lets them in, so made-up addresses there
-                // cost mails. Few an hour go out, and the counters such addresses leave are swept.
-                None if policy.joins(&email) => {
-                    if !self.attempt("join-mails", JOIN_MAILS_PER_HOUR, 60 * MINUTE)? {
+                // Nobody added them: their domain alone lets them in, or the beta takes anyone's
+                // name, so made-up addresses cost mails. Few an hour go out, and the counters such
+                // addresses leave are swept.
+                None if policy.joins(&email) || policy.beta => {
+                    let hour_ago = self.db.now_ms()? - 60 * MINUTE;
+                    self.db.write(|c| c.execute("DELETE FROM throttle WHERE (key LIKE 'send:%' OR key LIKE 'beta-from:%') AND since <= ?", [hour_ago]))?;
+                    let within = if policy.joins(&email) {
+                        self.attempt("join-mails", JOIN_MAILS_PER_HOUR, 60 * MINUTE)?
+                    } else if self.beta_approved(&email)? {
+                        // An admin let this address in: it's as good as an invite.
+                        true
+                    } else {
+                        asking = true;
+                        let from = ip.map(places::network_of);
+                        // The network first: one that's past its own share uses up nobody else's.
+                        from.map_or(Ok(true), |n| self.attempt(&format!("beta-from:{n}"), BETA_MAILS_PER_NETWORK, 60 * MINUTE))? && self.attempt("beta-mails", BETA_MAILS_PER_HOUR, 60 * MINUTE)?
+                    };
+                    if !within {
                         return Ok(None);
                     }
-                    let hour_ago = self.db.now_ms()? - 60 * MINUTE;
-                    self.db.write(|c| c.execute("DELETE FROM throttle WHERE key LIKE 'send:%' AND since <= ?", [hour_ago]))?;
                     (None, None)
                 }
                 None => return Ok(None),
@@ -1476,9 +1515,13 @@ impl Accounts {
         let (text, html) = match &token {
             Some(t) => {
                 let url = zeroize::Zeroizing::new(format!("{}/signin?link={}", self.config.web_url, **t));
-                let text = format!("Sign in to roll with this link:\n\n{}\n\nOr enter this code where you asked for it: {}\n\n{foot}\n", *url, *code);
-                let lead = format!("Press the button to sign in as {email}.");
-                let html = mail::page(&mail::Page { web: &self.config.web_url, heading: "Sign in to roll", lead: &lead, button: Some(("Sign in to roll", url.as_str())), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
+                let (heading, does, lead, foot) = if asking {
+                    ("Join the roll beta", "Confirm your address", format!("Press the button to confirm {email} and get on the list."), "Both work once, for the next 10 minutes. If you didn't ask to join roll, ignore this mail: nothing happens without it.")
+                } else {
+                    ("Sign in to roll", "Sign in to roll", format!("Press the button to sign in as {email}."), foot)
+                };
+                let text = format!("{does} with this link:\n\n{}\n\nOr enter this code where you asked for it: {}\n\n{foot}\n", *url, *code);
+                let html = mail::page(&mail::Page { web: &self.config.web_url, heading, lead: &lead, button: Some((does, url.as_str())), code: Some((code.as_str(), "Or enter this code where you asked for it:")), foot });
                 (text, Some(html))
             }
             None => {
@@ -1487,7 +1530,8 @@ impl Accounts {
                 (format!("Your roll code is {}.\n\n{foot}\n", *code), Some(html))
             }
         };
-        Ok(Some(Mail { to: email, subject: format!("{} is your roll sign-in code", *code), text, html }))
+        let subject = if asking { format!("{} is your code to join the roll beta", *code) } else { format!("{} is your roll sign-in code", *code) };
+        Ok(Some(Mail { to: email, subject, text, html }))
     }
 
     /// Whose account an email code was sent to (`None`: a sign-up's, or no such code): a wrong
@@ -1497,7 +1541,8 @@ impl Accounts {
     }
 
     /// Check a challenge's code: the person it signs in, and how their account was made if it
-    /// was made now (`invite`: an admin added them; `joined`: their domain let them in).
+    /// was made now (`invite`: an admin added them; `joined`: their domain let them in; `beta`: an
+    /// admin let them into the beta).
     pub fn email_verify(&self, challenge: &str, code: &str) -> Result<(String, Option<&'static str>)> {
         let now = self.db.now_ms()?;
         // A try is used up before the code is checked, in one write: guesses sent in parallel
@@ -1562,14 +1607,18 @@ impl Accounts {
     }
 
     /// `email` just proved itself (its code or link came back): the account it signs in, made now
-    /// from the invite waiting for it, or because its domain lets people join.
+    /// from the invite waiting for it, because its domain lets people join, or because an admin let
+    /// it into the beta (`Err` `beta_requested`: it's on the list instead).
     fn proved_address(&self, email: &str, user: Option<String>, invite: Option<String>) -> Result<(String, Option<&'static str>)> {
         match (user, invite) {
             (Some(u), _) => Ok((u, None)),
             (None, Some(inv)) => self.create_user(NewUser { invite_id: &inv, email, hint: None, name: None, identity: None }).map(|u| (u, Some("invite"))),
             // Asked again now: the policy may have closed since the mail went out.
-            (None, None) if self.domain_policy()?.joins(email) => self.provision_user(email, None, None, "domain").map(|u| (u, Some("joined"))),
-            (None, None) => Err(Error::bad_code()),
+            (None, None) => match self.domain_policy()? {
+                p if p.joins(email) => self.provision_user(email, None, None, "domain", None).map(|u| (u, Some("joined"))),
+                p if p.beta => self.beta_join(email, None, None).map(|u| (u, Some("beta"))),
+                _ => Err(Error::bad_code()),
+            },
         }
     }
 }

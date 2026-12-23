@@ -1,7 +1,7 @@
 //! Runtime configuration (`CONFIG GET` / `CONFIG SET`), per database.
 //!
-//! Every parameter Redis 8.10 has is here with its type, bounds, flags, aliases and validation,
-//! so CONFIG behaves like Redis' table-driven config. Parameters the engine acts on live in typed
+//! Every parameter Valkey 9.2 has is here with its type, bounds, flags, aliases and validation,
+//! so CONFIG behaves like Valkey's table-driven config. Parameters the engine acts on live in typed
 //! fields; the rest are kept as values (`extra`) so they read back what was set. A few apply
 //! steps fail like they would on a server without the matching facility (TLS, rebinding).
 
@@ -19,36 +19,36 @@ pub enum Policy {
     VolatileLfu,
     VolatileRandom,
     VolatileTtl,
-    /// Least recently modified (Redis 8.6+).
-    AllKeysLrm,
-    VolatileLrm,
 }
 
-/// `maxmemory_policy_enum`, in Redis' order.
+/// `rdb-version-check`: whether an RDB payload of a version this server doesn't know is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionCheck {
+    Strict,
+    Relaxed,
+}
+
+/// `maxmemory_policy_enum`, in its order.
 const POLICIES: &[(&str, i64)] = &[
     ("volatile-lru", 0),
     ("volatile-lfu", 1),
     ("volatile-random", 2),
     ("volatile-ttl", 3),
-    ("volatile-lrm", 4),
-    ("allkeys-lru", 5),
-    ("allkeys-lfu", 6),
-    ("allkeys-random", 7),
-    ("allkeys-lrm", 8),
-    ("noeviction", 9),
+    ("allkeys-lru", 4),
+    ("allkeys-lfu", 5),
+    ("allkeys-random", 6),
+    ("noeviction", 7),
 ];
 
 impl Policy {
-    const ALL: [Policy; 10] = [
+    const ALL: [Policy; 8] = [
         Policy::VolatileLru,
         Policy::VolatileLfu,
         Policy::VolatileRandom,
         Policy::VolatileTtl,
-        Policy::VolatileLrm,
         Policy::AllKeysLru,
         Policy::AllKeysLfu,
         Policy::AllKeysRandom,
-        Policy::AllKeysLrm,
         Policy::NoEviction,
     ];
 
@@ -69,12 +69,7 @@ impl Policy {
     }
 
     pub fn volatile_only(self) -> bool {
-        matches!(self, Policy::VolatileLru | Policy::VolatileLfu | Policy::VolatileRandom | Policy::VolatileTtl | Policy::VolatileLrm)
-    }
-
-    /// The LRU clock tracks writes only (least recently modified).
-    pub fn is_lrm(self) -> bool {
-        matches!(self, Policy::AllKeysLrm | Policy::VolatileLrm)
+        matches!(self, Policy::VolatileLru | Policy::VolatileLfu | Policy::VolatileRandom | Policy::VolatileTtl)
     }
 
     /// Evicts by per-key access data (`MAXMEMORY_FLAG_NO_SHARED_INTEGERS`).
@@ -111,12 +106,6 @@ pub struct Config {
     pub notify: u32,
     pub hash_max_listpack_entries: usize,
     pub hash_max_listpack_value: usize,
-    /// Hash templates: field counts that make hashes share a field layout.
-    pub hash_min_template_entries: usize,
-    pub hash_max_template_entries: usize,
-    pub hash_rdb_load_min_template_entries: usize,
-    pub hash_rdb_load_max_template_entries: usize,
-    pub hash_rdb_load_template_disassembly_threshold: usize,
     pub set_max_intset_entries: usize,
     pub set_max_listpack_entries: usize,
     pub set_max_listpack_value: usize,
@@ -126,21 +115,14 @@ pub struct Config {
     pub list_compress_depth: u32,
     pub stream_node_max_bytes: usize,
     pub stream_node_max_entries: usize,
-    /// Default IDMP settings of new streams (seconds / entries per producer).
-    pub stream_idmp_duration: u64,
-    pub stream_idmp_maxsize: u64,
     pub hll_sparse_max_bytes: usize,
-    /// Arrays: slice size of new arrays (a power of two), and the sparse-slice thresholds.
-    pub array_slice_size: u32,
-    pub array_sparse_kmax: u32,
-    pub array_sparse_kmin: u32,
     /// Lua/function busy threshold in milliseconds (`busy-reply-threshold`, alias `lua-time-limit`).
     pub busy_reply_threshold: u64,
     pub proto_max_bulk_len: u64,
-    pub slowlog_log_slower_than: i64,
-    pub slowlog_max_len: u64,
-    pub slowlog_max_argc: usize,
-    pub slowlog_max_string_len: usize,
+    /// Microseconds, request bytes and reply bytes a command is logged from (-1 = never), and how
+    /// many entries each log keeps, by `commandlog::Kind`.
+    pub commandlog_threshold: [i64; 3],
+    pub commandlog_max_len: [u64; 3],
     pub acllog_max_len: u64,
     pub active_expire_effort: u32,
     pub latency_monitor_threshold: u64,
@@ -153,10 +135,8 @@ pub struct Config {
     pub timeout: u64,
     pub lazyfree_lazy_eviction: bool,
     pub lazyfree_lazy_expire: bool,
+    pub import_mode: bool,
     pub lazyfree_lazy_server_del: bool,
-    /// RediSearch's `search-partial-indexed-docs` (checked by its command filter on every H*
-    /// write).
-    pub search_partial_indexed_docs: bool,
     pub lazyfree_lazy_user_del: bool,
     pub lazyfree_lazy_user_flush: bool,
     pub replica_lazy_flush: bool,
@@ -174,7 +154,8 @@ pub struct Config {
     /// Microseconds a background save spends per key (a hidden testing knob).
     pub rdb_key_save_delay: i64,
     pub key_load_delay: i64,
-    /// Credentials for a Redis primary followed with REPLICAOF.
+    pub rdb_version_check: VersionCheck,
+    /// Credentials for a primary followed with REPLICAOF.
     pub masterauth: String,
     pub masteruser: String,
     /// `requirepass`, as last set (the default user's password follows it).
@@ -197,11 +178,6 @@ impl Default for Config {
             notify: 0,
             hash_max_listpack_entries: 512,
             hash_max_listpack_value: 64,
-            hash_min_template_entries: 0,
-            hash_max_template_entries: 0,
-            hash_rdb_load_min_template_entries: 0,
-            hash_rdb_load_max_template_entries: 0,
-            hash_rdb_load_template_disassembly_threshold: 0,
             set_max_intset_entries: 512,
             set_max_listpack_entries: 128,
             set_max_listpack_value: 64,
@@ -211,18 +187,11 @@ impl Default for Config {
             list_compress_depth: 0,
             stream_node_max_bytes: 4096,
             stream_node_max_entries: 100,
-            stream_idmp_duration: 100,
-            stream_idmp_maxsize: 100,
             hll_sparse_max_bytes: 3000,
-            array_slice_size: crate::types::array::SLICE_SIZE_DEFAULT,
-            array_sparse_kmax: crate::types::array::KMAX_DEFAULT,
-            array_sparse_kmin: crate::types::array::KMIN_DEFAULT,
             busy_reply_threshold: 5000,
             proto_max_bulk_len: 512 * 1024 * 1024,
-            slowlog_log_slower_than: 10_000,
-            slowlog_max_len: 128,
-            slowlog_max_argc: 32,
-            slowlog_max_string_len: 128,
+            commandlog_threshold: [10_000, 1 << 20, 1 << 20],
+            commandlog_max_len: [128; 3],
             acllog_max_len: 128,
             active_expire_effort: 1,
             latency_monitor_threshold: 0,
@@ -231,13 +200,13 @@ impl Default for Config {
             tracking_table_max_keys: 1_000_000,
             maxclients: 10_000,
             timeout: 0,
-            lazyfree_lazy_eviction: false,
-            lazyfree_lazy_expire: false,
-            lazyfree_lazy_server_del: false,
-            search_partial_indexed_docs: false,
-            lazyfree_lazy_user_del: false,
-            lazyfree_lazy_user_flush: false,
-            replica_lazy_flush: false,
+            lazyfree_lazy_eviction: true,
+            lazyfree_lazy_expire: true,
+            import_mode: false,
+            lazyfree_lazy_server_del: true,
+            lazyfree_lazy_user_del: true,
+            lazyfree_lazy_user_flush: true,
+            replica_lazy_flush: true,
             client_query_buffer_limit: 1024 * 1024 * 1024,
             obuf_limits: [
                 n,
@@ -253,20 +222,18 @@ impl Default for Config {
             save: vec![(3600, 1), (300, 100), (60, 10000)],
             rdb_key_save_delay: 0,
             key_load_delay: 0,
+            rdb_version_check: VersionCheck::Strict,
             masterauth: String::new(),
             masteruser: String::new(),
             requirepass: None,
-            extra: BTreeMap::from([
-                ("search-workers", Val::Num(std::thread::available_parallelism().map_or(16, |n| n.get().min(16)) as i128)),
-                ("search-default-scorer:value", Val::Str(Some("BM25STD".into()))),
-            ]),
+            extra: BTreeMap::new(),
         }
     }
 }
 
 // ---- the table ----
 
-/// Parameter flags (Redis' `*_CONFIG`).
+/// Parameter flags (`*_CONFIG`).
 pub const IMMUTABLE: u16 = 1 << 0;
 pub const SENSITIVE: u16 = 1 << 1;
 pub const HIDDEN: u16 = 1 << 2;
@@ -275,13 +242,30 @@ pub const DENY_LOADING: u16 = 1 << 4;
 pub const MULTI_ARG: u16 = 1 << 5;
 pub const VOLATILE: u16 = 1 << 6;
 const MODIFIABLE: u16 = 0;
-const DEBUG: u16 = 0;
+const DEBUG: u16 = 1 << 7;
+
+/// CONFIG INFO's names of the flags, in its order (an alias has one more, `alias`).
+pub const FLAG_NAMES: &[(u16, &str)] = &[
+    (IMMUTABLE, "immutable"),
+    (SENSITIVE, "sensitive"),
+    (DEBUG, "debug"),
+    (MULTI_ARG, "multi-arg"),
+    (HIDDEN, "hidden"),
+    (PROTECTED, "protected"),
+    (DENY_LOADING, "deny-loading"),
+    (ALIAS, "alias"),
+    (VOLATILE, "volatile"),
+];
+/// Not on a [`Param`]: added for the name an alias is asked by.
+pub const ALIAS: u16 = 1 << 8;
 
 /// Numeric parse/print flags.
 const INTEGER: u8 = 0;
 const MEMORY: u8 = 1;
 const PERCENT: u8 = 2;
 const OCTAL: u8 = 4;
+/// With `MEMORY`: a plain negative number is taken too (-1: no limit).
+const SIGNED: u8 = 8;
 
 const INT_MAX: i128 = i32::MAX as i128;
 const INT_MIN: i128 = i32::MIN as i128;
@@ -324,9 +308,6 @@ type Get = fn(&Config) -> Val;
 type Put = fn(&mut Config, Val);
 type Check = fn(&Config, &Val) -> Result<(), String>;
 type Apply = fn(&mut Config) -> Result<(), String>;
-/// A module setter that stores a different value than it was given (clamping, translating) or
-/// refuses it.
-type Conv = fn(&Config, Val) -> Result<Val, String>;
 type SpecialGet = fn(&Config) -> String;
 /// Returns whether the value changed.
 type SpecialSet = fn(&mut Config, &[&str]) -> Result<bool, String>;
@@ -347,12 +328,11 @@ pub struct Param {
     field: Option<(Get, Put)>,
     check: Option<Check>,
     apply: Option<Apply>,
-    conv: Option<Conv>,
 }
 
 impl Param {
     const fn new(name: &'static str, alias: Option<&'static str>, flags: u16, ty: Ty) -> Self {
-        Param { name, alias, flags, ty, field: None, check: None, apply: None, conv: None }
+        Param { name, alias, flags, ty, field: None, check: None, apply: None }
     }
 
     const fn at(mut self, get: Get, put: Put) -> Self {
@@ -367,11 +347,6 @@ impl Param {
 
     const fn apply(mut self, f: Apply) -> Self {
         self.apply = Some(f);
-        self
-    }
-
-    const fn conv(mut self, f: Conv) -> Self {
-        self.conv = Some(f);
         self
     }
 
@@ -453,10 +428,6 @@ impl Param {
                 Val::Num(bound_check(ll, *min, *max, *unsigned, *nf)?)
             }
         };
-        let new = match self.conv {
-            Some(conv) => conv(c, new).map_err(module_err)?,
-            None => new,
-        };
         if let Some(check) = self.check {
             check(c, &new)?;
         }
@@ -527,8 +498,7 @@ pub fn memtoull(s: &str) -> Option<u64> {
     if digits.is_empty() || digits.len() >= 128 {
         return None;
     }
-    let val = digits.parse::<u64>().unwrap_or(u64::MAX);
-    Some(if val > u64::MAX / mul { u64::MAX } else { val * mul })
+    Some(digits.parse::<u64>().ok()?.wrapping_mul(mul))
 }
 
 /// `memtoull` with Redis' error text, for callers outside the table.
@@ -542,6 +512,11 @@ fn parse_numeric(value: &str, nf: u8) -> Result<i64, String> {
         && let Some(v) = memtoull(value)
     {
         return Ok(v as i64);
+    }
+    if nf & SIGNED != 0
+        && let Some(v) = crate::util::parse_i64(value.as_bytes())
+    {
+        return Ok(v);
     }
     if nf & PERCENT != 0
         && value.len() > 1
@@ -666,19 +641,25 @@ const SYSLOG_FACILITY: &[(&str, i64)] =
 const LOGLEVEL: &[(&str, i64)] = &[("debug", 0), ("verbose", 1), ("notice", 2), ("warning", 3), ("nothing", 4)];
 const SUPERVISED: &[(&str, i64)] = &[("upstart", 1), ("systemd", 2), ("auto", 3), ("no", 0)];
 const AOF_FSYNC: &[(&str, i64)] = &[("everysec", 2), ("always", 1), ("no", 0)];
-const SHUTDOWN_ON_SIG: &[(&str, i64)] = &[("default", 0), ("save", 1), ("nosave", 2), ("now", 4), ("force", 8)];
-const CLUSTER_SLOT_STATS: &[(&str, i64)] = &[("no", 0), ("yes", 7), ("cpu", 1), ("net", 2), ("mem", 4)];
-const REPL_DISKLESS_LOAD: &[(&str, i64)] = &[("disabled", 0), ("on-empty-db", 1), ("swapdb", 2), ("flushdb", 3)];
+const SHUTDOWN_ON_SIG: &[(&str, i64)] = &[("default", 0), ("save", 1), ("nosave", 2), ("now", 4), ("force", 8), ("safe", 16), ("failover", 32)];
+const REPL_DISKLESS_LOAD: &[(&str, i64)] = &[("disabled", 0), ("on-empty-db", 1), ("swapdb", 2), ("flush-before-load", 3)];
 const TLS_AUTH_CLIENTS: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("optional", 2)];
-const TLS_CLIENT_AUTH_USER: &[(&str, i64)] = &[("CN", 1), ("off", 0)];
+const TLS_CLIENT_AUTH_USER: &[(&str, i64)] = &[("CN", 1), ("URI", 2), ("off", 0)];
 const OOM_SCORE_ADJ: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("relative", 1), ("absolute", 2)];
 const ACL_PUBSUB_DEFAULT: &[(&str, i64)] = &[("allchannels", 1 << 6), ("resetchannels", 0)];
-const SANITIZE_DUMP: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("clients", 2)];
 const PROTECTED_ACTION: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("local", 2)];
 const ENDPOINT_TYPE: &[(&str, i64)] = &[("ip", 0), ("hostname", 1), ("unknown-endpoint", 2)];
 const PROPAGATION_ERROR: &[(&str, i64)] = &[("ignore", 0), ("panic", 1), ("panic-on-replicas", 2)];
+const CONFIGFILE_SAVE: &[(&str, i64)] = &[("sync", 0), ("best-effort", 1)];
+const LOG_FORMAT: &[(&str, i64)] = &[("legacy", 0), ("logfmt", 1), ("json", 2)];
+const LOG_TIMESTAMP: &[(&str, i64)] = &[("legacy", 0), ("iso8601", 1), ("milliseconds", 2)];
+const RDB_VERSION_CHECK: &[(&str, i64)] = &[("strict", 0), ("relaxed", 1)];
+const RDB_COMPRESSION: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("lzf", 2), ("lz4", 3), ("zstd", 4)];
+const FORKLESS_POLICY: &[(&str, i64)] = &[("require-fork", 0), ("prefer-forkless", 1)];
+const REPLICA_NO_FAILOVER: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("if-empty", 2)];
+const REPL_COMPRESSION: &[(&str, i64)] = &[("no", 0), ("yes", 1), ("lz4", 2), ("zstd", 3)];
 
-/// Redis' platform port and bind addresses (CONFIG reports them; the platform owns the listeners).
+/// The server's default port and bind addresses (CONFIG reports them; the platform owns the listeners).
 const PORT: i128 = 6379;
 const BIND: &str = "* -::*";
 
@@ -688,20 +669,20 @@ pub static PARAMS: &[Param] = &[
     boolean("daemonize", None, IMMUTABLE, false),
     boolean("always-show-logo", None, IMMUTABLE, false),
     boolean("protected-mode", None, MODIFIABLE, false),
-    boolean("rdbcompression", None, MODIFIABLE, true),
     boolean("rdb-del-sync-files", None, MODIFIABLE, false),
     boolean("activerehashing", None, MODIFIABLE, true),
     boolean("stop-writes-on-bgsave-error", None, MODIFIABLE, true),
     boolean("set-proc-title", None, IMMUTABLE, true),
-    boolean("dynamic-hz", None, MODIFIABLE, true),
-    at!(boolean("lazyfree-lazy-eviction", None, DEBUG | MODIFIABLE, false), b!(lazyfree_lazy_eviction)),
-    at!(boolean("lazyfree-lazy-expire", None, DEBUG | MODIFIABLE, false), b!(lazyfree_lazy_expire)),
-    at!(boolean("lazyfree-lazy-server-del", None, DEBUG | MODIFIABLE, false), b!(lazyfree_lazy_server_del)),
-    at!(boolean("lazyfree-lazy-user-del", None, DEBUG | MODIFIABLE, false), b!(lazyfree_lazy_user_del)),
-    at!(boolean("lazyfree-lazy-user-flush", None, DEBUG | MODIFIABLE, false), b!(lazyfree_lazy_user_flush)),
+    at!(boolean("lazyfree-lazy-eviction", None, DEBUG | MODIFIABLE, true), b!(lazyfree_lazy_eviction)),
+    at!(boolean("lazyfree-lazy-expire", None, DEBUG | MODIFIABLE, true), b!(lazyfree_lazy_expire)),
+    at!(boolean("lazyfree-lazy-server-del", None, DEBUG | MODIFIABLE, true), b!(lazyfree_lazy_server_del)),
+    at!(boolean("lazyfree-lazy-user-del", None, DEBUG | MODIFIABLE, true), b!(lazyfree_lazy_user_del)),
+    at!(boolean("lazyfree-lazy-user-flush", None, DEBUG | MODIFIABLE, true), b!(lazyfree_lazy_user_flush)),
     boolean("repl-disable-tcp-nodelay", None, MODIFIABLE, false),
+    boolean("repl-mptcp", None, IMMUTABLE, false),
     boolean("repl-diskless-sync", None, DEBUG | MODIFIABLE, true),
-    boolean("repl-rdb-channel", None, MODIFIABLE | HIDDEN, true),
+    boolean("dual-channel-replication-enabled", None, DEBUG | MODIFIABLE, false),
+    boolean("repl-throttling-enabled", None, MODIFIABLE, false),
     boolean("aof-rewrite-incremental-fsync", None, MODIFIABLE, true),
     boolean("no-appendfsync-on-rewrite", None, MODIFIABLE, false),
     boolean("cluster-require-full-coverage", None, MODIFIABLE, true),
@@ -709,17 +690,16 @@ pub static PARAMS: &[Param] = &[
     boolean("aof-load-truncated", None, MODIFIABLE, true),
     boolean("aof-use-rdb-preamble", None, MODIFIABLE, true),
     boolean("aof-timestamp-enabled", None, MODIFIABLE, false),
-    boolean("cluster-replica-no-failover", Some("cluster-slave-no-failover"), MODIFIABLE, false),
-    at!(boolean("replica-lazy-flush", Some("slave-lazy-flush"), MODIFIABLE, false), b!(replica_lazy_flush)),
+    at!(boolean("replica-lazy-flush", Some("slave-lazy-flush"), MODIFIABLE, true), b!(replica_lazy_flush)),
     boolean("replica-serve-stale-data", Some("slave-serve-stale-data"), MODIFIABLE, true),
     boolean("replica-read-only", Some("slave-read-only"), DEBUG | MODIFIABLE, true),
     boolean("replica-ignore-maxmemory", Some("slave-ignore-maxmemory"), MODIFIABLE, true),
     boolean("jemalloc-bg-thread", None, MODIFIABLE, true),
     boolean("activedefrag", None, DEBUG | MODIFIABLE, false),
+    boolean("forkless-infrastructure-enabled", None, IMMUTABLE, false),
     boolean("syslog-enabled", None, IMMUTABLE, false),
     boolean("cluster-enabled", None, IMMUTABLE, false),
-    boolean("cluster-bus-port-protected-mode", None, MODIFIABLE, false),
-    at!(boolean("appendonly", None, MODIFIABLE, false), b!(appendonly)),
+    at!(boolean("appendonly", None, MODIFIABLE | DENY_LOADING, false), b!(appendonly)),
     boolean("cluster-allow-reads-when-down", None, MODIFIABLE, false),
     boolean("cluster-allow-pubsubshard-when-down", None, MODIFIABLE, true),
     boolean("crash-log-enabled", None, MODIFIABLE, true),
@@ -731,37 +711,38 @@ pub static PARAMS: &[Param] = &[
     at!(boolean("latency-tracking", None, MODIFIABLE, true), b!(latency_tracking)),
     boolean("aof-disable-auto-gc", None, MODIFIABLE | HIDDEN, false),
     boolean("replica-ignore-disk-write-errors", None, MODIFIABLE, false),
-    boolean("hide-user-data-from-log", None, MODIFIABLE, false),
-    boolean("lazyexpire-nested-arbitrary-keys", None, MODIFIABLE | HIDDEN, true),
-    enumeration("cluster-slot-stats-enabled", None, MODIFIABLE | MULTI_ARG, CLUSTER_SLOT_STATS, 0).apply(memory_tracking),
-    boolean("lua-enable-deprecated-api", None, IMMUTABLE | HIDDEN, false),
-    boolean("key-memory-histograms", None, MODIFIABLE, false).apply(memory_tracking),
+    boolean("hide-user-data-from-log", None, MODIFIABLE, true),
+    boolean("cluster-slot-stats-enabled", None, MODIFIABLE, false),
+    boolean("lua-enable-insecure-api", Some("lua-enable-deprecated-api"), MODIFIABLE | HIDDEN | PROTECTED, false),
+    boolean("extended-redis-compatibility", None, MODIFIABLE, false),
+    boolean("enable-debug-assert", None, IMMUTABLE | HIDDEN, false),
+    at!(boolean("import-mode", None, DEBUG | MODIFIABLE, false), b!(import_mode)),
+    boolean("io-threads-always-active", None, MODIFIABLE | HIDDEN, false),
+    boolean("mptcp", None, IMMUTABLE, false),
     // String configs
     string("aclfile", None, IMMUTABLE, false, Some("")),
     string("unixsocket", None, IMMUTABLE, true, None),
+    string("unixsocketgroup", None, IMMUTABLE, true, None),
     string("pidfile", None, IMMUTABLE, true, None),
     string("replica-announce-ip", Some("slave-announce-ip"), MODIFIABLE, true, None),
-    Param::new("masteruser", None, MODIFIABLE | SENSITIVE, Ty::Str { default: None, null_empty: true })
+    Param::new("primaryuser", Some("masteruser"), MODIFIABLE | SENSITIVE, Ty::Str { default: None, null_empty: true })
         .at(|c| Val::Str(Some(c.masteruser.clone()).filter(|s| !s.is_empty())), |c, v| c.masteruser = v.string().unwrap_or_default()),
     string("cluster-announce-ip", None, MODIFIABLE, true, None).check(|_, v| str_check(v, valid_cluster_announce_ip)),
+    string("cluster-announce-client-ipv4", None, MODIFIABLE, true, None).check(|_, v| {
+        str_check(v, |s| if s.is_empty() || s.parse::<std::net::Ipv4Addr>().is_ok() { Ok(()) } else { Err("Invalid IPv4 address") })
+    }),
+    string("cluster-announce-client-ipv6", None, MODIFIABLE, true, None).check(|_, v| {
+        str_check(v, |s| if s.is_empty() || s.parse::<std::net::Ipv6Addr>().is_ok() { Ok(()) } else { Err("Invalid IPv6 address") })
+    }),
     string("cluster-config-file", None, IMMUTABLE, false, Some("nodes.conf")),
     string("cluster-announce-hostname", None, MODIFIABLE, true, None).check(|_, v| str_check(v, valid_announced_hostname)),
-    string("cluster-announce-human-nodename", None, MODIFIABLE, true, None).check(|_, v| {
-        str_check(v, |s| {
-            if s.bytes().all(|c| !(c.is_ascii_control()) && (c.is_ascii_alphanumeric() || !b"!#$%&()*+:;<>?@[]^{|}~,= \"'\\".contains(&c))) {
-                Ok(())
-            } else {
-                Err("Announced human node name contained invalid character")
-            }
-        })
-    }),
-    string("syslog-ident", None, IMMUTABLE, false, Some("redis")),
+    string("cluster-announce-human-nodename", None, MODIFIABLE, true, None)
+        .check(|_, v| str_check(v, |s| if valid_aux(s) { Ok(()) } else { Err("Announced human node name contained invalid character") })),
+    string("syslog-ident", None, IMMUTABLE, false, Some("valkey")),
     string("dbfilename", None, MODIFIABLE | PROTECTED, false, Some("dump.rdb"))
         .check(|_, v| str_check(v, |s| if is_base_name(s) { Ok(()) } else { Err("dbfilename can't be a path, just a filename") })),
     string("appendfilename", None, IMMUTABLE, false, Some("appendonly.aof")),
     string("appenddirname", None, IMMUTABLE, false, Some("appendonlydir")),
-    string("backupdirname", None, IMMUTABLE, true, Some("backupdir")),
-    string("preload-file", None, IMMUTABLE, true, None),
     string("server-cpulist", Some("server_cpulist"), IMMUTABLE, true, None),
     string("bio-cpulist", Some("bio_cpulist"), IMMUTABLE, true, None),
     string("aof-rewrite-cpulist", Some("aof_rewrite_cpulist"), IMMUTABLE, true, None),
@@ -772,9 +753,13 @@ pub static PARAMS: &[Param] = &[
     }),
     string("bind-source-addr", None, MODIFIABLE, true, None),
     string("logfile", None, IMMUTABLE, false, Some("")),
+    string("priority-subnets", None, MODIFIABLE, true, None).check(|_, v| str_check(v, valid_subnets)),
+    string("debug-context", None, MODIFIABLE | DEBUG | HIDDEN, false, Some("")),
+    string("availability-zone", None, MODIFIABLE, false, Some("")),
+    string("hash-seed", None, IMMUTABLE, true, None),
     string("locale-collate", None, MODIFIABLE, false, Some("")),
     // SDS configs
-    Param::new("masterauth", None, MODIFIABLE | SENSITIVE, Ty::Str { default: None, null_empty: true })
+    Param::new("primaryauth", Some("masterauth"), MODIFIABLE | SENSITIVE, Ty::Str { default: None, null_empty: true })
         .at(|c| Val::Str(Some(c.masterauth.clone()).filter(|s| !s.is_empty())), |c, v| c.masterauth = v.string().unwrap_or_default()),
     Param::new("requirepass", None, MODIFIABLE | SENSITIVE, Ty::Str { default: None, null_empty: true })
         .at(|c| Val::Str(c.requirepass.clone()), |c, v| c.requirepass = v.string()),
@@ -783,26 +768,45 @@ pub static PARAMS: &[Param] = &[
     enumeration("syslog-facility", None, IMMUTABLE, SYSLOG_FACILITY, 128),
     enumeration("repl-diskless-load", None, DEBUG | MODIFIABLE | DENY_LOADING, REPL_DISKLESS_LOAD, 0),
     enumeration("loglevel", None, MODIFIABLE, LOGLEVEL, 2),
-    Param::new("maxmemory-policy", None, MODIFIABLE, Ty::Enum { values: POLICIES, default: 9 })
+    Param::new("maxmemory-policy", None, MODIFIABLE, Ty::Enum { values: POLICIES, default: 7 })
         .at(|c| Val::Num(c.maxmemory_policy.index() as i128), |c, v| c.maxmemory_policy = Policy::ALL[v.num() as usize]),
     enumeration("appendfsync", None, MODIFIABLE, AOF_FSYNC, 2),
     enumeration("oom-score-adj", None, MODIFIABLE, OOM_SCORE_ADJ, 0),
     enumeration("acl-pubsub-default", None, MODIFIABLE, ACL_PUBSUB_DEFAULT, 0),
-    enumeration("sanitize-dump-payload", None, DEBUG | MODIFIABLE, SANITIZE_DUMP, 0),
     at!(enumeration("enable-protected-configs", None, IMMUTABLE, PROTECTED_ACTION, 0), n!(enable_protected_configs)),
     at!(enumeration("enable-debug-command", None, IMMUTABLE, PROTECTED_ACTION, 0), n!(enable_debug_command)),
     at!(enumeration("enable-module-command", None, IMMUTABLE, PROTECTED_ACTION, 0), n!(enable_module_command)),
     enumeration("cluster-preferred-endpoint-type", None, MODIFIABLE, ENDPOINT_TYPE, 0),
+    enumeration("cluster-config-save-behavior", None, MODIFIABLE, CONFIGFILE_SAVE, 0),
     enumeration("propagation-error-behavior", None, MODIFIABLE, PROPAGATION_ERROR, 0),
     enumeration("shutdown-on-sigint", None, MODIFIABLE | MULTI_ARG, SHUTDOWN_ON_SIG, 0).check(shutdown_flags),
     enumeration("shutdown-on-sigterm", None, MODIFIABLE | MULTI_ARG, SHUTDOWN_ON_SIG, 0).check(shutdown_flags),
+    enumeration("log-format", None, MODIFIABLE, LOG_FORMAT, 0),
+    enumeration("log-timestamp-format", None, MODIFIABLE, LOG_TIMESTAMP, 0),
+    enumeration("rdb-version-check", None, MODIFIABLE, RDB_VERSION_CHECK, 0).at(
+        |c| Val::Num((c.rdb_version_check == VersionCheck::Relaxed) as i128),
+        |c, v| c.rdb_version_check = if v.num() == 0 { VersionCheck::Strict } else { VersionCheck::Relaxed },
+    ),
+    enumeration("rdbcompression", None, MODIFIABLE, RDB_COMPRESSION, 1),
+    enumeration("cluster-replica-no-failover", Some("cluster-slave-no-failover"), MODIFIABLE, REPLICA_NO_FAILOVER, 0),
+    enumeration("repl-compression", None, MODIFIABLE, REPL_COMPRESSION, 0),
+    enumeration("forkless-policy", None, MODIFIABLE, FORKLESS_POLICY, 0).check(|_, v| {
+        if v.num() != 0 {
+            return Err("'prefer-forkless' can only be selected when the server was started with 'forkless-infrastructure-enabled yes'".into());
+        }
+        Ok(())
+    }),
     // Integer configs
     at!(signed("databases", None, IMMUTABLE, 1, INT_MAX, 16, INTEGER), n!(databases)),
+    signed("cluster-databases", None, IMMUTABLE, 1, INT_MAX, 1, INTEGER),
     signed("port", None, MODIFIABLE, 0, 65535, PORT, INTEGER).apply(|c| {
         if port(c) != PORT { Err("Unable to listen on this port. Check server logs.".into()) } else { Ok(()) }
     }),
-    signed("io-threads", None, DEBUG | IMMUTABLE, 1, 128, 1, INTEGER),
-    signed("prefetch-batch-max-size", None, MODIFIABLE | HIDDEN, 0, 128, 16, INTEGER),
+    signed("io-threads", None, DEBUG | MODIFIABLE, 1, 256, 1, INTEGER),
+    signed("min-io-threads-avoid-copy-reply", None, MODIFIABLE | HIDDEN, 0, INT_MAX, 7, INTEGER),
+    signed("min-string-size-avoid-copy-reply", None, MODIFIABLE | HIDDEN, 0, INT_MAX, 16384, INTEGER),
+    signed("min-string-size-avoid-copy-reply-threaded", None, MODIFIABLE | HIDDEN, 0, INT_MAX, 65536, INTEGER),
+    signed("prefetch-batch-max-size", None, MODIFIABLE, 0, 128, 16, INTEGER),
     signed("auto-aof-rewrite-percentage", None, MODIFIABLE, 0, INT_MAX, 100, INTEGER),
     signed("cluster-replica-validity-factor", Some("cluster-slave-validity-factor"), MODIFIABLE, 0, INT_MAX, 10, INTEGER),
     at!(signed("list-max-listpack-size", Some("list-max-ziplist-size"), MODIFIABLE, INT_MIN, INT_MAX, -2, INTEGER), n!(list_max_listpack_size)),
@@ -812,6 +816,8 @@ pub static PARAMS: &[Param] = &[
     signed("active-defrag-cycle-max", None, MODIFIABLE, 1, 99, 25, INTEGER),
     signed("active-defrag-threshold-lower", None, MODIFIABLE, 0, 1000, 10, INTEGER),
     signed("active-defrag-threshold-upper", None, MODIFIABLE, 0, 1000, 100, INTEGER),
+    signed("active-defrag-cycle-us", None, MODIFIABLE, 0, 100_000, 500, INTEGER),
+    signed("priority-preemptive-poll-interval-us", None, MODIFIABLE, 0, INT_MAX, 2000, INTEGER),
     at!(signed("lfu-log-factor", None, MODIFIABLE, 0, INT_MAX, 10, INTEGER), n!(lfu_log_factor)),
     at!(signed("lfu-decay-time", None, MODIFIABLE, 0, INT_MAX, 1, INTEGER), n!(lfu_decay_time)),
     signed("replica-priority", Some("slave-priority"), MODIFIABLE, 0, INT_MAX, 100, INTEGER),
@@ -825,8 +831,8 @@ pub static PARAMS: &[Param] = &[
     signed("cluster-announce-bus-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
     signed("cluster-announce-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
     signed("cluster-announce-tls-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
-    signed("repl-compression", None, IMMUTABLE, 0, INT_MAX, 0, INTEGER),
-    signed("repl-compression-max-latency", None, MODIFIABLE, 0, INT_MAX, 100, INTEGER),
+    signed("cluster-announce-client-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
+    signed("cluster-announce-client-tls-port", None, MODIFIABLE, 0, 65535, 0, INTEGER),
     signed("repl-timeout", None, MODIFIABLE, 1, INT_MAX, 60, INTEGER),
     signed("repl-ping-replica-period", Some("repl-ping-slave-period"), MODIFIABLE, 1, INT_MAX, 10, INTEGER),
     at!(signed("list-compress-depth", None, DEBUG | MODIFIABLE, 0, INT_MAX, 0, INTEGER), n!(list_compress_depth)),
@@ -843,54 +849,47 @@ pub static PARAMS: &[Param] = &[
     signed("watchdog-period", None, MODIFIABLE | HIDDEN, 0, INT_MAX, 0, INTEGER),
     signed("shutdown-timeout", None, MODIFIABLE, 0, INT_MAX, 10, INTEGER),
     signed("repl-diskless-sync-max-replicas", None, MODIFIABLE, 0, INT_MAX, 0, INTEGER),
-    signed("cluster-compatibility-sample-ratio", None, MODIFIABLE, 0, 100, 0, INTEGER),
-    signed("cluster-slot-migration-max-archived-tasks", None, MODIFIABLE | HIDDEN, 1, INT_MAX, 32, INTEGER),
-    signed("lookahead", None, MODIFIABLE, 1, INT_MAX, 16, INTEGER),
-    at!(signed("slowlog-entry-max-argc", None, MODIFIABLE, 2, INT_MAX, 32, INTEGER), n!(slowlog_max_argc)),
+    signed("rdma-port", None, MODIFIABLE, 0, 65535, 0, INTEGER).apply(|_| Err(NO_RDMA.into())),
+    signed("rdma-rx-size", None, IMMUTABLE, 64 << 10, 16 << 20, 1 << 20, INTEGER),
+    signed("rdma-completion-vector", None, IMMUTABLE, -1, 1024, -1, INTEGER),
+    signed("cluster-message-gossip-perc", None, MODIFIABLE | HIDDEN, 1, 100, 10, INTEGER),
+    signed("hotkeys-sampling-percentage", None, MODIFIABLE, 1, 100, 1, INTEGER),
+    signed("hotkeys-top-k", None, MODIFIABLE, 0, 1000, 0, INTEGER),
+    signed("hotkeys-window-seconds", None, MODIFIABLE, 1, 300, 1, INTEGER),
     // Unsigned int configs
     at!(unsigned("maxclients", None, MODIFIABLE, 1, UINT_MAX, 10000, INTEGER), n!(maxclients)),
+    unsigned("maxclients-reserved", None, MODIFIABLE, 0, UINT_MAX, 0, INTEGER),
+    unsigned("cluster-replica-priority", None, MODIFIABLE, 0, INT_MAX, 0, INTEGER),
     unsigned("unixsocketperm", None, IMMUTABLE, 0, 0o777, 0, OCTAL),
     unsigned("socket-mark-id", None, IMMUTABLE, 0, UINT_MAX, 0, INTEGER),
     unsigned("max-new-connections-per-cycle", None, MODIFIABLE, 1, 1000, 10, INTEGER),
     unsigned("max-new-tls-connections-per-cycle", None, MODIFIABLE, 1, 1000, 1, INTEGER),
-    at!(unsigned("array-slice-size", None, MODIFIABLE, 256, 65536, 4096, INTEGER), n!(array_slice_size)).check(|_, v| {
-        let n = v.num();
-        if n <= 0 || n & (n - 1) != 0 { Err("array-slice-size must be a power of two".into()) } else { Ok(()) }
-    }),
-    at!(unsigned("array-sparse-kmax", None, MODIFIABLE, 0, 256, 10, INTEGER), n!(array_sparse_kmax)).check(|c, v| {
-        if v.num() > 0 && v.num() <= c.array_sparse_kmin as i128 {
-            Err("array-sparse-kmax must be greater than array-sparse-kmin when non-zero".into())
-        } else {
-            Ok(())
-        }
-    }),
-    at!(unsigned("array-sparse-kmin", None, MODIFIABLE, 0, 256, 5, INTEGER), n!(array_sparse_kmin)).check(|c, v| {
-        if c.array_sparse_kmax > 0 && v.num() >= c.array_sparse_kmax as i128 {
-            Err("array-sparse-kmin must be less than array-sparse-kmax".into())
-        } else {
-            Ok(())
-        }
-    }),
     // Unsigned long configs
     signed("active-defrag-max-scan-fields", None, MODIFIABLE, 1, LONG_MAX, 1000, INTEGER),
-    at!(signed("slowlog-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(slowlog_max_len)),
-    at!(signed("slowlog-entry-max-string-len", None, MODIFIABLE, 1, LONG_MAX, 128, INTEGER), n!(slowlog_max_string_len)),
+    signed("commandlog-slow-execution-max-len", Some("slowlog-max-len"), MODIFIABLE, 0, LONG_MAX, 128, INTEGER)
+        .at(|c| Val::Num(c.commandlog_max_len[0] as i128), |c, v| c.commandlog_max_len[0] = v.num() as u64),
+    signed("commandlog-large-request-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER)
+        .at(|c| Val::Num(c.commandlog_max_len[1] as i128), |c, v| c.commandlog_max_len[1] = v.num() as u64),
+    signed("commandlog-large-reply-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER)
+        .at(|c| Val::Num(c.commandlog_max_len[2] as i128), |c, v| c.commandlog_max_len[2] = v.num() as u64),
     at!(signed("acllog-max-len", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(acllog_max_len)),
+    unsigned("cluster-blacklist-ttl", None, MODIFIABLE, 0, ULLONG_MAX, 60, INTEGER),
+    signed("cluster-slot-migration-log-max-len", None, MODIFIABLE, 0, LONG_MAX, 1000, INTEGER),
     // Long long configs
     at!(signed("busy-reply-threshold", Some("lua-time-limit"), MODIFIABLE, 0, LONG_MAX, 5000, INTEGER), n!(busy_reply_threshold)),
     signed("cluster-node-timeout", None, MODIFIABLE, 0, LONG_MAX, 15000, INTEGER),
     signed("cluster-ping-interval", None, MODIFIABLE | HIDDEN, 0, LONG_MAX, 0, INTEGER),
-    signed("cluster-slot-migration-handoff-max-lag-bytes", None, MODIFIABLE, 0, LONG_MAX, 1 << 20, MEMORY),
-    signed("cluster-slot-migration-write-pause-timeout", None, MODIFIABLE, 0, LONG_MAX, 10000, INTEGER),
-    signed("cluster-slot-migration-sync-buffer-drain-timeout", None, MODIFIABLE | HIDDEN, 0, LONG_MAX, 60000, INTEGER),
-    at!(signed("slowlog-log-slower-than", None, MODIFIABLE, -1, LONG_MAX, 10000, INTEGER), n!(slowlog_log_slower_than)),
+    signed("commandlog-execution-slower-than", Some("slowlog-log-slower-than"), MODIFIABLE, -1, LONG_MAX, 10000, INTEGER)
+        .at(|c| Val::Num(c.commandlog_threshold[0] as i128), |c, v| c.commandlog_threshold[0] = v.num() as i64),
+    signed("commandlog-request-larger-than", None, MODIFIABLE, -1, LONG_MAX, 1 << 20, MEMORY | SIGNED)
+        .at(|c| Val::Num(c.commandlog_threshold[1] as i128), |c, v| c.commandlog_threshold[1] = v.num() as i64),
+    signed("commandlog-reply-larger-than", None, MODIFIABLE, -1, LONG_MAX, 1 << 20, MEMORY | SIGNED)
+        .at(|c| Val::Num(c.commandlog_threshold[2] as i128), |c, v| c.commandlog_threshold[2] = v.num() as i64),
     at!(signed("latency-monitor-threshold", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(latency_monitor_threshold)),
     at!(signed("proto-max-bulk-len", None, DEBUG | MODIFIABLE, 1024 * 1024, LONG_MAX, 512 * 1024 * 1024, MEMORY), n!(proto_max_bulk_len)),
     at!(signed("stream-node-max-entries", None, MODIFIABLE, 0, LONG_MAX, 100, INTEGER), n!(stream_node_max_entries)),
-    at!(signed("stream-idmp-duration", None, MODIFIABLE, 1, 86400, 100, INTEGER), n!(stream_idmp_duration)),
-    at!(signed("stream-idmp-maxsize", None, MODIFIABLE, 1, 10000, 100, INTEGER), n!(stream_idmp_maxsize)),
-    signed("repl-backlog-size", None, MODIFIABLE, 1, LONG_MAX, 1 << 20, MEMORY),
-    signed("replica-full-sync-buffer-limit", None, MODIFIABLE, 0, LONG_MAX, 0, MEMORY),
+    signed("repl-backlog-size", None, MODIFIABLE, 1, LONG_MAX, 10 << 20, MEMORY),
+    signed("cluster-manual-failover-timeout", None, MODIFIABLE, 1, INT_MAX, 5000, INTEGER),
     // Unsigned long long configs
     Param::new("maxmemory", None, MODIFIABLE, Ty::Num { min: 0, max: ULLONG_MAX, default: 0, unsigned: true, nf: MEMORY })
         .at(|c| Val::Num(c.maxmemory as i128), |c, v| c.maxmemory = v.num() as u64)
@@ -905,14 +904,6 @@ pub static PARAMS: &[Param] = &[
     unsigned("cluster-link-sendbuf-limit", None, MODIFIABLE, 0, ULLONG_MAX, 0, MEMORY),
     // Size_t configs
     at!(unsigned("hash-max-listpack-entries", Some("hash-max-ziplist-entries"), MODIFIABLE, 0, LONG_MAX, 512, INTEGER), n!(hash_max_listpack_entries)),
-    at!(unsigned("hash-min-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_min_template_entries)),
-    at!(unsigned("hash-max-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_max_template_entries)),
-    at!(unsigned("hash-rdb-load-min-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_rdb_load_min_template_entries)),
-    at!(unsigned("hash-rdb-load-max-template-entries", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER), n!(hash_rdb_load_max_template_entries)),
-    at!(
-        unsigned("hash-rdb-load-template-disassembly-threshold", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER),
-        n!(hash_rdb_load_template_disassembly_threshold)
-    ),
     at!(unsigned("set-max-intset-entries", None, MODIFIABLE, 0, LONG_MAX, 512, INTEGER), n!(set_max_intset_entries)),
     at!(unsigned("set-max-listpack-entries", None, MODIFIABLE, 0, LONG_MAX, 128, INTEGER), n!(set_max_listpack_entries)),
     at!(unsigned("set-max-listpack-value", None, MODIFIABLE, 0, LONG_MAX, 64, INTEGER), n!(set_max_listpack_value)),
@@ -928,15 +919,16 @@ pub static PARAMS: &[Param] = &[
         n!(client_query_buffer_limit)
     ),
     signed("maxmemory-clients", None, MODIFIABLE, -100, LONG_MAX, 0, MEMORY | PERCENT),
+    signed("maxmemory-scripts", None, MODIFIABLE, -100, LONG_MAX, 0, MEMORY | PERCENT),
+    signed("slot-migration-max-failover-repl-bytes", None, MODIFIABLE, -1, LONG_MAX, 0, MEMORY | SIGNED),
     // Other configs
     signed("repl-backlog-ttl", None, MODIFIABLE, 0, LONG_MAX, 3600, INTEGER),
-    signed("backup-sealed-ttl", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER),
     signed("auto-aof-rewrite-min-size", None, MODIFIABLE, 0, LONG_MAX, 64 << 20, MEMORY),
-    signed("loading-process-events-interval-bytes", None, MODIFIABLE | HIDDEN, 1024, INT_MAX, 1024 * 512, INTEGER),
-    signed("aof-load-corrupt-tail-max-size", None, MODIFIABLE, 0, LONG_MAX, 0, INTEGER),
+    signed("loading-process-events-interval-bytes", None, MODIFIABLE | HIDDEN, 1024, INT_MAX, 2 << 20, INTEGER),
     signed("tls-port", None, MODIFIABLE, 0, 65535, 0, INTEGER).apply(|_| Err("Unable to update TLS configuration. Check server logs.".into())),
     signed("tls-session-cache-size", None, MODIFIABLE, 0, INT_MAX, 20 * 1024, INTEGER).apply(apply_tls),
     signed("tls-session-cache-timeout", None, MODIFIABLE, 0, INT_MAX, 300, INTEGER).apply(apply_tls),
+    signed("tls-auto-reload-interval", None, MODIFIABLE, 0, INT_MAX, 0, INTEGER).apply(apply_tls),
     boolean("tls-cluster", None, MODIFIABLE, false).apply(apply_tls),
     boolean("tls-replication", None, MODIFIABLE, false).apply(apply_tls),
     enumeration("tls-auth-clients", None, MODIFIABLE, TLS_AUTH_CLIENTS, 1),
@@ -949,13 +941,16 @@ pub static PARAMS: &[Param] = &[
     string("tls-client-cert-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
     string("tls-client-key-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
     string("tls-client-key-file-pass", None, MODIFIABLE | SENSITIVE, true, None).apply(apply_tls),
+    string("tls-alt-cert-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
+    string("tls-alt-key-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
+    string("tls-alt-key-file-pass", None, MODIFIABLE | SENSITIVE, true, None).apply(apply_tls),
     string("tls-dh-params-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
     string("tls-ca-cert-file", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
     string("tls-ca-cert-dir", None, VOLATILE | MODIFIABLE, true, None).apply(apply_tls),
     string("tls-protocols", None, MODIFIABLE, true, None).apply(apply_tls),
     string("tls-ciphers", None, MODIFIABLE, true, None).apply(apply_tls),
     string("tls-ciphersuites", None, MODIFIABLE, true, None).apply(apply_tls),
-    string("tls-expected-peer-name", None, MODIFIABLE, true, None).check(|_, v| str_check(v, valid_expected_peer_name)),
+    string("tls-groups", None, MODIFIABLE, true, None).apply(apply_tls),
     // Special configs
     special("dir", None, MODIFIABLE | PROTECTED | DENY_LOADING, |_| DIR.into(), |_, _| Ok(true)),
     special("save", None, MODIFIABLE | MULTI_ARG, get_save, set_save),
@@ -965,9 +960,10 @@ pub static PARAMS: &[Param] = &[
         if argv.len() != 1 {
             return Err("wrong number of arguments".into());
         }
-        c.notify = notify::parse_flags(argv[0]).ok_or("Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.")?;
+        c.notify = notify::parse_flags(argv[0]).ok_or("Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.")?;
         Ok(true)
     }),
+    special("rdma-bind", None, MODIFIABLE | MULTI_ARG, |_| String::new(), |_, _| Err(NO_RDMA.into())),
     special("bind", None, MODIFIABLE | MULTI_ARG, get_bind, |c, argv| {
         if argv.len() > 16 {
             return Err("Too many bind addresses specified.".into());
@@ -979,360 +975,9 @@ pub static PARAMS: &[Param] = &[
     .apply(|c| if get_bind(c) != BIND { Err("Failed to bind to specified addresses.".into()) } else { Ok(()) }),
     special("replicaof", Some("slaveof"), IMMUTABLE | MULTI_ARG, |_| String::new(), |_, _| Ok(true)),
     special("latency-tracking-info-percentiles", None, MODIFIABLE | MULTI_ARG, get_percentiles, set_percentiles),
-    // The vectorset module's (unprefixed) config: searches here never run on threads anyway.
-    boolean("vset-force-single-threaded-execution", None, MODIFIABLE, false),
-    // RedisBloom's module configs (unprefixed string configs)
-    special("bf-error-rate", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::ErrorRate), |c, a| bloom_set(c, BloomOpt::ErrorRate, a)),
-    special("bf-initial-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::BfInitialSize), |c, a| bloom_set(c, BloomOpt::BfInitialSize, a)),
-    special("bf-expansion-factor", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::BfExpansion), |c, a| bloom_set(c, BloomOpt::BfExpansion, a)),
-    special("cf-bucket-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfBucketSize), |c, a| bloom_set(c, BloomOpt::CfBucketSize, a)),
-    special("cf-initial-size", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfInitialSize), |c, a| bloom_set(c, BloomOpt::CfInitialSize, a)),
-    special("cf-max-iterations", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfMaxIterations), |c, a| bloom_set(c, BloomOpt::CfMaxIterations, a)),
-    special("cf-expansion-factor", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfExpansion), |c, a| bloom_set(c, BloomOpt::CfExpansion, a)),
-    special("cf-max-expansions", None, MODIFIABLE, |c| bloom_text(c, BloomOpt::CfMaxExpansions), |c, a| bloom_set(c, BloomOpt::CfMaxExpansions, a)),
-    // RedisTimeSeries' module configs (unprefixed)
-    special("ts-compaction-policy", None, MODIFIABLE, |c| crate::ts::policy_string(&ts_cfg(c).rules), ts_set_policy),
-    signed("ts-num-threads", None, MODIFIABLE, 1, 16, 3, INTEGER),
-    string("ts-libmr-protocol", None, IMMUTABLE, false, Some("INTERNAL")),
-    signed("ts-retention-policy", None, MODIFIABLE, 0, i64::MAX as i128, 0, INTEGER),
-    special("ts-duplicate-policy", None, MODIFIABLE, |c| ts_cfg(c).dup.name().into(), |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        crate::ts::chunk::Dp::parse(text.as_bytes()).ok_or_else(|| module_err(format!("Invalid duplicate policy: {}", c_text(text))))?;
-        c.extra.insert("ts-duplicate-policy", Val::Str(Some(text.to_string())));
-        Ok(true)
-    }),
-    signed("ts-chunk-size-bytes", None, MODIFIABLE, 48, 1048576, 4096, INTEGER)
-        .check(|_, v| if v.num() % 8 == 0 { Ok(()) } else { Err("TSDB: CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]".into()) }),
-    special("ts-encoding", None, MODIFIABLE, |c| if ts_cfg(c).uncompressed { "uncompressed".into() } else { "compressed".into() }, |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        let t = c_text(text);
-        let v = if t.eq_ignore_ascii_case("uncompressed") {
-            "uncompressed"
-        } else if t.eq_ignore_ascii_case("compressed") {
-            // The module only clears the compressed bit before setting it: once uncompressed,
-            // the uncompressed bit stays and wins.
-            if ts_cfg(c).uncompressed { "uncompressed" } else { "compressed" }
-        } else {
-            return Err(module_err(format!("Invalid encoding: {t}")));
-        };
-        c.extra.insert("ts-encoding", Val::Str(Some(v.into())));
-        Ok(true)
-    }),
-    signed("ts-ignore-max-time-diff", None, MODIFIABLE, 0, i64::MAX as i128, 0, INTEGER),
-    special("ts-ignore-max-val-diff", None, MODIFIABLE, |c| format!("{:.6}", ts_cfg(c).ignore_val), |c, a| {
-        let text = a.first().copied().unwrap_or("");
-        let name = "ts-ignore-max-val-diff";
-        // `stringToDouble`: an integer, else a double; then the range.
-        let mut err = None;
-        let v = match crate::util::parse_i64(text.as_bytes()) {
-            Some(n) => n as f64,
-            None => crate::commands::zsets::zfloat(text.as_bytes()).unwrap_or_else(|| {
-                err = Some(format!("Invalid value for `{name}`"));
-                0.0
-            }),
-        };
-        if !(0.0..=f64::MAX).contains(&v) {
-            err = Some(format!("Invalid value for `{name}`. Value must be in the range [{:.6} .. {:.6}]", 0.0, f64::MAX));
-        }
-        if let Some(e) = err {
-            return Err(module_err(e));
-        }
-        c.extra.insert(name, Val::Str(Some(v.to_bits().to_string())));
-        Ok(true)
-    }),
-    boolean("ts-topology-events", None, IMMUTABLE, true),
-    // RediSearch's module configs (unprefixed; `RegisterModuleConfig_Local`)
-    signed("search-_numeric-ranges-parents", None, MODIFIABLE, 0, 2, 0, INTEGER),
-    signed("search-bg-index-sleep-gap", None, IMMUTABLE, 1, UINT_MAX, 100, INTEGER),
-    signed("search-default-dialect", None, MODIFIABLE, 1, 4, 1, INTEGER),
-    signed("search-fork-gc-clean-threshold", None, MODIFIABLE, 0, LLONG_MAX, 100, INTEGER),
-    signed("search-fork-gc-retry-interval", None, MODIFIABLE, 1, LLONG_MAX, 5, INTEGER),
-    signed("search-fork-gc-run-interval", None, MODIFIABLE, 1, LLONG_MAX, 30, INTEGER),
-    signed("search-fork-gc-sleep-before-exit", None, MODIFIABLE, 0, LLONG_MAX, 0, INTEGER),
-    signed("search-gc-scan-size", None, IMMUTABLE, 1, LLONG_MAX, 100, INTEGER),
-    signed("search-index-cursor-limit", None, MODIFIABLE, 0, LLONG_MAX, 128, INTEGER),
-    signed("search-max-aggregate-results", None, MODIFIABLE, LLONG_MIN, LLONG_MAX, 1 << 31, INTEGER)
-        .conv(|_, v| search_max_results("search-max-aggregate-results", v)),
-    signed("search-max-aggregate-groups", None, MODIFIABLE, 1, 1 << 26, 1_000_000, INTEGER),
-    signed("search-max-prefix-expansions", None, MODIFIABLE, 1, LLONG_MAX, 200, INTEGER).conv(clamp_uint),
-    signed("search-max-doctablesize", None, IMMUTABLE, 1, 100_000_000, 1_000_000, INTEGER),
-    signed("search-cursor-max-idle", None, MODIFIABLE, 1, LLONG_MAX, 300_000, INTEGER),
-    signed("search-max-search-results", None, MODIFIABLE, LLONG_MIN, LLONG_MAX, 1_000_000, INTEGER)
-        .conv(|_, v| search_max_results("search-max-search-results", v)),
-    signed("search-min-operation-workers", None, MODIFIABLE, 0, 16, 4, INTEGER),
-    signed("search-min-phonetic-term-len", None, MODIFIABLE, 1, LLONG_MAX, 3, INTEGER),
-    signed("search-min-prefix", None, MODIFIABLE, 1, LLONG_MAX, 2, INTEGER).conv(clamp_uint),
-    signed("search-min-stem-len", None, MODIFIABLE, 2, UINT_MAX, 4, INTEGER),
-    signed("search-multi-text-slop", None, IMMUTABLE, 0, UINT_MAX, 100, INTEGER),
-    signed("search-tiered-hnsw-buffer-limit", None, IMMUTABLE, 0, LLONG_MAX, 1024, INTEGER),
-    signed("search-timeout", None, MODIFIABLE, 0, LLONG_MAX, 500, INTEGER),
-    signed("search-_max-foreground-timeout-limit", None, MODIFIABLE, 0, LLONG_MAX, 60_000, INTEGER),
-    signed("search-union-iterator-heap", None, MODIFIABLE, 1, LLONG_MAX, 20, INTEGER).conv(clamp_uint),
-    signed("search-vss-max-resize", None, MODIFIABLE, 0, UINT_MAX, 0, INTEGER),
-    // The default is min(16, CPUs) (`GetDefaultWorkerThreads`), set in `Config::default`.
-    signed("search-workers", None, MODIFIABLE, 0, 16, 16, INTEGER),
-    signed("search-workers-priority-bias-threshold", None, IMMUTABLE, 0, LLONG_MAX, 1, INTEGER),
-    signed("search-_bg-index-mem-pct-thr", None, MODIFIABLE, 0, 100, 100, INTEGER),
-    signed("search-bm25std-tanh-factor", None, MODIFIABLE, 1, 10_000, 4, INTEGER),
-    signed("search-_bg-index-oom-pause-time", None, MODIFIABLE, 0, UINT_MAX, 0, INTEGER),
-    signed("search-indexer-yield-every-ops", None, MODIFIABLE, 1, UINT_MAX, 1000, INTEGER),
-    signed("search-bg-index-sleep-duration-us", None, MODIFIABLE, 1, 999_999, 1, INTEGER),
-    signed("search-_min-trim-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 2000, INTEGER).conv(|c, v| {
-        let max = c.num("search-_max-trim-delay-ms");
-        if v.num() >= max {
-            return Err(format!("search-_min-trim-delay-ms ({}) must be less than search-_max-trim-delay-ms ({max})", v.num()));
-        }
-        Ok(v)
-    }),
-    signed("search-_max-trim-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 5000, INTEGER).conv(|c, v| {
-        let min = c.num("search-_min-trim-delay-ms");
-        if v.num() <= min {
-            return Err(format!("search-_max-trim-delay-ms ({}) must be greater than search-_min-trim-delay-ms ({min})", v.num()));
-        }
-        Ok(v)
-    }),
-    signed("search-_trimming-state-check-delay-ms", None, MODIFIABLE, 1, UINT_MAX, 100, INTEGER),
-    string("search-ext-load", None, IMMUTABLE, false, Some("")),
-    string("search-friso-ini", None, IMMUTABLE, false, Some("")),
-    special("search-default-scorer", None, MODIFIABLE, |c| c.text("search-default-scorer:value"), |c, a| {
-        let text = c_text(a.first().copied().unwrap_or(""));
-        if !crate::search::scorer_exists(text) {
-            return Err(module_err("Invalid default scorer value".into()));
-        }
-        c.extra.insert("search-default-scorer:value", Val::Str(Some(text.to_string())));
-        Ok(true)
-    }),
-    enumeration("search-on-timeout", None, MODIFIABLE, SEARCH_ON_TIMEOUT, 0),
-    enumeration("search-on-oom", None, MODIFIABLE, SEARCH_ON_OOM, 0),
-    boolean("search-_free-resource-on-thread", None, MODIFIABLE, true),
-    boolean("search-_numeric-compress", None, MODIFIABLE, false),
-    boolean("search-_print-profile-clock", None, MODIFIABLE, true),
-    boolean("search-_prioritize-intersect-union-children", None, MODIFIABLE, false),
-    boolean("search-no-mem-pools", None, IMMUTABLE, false),
-    boolean("search-no-gc", None, IMMUTABLE, false),
-    at!(boolean("search-partial-indexed-docs", None, IMMUTABLE, false), b!(search_partial_indexed_docs)),
-    boolean("search-raw-docid-encoding", None, IMMUTABLE, false),
-    boolean("search-enable-unstable-features", None, MODIFIABLE, false),
-    boolean("search-_simulate-in-flex", None, IMMUTABLE, false),
-    boolean("search-_info-on-zero-indexes", None, MODIFIABLE, false),
-    boolean("search-monitor-expiration", None, MODIFIABLE, true),
-    signed("search-disk-buffer-percentage", None, MODIFIABLE, 0, 100, 20, INTEGER),
-    signed("search-disk-max-open-files", None, MODIFIABLE, -1, INT_MAX, 1024, INTEGER).conv(|_, v| {
-        if v.num() != -1 && v.num() < 11 {
-            return Err("search-disk-max-open-files must be -1 (unlimited) or >= 11".into());
-        }
-        Ok(v)
-    }),
-    boolean("search-disk-drop-read-cache", None, IMMUTABLE, false),
-    boolean("search-disk-use-direct-reads", None, IMMUTABLE, false),
-    boolean("search-_fallback-to-main-thread-when-block-client-unavailable", None, MODIFIABLE, true),
 ];
 
-const LLONG_MAX: i128 = i64::MAX as i128;
-const LLONG_MIN: i128 = i64::MIN as i128;
-static SEARCH_ON_TIMEOUT: &[(&str, i64)] = &[("return", 0), ("fail", 1), ("return-strict", 2)];
-static SEARCH_ON_OOM: &[(&str, i64)] = &[("return", 0), ("fail", 1), ("ignore", 2)];
-
-/// `set_uint_clamped_numeric_config`: values past `UINT32_MAX` are clamped.
-fn clamp_uint(_: &Config, v: Val) -> Result<Val, String> {
-    Ok(Val::Num(v.num().min(u32::MAX as i128)))
-}
-
-/// `set_max_search_results_config` / `set_max_aggregate_results_config`: -1 is unlimited (the
-/// cap, 2^31), other negatives are refused, larger values clamped.
-fn search_max_results(name: &str, v: Val) -> Result<Val, String> {
-    let n = v.num();
-    if n < -1 {
-        return Err(format!("{name}: value {n} is out of range"));
-    }
-    Ok(Val::Num(if n < 0 { 1 << 31 } else { n.min(1 << 31) }))
-}
-
-/// A module config setter's error as Redis passes it on (`propagateErrorString` copies it into
-/// a 256-byte buffer).
-fn module_err(mut e: String) -> String {
-    if e.len() > 255 {
-        let mut n = 255;
-        while !e.is_char_boundary(n) {
-            n -= 1;
-        }
-        e.truncate(n);
-    }
-    e
-}
-
-/// A module string config's text as C sees it (up to a NUL).
-fn c_text(s: &str) -> &str {
-    s.split('\0').next().unwrap_or("")
-}
-
-fn ts_set_policy(c: &mut Config, a: &[&str]) -> Result<bool, String> {
-    let text = a.first().copied().unwrap_or("");
-    if !text.is_empty() && crate::ts::parse_policy(text.as_bytes()).is_none() {
-        return Err(module_err(format!("Invalid compaction policy: {}", c_text(text))));
-    }
-    c.extra.insert("ts-compaction-policy", Val::Str(Some(text.to_string())));
-    Ok(true)
-}
-
-/// RedisTimeSeries' global settings (`TSGlobalConfig`).
-pub struct TsCfg {
-    pub retention: u64,
-    pub chunk_size: u64,
-    pub dup: crate::ts::chunk::Dp,
-    pub ignore_time: i64,
-    pub ignore_val: f64,
-    /// `ts-encoding uncompressed` (only the compactions the global policy creates use it).
-    pub uncompressed: bool,
-    pub rules: Vec<crate::ts::PolicyRule>,
-}
-
-pub fn ts_cfg(c: &Config) -> TsCfg {
-    let num = |name: &str, d: i128| c.extra.get(name).map_or(d, |v| v.num()) as i64;
-    let text = |name: &str| c.extra.get(name).cloned().and_then(Val::string);
-    TsCfg {
-        retention: num("ts-retention-policy", 0) as u64,
-        chunk_size: num("ts-chunk-size-bytes", 4096) as u64,
-        dup: text("ts-duplicate-policy").and_then(|t| crate::ts::chunk::Dp::parse(t.as_bytes())).unwrap_or(crate::ts::chunk::Dp::Block),
-        ignore_time: num("ts-ignore-max-time-diff", 0),
-        ignore_val: text("ts-ignore-max-val-diff").and_then(|t| t.parse::<u64>().ok()).map_or(0.0, f64::from_bits),
-        uncompressed: text("ts-encoding").is_some_and(|t| t == "uncompressed"),
-        rules: text("ts-compaction-policy").filter(|t| !t.is_empty()).and_then(|t| crate::ts::parse_policy(t.as_bytes())).unwrap_or_default(),
-    }
-}
-
-/// A RedisBloom setting. The module keeps the text it was set with (CONFIG GET answers it) and
-/// the parsed value; two of the ranges move with the other cuckoo setting.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BloomOpt {
-    ErrorRate,
-    BfInitialSize,
-    BfExpansion,
-    CfBucketSize,
-    CfInitialSize,
-    CfMaxIterations,
-    CfExpansion,
-    CfMaxExpansions,
-}
-
-impl BloomOpt {
-    pub fn name(self) -> &'static str {
-        match self {
-            BloomOpt::ErrorRate => "bf-error-rate",
-            BloomOpt::BfInitialSize => "bf-initial-size",
-            BloomOpt::BfExpansion => "bf-expansion-factor",
-            BloomOpt::CfBucketSize => "cf-bucket-size",
-            BloomOpt::CfInitialSize => "cf-initial-size",
-            BloomOpt::CfMaxIterations => "cf-max-iterations",
-            BloomOpt::CfExpansion => "cf-expansion-factor",
-            BloomOpt::CfMaxExpansions => "cf-max-expansions",
-        }
-    }
-
-    /// The default value's text (`RedisModule_CreateStringFromLongLong` / `…FromDouble`).
-    fn default_text(self) -> &'static str {
-        match self {
-            BloomOpt::ErrorRate => "0.01",
-            BloomOpt::BfInitialSize => "100",
-            BloomOpt::BfExpansion => "2",
-            BloomOpt::CfBucketSize => "2",
-            BloomOpt::CfInitialSize => "1024",
-            BloomOpt::CfMaxIterations => "20",
-            BloomOpt::CfExpansion => "1",
-            BloomOpt::CfMaxExpansions => "32",
-        }
-    }
-
-    /// Where a moved bound is kept.
-    fn bound_key(self) -> Option<&'static str> {
-        match self {
-            BloomOpt::CfInitialSize => Some("cf-initial-size min"),
-            BloomOpt::CfBucketSize => Some("cf-bucket-size max"),
-            _ => None,
-        }
-    }
-}
-
-/// An integer RedisBloom setting with its current range (`RM_ConfigInteger`).
-#[derive(Clone, Copy, Debug)]
-pub struct BloomInt {
-    pub value: i64,
-    pub min: i64,
-    pub max: i64,
-}
-
-impl BloomInt {
-    pub fn valid(&self, v: i64) -> bool {
-        v >= self.min && v <= self.max
-    }
-}
-
-pub fn bloom_text(c: &Config, o: BloomOpt) -> String {
-    extra_str(c, o.name(), o.default_text())
-}
-
-/// `rm_config.bf_error_rate.value` (its range is (0, 1)).
-pub fn bloom_error_rate(c: &Config) -> f64 {
-    crate::commands::zsets::zfloat(bloom_text(c, BloomOpt::ErrorRate).as_bytes()).unwrap_or(0.01)
-}
-
-pub fn bloom_int(c: &Config, o: BloomOpt) -> BloomInt {
-    let value = crate::util::parse_i64(bloom_text(c, o).as_bytes()).unwrap_or(0);
-    let (min, max) = match o {
-        BloomOpt::ErrorRate => (0, 1),
-        BloomOpt::BfInitialSize => (1, 1 << 30),
-        BloomOpt::BfExpansion => (0, 32768),
-        BloomOpt::CfBucketSize => (1, 255),
-        BloomOpt::CfInitialSize => (4, 1 << 30),
-        BloomOpt::CfMaxIterations => (1, 65535),
-        BloomOpt::CfExpansion => (0, 32768),
-        BloomOpt::CfMaxExpansions => (1, 65536),
-    };
-    let moved = o.bound_key().and_then(|k| c.extra.get(k)).map(|v| v.num() as i64);
-    match o {
-        BloomOpt::CfInitialSize => BloomInt { value, min: moved.unwrap_or(min), max },
-        BloomOpt::CfBucketSize => BloomInt { value, min, max: moved.unwrap_or(max) },
-        _ => BloomInt { value, min, max },
-    }
-}
-
-/// The module's `setFloatValue` / `setIntegerValue`.
-fn bloom_set(c: &mut Config, o: BloomOpt, argv: &[&str]) -> Result<bool, String> {
-    bloom_set_inner(c, o, argv).map_err(module_err)
-}
-
-fn bloom_set_inner(c: &mut Config, o: BloomOpt, argv: &[&str]) -> Result<bool, String> {
-    let name = o.name();
-    let text = argv.first().copied().unwrap_or("");
-    if o == BloomOpt::ErrorRate {
-        let v = crate::commands::zsets::zfloat(text.as_bytes()).ok_or_else(|| format!("Invalid value for `{name}`"))?;
-        if !(v > 0.0 && v < 1.0) {
-            return Err(format!("Value for `{name}` must be in the range ({:.6}, {:.6})", 0.0, 1.0));
-        }
-        // Rates above the cap are kept as the cap, spelled `%.17g`.
-        let text = if v > 0.25 { "0.25" } else { text };
-        c.extra.insert(name, Val::Str(Some(text.to_string())));
-        return Ok(true);
-    }
-    let v = crate::util::parse_i64(text.as_bytes()).ok_or_else(|| format!("Invalid value for `{name}`"))?;
-    let r = bloom_int(c, o);
-    if !r.valid(v) {
-        return Err(format!("Value for `{name}` must be in the range [{}, {}]", r.min, r.max));
-    }
-    c.extra.insert(name, Val::Str(Some(text.to_string())));
-    match o {
-        BloomOpt::CfBucketSize => {
-            c.extra.insert("cf-initial-size min", Val::Num(v as i128 * 2));
-        }
-        BloomOpt::CfInitialSize => {
-            c.extra.insert("cf-bucket-size max", Val::Num((v / 2).min(255) as i128));
-        }
-        _ => {}
-    }
-    Ok(true)
-}
-
-/// The working directory files are named relative to (`dir`).
+const NO_RDMA: &str = "No RDMA building support.";
 pub const DIR: &str = "/data";
 
 fn extra_str(c: &Config, name: &str, default: &str) -> String {
@@ -1343,8 +988,9 @@ pub fn appendfilename(c: &Config) -> String {
     extra_str(c, "appendfilename", "appendonly.aof")
 }
 
-pub fn backupdirname(c: &Config) -> String {
-    extra_str(c, "backupdirname", "backupdir")
+/// `extended-redis-compatibility`: the server calls itself Redis where clients look.
+pub fn extended_redis(c: &Config) -> bool {
+    c.extra.get("extended-redis-compatibility").is_some_and(Val::bool)
 }
 
 pub fn aof_use_rdb_preamble(c: &Config) -> bool {
@@ -1365,10 +1011,6 @@ pub fn client_eviction_limit(c: &Config) -> u64 {
     bytes.max(128 * 1024)
 }
 
-pub fn backup_sealed_ttl(c: &Config) -> i64 {
-    c.extra.get("backup-sealed-ttl").map_or(0, |v| v.num() as i64)
-}
-
 fn port(c: &Config) -> i128 {
     c.extra.get("port").map_or(PORT, Val::num)
 }
@@ -1382,16 +1024,6 @@ fn apply_tls(c: &mut Config) -> Result<(), String> {
     let on = |n: &str| c.extra.get(n).is_some_and(|v| v.num() != 0);
     if on("tls-port") || on("tls-replication") || on("tls-cluster") {
         return Err("Unable to update TLS configuration. Check server logs.".into());
-    }
-    Ok(())
-}
-
-/// `updateMemoryTrackingEnabled`: per-key memory tracking is decided at startup.
-fn memory_tracking(c: &mut Config) -> Result<(), String> {
-    let hist = c.extra.get("key-memory-histograms").is_some_and(|v| v.num() != 0);
-    let slot_mem = c.extra.get("cluster-slot-stats-enabled").is_some_and(|v| v.num() & 4 != 0);
-    if hist || slot_mem {
-        return Err("memory tracking cannot be enabled at runtime".into());
     }
     Ok(())
 }
@@ -1429,34 +1061,36 @@ fn valid_announced_hostname(s: &str) -> Result<(), &'static str> {
     valid_hostname_chars(s)
 }
 
-fn valid_cluster_announce_ip(s: &str) -> Result<(), &'static str> {
-    if s.is_empty() || s.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(());
-    }
-    if s.len() >= 46 {
-        return Err("Hostnames for cluster-announce-ip must be less than 46 characters");
-    }
-    valid_hostname_chars(s)
+/// `isValidAuxString`: what `nodes.conf` can hold unquoted.
+fn valid_aux(s: &str) -> bool {
+    s.bytes().all(|c| c > b',' && c != 0x7f && !b";<=>?@[]^{|}~\\".contains(&c))
 }
 
-fn valid_expected_peer_name(s: &str) -> Result<(), &'static str> {
-    if s.is_empty() {
+/// `validatePrioritySubnets`: addresses or CIDR blocks, separated by spaces.
+fn valid_subnets(s: &str) -> Result<(), &'static str> {
+    let ok = |t: &str| {
+        let (ip, prefix) = t.split_once('/').map_or((t, None), |(ip, p)| (ip, Some(p)));
+        let max = match ip.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => 32,
+            Ok(std::net::IpAddr::V6(_)) => 128,
+            Err(_) => return false,
+        };
+        prefix.is_none_or(|p| p.parse::<u8>().is_ok_and(|p| p <= max))
+    };
+    if s.split([' ', '\t', ',']).filter(|t| !t.is_empty()).all(ok) { Ok(()) } else { Err("Invalid IP address or CIDR subnet in priority-subnets") }
+}
+
+fn valid_cluster_announce_ip(s: &str) -> Result<(), &'static str> {
+    if s.len() >= 46 {
+        return Err("cluster-announce-ip is too long");
+    }
+    if !valid_aux(s) {
+        return Err("cluster-announce-ip contains invalid character");
+    }
+    if s.is_empty() || s.parse::<std::net::IpAddr>().is_ok() || valid_hostname_chars(s).is_ok() {
         return Ok(());
     }
-    let mut has_name = false;
-    for c in s.bytes() {
-        if c == b' ' {
-            continue;
-        }
-        if matches!(c, b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
-            return Err("tls-expected-peer-name must not contain whitespace other than spaces separating names; use an empty string to disable it");
-        }
-        has_name = true;
-    }
-    if !has_name {
-        return Err("tls-expected-peer-name contains no usable name; use an empty string to disable it");
-    }
-    Ok(())
+    Err("cluster-announce-ip is not a valid IP address or hostname")
 }
 
 /// `validateProcTitleTemplate`: every `{variable}` known, and a non-empty expansion.
@@ -1589,65 +1223,27 @@ fn set_percentiles(c: &mut Config, argv: &[&str]) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Redis' `configs` dict: CONFIG GET walks it, and its lookups take rehash steps. Built as
-/// Redis builds it: sized for the core table and filled in its order (each alias after its
-/// primary), then each module's configs as it loads (a lookup checking the name is free before
-/// each, and one per config when it loads their defaults), the last of which starts a rehash.
-///
-/// Every server starts from the same dict, so it is built once and shared; a server gets a copy
-/// of its own only when one of its lookups takes a rehash step (idle servers never do).
-#[derive(Clone, Debug, Default)]
-pub struct ConfigDict(Option<Box<crate::sdict::ServerDict>>);
-
-static CONFIGS: std::sync::LazyLock<crate::sdict::ServerDict> = std::sync::LazyLock::new(ConfigDict::build);
-
-impl ConfigDict {
-    /// The dict as it stands.
-    pub fn dict(&self) -> &crate::sdict::ServerDict {
-        self.0.as_deref().unwrap_or(&CONFIGS)
-    }
-
-    /// `lookupConfig`'s `dictFind`, with its rehash step.
-    pub fn find(&mut self, name: &[u8]) -> bool {
-        if self.0.is_none() {
-            if !CONFIGS.is_rehashing() {
-                return CONFIGS.contains(name);
+/// The parameters any of `patterns` matches, by name, aliases included. A name without glob
+/// characters is looked up directly (hidden parameters too).
+pub fn matching(patterns: &[&[u8]]) -> BTreeMap<&'static str, &'static Param> {
+    let mut out = BTreeMap::new();
+    for pattern in patterns {
+        if !pattern.iter().any(|c| b"[*?".contains(c)) {
+            if let Some((name, p)) = std::str::from_utf8(pattern).ok().and_then(|n| find(n).map(|p| (n, p))) {
+                // An alias answers to the name it was asked by.
+                out.insert(p.alias.filter(|a| a.eq_ignore_ascii_case(name)).unwrap_or(p.name), p);
             }
-            self.0 = Some(Box::new(CONFIGS.clone()));
+            continue;
         }
-        self.0.as_mut().is_some_and(|d| d.find(name).is_some())
-    }
-
-    fn build() -> crate::sdict::ServerDict {
-        let mut d = crate::sdict::ServerDict::new(true);
-        let mut module: Vec<&str> = Vec::new();
-        let mut in_core = true;
-        let load = |d: &mut crate::sdict::ServerDict, names: &mut Vec<&str>| {
-            for n in names.drain(..) {
-                d.find(n.as_bytes());
-            }
-        };
-        for line in include_str!("config_order.txt").lines() {
-            if let Some(section) = line.strip_prefix("# ") {
-                load(&mut d, &mut module);
-                if section.starts_with("the core") {
-                    // `dictExpand(configs, sizeof(static_configs) / sizeof(standardConfig))`: the
-                    // 219 entries of this build and the terminator.
-                    d.expand(220);
-                } else {
-                    in_core = false;
+        for p in PARAMS.iter().filter(|p| p.flags & HIDDEN == 0) {
+            for name in std::iter::once(p.name).chain(p.alias) {
+                if crate::util::glob_match(pattern, name.as_bytes(), true) {
+                    out.insert(name, p);
                 }
-                continue;
             }
-            if !in_core {
-                d.find(line.as_bytes());
-                module.push(line);
-            }
-            d.add(line.as_bytes());
         }
-        load(&mut d, &mut module);
-        d
     }
+    out
 }
 
 /// The parameter named `name` (or one of its aliases), case-insensitively.
@@ -1730,31 +1326,14 @@ impl Config {
         }
     }
 
-    /// Whether values may be Redis' shared integers 0..9999: not under a maxmemory policy that
-    /// needs per-key access data.
-    pub fn shared_integers(&self) -> bool {
-        self.maxmemory == 0 || !self.maxmemory_policy.needs_key_access()
+    /// `CONFIG GET pattern`: matching `(name, value)` pairs (see [`matching`]).
+    pub fn get(&self, pattern: &[u8]) -> Vec<(&'static str, String)> {
+        self.get_all(&[pattern])
     }
 
-    /// `CONFIG GET pattern`: matching `(name, value)` pairs, aliases included like Redis. A name
-    /// without glob characters is looked up directly (hidden parameters too) and echoed as given.
-    pub fn get(&self, pattern: &[u8]) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        if !pattern.iter().any(|c| b"[*?".contains(c)) {
-            let name = String::from_utf8_lossy(pattern);
-            if let Some(p) = find(&name) {
-                out.push((name.into_owned(), p.get(self)));
-            }
-            return out;
-        }
-        for p in PARAMS.iter().filter(|p| p.flags & HIDDEN == 0) {
-            for name in std::iter::once(p.name).chain(p.alias) {
-                if crate::util::glob_match(pattern, name.as_bytes(), true) {
-                    out.push((name.to_string(), p.get(self)));
-                }
-            }
-        }
-        out
+    /// `configGetCommand`: what any of `patterns` matches, once each.
+    pub fn get_all(&self, patterns: &[&[u8]]) -> Vec<(&'static str, String)> {
+        matching(patterns).into_iter().map(|(name, p)| (name, p.get(self))).collect()
     }
 
     /// One parameter, like a one-pair CONFIG SET.
@@ -1781,7 +1360,8 @@ impl Config {
                 first_err = Some(SetError::Failed(name.to_string(), why.into()));
                 continue;
             }
-            if params.iter().any(|q| std::ptr::eq(*q, p)) {
+            // A parameter and its alias count as two.
+            if params.iter().zip(pairs).any(|(q, (n, _))| std::ptr::eq(*q, p) && n.eq_ignore_ascii_case(name)) {
                 first_err = Some(SetError::Failed(name.to_string(), "duplicate parameter".into()));
             }
             params.push(p);
@@ -1830,25 +1410,12 @@ mod tests {
     }
 
     #[test]
-    fn config_dict_holds_every_config_once() {
-        let d = ConfigDict::default();
-        let keys = d.dict().keys();
-        assert_eq!(keys.len(), 318);
-        for k in &keys {
-            assert!(find(std::str::from_utf8(k).unwrap()).is_some(), "{}", String::from_utf8_lossy(k));
-        }
-        for p in PARAMS {
-            assert!(keys.iter().any(|k| k.eq_ignore_ascii_case(p.name.as_bytes())), "{}", p.name);
-        }
-    }
-
-    #[test]
     fn get_and_set() {
         let mut c = Config::default();
         c.set("maxmemory", "100mb").unwrap();
         assert_eq!(c.maxmemory, 100 << 20);
         c.set("MAXMEMORY-POLICY", "allkeys-lru").unwrap();
-        assert_eq!(c.get(b"maxmemory-policy"), vec![("maxmemory-policy".into(), "allkeys-lru".into())]);
+        assert_eq!(c.get(b"maxmemory-policy"), vec![("maxmemory-policy", "allkeys-lru".into())]);
         c.set("lua-time-limit", "100").unwrap();
         assert_eq!(c.busy_reply_threshold, 100);
         assert!(c.set("daemonize", "yes").is_err());
@@ -1888,6 +1455,6 @@ mod tests {
         assert_eq!(memtoull("5k"), Some(5000));
         assert_eq!(memtoull(""), None);
         assert_eq!(memtoull("-1"), None);
-        assert_eq!(memtoull("99999999999999999999gb"), Some(u64::MAX));
+        assert_eq!(memtoull("99999999999999999999gb"), None);
     }
 }

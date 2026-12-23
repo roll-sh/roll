@@ -124,6 +124,11 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
           </table>
         </div>
       </div>
+      {nanos(s.asleep_free_usd) > 0n && (
+        <p className="mt-2 text-[11.5px] text-subtle">
+          Sleeping machines kept {formatUsd(s.asleep_free_usd)} of disk for free, already off these amounts. The plan covers {s.asleep_free_gb.toLocaleString("en-US")} GB.
+        </p>
+      )}
       <dl className="mt-3 ml-auto max-w-xs space-y-1 text-[12.5px]">
         <Total label="Usage" amount={s.usage_usd} />
         <Total label="Included usage" amount={applied > 0n ? `-${s.included_applied_usd}` : s.included_applied_usd} />

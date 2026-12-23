@@ -195,12 +195,23 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
 
   const size = sb?.size;
   const hourly = sb?.hourly ?? info.hourly;
-  // Stopped or asleep it's billed only for its disk, if anything: that rate is the one it shows then.
-  const asleepCost = formatAsleep(hourly);
+  // Stopped or asleep it's billed only for its disk, and the plan has some of that for free: past
+  // it, or on a plan with none, that rate is the one it shows then.
+  const asleepRate = formatAsleep(hourly);
+  const freeGb = asleepRate ? sandboxes?.list?.asleep_free_gb : null;
+  const asleepCost = freeGb ? null : asleepRate;
+  const freeAsleep = freeGb ? `free up to your plan's ${freeGb.toLocaleString("en-US")} GB of sleeping disk, then ${asleepRate}` : null;
   const free = hourly?.running.price_usd === 0;
-  const rate = status === "stopped" ? asleepCost : formatHourly(hourly);
-  const rateTitle =
-    status === "stopped" ? asleepCost && `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}` : asleepCost ? `Running. Asleep, ${asleepCost} for its disk` : undefined;
+  const rate = status === "stopped" ? (freeAsleep ? "free" : asleepCost) : formatHourly(hourly);
+  const rateTitle = freeAsleep
+    ? status === "stopped"
+      ? `Stopped: ${freeAsleep}. Running: ${formatHourly(hourly)}`
+      : `Running. Asleep, ${freeAsleep}`
+    : !asleepCost
+      ? undefined
+      : status === "stopped"
+        ? `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}`
+        : `Running. Asleep, ${asleepCost} for its disk`;
   return (
     <div className={botHome ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
@@ -218,7 +229,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
                     ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
                     : info.size
                   : botHome && status === "stopped"
-                    ? rate ? "Disk only" : "No running charges"
+                    ? asleepCost ? "Disk only" : "No running charges"
                     : sandboxLabel(info)}
         </span>
         {/* Always there: it pushes the controls right even with no rate to show. */}
@@ -243,7 +254,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
-      {asleep && !botHome && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
+      {asleep && !botHome && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : freeAsleep ? `it's ${freeAsleep}` : "it isn't billed"}.</p>}
       {updateStatus && status !== "deleting" && (
         <div className="text-[11.5px] text-muted">
           <div className="flex items-center justify-between gap-2">
@@ -277,7 +288,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
                 </button>
               )}
               {canStop(sb) && (
-                <button type="button" disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={small} title={asleepCost ? `Stopped, it's billed ${asleepCost} for its disk` : "A stopped sandbox isn't billed"}>
+                <button type="button" disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={small} title={asleepCost ? `Stopped, it's billed ${asleepCost} for its disk` : freeAsleep ? `Stopped, it's ${freeAsleep}` : "A stopped sandbox isn't billed"}>
                   <Square className="size-3.5" /> Stop
                 </button>
               )}

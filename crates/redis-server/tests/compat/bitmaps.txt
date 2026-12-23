@@ -647,65 +647,35 @@ BITOP XOR d a a
 GET d
 BITOP XOR d a b c a
 GET d
-BITOP DIFF d a b
 GET d
-BITOP DIFF d a b c
 GET d
-BITOP DIFF d c b a
 GET d
-BITOP DIFF d b nokey
 GET d
-BITOP DIFF d nokey a
 GET d
-BITOP DIFF d a a
 GET d
-BITOP DIFF d a b c a
 GET d
-BITOP DIFF1 d a b
 GET d
-BITOP DIFF1 d a b c
 GET d
-BITOP DIFF1 d c b a
 GET d
-BITOP DIFF1 d b nokey
 GET d
-BITOP DIFF1 d nokey a
 GET d
-BITOP DIFF1 d a a
 GET d
-BITOP DIFF1 d a b c a
 GET d
-BITOP ANDOR d a b
 GET d
-BITOP ANDOR d a b c
 GET d
-BITOP ANDOR d c b a
 GET d
-BITOP ANDOR d b nokey
 GET d
-BITOP ANDOR d nokey a
 GET d
-BITOP ANDOR d a a
 GET d
-BITOP ANDOR d a b c a
 GET d
-BITOP ONE d a b
 GET d
-BITOP ONE d a b c
 GET d
-BITOP ONE d c b a
 GET d
-BITOP ONE d b nokey
 GET d
-BITOP ONE d nokey a
 GET d
-BITOP ONE d a a
 GET d
-BITOP ONE d a b c a
 GET d
-BITOP ONE d a
 GET d
-BITOP ONE d nokey
 EXISTS d
 BITOP AND d a
 GET d
@@ -716,18 +686,10 @@ GET d
 BITOP NOT d c
 GET d
 BITOP not d a
-BITOP diff d a b
-BITOP DiFf1 d a b
 GET d
 BITOP NOT d a b
 BITOP NOT d
 BITOP FOO d a
-BITOP DIFF d a
-BITOP DIFF1 d a
-BITOP ANDOR d a
-BITOP diff d a
-BITOP andor d a
-BITOP DIFF d nokey
 BITOP AND d nokey nokey2
 EXISTS d
 SET d x
@@ -741,7 +703,6 @@ EXISTS d
 BITOP NOT d e
 BITOP AND d a set
 BITOP AND d set a
-BITOP DIFF d a nokey set
 BITOP AND set a
 TYPE set
 GET set

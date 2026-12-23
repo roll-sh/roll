@@ -15,9 +15,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 - One column for every page, its header and its footer: `WRAP` in `components/marketing/layout.ts`
   (90rem wide, gutters of 20, 32 and 48px). `H2` and `EYEBROW` there are the section headline and
   the mono label over it. Don't set a width or a gutter of your own.
-- Home: the hero (see "The home page's hero"); every product as a bento grid; how roll works; five
-  numbered chapters; the numbers; what shipped; and the closing over the dithered horizon. No two
-  sections in a row share a composition (see "The home page's sections").
+- The home page has six sections. The deployment demo leads into the product grid, bots at
+  work, a preview you change by asking a bot, the sandbox calculator and a closing invitation.
 - `/products`: the catalogue. A directory of every product, then a section per family with the
   same cards (see "The product pages").
 - A product page: eight sections, each with its own composition (see "The product pages").
@@ -30,8 +29,7 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
 page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its own.
 
 - What they link to, beside the products, is `components/marketing/nav.ts`. Every link there is a
-  route or an anchor that exists (`ANCHORS`: the home page's `#products`, `#how`, `#measured` and
-  `#shipped`). Add a page before adding its link.
+  route or an anchor that exists. The Learn links go to `/#tour`, `/#how` and `/#previews`.
 - The bar is the Horizon logo, the Products and Developers menus, the products in `PINNED`, Sign in
   and the one primary button. At the top of a page it's clear, so a hero's backdrop runs under it;
   once the page has moved it takes a hairline and a blurred backdrop.
@@ -53,7 +51,10 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
   The page under it doesn't scroll; it's `inert` while closed.
 - Under reduced motion nothing slides or grows: menus and the sheet cut.
 - The footer is the logo, one sentence and the install line, then a column per family and two for
-  the rest of the site (`FOOTER`), over a line with the year and roll code's tagline.
+  the rest of the site (`FOOTER`), over a line with the legal pages (`LEGAL_LINKS`), and the year
+  with the company's name, number and office (`COMPANY_LINE`), which UK law asks for on its site, and
+  roll code's tagline. The home page already has the install line above the footer, so it passes
+  `showInstall={false}`.
 - Panels are flat here like everywhere else: depth comes from the band's hairline and the page
   dimming, never a shadow.
 
@@ -63,24 +64,25 @@ page: `/`, `/products`, `/products/<slug>` and `/brand`. A page never builds its
 dashboard on autopilot. Pip, Nova and Kit, the bots in that dashboard's sidebar, sit on its top
 edge. Each bot is in its own sandbox with its size and hourly price on the front. The boxes come up one
 after another on load. When the shop goes idle, the bots sleep and
-the price drops to the disk's.
+the price drops to free.
 
 The boxes lead with the hourly rate, since a month's price alone reads as rent. On a wide screen they
-add what a month costs if it runs 24/7. `PriceRow` gives the price at 40 hours a week, asleep the rest
-(a sandbox sleeps after 30 idle minutes).
+add what a month costs if it runs 24/7. The calculator also has presets for a 40-hour workweek
+and a month asleep.
 
 Don't say all of roll runs on AWS: the sandboxes run on roll's own fleet.
 
 `SCENES` in `deploy-demo.tsx` holds the steps. The pictures are the dashboard rendered by
-`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen, in a hidden tab
-and while the price calculator is open. With reduced motion it shows the live shop.
+`scripts/marketing-shots/deploy.mjs`. The demo pauses with its button, offscreen or in a
+hidden tab. With reduced motion it shows the live shop.
 
-`PriceRow` and the calculator (`sandbox-price.tsx`) compare a full month (730 hours) with E2B and
-Daytona. roll's price is `SANDBOX_RATE`; theirs are list prices typed in with the date they were
-read. Check them before changing the date.
+Compare prices links to `#pricing`. The calculator uses `SANDBOX_RATE` for roll and the published
+compute rates for E2B and Daytona. Verify those prices before changing their date.
+Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
+(`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
+the claim, and change both together.
 
-Behind the bots is the closing's `DitherScape` with `valley`: no sun, and the hills stand to either
-side of them.
+The hero uses the `valley` setting of `DitherScape` to frame the bots with hills.
 
 Around the words float the logos of subscriptions people can bring (`PLANS`), in their own colours
 (`--logo-*`), some of those the model gateway signs in to (`docs/code/gateway.md`, "Subscriptions").
@@ -99,6 +101,17 @@ Pip and Kit get on with their work while Nova follows the sign-in (`CrewStep`): 
 what's typed, looks out for the mail, and asks when something went wrong. All three type while roll
 checks, and look up once it's done. They only decorate, so they're hidden from assistive tech and the
 form says everything itself.
+
+Under the card, one line links the terms and the privacy policy.
+
+## The legal pages
+
+`/legal` (the company's details), `/legal/terms`, `/legal/privacy` and `/legal/data-processing` are
+`components/legal/`, on one frame (`page.tsx`): a page is a list of sections, and its contents list
+comes from them. The company's name, number, office, ICO registration and address are
+`lib/company.ts` and nowhere else in the dashboard. They say what roll does, so a change to what
+roll collects, how long it keeps it or who processes it changes the page in the same pull request,
+with its date.
 
 ## The bento grid
 
@@ -214,73 +227,48 @@ A product in `lib/marketing.ts` has, beside what the cards use: `headline`, `fac
   - It goes on by itself while on screen and while the callout isn't hovered or focused. The tabs
     pick a page, the callout's bars a stop. Under reduced motion nothing moves by itself and the
     camera cuts.
-  - A page's picture is fetched when it's next, so the home page loads one render, not eight.
+  - The tour fetches the next page’s picture as needed.
   - With one page (a product's own) there are no tabs. With several, the tabs sit on the left
     over the frame and a link into the dashboard on the right (from `lg`).
 
 ## Backdrops
 
-Two canvases, both in theme inks (`inksOf`), both reacting to the pointer like `DotField`, paused
+The first two are in theme inks (`inksOf`), both reacting to the pointer like `DotField`, paused
 offscreen, drawn once under reduced motion, and following the shared mark state:
 
 - `HorizonScape` (`horizon-scape.tsx`): the dotted horizon behind the heroes: the skyline a fraction
   of the height (`horizon`), and Horizon's three bands in dots as a sun in the middle (`sun`).
-- `DitherScape` (`dither-scape.tsx`): the closing. Horizon's three bands (`horizonBands()` from
-  `@roll/brand`, never redrawn) rise over a ridge, the whole scene ordered-dithered: a brightness
-  field per 2px cell, compared with a 4×4 Bayer matrix, so each cell is ink or nothing. It's plain
-  Canvas2D (the field is written into a small `ImageData`, scaled up without smoothing, and cut to
-  round dots): no shader and no dependency. The land is in the muted ink and the mark in the
-  foreground's, so the scene works in light mode; the accent appears only where the pointer or a
-  ripple is.
+- `DitherScape` (`dither-scape.tsx`) draws the hills behind the demo and the rising Horizon
+  below the closing invitation. It compares the brightness of each 2px cell with a 4×4 Bayer
+  matrix and draws the result as dots. Horizon uses the brand’s `horizonBands()` geometry.
 
 Keep a backdrop behind or below the words and the screenshots, never under dense text.
 
-## The home page's sections
+## Below the home page’s demo
 
-Each has its own shape, heading treatment and background, so scrolling moves through different
-rooms. `components/marketing/chapters.tsx` holds the chapters; `routes/index.tsx` the rest.
-
-| Section | Composition | Heading |
-| --- | --- | --- |
-| How it works | the request diagram across a wider column than the rest of the page | centred |
-| 01 Data | a story: the left column pins, three steps scroll past on the right | in the pinned column |
-| 02 Messaging | a `bg-panel` band, the stream running edge to edge | centred, short |
-| 03 Hosting | one frame split in two: the same traffic on an always-on fleet and on roll | left, with the link on the right |
-| 04 roll code | a bento: the merge queue as the big tile, three small tiles with a drawing each | inside the big tile |
-| 05 Agents | no frame at all: the picture loose across the whole window on the dot field, three lines under it | centred, at the hero's size |
-| Measured | rows: the number on the left, bars to scale across the rest | centred |
-| Recently shipped | one row of cards with drawings; it scrolls sideways below `xl` | small, with a link |
-
-- **How it works** (`how-it-works.tsx`) is the architecture as one request. Three columns joined
-  by measured wires: the clients people already run with the protocol each speaks (`ROUTES`),
-  `rolld` with a row per engine, and object storage with what each product keeps there. A product
-  only gets a route if it keeps data in object storage. While the section is on screen an accent
-  dot travels the client's wire (`along` in globals.css, on an `offset-path`), its engine goes from
-  `asleep` to `waking` to `awake` (with the product's measured cold start, where
-  `lib/marketing.ts` has one), an object lands in storage, the answer travels back, and the engine
-  sleeps again a few requests later. The line under the diagram says the same in words. Under
-  reduced motion it's one still frame.
-- **01 Data** (`DataChapter`): the headline and the steps' names are `sticky`; an
-  `IntersectionObserver` marks the step in the middle of the screen. The steps are the branch
-  timeline, the `History` drawing (a branch shares its parent's objects) and the wake times on one
-  second. On a phone nothing pins: the steps follow each other.
-- **02 Messaging**: `StreamFlow` with `bleed`, which drops its frame and its steps and puts its
-  counters in one strip under the canvas. Streams, Queues and Tasks are three links under it.
-- **03 Hosting** (`scale-versus.tsx`): two canvases fed by one simulation. The left is a fleet
-  sized for the busiest second that never sleeps; the right is roll, where an instance runs while
-  something's asking. Each side counts the instance-seconds it bills, so the numbers pull apart;
-  the buttons send requests to both.
-- **04 roll code**: the tiles' drawings are `art/code-tiles.tsx` and `Agents` (numbers.tsx), built
-  from the bento's kit; their words are roll code's `features` in `lib/marketing.ts`.
-- **05 Agents**: the one chapter that isn't in a box, so it reads as a place of its own. The
-  headline is the hero's size, centred over `DotField` (mounted only while the section is on
-  screen, masked out at the top and bottom), then `AgentsCanvas` to 112rem (wider than `WRAP`), and
-  `AGENT_NOTES`: three lines saying what the picture showed. From `2xl` two loose chips sit in the
-  margins beside the headline. Don't put a frame, a panel or a dashboard page in it.
-- **Measured** (`numbers.tsx`): only measurements with something to stand beside. `Versus` draws a
-  number against what it was measured against, `Span` a duration on an axis; each row prints its
-  product's `factsNote`.
-- **Recently shipped**: `Shipped`, with drawings from `art/shipped.tsx`.
+- `#products` starts with app hosting and shows the full catalogue. The card icons and drawing
+  highlights share family colours from `globals.css`. The first deploy and resume timings are
+  medians from the shared host measurements in `docs/apps/README.md`.
+- `#how` (`crew-sides.tsx`) is one line of text with six bots leaning in from both edges of the
+  screen, each with one bubble: its job title and what it's doing now. No stages, numbers or names: it has
+  to be understood at a glance. Their jobs are code and operations, and only what a bot can do
+  (docs/code/bots.md §5.12). The bots are `BOTS` in `bots.ts`, with heads the hero doesn’t use, and
+  heads only (no laptops).
+- Each section sets its heading its own way: beside the text (`#products`), in the middle of the
+  bots (`#how`), stacked over the windows (`#previews`), beside the panel (`#pricing`).
+- The edges of the screen are the bots': `Peek` leans one in beside a section on a wide screen.
+- `#previews` (`preview-chat.tsx`) is a pull request's preview open in a browser, with the bot that's
+  changing it beside it. The visitor picks what to ask (`ASKS`), Juno works on the branch, and the
+  page changes when it pushes. It asks by itself until someone clicks, then waits for them. The page
+  is a picture for each set of asks done, with roll's own toolbar over it until it lands, both taken
+  by `scripts/marketing-shots/previews.mjs`; run that again after changing the asks or the toolbar.
+  The other bots look over the top of the windows, in front of `DitherShore` (`dither-shore.tsx`):
+  a shore in the hills' dots, twice as big and in the accent. It's a band that thins out to nothing,
+  never a background for the whole section, and each push sends a ripple over it.
+- `#pricing` starts with a 40-hour workweek. The estimate charges running hours only, since sleep is free for the
+  remainder of a 730-hour month. Plan fees and credits are separate. The bot at its edge works for
+  the share of a month the slider says, and sleeps the rest.
+- The closing section offers the dashboard and the CLI install command above the landscape.
 
 `scene.tsx` has what the demos share: `Scene` (the frame a demo sits in, cut into panes by its own
 hairlines), `Versus`, `Halftone` (the bento's `Dither` for bars and fills), `Steps` and `NOTE`.
@@ -289,10 +277,9 @@ can't push a section past a phone's width.
 
 ## Demos
 
-`branch-timeline`, `stream-flow`, `scale-sim`, `scale-versus`, `merge-queue` and `agents-canvas`
+`branch-timeline`, `stream-flow`, `scale-sim`, `merge-queue` and `agents-canvas`
 follow AGENTS.md's motion rules: canvas, SVG or (for a handful of moving cards) DOM, paused
-offscreen, a still frame under reduced motion. Each returns bare panes for a frame to hold, on the
-home page and on its product's page ("Try it") alike:
+offscreen, a still frame under reduced motion. Each product page frames its demo in “Try it”.
 
 - `branch-timeline`: what can branch and how, main's history with branches forking from where it
   was clicked, and the real CLI command for the newest branch (`cmd` on each kind follows

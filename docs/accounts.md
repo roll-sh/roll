@@ -67,7 +67,13 @@ email_codes(id TEXT PRIMARY KEY,         -- chl_…
             link_hash TEXT,              -- sha256 of the mail's link token (none: a code alone)
             browser_hash TEXT,           -- sha256 of the asking browser's binding cookie
             return_to TEXT)              -- where the link lands
-domain_policy(id INTEGER PRIMARY KEY, policy TEXT NOT NULL)  -- {domains, open}: who can sign in
+domain_policy(id INTEGER PRIMARY KEY, policy TEXT NOT NULL)  -- {domains, open, beta}: who can sign in
+beta_requests(id TEXT PRIMARY KEY,       -- bta_…: who asked to join ("The beta")
+              email TEXT NOT NULL UNIQUE, name TEXT, login TEXT,  -- the provider's name, GitHub login
+              via TEXT NOT NULL,         -- 'email' | 'github' | 'google'
+              asked_at INTEGER NOT NULL,
+              state TEXT NOT NULL,       -- 'waiting' | 'approved' | 'declined'
+              decided_by TEXT, decided_at INTEGER)
 email_changes(id TEXT PRIMARY KEY,       -- chl_…: a move to another address, one per person
               user_id TEXT NOT NULL, email TEXT NOT NULL,  -- the new address
               code_hash TEXT NOT NULL,   -- argon2id
@@ -244,8 +250,10 @@ The dashboard treats a 401 as signed out only when the session, asked again, say
 signed in: a signed-in person refused by one route stays where they are (a background call, the
 tasks tenants for one, answers "none for you" quietly). It acts as one caller at a time: a
 person's own sign-in (on `/signin`, or before it leaves for GitHub, Google or SSO) forgets an
-operator token the browser kept, and a sign-in with the admin token goes on to `return_to`, a path
-on the dashboard's own origin (anything a browser would read as another host goes to `/dashboard`).
+operator token the browser kept. `/signin` takes the operator token only on a roll with no sign-in
+set up yet (no email, provider, passkey or SSO), where it's the only way in; a public page's token
+prompt always does. Either way in goes on to `return_to`, a path on the dashboard's own origin
+(anything a browser would read as another host goes to `/dashboard`).
 
 Every user gets a roll code owner of kind `user` named after their handle, created when the
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
@@ -279,7 +287,9 @@ parallel (to any node) can't get past a limit.
 - Sign-in mails to addresses with no account and no invite (people joining by their domain,
   [Who can sign in](#who-can-sign-in)): 60 an hour, all together. A made-up address at an open
   domain costs a mail and leaves a send counter, so those are few, and the counters an hour old
-  are deleted with each one. A sign-in link is 256 random bits: a wrong one isn't counted.
+  are deleted with each one. In [the beta](#the-beta) anyone may ask, so those mails are 300 an
+  hour all together and 20 an hour per network (`beta-from:<network>`, a /24 or /48; swept the
+  same way); an address an admin let in isn't counted. A sign-in link is 256 random bits: a wrong one isn't counted.
 - Wrong email codes: 5 per code (then it's dead), and 10 per user per 15 minutes across codes
   (then every code is refused until the window passes).
 - Wrong TOTP or recovery codes: 10 per user per 5 minutes.
@@ -371,9 +381,8 @@ The code that confirms it's you (sudo mode) is a mail with a code alone: nothing
 
 ### Who can sign in
 
-While roll is tested inside one company, only its addresses have accounts that work
-(`src/domains.rs`; "Who can sign in" on `/dashboard/people`; `PUT /v1/accounts/domain-policy
-{domains, open}`, sudo mode).
+Whose addresses have accounts that work (`src/domains.rs`; "Who can sign in" on
+`/dashboard/people`; `PUT /v1/accounts/domain-policy {domains, open, beta}`, sudo mode).
 
 - **`domains`**: the only email domains that sign in (`["roll.sh"]`; none listed: any address).
   A domain is the whole of what follows the `@`: no subdomain passes. An address anywhere else
@@ -392,13 +401,38 @@ While roll is tested inside one company, only its addresses have accounts that w
   once, doesn't join them (`?error=email_first`: sign in by email first, then link it). Off (the
   default), only people an admin added sign in. It needs a domain listed, and none of them a
   public mail domain (gmail.com…): 400 `domains`.
-- An admin's own address must stay on the list (400 `lockout`). The operator's token is never
+- **`beta`**: anyone else can ask to join, whatever their domain ([The beta](#the-beta)). The
+  list then stops nobody (an account it had stopped works again): it only says whose people
+  `open` lets straight in. Off by default, and absent from the answer while it's off.
+- An admin's own address must stay on the list (400 `lockout`; the beta takes any). The operator's token is never
   held to it, so a wrong list is always fixable.
-- To anyone signing in, roll is invite-only and no more: the sign-in page says so, an address
-  outside the list is told "roll is invite-only for now, and that address isn't invited", and
-  `GET /v1/accounts` doesn't say which domains are let in. Admins and members are told the
+- An address outside the list is told that it can't sign in to this roll, and no more:
+  `GET /v1/accounts` doesn't say which domains are let in (it does say whether the beta is on). Admins and members are told the
   domains (adding a tester, moving an address).
 - Other admins are mailed the change ([Admin alerts](#admin-alerts)).
+
+### The beta
+
+With `beta` on, someone new signs in to ask for a place, and an admin lets them in
+(`src/beta.rs`; "Beta list" on `/dashboard/people`).
+
+1. The sign-in page says roll is in beta. Someone with no account, no invite and no open domain
+   proves their address like anyone else: a link or code by email (the mail says "Join the roll
+   beta"), GitHub or Google.
+2. That puts them on the list, not in: 403 `beta_requested` (`?error=beta_requested` after a
+   provider), no session, and the page says "You're on the list". They're mailed that once.
+   Coming back answers the same and mails nothing.
+3. An admin lets them in or declines. Neither needs sudo mode, as inviting someone doesn't. Let
+   in, they're mailed; their next sign-in makes their account, never as an admin (`invited_by`
+   `beta`; `user.create` with `via: "beta"`), and unlike an invite it doesn't run out. Declined,
+   they aren't told: they read that they're on the list. A declined person can be let in later,
+   or removed (they can ask again).
+4. Admins are mailed that people are waiting with the first new name in a day, and not again for
+   24 hours, however many ask.
+
+A row goes when its address gets an account by any way in, when an admin removes it, or a year
+after it was made (`prune_beta`, which rolld runs now and then). Turning the beta off keeps the list, but nobody
+new gets on it and nobody let in can join until it's on again.
 
 ### GitHub and Google
 
@@ -427,6 +461,7 @@ While roll is tested inside one company, only its addresses have accounts that w
 | `unverified_email` | no verified email |
 | `not_invited` | no account has this identity, and nobody added its address |
 | `domain_not_allowed` | the address is outside the allowed domains |
+| `beta_requested` | someone new while the beta is on: they're on the list ([The beta](#the-beta)) |
 | `email_first` | the address's domain is open to join, but this provider doesn't prove the address is theirs today: sign in by email first |
 | `invite_email` | the invite is for another email address |
 | `invite_invalid` | the invite is used, revoked or expired |
@@ -1066,12 +1101,12 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}}`: which sign-ins are configured; to the operator and admins also `reseal: {key, resealed: "all" \| number \| null, unopened, finished_at}` ("Key rotation") |
+| `GET /v1/accounts` | | `{providers: {email: bool, github: bool, google: bool, sso: bool, passkey: bool}, beta: bool}`: which sign-ins are configured, and whether anyone can ask to join ("The beta"); to the operator and admins also `reseal: {key, resealed: "all" \| number \| null, unopened, finished_at}` ("Key rotation") |
 | `GET /v1/accounts/session` | | `{status: "anonymous"}`, `MfaRequired` or `SignedIn` (always 200) |
 | `POST /v1/accounts/invites/peek` | `{token}` | `{email, expires_at}`; 404 for a used, revoked, expired or unknown invite |
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
-| `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` |
-| `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}`; 409 `{code: "owner_held"}` or `owner_changed` (an invite that claims an owner, "Claiming an owner") |
+| `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` or `beta_requested` |
+| `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}` or `beta_requested` (on the list, "The beta"); 409 `{code: "owner_held"}` or `owner_changed` (an invite that claims an owner, "Claiming an owner") |
 | `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` needs a session (401) |
 | `GET /v1/accounts/oauth/{provider}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard, see above |
 | `GET /v1/accounts/oauth/{provider}/visit` | query `r` (a product's request), `orgs=1`? | 303 to the provider, with the browser-binding cookie; see "Visitors" |
@@ -1130,8 +1165,12 @@ same callback; on success it redirects to `return_to` (default `/dashboard/accou
 | `PUT /v1/accounts/passkey-policy` | `{require, models}` | the policy, checked (UUIDs, names, PEM roots; a model when required); sudo mode; 400 `{code: "policy"}` |
 | `GET /v1/accounts/policy` | | `{require_second_factor, idle_minutes?, max_session_hours?, phishing_resistant?}` |
 | `PUT /v1/accounts/policy` | `{require_second_factor, idle_minutes?, max_session_hours?, phishing_resistant?: "admins" \| "everyone"}` | the policy (sudo mode; the whole of it); 400 `policy`; 409 turning on phishing-resistant sign-in from a session that hasn't used a passkey |
-| `GET /v1/accounts/domain-policy` | | `{domains, open}` (who can sign in) |
-| `PUT /v1/accounts/domain-policy` | `{domains, open?}` | the policy, domains normalised; sudo mode; 400 `domains` or `lockout` |
+| `GET /v1/accounts/domain-policy` | | `{domains, open, beta?}` (who can sign in) |
+| `PUT /v1/accounts/domain-policy` | `{domains, open?, beta?}` | the policy, domains normalised (the whole of it: `beta` left out turns it off); sudo mode; 400 `domains` or `lockout` |
+| `GET /v1/accounts/beta` | | `BetaRequest[]`: `{id, email, name, login, via, asked_at, state, decided_by, decided_at}`, waiting first (oldest first), then `approved`, then `declined`; 500 at most |
+| `POST /v1/accounts/beta/{id}/approve` | | `BetaRequest`: let in, and mailed the first time |
+| `POST /v1/accounts/beta/{id}/decline` | | `BetaRequest`: declined, not mailed |
+| `DELETE /v1/accounts/beta/{id}` | | 204: forgotten; they can ask again |
 | `GET /v1/accounts/network-policy` | | `{on, networks}` (allowed networks) |
 | `PUT /v1/accounts/network-policy` | `{on, networks}` | the policy, networks normalised; sudo mode; 400 `networks` or `lockout` |
 | `GET /v1/accounts/reset-requests` | | `ResetRequest[]`: `{id, user, email, handle, reason, ip, user_agent, created_at, state, decided_by, decided_at}`, pending first |
@@ -1203,6 +1242,9 @@ account has yet, is the operator's log only.
   (`<web>/brand/mail-crew.png`), since mail programs draw neither SVG nor a canvas; one that holds
   images back shows "roll" there. The picture is
   `apps/dashboard/scripts/marketing-shots/mail-banner.tsx`; `mail-banner.mjs` beside it makes the PNG.
+- Every mail ends with the company's details (`COMPANY` in `src/mail.rs`), which UK law asks for on
+  a company's letters and mails; the HTML ones link the terms and the privacy policy beside them.
+  The dashboard's copy is `apps/dashboard/src/lib/company.ts`: change both together.
 - `ROLL_ACCOUNTS_MAIL_FROM` (e.g. `roll <noreply@roll.sh>`) turns on mail through SES v2
   (`ses:SendEmail`; the SDK's default credentials and `AWS_REGION`).
 - `ROLL_ACCOUNTS_OUTBOX=<dir>` writes each mail to `<dir>/<ms>-<id>.json`

@@ -1,5 +1,5 @@
 //! The production snapshot format: an RDB file (version [`rdb::RDB_VERSION`]), the same bytes
-//! `SAVE` would write in Redis 8.
+//! `SAVE` would write in Valkey 9.2.
 
 use crate::Database;
 use crate::persist::SnapshotCodec;
@@ -9,7 +9,7 @@ use redis_engine::rdb;
 use std::sync::Arc;
 
 /// [`SnapshotCodec`] over [`rdb`]. Every database of the engine is written with its expiries,
-/// plus the idle time (LRU/LRM policies) or the frequency counter (LFU policies) of each key,
+/// plus the idle time (LRU policies) or the frequency counter (LFU policies) of each key,
 /// as Redis does, and the function libraries.
 pub struct RdbCodec;
 
