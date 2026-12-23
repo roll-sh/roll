@@ -47546,6 +47546,17 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Equal-clock scoreboard against 18.6** (a364-38, 2026-12-23).
+See BENCH for plain dist cd8b57e45e at 2.993 GHz on both sides. All loads,
+the ten analytic queries and the TPC-H totals were faster. Slower in both
+orders were INSERT c8, bulk 100k, CLUSTER, VACUUM FULL, ten SF0.05 queries
+and SF1 q11 and q20. VACUUM FULL used 15.21 vs 7.05 G instructions.
+INSERT c8 used 71.9k vs 73.9k but cost 5.8% more CPU. At c32 indexed
+UPDATE gained 5.6% TPS with p99 up from 2.36 to 3.39 ms.
+All 44 TPC-H hashes matched. The two parallel float aggregates matched
+with parallel workers disabled. No code change. Raw logs and scripts in
+~/.cache/a364/score38, including the excluded first analytic pair.
+
 **TPC-B-like at the same clock** (a364-37, 2026-12-23).
 At scale 1 with eight clients, plain dist e2cceb6f81 averaged 5056 TPS
 against PostgreSQL 18.6's 4584. Both clients and servers measured 2.993 GHz

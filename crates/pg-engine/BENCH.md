@@ -190,6 +190,163 @@ Pick cores no other benchmark pins at the time (`docker inspect` the running con
 cpusets), ports in your range, and a container name of your own. A run's raw lines are in
 `$SB_DATA/score-<mode>.tsv`, every client's output in `$SB_DATA/logs/`.
 
+## Equal-clock scoreboard against PostgreSQL 18.6 (2026-12-23)
+
+At the same measured 2.993 GHz, roll finished the ten analytic queries **1.396×** as fast
+as PostgreSQL and the 22 TPC-H queries **1.254×** as fast at SF0.05 and **2.719×** at SF1.
+TPC-B-like reached **1.091×** PostgreSQL's throughput with eight clients. All measured
+loads were faster. The two orders split on INSERT c1 and SF1 q02, both within 1% of parity.
+
+**Where roll was slower in both orders**
+
+- INSERT c8 0.953×, bulk 100k 0.943×, CLUSTER 0.869× and VACUUM FULL 0.470×.
+  CLUSTER used fewer user instructions (8.13 vs 9.06 G) and less CPU time, yet took
+  265 ms longer. VACUUM FULL used 15.21 vs 7.05 G instructions and took 1.35 s longer.
+- TPC-H SF0.05 q02 0.564×, q05 0.882×, q07 0.647×, q08 0.722×, q09 0.853×,
+  q11 0.701×, q14 0.357×, q19 0.531×, q20 0.393× and q21 0.557×.
+- TPC-H SF1 q11 0.893× and q20 0.806×.
+
+**Other tradeoffs.** INSERT c8 and update_indexed c32 had higher p99 latency (PG / roll
+0.776× and 0.696×). Server CPU per transaction was higher for INSERT at both client counts
+and TPC-B c1. Peak memory was higher for CLUSTER, both ALTER rewrites, VACUUM FULL,
+the SF1 load and the first two SF1 queries. The peak over all 22 SF1 queries was lower.
+
+**How to read the table.** Each value is the mean of two passes. Ratios above 1 favour roll.
+Speed is roll / PG for TPS and PG / roll for elapsed time. The CPU ratio is PG / roll.
+Bold ratios are below 1. A trailing ~ means the two run orders disagreed on the winner.
+TPS rows give server CPU in µs/transaction and writes in bytes/transaction. All other rows
+use ms of server CPU and MiB written. Mean and p99 are client latencies in ms. A dash means
+the metric was unavailable or measured only for the whole phase.
+
+| Cell | Unit | PG 18.6 | roll | Speed | CPU PG / roll | CPU ratio | Peak MiB PG / roll | Writes PG / roll | Mean ms PG / roll | p99 ms PG / roll |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| pgbench init s1 | ms | 418.58 | 320.06 | 1.308× | 279.47 / 167.13 | 1.672× | 118.1 / 46.1 | 110.7 / 6.7 | — | — |
+| read-only c1 | TPS | 17,148.3 | 30,423.2 | 1.774× | 45.39 / 32.85 | 1.381× | 112.4 / 35.0 | 2.5 / 0.0 | 0.058 / 0.033 | — |
+| read-only c8 | TPS | 60,948.7 | 88,363.3 | 1.450× | 62.56 / 39.11 | 1.600× | 123.3 / 39.0 | 0.2 / 0.0 | 0.132 / 0.090 | — |
+| read-only c32 | TPS | 60,012.8 | 104,723.7 | 1.745× | 65.88 / 37.71 | 1.747× | 160.4 / 45.9 | 0.1 / 0.0 | 0.534 / 0.305 | — |
+| TPC-B c1 | TPS | 2,583.9 | 3,174.8 | 1.229× | 290.34 / 301.46 | **0.963×** | 114.5 / 48.7 | 25,372.7 / 2,096.1 | 0.387 / 0.315 | — |
+| TPC-B c8 | TPS | 4,651.1 | 5,074.1 | 1.091× | 555.09 / 438.33 | 1.266× | 127.6 / 68.4 | 18,792.7 / 2,097.8 | 1.720 / 1.577 | — |
+| TPC-B c32 | TPS | 3,404.1 | 4,492.1 | 1.320× | 853.16 / 500.12 | 1.706× | 170.4 / 94.2 | 21,700.1 / 2,096.0 | 9.401 / 7.126 | — |
+| pgbench init s10 | ms | 2,069.58 | 1,144.84 | 1.808× | 2,118.23 / 1,027.86 | 2.061× | 262.8 / 193.5 | 998.3 / 26.9 | — | — |
+| OLTP load 100k | ms | 494.75 | 424.09 | 1.167× | 407.69 / 329.44 | 1.238× | 110.7 / 50.9 | 100.1 / 9.2 | — | — |
+| point_select c8 | TPS | 62,782.0 | 95,230.0 | 1.517× | 62.71 / 37.85 | 1.657× | 116.3 / 41.6 | 0.5 / 0.0 | 0.127 / 0.083 | 0.235 / 0.145 |
+| range_scan_100 c8 | TPS | 21,696.5 | 34,420.5 | 1.586× | 183.71 / 114.92 | 1.599× | 116.8 / 35.7 | 0.5 / 0.0 | 0.367 / 0.232 | 0.604 / 0.377 |
+| INSERT c1 | TPS | 11,758.5 | 11,798.0 | 1.003×~ | 57.61 / 70.80 | **0.814×** | 109.6 / 53.8 | 17,117.4 / 2,129.3 | 0.084 / 0.084 | 0.129 / 0.119 |
+| INSERT c8 | TPS | 36,899.5 | 35,168.5 | **0.953×** | 87.84 / 92.96 | **0.945×** | 131.8 / 108.3 | 7,298.5 / 1,219.3 | 0.216 / 0.227 | 0.391 / 0.503 |
+| update_indexed c8 | TPS | 27,234.5 | 34,011.5 | 1.249× | 125.48 / 99.12 | 1.266× | 134.9 / 108.0 | 7,263.0 / 967.4 | 0.292 / 0.234 | 0.528 / 0.460 |
+| update_indexed c32 | TPS | 29,475.0 | 31,136.0 | 1.056× | 124.80 / 114.87 | 1.087× | 179.9 / 158.4 | 2,803.3 / 995.7 | 1.075 / 1.021 | 2.357 / 3.387 |
+| SCRAM 100 + 10 DBs | ms | 4,983.87 | 3,825.49 | 1.303× | 1,807.88 / 202.37 | 8.934× | 246.0 / 49.3 | 330.8 / 43.2 | — | — |
+| SCRAM connect + SELECT 1 | ms | 9.83 | 6.83 | 1.439× | 5.97 / 0.71 | 8.467× | — | — | — | — |
+| Bulk 100k | ms | 1,014.29 | 1,076.02 | **0.943×** | 905.12 / 1,004.66 | **0.901×** | 177.1 / 86.4 | 74.6 / 32.2 | — | — |
+| DDL 100 | ms | 1,039.95 | 339.21 | 3.066× | 916.35 / 245.36 | 3.735× | 174.3 / 50.2 | 18.4 / 5.6 | — | — |
+| CLUSTER | ms | 1,757.95 | 2,023.00 | **0.869×** | 2,427.12 / 2,234.06 | 1.086× | 255.4 / 350.3 | 306.8 / 39.1 | — | — |
+| ALTER TYPE | ms | 1,843.47 | 1,101.94 | 1.673× | 2,561.22 / 1,153.19 | 2.221× | 251.2 / 388.3 | 368.4 / 41.0 | — | — |
+| ADD volatile | ms | 1,463.87 | 1,206.70 | 1.213× | 2,238.44 / 1,256.69 | 1.781× | 255.6 / 501.9 | 383.8 / 40.5 | — | — |
+| CTAS | ms | 727.06 | 505.74 | 1.438× | 742.91 / 513.21 | 1.448× | 165.6 / 81.8 | 288.4 / 30.1 | — | — |
+| VACUUM | ms | 371.97 | 243.55 | 1.527× | 471.54 / 255.70 | 1.844× | 90.0 / 73.1 | 51.8 / 2.6 | — | — |
+| VACUUM FULL | ms | 1,199.49 | 2,553.72 | **0.470×** | 1,929.89 / 2,551.27 | **0.756×** | 247.8 / 316.9 | 289.4 / 95.6 | — | — |
+| CREATE INDEX | ms | 507.02 | 442.44 | 1.146× | 1,108.94 / 727.44 | 1.524× | 190.1 / 143.5 | 0.2 / 8.3 | — | — |
+| Analytic load 200k | ms | 1,270.04 | 996.83 | 1.274× | 1,234.25 / 924.06 | 1.336× | 126.9 / 73.3 | 248.7 / 30.2 | — | — |
+| Analytic 10 | ms | 713.15 | 511.00 | 1.396× | 852.35 / 659.22 | 1.293× | 139.8 / 77.8 | — | — | — |
+| seq_filter | ms | 22.85 | 13.10 | 1.744× | 43.23 / 33.65 | 1.285× | 123.5 / 50.0 | — | — | — |
+| sort_float | ms | 104.90 | 65.20 | 1.609× | 104.75 / 65.08 | 1.609× | 125.9 / 60.0 | — | — | — |
+| sort_text | ms | 154.05 | 83.75 | 1.839× | 154.04 / 83.56 | 1.843× | 139.8 / 71.8 | — | — | — |
+| top_n | ms | 28.70 | 10.25 | 2.800× | 53.31 / 29.45 | 1.810× | 122.8 / 56.9 | — | — | — |
+| hash_agg | ms | 39.35 | 26.10 | 1.508× | 71.79 / 72.54 | **0.990×~** | 122.8 / 60.9 | — | — | — |
+| count_distinct | ms | 62.40 | 52.45 | 1.190× | 62.29 / 52.25 | 1.192× | 123.7 / 70.1 | — | — | — |
+| hash_join | ms | 68.75 | 67.60 | 1.017× | 130.98 / 119.35 | 1.097× | 136.4 / 77.2 | — | — | — |
+| window | ms | 200.00 | 177.90 | 1.124× | 200.05 / 177.78 | 1.125× | 126.2 / 77.7 | — | — | — |
+| index_range | ms | 9.30 | 8.50 | 1.094× | 9.21 / 8.34 | 1.103× | 122.6 / 52.2 | — | — | — |
+| numeric_sum | ms | 22.85 | 6.15 | 3.715× | 22.70 / 17.21 | 1.319× | 123.3 / 52.9 | — | — | — |
+| Analytic 10 incl. checkpoint | ms | 1,113.84 | 952.07 | 1.170× | 866.66 / 660.56 | 1.312× | 139.8 / 77.8 | 0.1 / 0.0 | — | — |
+| SF0.05 load | ms | 3,187.23 | 2,959.93 | 1.077× | 3,016.27 / 2,497.38 | 1.208× | 178.6 / 159.6 | 477.9 / 72.4 | — | — |
+| SF0.05 total | ms | 905.80 | 722.40 | 1.254× | 1,553.66 / 1,132.74 | 1.372× | 182.1 / 157.2 | — | — | — |
+| SF0.05 q01 | ms | 174.00 | 30.85 | 5.640× | 511.10 / 67.99 | 7.517× | 167.1 / 136.2 | — | — | — |
+| SF0.05 q02 | ms | 17.50 | 31.05 | **0.564×** | 17.33 / 30.86 | **0.562×** | 164.6 / 137.9 | — | — | — |
+| SF0.05 q03 | ms | 38.00 | 30.75 | 1.236× | 66.95 / 69.96 | **0.957×** | 171.2 / 143.2 | — | — | — |
+| SF0.05 q04 | ms | 50.35 | 32.25 | 1.561× | 92.18 / 32.12 | 2.870× | 171.5 / 144.6 | — | — | — |
+| SF0.05 q05 | ms | 19.50 | 22.10 | **0.882×** | 31.84 / 45.70 | **0.697×** | 171.4 / 144.4 | — | — | — |
+| SF0.05 q06 | ms | 20.80 | 14.80 | 1.405× | 20.71 / 31.94 | **0.648×** | 171.4 / 145.0 | — | — | — |
+| SF0.05 q07 | ms | 27.65 | 42.75 | **0.647×** | 47.69 / 42.59 | 1.120× | 171.8 / 145.2 | — | — | — |
+| SF0.05 q08 | ms | 28.10 | 38.90 | **0.722×** | 46.97 / 38.78 | 1.211× | 173.5 / 144.7 | — | — | — |
+| SF0.05 q09 | ms | 101.20 | 118.70 | **0.853×** | 101.12 / 118.50 | **0.853×** | 178.1 / 150.4 | — | — | — |
+| SF0.05 q10 | ms | 46.35 | 42.55 | 1.089× | 121.04 / 79.74 | 1.518× | 177.6 / 151.4 | — | — | — |
+| SF0.05 q11 | ms | 5.15 | 7.35 | **0.701×** | 4.77 / 6.84 | **0.697×** | 176.0 / 153.0 | — | — | — |
+| SF0.05 q12 | ms | 42.90 | 23.85 | 1.799× | 79.69 / 63.48 | 1.255× | 176.0 / 153.0 | — | — | — |
+| SF0.05 q13 | ms | 44.95 | 29.20 | 1.539× | 44.73 / 67.46 | **0.663×** | 176.0 / 151.8 | — | — | — |
+| SF0.05 q14 | ms | 8.60 | 24.10 | **0.357×** | 8.47 / 23.98 | **0.353×** | 176.2 / 150.2 | — | — | — |
+| SF0.05 q15 | ms | 11.55 | 10.25 | 1.127× | 11.43 / 18.99 | **0.602×** | 176.2 / 150.9 | — | — | — |
+| SF0.05 q16 | ms | 22.20 | 16.65 | 1.333× | 21.79 / 33.71 | **0.646×** | 176.9 / 151.4 | — | — | — |
+| SF0.05 q17 | ms | 33.70 | 14.75 | 2.285× | 33.53 / 34.97 | **0.959×** | 176.9 / 151.2 | — | — | — |
+| SF0.05 q18 | ms | 145.90 | 73.35 | 1.989× | 145.75 / 169.26 | **0.861×** | 176.9 / 157.2 | — | — | — |
+| SF0.05 q19 | ms | 5.10 | 9.60 | **0.531×** | 4.96 / 9.44 | **0.525×** | 176.9 / 157.2 | — | — | — |
+| SF0.05 q20 | ms | 7.00 | 17.80 | **0.393×** | 6.86 / 17.61 | **0.390×** | 177.1 / 151.1 | — | — | — |
+| SF0.05 q21 | ms | 45.60 | 81.80 | **0.557×** | 125.20 / 120.03 | 1.043× | 177.1 / 149.4 | — | — | — |
+| SF0.05 q22 | ms | 9.70 | 9.00 | 1.078× | 9.56 / 8.81 | 1.085× | 177.1 / 150.6 | — | — | — |
+| SF0.05 total incl. checkpoint | ms | 1,569.28 | 1,408.92 | 1.114× | 1,570.49 / 1,134.47 | 1.384× | 182.1 / 157.2 | 0.1 / 0.0 | — | — |
+| SF1 load | ms | 48,044.70 | 44,130.92 | 1.089× | 51,372.36 / 38,698.77 | 1.327× | 999.0 / 1,369.8 | 9,694.3 / 1,268.6 | — | — |
+| SF1 total | ms | 16,724.00 | 6,151.75 | 2.719× | 43,878.63 / 15,306.41 | 2.867× | 1,705.0 / 1,548.2 | — | — | — |
+| SF1 q01 | ms | 3,235.25 | 329.05 | 9.832× | 9,924.45 / 975.78 | 10.171× | 791.7 / 1,266.1 | — | — | — |
+| SF1 q02 | ms | 269.20 | 266.55 | 1.010×~ | 383.16 / 294.80 | 1.300× | 793.5 / 1,288.5 | — | — | — |
+| SF1 q03 | ms | 732.90 | 361.25 | 2.029× | 2,079.54 / 1,049.39 | 1.982× | 1,413.2 / 1,392.0 | — | — | — |
+| SF1 q04 | ms | 224.65 | 94.50 | 2.377× | 635.97 / 262.30 | 2.425× | 1,454.0 / 1,392.7 | — | — | — |
+| SF1 q05 | ms | 378.20 | 200.90 | 1.883× | 1,093.60 / 413.74 | 2.643× | 1,496.9 / 1,392.7 | — | — | — |
+| SF1 q06 | ms | 576.80 | 246.30 | 2.342× | 1,628.96 / 527.53 | 3.088× | 1,565.3 / 1,406.8 | — | — | — |
+| SF1 q07 | ms | 435.85 | 267.55 | 1.629× | 1,256.12 / 756.80 | 1.660× | 1,553.8 / 1,406.0 | — | — | — |
+| SF1 q08 | ms | 222.10 | 177.70 | 1.250× | 626.44 / 393.66 | 1.591× | 1,597.8 / 1,437.0 | — | — | — |
+| SF1 q09 | ms | 1,615.80 | 749.15 | 2.157× | 4,235.85 / 2,192.39 | 1.932× | 1,661.2 / 1,476.8 | — | — | — |
+| SF1 q10 | ms | 763.90 | 412.30 | 1.853× | 2,018.59 / 1,097.80 | 1.839× | 1,678.1 / 1,548.2 | — | — | — |
+| SF1 q11 | ms | 94.85 | 106.25 | **0.893×** | 94.67 / 106.05 | **0.893×** | 1,648.3 / 1,548.2 | — | — | — |
+| SF1 q12 | ms | 752.00 | 334.20 | 2.250× | 2,218.65 / 997.17 | 2.225× | 1,658.0 / 1,492.4 | — | — | — |
+| SF1 q13 | ms | 876.35 | 625.70 | 1.401× | 2,307.17 / 1,413.79 | 1.632× | 1,690.8 / 1,525.9 | — | — | — |
+| SF1 q14 | ms | 183.95 | 137.15 | 1.341× | 487.02 / 278.09 | 1.751× | 1,674.7 / 1,515.4 | — | — | — |
+| SF1 q15 | ms | 368.60 | 112.65 | 3.272× | 1,017.23 / 255.13 | 3.987× | 1,681.2 / 1,507.1 | — | — | — |
+| SF1 q16 | ms | 332.50 | 174.65 | 1.904× | 788.26 / 521.39 | 1.512× | 1,664.5 / 1,510.9 | — | — | — |
+| SF1 q17 | ms | 911.70 | 108.55 | 8.399× | 1,016.87 / 267.80 | 3.797× | 1,652.5 / 1,510.6 | — | — | — |
+| SF1 q18 | ms | 3,714.00 | 887.40 | 4.185× | 9,294.26 / 2,127.33 | 4.369× | 1,705.0 / 1,504.2 | — | — | — |
+| SF1 q19 | ms | 75.90 | 32.00 | 2.372× | 206.19 / 87.22 | 2.364× | 1,668.2 / 1,482.2 | — | — | — |
+| SF1 q20 | ms | 116.85 | 145.00 | **0.806×** | 116.67 / 169.93 | **0.687×** | 1,661.1 / 1,488.4 | — | — | — |
+| SF1 q21 | ms | 704.25 | 342.65 | 2.055× | 2,040.12 / 1,001.93 | 2.036× | 1,675.2 / 1,489.0 | — | — | — |
+| SF1 q22 | ms | 138.40 | 40.30 | 3.434× | 408.85 / 116.38 | 3.513× | 1,672.3 / 1,490.0 | — | — | — |
+| SF1 total incl. checkpoint | ms | 17,406.66 | 6,776.60 | 2.569× | 43,936.78 / 15,308.53 | 2.870× | 1,705.0 / 1,548.2 | 0.1 / 0.0 | — | — |
+
+**Method and checks**
+
+- Lane B, Xeon W-2295. One server at a time in PG/roll/roll/PG order per group. Plain dist
+  `cd8b57e45e`, format 4, and PostgreSQL 18.6 by digest `77f585…1873`. Each server had
+  8 GiB available, a 2 GiB cache, 4 MiB work_mem, 2 workers per Gather and 8 total.
+  Both reported fsync and synchronous_commit on and `scram-sha-256:postgres` over TCP.
+  PostgreSQL used maintenance_work_mem 256 MiB and max_wal_size 8 GiB, roll 64 MiB and 1 GiB.
+- pgbench 18.6 prepared, scale 1, up to 4 client threads. Read-only ran 100k/240k/320k
+  transactions at 1/8/32 clients, then TPC-B-like ran 12k/28k/16k. Init used `-I dtGvp`.
+  On a fresh 100k-account OLTP load, point and range ran 240k and 80k operations, then
+  INSERT 40k/120k and UPDATE 100k/100k. No errors. History and account checksums matched.
+- TPS excludes setup and CHECKPOINT. Server CPU and writes include both. Loads, bulk, DDL
+  and the full connection phase use wall time through CHECKPOINT. Connect includes 50
+  individual connects with SELECT 1, 100 held sessions, 10 databases and 2.5 s of sleeps.
+  The separate connect row measures each of the first 50 sessions.
+- Each maintenance statement used a fresh copy of the stopped server's data. Loaded 1M
+  rows into `m(id int, a int, b text, c float8)`, indexed a and id, deleted 10% and
+  checkpointed. Autovacuum disabled on m. CLUSTER used the a index, ALTER converted c
+  to numeric, ADD used `(random() * 100)::int`, CTAS selected all columns, and CREATE
+  INDEX built a btree on c. psql timed each statement. Counters included settling to
+  one quiet second. These write counts omit later writeback, particularly PostgreSQL's
+  CREATE INDEX, which charged only 0.2 MiB in that window. All copies retained 900k
+  rows with matching sums of id and a.
+- Analytic and TPC-H use the bench client's queries once each after loading. Totals sum
+  query times. The additional checkpoint rows include connection, sampling and checkpoint
+  overhead. Per-query CPU uses cgroup deltas at result boundaries, so the first includes
+  setup. Peak memory is sampled anonymous plus shared memory every 50 ms, including
+  resident data from earlier work. TPC-H hashes matched at both scales. Eight analytic
+  hashes matched directly. Parallel float sums in hash_agg and hash_join varied on PG.
+  Both outputs matched byte for byte with parallel workers disabled.
+- Per-CPU minimum and maximum set to 3 GHz for servers on 10/11/28/29 and clients on
+  12/13/30/31, then restored after each pair. Perf measured 2.993 GHz to three decimals
+  in every retained client and server window (3 × cycles / ref-cycles, no multiplexing).
+  Replaced an analytic pair whose client dropped to 2.948 GHz. Across 14 lane B holds,
+  mean foreign load ranged from 0.20 to 0.41 cores and the highest five-second peak was 0.87.
+  The fixed-clock results do not predict automatic frequency scaling.
+
 ## Historical modes (2026-11-08, agent 180)
 
 `roll-engine --mode efficient|performance` (HANDOFF "Modes"): efficient, the default, is the
