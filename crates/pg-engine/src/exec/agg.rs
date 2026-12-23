@@ -3791,6 +3791,26 @@ impl AggNode {
         })
     }
 
+    /// Whether no row can stop this aggregation: no groups, and every aggregate a count, or a
+    /// sum, average, min or max that no value of its argument (a column, or bounded numeric
+    /// arithmetic) is an error for. (Not of floats: their sums overflow with one.)
+    pub(super) fn reads_every_row(&self) -> bool {
+        use crate::sql::expr::Expr;
+        self.groups.is_empty() && self.aggs.iter().all(|a| {
+            let plain = a.args.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)));
+            a.user.is_none() && a.filter.is_none() && !a.distinct && a.order_by.is_empty() && match a.def.sig.name {
+                "count" => plain,
+                "sum" | "avg" => match a.arg_types.as_slice() {
+                    [T::Numeric(_)] => Self::bounded_numeric(&a.args[0], 2),
+                    [T::Int2 | T::Int4 | T::Int8] => plain,
+                    _ => false,
+                },
+                "min" | "max" => plain && matches!(a.arg_types.as_slice(), [T::Int2 | T::Int4 | T::Int8 | T::Numeric(_) | T::Date]),
+                _ => false,
+            }
+        })
+    }
+
     /// A join may read ahead only if evaluating the groups and
     /// advancing the aggregates cannot stop it partway through a batch.
     pub(super) fn accepts_bitmap_batch(&self) -> bool {

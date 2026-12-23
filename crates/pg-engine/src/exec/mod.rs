@@ -679,8 +679,8 @@ pub struct ExecCtx<'a> {
     /// Sub-selects' plans estimated so far (`explain::estimate_subquery`): the planner costs
     /// the filter they are in once per path of its relation. By address: a plan changed in
     /// place moves (`Arc::make_mut` under a `Weak`), and one's address isn't used again
-    /// while its entry is here.
-    pub(crate) subquery_estimates: RefCell<Vec<(std::sync::Weak<Plan>, crate::sql::explain::SubqueryEstimate)>>,
+    /// while its entry is here. Each with the settings' generation it was made under.
+    pub(crate) subquery_estimates: RefCell<Vec<(std::sync::Weak<Plan>, u64, crate::sql::explain::SubqueryEstimate)>>,
     /// Initplans reading the enclosing queries' rows: the rows of each with the outer rows
     /// they were made for (`outer`'s, kept alive so they are told apart by address).
     enclosing_cache: RefCell<HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>>,

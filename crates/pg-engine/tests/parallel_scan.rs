@@ -2581,6 +2581,112 @@ fn sparse_bitmap_join_times_out() {
     });
 }
 
+/// A correlated sub-select's aggregate over an index scan of a modelled table whose keys have
+/// several rows (TPC-H q20): from its second run on the rows are read by a lookup, their
+/// order, the scans' counts and the rows of an updated table the scan's own. An aggregate a
+/// row can stop keeps the scan, and its count at the error.
+#[test]
+fn modelled_correlated_aggregate_looked_up() {
+    on_session_thread(|| {
+        use pg_engine::exec::lookup::serial_started;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t (id int, pk int, sk int, q numeric(15,2), big int8, f float8, pad text); \
+             INSERT INTO t SELECT i, CASE WHEN i % 97 <> 0 THEN i * 7919 % 1500 END, i * 31 % 4, i % 50 * 1.25, i, i * 0.1, repeat('x', i % 40) FROM generate_series(1, 30000) i; \
+             CREATE INDEX t_pkey ON t (pk, sk); CREATE TABLE o (pk int, sk int, qty int); \
+             INSERT INTO o SELECT i / 4, i % 4, i * 17 % 200 FROM generate_series(0, 239) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("ANALYZE o").unwrap();
+        s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+        let q = |a: &str, f: &str| format!("SELECT pk, sk, (SELECT {a} FROM t WHERE t.pk = o.pk AND t.sk = o.sk{f}) FROM o");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {}", q("sum(q)", ""))).join("\n");
+        assert!(plan.contains("SubPlan 1") && plan.contains("Index Scan using t_pkey on t"), "{plan}");
+        let run = |s: &mut Session, q: &str| {
+            out(s, "SELECT pg_stat_force_next_flush()");
+            let (a, n) = (ios_stats(s), serial_started());
+            let rows = out(s, q);
+            (rows, delta(a, ios_stats(s)), serial_started() > n)
+        };
+        // The scan's own runs: a transaction that has written.
+        let scanned = |s: &mut Session, q: &str| {
+            s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+            let r = out(s, q);
+            s.query("ROLLBACK").unwrap();
+            r
+        };
+        let matches = |s: &mut Session| -> i64 {
+            let r = out(s, "SELECT count(*) FROM o JOIN t USING (pk, sk)");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse().unwrap()
+        };
+        let n = matches(&mut s);
+        assert!(n > 1000, "{n}");
+        for (a, f, looked) in [
+            ("0.5 * sum(q)", " AND big > 9000", true),
+            ("avg(q)", "", true),
+            ("count(q)", "", true),
+            ("max(big) - min(big)", "", true),
+            ("sum(q * (1 - q))", "", true),
+            // The rows' order seen, or a value that could stop it.
+            ("sum(f)", "", false),
+            ("string_agg(pad, ',')", "", false),
+            ("sum((id * 7)::numeric)", "", false),
+            ("sum(q) FILTER (WHERE id > 9)", "", false),
+        ] {
+            let q = q(a, f);
+            let want = scanned(&mut s, &q);
+            assert_eq!(run(&mut s, &q), (want, [240, n, n, n], looked), "{q}");
+        }
+        let (got, counts, looked) = run(&mut s, &q("sum((id * 100000)::numeric)", ""));
+        assert!(got[0].starts_with("ERROR: integer out of range") && !looked, "{got:?}");
+        assert!(counts[3] < n, "{counts:?}");
+        // A filter that fails on a row: that run is the scan's again, counted to the row.
+        let bad = q("sum(q)", " AND 10 / (id - 12870) < 5");
+        let (got, counts, _) = run(&mut s, &bad);
+        assert!(got[0].starts_with("ERROR: division by zero"), "{got:?}");
+        s.query("SET enable_indexscan = off").unwrap();
+        assert!(out(&mut s, &bad)[0].starts_with("ERROR: division by zero"));
+        s.query("SET enable_indexscan = on").unwrap();
+        assert!(counts[3] < n, "{counts:?}");
+        // Fewer runs asked for above, and an outer row whose key is NULL (no index scan).
+        s.query("INSERT INTO o VALUES (NULL, 1, 5)").unwrap();
+        for (q, by_lookup) in [
+            (format!("{} LIMIT 9", q("sum(q)", "")), true),
+            // (An EXISTS made a hash of the groups: one scan.)
+            ("SELECT count(*) FROM o WHERE EXISTS (SELECT sum(q) FROM t WHERE t.pk = o.pk AND t.sk = o.sk HAVING sum(q) > 100)".into(), false),
+            (q("sum(q)", ""), true),
+        ] {
+            let want = scanned(&mut s, &q);
+            let (got, counts, looked) = run(&mut s, &q);
+            assert_eq!((got, looked), (want, by_lookup), "{q}");
+            assert_eq!(counts[1], counts[2], "{q}: {counts:?}");
+        }
+        s.query("DELETE FROM o WHERE pk IS NULL").unwrap();
+
+        // Rows moved to other keys and updated in place, before a snapshot and after one, the
+        // reader's own, dead entries there and gone.
+        let sum = q("sum(q)", "");
+        let base = out(&mut s, &sum);
+        let mut r = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        r.query("SET enable_seqscan = off; SET enable_bitmapscan = off; BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+        assert_eq!(out(&mut r, &sum), base);
+        s.query("UPDATE t SET pk = 7 WHERE pk = 11; UPDATE t SET q = q + 3 WHERE pk = 9").unwrap();
+        let after = scanned(&mut s, &sum);
+        assert_ne!(after, base);
+        assert_eq!(out(&mut s, &sum), after);
+        assert_eq!(out(&mut r, &sum), base);
+        s.query("VACUUM t").unwrap();
+        assert_eq!(out(&mut s, &sum), after);
+        assert_eq!(out(&mut r, &sum), base);
+        r.query("COMMIT").unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        let n = matches(&mut s);
+        assert_eq!(run(&mut s, &sum), (after, [240, n, n, n], true));
+    });
+}
+
 /// The bitmap visits rows in heap order even when inserts fill earlier
 /// pages. Compare the hash groups in output order with a serial run.
 #[test]

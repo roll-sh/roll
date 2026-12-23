@@ -22957,14 +22957,16 @@ pub fn estimate_subquery(plan: &Arc<Plan>, ctx: &ExecCtx) -> SubqueryEstimate {
     if !ctx.estimates_settled() {
         return make();
     }
-    let kept = ctx.subquery_estimates.borrow().iter().find(|(p, _)| std::ptr::eq(p.as_ptr(), Arc::as_ptr(plan))).map(|(_, e)| *e);
+    // (Of the plan and the settings alone: the enclosing row's values are parameters in it.)
+    let settings = ctx.sess.settings.borrow().generation();
+    let kept = ctx.subquery_estimates.borrow().iter().find(|(p, g, _)| *g == settings && std::ptr::eq(p.as_ptr(), Arc::as_ptr(plan))).map(|(.., e)| *e);
     if let Some(e) = kept {
         debug_assert_eq!(e, make(), "a sub-select's estimate changed within a statement");
         return e;
     }
     let e = make();
-    if ctx.estimates_settled() {
-        ctx.subquery_estimates.borrow_mut().push((Arc::downgrade(plan), e));
+    if ctx.estimates_settled() && ctx.sess.settings.borrow().generation() == settings {
+        ctx.subquery_estimates.borrow_mut().push((Arc::downgrade(plan), settings, e));
     }
     e
 }

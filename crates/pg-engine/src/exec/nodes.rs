@@ -179,6 +179,7 @@ pub(super) fn whole_scan(agg: Option<&Plan>, node: BoxNode, ctx: &ExecCtx) -> Bo
         at: None,
         started: false,
         width: s.table.columns.len(),
+        whole: false,
     })
 }
 
@@ -212,6 +213,10 @@ struct WholeScan {
     at: Option<usize>,
     started: bool,
     width: usize,
+    /// Nothing the aggregate computes can fail on a row (`AggNode::reads_every_row`): a run's
+    /// rows, read and counted together, are all taken. What a lookup asks of a modelled
+    /// table's key of several rows.
+    whole: bool,
 }
 
 impl WholeScan {
@@ -244,7 +249,7 @@ impl WholeScan {
             k.resize(nleft + self.width, false);
             k.into_boxed_slice()
         });
-        let lk = super::lookup::Lookup::new(JoinKind::Inner, &self.plan, &params, None, nleft, self.width, keep, false, ctx)?;
+        let lk = super::lookup::Lookup::new(JoinKind::Inner, &self.plan, &params, None, nleft, self.width, keep, self.whole, ctx)?;
         Ok(lk.filter(|l| l.batches()).map(|l| {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
@@ -263,6 +268,8 @@ impl WholeScan {
         let (lk, sc) = &mut **b;
         let Some(frame) = ctx.outer.borrow().last().cloned() else { return Ok(false) };
         lk.batch(std::slice::from_ref(&*frame), &mut self.got, &mut self.rows, sc, None);
+        // (A run whose filter leaves no row gives the aggregate none to look at a cancel for.)
+        ctx.check_now()?;
         if matches!(self.got.first(), Some(Got::Rows(..))) {
             lk.take_counts(sc);
             lk.flush(ctx);
@@ -316,6 +323,7 @@ impl Node for WholeScan {
     }
 
     fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        self.whole = agg.is_some_and(super::agg::AggNode::reads_every_row);
         self.scan.read_whole_for(agg, ctx);
     }
 }
