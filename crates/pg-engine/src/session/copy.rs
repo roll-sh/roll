@@ -455,6 +455,8 @@ pub struct CopyInParsed {
     /// And one whose insert copies stored rows (`stored_copy`): a line without escapes is
     /// encoded straight into one (`CopyRow::Stored`).
     stored: bool,
+    /// With a DEFAULT marker, which columns have a column or type default.
+    has_default: Vec<bool>,
     /// Each row's line number and text.
     lines: Vec<(usize, CopyRaw)>,
     /// Rows ON_ERROR ignore skipped.
@@ -1159,7 +1161,10 @@ impl Session {
                 failed: None,
                 batch_bytes: 0,
             };
-            let rules = table_rules(&t, ctx)?;
+            let mut rules = table_rules(&t, ctx)?;
+            if f.default.is_some() {
+                rd.st.has_default = rules.defaults.iter().map(Option::is_some).collect();
+            }
             rd.st.not_null = Some(rd.not_null_columns(&rules, ctx));
             // A plain COPY (no WHERE, DEFAULT markers or domain input checks) parses its
             // records straight into the values that go in.
@@ -1211,8 +1216,26 @@ impl Session {
                 binary: f.binary,
                 feed: Default::default(),
             });
+            let mut route = crate::sql::binder::partition_routing(&t, ctx)?;
+            // NextCopyFrom coerces supplied fields (prepare) and real defaults to
+            // their domains. An omitted column without a default stays NULL without
+            // a coercion. Only generated columns still need a domain check at insert.
+            for (default, check) in rules.defaults.iter_mut().zip(&rules.domain_checks) {
+                if let Some(d) = check
+                    && let Some(expr) = default.take()
+                {
+                    *default = Some(Expr::CoerceToDomain(Box::new(expr), d.clone()));
+                }
+            }
+            let mut insert_rules = rules.clone();
+            retain_generated_domain_checks(&mut insert_rules);
+            if let Some(route) = &mut route {
+                for leaf in &mut Arc::make_mut(route).leaves {
+                    retain_generated_domain_checks(&mut leaf.rules);
+                }
+            }
             let plan = Arc::new(Plan::Insert(Box::new(InsertPlan {
-                rules: rules.clone(),
+                rules: insert_rules,
                 source: Arc::new(Plan::Values {
                     rows: Vec::new(),
                     ncols,
@@ -1226,7 +1249,7 @@ impl Session {
                 overriding_system: true,
                 overriding_user: false,
                 sys: false,
-                route: crate::sql::binder::partition_routing(&t, ctx)?,
+                route,
                 copy: Some(copy.clone()),
                 alias: None,
             })));
@@ -1271,6 +1294,14 @@ impl Session {
             Ok(ctx.processed.get())
         })?;
         Ok(QueryResult::command(format!("COPY {processed}")))
+    }
+}
+
+fn retain_generated_domain_checks(rules: &mut crate::sql::plan::TableRules) {
+    for (check, generated) in rules.domain_checks.iter_mut().zip(&rules.generated) {
+        if generated.is_none() {
+            *check = None;
+        }
     }
 }
 
@@ -1543,15 +1574,19 @@ impl CopyReader<'_> {
                     };
                     if let Err(err) = d.check(v, ctx) {
                         let colname = &t.columns[col].name;
+                        let mut context = format!("COPY {}, line {}, column {colname}", t.name, line.0);
+                        if f.binary {
+                            return Ok((kept, kept_lines, Some(err.context(context))));
+                        }
                         let shown = if v.is_null() {
                             "null input".to_string()
                         } else {
-                            format!("\"{}\"", format_value(v, ty, fmt))
+                            let input = copy_field_text(line.1.as_str(), k, f, fmt.server_encoding)
+                                .unwrap_or_else(|| format_value(v, ty, fmt));
+                            format!("\"{input}\"")
                         };
-                        let context = format!(
-                            "COPY {}, line {}, column {colname}: {shown}",
-                            t.name, line.0
-                        );
+                        context.push_str(": ");
+                        context.push_str(&shown);
                         if !f.on_error_ignore {
                             return Ok((kept, kept_lines, Some(err.context(context))));
                         }
@@ -1581,10 +1616,24 @@ impl CopyReader<'_> {
                 }
             }
             for (e, &col) in row.iter_mut().zip(target) {
-                if let Expr::Default(ty) = e {
-                    *e = rules.defaults[col]
-                        .clone()
-                        .unwrap_or_else(|| Expr::null(ty.clone()));
+                let Expr::Default(ty) = e else { continue };
+                let Some(default) = &rules.defaults[col] else {
+                    return Err(crate::error::internal("unresolved COPY default"));
+                };
+                if rules.domain_checks[col].is_some() && let Some(marker) = &f.default {
+                    // A marker's default is evaluated under the field's context.
+                    match crate::sql::expr::eval(default, &[], ctx) {
+                        Ok(v) => *e = Expr::Const(v, ty.clone()),
+                        Err(e) => {
+                            let context = format!(
+                                "COPY {}, line {}, column {}: \"{marker}\"",
+                                t.name, line.0, t.columns[col].name
+                            );
+                            return Ok((kept, kept_lines, Some(e.context(context))));
+                        }
+                    }
+                } else {
+                    *e = default.clone();
                 }
             }
             if let Some(filter) = &c.filter {
@@ -1608,6 +1657,12 @@ impl CopyReader<'_> {
                                 Some(inner) => format!("{inner}\n{context}").into_boxed_str(),
                                 None => context.clone().into_boxed_str(),
                             });
+                        } else {
+                            e = e.in_frames(&[crate::error::Frame::Copy {
+                                table: t.name.as_str().into(),
+                                line: line.0,
+                                raw: (!f.binary).then(|| line.1.clone()),
+                            }]);
                         }
                         return Ok((kept, kept_lines, Some(e)));
                     }
@@ -1849,7 +1904,10 @@ pub(crate) fn parse_copy_data(
         // before any of its fields converts, a soft error ON_ERROR ignore skips or not.)
         for (field, &col) in rec.iter().zip(&c.target) {
             let c = &t.columns[col];
-            if field.is_default(f) && c.default.is_none() && c.identity.is_none() && c.domain.is_none() {
+            if field.is_default(f) && !st.has_default.get(col).copied().unwrap_or_else(|| {
+                // file_fdw reads fields without planning an insert.
+                c.default.is_some() || c.identity.is_some() || c.domain.is_some()
+            }) {
                 return Err(Error::new(code::BAD_COPY_FILE_FORMAT, "unexpected default marker in COPY data")
                     .detail(format!("Column \"{}\" has no default value.", c.name))
                     .context(ctx_line(line, &raw)));
@@ -2072,6 +2130,20 @@ enum Rec<'a> {
     Escaped(&'a str),
     // A malformed line fails only after earlier records have been processed.
     Invalid(Box<Error>),
+}
+
+/// Only on a domain input error, recover the field before type conversion
+/// (e.g. numeric rounding). Successful rows retain just their shared record.
+fn copy_field_text(raw: &str, k: usize, f: &CopyFormat, server: i32) -> Option<String> {
+    let fields = if f.csv {
+        let (_, Rec::Fields(fields)) = split_csv(raw, f, &mut None).0.pop()? else {
+            return None;
+        };
+        fields
+    } else {
+        split_text_escaped(raw, f, server).ok()?
+    };
+    Some(fields.into_iter().nth(k)?.value.into_owned())
 }
 
 /// An unescaped text or unquoted CSV line, as fields borrowing it.

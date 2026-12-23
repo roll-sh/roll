@@ -13947,6 +13947,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## COPY inputs and domain defaults (cand/a367-41, 2026-12-23)
+
+COPY FROM coerces supplied fields and actual defaults to their domains
+once. An omitted column without a default stays NULL even for a NOT NULL
+domain. Explicit NULLs, generated values and table constraints still get
+checked. A DEFAULT marker needs a real default. For domain errors, recover
+the field text before rounding from the retained COPY line only on failure.
+
+PostgreSQL 18.6 wire matches rose from 1375/1389 to 1378/1389. All 220
+domain cases, 175 focused probes (115 before) and 82 checks of evaluation
+order and counts match. All 892 goldens passed locally and over the wire.
+No performance claim. The 11 remaining differences are noncontiguous
+range unions and differences over constant subqueries. roll sends
+RowDescription before the same 22000 error that PG sends on its own.
+
 ## RowDescription column origins (cand/a367-40, 2026-12-23)
 
 Keep the relation OID and attribute number from name lookup, even for
