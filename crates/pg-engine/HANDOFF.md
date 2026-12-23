@@ -13947,6 +13947,19 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Prepared parameter types and sequence bounds (cand/a367-39, 2026-12-23)
+
+Remember where an unknown parameter first appeared. An untyped use before
+a later cast can raise 42P08. SQL PREPARE and Parse reject missing types
+before publishing a statement. Use assignment coercion for LIMIT and OFFSET
+and check explicit casts to unknown. ALTER SEQUENCE validates the retained
+value against the new bounds unless RESTART supplies a replacement. This
+preserves an uncalled 32768 on a failed change to smallint.
+PostgreSQL 18.6 wire matches rose from 802 to 815 of 844 and from 90 to
+159 of 159 additional cases. All 890 goldens passed locally and over the wire.
+Only column origins remain in that sweep (11 pg_prepared_statements,
+6 views, 12 virtual generated columns). No performance claim.
+
 ## Statement-end constraint checks in nested DML (cand/a367-38, 2026-12-23)
 
 An UPDATE shifting unique keys from (1, 2) to (2, 3) briefly has two 2s.

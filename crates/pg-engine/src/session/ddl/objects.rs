@@ -2099,18 +2099,8 @@ impl Ddl<'_, '_> {
         // This session's cached values go (ResetSequenceCaches-like for the altering
         // session).
         self.ctx.sess.seq_cache.borrow_mut().remove(&sq.oid);
-        // Keep the current value in range of new bounds.
-        let (last, called) = self.ctx.sess.db.seq_state(&sq)?;
-        match restart {
-            Some(r) => self.ctx.sess.db.reset_seq(sq.oid, Some(r))?,
-            None if last < sq.min || last > sq.max => {
-                if called {
-                    // nextval() would fail anyway; let it.
-                } else {
-                    self.ctx.sess.db.reset_seq(sq.oid, Some(sq.start))?;
-                }
-            }
-            None => {}
+        if let Some(r) = restart {
+            self.ctx.sess.db.reset_seq(sq.oid, Some(r))?;
         }
         self.cat.put_sequence(sq);
         self.save()?;
@@ -2125,6 +2115,8 @@ impl Ddl<'_, '_> {
         opts: &[pb::Node],
         creating: bool,
     ) -> Result<Option<i64>> {
+        // A sequence with no stored state still has its original START value.
+        let current = if creating { None } else { Some(self.ctx.sess.db.seq_state(sq)?.0) };
         let old_ty = sq.ty.clone();
         let (mut min, mut max, mut start, mut restart): (
             Option<Option<i64>>,
@@ -2369,7 +2361,8 @@ impl Ddl<'_, '_> {
             ));
         }
         let restart = restart.map(|r| r.unwrap_or(sq.start));
-        if let Some(r) = restart {
+        // init_params validates the retained last_value when RESTART is omitted.
+        if let Some(r) = restart.or(current) {
             if r < sq.min {
                 return Err(Error::new(
                     code::INVALID_PARAMETER_VALUE,

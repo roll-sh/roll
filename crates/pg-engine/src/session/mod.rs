@@ -3027,17 +3027,10 @@ impl Session {
                     p.param_types = t;
                 }
             }
-            // exec_parse_message: a parameter the query never reads has no type.
             if stmt.node.is_some() {
-                for i in 0..p.param_types.len() {
-                    if !used.contains(&(i as i32 + 1)) && param_oids.get(i).is_none_or(|o| *o == 0)
-                    {
-                        return Err(Error::new(
-                            code::INDETERMINATE_DATATYPE,
-                            format!("could not determine data type of parameter ${}", i + 1),
-                        ));
-                    }
-                }
+                check_unused_params(p.param_types.len(), &used, |i| {
+                    param_oids.get(i).is_some_and(|o| *o != 0)
+                })?;
             }
             let bound = p.bound.lock().as_ref().map(|b| b.3.clone());
             if let Some(bq) = bound.filter(|bq| keep && bq.params == p.param_types) {
@@ -4798,6 +4791,23 @@ fn missing_param_types(p: &mut Prepared, sql: &str, missing: &[(usize, u32)], ac
 /// The syscache's miss for type `oid`, in `routine`.
 fn missing_type(oid: u32, routine: &'static str) -> Error {
     Error::new(code::INTERNAL_ERROR, format!("cache lookup failed for type {oid}")).routine(routine)
+}
+
+/// Parse and SQL PREPARE need a declared type for every parameter the query skips.
+fn check_unused_params(
+    count: usize,
+    used: &std::collections::HashSet<i32>,
+    declared: impl Fn(usize) -> bool,
+) -> Result<()> {
+    for i in 0..count {
+        if !declared(i) && !used.contains(&(i as i32 + 1)) {
+            return Err(Error::new(
+                code::INDETERMINATE_DATATYPE,
+                format!("could not determine data type of parameter ${}", i + 1),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn param_numbers(n: &Node, sql: &str) -> std::collections::HashSet<i32> {

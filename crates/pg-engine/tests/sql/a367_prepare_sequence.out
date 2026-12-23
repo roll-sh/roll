@@ -1,0 +1,66 @@
+> PREPARE early AS SELECT $1 IS NULL, $1::integer
+ERROR 42P08: could not determine data type of parameter $1 (at 25)
+
+> PREPARE missing AS SELECT $2::integer
+ERROR 42P18: could not determine data type of parameter $1
+
+> PREPARE conflicting AS SELECT $1, $1::integer
+ERROR 42P08: inconsistent types deduced for parameter $1 (at 31)
+DETAIL: integer versus text
+
+> SELECT name FROM pg_prepared_statements WHERE name IN ('early','missing')
+name:text
+-- SELECT 0
+
+> PREPARE typed AS SELECT $1::integer, $1 IS NULL
+-- PREPARE
+
+> EXECUTE typed(NULL)
+int4:int4 | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> PREPARE bad_limit(text) AS SELECT 1 LIMIT $1
+ERROR 42804: argument of LIMIT must be type bigint, not type text (at 43)
+
+> PREPARE bad_offset(text) AS SELECT 1 OFFSET $1
+ERROR 42804: argument of OFFSET must be type bigint, not type text (at 45)
+
+> PREPARE numeric_limit(numeric) AS SELECT 1 LIMIT $1
+-- PREPARE
+
+> EXECUTE numeric_limit(1.2)
+?column?:int4
+1
+-- SELECT 1
+
+> PREPARE bad_unknown(int) AS SELECT $1::unknown
+ERROR 42846: cannot cast type integer to unknown (at 38)
+
+> PREPARE text_unknown(text) AS SELECT $1::unknown
+ERROR XX000: failed to find conversion function from unknown to text
+
+> CREATE SEQUENCE narrow
+-- CREATE SEQUENCE
+
+> SELECT setval('narrow', 32768, false)
+setval:int8
+32768
+-- SELECT 1
+
+> ALTER SEQUENCE narrow AS smallint
+ERROR 22023: RESTART value (32768) cannot be greater than MAXVALUE (32767)
+
+> SELECT last_value, is_called FROM narrow
+last_value:int8 | is_called:bool
+32768 | f
+-- SELECT 1
+
+> ALTER SEQUENCE narrow AS smallint RESTART
+-- ALTER SEQUENCE
+
+> SELECT last_value, is_called FROM narrow
+last_value:int8 | is_called:bool
+1 | f
+-- SELECT 1
+

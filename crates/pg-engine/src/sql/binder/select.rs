@@ -1834,20 +1834,18 @@ impl Binder<'_, '_> {
         let limit = match s.limit_count.as_deref() {
             Some(n) => {
                 let e = self.in_clause(Clause::Limit, |b| b.bind_expr(n))?;
+                let e = self.coerce_specific(e, &DataType::Int8, "LIMIT", n)?;
                 var_free(&e, n, "LIMIT")?;
-                if matches!(e, Expr::Const(Value::Null, _)) {
-                    None
-                } else {
-                    Some(self.coerce_implicit(e, &DataType::Int8)?)
-                }
+                (!matches!(e, Expr::Const(Value::Null, _))).then_some(e)
             }
             None => None,
         };
         let offset = match s.limit_offset.as_deref() {
             Some(n) => {
                 let e = self.in_clause(Clause::Offset, |b| b.bind_expr(n))?;
+                let e = self.coerce_specific(e, &DataType::Int8, "OFFSET", n)?;
                 var_free(&e, n, "OFFSET")?;
-                Some(self.coerce_implicit(e, &DataType::Int8)?)
+                Some(e)
             }
             None => None,
         };

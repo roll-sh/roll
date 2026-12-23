@@ -132,7 +132,7 @@ impl Binder<'_, '_> {
                 self.whole_var_ref = false;
                 let arg = self.bind_expr(t.arg.as_deref().unwrap())?;
                 if let Expr::Param(i, DataType::Unknown) = &arg {
-                    self.untyped_params.push(*i);
+                    self.leave_untyped(*i);
                 }
                 let whole_var = std::mem::take(&mut self.whole_var_ref);
                 let not = t.nulltesttype == pb::NullTestType::IsNotNull as i32;
@@ -295,7 +295,7 @@ impl Binder<'_, '_> {
                     } else {
                         let e = self.bind_expr(a)?;
                         if let Expr::Param(i, DataType::Unknown) = &e {
-                            self.untyped_params.push(*i);
+                            self.leave_untyped(*i);
                         }
                         args.push(e);
                     }
@@ -1491,6 +1491,12 @@ impl Binder<'_, '_> {
                 ));
             }
             self.params.resize(i + 1, DataType::Unknown);
+        }
+        if matches!(self.params[i], DataType::Unknown) {
+            if self.unknown_params.len() <= i {
+                self.unknown_params.resize(i + 1, Default::default());
+            }
+            self.unknown_params[i].location.get_or_insert(loc);
         }
         // (A void parameter stays one: a function call drops it as an argument; so does one
         // declared as a domain, whose type the result keeps.)

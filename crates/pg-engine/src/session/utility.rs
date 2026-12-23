@@ -644,6 +644,7 @@ impl Session {
             .map(crate::sql::binder::ast::deparse_stmt)
             .transpose()?
             .unwrap_or_default();
+        let declared: Vec<_> = types.iter().map(|t| !matches!(t, DataType::Unknown)).collect();
         let mut p = Prepared {
             sql,
             offset: 0,
@@ -722,6 +723,12 @@ impl Session {
                     params
                 }
             };
+        }
+        if let Some(stmt) = p.stmt.as_ref()
+            && (p.param_types.len() > declared.len() || declared.contains(&false))
+        {
+            let used = super::param_numbers(stmt, text);
+            super::check_unused_params(p.param_types.len(), &used, |i| declared.get(i) == Some(&true))?;
         }
         let p = Arc::new(p);
         self.state.prepared_sql.borrow_mut().insert(s.name.clone(), p.clone());
