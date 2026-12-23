@@ -2854,6 +2854,11 @@ fn get_pivot(b: &mut &[u8]) -> Option<Pivot> {
 impl Btree {
     /// The tree's image (`read_image`), its options with it.
     pub fn write_image(&self, out: &mut Vec<u8>) {
+        self.write_pages(out, false);
+    }
+
+    /// Version 3 of the kept record can copy plain leaves verbatim (flag 32).
+    pub(crate) fn write_pages(&self, out: &mut Vec<u8>, packed: bool) {
         let o = &self.opts;
         put(out, o.nkey as u64);
         put(out, o.unique as u64 | (o.dedup as u64) << 1 | (o.nulls_not_distinct as u64) << 2);
@@ -2868,7 +2873,8 @@ impl Btree {
                 continue;
             };
             let flags = 1 | (p.leaf as u64) << 1 | (p.right.is_some() as u64) << 2 | (p.high.is_some() as u64) << 3;
-            put(out, flags);
+            let plain = p.items.image().filter(|_| packed && p.leaf);
+            put(out, flags | (plain.is_some() as u64) << 5);
             if let Some(r) = p.right {
                 put(out, r as u64);
             }
@@ -2885,6 +2891,11 @@ impl Btree {
                 continue;
             }
             put(out, p.items.len() as u64);
+            if let Some((stride, bytes)) = plain {
+                put(out, stride as u64);
+                out.extend_from_slice(bytes);
+                continue;
+            }
             let mut prev: &[u8] = &[];
             for it in p.items.iter() {
                 let tids = it.tids;
@@ -2912,7 +2923,7 @@ impl Btree {
         let fillfactor = get(b)? as usize;
         let opts = BtreeOpts { nkey, unique: flags & 1 != 0, nulls_not_distinct: flags & 4 != 0, dedup: flags & 2 != 0, fillfactor };
         let n = get(b)? as usize;
-        if n == 0 || n > 1 << 24 {
+        if n == 0 || n > 1 << 24 || n - 1 > b.len() {
             return None;
         }
         let blk = |v: u64| u32::try_from(v).ok().filter(|&x| x >= 1 && (x as usize) < n);
@@ -2939,7 +2950,13 @@ impl Btree {
             let used = get(b)? as usize;
             let mut p = BPage { leaf, right, high, used, ..Default::default() };
             let m = get(b)? as usize;
-            if !leaf {
+            if flags & 32 != 0 {
+                if !leaf {
+                    return None;
+                }
+                let stride = get(b)? as usize;
+                p.items = Leaf::from_image(stride, take(b, stride.checked_mul(m)?)?)?;
+            } else if !leaf {
                 for _ in 0..m {
                     let pv = get_pivot(b)?;
                     p.inner.push((pv, blk(get(b)?)?));

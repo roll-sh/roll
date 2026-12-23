@@ -2589,13 +2589,11 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         lens.into_iter().zip(stored).map(|((k, len), tid)| (k, len, tid)).collect();
     // (A kept record's btrees as their pages were, and its heap's shape.)
     let mut trees = HashMap::new();
-    let mut shape = None;
-    let mut kept_rows = None;
+    let mut kept_heap = None;
     if let Some(r) = restore {
-        kept_rows = Some(r.rows);
+        kept_heap = Some(r.heap);
         exts = r.exts;
         trees = r.btrees;
-        shape = Some(r.shape);
     }
     // Prepared transactions' writes (a restart recovers them before any model exists): each
     // write's xid, key, and the version it made (its length and stored TID; None: a delete).
@@ -2628,8 +2626,13 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     if heap_missing && !rf.heaps.contains_key(&t.oid) {
         // (Every row where its stored TID says: rows never move when a database reopens, nor
         // when a rolled-back TRUNCATE or rewrite gives the table its old storage back.)
-        let (mut h, mut moved, mut tids) = match kept_rows.take() {
-            Some(k) => k.restored(heap_fillfactor(t)),
+        let (mut h, mut moved, mut tids) = match kept_heap {
+            // A kept record already has every requested tree. There are
+            // no entries in `built` that need row numbers remapped to TIDs.
+            Some(heap) => {
+                restored_shape = true;
+                (*heap, false, Vec::new())
+            }
             None => heapsim::restored(heap_fillfactor(t), std::mem::take(&mut rows)),
         };
         // (A row a prepared transaction rewrote: its entries point at the version it made, as
@@ -2652,9 +2655,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         // (Kept: its pages, line pointers, visibility map and free space map as they were.
         // Otherwise, the first model of the table since the database was opened: the pages
         // its last VACUUM left all-visible stay so, as Postgres's visibility map keeps them.)
-        if shape.as_ref().is_some_and(|s| h.read_shape(s).is_some()) {
-            restored_shape = true;
-        } else if !rf.dropped.contains(&t.oid)
+        if !restored_shape && !rf.dropped.contains(&t.oid)
             && let Some(st) = ctx.catalog().relstats.get(&t.oid)
         {
             h.seed_all_visible(st.allvisible.max(0) as u32);

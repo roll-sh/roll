@@ -3301,6 +3301,33 @@ struct PruneScratch {
 }
 
 impl Heap {
+    /// A kept model with fixed-width keys in key order. The position in
+    /// the directory is the row number, even when the TIDs are out of
+    /// order. Each entry gives the block, offset and tuple length.
+    pub(crate) fn from_sorted(fillfactor: usize, keys: &[u8], width: usize, entries: &[u8]) -> Option<Self> {
+        let (slots, tail) = entries.as_chunks::<8>();
+        if !tail.is_empty() || slots.len() >= u32::MAX as usize {
+            return None;
+        }
+        let mut h = Self::new(fillfactor);
+        let mut tids = Vec::with_capacity(slots.len());
+        for (row, &[a, b, c, d, e, f, g, i]) in slots.iter().enumerate() {
+            let tid = (u32::from_le_bytes([a, b, c, d]), u16::from_le_bytes([e, f]));
+            let len = u16::from_le_bytes([g, i]);
+            let t = Tup { row: row as u32, ..Self::new_tup(len as usize, lps::SETTLED_XMIN) };
+            if !h.place_at(tid, t) {
+                return None;
+            }
+            tids.push(tid);
+        }
+        h.keys = super::keymap::KeyMap::from_sorted(keys, width, &tids)?;
+        h.disordered = !tids.is_sorted();
+        if !h.disordered {
+            h.last_placed = Some((keys[keys.len() - width..].to_vec(), *tids.last()?));
+        }
+        Some(h)
+    }
+
     /// Put `t` at `tid` unless a tuple (or a redirect) holds that line pointer already. Pages
     /// and the line pointers before it are made as needed. Line pointers made as gaps are
     /// dead: in PostgreSQL they hold versions pruned away or still dead, which only VACUUM

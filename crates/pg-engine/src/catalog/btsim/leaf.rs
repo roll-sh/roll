@@ -122,6 +122,29 @@ impl Leaf {
         *self = Leaf { buf, live: self.live, stride: n as u32, ..Leaf::default() };
     }
 
+    /// A plain leaf is already a portable little-endian array of TIDs and keys.
+    pub(super) fn image(&self) -> Option<(u32, &[u8])> {
+        (self.stride != 0).then_some((self.stride, &self.buf))
+    }
+
+    pub(super) fn from_image(stride: usize, bytes: &[u8]) -> Option<Self> {
+        if !(8..=u16::MAX as usize).contains(&stride) || !bytes.len().is_multiple_of(stride) {
+            return None;
+        }
+        for item in bytes.chunks_exact(stride) {
+            let off = u16::from_le_bytes([item[4], item[5]]);
+            if off == 0 || off as usize > crate::catalog::heapsim::MAX_HEAP_TUPLES || !super::Key::well_formed(&item[6..]) {
+                return None;
+            }
+        }
+        Some(Self {
+            stride: stride as u32,
+            live: u32::try_from(bytes.len() / stride).ok()?,
+            buf: bytes.to_vec(),
+            ..Self::default()
+        })
+    }
+
     /// A split can copy a plain page's items as one span.
     pub(super) fn plain_range(&self, range: std::ops::Range<usize>) -> Option<Leaf> {
         let n = self.stride as usize;

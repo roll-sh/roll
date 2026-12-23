@@ -1495,6 +1495,42 @@ fn modelled_prefix_first_match() {
     });
 }
 
+/// Updating the first tuple of each four-way tie moves it to the last
+/// heap TID. A semi or anti probe must stop in TID order even if the
+/// entry that qualifies comes first in storage order.
+#[test]
+fn modelled_first_match_in_heap_order() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(TENTH).unwrap();
+        s.query(
+            "CREATE TABLE n3(k int, v int, pad text) WITH (fillfactor=100); \
+             INSERT INTO n3 SELECT (i+3)/4, CASE WHEN i%4=1 THEN 1 ELSE 0 END, repeat('y',60) FROM generate_series(1,12000) i; \
+             CREATE INDEX n3_k ON n3(k); UPDATE n3 SET pad=repeat('z',80) WHERE v=1; \
+             UPDATE n3 SET v=0 WHERE k%2=0 AND v=1; \
+             CREATE TABLE probe(i int,k int,v int,g int,pad text); \
+             INSERT INTO probe SELECT i,i%3001,i%2,i%7,repeat('x',100) FROM generate_series(1,12000) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) n3").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_bitmapscan=off; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        // PostgreSQL 18.6 reaches all four entries for v=1 and just the first for v=0.
+        for (n, neg, v, count, read) in [(40, "", 1, 20, 160), (3000, "", 1, 1500, 12000), (3000, "NOT", 0, 0, 3000)] {
+            let q = format!("SELECT count(*) FROM probe p WHERE p.i<={n} AND {neg} EXISTS \
+                             (SELECT 1 FROM n3 WHERE n3.k=p.k AND n3.v={v})");
+            let before = probe_stats(&mut s, "n3_k");
+            assert_eq!(out(&mut s, &q), [format!("[Int8({count})]")]);
+            assert_eq!(delta(before, probe_stats(&mut s, "n3_k")), [n, read, read, read], "{q}");
+        }
+    });
+}
+
 /// A bitmap probe with displaced inserts, joined on the first column
 /// of a composite primary key. The outer rows keep heap order and each
 /// probe returns its matches in the second column's order.
