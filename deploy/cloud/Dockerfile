@@ -144,11 +144,14 @@ ARG ROLL_COMMIT=""
 ARG ROLL_COMMITTED_AT=""
 # The rest of the node's settings come from the task definition (docs/cloud/README.md, "Node
 # settings") and, for ROLL_NODE_ID, ROLL_ZONE and ROLL_ADVERTISE_URL, from instance metadata.
+# ROLL_SWAP_RESTART_AFTER is here, not left to its default, because a swap doesn't replace the
+# supervisor: a change to this environment does (README.md, "Swaps").
 ENV ROLL_HOME=/data \
     ROLL_COMMIT=${ROLL_COMMIT} \
     ROLL_COMMITTED_AT=${ROLL_COMMITTED_AT} \
     ROLL_API=0.0.0.0:7070 \
     ROLL_CODE_DB_CA=/etc/roll/rds-global-bundle.pem \
+    ROLL_SWAP_RESTART_AFTER=600 \
     NODE_ENV=production
 EXPOSE 8443 5432 6379 9092 9042 5671 8883 61614 5551 7070
 # Local state is a cache; everything durable is in S3, DynamoDB and the system database.

@@ -548,3 +548,42 @@ async fn a_node_never_serves_a_build_the_fleet_left() {
     assert_eq!(report_of(&source, "n1")["serving"], "fleet");
     assert_eq!(node.commit().await, "fleet");
 }
+
+/// The serving child of `node`'s supervisor, killed as the kernel's OOM killer does.
+fn kill_serving(node: &Node) {
+    let out = Command::new("pgrep").arg("-P").arg(node.child.id().to_string()).output().unwrap();
+    let pids: Vec<i32> = String::from_utf8(out.stdout).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 1, "one child serving: {pids:?}");
+    unsafe { libc::kill(pids[0], libc::SIGKILL) };
+}
+
+/// A build that served well and dies is started again here, on the sockets that stayed open: a
+/// request that comes meanwhile waits for it and is answered. One that dies soon after its start
+/// takes the supervisor with it, so its task stops and a deploy of it is rolled back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_build_that_dies_is_started_again_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = start(&dir.path().join("a"), "code", "", &[("ROLL_SWAP_RESTART_AFTER", "0".into())]).await;
+    for _ in 0..2 {
+        kill_serving(&node);
+        assert_eq!(node.commit().await, IMAGE, "the request waited");
+        node.wait("the build to serve again", |r| r["serving_ready"] == true).await;
+    }
+    assert!(node.child.try_wait().unwrap().is_none(), "the supervisor stayed");
+    // It still swaps.
+    rolld_release(&node.source, "next");
+    desire(&node.source, "next", None);
+    node.wait("the next build to serve", |r| r["serving"] == "next" && r["serving_ready"] == true).await;
+
+    let mut young = start(&dir.path().join("b"), "code", "", &[]).await;
+    kill_serving(&young);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = young.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the supervisor didn't exit:\n{}", tail(&young.dir));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status.code(), Some(137));
+}
