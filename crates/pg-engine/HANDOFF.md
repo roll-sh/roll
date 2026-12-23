@@ -47586,6 +47586,19 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**CLUSTER of inline tuples** (a364-40, 2026-12-23).
+For a plain btree copy past the heap model, keep short complete scalar
+rows packed instead of retaining decoded values in index order. Keep
+the old xmin, replace the TID at the table fillfactor and feed the same
+bytes to the existing sink and parallel index builds. A wide row, missing
+column or tracked compression takes the decoded path. No new storage path.
+big_tables compares a forced sort across spill, rollback and restart.
+Keeping old TIDs instead failed the reopen check. Plain dist wall time
+2106 → 1426 ms (18.6 1758), CPU 2326 → 1524 ms and peak 350 → 309 MiB
+(18.6 255). To lower peak further, release the original tuples before
+filling the sink. Pick the VACUUM loop before scanning so ordinary VACUUM
+pays no per-row FULL checks (2.115 → 2.098 G instructions).
+
 **VACUUM FULL in storage order** (a364-39, 2026-12-23).
 For an estimated heap in key order with ordinary column btrees, the scan
 that measures pages also places rows at the heap fillfactor. It streams

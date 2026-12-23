@@ -36576,6 +36576,45 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## CLUSTER of inline tuples (a364-40, 2026-12-23)
+
+Lane B at 2.993 GHz, same setup as the equal-clock scoreboard. Plain dist
+26f10e5ea8 and 225f2291da in base → new → new → base order. The two roll
+builds started from copies of one stopped server image after deleting
+10% of 1M rows with two btrees. PostgreSQL 18.6 references are from the
+scoreboard. Server CPU and writes include settling. Peak is sampled
+anonymous plus shared memory.
+
+| Statement | Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CLUSTER | base | 8.132 | 6.958 | 2326 | 2106 | 350.5 | 39.1 |
+| CLUSTER | new | 7.590 | 4.559 | 1524 | 1426 | 308.6 | 39.1 |
+| CLUSTER | PG 18.6 | 9.058 | 7.241 | 2427 | 1758 | 255.4 | 306.8 |
+| VACUUM | base | 2.115 | 0.769 | 257 | 245 | 73.0 | 2.6 |
+| VACUUM | new | 2.098 | 0.759 | 254 | 241 | 72.9 | 2.6 |
+| VACUUM | PG 18.6 | 1.911 | 1.385 | 472 | 372 | 90.0 | 51.8 |
+| VACUUM FULL | base | 5.414 | 2.537 | 848 | 833 | 154.7 | 32.5 |
+| VACUUM FULL | new | 5.420 | 2.554 | 854 | 837 | 154.1 | 32.5 |
+| VACUUM FULL | PG 18.6 | 7.052 | 5.744 | 1930 | 1199 | 247.8 | 289.4 |
+
+CLUSTER wall time in the two orders was 2117 → 1416 and 2095 → 1436 ms.
+Row checksums, sampled ctids and xmins, heap and index relpages,
+reltuples and relallvisible matched between builds. Mean / peak
+foreign cores were 0.34 / 0.63 for CLUSTER, 0.44 / 0.54 for VACUUM,
+0.42 / 0.62 for FULL and 0.66 / 1.50 for the profile (5 s peaks).
+
+In the separate CLUSTER profile (cycles every 4,000,003, zero samples
+lost), the connection used 2,158 ms CPU. Cloning and dropping decoded
+values accounted for 20% of server cycles, and sizing and re-encoding
+them for another 15%. Keeping inline tuples packed through the sort lets
+index workers read integer keys directly from the stored bytes.
+The original rows and the reordered batches still coexist with the
+transaction buffer, leaving the peak 53 MiB above 18.6.
+
+Selecting the VACUUM scan loop once recovers the 0.73% instruction cost
+of a364-39 on ordinary VACUUM (2.100 G before that change). FULL used
+0.12% more instructions and 0.65% more cycles in this pair.
+
 ## VACUUM FULL in storage order (a364-39, 2026-12-23)
 
 Lane B, same 2.993 GHz and maintenance setup as the equal-clock scoreboard.
