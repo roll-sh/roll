@@ -1287,6 +1287,46 @@ fn rewrite_index_pages_and_entries() {
     assert_eq!(rewritten(false), rewritten(true));
 }
 
+/// VACUUM FULL packs a heap in key order during its measurement scan.
+/// A partial index matching every row forces the separate rewrite.
+#[test]
+fn vacuum_full_repack() {
+    let rewrite = |partial| with_max_versions(100, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE vf (id int NOT NULL, a int, v text) WITH (fillfactor=60, autovacuum_enabled=off);
+            CREATE UNIQUE INDEX vf_id ON vf (id)");
+        let predicate = if partial { " WHERE id > 0" } else { "" };
+        run(&mut s, &format!("CREATE INDEX vf_a ON vf (a){predicate}"));
+        let data: String = (1..=3000).map(|i| {
+            let v = "x".repeat(if i % 53 == 0 { 9000 } else { i % 100 });
+            format!("{i}\t{}\t{v}\n", i % 19)
+        }).collect();
+        s.query_copy("COPY vf FROM STDIN", data.as_bytes()).unwrap();
+        run(&mut s, "DELETE FROM vf WHERE id % 7 = 3");
+        let values = "SELECT id, xmin, md5(v) FROM vf ORDER BY id";
+        let before = rows(&mut s, values);
+        let linked = pg_engine::storage::LINKED_RUNS.load(Ordering::Relaxed);
+        run(&mut s, "VACUUM FULL vf");
+        if !partial {
+            assert!(pg_engine::storage::LINKED_RUNS.load(Ordering::Relaxed) > linked);
+        }
+        let locations = "SELECT id, ctid, a FROM vf WHERE id > 0 ORDER BY id";
+        let packed = rows(&mut s, locations);
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples, relallvisible FROM pg_class WHERE relname IN ('vf','vf_id','vf_a') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, values), before);
+        run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+        assert_eq!(rows(&mut s, locations), packed);
+        (packed, stats)
+    });
+    assert_eq!(rewrite(false), rewrite(true));
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows

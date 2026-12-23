@@ -2460,11 +2460,7 @@ impl TxnState {
     /// out-of-line values. Keep the entries between those two ranges.
     pub(crate) fn begin_heap_replacement(&mut self, oid: u32) -> Result<Option<spill::FreshRun>> {
         use crate::storage::keys::index_prefix;
-        if self.read_only || self.isolation.txn_snapshot() || self.serializable_tracked()
-            || !self.savepoints.is_empty() || self.wrote || !self.writes.is_empty() || self.runs.is_some()
-            || self.sink.is_some() || self.held.is_some() || self.loading.is_some()
-            || !self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
-        {
+        if !self.can_restamp_heap(oid) {
             return Ok(None);
         }
         // An event trigger reads again at the statement's original snapshot.
@@ -2494,12 +2490,7 @@ impl TxnState {
         }
         self.delete_range(start, end)?;
         self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
-        let ts = self.position() as u64 + 1;
-        self.journal.push((Vec::new(), None));
-        self.derived.clear();
-        let dir = self.db.store.spill_dir().join(self.id.to_string());
-        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        Ok(Some(runs.fresh_run(self.write_cid, ts, false)?))
+        self.new_heap_run().map(Some)
     }
 
     /// The replacement heap, once for each row in key order. Subsequent
@@ -2983,12 +2974,27 @@ impl TxnState {
         if self.sink.is_none() || self.held.is_some() || self.loading.is_some() {
             return Ok(None);
         }
+        self.new_heap_run().map(|r| Some(r.dense_heap()))
+    }
+
+    /// VACUUM FULL can link the changed rows directly. The table lock
+    /// excludes writers, each key occurs once, and there is no earlier
+    /// write to supersede or snapshot conflict check to bypass.
+    pub(crate) fn can_restamp_heap(&self, oid: u32) -> bool {
+        !self.read_only && !self.isolation.txn_snapshot() && !self.serializable_tracked()
+            && self.savepoints.is_empty() && !self.wrote && self.writes.is_empty() && self.runs.is_none()
+            && self.sink.is_none() && self.held.is_none() && self.loading.is_none()
+            && self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
+    }
+
+    pub(crate) fn new_heap_run(&mut self) -> Result<spill::FreshRun> {
+        self.cur_xid();
         let ts = self.position() as u64 + 1;
         self.journal.push((Vec::new(), None));
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false).map(|r| Some(r.dense_heap()))
+        runs.fresh_run(self.write_cid, ts, false)
     }
 
     /// The new heap, once for each row in key order. Subsequent

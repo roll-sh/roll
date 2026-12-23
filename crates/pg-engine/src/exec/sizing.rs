@@ -6603,6 +6603,62 @@ fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     full_next(&ctx.sess.db, &mut rf, t.oid);
 }
 
+/// VACUUM FULL in storage order. The measurement scan already has the
+/// original row, its key and its tuple length. Only the TID changes.
+/// Keep the old TOAST pointers even when measuring the detoasted values.
+pub(crate) struct Repack {
+    est: EstHeap,
+    ff: usize,
+    limit: u64,
+    run: Option<crate::txn::spill::FreshRun>,
+}
+
+impl Repack {
+    pub(crate) fn start(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<Box<Self>>> {
+        // No index expression may read a half-written heap. Require at
+        // least one index so the measure cannot skip an unchanged heap.
+        let plain = !indexes.is_empty() && indexes.iter().all(|b| {
+            b.index.method == "btree" && b.predicate.is_none()
+                && b.keys.iter().all(|k| matches!(k, Expr::Col(i, _) if *i < t.columns.len()))
+        });
+        if !plain || !ctx.txn.borrow().can_restamp_heap(t.oid) || ensure(t, indexes, ctx)?
+            || !matches!(estimated_order(t, ctx), Some((EstOrder::InOrder, _)))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Self {
+            est: EstHeap { order: EstOrder::InOrder, ..EstHeap::default() },
+            ff: heap_fillfactor(t),
+            limit: ctx.sess.db.store.txn_spill_bytes().max(1) as u64,
+            run: None,
+        })))
+    }
+
+    pub(crate) fn row(&mut self, k: &[u8], raw: &[u8], len: usize, ctx: &ExecCtx) -> Result<()> {
+        self.est.writes += 1;
+        let tid = self.est.add_in(len, self.ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?;
+        if super::scan::stored_tid(raw) != Some(tid) {
+            if let Some(full) = self.run.take_if(|r| r.heap_full(self.limit)) {
+                ctx.txn.borrow_mut().finish_heap_run(full)?;
+            }
+            if self.run.is_none() {
+                self.run = Some(ctx.txn.borrow_mut().new_heap_run()?);
+            }
+            self.run.as_mut().expect("a heap run").push_row(k, &super::scan::with_tid(raw, tid)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, t: &Table, ctx: &ExecCtx) -> Result<()> {
+        if let Some(run) = self.run {
+            ctx.txn.borrow_mut().finish_heap_run(run)?;
+        }
+        install_rewritten_estimate(t, self.est, ctx);
+        Ok(())
+    }
+}
+
 /// A CLUSTER copy past the modelling limit. The row count already decides that
 /// `loaded` would install an in-order estimate and `rewritten_given` would replace
 /// it. Build the final estimate directly, packing the live tuples for the index
