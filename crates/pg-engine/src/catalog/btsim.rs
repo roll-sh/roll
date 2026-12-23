@@ -2945,21 +2945,27 @@ impl Btree {
                     p.inner.push((pv, blk(get(b)?)?));
                 }
             } else {
-                let mut prev: Vec<u8> = Vec::new();
-                let mut tids: Vec<Tid> = Vec::new();
+                let mut key = Vec::new();
+                let mut tids = Vec::new();
                 for _ in 0..m {
                     let f = get(b)?;
                     let shared = get(b)? as usize;
                     let len = get(b)? as usize;
-                    let mut k = Vec::with_capacity(shared + len);
-                    k.extend_from_slice(prev.get(..shared)?);
-                    k.extend_from_slice(take(b, len)?);
-                    if !Key::well_formed(&k) {
+                    if shared > key.len() {
+                        return None;
+                    }
+                    key.truncate(shared);
+                    key.extend_from_slice(take(b, len)?);
+                    if !Key::well_formed(&key) {
                         return None;
                     }
                     let nt = get(b)? as usize;
                     if nt == 0 || nt >= 1 << 16 {
                         return None;
+                    }
+                    if nt == 1 && f == 0 {
+                        p.items.push_image(get_tid(b)?, &key, m);
+                        continue;
                     }
                     tids.clear();
                     for _ in 0..nt {
@@ -2969,8 +2975,7 @@ impl Btree {
                     if f & 2 != 0 {
                         get(b)?;
                     }
-                    p.items.push_parts(f & 1 != 0, &tids, &k);
-                    prev = k;
+                    p.items.push_parts(f & 1 != 0, &tids, &key);
                 }
             }
             pages.push(Some(p));
@@ -3027,6 +3032,33 @@ mod tests {
                     assert_eq!(key.has_null(1), value.is_null(), "{value:?} desc={desc} nulls_first={nulls_first}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn image_keeps_leaf_items_after_plain_prefix() {
+        let opts = BtreeOpts { nkey: 1, unique: false, nulls_not_distinct: false, dedup: true, fillfactor: 90 };
+        // Same-width keys followed by a wider one, a posting list or an LP_DEAD item.
+        for (width, posting, dead) in [(9, false, false), (4, true, false), (4, false, true)] {
+            let mut entries = Vec::new();
+            for i in 1..=6u8 {
+                let key = Key::new(&[vec![i; if i == 4 { width } else { 4 }]], &[24]);
+                if posting && i == 4 {
+                    entries.push((key.clone(), (129, 1)));
+                }
+                entries.push((key, (129, 130 + i as u16)));
+            }
+            let mut tree = Btree::build(opts.clone(), entries);
+            if dead {
+                tree.page(1).items.set_dead(3);
+            }
+            let mut image = Vec::new();
+            tree.write_image(&mut image);
+            let restored = Btree::read_image(&mut &image[..]).unwrap();
+            let mut copy = Vec::new();
+            restored.write_image(&mut copy);
+            assert_eq!(copy, image);
+            assert_eq!(restored.page_stats().dead_items, u64::from(dead));
         }
     }
 

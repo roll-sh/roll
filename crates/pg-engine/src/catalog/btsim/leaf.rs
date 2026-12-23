@@ -327,6 +327,25 @@ impl Leaf {
         self.slot(a, k)
     }
 
+    /// Restore a run of live, single-TID items directly in plain layout. A posting
+    /// list, dead item or change of width makes `push_parts` unpack it once.
+    pub(super) fn push_image(&mut self, (block, off): Tid, key: &[u8], count: usize) {
+        let n = 6 + key.len();
+        if self.buf.is_empty() && n <= u16::MAX as usize {
+            self.stride = n as u32;
+            self.buf.reserve_exact(count.saturating_mul(n).min(2 * super::BLCKSZ));
+        }
+        if self.stride as usize == n {
+            self.reserve(n);
+            self.buf.extend_from_slice(&block.to_le_bytes());
+            self.buf.extend_from_slice(&off.to_le_bytes());
+            self.buf.extend_from_slice(key);
+            self.live += 1;
+        } else {
+            self.push_parts(false, &[(block, off)], key);
+        }
+    }
+
     /// Append an item given by its parts (`k`: a well-formed key encoding).
     pub fn push_parts(&mut self, dead: bool, tids: &[Tid], k: &[u8]) {
         let a = self.encode(dead, tids, k);

@@ -248,6 +248,13 @@ impl Lps {
         self.slot_at(i).is_some_and(|s| s.tag() <= T_FULL)
     }
 
+    /// A shape restore of unlinked rows with this xmin would leave every
+    /// slot unchanged. Small slots have no forward links or HOT update flags.
+    pub fn plain_rows(&self, xmin: u64) -> bool {
+        let plain = |s: Slot| s.tag() == T_SMALL && bits(s.0, HOT_AT, 1) == 0 && bits(s.0, XMIN_AT, 2) == xmin;
+        if self.run_n != 0 { plain(self.run) } else { self.slots.iter().copied().all(plain) }
+    }
+
     /// Normal line pointers.
     pub fn normal(&self) -> usize {
         self.run_n as usize + self.slots.iter().filter(|s| s.tag() <= T_FULL).count()
