@@ -3627,6 +3627,37 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
+## COPY record parsing (cand/a367-37b, 2026-12-23)
+
+| First revision (4c55c2cd9a) | G instructions | Change | G cycles | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench server s1 | 1.09731 → 1.09697 | -0.032% | 0.422 → 0.416 | 253.5 → 266.7 |
+| pgbench server s10 | 7.75455 → 7.93253 | +2.295% | 2.931 → 3.005 | 913.1 → 906.7 |
+| OLTP 100k | 2.15920 → 2.15911 | -0.004% | 0.900 → 0.899 | 298.6 → 280.7 |
+| Analytic 200k | 6.35656 → 6.35611 | -0.007% | 2.608 → 2.623 | 706.8 → 688.9 |
+| pgbench COPY s1 | 1.54793 → 1.51944 | -1.840% | 0.601 → 0.591 | 302.9 → 296.8 |
+| pgbench COPY s10 | 11.46027 → 11.52826 | +0.593% | 4.347 → 4.348 | 1261.5 → 1255.2 |
+| Text COPY 1M | 6.24067 → 6.23996 | -0.011% | 2.437 → 2.423 | 801.6 → 804.5 |
+| CSV COPY 1M | 14.99536 → 15.18946 | +1.294% | 5.222 → 5.355 | 1413.1 → 1436.4 |
+
+| Revised parser (37b) | G instructions | Change | G cycles | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench server s1 | 1.09739 → 1.09737 | -0.001% | 0.421 → 0.439 | 247.3 → 274.7 |
+| pgbench server s10 | 7.92847 → 7.57651 | -4.439% | 2.975 → 2.872 | 928.6 → 922.6 |
+| OLTP 100k | 2.15911 → 2.15924 | +0.006% | 0.909 → 0.929 | 287.8 → 288.8 |
+| Analytic 200k | 6.35758 → 6.35727 | -0.005% | 2.661 → 2.718 | 735.2 → 776.3 |
+| pgbench COPY s1 | 1.54840 → 1.53527 | -0.848% | 0.601 → 0.627 | 310.5 → 306.4 |
+| pgbench COPY s10 | 11.45565 → 11.33060 | -1.092% | 4.371 → 4.312 | 1240.9 → 1257.2 |
+| Text COPY 1M | 6.23995 → 6.17503 | -1.040% | 2.424 → 2.416 | 813.6 → 824.9 |
+| CSV COPY 1M | 14.97858 → 9.88298 | -34.019% | 5.209 → 3.909 | 1428.3 → 1151.6 |
+
+| Conditions | Reading |
+|---|---|
+| Comparison | Plain dist from 4dccaec8b2 with each parser change, base / candidate / candidate / base means. The same revised parser was carried to 503b02ed70 for integration tests. |
+| Isolation | Lane A, 0.20 and 0.20 foreign cores initially, 0.29 and 0.23 revised. Fresh cluster per arm, 2 GiB cache, fsync and synchronous_commit on. Server cgroup user counters through CHECKPOINT, client time excluding CHECKPOINT. |
+| Inputs | pgbench 18.6 -i -I dtGvp generates rows on the server. Lowercase g uses COPY. The OLTP and analytic loads use INSERT SELECT. The 1M-row mixed int, int, text, float8 file went through psql COPY FROM STDIN as text and CSV. Both round-tripped to the same text digest as the source. |
+| Limits | Only instruction counts have a +0.3% threshold. Server scale 10 varied independently of COPY (7.23 and 7.93 G instructions on the revised build). No general timing or server-generation win inferred. |
+
 ## Cost of comparing record fields in sorted set operations (cand/a367-31b, 2026-12-23)
 
 | Query | First revision Δ instructions | Base M instructions | Revised M instructions | Change | Base M cycles | Revised M cycles | Change |

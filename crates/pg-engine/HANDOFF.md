@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## COPY text and CSV record boundaries (cand/a367-37b, 2026-12-23)
+
+Remember the first line ending across chunks. Validate end markers, handle
+escaped newlines and count quoted CSV line breaks. Decode numeric escapes
+as bytes after checking raw NULL and DEFAULT markers. For LF chunks without
+text escapes or CSV quotes, borrow fields and scan for LF with memchr.
+PostgreSQL 18.6 wire matches rose from 790 to 802 of 844, COPY from 111
+to 123 of 123. Another 156 COPY cases matched at three message sizes.
+Open differences cover prepared statements (23), ALTER SEQUENCE (1), and
+metadata for views (6) and virtual generated columns (12).
+Plain dist on 4dccaec8b2, text and CSV 1M used 1.04% and 34.02% fewer
+instructions. Dropped split_terminator because text cost rose 1.49%.
+See BENCH for the other loads, wall times and pgbench variation.
+
 ## MERGE source rows and column positions (cand/a367-36, 2026-12-23)
 
 Use MERGE's source flag for whole rows in RETURNING. A missing source

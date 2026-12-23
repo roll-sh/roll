@@ -1,0 +1,62 @@
+> CREATE TABLE cp (id int, v text)
+-- CREATE TABLE
+
+> COPY cp FROM STDIN
+>> \binary 3109610d3209620d
+-- COPY 2
+
+> COPY cp FROM STDIN
+>> 3	first\
+>> second
+>> 4	\303\251
+>> 5	\xe2\202\xac
+-- COPY 3
+
+> COPY cp FROM STDIN
+>> 6	ok
+>> 7	\000
+ERROR 22021: invalid byte sequence for encoding "UTF8": 0x00
+CONTEXT: COPY cp, line 2: "7	\000"
+
+> COPY cp FROM STDIN (ON_ERROR ignore)
+>> 8	\xFF
+ERROR 22021: invalid byte sequence for encoding "UTF8": 0xff
+CONTEXT: COPY cp, line 1: "8	\xFF"
+
+> COPY cp FROM STDIN (NULL '\xFF')
+>> 9	\xFF
+-- COPY 1
+
+> COPY cp FROM STDIN (HEADER, DELIMITER 'A')
+>> badA\xFF
+>> 14A\x4Abc
+-- COPY 1
+
+> COPY cp FROM STDIN (FORMAT csv, HEADER MATCH)
+>> \binary 69642c760d0a31302c780a
+ERROR 22P04: unquoted newline found in data
+HINT: Use quoted CSV field to represent newline.
+CONTEXT: COPY cp, line 2
+
+> COPY cp FROM STDIN
+>> \binary 313109610a313209620d0a
+ERROR 22P04: literal carriage return found in data
+HINT: Use "\r" to represent carriage return.
+CONTEXT: COPY cp, line 2
+
+> COPY cp FROM STDIN (FORMAT csv)
+>> \binary 31332c22610d62220d0a782c630d0a
+ERROR 22P02: invalid input syntax for type integer: "x"
+CONTEXT: COPY cp, line 3, column id: "x"
+
+> SELECT id, encode(convert_to(v, 'UTF8'), 'hex') FROM cp ORDER BY id
+id:int4 | encode:text
+1 | 61
+2 | 62
+3 | 66697273740a7365636f6e64
+4 | c3a9
+5 | e282ac
+9 | NULL
+14 | 4a6263
+-- SELECT 7
+
