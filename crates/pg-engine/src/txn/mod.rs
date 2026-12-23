@@ -88,7 +88,9 @@ impl Isolation {
 /// ahead this many at a time.
 pub const ROWID_CACHE: i64 = 1024;
 
-struct SeqState {
+/// A sequence's tuple, and how far its values are logged.
+#[derive(Clone)]
+pub struct SeqState {
     /// Last value returned (or the start, if not called yet).
     last: i64,
     is_called: bool,
@@ -98,6 +100,98 @@ struct SeqState {
     log_cnt: i64,
     /// The store timestamp of the record that logged `logged_to` (0: waited for).
     logged_ts: u64,
+}
+
+impl SeqState {
+    /// Its next value. `log` puts a record of the values up to its argument in the WAL and
+    /// returns its timestamp (0: nothing to wait for).
+    fn advance(&mut self, seq: &Sequence, log: &mut dyn FnMut(i64) -> Result<u64>) -> Result<i64> {
+        let next = if self.is_called {
+            self.last.checked_add(seq.increment).unwrap_or(i64::MAX)
+        } else {
+            self.last
+        };
+        let next = if next > seq.max
+            || next < seq.min
+            || (self.is_called && self.last.checked_add(seq.increment).is_none())
+        {
+            if !seq.cycle {
+                let which = if seq.increment > 0 {
+                    "maximum"
+                } else {
+                    "minimum"
+                };
+                let limit = if seq.increment > 0 { seq.max } else { seq.min };
+                bail!(
+                    SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+                    "nextval: reached {which} value of sequence \"{}\" ({limit})",
+                    seq.name
+                );
+            }
+            if seq.increment > 0 { seq.min } else { seq.max }
+        } else {
+            next
+        };
+        // Log ahead in chunks so most calls don't write. The first value after a restart or
+        // setval(…, false) always does: their record names it as the next one still.
+        let past_logged = !self.is_called
+            || if seq.increment > 0 {
+                next > self.logged_to
+            } else {
+                next < self.logged_to
+            };
+        if past_logged {
+            let chunk = seq.increment.saturating_mul(32.max(seq.cache));
+            let mut to = next.saturating_add(chunk - seq.increment);
+            to = to.clamp(seq.min, seq.max);
+            self.logged_ts = log(to)?;
+            self.logged_to = to;
+        }
+        // nextval_internal: a fresh sequence, or one whose logged values ran out, logs
+        // SEQ_LOG_VALS (32) ahead. An unlogged one's page has no LSN: it always does.
+        let fetch = seq.cache.max(1);
+        self.log_cnt = if self.log_cnt < fetch || !self.is_called || seq.unlogged == Some(true) {
+            32
+        } else {
+            self.log_cnt - fetch
+        };
+        self.last = next;
+        self.is_called = true;
+        Ok(next)
+    }
+
+    /// Up to `n` values at once (CACHE n; fewer where it reaches its limit).
+    fn advance_batch(&mut self, seq: &Sequence, n: i64, log: &mut dyn FnMut(i64) -> Result<u64>) -> Result<Vec<i64>> {
+        let (log_before, called_before) = (self.log_cnt, self.is_called);
+        let mut out = vec![self.advance(seq, log)?];
+        while (out.len() as i64) < n {
+            match self.advance(seq, log) {
+                Ok(v) => out.push(v),
+                Err(_) => break,
+            }
+        }
+        self.log_cnt = if log_before < n || !called_before || seq.unlogged == Some(true) { 32 } else { log_before - n };
+        Ok(out)
+    }
+
+    /// setval's state.
+    fn set(seq: &Sequence, value: i64, is_called: bool) -> Result<SeqState> {
+        if value < seq.min || value > seq.max {
+            bail!(
+                NUMERIC_VALUE_OUT_OF_RANGE,
+                "setval: value {value} is out of bounds for sequence \"{}\" ({}..{})",
+                seq.name,
+                seq.min,
+                seq.max
+            );
+        }
+        Ok(SeqState { last: value, is_called, logged_to: value, log_cnt: 0, logged_ts: 0 })
+    }
+
+    /// The record that makes it current: its exact position, nothing logged ahead.
+    fn record(&self, oid: u32) -> (Vec<u8>, Option<Bytes>) {
+        (Database::seq_key(oid), Some(Database::seq_value(self.last, self.is_called)))
+    }
 }
 
 /// (Aligned: the `Arc`'s counts, which sessions write as they take and drop references,
@@ -634,7 +728,9 @@ impl Database {
             sxact: false,
             deferrable: false,
             moved_out: Vec::new(),
+            seq_files: Default::default(),
             seq_undo: Vec::new(),
+            seq_prepared: Vec::new(),
             seq_drops: Vec::new(),
             pgstat: Default::default(),
             db_owner_undo: Vec::new(),
@@ -727,73 +823,30 @@ impl Database {
     }
 
     fn nextval_in(&self, seq: &Sequence, logged: Option<&std::cell::Cell<u64>>) -> Result<i64> {
+        self.with_seq(seq, logged, |st, log| st.advance(seq, log))
+    }
+
+    /// `f` with the state of `seq`'s committed file, under the sequences' lock.
+    fn with_seq<T>(
+        &self,
+        seq: &Sequence,
+        logged: Option<&std::cell::Cell<u64>>,
+        f: impl FnOnce(&mut SeqState, &mut dyn FnMut(i64) -> Result<u64>) -> Result<T>,
+    ) -> Result<T> {
         self.store.check_fence()?;
         let mut seqs = self.seqs.lock();
         if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
             e.insert(self.load_seq(seq)?);
         }
         let st = seqs.get_mut(&seq.oid).unwrap();
-        let next = if st.is_called {
-            st.last.checked_add(seq.increment).unwrap_or(i64::MAX)
-        } else {
-            st.last
-        };
-        let next = if next > seq.max
-            || next < seq.min
-            || (st.is_called && st.last.checked_add(seq.increment).is_none())
-        {
-            if !seq.cycle {
-                let which = if seq.increment > 0 {
-                    "maximum"
-                } else {
-                    "minimum"
-                };
-                let limit = if seq.increment > 0 { seq.max } else { seq.min };
-                bail!(
-                    SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
-                    "nextval: reached {which} value of sequence \"{}\" ({limit})",
-                    seq.name
-                );
-            }
-            if seq.increment > 0 { seq.min } else { seq.max }
-        } else {
-            next
-        };
-        // Log ahead in chunks so most calls don't write. The first value after a restart or
-        // setval(…, false) always does: their record names it as the next one still.
-        let past_logged = !st.is_called
-            || if seq.increment > 0 {
-                next > st.logged_to
-            } else {
-                next < st.logged_to
-            };
-        if past_logged {
-            let chunk = seq.increment.saturating_mul(32.max(seq.cache));
-            let mut to = next.saturating_add(chunk - seq.increment);
-            to = to.clamp(seq.min, seq.max);
-            st.logged_ts = match logged {
-                Some(_) => self.store.log_unwaited(Self::seq_key(seq.oid), Self::seq_value(to, true))?,
-                None => {
-                    self.log_seq(seq.oid, to, true)?;
-                    0
-                }
-            };
-            st.logged_to = to;
-        }
-        // nextval_internal: a fresh sequence, or one whose logged values ran out, logs
-        // SEQ_LOG_VALS (32) ahead.
-        let fetch = seq.cache.max(1);
-        st.log_cnt = if st.log_cnt < fetch || !st.is_called {
-            32
-        } else {
-            st.log_cnt - fetch
-        };
-        st.last = next;
-        st.is_called = true;
+        let r = f(st, &mut |to| match logged {
+            Some(_) => self.store.log_unwaited(Self::seq_key(seq.oid), Self::seq_value(to, true)),
+            None => self.log_seq(seq.oid, to, true).map(|()| 0),
+        })?;
         if let Some(l) = logged {
             self.seq_drawn(st.logged_ts, l);
         }
-        Ok(next)
+        Ok(r)
     }
 
     /// `nextval(seq())` of a sequence counting up by one (a table's hidden row ids): while
@@ -852,53 +905,14 @@ impl Database {
     /// nextval() of a sequence with CACHE n: up to n values taken at once (fewer where
     /// it reaches its limit), the session handing out the rest.
     pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64, logged: &std::cell::Cell<u64>) -> Result<Vec<i64>> {
-        let (log_before, called_before) = {
-            let mut seqs = self.seqs.lock();
-            if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
-                e.insert(self.load_seq(seq)?);
-            }
-            let st = &seqs[&seq.oid];
-            (st.log_cnt, st.is_called)
-        };
-        let mut out = vec![self.nextval_logged(seq, logged)?];
-        while (out.len() as i64) < n {
-            match self.nextval_logged(seq, logged) {
-                Ok(v) => out.push(v),
-                Err(_) => break,
-            }
-        }
-        if let Some(st) = self.seqs.lock().get_mut(&seq.oid) {
-            st.log_cnt = if log_before < n || !called_before {
-                32
-            } else {
-                log_before - n
-            };
-        }
-        Ok(out)
+        self.with_seq(seq, Some(logged), |st, log| st.advance_batch(seq, n, log))
     }
 
     pub fn setval(&self, seq: &Sequence, value: i64, is_called: bool) -> Result<()> {
-        if value < seq.min || value > seq.max {
-            bail!(
-                NUMERIC_VALUE_OUT_OF_RANGE,
-                "setval: value {value} is out of bounds for sequence \"{}\" ({}..{})",
-                seq.name,
-                seq.min,
-                seq.max
-            );
-        }
+        let st = SeqState::set(seq, value, is_called)?;
         let mut seqs = self.seqs.lock();
         self.log_seq(seq.oid, value, is_called)?;
-        seqs.insert(
-            seq.oid,
-            SeqState {
-                last: value,
-                is_called,
-                logged_to: value,
-                log_cnt: 0,
-                logged_ts: 0,
-            },
-        );
+        seqs.insert(seq.oid, st);
         Ok(())
     }
 
@@ -912,37 +926,13 @@ impl Database {
         Ok((st.last, st.is_called))
     }
 
-    /// The sequence's log_cnt (SELECT * FROM seq).
-    pub fn seq_log_cnt(&self, seq: &Sequence) -> i64 {
-        self.seqs.lock().get(&seq.oid).map_or(0, |s| s.log_cnt)
-    }
-
-    /// A sequence's whole state now (last value, is_called, logged up to, log_cnt), for a
-    /// transactional reset to put back (`restore_seq`).
-    pub fn seq_snapshot(&self, seq: &Sequence) -> Result<(i64, bool, i64, i64)> {
+    /// Its committed file's state now.
+    fn seq_committed(&self, seq: &Sequence) -> Result<SeqState> {
         let mut seqs = self.seqs.lock();
         if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
             e.insert(self.load_seq(seq)?);
         }
-        let st = &seqs[&seq.oid];
-        Ok((st.last, st.is_called, st.logged_to, st.log_cnt))
-    }
-
-    /// Put back a sequence's state (`seq_snapshot`): its reset rolled back, so its old
-    /// file is the one in use again.
-    pub fn restore_seq(&self, oid: u32, (last, is_called, logged_to, log_cnt): (i64, bool, i64, i64)) {
-        let mut seqs = self.seqs.lock();
-        let _ = self.log_seq(oid, logged_to, is_called);
-        seqs.insert(
-            oid,
-            SeqState {
-                last,
-                is_called,
-                logged_to,
-                log_cnt,
-                logged_ts: 0,
-            },
-        );
+        Ok(seqs[&seq.oid].clone())
     }
 
     /// A clean shutdown (`Engine::shutdown`, closing an idle database): the sequences'
@@ -959,30 +949,12 @@ impl Database {
         Ok(())
     }
 
-    /// Forget sequence state (ALTER SEQUENCE … RESTART, DROP).
-    pub fn reset_seq(&self, oid: u32, value: Option<i64>) -> Result<()> {
+    /// Forget sequence state (CREATE, DROP).
+    pub fn reset_seq(&self, oid: u32) -> Result<()> {
         let mut seqs = self.seqs.lock();
         seqs.remove(&oid);
-        match value {
-            Some(v) => {
-                self.log_seq(oid, v, false)?;
-                seqs.insert(
-                    oid,
-                    SeqState {
-                        last: v,
-                        is_called: false,
-                        logged_to: v,
-                        log_cnt: 0,
-                        logged_ts: 0,
-                    },
-                );
-            }
-            None => {
-                if self.store.get(&Self::seq_key(oid), LATEST)?.is_some() {
-                    self.store
-                        .commit(vec![(Self::seq_key(oid), None)], |_| Ok(()))?;
-                }
-            }
+        if self.store.get(&Self::seq_key(oid), LATEST)?.is_some() {
+            self.store.commit(vec![(Self::seq_key(oid), None)], |_| Ok(()))?;
         }
         Ok(())
     }
@@ -1018,7 +990,7 @@ impl Database {
             }
         }
         for &oid in &seqs {
-            self.reset_seq(oid, None)?;
+            self.reset_seq(oid)?;
         }
         Ok(tables.into_iter().chain(seqs).collect())
     }
@@ -1380,9 +1352,15 @@ pub struct TxnState {
     pub deferrable: bool,
     /// Rows it moved out of their partition (`Database::moved` once it commits).
     pub moved_out: Vec<Vec<u8>>,
-    /// Sequences given a new file here (TRUNCATE ... RESTART IDENTITY), with the state of
-    /// the old one, which a rollback makes current again.
-    pub seq_undo: Vec<(u32, (i64, bool, i64, i64))>,
+    /// Sequences given a new file here (ALTER SEQUENCE, TRUNCATE ... RESTART IDENTITY:
+    /// `new_seq_file`), with its state. Its own nextval and setval use that one, others read
+    /// the committed file (and wait for the lock to draw). The commit writes it with the
+    /// rest, so a rollback or a crash before it leaves the committed file as it was.
+    seq_files: RefCell<crate::exec::fasthash::HashMap<u32, SeqState>>,
+    /// What `seq_files` held before each new file, for a rollback to a savepoint.
+    seq_undo: Vec<(u32, Option<SeqState>)>,
+    /// Prepared: the sequences whose new files' records are among its writes.
+    seq_prepared: Vec<u32>,
     /// Sequences dropped here, a table's hidden row ids' too: their state goes once the
     /// transaction commits (a rollback keeps it: a table whose DROP rolled back must not
     /// hand out its row ids again).
@@ -2761,6 +2739,63 @@ impl TxnState {
         cache.push((multi, members));
     }
 
+    /// Give sequence `seq` a new file (RelationSetNewRelfilenumber): its state goes on in it
+    /// from where it is, or from `restart`, its log_cnt too if `log_cnt` says so. The caller
+    /// holds its lock.
+    pub(crate) fn new_seq_file(&mut self, seq: &Sequence, restart: Option<i64>, log_cnt: bool) -> Result<()> {
+        let before = self.seq_files.get_mut().get(&seq.oid).cloned();
+        let mut st = match &before {
+            Some(st) => st.clone(),
+            None => self.db.seq_committed(seq)?,
+        };
+        if !log_cnt {
+            st.log_cnt = 0;
+        }
+        if let Some(value) = restart {
+            (st.last, st.is_called) = (value, false);
+        }
+        self.seq_undo.push((seq.oid, before));
+        self.seq_files.get_mut().insert(seq.oid, st);
+        Ok(())
+    }
+
+    /// The records of its sequences' new files, but of those it dropped.
+    fn seq_records(&self) -> Vec<(Vec<u8>, Option<Bytes>)> {
+        let files = self.seq_files.borrow();
+        files.iter().filter(|(oid, _)| !self.seq_drops.contains(oid)).map(|(&oid, st)| st.record(oid)).collect()
+    }
+
+    /// nextval(): of the file it gave the sequence, or the committed one.
+    pub(crate) fn nextval(&self, seq: &Sequence) -> Result<i64> {
+        if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
+            return st.advance(seq, &mut |_| Ok(0));
+        }
+        self.db.nextval_logged(seq, &self.seq_logged)
+    }
+
+    /// `nextval` for CACHE n (`Database::nextval_batch`).
+    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64) -> Result<Vec<i64>> {
+        if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
+            return st.advance_batch(seq, n, &mut |_| Ok(0));
+        }
+        self.db.nextval_batch(seq, n, &self.seq_logged)
+    }
+
+    pub(crate) fn setval(&self, seq: &Sequence, value: i64, is_called: bool) -> Result<()> {
+        if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
+            *st = SeqState::set(seq, value, is_called)?;
+            return Ok(());
+        }
+        self.db.setval(seq, value, is_called)
+    }
+
+    /// (last_value, is_called, log_cnt) of the file it sees.
+    pub(crate) fn seq_state(&self, seq: &Sequence) -> Result<(i64, bool, i64)> {
+        let own = self.seq_files.borrow().get(&seq.oid).cloned();
+        let st = own.map_or_else(|| self.db.seq_committed(seq), Ok)?;
+        Ok((st.last, st.is_called, st.log_cnt))
+    }
+
     /// The transaction id, if it has been given one.
     pub fn xid_if_assigned(&self) -> Option<u64> {
         (self.xid != 0).then_some(self.xid)
@@ -2781,21 +2816,28 @@ impl TxnState {
         self.subxid_cache.clear();
         self.subxid_overflowed = false;
         self.report_subxacts();
-        let undo = std::mem::take(&mut self.seq_undo);
+        self.seq_undo.clear();
+        let files = std::mem::take(self.seq_files.get_mut());
         if !self.est_undo.is_empty() {
             crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, 0, committed);
         }
         let renewed = std::mem::take(&mut self.new_storage);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
+            if !files.is_empty() {
+                // (Their lock is still held. An asynchronous commit's record may not be
+                // durable yet: whoever draws a value under it waits, `seq_drawn`.)
+                let logged_ts = self.db.store.last_assigned_ts();
+                let mut seqs = self.db.seqs.lock();
+                for (oid, st) in files {
+                    seqs.insert(oid, SeqState { logged_to: st.last, logged_ts, ..st });
+                }
+            }
             for oid in dropped {
-                let _ = self.db.reset_seq(oid, None);
+                let _ = self.db.reset_seq(oid);
             }
         }
         if !committed {
-            for (oid, st) in undo.into_iter().rev() {
-                self.db.restore_seq(oid, st);
-            }
             // The relations' old files are in use again.
             for rel in renewed.into_keys() {
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
@@ -5038,8 +5080,11 @@ impl TxnState {
         self.seq_drops.truncate(sp.seq_drops_len);
         let seq_undo_len = sp.seq_undo_len;
         while self.seq_undo.len() > seq_undo_len {
-            let (oid, st) = self.seq_undo.pop().unwrap();
-            self.db.restore_seq(oid, st);
+            let (oid, before) = self.seq_undo.pop().unwrap();
+            match before {
+                Some(st) => self.seq_files.get_mut().insert(oid, st),
+                None => self.seq_files.get_mut().remove(&oid),
+            };
         }
         self.rollbacks += 1;
         while self.position() > target {
@@ -5350,6 +5395,8 @@ impl TxnState {
         } else {
             Vec::new()
         };
+        // (After `keys`: a sequence's record conflicts with no snapshot.)
+        writes.extend(self.seq_records());
         let pending = catalog.borrow().clone();
         if new_catalog && let Some(c) = &pending {
             // The records of what changed since the catalog the DDL started from (the one
@@ -5527,6 +5574,11 @@ impl TxnState {
             let mut ids = self.committed_subxids();
             ids.push(self.xid);
             self.db.xids().uncertain(self.db.oid, e.uncertain_ts, ids);
+        }
+        // (COMMIT PREPARED: the next use reads them again, from the records just written.)
+        if result.is_ok() && !self.seq_prepared.is_empty() {
+            let mut seqs = self.db.seqs.lock();
+            self.seq_prepared.iter().for_each(|oid| drop(seqs.remove(oid)));
         }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those

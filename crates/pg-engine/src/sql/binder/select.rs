@@ -5352,10 +5352,10 @@ impl Binder<'_, '_> {
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
                 // SELECT * FROM seq: last_value, log_cnt, is_called.
-                let (last, called) = self.ctx.sess.db.seq_state(&s)?;
+                let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
                 let row = vec![
                     Expr::Const(Value::Int8(last), DataType::Int8),
-                    Expr::Const(Value::Int8(self.ctx.sess.db.seq_log_cnt(&s)), DataType::Int8),
+                    Expr::Const(Value::Int8(log_cnt), DataType::Int8),
                     Expr::Const(Value::Bool(called), DataType::Bool),
                 ];
                 // (The sequence's own columns: RowDescription names them, sqlc reads their

@@ -5977,7 +5977,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 if rowid_seqs.contains(&s.oid) {
                     continue;
                 }
-                let (last, called) = ctx.sess.db.seq_state(s)?;
+                let (last, called, _) = ctx.txn.borrow().seq_state(s)?;
                 out.push(vec![
                     nm(cat.schema_name(s.schema)),
                     nm(&s.name),

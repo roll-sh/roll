@@ -715,3 +715,35 @@ fn decoding_reports_only_the_committed_prepared_writes() {
         e.shutdown();
     });
 }
+
+/// A prepared transaction's new sequence file (ALTER SEQUENCE, with the values it drew) is
+/// current from COMMIT PREPARED on, in the same process and after a restart, and gone with
+/// ROLLBACK PREPARED.
+#[test]
+fn prepared_sequence_restarts_finish_with_their_transaction() {
+    on_thread(|| {
+        for restart in [false, true] {
+            for (finish, next) in [("COMMIT", "901"), ("ROLLBACK", "3")] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut e = engine(dir.path(), 5);
+                let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+                let out = run(&mut s, "CREATE SEQUENCE q; SELECT nextval('q'), nextval('q');
+                    BEGIN; ALTER SEQUENCE q RESTART 900; SELECT nextval('q'); PREPARE TRANSACTION 'x'");
+                assert!(!out.contains("ERROR"), "{out}");
+                if restart {
+                    drop(s);
+                    e.shutdown();
+                    e = engine(dir.path(), 5);
+                    s = e.connect(1, "postgres", "postgres", "t").unwrap();
+                }
+                assert_eq!(rows(&mut s, "SELECT last_value FROM q"), ["2"], "{finish} {restart}");
+                let out = run(&mut s, "SET lock_timeout = 50; SELECT nextval('q'); RESET lock_timeout");
+                assert!(out.contains("lock timeout"), "{finish} {restart}: {out}");
+                run(&mut s, &format!("{finish} PREPARED 'x'"));
+                assert_eq!(rows(&mut s, "SELECT nextval('q')"), [next], "{finish} {restart}");
+                drop(s);
+                e.shutdown();
+            }
+        }
+    });
+}

@@ -1967,7 +1967,7 @@ impl Ddl<'_, '_> {
             unlogged: (rv.relpersistence == "u").then_some(true),
         };
         self.apply_seq_options(&mut sq, &s.options, true)?;
-        self.ctx.sess.db.reset_seq(sq.oid, None)?;
+        self.ctx.sess.db.reset_seq(sq.oid)?;
         self.cat.put_sequence(sq);
         self.save()?;
         Ok("CREATE SEQUENCE".into())
@@ -2025,7 +2025,7 @@ impl Ddl<'_, '_> {
                 || cmd.subtype == pb::AlterTableType::AtSetUnLogged as i32
             {
                 // SequenceChangePersistence: a new file.
-                self.cat.new_filenode(nq.oid);
+                self.new_seq_file(&q, None, true)?;
                 nq.unlogged = Some(cmd.subtype == pb::AlterTableType::AtSetUnLogged as i32);
             }
         }
@@ -2071,7 +2071,7 @@ impl Ddl<'_, '_> {
         };
         self.require_owner(sq.owner, "sequence", &sq.name)?;
         // AlterSequence: SHARE ROW EXCLUSIVE (nextval's ROW EXCLUSIVE waits for it).
-        self.note_lock(sq.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
+        let sq = self.lock_sequence(sq.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
         // An identity column's sequence (owned internally) can't be given another owner.
         let identity_of = sq.owned_by.and_then(|(t, c)| {
             self.cat
@@ -2080,7 +2080,8 @@ impl Ddl<'_, '_> {
                 .filter(|t| t.columns.get(c).is_some_and(|c| c.identity.is_some() && c.seq == Some(sq.oid)))
                 .map(|t| t.name.clone())
         });
-        let mut sq = (*sq).clone();
+        let old = sq;
+        let mut sq = (*old).clone();
         let restart = self.apply_seq_options(&mut sq, &s.options, false)?;
         if let Some(table) = identity_of
             && def_elems(&s.options).any(|d| d.defname == "owned_by")
@@ -2094,17 +2095,37 @@ impl Ddl<'_, '_> {
         // The options but OWNED BY rewrite the sequence into a new file (init_params'
         // need_seq_rewrite).
         if def_elems(&s.options).any(|d| d.defname != "owned_by") {
-            self.cat.new_filenode(sq.oid);
+            self.new_seq_file(&old, restart, Self::keeps_log_cnt(&s.options))?;
         }
         // This session's cached values go (ResetSequenceCaches-like for the altering
         // session).
         self.ctx.sess.seq_cache.borrow_mut().remove(&sq.oid);
-        if let Some(r) = restart {
-            self.ctx.sess.db.reset_seq(sq.oid, Some(r))?;
-        }
         self.cat.put_sequence(sq);
         self.save()?;
         Ok("ALTER SEQUENCE".into())
+    }
+
+    /// Sequence `oid` locked, then read as others left it (the options and value an ALTER
+    /// this waited for committed).
+    pub(super) fn lock_sequence(&mut self, oid: u32, mode: i32) -> Result<Arc<Sequence>> {
+        let name = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
+        self.note_lock(oid, mode)?;
+        self.refresh_catalog()?;
+        self.cat.sequences.get(&oid).cloned().ok_or_else(|| crate::catalog::no_such_relation(None, &name))
+    }
+
+    /// Whether these options leave log_cnt (init_params' reset_state: all but START and
+    /// OWNED BY set it back).
+    pub(super) fn keeps_log_cnt(opts: &[pb::Node]) -> bool {
+        def_elems(opts).all(|d| matches!(d.defname.as_str(), "start" | "owned_by"))
+    }
+
+    /// Sequence `old` goes on in a new file, from `restart` if given: its options as they
+    /// were, its lock held.
+    pub(super) fn new_seq_file(&mut self, old: &Sequence, restart: Option<i64>, log_cnt: bool) -> Result<()> {
+        self.ctx.txn.borrow_mut().new_seq_file(old, restart, log_cnt)?;
+        self.cat.new_filenode(old.oid);
+        Ok(())
     }
 
     /// Apply sequence options; returns the RESTART value if any. `creating`: unspecified
@@ -2116,7 +2137,7 @@ impl Ddl<'_, '_> {
         creating: bool,
     ) -> Result<Option<i64>> {
         // A sequence with no stored state still has its original START value.
-        let current = if creating { None } else { Some(self.ctx.sess.db.seq_state(sq)?.0) };
+        let current = if creating { None } else { Some(self.ctx.txn.borrow().seq_state(sq)?.0) };
         let old_ty = sq.ty.clone();
         let (mut min, mut max, mut start, mut restart): (
             Option<Option<i64>>,

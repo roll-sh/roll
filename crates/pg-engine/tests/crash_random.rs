@@ -1860,6 +1860,10 @@ fn power_cut_keeps_drawn_sequence_values() {
         ("setval", "CREATE SEQUENCE s", &["SELECT setval('s', 500)", "SELECT nextval('s')"], &[], 501, ""),
         ("setval uncalled", "CREATE SEQUENCE s", &["SELECT setval('s', 500, false)", "SELECT nextval('s')"], &[], 500, ""),
         ("altered", "CREATE SEQUENCE s", &["SELECT nextval('s')", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')"], &[], 900, ""),
+        ("restart uncommitted", "CREATE SEQUENCE s", &["SELECT nextval('s')", "BEGIN", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')"], &["INSERT INTO t VALUES (7)"], -1, "7"),
+        ("restart committed", "CREATE SEQUENCE s; SELECT nextval('s')", &["BEGIN", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')", "COMMIT"], &[], 900, ""),
+        ("restart undrawn", "CREATE SEQUENCE s; SELECT nextval('s')", &["ALTER SEQUENCE s RESTART 900"], &[], 899, ""),
+        ("truncate uncommitted", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int); INSERT INTO t (w) VALUES (0), (0)", &["BEGIN", "TRUNCATE t RESTART IDENTITY", "INSERT INTO t (w) VALUES (0)"], &["SELECT 1"], 2, "1,2"),
         ("identity", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int)", &["BEGIN", "INSERT INTO t (w) VALUES (0)"], &["INSERT INTO t (w) VALUES (0)"], 2, "2"),
     ];
     if let Ok(dir) = std::env::var("POWER_SEQ_CHILD") {
@@ -1889,7 +1893,12 @@ fn power_cut_keeps_drawn_sequence_values() {
                 let eng = open(&data);
                 let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
                 assert_eq!(one(&mut s, "SELECT coalesce(string_agg(v::text, ',' ORDER BY v), '') FROM t"), rows, "{name}: rows");
-                assert_eq!(one(&mut s, &format!("SELECT nextval('s') > {drawn}")), "Bool(true)", "{name}: a value came again");
+                // (Negative: also that a restart to 900 went with its transaction.)
+                let next = match drawn {
+                    ..0 => format!("SELECT nextval('s') BETWEEN {} AND 899", 1 - drawn),
+                    _ => format!("SELECT nextval('s') > {drawn}"),
+                };
+                assert_eq!(one(&mut s, &next), "Bool(true)", "{name}: a value came again");
             });
         }
     });

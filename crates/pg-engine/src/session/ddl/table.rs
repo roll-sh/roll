@@ -6090,16 +6090,14 @@ impl Ddl<'_, '_> {
                 self.identity_to_partitions(&t);
                 let rest: Vec<pb::Node> = opts.into_iter().filter(|n| !matches!(inner(n), Some(NodeEnum::DefElem(d)) if d.defname == "generated")).collect();
                 if !rest.is_empty()
-                    && let Some(seq) = self.cat.sequences.get(&seq_oid).cloned()
+                    && self.cat.sequences.contains_key(&seq_oid)
                 {
+                    let seq = self.lock_sequence(seq_oid, lockmode::SHARE_ROW_EXCLUSIVE)?;
                     let mut sq = (*seq).clone();
                     let restart = self.apply_seq_options(&mut sq, &rest, false)?;
                     // AlterSequence rewrites it into a new file.
-                    self.cat.new_filenode(sq.oid);
-                    self.cat.put_sequence(sq.clone());
-                    if let Some(r) = restart {
-                        self.ctx.sess.db.reset_seq(sq.oid, Some(r))?;
-                    }
+                    self.new_seq_file(&seq, restart, Self::keeps_log_cnt(&rest))?;
+                    self.cat.put_sequence(sq);
                 }
             }
             A::AtSetExpression | A::AtDropExpression => {
@@ -6888,6 +6886,8 @@ impl Ddl<'_, '_> {
                 .and_then(|s| self.cat.sequences.get(&s).cloned())
                 && sq.ty != ty
             {
+                // (AlterSequence's AS.)
+                let sq = self.lock_sequence(sq.oid, lockmode::SHARE_ROW_EXCLUSIVE)?;
                 let mut q = (*sq).clone();
                 let (old_max, new_max) = (type_max(&q.ty), type_max(&ty));
                 if q.max == old_max {
@@ -6897,6 +6897,7 @@ impl Ddl<'_, '_> {
                     q.min = -new_max - 1;
                 }
                 q.ty = ty.clone();
+                self.new_seq_file(&sq, None, false)?;
                 self.cat.put_sequence(q);
             }
         }
@@ -8596,12 +8597,9 @@ impl Ddl<'_, '_> {
                 seqs.extend(owned);
             }
             for oid in seqs {
-                if let Some(sq) = self.cat.sequences.get(&oid).cloned() {
-                    // (The new file is transactional: a rollback brings the old one back.)
-                    let before = self.ctx.sess.db.seq_snapshot(&sq)?;
-                    self.ctx.txn.borrow_mut().seq_undo.push((sq.oid, before));
-                    self.ctx.sess.db.reset_seq(sq.oid, Some(sq.start))?;
-                    self.cat.new_filenode(sq.oid);
+                if self.cat.sequences.contains_key(&oid) {
+                    let sq = self.lock_sequence(oid, lockmode::ACCESS_EXCLUSIVE)?;
+                    self.new_seq_file(&sq, Some(sq.start), false)?;
                 }
             }
         }

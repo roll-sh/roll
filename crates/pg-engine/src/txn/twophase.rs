@@ -509,6 +509,11 @@ impl crate::txn::TxnState {
                 self.record(key, value, false);
             }
         }
+        // (Its sequences' new files, current once COMMIT PREPARED writes them.)
+        for (key, value) in self.seq_records() {
+            self.record(key, value, false);
+        }
+        self.seq_prepared = self.seq_files.get_mut().keys().copied().collect();
         // (What it left in versions' xmax, kept as its WAL records are at PREPARE.)
         self.flush_state();
         Ok(())
@@ -616,6 +621,7 @@ impl crate::txn::TxnState {
         // backend supplies its own settings.
         self.commit_delay = Default::default();
         self.prepared = true;
+        self.seq_files = Default::default();
         self.db.locks.transfer(self.id, self.id);
         self.fast_slot = std::sync::OnceLock::from(None);
         self.lock_peer = None;
@@ -661,6 +667,9 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
     for _ in 0..d.u64()? {
         let k = d.bytes()?.to_vec();
         let v = d.opt_bytes()?.map(Bytes::copy_from_slice);
+        if let Some(oid) = k.strip_prefix(super::SEQ_PREFIX) {
+            t.seq_prepared.extend(oid.try_into().map(u32::from_be_bytes));
+        }
         t.record(k, v, false);
     }
     let id = t.id;
