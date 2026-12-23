@@ -569,7 +569,15 @@ fn extract(a: &[Value], c: &FnCtx) -> Result<Value> {
 }
 
 fn date_part(a: &[Value], c: &FnCtx) -> Result<Value> {
-    part_value(text_arg(&a[0]), &a[1], c, false)
+    part_value(text_arg(&a[0]), &a[1], c, false).map_err(|e| {
+        // date_part(text, date) is a SQL wrapper. Planning evaluates constant
+        // calls in the wrapper and inlines its body for row-dependent calls.
+        if matches!(a[1], Value::Date(_)) && c.args.iter().all(|arg| arg.is_const()) {
+            e.context("SQL function \"date_part\" statement 1")
+        } else {
+            e
+        }
+    })
 }
 
 fn p_extract(x: &Value, y: &Value, _: &crate::types::DataType) -> Result<Value> {
@@ -1302,12 +1310,15 @@ fn time_to_timetz(t: i64, c: &FnCtx) -> (i64, i32) {
 /// timezone(zone, value): AT TIME ZONE.
 fn timezone_fn(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Value::Interval(iv) = &a[0] {
+        // Infinite timestamps bypass validation of the interval offset.
+        match &a[1] {
+            Value::Timestamptz(ts) if !ts_is_finite(*ts) => return Ok(Value::Timestamp(*ts)),
+            Value::Timestamp(ts) if !ts_is_finite(*ts) => return Ok(Value::Timestamptz(*ts)),
+            _ => {}
+        }
         let tz = interval_zone(iv, c)?;
         return Ok(match &a[1] {
             Value::Timestamptz(ts) => {
-                if !ts_is_finite(*ts) {
-                    return Ok(Value::Timestamp(*ts));
-                }
                 let r = ts + tz as i64 * USECS_PER_SEC;
                 if !dt::ts_is_valid(r) {
                     return Err(ts_overflow());
@@ -1315,9 +1326,6 @@ fn timezone_fn(a: &[Value], c: &FnCtx) -> Result<Value> {
                 Value::Timestamp(r)
             }
             Value::Timestamp(ts) => {
-                if !ts_is_finite(*ts) {
-                    return Ok(Value::Timestamptz(*ts));
-                }
                 let r = ts - tz as i64 * USECS_PER_SEC;
                 if !dt::ts_is_valid(r) {
                     return Err(ts_overflow());
@@ -1641,7 +1649,7 @@ pub fn register(r: &mut Registry) {
     r.func("localtimestamp", vec![Int4], ts(), localtimestamp)
         .stable();
     for t in [ts(), tstz(), Date, Time(-1), Timetz(-1), ivl()] {
-        let stable = matches!(t, Timestamptz(_) | Timetz(_));
+        let stable = matches!(t, Timestamptz(_));
         let f = r.func("extract", vec![Text, t.clone()], Numeric(-1), extract);
         if stable {
             f.stable();
@@ -1764,7 +1772,8 @@ pub fn register(r: &mut Registry) {
         .stable();
     r.func("to_char", vec![tstz(), Text], Text, to_char_ts)
         .stable();
-    r.func("to_char", vec![ivl(), Text], Text, to_char_interval);
+    r.func("to_char", vec![ivl(), Text], Text, to_char_interval)
+        .stable();
     for t in [Int4, Int8, Float4, Float8, Numeric(-1)] {
         r.func("to_char", vec![t, Text], Text, to_char_num).stable();
     }

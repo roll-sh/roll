@@ -525,13 +525,26 @@ fn delete_path_rec(j: &Jsonb, path: &[Option<String>], level: usize) -> Result<J
     })
 }
 
+/// JSONB updates check path dimensionality before inspecting the target.
+fn check_update_path(path: &Value) -> Result<()> {
+    if path.as_array().is_some_and(|a| a.ndims() > 1) {
+        bail!(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts");
+    }
+    Ok(())
+}
+
+fn empty_container(j: &Jsonb) -> bool {
+    matches!(j, Jsonb::Object(m) if m.is_empty()) || matches!(j, Jsonb::Array(xs) if xs.is_empty())
+}
+
 fn delete_path(a: &[Value], _: &FnCtx) -> Result<Value> {
+    check_update_path(&a[1])?;
     let j = jb(&a[0])?;
     if !matches!(&*j, Jsonb::Object(_) | Jsonb::Array(_)) {
         bail!(INVALID_PARAMETER_VALUE, "cannot delete path in scalar");
     }
     // An empty container comes back as it is.
-    if matches!(&*j, Jsonb::Object(m) if m.is_empty()) || matches!(&*j, Jsonb::Array(xs) if xs.is_empty()) {
+    if empty_container(&j) {
         return Ok(a[0].clone());
     }
     let path = path_of(&a[1]);
@@ -1080,7 +1093,7 @@ fn path_index(p: &str, level: usize) -> Result<i64> {
 
 fn null_path_element(level: usize) -> Error {
     err!(
-        INVALID_PARAMETER_VALUE,
+        NULL_VALUE_NOT_ALLOWED,
         "path element at position {} is null",
         level + 1
     )
@@ -1170,12 +1183,16 @@ fn set_path(
     }
 }
 fn jsonb_set(a: &[Value], _: &FnCtx) -> Result<Value> {
+    check_update_path(&a[1])?;
     let j = jb(&a[0])?;
     if !matches!(&*j, Jsonb::Object(_) | Jsonb::Array(_)) {
         bail!(INVALID_PARAMETER_VALUE, "cannot set path in scalar");
     }
-    let path = path_of(&a[1]);
     let create = a.get(3).and_then(|v| v.as_bool()).unwrap_or(true);
+    if !create && empty_container(&j) {
+        return Ok(a[0].clone());
+    }
+    let path = path_of(&a[1]);
     Ok(jv(set_path(&j, &path, 0, &*jb(&a[2])?, create, None)?))
 }
 fn jsonb_set_lax(a: &[Value], c: &FnCtx) -> Result<Value> {
@@ -1214,6 +1231,7 @@ fn jsonb_set_lax(a: &[Value], c: &FnCtx) -> Result<Value> {
     }
 }
 fn jsonb_insert(a: &[Value], _: &FnCtx) -> Result<Value> {
+    check_update_path(&a[1])?;
     let j = jb(&a[0])?;
     if !matches!(&*j, Jsonb::Object(_) | Jsonb::Array(_)) {
         bail!(INVALID_PARAMETER_VALUE, "cannot set path in scalar");

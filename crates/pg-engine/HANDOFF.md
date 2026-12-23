@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## JSON nulls and date/time evaluation (cand/a367-44, 2026-12-23)
+
+JSON_OBJECT now checks keys in PostgreSQL order under ABSENT ON NULL.
+For JSONB it drops JSON nulls before duplicate keys can replace earlier
+values. JSONB updates check path dimensions first and report 22004 for
+a NULL path element they reach. Infinite timestamps bypass interval zone
+validation. Constant date_part(text, date) errors carry the SQL context.
+
+timetz extraction is immutable and to_char(interval, text) is stable.
+This fixes all 38 error timing differences and three index decisions.
+Against PostgreSQL 18.6, verify matched 2411/2411 wire cases (2358 before).
+Focused matches rose from 1113 to 1392/1392 for JSON, 812 to 956/956 for
+date/time and 29 to 46/46 for contexts, indexes and binds. No speed claim.
+
 ## Stacking array inputs (cand/a367-43, 2026-12-23)
 
 array_agg and ARRAY(SELECT ...) now check each subarray's lengths and
