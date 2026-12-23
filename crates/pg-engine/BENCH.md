@@ -13893,6 +13893,21 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H counts over unique index-only hash probes (agent 365, 2026-12-23)
+
+| Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | q13 | 241.10 → 241.01 | -0.03% | 199.87 → 204.27 | +2.20% | 25.80 → 26.30 | +1.94% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | q16 | 275.01 → 134.56 | -51.07% | 145.00 → 100.03 | -31.01% | 39.00 → 22.10 | -43.33% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | excluding q16 | 4726.11 → 4726.52 | +0.01% | 3645.20 → 3643.73 | -0.04% | 672.10 → 681.50 | +1.40% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | all | 5001.12 → 4861.08 | -2.80% | 3790.21 → 3743.76 | -1.23% | 711.10 → 703.60 | -1.05% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | q13 | 214.48 → 214.52 | +0.02% | 181.18 → 181.11 | -0.04% | 22.75 → 22.60 | -0.66% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | q16 | 246.02 → 120.60 | -50.98% | 123.45 → 82.81 | -32.92% | 31.80 → 17.80 | -44.03% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | excluding q16 | 4231.63 → 4231.00 | -0.01% | 3233.75 → 3212.76 | -0.65% | 531.65 → 531.55 | -0.02% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | all | 4477.65 → 4351.60 | -2.82% | 3357.20 → 3295.57 | -1.84% | 563.45 → 549.35 | -2.50% |
+| Merged PGO, b152f6f257 → a28e1f42be, 5 runs | 1 | q13 | 3147.95 → 3147.73 | -0.01% | 5379.62 → 5487.47 | +2.00% | 571.30 → 582.75 | +2.00% |
+| Merged PGO, b152f6f257 → a28e1f42be, 5 runs | 1 | q16 | 1686.41 → 1686.55 | +0.01% | 1145.76 → 1156.60 | +0.95% | 137.80 → 142.85 | +3.66% |
+
 ## TPC-H integer groups on exact bitmaps (agent 365, 2026-12-23)
 
 | Plain dist 95bf56e017 → 8d1a975f79, 200k rows, 100 groups | Base ms | New ms | Δ |

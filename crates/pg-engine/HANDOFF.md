@@ -41901,6 +41901,20 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Counts over unique index-only probes (agent 365, cand/a365-14, 2026-12-23)
+
+At SF 0.05, 15.7 ms of q16's 17 ms excess over PostgreSQL 18.6 was execution and delivery.
+A count on columns that consumes every row above an inner hash join can use IosAhead on a modelled
+index-only scan. Test each key before decoding the rest. Count even the misses with IosVis.
+Require nondeferrable unique entries on non-null columns, visible pages and a clean
+snapshot. Keep fallible filters serial, including LIKE patterns with a trailing escape.
+Merged PGO q16 31.8 → 17.8 ms, 246 → 121 M instructions. All 22 queries 563.45 → 549.35 ms.
+SF1 partsupp already exceeds the heap model limit. q16 instructions stayed level.
+All ordered results matched PG. Costed plans and 11,416 statements including 730 stats
+queries matched base. Both arms still differed from PG on 510 statements and q10's plan.
+Watch q13 at SF1 and q14 and q17 at SF 0.05. Their initial increases fell within 0.7%
+on median wall time or reversed when switching servers after each execution or batch.
+
 ## Integer hash groups on exact bitmaps (agent 365, cand/a365-13b, 2026-12-23)
 
 A HashAggregate on one integer column can group exact bitmap chunks in heap order for
