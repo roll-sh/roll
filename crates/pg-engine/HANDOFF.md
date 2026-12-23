@@ -42012,6 +42012,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Packed models at clean close (agent 365, cand/a365-17, 2026-12-23)
+
+Write v3 on clean close. Keep v2 reads. Check CRC before using even planner sizes and validate
+the heap shape before publication. Unknown or invalid records cause a rebuild from stored rows.
+Fixed-width keys without TOAST use a sorted directory. Restore plain B-tree leaves in one copy.
+The first writer sorted twice and added 77 ms at close. Mark live slots in a bitmap and radix
+sort by key instead. Both writers produced identical bytes on the eight TPC-H tables.
+At SF 0.05, plain dist first q21, q09 and q14 saved 454, 444 and 435 M instructions and
+56, 59 and 56 ms respectively. Kept bytes rose 8.82% and database bytes rose 1.05%.
+Close after renames cost 40 ms more. Closing after read-only resume saved 81 ms.
+6589887e09 reopened v3, matched results and rewrote all eight models as v2.
+Fully lazy restore could leave 0.90/0.93/0.33 G extra instructions over warm, optimistically.
+Execution may still need displaced row order, index ties or HOT roots. Separate planner headers
+from full layout first. Dropped LZ4 for its disk cost. Warm q09 is a separate target.
+
 ## First execution after a clean restart (agent 365, cand/a365-16, 2026-12-23)
 
 At SF 0.05, q21, q09 and q14 took 2.16, 2.22 and 1.65 billion extra instructions on first use.

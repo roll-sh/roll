@@ -14081,6 +14081,35 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Packed models on a clean restart, TPC-H SF 0.05 (agent 365, 2026-12-23)
+
+| Comparison | Conditions |
+|---|---|
+| Plain dist 3315a6f946 → 6d517da13a before rebase, format 4 | Lane C at 2.993 GHz, 2 GiB cache, two workers per Gather, eight maximum |
+| Base, packed, packed, base | Private copies of the same load, warm OS cache, fresh process per query |
+| Mean first call, then mean of five-call medians on fresh connections | Server counters per query include connect, SET and background threads. Wire ms exclude connect and SET. |
+| Counts, result hashes and plan shapes match PostgreSQL 18.6 | Costed plans equal between roll builds |
+| Mean first-use server peak RSS, MiB | q21 204.8 → 170.4, q09 202.6 → 162.1, q14 160.8 → 137.7 |
+
+| Query | Window | M user instructions | Δ | M cycles | Δ | Wire ms | Δ | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| q21 | First | 2051.31 → 1597.53 | -22.12% | 1322.89 → 1093.97 | -17.30% | 227.20 → 171.70 | -24.43% | 0.08/0.03 |
+| q21 | Warm | 291.77 → 291.51 | -0.09% | 217.09 → 214.53 | -1.18% | 28.75 → 28.25 | -1.74% | 0.08/0.03 |
+| q09 | First | 2306.25 → 1862.35 | -19.25% | 1380.46 → 1112.88 | -19.38% | 396.00 → 337.35 | -14.81% | 0.12/0.09 |
+| q09 | Warm | 497.89 → 489.89 | -1.61% | 337.56 → 314.49 | -6.83% | 111.50 → 104.35 | -6.41% | 0.12/0.09 |
+| q14 | First | 1374.67 → 940.09 | -31.61% | 749.92 → 526.11 | -29.84% | 196.95 → 140.90 | -28.46% | 0.02/0.15 |
+| q14 | Warm | 118.64 → 116.77 | -1.58% | 68.54 → 67.24 | -1.90% | 21.90 → 21.45 | -2.05% | 0.02/0.15 |
+
+| Clean close comparison | Conditions |
+|---|---|
+| Plain dist 3315a6f946 → 28f4fe2d6f before rebase | First close after renaming all eight tables to force writes, then a separate read-only restart and close. |
+| Sum of eight kept records before SST compression | Database directory bytes from `du -sb`. Both v3 writers produced identical records. |
+
+| Clean close | SIGTERM to exit, ms | Δ | Kept bytes | Δ | Database bytes | Δ | Foreign cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changed tables | 258.79 → 298.43 | +15.32% | 4,933,642 → 5,368,573 | +8.82% | 40,585,233 → 41,012,194 | +1.05% | 0.01/0.00 |
+| Read-only resume | 250.25 → 169.33 | -32.34% | 4,933,642 → 5,368,573 | +8.82% | 40,585,575 → 41,012,536 | +1.05% | 0.22/0.18 |
+
 ## TPC-H SF 0.05 on a clean restart (agent 365, 2026-12-23)
 
 | Diagnostic profiles | Settings |
