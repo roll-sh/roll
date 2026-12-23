@@ -438,33 +438,37 @@ impl Leaf {
     /// mark cleared: PageIndexTupleOverwrite), other items stay as they are. Packed in place,
     /// no item unpacked. Returns (TIDs removed, TIDs left, the items' bytes now).
     pub fn retain_tids(&mut self, keep: impl Fn(Tid) -> bool) -> (usize, usize, usize) {
-        let (mut removed, mut left, mut used, mut live) = (0, 0, 0, 0);
-        let mut buf = Vec::with_capacity(self.buf.len() - self.garbage);
-        let mut at = Vec::with_capacity(self.at.len());
+        let (mut removed, mut left, mut used) = (0, 0, 0);
+        let mut out = Leaf::with_capacity(self.packed_len(), self.len());
         let mut tids = Vec::new();
-        for i in 0..self.len() {
-            let it = self.get(i);
-            tids.clear();
-            tids.extend(it.tids.iter().filter(|&t| keep(t)));
-            removed += it.tids.len() - tids.len();
-            if tids.is_empty() {
+        for it in self.iter() {
+            if it.tids.len() == 1 {
+                if keep(it.tids.first()) {
+                    left += 1;
+                    used += it.key.size();
+                    out.push_packed(it.dead, it.tids.bytes(), it.key.as_bytes());
+                } else {
+                    removed += 1;
+                }
                 continue;
             }
-            left += tids.len();
-            let dead = it.dead && tids.len() == it.tids.len();
-            live += !dead as u32;
-            used += if tids.len() > 1 { maxalign(it.key.size() + 6 * tids.len()) } else { it.key.size() };
-            at.push(buf.len() as u32);
-            buf.push(dead as u8);
-            buf.extend_from_slice(&(tids.len() as u16).to_le_bytes());
-            for &(b, o) in &tids {
-                buf.extend_from_slice(&b.to_le_bytes());
-                buf.extend_from_slice(&o.to_le_bytes());
+            // Keep the surviving six-byte TIDs in their packed form.
+            tids.clear();
+            for bytes in it.tids.bytes().as_chunks::<6>().0 {
+                if keep(Tids(bytes).first()) {
+                    tids.extend_from_slice(bytes);
+                }
             }
-            buf.extend_from_slice(it.key.as_bytes());
+            let n = tids.len() / 6;
+            removed += it.tids.len() - n;
+            if n != 0 {
+                left += n;
+                used += if n > 1 { maxalign(it.key.size() + 6 * n) } else { it.key.size() };
+                out.push_packed(it.dead && n == it.tids.len(), &tids, it.key.as_bytes());
+            }
         }
-        *self = Leaf { buf, at, live, ..Leaf::default() };
-        self.plain();
+        out.plain();
+        *self = out;
         (removed, left, used)
     }
 
@@ -497,6 +501,25 @@ mod tests {
 
     fn show(key: &[u8], tids: Vec<Tid>, dead: bool) -> String {
         format!("{key:?} {tids:?} {dead}")
+    }
+
+    #[test]
+    fn vacuum_keeps_dead_marks_only_on_unchanged_items() {
+        let mut leaf = Leaf::default();
+        for (i, n) in [1, 3, 2, 1, 3].into_iter().enumerate() {
+            let key = Key::new(&[vec![i as u8]], &[16]);
+            let tids: Vec<_> = (1..=n).map(|off| (i as u32, off)).collect();
+            leaf.push_parts(true, &tids, key.as_bytes());
+        }
+        let result = leaf.retain_tids(|(b, off)| b != 3 && (b == 4 || off != 2));
+        assert_eq!(result, (3, 7, 16 + 32 + 16 + 40));
+        let items: Vec<_> = leaf.iter().map(|it| (it.dead, it.tids.to_vec())).collect();
+        assert_eq!(items, [
+            (true, vec![(0, 1)]),
+            (false, vec![(1, 1), (1, 3)]),
+            (false, vec![(2, 1)]),
+            (true, vec![(4, 1), (4, 2), (4, 3)]),
+        ]);
     }
 
     /// Compare each out-of-order insertion to a full search. Exercise ties in
