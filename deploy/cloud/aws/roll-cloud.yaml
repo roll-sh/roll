@@ -2116,6 +2116,7 @@ Resources:
 
   # Every target group: instance targets (the ASG registers each instance in all nine), the
   # health check GET :7070/healthz (5 s, 2 strikes), PROXY protocol v2 for client addresses
+  # (in front of the health checks too: the node's internal port skips it)
   # (client IP preservation off, so a node can reach the NLB itself and the nodes' security
   # group sees the NLB), a 10 s deregistration delay, and connections kept open while a node
   # drains (it closes them itself, gradually) instead of reset by the NLB.

@@ -2038,11 +2038,7 @@ async fn serve_api(
     make: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, std::net::SocketAddr>,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    // No Nagle: a WebSocket's small frames (a gateway's `open`, roll code's events) would otherwise
-    // wait for the peer's delayed ACK.
-    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
+    let listener = axum::serve::ListenerExt::tap_io(listen::Api(listener), |_| {});
     // Client addresses reach handlers (roll code counts anonymous event streams per address).
     axum::serve(listener, make).with_graceful_shutdown(stop).await
 }
