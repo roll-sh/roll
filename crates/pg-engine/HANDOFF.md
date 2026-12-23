@@ -47715,6 +47715,18 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Plain VACUUM xmin scan** (a364-43, 2026-12-23).
+Read up to 256 values at once through TxnScan and split each header once.
+Skip TOAST layout only when the stored tuple fits, counting dropped and
+virtual columns as NULL. Decode larger or unsized rows as before.
+PG 18.6 held the TOAST horizon at the lone wide row after 3000 small
+ones. Limiting the search to one batch failed the big_tables test.
+Plain dist 100k Bulk, VACUUM 74 → 54.5 ms, whole run −2.55% instructions,
+−1.04% CPU, wall flat, sampled peak +0.25 MiB. Kept both changes.
+Next try prepared INSERT restart and modeled B-tree leaf costs. At c8
+executor INSERT took 14.94 vs PG 4.34 µs/commit. PG lacked callers for
+11.28 µs of lock samples, making the larger commit gap uncertain.
+
 **Memtable insertion hints** (a364-42, 2026-12-23).
 One skip list keeps 16 recent predecessor references. Only short inserts
 start from a verified predecessor. Tall towers, stale positions and retries

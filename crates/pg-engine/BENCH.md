@@ -36664,6 +36664,57 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Batched xmin scan in plain VACUUM (a364-43, 2026-12-23)
+
+Lane B, fresh plain dist servers, 100k Bulk after idle, one pass
+per server. Both server and client ran at 2.993 GHz. Cache 2 GiB,
+fsync and synchronous commit on, format 5 off. Mean / peak foreign
+load 0.45 / 0.60 cores. VACUUM time is the client step after DELETE.
+All other columns cover the ten steps plus the final checkpoint.
+Peak covers anonymous and shared memory sampled every 50 ms.
+
+| Build in run order | VACUUM ms | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 518bff03e5 | 74 | 6.323 | 3.067 | 1026.2 | 1075.4 | 82.4 | 32.23 |
+| 6642774b70 | 51 | 6.186 | 3.034 | 1015.5 | 1077.3 | 82.8 | 32.21 |
+| 6642774b70 | 58 | 6.139 | 3.019 | 1010.5 | 1071.7 | 87.4 | 32.21 |
+| 518bff03e5 | 74 | 6.325 | 3.051 | 1021.0 | 1076.3 | 87.3 | 32.21 |
+| Mean change | −26.35% | −2.55% | −1.05% | −1.04% | −0.12% | +0.29% | −0.02% |
+
+Whole-run wall time split by order. The VACUUM step and whole-run
+instructions and cycles improved in both orders.
+
+### INSERT after the memtable hints
+
+Lane B, PG 18.6 then plain dist 518bff03e5. Same clock and durability.
+After loading 100k accounts and inserting 40k rows at c1, profile
+120k prepared commits at c8 and the final checkpoint. Signatures agreed.
+Mean / peak foreign cores were 0.26 / 0.73. First matching category per
+cycle sample (period 4,000,003, DWARF 24 KiB), scaled by server CPU.
+Profiler overhead is included. Use this run only to locate costs.
+
+| Server CPU µs/commit | PG 18.6 | roll |
+|---|---:|---:|
+| Parse and bind | 6.05 | 4.39 |
+| Executor INSERT | 4.34 | 14.94 |
+| Index maintenance and unique checks | 8.16 | 11.79 |
+| WAL record build | 2.17 | 0.35 |
+| Memtable insert | — | 5.54 |
+| Commit including WAL writes and sync | 13.50 | 26.25 |
+| Locks without caller | 11.28 | 0.01 |
+| Socket input | 6.23 | 6.24 |
+| Socket output | 13.83 | 14.04 |
+| Background flush | — | 3.21 |
+| Other storage | 0.06 | 0.11 |
+| Other and unresolved | 24.85 | 12.30 |
+| Total | 90.46 | 99.16 |
+| Cycle samples | 7685 | 8321 |
+
+The commit gap is hard to interpret because PG has 11.28 µs of locks
+without a caller. The clearest excess is executor INSERT (+10.60 µs).
+Heap bookkeeping takes 3.98 µs there, identity 1.93 and restart 1.16.
+The B-tree model takes 5.24 µs in the index category. These include
+wait handling. They do not measure critical section lengths.
 ## Memtable insertion hints (a364-42, 2026-12-23)
 
 Lane B, plain dist e7fdf8841b → 1a33b029db → 1a33b029db → e7fdf8841b.
