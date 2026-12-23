@@ -42041,6 +42041,16 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## A serial hash build reads its table in batches (agent 365, cand/a365-20, 2026-12-23)
+
+A serial Hash asked its scan for a row at a time where a Sort or an aggregate asks for the whole
+table (`Computed::whole`). It now does too, for an unfiltered table and keys that are plain columns:
+a key that can fail would leave rows read and counted past the failing one. Rows still go in one at
+a time, each counted as it goes, since a spill can fail. A filtered scan already starts its batches.
+A table whose displaced rows the heap model can't name (rows deleted) stays on the row path.
+Plain dist, SF 0.05: q14 -15.1% instructions and -12.5% time, q10 -2.2%, q18 -1.5%, all 22 -0.83%.
+12,580 statements at 0 and 2 workers: none changed from base (636 differ from 18.6 on both).
+
 ## Reuse the outer row at the final join match (agent 365, cand/a365-18, 2026-12-23)
 
 Reserve the final lookup's columns in a chain that feeds a row batch. Aggregates still borrow pairs.
@@ -42050,8 +42060,8 @@ At SF 0.05 on merged PGO, q09 fell from 97.60 to 90.25 ms and all 22 from 534.95
 Measured alone, q09 took 83.70 ms vs PostgreSQL 18.6's 88.70 ms. Plain dist still trailed by 8.75 ms.
 All ordered rows match PG. Plans with and without costs and 506 counter tuples match base.
 The existing q10 plan shape difference, cost differences and 40 counter differences from PG remain.
-Alternating single executions cleared q15. Watch q16 (+1.96% wall) and q04 (+1.22% user cycles).
-Neither uses row reuse. Cycle samples in the changed functions did not increase. Cause unresolved.
+The q16 (+1.96% wall) and q04 (+1.22% user cycles) rises first seen on merged PGO were noise: a
+rebuilt pair read -0.68% and -0.36% cycles (BENCH, "Warm join chains").
 Deferred cache bypass and repeat point reads to keep scan and visibility decisions unchanged.
 
 ## Packed models at clean close (agent 365, cand/a365-17, 2026-12-23)
