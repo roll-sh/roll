@@ -2687,6 +2687,31 @@ fn modelled_correlated_aggregate_looked_up() {
     });
 }
 
+/// The planner estimates a sub-select's plan once a statement (`explain::estimate_subquery`):
+/// each of a statement's sub-selects its own, whichever is met first.
+#[test]
+fn sub_selects_keep_their_own_estimates() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE o (k int, v int); INSERT INTO o SELECT i, i FROM generate_series(1, 100) i; \
+             CREATE TABLE few (k int, v int); INSERT INTO few SELECT i, i FROM generate_series(1, 200) i; \
+             CREATE TABLE many (k int, v int); INSERT INTO many SELECT i, i FROM generate_series(1, 9000) i; ANALYZE",
+        ).unwrap();
+        let mut cost = |filter: &str| -> f64 {
+            let top = out(&mut s, &format!("EXPLAIN SELECT * FROM o WHERE {filter}")).remove(0);
+            top.split("..").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+        };
+        let (few, many) = ("v > (SELECT sum(v) FROM few WHERE few.k = o.k)", "v < (SELECT sum(v) FROM many WHERE many.k = o.k)");
+        let (a, b) = (cost(few), cost(many));
+        assert!(b > 10.0 * a, "{a} {b}");
+        let (ab, ba) = (cost(&format!("{few} AND {many}")), cost(&format!("{many} AND {few}")));
+        assert!((ab - ba).abs() < 0.1 && ab > b + 0.9 * (a - 3.0), "{a} {b} {ab} {ba}");
+    });
+}
+
 /// The bitmap visits rows in heap order even when inserts fill earlier
 /// pages. Compare the hash groups in output order with a serial run.
 #[test]
