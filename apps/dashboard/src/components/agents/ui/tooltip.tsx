@@ -18,7 +18,7 @@ export function Tip({ label, children, side = "top" }: { label: string; children
         <TooltipPrimitive.Positioner className="z-[140]" side={side} sideOffset={6}>
           <TooltipPrimitive.Popup
             className={cn(
-              "pointer-events-none rounded-md border border-outline bg-popover px-2 py-1 text-[11.5px] leading-tight text-fg shadow-pop inset-shadow-highlight",
+              "pointer-events-none rounded-md border border-pop bg-popover px-2 py-1 text-[11.5px] leading-tight text-fg shadow-pop inset-shadow-highlight",
               "origin-(--transform-origin) transition-[opacity,scale] duration-150 ease-out data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 motion-reduce:transition-none",
             )}
           >

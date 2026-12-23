@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// How a connection arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +136,9 @@ where
             _ = &mut refusing => true,
             _ = drain.accepting() => false,
         };
+    // Connections that came since the drain started, and when the last did: whether the delay
+    // (`ROLL_EDGE_DRAIN_DELAY`) outlasts the load balancer.
+    let (mut late, mut last) = (0u64, None);
     if !refused {
         loop {
             let accepted = tokio::select! {
@@ -152,6 +155,10 @@ where
                     continue;
                 }
             };
+            if drain.is_draining() {
+                late += 1;
+                last = Some(std::time::Instant::now());
+            }
             let _ = sock.set_nodelay(true);
             let handler = handler.clone();
             tokio::spawn(async move {
@@ -167,7 +174,10 @@ where
     let addr = listener.local_addr().ok();
     drop(listener);
     drop(listening);
-    debug!(?addr, "edge: listener closed (draining)");
+    match last {
+        Some(at) => info!(?addr, late, quiet_ms = at.elapsed().as_millis() as u64, "edge: listener closed; connections came while draining"),
+        None => debug!(?addr, "edge: listener closed (draining)"),
+    }
     // Ending would read as the listener failing: whoever runs it stops on its own schedule.
     std::future::pending().await
 }

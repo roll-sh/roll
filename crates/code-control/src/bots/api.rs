@@ -874,7 +874,7 @@ const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "e
 const TEAMMATES: &[&str] = &["owner_plan", "ask_owner", "asker_plan"];
 
 /// The words after `…/bots/` that are routes of their own, so never a handle.
-const ROUTE_WORDS: &[&str] = &["settings", "me", "seats", "audit", "options", "test", "estop", "requests", "pool", "inbox", "digest"];
+const ROUTE_WORDS: &[&str] = &["settings", "me", "seats", "audit", "options", "test", "estop", "requests", "pool", "inbox", "digest", "usage"];
 
 fn no_bot_handle(msg: String) -> Error {
     Error::Coded(400, "bad_handle", msg)

@@ -6,8 +6,8 @@
  * agents streams (`bots-live.ts`: the one connection per owner), whole records, newest wins; it's
  * read again while a stream is down and when it reconnects.
  *
- * `teamRow` says what a bot's row shows, pure: where it sorts (asking you, working, on hold, idle,
- * off), its face's state and activity, and one line of what it's doing right now.
+ * `teamRow` says what a bot's row is about, pure: whether it's asking you, working, on hold, idle or
+ * off, its face's state and activity, and one line of what it's doing right now.
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -327,7 +327,6 @@ export function resetTeam(next: Partial<TeamState> = {}) {
 // ── a bot's row ──
 
 export type RowKind = "asks" | "working" | "held" | "idle" | "off";
-const RANK: Record<RowKind, number> = { asks: 0, working: 1, held: 2, idle: 3, off: 4 };
 
 export interface TeamRow {
   bot: BotRow;
@@ -430,15 +429,9 @@ export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: rea
 /** Which of a bot's sessions its row is about: one waiting on someone, then one working, then the rest. */
 const weight = (s: SessionView) => (s.display === "needs_you" ? 0 : s.display === "working" || s.display === "thinking" ? 1 : 2);
 
-/**
- * The rows in the section's order: asking you, working, on hold, idle, off; within each, the one
- * the viewer talked with last first (a messenger's roster), then by name.
- */
+/** Every bot's row, in the order the team came in (`rosterOrder` puts them in the sidebar's). */
 export function teamRows(s: Pick<TeamState, "bots" | "sessions">, asks: readonly InboxItem[], now: number, stopped: (owner: string) => boolean = () => false, me: string | null = null): TeamRow[] {
-  const talked = (r: TeamRow) => r.chat?.last?.at ?? 0;
-  return s.bots
-    .map((b) => teamRow(b, s.sessions[b.id] ?? [], asks, now, stopped(b.owner), me))
-    .sort((a, b) => RANK[a.kind] - RANK[b.kind] || talked(b) - talked(a) || a.bot.display_name.localeCompare(b.bot.display_name) || a.bot.handle.localeCompare(b.bot.handle));
+  return s.bots.map((b) => teamRow(b, s.sessions[b.id] ?? [], asks, now, stopped(b.owner), me));
 }
 
 /** What a roster row's second line says, and how. */

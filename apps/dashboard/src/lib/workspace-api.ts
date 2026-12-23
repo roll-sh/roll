@@ -41,6 +41,8 @@ export interface WorkspaceProject {
   id: string;
   /** Its namespace: the person who made it (`usr_…`), an org (`org_…`), or empty for the operator's. */
   owner?: string;
+  /** The org it's in, by name: absent for a person's or the operator's. */
+  org?: { id: string; name: string; display_name: string };
   name: string;
   description: string;
   icon: WorkspaceIcon | null;

@@ -45,15 +45,11 @@ fn kind_of(kind: &str) -> Result<&'static str> {
     }
 }
 
-fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
-    Ok(ShortcutOrg { id: r.get(0)?, name: r.get(1)?, display_name: r.get(2)? })
-}
-
 /// Where `kind`/`ref` lives for `user` now: the project and its org, when it's in an org's
 /// namespace and they reach that project; an org itself, while they're in it.
 fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(Option<String>, ShortcutOrg)>> {
     if kind == "org" {
-        let org = c.query_row("SELECT o.id, o.name, o.display_name FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE o.id = ? AND m.user_id = ?", [r#ref, user], org_row).optional()?;
+        let org = c.query_row("SELECT o.id, o.name, o.display_name FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE o.id = ? AND m.user_id = ?", [r#ref, user], crate::org_row).optional()?;
         return Ok(org.map(|o| (None, o)));
     }
     let projects: Vec<(String, String)> = if kind == "project" {
@@ -69,8 +65,7 @@ fn locate(c: &Conn<'_>, user: &str, kind: &str, r#ref: &str) -> Result<Option<(O
         if !reaches {
             continue;
         }
-        let org = c.query_row("SELECT id, name, display_name FROM orgs WHERE id = ?", [owner.as_str()], org_row).optional()?;
-        if let Some(org) = org {
+        if let Some(org) = crate::org_named(c, &owner)? {
             return Ok(Some((Some(project), org)));
         }
     }

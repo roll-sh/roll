@@ -467,6 +467,7 @@ async fn bot_routes_follow_the_auth_matrix() {
         format!("{bots}/bot/memory"),
         format!("{bots}/settings"),
         format!("{bots}/options"),
+        format!("{bots}/usage"),
         format!("{bots}/me"),
         format!("{bots}/bot/usage"),
         format!("{bots}/bot/schedules"),

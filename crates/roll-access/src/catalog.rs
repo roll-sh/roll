@@ -1984,11 +1984,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
-    // An org's billing (docs/billing.md): its members read where it stands this month; its owners
-    // and admins read statements (every resource's line) and set the spend cap. Checkout and the
+    // An org's billing (docs/billing.md): its members read where it stands this month and
+    // what it used a day (totals alone); its owners and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
     // never a token's.
     row("GET", "/v1/orgs/{org}/billing", "workspace", R, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/billing/days", "workspace", R, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/billing/statements/{period}", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/billing/cap", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/dashboard/orgs/{org}/billing"),
@@ -3523,6 +3524,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")).session_only("setting your own plan for bots", "/dashboard/bots/settings?owner={owner}&tab=you"),
     row("GET", "/v1/code/agents/{owner}/bots/seats", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/usage", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/options", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")).session_only("answering a bot's request", "/dashboard/bots/inbox"),
     // Stopping (§5.9): any member pulls an emergency stop (write; the route lets only an admin

@@ -1680,6 +1680,29 @@ async fn shortcuts_reach_only_whats_in_your_orgs_and_go_when_you_leave() {
     assert_eq!(list, json!([]));
 }
 
+/// Someone invited to one of an org's projects, not to the org, is told whose it is; a person's own
+/// project names no org.
+#[tokio::test]
+async fn a_guest_in_an_orgs_project_sees_which_org_its_in() {
+    let api = Api::new();
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme", "display_name": "Acme" }))).await;
+    let (_, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    let (_, inv) = api.call_as(ann, Method::POST, &format!("/v1/workspace/projects/{web}/invites"), Some(json!({ "email": "bob@example.com", "role": "developer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap();
+    api.call_as(bob, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+    api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "notes" }))).await;
+
+    let (_, mine) = api.call_as(bob, Method::GET, "/v1/orgs", None).await;
+    assert_eq!(mine, json!([]), "bob isn't in the org");
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/projects", None).await;
+    let of = |name: &str| list.as_array().unwrap().iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("{list}"))["org"].clone();
+    assert_eq!((of("web")["name"].as_str(), of("web")["display_name"].as_str(), of("notes")), (Some("acme"), Some("Acme"), Value::Null));
+    let (_, one) = api.call_as(bob, Method::GET, &format!("/v1/workspace/projects/{web}"), None).await;
+    assert_eq!(one["org"], of("web"));
+}
+
 /// Two nodes changing roles in one project while a follower on each reads after its cursor: rows
 /// commit in `seq` order, so no follower ever passes one that commits later.
 #[test]

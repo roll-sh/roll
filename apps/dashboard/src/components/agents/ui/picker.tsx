@@ -413,7 +413,7 @@ export function Picker(props: PickerProps) {
             className={cn("rounded-lg text-fg outline-none", popupMotion)}
           >
             {/* Solid, not glass: a list of names must read over a busy form (glass lets the fields behind show through where a browser doesn't blur). */}
-            <div className={cn("flex max-h-[min(24rem,var(--available-height))] w-[max(18rem,var(--anchor-width))] max-w-[min(26rem,var(--available-width))] flex-col rounded-lg border border-outline bg-popover shadow-pop inset-shadow-highlight")}>
+            <div className={cn("flex max-h-[min(24rem,var(--available-height))] w-[max(18rem,var(--anchor-width))] max-w-[min(26rem,var(--available-width))] flex-col rounded-lg border border-pop bg-popover shadow-pop inset-shadow-highlight")}>
             <Combobox<string>
               inline
               open

@@ -14,7 +14,7 @@ export function mergeClass<S>(base: string, extra: string | ((state: S) => strin
  * tokens (docs/code/agents-design.md): the popover layer a little see-through over a blur, the
  * outline hairline, the top highlight and the pop shadow.
  */
-export const glass = "border border-outline glass shadow-pop inset-shadow-highlight";
+export const glass = "border border-pop glass shadow-pop inset-shadow-highlight";
 
 /** How popups grow out of their trigger and go (T3: scale 0.98 and a fade, about 150 ms). */
 export const popupMotion =

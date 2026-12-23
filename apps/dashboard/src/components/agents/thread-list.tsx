@@ -802,7 +802,7 @@ function RowBody({ row, y, template, cols, c, any, order, cursor, open, onCursor
         </span>
       )}
       {/* Its menu (T3's thread menu): over the row's right end while the pointer is on it. */}
-      <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg border border-line-2 bg-popover p-0.5 text-muted opacity-0 shadow-pop inset-shadow-highlight transition-opacity duration-150 group-hover/row:pointer-events-auto group-hover/row:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100">
+      <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg border border-pop bg-popover p-0.5 text-muted opacity-0 shadow-pop inset-shadow-highlight transition-opacity duration-150 group-hover/row:pointer-events-auto group-hover/row:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100">
         <ThreadMenuButton thread={row.id} />
       </span>
     </div>

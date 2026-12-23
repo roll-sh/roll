@@ -214,8 +214,10 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   `singleton(name)`; rolld passes `LocalSingleton` until the merge.
 - **Healthy** (`/healthz` 200) once a certificate is loaded and until SIGTERM. Then, in this
   order (`roll_edge::drain`), so a client moves once: `/healthz` fails at once; the public
-  listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (15 s) while the NLB takes the
-  node out; they stop accepting (a late connection is refused and goes to another node) and
+  listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
+  node out, with the dashboard's server beside them until then, and each HTTP answer closes its
+  connection (Cloudflare keeps busy ones for good; the NLB moves only new ones); they stop accepting (a late
+  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB) and
   keep-alive HTTP connections close after their request in flight; the products drain, each
   closing its own tenants' connections gradually as it hands them off (Redis over 2 s, CQL over
   a second, queues over the 5–10 s after their queues moved, since their connections don't need to
@@ -630,6 +632,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_SWAP_SOURCE` (both containers) | `s3://roll-cloud-data-<account>` | runs the container under `rolld supervise`, which swaps builds without replacing the task (deploy/cloud/README.md, "Swaps"): `fleet/release.json` and `releases/<sha>/` there |
 | `ROLL_SWAP_SHARE` | rolld: `ROLL_API=0.0.0.0:7070` and the nine edge listeners; the dashboard: `127.0.0.1:3000` | the listeners the supervisor holds and every build it runs shares (`ROLL_LISTEN_FDS` to the child) |
 | `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
+| `ROLL_SWAP_RESTART_AFTER` | `600` | a process that dies after serving this many seconds is started again by its supervisor; sooner, its task stops and ECS replaces it. Longer than `WATCH_SECONDS`, so a deploy of a build that crashes is rolled back |
 | `ROLL_CLUSTER_LISTEN` | set by the supervisor | a supervised rolld's own API port, what its `ROLL_ADVERTISE_URL` names |
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
@@ -654,7 +657,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01 only |
 | `ROLL_DASHBOARD_UPSTREAM` | `http://127.0.0.1:3000` | the dashboard container in the same task |
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
-| `ROLL_EDGE_DRAIN_DELAY` | `15` | seconds the public listeners keep serving after `/healthz` starts failing |
+| `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
 | `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |

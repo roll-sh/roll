@@ -135,7 +135,7 @@ export function AppShell({
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
           Skip to content
         </a>
-        <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-56 shrink-0 md:block">
+        <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-60 shrink-0 md:block">
           {sidebar}
         </aside>
 

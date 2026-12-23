@@ -262,6 +262,8 @@ pub struct Config {
 }
 
 pub const DAY_MS: i64 = 86_400_000;
+/// The days `Billing::days` answers.
+const DAYS: i64 = 30;
 
 impl Config {
     pub fn new(
@@ -771,6 +773,13 @@ impl Billing {
     }
 
     /// A period's statement (`period`: `YYYY-MM`), exact to the nano-dollar.
+    pub fn days(&self, account: &str) -> Result<Value> {
+        let first = self.now().div_euclid(DAY_MS) - (DAYS - 1);
+        let t = self.terms(&self.account_or_free(account)?);
+        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize, t.asleep_free_gb))?;
+        Ok(json!({ "account": account, "start": first, "usd": days.into_iter().map(usd).collect::<Vec<_>>() }))
+    }
+
     pub fn statement(&self, account: &str, period: &str) -> Result<Value> {
         if parse_period(period).is_none() {
             return Err(Error::BadRequest(format!(

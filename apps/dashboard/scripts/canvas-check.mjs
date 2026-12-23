@@ -13,7 +13,7 @@
 //   g  a grid's rows align (1 px), grids side by side share their top line
 //   h  everything fits: Fit again changes nothing
 //   i  zooming never lays the canvas out again (each card keeps its world position)
-//   l  Fit cuts the canvas though all of it reads at ≥ 65 %
+//   l  Fit cuts the canvas though all of it reads at ≥ 55 %
 //   k  what's drawn is where the layout put it (1 px), and text never grows as you zoom out
 //   m  nothing readable in the strips between and around the prompt bar, zoom bar and a docked sheet
 //   n  after Fit, no card cut at the canvas's left or right edge (a partial column)

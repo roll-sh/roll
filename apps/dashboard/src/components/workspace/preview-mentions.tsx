@@ -115,7 +115,7 @@ export function MentionTextarea({
           id={id}
           role="listbox"
           aria-label="Mention someone on the project"
-          className="rise absolute left-0 top-full z-30 mt-1 w-56 overflow-hidden rounded-lg border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight"
+          className="rise absolute left-0 top-full z-30 mt-1 w-56 overflow-hidden rounded-lg border border-pop bg-popover p-1 shadow-pop inset-shadow-highlight"
         >
           {list.map((m, i) => (
             <li

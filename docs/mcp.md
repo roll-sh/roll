@@ -4066,6 +4066,7 @@ previews and packages are listed once those products are on.
 | `workspace_get_org` | One org by name or id: its settings and the caller's role in it. | `GET /v1/orgs/{org}` |
 | `workspace_list_org_members` | Who is in an org: handle, role (member, admin, owner), who added them and when. | `GET /v1/orgs/{org}/members` |
 | `workspace_get_org_billing` | Where an org's billing stands this month: plan, included usage, usage so far, overage, spend cap, past due. | `GET /v1/orgs/{org}/billing` |
+| `workspace_get_org_billing_days` | What an org used on each of the last 30 days, at list prices: a total a day. | `GET /v1/orgs/{org}/billing/days` |
 | `workspace_get_org_statement` | An org's statement for a month: lines per product and resource at list prices, included applied, overage, what's due. | `GET /v1/orgs/{org}/billing/statements/{period}` |
 | `postgres_list_projects` | Postgres projects with their branches and endpoints. | `GET /v1/projects` |
 | `postgres_get_project` | A Postgres project with its branches and endpoints (connection strings need reveal). | `GET /v1/projects/{project}` |

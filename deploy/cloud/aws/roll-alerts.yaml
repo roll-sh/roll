@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Who hears about it when roll.sh is in trouble (deploy/cloud/README.md, "Alerts"): checks of the
+  site and the API from outside AWS's network, crashes of rolld, and the fleet stack's own alarms,
+  mailed through a topic that exists already. A stack of its own, so changing who is told never
+  touches the fleet.
+
+Parameters:
+  Cloud:
+    Type: String
+    Default: roll-cloud
+    Description: The fleet's stack (roll-cloud.yaml), whose alarms and logs these read.
+  TopicArn:
+    Type: String
+    Description: The SNS topic that mails people. It must be in this account, with its subscriptions confirmed.
+  Site:
+    Type: String
+    Default: roll.sh
+  Api:
+    Type: String
+    Default: api.roll.sh
+
+Resources:
+  # ── From outside: Route 53's checkers, in several regions, load each every 30 seconds ──
+  SiteCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig: { Type: HTTPS, FullyQualifiedDomainName: !Ref Site, Port: 443, ResourcePath: /, RequestInterval: 30, FailureThreshold: 2, EnableSNI: true }
+      HealthCheckTags: [{ Key: Name, Value: !Sub "${Cloud} site" }]
+  ApiCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig: { Type: HTTPS, FullyQualifiedDomainName: !Ref Api, Port: 443, ResourcePath: /v1/info, RequestInterval: 30, FailureThreshold: 2, EnableSNI: true }
+      HealthCheckTags: [{ Key: Name, Value: !Sub "${Cloud} api" }]
+  SiteDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-site-down
+      AlarmDescription: !Sub "https://${Site}/ doesn't load from outside."
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions: [{ Name: HealthCheckId, Value: !Ref SiteCheck }]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  ApiDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-api-down
+      AlarmDescription: !Sub "https://${Api}/v1/info doesn't answer from outside."
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions: [{ Name: HealthCheckId, Value: !Ref ApiCheck }]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+
+  # ── A crash, also one the supervisor recovers from without its task stopping (supervise.rs) ──
+  CrashMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub /${Cloud}/nodes
+      FilterPattern: '"supervise: the serving child exited"'
+      MetricTransformations:
+        - { MetricNamespace: RollCloud, MetricName: Crashes, MetricValue: "1", DefaultValue: 0 }
+  CrashAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-crashes
+      AlarmDescription: rolld or the dashboard's server died while it was serving. One crash is a bug to find before it takes every node.
+      Namespace: RollCloud
+      MetricName: Crashes
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+
+  # ── The fleet's own alarms, which only roll deploys back. Not latency's: it goes off by itself ──
+  FleetAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-fleet
+      AlarmDescription: !Sub "One of ${Cloud}-healthy-nodes, ${Cloud}-task-failures and ${Cloud}-errors is in ALARM."
+      AlarmRule: !Sub 'ALARM("${Cloud}-healthy-nodes") OR ALARM("${Cloud}-task-failures") OR ALARM("${Cloud}-errors")'
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]

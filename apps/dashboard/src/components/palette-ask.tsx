@@ -85,7 +85,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         return q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here);
       }}
       onEscape={onClose}
-      // A question goes to the agents as a goal (Home's prompt), where the project and the model show before anything starts.
+      // A question goes to the agents as a goal in the prompt bar, where the project and the model show before anything starts.
       onAsk={(goal) => {
         onClose();
         if (!owner) return showAgents({ kind: "new" });

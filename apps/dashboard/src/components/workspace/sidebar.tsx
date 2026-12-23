@@ -2,16 +2,15 @@ import { Bot, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
+import { arrange, inOrder, useArranged } from "@/lib/arrange";
 import { requestSignIn } from "@/lib/code-token";
-import { agentsHref, showAgents, viewFromPath } from "@/lib/agents-surface";
+import { agentsHref, viewFromPath } from "@/lib/agents-surface";
 import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
-import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import { liveFeed, loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
-import { projectInScope, useOrgs } from "@/lib/org-scope";
-import { formatUsd, type BillingSummary } from "@/lib/billing-api";
+import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { NOTHING, useNeedsYou } from "@/lib/home-waiting";
+import { useProjectList } from "@/lib/project-list";
 import { useContextBilling } from "@/lib/billing-summary";
-import { isInternal, monthName, monthView, planLabel, ratio, usdOf } from "@/lib/billing-view";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
@@ -19,32 +18,28 @@ import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
-import { ProjectRow, projectRow } from "./project-row";
+import { ProjectItem, resourceAt } from "./project-row";
 import { SidebarBots } from "../bots/sidebar-bots";
+import { useReorder } from "./reorder";
 import { SidebarShortcuts } from "./shortcuts";
+import { Grip, SectionHead, useFolded } from "./side-section";
+
+const SECTIONS = ["bots", "projects"] as const;
 
 /**
- * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
- * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
- * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
- * opens in the teammate panel beside the page), and the month's spend across everything.
+ * The dashboard's sidebar, as little as it can be: three places to go, the bots by name, the
+ * projects, and who's signed in. Search is the icon at the top (⌘K); the month's
+ * spend is on Home and in the account's menu, and here only when it stopped something.
  */
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
-  const ws = useWorkspace();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const agentsOpen = viewFromPath(pathname) !== null;
-  const month = monthOf(new Date());
-  const { scope } = useOrgs();
-  // The context's month: billing's own figures, else the workspace's estimate of its projects.
-  const billing = useContextBilling();
-  const all = ws.projects.filter((p) => projectInScope(p, scope)).flatMap((p) => p.resources);
-  const total = spendOf(ws, all);
-
+  const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
+  const reorder = useReorder((ids) => arrange("sections", ids));
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
       {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
       <div data-titlebar className="hidden h-14 shrink-0 desktop:block" />
-      <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
+      <div className="relative flex shrink-0 items-center gap-1.5 pb-4 pl-1.5">
         <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
@@ -52,58 +47,36 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
           /
         </span>
         <OrgSwitcher />
-      </div>
-
-      <button
-        onClick={(e) => onSearch(e.currentTarget)}
-        className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-fg/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
-      >
-        <Search className="size-3.5" />
-        Search or ask…
-        <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
-      </button>
-
-      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={pathname === "/dashboard"}>
-        Home
-      </SideLink>
-      <InboxLink active={pathname === "/dashboard/inbox"} />
-      <AgentsLink open={agentsOpen} />
-
-      {/* One scroll for every project: their own, then their orgs' they show here. */}
-      <div className="-mx-0.5 min-h-0 overflow-y-auto px-0.5 [scrollbar-width:none]">
-        <Projects pathname={pathname} />
-        <SidebarShortcuts pathname={pathname} />
-      </div>
-      <SidebarBots />
-
-      {billing.status === "ready" ? (
-        <BilledMonth summary={billing.summary} href={billing.href} />
-      ) : (
-        <Link
-          href="/dashboard#usage"
-          // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
-          title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
-          className={MONTH_CARD}
+        <button
+          type="button"
+          onClick={(e) => onSearch(e.currentTarget)}
+          aria-label="Search or ask"
+          title="Search or ask (⌘K)"
+          className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
         >
-          <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
-            <span>{month.label}</span>
-            {ws.status === "ready" && billing.status !== "loading" ? (
-              <span className="font-mono tabular-nums">
-                <b className="text-[12.5px] font-semibold tracking-[-0.03em] text-fg" title={total.unread ? "Some resources' spend couldn't be read: at least this" : undefined}>
-                  {total.unread ? "≥ " : ""}
-                  {usd(total.usd)}
-                </b>
-                <span className="text-subtle"> · ≈ {usd(projectMonth(total.usd, month))}</span>
-              </span>
-            ) : ws.status === "loading" || billing.status === "loading" ? (
-              <Skeleton className="h-2.5 w-20" />
-            ) : (
-              <span className="font-mono text-subtle">—</span>
-            )}
+          <Search className="size-4" />
+        </button>
+      </div>
+
+      <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
+        <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard"}>
+          Home
+        </SideLink>
+        <InboxLink active={pathname === "/dashboard/inbox"} />
+        <AgentsLink open={viewFromPath(pathname) !== null} />
+      </nav>
+
+      {/* One scroller for everything that grows, its two sections in the order the viewer drags them into. It fades out over its last 20 px, which its padding clears at the end of the list. */}
+      <div data-scroll {...reorder.list} className="-mx-2.5 mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2.5 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
+        {sections.map((id) => (
+          <div key={id} data-row={id} className="empty:hidden">
+            {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
           </div>
-          <MonthMeter elapsed={month.elapsed} days={month.days} />
-        </Link>
-      )}
+        ))}
+      </div>
+      {reorder.status}
+
+      <BillingTrouble />
       <ElevationOfferNote />
       <ActiveElevations />
       <AccountMenu />
@@ -111,90 +84,39 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   );
 }
 
-const MONTH_CARD = "mt-auto block rounded-[10px] border border-line bg-sheet px-2.5 py-2 inset-shadow-highlight transition-colors hover:border-line-2";
-
-/**
- * The context's month as billing has it (docs/billing.md): what's used and where it's heading,
- * then the included usage as the meter (solid as it's used); past it, the overage. Opens billing.
- */
-function BilledMonth({ summary, href }: { summary: BillingSummary; href: string }) {
-  const v = monthView(summary, Date.now());
-  const label = monthName(summary.period).split(" ")[0];
-  const over = v.overage > 0n;
-  // A failed payment is said on every page, not only on billing's (it falls back in days).
-  const failed = summary.past_due_since != null;
-  const alarm = failed || summary.capped;
-  // roll's own: usage at list price, never charged; no included usage to fill.
-  const internal = isInternal(summary);
+/** Billing, only when it needs someone: a payment failed, or the machines sleep because the month's usage ran out. */
+function BillingTrouble() {
+  const billing = useContextBilling();
+  if (billing.status !== "ready") return null;
+  const { past_due_since, capped, plan } = billing.summary;
+  if (past_due_since == null && !capped) return null;
   return (
-    <Link
-      href={href}
-      title={
-        internal
-          ? `${formatUsd(summary.usage_usd)} used on ${planLabel(summary)}, never charged · ≈ ${formatUsd(usdOf(v.projected))} by the month's end`
-          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? (summary.plan === "free" ? " · free's included usage used up" : " · at the spend cap") : ""}`
-      }
-      className={MONTH_CARD}
-    >
-      <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
-        <span className="truncate">
-          {label} · {planLabel(summary)}
-        </span>
-        <b className="shrink-0 font-mono text-[12.5px] font-semibold tracking-[-0.03em] text-fg tabular-nums">{formatUsd(summary.usage_usd)}</b>
-      </div>
-      <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
-        <i
-          className={`absolute inset-y-0 left-0 rounded-full ${summary.capped ? "bg-danger" : "bg-fg"}`}
-          style={{ width: `${internal ? 0 : Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
-        />
-      </div>
-      <div className={`mt-1.5 truncate text-[10.5px] ${alarm ? "text-danger" : "text-subtle"}`}>
-        {internal
-          ? "Never charged: $0.00 due"
-          : failed
-          ? "Payment failed: pay in billing"
-          : summary.capped
-            ? summary.plan === "free"
-              ? "Free's usage used up: machines asleep"
-              : "At the spend cap: machines asleep"
-            : over
-              ? `${formatUsd(summary.overage_usd)} past included`
-              : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
-      </div>
+    <Link href={billing.href} className="block shrink-0 rounded-lg px-2 py-1.5 text-[12px] text-danger transition-colors hover:bg-fg/[0.03]">
+      {past_due_since != null ? "Payment failed: pay in billing" : plan === "free" ? "Free's usage used up: machines asleep" : "At the spend cap: machines asleep"}
     </Link>
   );
 }
 
-/** How far through the month: spent (solid) and the rest of the month at that rate (hatched). */
-function MonthMeter({ elapsed, days }: { elapsed: number; days: number }) {
-  return (
-    <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
-      <i className="absolute inset-0 rounded-full bg-[repeating-linear-gradient(135deg,color-mix(in_srgb,var(--fg)_25%,transparent)_0_1.5px,transparent_1.5px_4px)]" />
-      <i
-        className="absolute inset-y-0 left-0 rounded-full bg-fg shadow-[2px_0_0_var(--sheet)]"
-        style={{ width: `${(elapsed / days) * 100}%` }}
-      />
-    </div>
-  );
-}
-
 const navRow = (active: boolean) =>
-  `flex h-7 items-center gap-2 rounded-md px-2 text-[12.5px] transition-colors ${active ? "bg-fg/[0.05] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"}`;
+  `flex h-8 items-center gap-2.5 rounded-lg px-2 text-[13px] transition-colors ${active ? "bg-fg/[0.06] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"}`;
 
 function SideLink({ href, icon, active, children }: { href: string; icon: ReactNode; active: boolean; children: ReactNode }) {
   return (
-    <Link href={href} className={navRow(active)}>
-      {icon}
+    <Link href={href} aria-current={active ? "page" : undefined} className={navRow(active)}>
+      <Slot>{icon}</Slot>
       {children}
     </Link>
   );
 }
 
+/** An icon in the width of a bot's face, so every name in the sidebar starts on one line. */
+const Slot = ({ children }: { children: ReactNode }) => <span className="grid w-[26px] shrink-0 place-items-center">{children}</span>;
+
 /** The inbox's row in the nav, with how many of its rows are unread. */
 function InboxLink({ active }: { active: boolean }) {
   const unread = useInboxCount();
   return (
-    <SideLink href="/dashboard/inbox" icon={<Inbox className="size-3.5" />} active={active}>
+    <SideLink href="/dashboard/inbox" icon={<Inbox className="size-4" />} active={active}>
       Inbox
       {unread > 0 && (
         <span className="ml-auto font-mono text-[11px] text-muted tabular-nums" aria-label={`${unread} unread`}>
@@ -205,62 +127,90 @@ function InboxLink({ active }: { active: boolean }) {
   );
 }
 
-/**
- * The Agents row opens the canvas (⌘J), shows how many are live and offers a new agent.
- * It stays current on every view of the agents page.
- */
+/** The Agents row opens the canvas (⌘J), with how many wait for the viewer. It stays current on every view of the agents page. */
 function AgentsLink({ open }: { open: boolean }) {
   const search = useLocation({ select: (l) => l.searchStr ?? "" });
   const data = useAgents();
-  const live = data ? liveThreads(data) : [];
-  const waiting = live.filter((t) => t.status === "waiting").length;
+  const waiting = data ? liveThreads(data).filter((t) => t.status === "waiting").length : 0;
   return (
-    <div className={`${navRow(open)} pr-1`}>
-      <Link
-        href={agentsHref({ kind: "canvas" }, search)}
-        onClick={(e) => {
-          if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow({ kind: "canvas" })) e.preventDefault();
-        }}
-        aria-current={open ? "page" : undefined}
-        title={waiting ? `${waiting} waiting for you (⌘J)` : live.length ? `${live.length} live (⌘J)` : "All agents (⌘J)"}
-        className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
-      >
-        <Bot className="size-3.5" />
-        Agents
-        {live.length > 0 && <span className={`ml-auto font-mono text-[10.5px] tabular-nums ${waiting ? "text-accent" : "text-subtle"}`}>{live.length}</span>}
-      </Link>
-      <button
-        onClick={() => showAgents({ kind: "new" })}
-        aria-label="New agent"
-        title="New agent"
-        className="grid size-5 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
-      >
-        <Plus className="size-3.5" />
-      </button>
-    </div>
+    <Link
+      href={agentsHref({ kind: "canvas" }, search)}
+      onClick={(e) => {
+        if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow({ kind: "canvas" })) e.preventDefault();
+      }}
+      aria-current={open ? "page" : undefined}
+      title={waiting ? `${waiting} waiting for you (⌘J)` : "All agents (⌘J)"}
+      className={navRow(open)}
+    >
+      <Slot>
+        <Bot className="size-4" />
+      </Slot>
+      Agents
+      {waiting > 0 && (
+        <span className="ml-auto font-mono text-[11px] text-accent tabular-nums" aria-label={`${waiting} waiting for you`}>
+          {waiting}
+        </span>
+      )}
+    </Link>
   );
 }
 
+/**
+ * The projects, all of them, under a heading that folds them away: folded, a dot says one of them
+ * has an alert or a preview waiting, and the project they're in still shows, so the sidebar always
+ * says where they are.
+ */
 function Projects({ pathname }: { pathname: string }) {
+  const [open, toggle] = useFolded("projects");
   const ws = useWorkspace();
-  const { scope } = useOrgs();
-  const projects = ws.projects.filter((p) => projectInScope(p, scope));
-
+  const needs = useNeedsYou();
+  const waits = ws.projects.map((p) => needs.get(p.id) ?? NOTHING);
+  const alerts = waits.some((w) => w.alerts.length > 0);
   return (
-    <>
-      <div className="mt-4 flex items-center justify-between px-2 pb-1 text-[11px] font-medium text-subtle">
-        Projects
-        <button
-          onClick={openNewProject}
-          aria-label="New project"
-          title="New project"
-          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
-        >
+    <section aria-label="Projects">
+      <SectionHead
+        title="Projects"
+        open={open}
+        onToggle={toggle}
+        mark={(alerts || waits.some((w) => w.previews > 0)) && <i role="img" aria-label={alerts ? "An alert is open" : "A preview needs you"} className={`size-1.5 rounded-full ${alerts ? "bg-danger" : "bg-accent"}`} />}
+      >
+        <button onClick={openNewProject} aria-label="New project" title="New project" className="mr-2 grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
           <Plus className="size-3.5" />
         </button>
+      </SectionHead>
+      <div className="flex flex-col gap-4">
+        <ProjectRows pathname={pathname} open={open} />
+        {open && <SidebarShortcuts pathname={pathname} />}
       </div>
-      <div className="flex flex-col gap-px">
-        {ws.status === "error" ? (
+    </section>
+  );
+}
+
+/** Every project the viewer reaches (`useProjectList`), each dragged where they want it (`useReorder`). */
+function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
+  const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
+  const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
+  const ws = useWorkspace();
+  const needs = useNeedsYou();
+  const { list, placed, projects } = useProjectList();
+  const rows = projects.map(({ project: p, whose }) => {
+    const base = `/dashboard/projects/${p.id}`;
+    return {
+      project: p,
+      base,
+      // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
+      inside: pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref)),
+      waits: needs.get(p.id) ?? NOTHING,
+      whose,
+    };
+  });
+  const shown = open ? rows : rows.filter((r) => r.inside);
+  const reorder = useReorder((ids) => arrange(list, ids));
+
+  if (!open && !shown.length) return null;
+  return (
+      <div className="fade-in flex flex-col gap-px">
+        {open && ws.status === "error" ? (
           /401|operator|token/i.test(ws.error ?? "") ? (
             <button onClick={requestSignIn} className="px-2 py-1.5 text-left text-[12px] text-muted hover:text-fg">
               Sign in to see your projects
@@ -275,8 +225,8 @@ function Projects({ pathname }: { pathname: string }) {
             </p>
           )
         ) : null}
-        {ws.status === "loading" && <ProjectRowsSkeleton />}
-        {ws.live === "paused" && (
+        {open && ws.status === "loading" && <ProjectRowsSkeleton />}
+        {open && ws.live === "paused" && (
           <p className="px-2 text-[11px] text-subtle">
             Live updates paused.{" "}
             <button type="button" onClick={() => liveFeed.retry()} className="text-muted underline-offset-2 hover:text-fg hover:underline">
@@ -284,33 +234,42 @@ function Projects({ pathname }: { pathname: string }) {
             </button>
           </p>
         )}
-        {projects.map((p) => (
-          <ProjectRow key={p.id} project={p} pathname={pathname} />
-        ))}
-        {ws.status === "ready" && !projects.length && (
+        {open && ws.status === "ready" && !rows.length && (
           <button
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"
           >
-            {ws.projects.length ? "No projects here yet. Make one" : "Make your first project"}
+            Make your first project
           </button>
         )}
+        <ul {...reorder.list} className="flex flex-col gap-0.5">
+          {shown.map((r) => (
+            <li key={r.project.id} data-row={r.project.id} className={`group/row relative ${ws.fresh?.has(r.project.id) ? "rise" : ""}`}>
+              <Grip className="inset-y-0 group-hover/row:opacity-100" />
+              <ProjectItem
+                {...r}
+                current={pathname === r.base}
+                onTop={rows[0] === r ? undefined : () => arrange(list, [r.project.id, ...rows.filter((x) => x !== r).map((x) => x.project.id)])}
+                onReset={placed ? () => arrange(list, null) : undefined}
+              />
+            </li>
+          ))}
+        </ul>
+        {reorder.status}
       </div>
-    </>
   );
 }
 
-/** The project rows' places while the workspace loads: a row's height, icon and two lines. */
+const PROJECT_ROW = "flex h-9 items-center gap-2.5 rounded-lg px-2 text-[13px]";
+
+/** The project rows' places while the workspace loads. */
 function ProjectRowsSkeleton() {
   return (
     <div aria-hidden className="skeleton-in flex flex-col gap-px">
       {[52, 36].map((w) => (
-        <div key={w} className={`${projectRow} border-transparent`}>
-          <Skeleton className="size-6 shrink-0 rounded-md" />
-          <span className="flex h-[28.75px] flex-1 flex-col justify-center gap-1">
-            <Skeleton className="h-2.5" style={{ width: `${w}%` }} />
-            <Skeleton className="h-2 w-1/4 opacity-70" />
-          </span>
+        <div key={w} className={PROJECT_ROW}>
+          <Skeleton className="mx-px size-6 shrink-0 rounded-md" />
+          <Skeleton className="h-2.5" style={{ width: `${w}%` }} />
         </div>
       ))}
     </div>

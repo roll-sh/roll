@@ -75,14 +75,14 @@ export interface Spacing {
 }
 
 export const SPACING: Readonly<Record<Direction, Spacing>> = {
-  horizontal: { depth: 72, lane: 40, section: 80, root: 72, cellX: 28, cellY: 24, stack: 24, indent: 0, under: 16, head: 14 },
-  vertical: { depth: 64, lane: 48, section: 80, root: 80, cellX: 28, cellY: 24, stack: 24, indent: 32, under: 16, head: 14 },
+  horizontal: { depth: 56, lane: 32, section: 80, root: 56, cellX: 24, cellY: 24, stack: 24, indent: 0, under: 16, head: 14 },
+  vertical: { depth: 40, lane: 40, section: 80, root: 56, cellX: 24, cellY: 24, stack: 24, indent: 32, under: 16, head: 14 },
 };
 
 /** The compact density's room: about half, so more of the canvas fits on a screen. */
 export const COMPACT_SPACING: Readonly<Record<Direction, Spacing>> = {
   horizontal: { depth: 44, lane: 24, section: 56, root: 40, cellX: 16, cellY: 14, stack: 14, indent: 0, under: 12, head: 10 },
-  vertical: { depth: 44, lane: 28, section: 56, root: 48, cellX: 16, cellY: 14, stack: 14, indent: 24, under: 12, head: 10 },
+  vertical: { depth: 32, lane: 28, section: 56, root: 40, cellX: 16, cellY: 14, stack: 14, indent: 24, under: 12, head: 10 },
 };
 
 /** How a tree is drawn: which way it grows, what each node's children are, and its spacing. */
@@ -93,11 +93,11 @@ export interface CanvasShape {
   section?: (key: string) => boolean;
   spacing?: Partial<Record<Direction, Spacing>>;
   /**
-   * Machines connect to cards in a column left of the canvas (`placeAccess`): every machine keeps
-   * to the first column (`planWraps` wraps them no other way; the idle ones, often the sandbox a
-   * gateway runs on, take the left-most spot), so their lines cross no card.
+   * The access cards, not in the tree (`placeAccess`): a column left of everything, or `under` it (a
+   * phone, where a column of its own pushed the machines off the screen). Beside a column every
+   * machine keeps to the first one (the idle ones too), so their lines to it cross no card.
    */
-  left?: boolean;
+  access?: { cards: readonly string[]; near: (card: string) => readonly string[]; under?: boolean };
   /** Additional machine → project edges. Each project still occupies just one lane. */
   shared?: readonly { from: string; to: string }[];
 }
@@ -125,6 +125,12 @@ export interface Wraps {
    * column of its own that's empty under it.
    */
   stack?: boolean;
+  /**
+   * How wide a machine's projects may run (world px): they sit side by side while they fit, then
+   * start another row. 0: one to a row. Projects with no threads always fill rows of their own,
+   * after the rest, as wide as this or the widest project above them.
+   */
+  flow?: number;
   /** A machine with one project (or the one drilled into) sits beside it as a band over its grid or sections. */
   band?: boolean;
 }
@@ -163,6 +169,8 @@ interface Block {
   row: boolean;
   /** The line an edge into the block meets, from its top. */
   lead: number;
+  /** What the block covers, when that leaves room inside it (under a machine beside its projects). */
+  parts?: Rect[];
 }
 
 /** Where a top-down drop runs, in from the card's left (world px). */
@@ -177,6 +185,22 @@ function reach(h: Block["heads"][number], tx: number, bx: number, by: number): P
   return [{ x: tx, y: by + h.bus }, { x: bx + h.drop, y: by + h.bus }, { x: bx + h.drop, y: by + h.y }, { x: bx + h.x, y: by + h.y }];
 }
 
+/** A project with nothing on the canvas under it. */
+const empty = (tree: TreeLike, level: (key: string) => Level | null, key: string) => level(key) === "items" && !tree.nodes.get(key)?.children.some((c) => tree.nodes.has(c));
+
+/**
+ * The tree with every parent's empty projects after the ones with work, each in the order they
+ * were in: where the layout draws them, so moving a card among its siblings follows what's seen.
+ */
+export function workFirst(tree: TreeLike, level: (key: string) => Level | null): TreeLike {
+  const nodes = new Map<string, { children: readonly string[] }>();
+  for (const [k, n] of tree.nodes) {
+    const quiet = level(k) === "lanes" ? n.children.filter((c) => empty(tree, level, c)) : [];
+    nodes.set(k, quiet.length ? { children: [...n.children.filter((c) => !quiet.includes(c)), ...quiet] } : n);
+  }
+  return { roots: tree.roots, nodes };
+}
+
 /**
  * Lay the canvas out: machines, then their projects (lanes), then each project's threads in a grid
  * (`Wraps.lines`) whose columns every grid shares (a column's width is its widest card's, so
@@ -184,7 +208,9 @@ function reach(h: Block["heads"][number], tx: number, bx: number, by: number): P
  * and pins stack under it in its cell. Growing right, a parent sits beside its first child (their
  * edge straight) and a trunk in the gap before its children reaches each row's first card;
  * growing down, a parent's row of lanes hangs off a bus in the gap above them, dropping into each
- * card's top, and a project's grid hangs off a trunk down its indent. No two cards overlap.
+ * card's top, and a project's grid hangs off a trunk down its indent. Projects run side by side as
+ * far as `Wraps.flow`; the empty ones fill rows after the rest. Idle machines take the room left
+ * under a machine beside its projects. No two cards overlap.
  */
 export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape: CanvasShape, wraps: Wraps = NO_WRAPS): Placement {
   const direction: Direction = wraps.turn ? "vertical" : shape.direction;
@@ -313,15 +339,14 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
         w = Math.max(w, sind + sub.w);
         h = by + sub.h;
       }
-      // The rest of its projects, listed under, a trunk down from the machine into each.
-      for (const r of rest) {
-        if (!claim(r)) continue;
-        const l = lane(r);
+      // The rest of its projects, under, a trunk down from the machine into each.
+      const more = rest.length ? lanes(k) : null;
+      if (more) {
         const ry = h + g.lane;
-        add(b, l, ind, ry);
-        b.routes.push([`${k}>${r}`, simplify([{ x: mt, y: ky + s.h }, { x: mt, y: ry + l.lead }, { x: ind, y: ry + l.lead }])]);
-        w = Math.max(w, ind + l.w);
-        h = ry + l.h;
+        add(b, more, ind, ry);
+        for (const hd of more.heads) b.routes.push([`${k}>${hd.key}`, simplify([{ x: mt, y: ky + s.h }, ...reach(hd, mt, ind, ry)])]);
+        w = Math.max(w, ind + more.w);
+        h = ry + more.h;
       }
       Object.assign(b, { w, h, heads: [{ key: k, x: 0, y: ky + a, top: ky }], lead: ky + a });
       return b;
@@ -349,7 +374,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       const tx = ind / 2;
       b.at.push([k, { x: 0, y: 0 }]);
       add(b, child, ind, by);
-      for (const h of child.heads) b.routes.push([`${k}>${h.key}`, simplify([{ x: tx, y: s.h }, { x: tx, y: by + h.y }, { x: ind + h.x, y: by + h.y }])]);
+      for (const h of child.heads) b.routes.push([`${k}>${h.key}`, simplify([{ x: tx, y: s.h }, ...reach(h, tx, ind, by)])]);
       Object.assign(b, { w: Math.max(s.w, ind + child.w), h: by + child.h, heads: [{ key: k, x: 0, y: a, top: 0 }], lead: a });
     } else if (horizontal) {
       // Beside its first child, their edge straight; a trunk in the gap reaches the rest.
@@ -360,7 +385,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       b.at.push([k, { x: 0, y: cy }]);
       add(b, child, bx, by);
       for (const h of child.heads) b.routes.push([`${k}>${h.key}`, simplify([{ x: s.w, y: cy + a }, { x: tx, y: cy + a }, ...reach(h, tx, bx, by)])]);
-      Object.assign(b, { w: bx + child.w, h: Math.max(cy + s.h, by + child.h), heads: [{ key: k, x: 0, y: cy + a, top: cy }], lead: cy + a });
+      Object.assign(b, { w: bx + child.w, h: Math.max(cy + s.h, by + child.h), heads: [{ key: k, x: 0, y: cy + a, top: cy }], lead: cy + a, parts: [{ x: 0, y: cy, w: s.w, h: s.h }, { x: bx, y: by, w: child.w, h: child.h }] });
     } else if (child.row) {
       // A row of lanes under it: down to a bus in the gap above them, along, and into each top.
       const by = s.h + g.depth;
@@ -380,7 +405,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       const tx = g.indent > 0 ? g.indent / 2 : -12;
       b.at.push([k, { x: 0, y: 0 }]);
       add(b, child, g.indent, by);
-      for (const h of child.heads) b.routes.push([`${k}>${h.key}`, simplify([{ x: tx, y: s.h }, { x: tx, y: by + h.y }, { x: g.indent + h.x, y: by + h.y }])]);
+      for (const h of child.heads) b.routes.push([`${k}>${h.key}`, simplify([{ x: tx, y: s.h }, ...reach(h, tx, g.indent, by)])]);
       Object.assign(b, { w: Math.max(s.w, g.indent + child.w), h: by + child.h, heads: [{ key: k, x: 0, y: a, top: 0 }], lead: a });
     }
     return b;
@@ -389,25 +414,46 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   // A lanes parent's lanes: stacked growing right (or listed down a phone), side by side growing down.
   const lanes = (k: string): Block | null => {
     const side = !horizontal && !listed;
-    if (side && wraps.lanes >= 2) return laneRows(k, wraps.lanes);
+    const all = kids(k).filter((c) => tree.nodes.has(c) && !claimed.has(c));
+    if (!all.length) return null;
+    const quiet = all.filter((c) => empty(tree, shape.level, c));
+    const work = all.filter((c) => !quiet.includes(c));
+    if (side && (wraps.lanes >= 2 || (quiet.length && work.length))) return laneRows(k, wraps.lanes || Math.max(1, work.length));
     if (horizontal && !listed && lines >= 2 && kids(k).length > 1 && kids(k).every((c) => shape.section?.(c))) return sectionRows(k);
+    const sections = all.some((c) => shape.section?.(c));
+    const flow = side ? Infinity : sections ? 0 : (wraps.flow ?? 0);
     // Side by side, every lane's grid starts at one line, under the tallest of their cards.
-    const top = side ? Math.max(0, ...kids(k).filter((c) => !claimed.has(c) && tree.nodes.has(c)).map((c) => size(c).h)) : undefined;
-    const mine: [string, Block][] = [];
-    for (const c of kids(k)) if (claim(c)) mine.push([c, lane(c, top)]);
-    if (!mine.length) return null;
-    const gap = mine.some(([c]) => shape.section?.(c)) ? g.section : g.lane;
-    across.set(k, side);
-    const b: Block = { w: 0, h: 0, at: [], routes: [], heads: [], row: side, lead: mine[0][1].lead };
-    let along = 0;
-    for (const [c, l] of mine) {
-      const [x, y] = side ? [along, 0] : [0, along];
-      add(b, l, x, y);
-      b.heads.push({ key: c, x, y: y + l.lead, top: y + (l.heads[0]?.top ?? 0) });
-      b.w = Math.max(b.w, x + l.w);
-      b.h = Math.max(b.h, y + l.h);
-      along += (side ? l.w : l.h) + gap;
-    }
+    const top = side || (!horizontal && flow > 0) ? Math.max(0, ...work.map((c) => size(c).h)) : undefined;
+    const b: Block = { w: 0, h: 0, at: [], routes: [], heads: [], row: side, lead: 0 };
+    // Rows of `cards`, side by side while they fit in `room`: the first of a row is met from the
+    // trunk, the rest along a bus above the row and down the gap before them.
+    const rows = (cards: readonly string[], room: number, gapX: number, gapY: number) => {
+      let y = b.h ? b.h + g.lane : 0;
+      let bus = g.lane / 2;
+      let x = 0;
+      let thick = 0;
+      for (const c of cards) {
+        if (!claim(c)) continue;
+        const l = lane(c, top);
+        if (x > 0 && x + l.w > room + 0.5) {
+          y += thick + gapY;
+          bus = gapY / 2;
+          x = 0;
+          thick = 0;
+        }
+        add(b, l, x, y);
+        const head = { key: c, x, y: y + l.lead, top: y + (l.heads[0]?.top ?? 0) };
+        b.heads.push(x === 0 || side ? head : { ...head, bus: y - bus, drop: x - gapX / 2 });
+        b.w = Math.max(b.w, x + l.w);
+        thick = Math.max(thick, l.h);
+        b.h = Math.max(b.h, y + thick);
+        x += l.w + gapX;
+      }
+    };
+    rows(work, flow, side ? (sections ? g.section : g.lane) : g.depth, sections ? g.section : g.lane);
+    rows(quiet, Math.max(flow, b.w), side ? g.lane : g.cellX, g.cellY);
+    across.set(k, side || (b.heads.some((h) => h.drop !== undefined) ? "grid" : false));
+    b.lead = b.heads[0].y;
     return b;
   };
 
@@ -472,12 +518,13 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
     const all = kids(k).filter((c) => tree.nodes.has(c) && !claimed.has(c));
     if (!all.length) return null;
     const gap = all.some((c) => shape.section?.(c)) ? g.section : g.lane;
+    const work = all.filter((c) => !empty(tree, shape.level, c));
+    const quiet = all.filter((c) => !work.includes(c));
     const x0 = all.length > per ? Math.max(g.indent, RAIL * 2) : 0;
     across.set(k, "grid");
     const b: Block = { w: 0, h: 0, at: [], routes: [], heads: [], row: true, lead: 0 };
     let y = 0;
-    for (let i = 0; i < all.length; i += per) {
-      const row = all.slice(i, i + per);
+    const put = (row: readonly string[]) => {
       const top = Math.max(0, ...row.map((c) => size(c).h));
       let along = x0;
       let thick = 0;
@@ -492,33 +539,35 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       }
       b.h = y + thick;
       y += thick + g.depth;
-    }
+    };
+    for (let i = 0; i < work.length; i += per) put(work.slice(i, i + per));
+    // The empty ones, as many to a row as fit under the rest.
+    const step = Math.max(1, ...quiet.map((c) => size(c).w)) + gap;
+    const fit = Math.max(work.length ? 1 : per, Math.floor((b.w - x0 + gap) / step));
+    for (let i = 0; i < quiet.length; i += fit) put(quiet.slice(i, i + fit));
     b.lead = b.heads[0]?.y ?? 0;
     return b;
   };
 
   // Machines: each with its work, `wraps.roots` to a column (growing right) or a row (down); the
-  // ones with nothing open share one stack, last, so they never sit among another's projects.
+  // ones with nothing open after them, each where there's room, so they never sit among another's projects.
   const out: Placement = { positions: new Map(), routes: new Map(), widths, across };
   const blocks: Block[] = [];
-  const idle: Block = { w: 0, h: 0, at: [], routes: [], heads: [], row: false, lead: 0 };
+  const idle: Block[] = [];
   for (const r of tree.roots) {
     if (!claim(r)) continue;
     const b = lane(r);
-    if (b.at.length > 1) blocks.push(b);
-    else {
-      const y = idle.h ? idle.h + g.root / 2 : 0;
-      add(idle, b, 0, y);
-      idle.w = Math.max(idle.w, b.w);
-      idle.h = y + b.h;
-    }
+    (b.at.length > 1 ? blocks : idle).push(b);
   }
   const per = wraps.roots > 0 ? wraps.roots : Infinity;
-  across.set(ROOTS, per < blocks.length + (idle.at.length ? 1 : 0) ? "grid" : !horizontal);
+  across.set(ROOTS, per < blocks.length + (idle.length ? 1 : 0) ? "grid" : !horizontal);
   const all = { at: [] as [string, Point][], routes: [] as [string, Point[]][] };
-  const put = (b: Block, line: number, along: number) => (horizontal ? add(all, b, line, along) : add(all, b, along, line));
-  // Machines with work, `per` to a line; where each went (world px).
+  // What's taken so far (world px).
   const placed: Rect[] = [];
+  const put = (b: Block, x: number, y: number) => {
+    add(all, b, x, y);
+    for (const p of b.parts ?? [{ x: 0, y: 0, w: b.w, h: b.h }]) placed.push({ x: x + p.x, y: y + p.y, w: p.w, h: p.h });
+  };
   let line = 0;
   let along = 0;
   let thick = 0;
@@ -528,29 +577,32 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       along = 0;
       thick = 0;
     }
-    put(b, line, along);
-    placed.push(horizontal ? { x: line, y: along, w: b.w, h: b.h } : { x: along, y: line, w: b.w, h: b.h });
+    put(b, horizontal ? line : along, horizontal ? along : line);
     along += (horizontal ? b.h : b.w) + g.root;
     thick = Math.max(thick, horizontal ? b.w : b.h);
   });
-  if (idle.at.length) {
-    // The idle machines go where the canvas grows least: the end of a line, under or beside a
-    // machine that leaves an empty corner (a short one beside a tall one), or a line of their own.
-    const next = horizontal ? { x: line + thick + g.root, y: 0 } : { x: 0, y: line + thick + g.root };
-    const spots: Point[] = blocks.length ? [{ x: horizontal ? line : along, y: horizontal ? along : line }, next] : [{ x: 0, y: 0 }];
-    for (const r of placed) spots.push({ x: r.x, y: r.y + r.h + g.root }, { x: r.x + r.w + g.root, y: r.y });
-    const clear = (p: Point) => placed.every((r) => !(p.x < r.x + r.w + g.root - 0.5 && r.x < p.x + idle.w + g.root - 0.5 && p.y < r.y + r.h + g.root - 0.5 && r.y < p.y + idle.h + g.root - 0.5));
-    const grown = (p: Point) => {
-      const b = bounds(new Map<string, Point>(placed.map((r, i) => [String(i), r])).set("idle", p), (k) => (k === "idle" ? idle : placed[+k]))!;
-      return b.w * b.h;
-    };
-    let open = spots.filter(clear);
-    if (shape.left || shape.shared?.length) {
-      const least = Math.min(...open.map((p) => p.x));
-      open = open.filter((p) => p.x <= least + 0.5);
+  // Each idle machine goes where the canvas grows least: the room under a machine beside its
+  // projects, an empty corner, else after the rest. With an access column (or a project shared
+  // between machines) only the first column does, so no line crosses a card.
+  const first = (shape.access?.cards.length && !shape.access.under) || !!shape.shared?.length;
+  const gapX = horizontal ? g.depth : g.root;
+  const gapY = g.root / 2;
+  const widest = wraps.flow ? wraps.flow + Math.max(0, ...tree.roots.map((r) => size(r).w)) + g.depth : Infinity;
+  for (const b of idle) {
+    const spots: Point[] = placed.length ? placed.flatMap((r) => [{ x: r.x, y: r.y + r.h + gapY }, { x: r.x + r.w + gapX, y: r.y }]) : [{ x: 0, y: 0 }];
+    const low = Math.max(0, ...placed.map((r) => r.y + r.h));
+    if (placed.length) spots.push({ x: 0, y: low + gapY });
+    let best: { p: Point; cost: number } | null = null;
+    for (const p of spots) {
+      if (first && p.x > 0.5) continue;
+      if (placed.some((r) => p.x < r.x + r.w + gapX - 0.5 && r.x < p.x + b.w + gapX - 0.5 && p.y < r.y + r.h + gapY - 0.5 && r.y < p.y + b.h + gapY - 0.5)) continue;
+      const right = Math.max(p.x + b.w, ...placed.map((r) => r.x + r.w));
+      const bottom = Math.max(p.y + b.h, low);
+      // Within the width planned for, only the height counts.
+      const cost = wraps.flow ? bottom + (p.x + b.w > widest + 0.5 ? 1e6 : 0) : right * bottom;
+      if (!best || cost < best.cost - 0.5 || (Math.abs(cost - best.cost) <= 0.5 && (p.y < best.p.y || (p.y === best.p.y && p.x < best.p.x)))) best = { p, cost };
     }
-    const spot = open.reduce((a, p) => (grown(p) < grown(a) - 0.5 ? p : a));
-    add(all, idle, spot.x, spot.y);
+    if (best) put(b, best.p.x, best.p.y);
   }
   for (const [k, p] of all.at) out.positions.set(k, p);
   for (const [k, pts] of all.routes) out.routes.set(k, pts);
@@ -561,10 +613,14 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
     const b = out.positions.get(to);
     if (!a || !b) continue;
     const start = { x: horizontal ? a.x + size(from).w : a.x, y: a.y + ANCHOR(size(from).h) };
-    const end = { x: b.x, y: b.y + ANCHOR(size(to).h) };
-    const x = horizontal ? end.x - g.depth / 3 : -20;
-    out.routes.set(`${from}>${to}`, simplify([start, { x, y: start.y }, { x, y: end.y }, end]));
+    const x = horizontal ? start.x + (g.depth * 2) / 3 : -20;
+    // From there as the project's own line goes in, off its trunk: straight, or along its row's bus.
+    const own = all.routes.find(([key]) => key.endsWith(`>${to}`) && key !== `${from}>${to}`)?.[1] ?? [];
+    const end = own.at(-1) ?? { x: b.x, y: b.y + ANCHOR(size(to).h) };
+    const tail = own.length > 4 ? own.slice(-3) : [end];
+    out.routes.set(`${from}>${to}`, simplify([start, { x, y: start.y }, { x, y: tail[0].y }, ...tail]));
   }
+  if (shape.access) placeAccess(out.positions, size, shape.access);
   return out;
 }
 
@@ -618,7 +674,7 @@ export function nearCurve(c: readonly Point[], p: Point, steps = 32): { d: numbe
 }
 
 /** The gap between the access column and the machines: room for the lines' labels, clear of every card. */
-export const ACCESS_GAP = 168;
+export const ACCESS_GAP = 112;
 /** Between two access cards in their column. */
 const ACCESS_STACK = 24;
 
@@ -629,27 +685,22 @@ const accessRank = (key: string) => (key === "a:gateway" ? 0 : key === "a:pool" 
  * The access cards (`lib/agents-access.ts`) in a column of their own LEFT of everything laid out
  * (where models come from, then the machines, then their projects and agents; so they never
  * overlap a thread or a project, and their lines run leftward out of the machines), right-aligned
- * to the gap. The gateway first, then the pool, then endpoints, each as near as the column lets it
- * to the middle of the machines that connect to it (`near`: their keys). Adds to `positions`.
+ * to the gap and level with the canvas's top, so the first screen shows them. The gateway first,
+ * then the pool, then endpoints, in the order of the machines that connect to them (`near`: their
+ * keys). `under`: after everything instead. Adds to `positions`.
  */
-export function placeAccess(positions: Map<string, Point>, size: (key: string) => Size, cards: readonly string[], near: (card: string) => readonly string[]): void {
+export function placeAccess(positions: Map<string, Point>, size: (key: string) => Size, { cards, near, under }: NonNullable<CanvasShape["access"]>): void {
   if (!cards.length) return;
   const r = bounds(positions, size);
-  const right = r ? r.x - ACCESS_GAP : 0;
-  const top = r?.y ?? 0;
   const wish = (card: string) => {
-    const ys = near(card).flatMap((k) => {
-      const p = positions.get(k);
-      return p ? [p.y + PORT_Y(size(k).h)] : [];
-    });
-    return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length - ANCHOR(size(card).h) : Infinity;
+    const ys = near(card).flatMap((k) => positions.get(k)?.y ?? []);
+    return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : Infinity;
   };
-  const order = cards.map((k, i) => ({ k, i, y: wish(k) })).sort((a, b) => accessRank(a.k) - accessRank(b.k) || a.y - b.y || a.i - b.i);
-  let y = top;
-  for (const { k, y: want } of order) {
-    const at = Math.max(y, Number.isFinite(want) ? want : y);
-    positions.set(k, { x: right - size(k).w, y: at });
-    y = at + size(k).h + ACCESS_STACK;
+  const order = cards.map((k, i) => ({ k, i, y: wish(k) })).sort((a, b) => accessRank(a.k) - accessRank(b.k) || (a.y === b.y ? 0 : a.y - b.y) || a.i - b.i);
+  let y = !r ? 0 : under ? r.y + r.h + ACCESS_STACK * 2 : r.y;
+  for (const { k } of order) {
+    positions.set(k, { x: !r ? -size(k).w : under ? r.x : r.x - ACCESS_GAP - size(k).w, y });
+    y += size(k).h + ACCESS_STACK;
   }
 }
 
@@ -704,11 +755,11 @@ export function fitPlan(positions: ReadonlyMap<string, Point>, size: (key: strin
 /** Fit doesn't frame part of the canvas smaller than cards read (titles ~10 px, meta ~8 px)… */
 export const READABLE = 0.75;
 /** …and frames all of it down to this rather than cut it off. */
-export const STRETCH = 0.65;
+export const STRETCH = 0.55;
 /** …and frames part of it down to this to keep what matters in view (titles read, details hide). */
 export const BRIEF_ZOOM = 0.55;
-/** …and down to this so no column is cut at the right (titles still read), 24 px in from each side. */
-const ACROSS_FLOOR = 0.5;
+/** …and no further so no column is cut at the right (below it details turn to bars), 24 px in from each side. */
+const ACROSS_FLOOR = BRIEF_ZOOM;
 const ACROSS_PAD = 24;
 /** A phone's Fit pressed again stops here: two columns of titles, never bars. */
 export const PHONE_LEAST = 0.55;
@@ -783,12 +834,19 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   const phone = room.w < 640;
   const machines = new Set(tree.roots).size;
   const any = machines < 2 ? [0] : [0, 1, 2, 3].filter((r) => r < machines);
-  // Keep the project column beside the machines on a wide canvas even before a
-  // project's first thread. A stacked layout would put an empty project below its machine.
-  const beside = shared || tree.roots.some((r) => shape.level(r) === "lanes" && tree.nodes.get(r)?.children.some((k) => shape.level(k) === "items" && !tree.nodes.get(k)?.children.length));
+  // Keep the projects beside the machines on a wide canvas even before a project's first thread.
+  // A stacked layout would put an empty project below its machine.
+  const beside = shared || (room.w >= 900 && tree.roots.some((r) => shape.level(r) === "lanes" && tree.nodes.get(r)?.children.some((k) => empty(tree, shape.level, k))));
   const turns = phone ? [true] : shape.direction === "horizontal" && !beside ? [false, true] : [false];
   // A machine with one project (or one drilled into): the band is worth trying.
   const chain = tree.roots.some((r) => tree.nodes.get(r)?.children.filter((c) => tree.nodes.has(c)).length === 1);
+  // How wide the projects may run: what the screen has left of the access cards and the machines at
+  // each zoom Fit might use (Fit again: any).
+  const column = shape.access?.under ? 0 : Math.max(0, ...(shape.access?.cards.map((k) => size(k).w + ACCESS_GAP) ?? []));
+  const machine = Math.max(0, ...tree.roots.map((r) => size(r).w));
+  const zooms = room.stretch === 0 ? [1, 0.75, 0.6, 0.5, 0.4, 0.3, 0.2] : [1, 0.85, 0.75, 0.65, 0.6, 0.55];
+  const several = tree.roots.some((r) => shape.level(r) === "lanes" && (tree.nodes.get(r)?.children.length ?? 0) > 1) || machines > 1;
+  const g = (down: boolean) => (shape.spacing ?? SPACING)[down ? "vertical" : "horizontal"] ?? SPACING.horizontal;
   let best: Wraps = phone ? { ...NO_WRAPS, turn: true } : NO_WRAPS;
   let bestBad = Infinity;
   let bestScore = -Infinity;
@@ -796,7 +854,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     const down = turn || shape.direction === "vertical";
     // Lines to the access column leave every machine leftward: machines in one column (growing
     // right) or one to a row (growing down), never beside another's projects.
-    const roots = (shape.left || shared) && machines > 1 ? [down ? 1 : 0] : any;
+    const roots = ((shape.access?.cards.length && !shape.access.under) || shared) && machines > 1 ? [down ? 1 : 0] : any;
     // Simplest first (a plain column), so a wrap that doesn't earn its keep loses the tie.
     const lines = [...new Set([0, ...LINES.filter((c, i) => c <= most || LINES[i - 1] < most)])].sort((a, b) => a - b);
     // Growing down, projects all side by side, listed, or 2–6 to a row (no more than a machine has).
@@ -804,15 +862,20 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     for (const [k, n] of tree.nodes) if (shape.level(k) === "lanes") widest = Math.max(widest, n.children.length);
     const lanes: number[] = turn || (shared && down) ? [1] : shape.direction === "vertical" ? [0, 1, ...[2, 3, 4, 5, 6].filter((n) => n < widest)] : [0];
     const stacks = beside || down ? [false] : [false, true];
+    const side = down ? g(true).indent : machine + g(false).depth;
+    const flows = phone || !several || (down && !turn) ? [0] : [0, ...zooms.map((k) => Math.floor((room.w - room.pad * 2) / k - column - side)).filter((w) => w > 296)];
     // …and listed down the screen, a machine beside its first project.
     const bands = !shared && (chain || down) ? [false, true] : [false];
     for (const bd of bands)
     for (const st of stacks)
     for (const r of roots)
       for (const l of lanes)
+      for (const f of flows)
         for (const c of lines) {
           if (bd && !chain && !(turn || l === 1)) continue;
-          const wraps: Wraps = { lines: c, lanes: l, roots: r, turn: turn || undefined, stack: st || undefined, band: bd || undefined };
+          // A grid wider than any screen Fit frames is cut off whatever else it does.
+          if (c > 1 && room.stretch !== 0 && c * 296 * ACROSS_FLOOR > room.w) continue;
+          const wraps: Wraps = { lines: c, lanes: l, roots: r, flow: f || undefined, turn: turn || undefined, stack: st || undefined, band: bd || undefined };
           const p = layoutCanvas(tree, size, shape, wraps);
           const q = judge(tree, shape, p.positions, size, room, important);
           let score = q.score;

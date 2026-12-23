@@ -1773,7 +1773,7 @@ Resources:
           Cpu: !Ref NodeCpu
           MemoryReservation: !Ref NodeMemory
           # A stopping node fails /healthz, waits for the NLB to take it out (two 5 s checks),
-          # hands its leases over (ROLL_DRAIN_TIMEOUT) and exits: 90 + 10 + 20 s of margin. 120 s
+          # hands its leases over (ROLL_DRAIN_TIMEOUT, the wait included) and exits: 90 + 10 + 20 s of margin. 120 s
           # is ECS's limit and fits inside Spot's two-minute notice.
           StopTimeout: 120
           Ulimits: [{ Name: nofile, SoftLimit: 1048576, HardLimit: 1048576 }]
@@ -1934,7 +1934,9 @@ Resources:
           # Two servers for the moment of a swap. Its /data is its own (the image's volume, not
           # rolld's cache): nothing it writes is ever run by rolld's supervisor.
           Memory: 1024
-          StopTimeout: 30
+          # It serves pages until rolld stops taking visitors (ROLL_EDGE_DRAIN_DELAY, 40 s;
+          # apps/dashboard/server.mjs, SIGTERM: 50 s).
+          StopTimeout: 60
           Environment:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
             - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }

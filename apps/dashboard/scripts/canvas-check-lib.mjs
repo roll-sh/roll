@@ -129,11 +129,11 @@ export function checkFrame(f, label, { fit }) {
       if (free.w - reserve - CLEAR - left >= need) say("d", `${p}: ${ks.length} cards in one column, ${Math.round(free.w - reserve - left)}px free for ${Math.round(need)}`);
     }
   }
-  // l: not everything shown though all of it would read a few points smaller (≥ 65 %).
+  // l: not everything shown though all of it would read a few points smaller (≥ 55 %).
   if (fit && !all && s.room) {
     const w = union(nodes.map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h })));
     const z = Math.min(1, (s.room.w - 2 * s.room.pad) / w.w, (s.room.h - 2 * s.room.pad) / w.h);
-    if (z >= 0.65) say("l", `cut at ${Math.round(k * 100)} % though everything fits at ${Math.round(z * 100)} %`);
+    if (z >= 0.55) say("l", `cut at ${Math.round(k * 100)} % though everything fits at ${Math.round(z * 100)} %`);
   }
   // e, f: coverage and dead areas.
   const content = union(nodes.map((n) => L.get(n.key)));

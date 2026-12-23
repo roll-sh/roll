@@ -198,6 +198,7 @@ GET /v1/code/agents/{owner}/bots/me                                             
 PUT /v1/code/agents/{owner}/bots/me                                             a person's, in their signed-in session: only they offer their own plan, never a token (an agent's or their own)
 GET /v1/code/agents/{owner}/bots/seats                                          the admins' seat usage page
 GET /v1/code/agents/{owner}/bots/audit                                          a person's: the admins' audit log, read in the dashboard
+GET /v1/code/agents/{owner}/bots/usage                                          the dashboard's Home: each bot's days
 GET /v1/code/agents/{owner}/bots/options                                        the dashboard's New bot form
 POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call, in their signed-in session: whose plan pays and what a bot is told back is never a token's (an agent's or their own)
 GET /v1/code/bots/inbox                                                         a person's Needs you, in the dashboard

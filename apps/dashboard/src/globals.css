@@ -98,6 +98,7 @@
   --color-sheet: var(--sheet);
   --color-soft: var(--soft);
   --color-popover: var(--popover);
+  --color-pop: var(--pop-line);
   --color-faint: var(--faint);
   --shadow-float: var(--float-shadow);
   --shadow-pop: var(--pop-shadow);
@@ -122,13 +123,17 @@
  * Base UI popups portal to <body>.
  *
  *   bg (base: header, sidebar) < canvas < sheet (side panel, dialogs) < panel = raised (cards,
- *   composer) < panel-2 = popover (fills, inputs, menus) < panel-3 (pressed, selected)
+ *   composer) < panel-2 (fills, inputs) < panel-3 (pressed, selected)
+ *
+ * What floats isn't on it: `popover` is near the page's own black, set apart by `pop-line` (the
+ * firmest hairline there is) and its shadow. A grey one read as a washed-out patch.
  */
 :root {
   --canvas: #0d0e10;
   --sheet: #111214;
   --raised: #141518;
-  --popover: #1a1b1e;
+  --popover: #101114;
+  --pop-line: rgb(255 255 255 / 14%);
   --launcher: #101010;
   --launcher-popup: #151515;
   --conversation: #090909;
@@ -179,6 +184,7 @@
     --sheet: #ffffff;
     --raised: #ffffff;
     --popover: #ffffff;
+    --pop-line: rgb(16 17 20 / 13%);
     --launcher: #fff;
     --launcher-popup: #fff;
     --conversation: #fff;
@@ -1280,13 +1286,12 @@ body {
   }
 }
 
-/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own, a
-   step up from the panels under it, with a hairline, a top highlight and a deep soft shadow, so it
-   never reads as part of what it covers. AGENTS.md, "Aesthetics". */
+/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own,
+   near black with a firm hairline, a top highlight and a deep soft shadow, so it never reads as
+   part of what it covers. AGENTS.md, "Aesthetics". */
 .pop {
-  background: var(--panel-2);
-  background: light-dark(var(--panel), var(--panel-2));
-  border: 1px solid var(--line-2);
+  background: var(--popover);
+  border: 1px solid var(--pop-line);
   box-shadow: var(--highlight), var(--pop-shadow);
 }
 
@@ -1843,7 +1848,7 @@ html[data-desktop] [data-shell-sidebar] {
   transition: width 200ms var(--ease-drawer);
 }
 html[data-desktop] [data-shell-sidebar] > * {
-  width: 14rem;
+  width: 15rem;
 }
 html[data-desktop][data-sidebar="hidden"] [data-shell-sidebar] {
   width: 0;
@@ -1986,6 +1991,31 @@ html[data-desktop="mac"][data-window="main"] [data-shell] {
 }
 .bot-row-in {
   animation: bot-row-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+/* Rows being put in another order (components/workspace/reorder.tsx): the one that's held floats a
+   step up under the pointer, and the others slide out of its way. */
+[data-reordering] > [data-row] {
+  pointer-events: none;
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+[data-reordering] > [data-row][data-lifted] {
+  position: relative;
+  z-index: 1;
+  border-radius: 8px;
+  background: var(--panel-2);
+  background: light-dark(var(--panel), var(--panel-2));
+  box-shadow: var(--highlight), 0 0 0 1px var(--line-2), var(--pop-shadow);
+  transition: none;
+}
+html.reordering,
+html.reordering * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-reordering] > [data-row] {
+    transition: none;
+  }
 }
 /* A turn a link landed on: a faint wash that fades. */
 @keyframes bot-landed {

@@ -718,6 +718,14 @@ the repository's lifecycle policy never expires, and takes the tag off images th
 needs. On a stack from before that rule, a deploy replaces tasks once the tasks' image is 25 images
 old.
 
+**A crash.** When the process serving dies after at least `ROLL_SWAP_RESTART_AFTER` seconds (600)
+and no swap is under way, its supervisor starts the same build again in another slot, on the
+sockets that stayed open: a few seconds, in which new connections wait instead of failing. Before,
+the task stopped and ECS took about 40 s to bring the node back, long enough on 23 December 2026
+for one repeated request to kill all three nodes before the first was back. A process that dies
+sooner still stops its task, so a build that crashes is rolled back as in step 4. Either way it's
+mailed (["Alerts"](#alerts)). `supervise` itself only changes when tasks are replaced.
+
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
 does (`supervise::PROTOCOL`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
@@ -766,8 +774,8 @@ stack update's change reaches the nodes even if a deploy got in its way.
   either to save money once losing a zone's capacity for a while is acceptable.
 - `InstanceType`, `InstanceType2` and `InstanceType3` (t4g.medium, c6g.large, c7g.large: same
   size) are tried in order, so one type running out in a zone doesn't stop a launch.
-- A stopping node drains: it fails its health check, the NLB takes it out within about 15 s, it
-  hands its leases over and exits, within 120 s. Spot's two-minute notice, scale-in and instance
+- A stopping node drains: it fails its health check, the NLB takes it out within about 25 s while it
+  goes on serving for 40 s, then it hands its leases over and exits, within 120 s. Spot's two-minute notice, scale-in and instance
   refreshes all drain the node first (ECS managed draining).
 - New ECS-optimized AMIs: update the stack (the launch template reads the latest AMI from SSM),
   then replace instances gradually:
@@ -783,7 +791,7 @@ stack update's change reaches the nodes even if a deploy got in its way.
 | --- | --- | --- |
 | `roll-cloud-healthy-nodes` | fewer healthy nodes behind the NLB than `Nodes`, for 3 minutes | fails the bake |
 | `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes, beyond the health checks of instances without a node (`HealthCheckResetsPerHost` for each unhealthy one) | yes |
-| `roll-cloud-task-failures` | a node crashed, failed to start or failed its health checks, in the last 5 minutes | yes |
+| `roll-cloud-task-failures` | a node's task stopped: it crashed soon after its start, failed to start or failed its health checks, in the last 5 minutes | yes |
 | `roll-cloud-errors` | more than `ErrorsPerMinute` HTTP 5xx answers, in 3 of 5 minutes | yes |
 | `roll-cloud-latency` | the slowest p99 time to the response head of code, postgres, redis, storage, nosql or tasks above `LatencyP99Ms`, in 3 of 5 minutes | yes |
 | `roll-cloud-handoff-failures` | a lease handoff failed (timed out with requests in flight, its release not written, or left by a drain), in the last 5 minutes | yes |
@@ -798,6 +806,28 @@ The bake watches every alarm in the `DeployAlarms` output; ECS rolls a deploy ba
 Format records (docs/cloud/README.md, "Logs" and "Metrics"), and the error-log count from a
 metric filter. Logs are in the `/roll-cloud/nodes` log group for 30 days. A shell on a node: `aws ssm start-session
 --target <instance id>`; there is no SSH.
+
+### Alerts
+
+The alarms above only roll deploys back. `aws/roll-alerts.yaml` is the stack that tells people, by
+mail through an SNS topic whose subscriptions are confirmed already (`TopicArn`):
+
+| alarm | mails when |
+| --- | --- |
+| `roll-cloud-site-down`, `roll-cloud-api-down` | `https://roll.sh/` or `https://api.roll.sh/v1/info` fails from outside AWS (Route 53's checkers, every 30 s) |
+| `roll-cloud-crashes` | rolld or the dashboard's server died while serving, whether or not its task stopped |
+| `roll-cloud-fleet` | `healthy-nodes`, `task-failures` or `errors` is in ALARM |
+
+`latency` isn't mailed: it goes off by itself. The stack is its own, so a change to it never touches
+the fleet:
+
+```sh
+aws cloudformation deploy --stack-name roll-alerts --template-file deploy/cloud/aws/roll-alerts.yaml \
+  --parameter-overrides TopicArn=<topic>
+```
+
+On 22 December 2026 three alarms fired for the crash that took roll.sh down a day later, and nobody
+was told. A crash on one node is mailed because the next request may repeat it on another.
 
 ## Check the files locally
 

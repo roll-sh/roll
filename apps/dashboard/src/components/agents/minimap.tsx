@@ -104,7 +104,7 @@ export function Minimap({
       hidden
       aria-hidden
       data-minimap
-      className="chrome-in absolute right-3 bottom-13 overflow-hidden rounded-[10px] border border-line-2 shadow-pop inset-shadow-highlight glass max-sm:hidden"
+      className="chrome-in absolute right-3 bottom-13 overflow-hidden rounded-[10px] border border-pop shadow-pop inset-shadow-highlight glass max-sm:hidden"
       style={{ width: W, height: H }}
       onPointerDown={(ev) => {
         ev.stopPropagation();

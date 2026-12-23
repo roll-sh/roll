@@ -14,6 +14,10 @@
 //!    SIGUSR2 (the handover: it stops accepting at once, hands its leases over as on SIGTERM, and
 //!    exits). The sockets stay open in the supervisor throughout, so no connection is refused.
 //!
+//! A child that dies after serving well for a while is started again here, on the sockets still open
+//! ([`Supervisor::restart`]): seconds, where the task's replacement takes most of a minute, long
+//! enough for one bad request to take the next nodes down too (23 December 2026).
+//!
 //! A rollback is the same steps back to the build before (kept on disk; `back` lets it start
 //! whatever memory is free). A record for another image is ignored, but for the slow path's
 //! `before`. What runs only ever comes from roll's own build: the release prefixes are written by
@@ -114,6 +118,11 @@ pub struct SuperviseArgs {
     /// rollback's start isn't checked.
     #[arg(long, env = "ROLL_SWAP_MIN_MEMORY_MB", default_value_t = 0)]
     min_memory_mb: u64,
+    /// A child that dies after serving this long (seconds) is started again in place. Sooner, the
+    /// supervisor exits with it: a build that keeps crashing stops the task, which is what rolls a
+    /// deploy back, so this stays longer than deploy.sh watches one (`WATCH_SECONDS`).
+    #[arg(long, env = "ROLL_SWAP_RESTART_AFTER", default_value_t = 600)]
+    restart_after_s: u64,
     #[arg(long, env = "ROLL_LOG_FORMAT", value_enum, default_value_t)]
     log_format: LogFormat,
 }
@@ -889,6 +898,31 @@ impl Supervisor {
         });
     }
 
+    /// Start the serving build again after it died, in another slot: rolld comes back as another
+    /// node of the cluster, as after a swap, and the dead one's leases lapse. False, with nothing
+    /// changed, when it hadn't served long enough or a swap is under way: the task goes, as a deploy
+    /// expects.
+    async fn restart(&mut self) -> anyhow::Result<bool> {
+        let served = self.current.started.elapsed();
+        if !self.current.ready || served < Duration::from_secs(self.ctx.args.restart_after_s) || self.staged.is_some() || !self.room() {
+            return Ok(false);
+        }
+        let release = prepare(self.ctx.clone(), self.current.tag.clone()).await?;
+        let slot = self.free_slot().expect("room");
+        let new = spawn(&self.ctx, &mut self.slots, &release, slot, false).await?;
+        set_oom_score(&new, OOM_SERVING);
+        let dead = std::mem::replace(&mut self.current, new);
+        warn!(tag = %dead.tag, served_s = served.as_secs(), "supervise: started it again here");
+        for f in [&dead.ready_file, &dead.serving_file] {
+            let _ = tokio::fs::remove_file(f).await;
+        }
+        if self.component() == Component::Rolld {
+            remove_dir(self.home_of(dead.slot)).await;
+        }
+        self.slots[dead.slot].busy = false;
+        Ok(true)
+    }
+
     fn fail(&mut self, tag: String, error: String) {
         self.failed = Some(Failed { tag, error, at: Instant::now(), desired: self.desired.clone() });
     }
@@ -921,6 +955,14 @@ impl Supervisor {
                 Event::Stop => return Ok(self.shutdown().await),
                 Event::CurrentExited(s) => {
                     error!(tag = %self.current.tag, code = exit_code(&s), "supervise: the serving child exited");
+                    match self.restart().await {
+                        Ok(true) => {
+                            self.report().await;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => error!(error = %format!("{e:#}"), "supervise: couldn't start it again here"),
+                    }
                     if let Some(staged) = self.staged.take() {
                         self.retire(staged, libc::SIGTERM);
                     }

@@ -462,6 +462,13 @@ async fn prices_to_the_nanodollar() {
         w.statement("org_acme", "2026-12")["usage_usd"],
         nov["usage_usd"]
     );
+    // By day (UTC), today the last: hours over a midnight (and a month's end) are each day's own.
+    w.feed(vec![iv(9, "org_days", "m_long", "shared", 2, 4, 8, "running", false, 1, at("2026-12", -36 * HOUR), 48 * HOUR)]);
+    w.b.tick().await.unwrap();
+    let d = w.b.days("org_days").unwrap();
+    let used: Vec<&str> = d["usd"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|v| v.parse::<f64>().unwrap() > 0.0).collect();
+    assert_eq!(d["usd"].as_array().map(Vec::len), Some(30));
+    assert_eq!(used, ["0.079200000", "0.158400000", "0.079200000"], "{d}");
     // roll's own machines (the operator's sandboxes, account `roll`) aren't billed: no account,
     // no quotas pushed.
     w.feed(vec![iv(
@@ -527,6 +534,11 @@ async fn sleeping_disk_is_free_up_to_the_plans() {
     let settled = w.statement("org_acme", "2026-12");
     assert_eq!((&settled["state"], &settled["asleep_free_gb"]), (&json!("settled"), &json!(40)));
     assert_eq!(settled["usage_usd"], st["usage_usd"]);
+    // Its days are charged as the month was: December's 29 in the last 30, half of each free.
+    let days = |account| w.b.days(account).unwrap()["usd"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let charged = [vec!["0.096000000"; 29], vec!["0.000000000"]].concat();
+    assert_eq!(days("org_acme"), charged);
+    assert_eq!(days("usr_ada"), ["0.000000000"; 30]);
 }
 
 #[tokio::test]
