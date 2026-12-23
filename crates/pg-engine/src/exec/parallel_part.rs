@@ -343,7 +343,7 @@ fn part_initplans(p: &Plan, out: &mut Vec<Expr>) {
         e.walk(&mut |x| {
             if let Expr::Subquery(s) = x
                 && s.params.is_empty() && s.func.is_none()
-                && matches!(s.kind, SubqueryKind::Scalar | SubqueryKind::Exists | SubqueryKind::Array)
+                && matches!(s.kind, SubqueryKind::Scalar | SubqueryKind::Exists | SubqueryKind::Array { .. })
                 && !super::reads_enclosing(&s.plan, 0)
                 && !out.iter().any(|e| matches!(e, Expr::Subquery(t) if t.id == s.id))
             {

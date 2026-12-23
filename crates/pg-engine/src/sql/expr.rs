@@ -30,8 +30,9 @@ pub enum SubqueryKind {
     Any,
     /// `x op ALL (SELECT …)`
     All,
-    /// `ARRAY(SELECT …)`
-    Array,
+    /// `ARRAY(SELECT …)`. The input type distinguishes a NULL array from a NULL
+    /// element even though the result type is the same.
+    Array { nested: bool },
     /// `ROW(a, …) op (SELECT x, …)`, correlated: the subquery's one row (NULL without
     /// one) compared with `left` by `ops` (ROWCOMPARE_SUBLINK).
     RowCompare,
@@ -1623,7 +1624,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
             for i in items {
                 vals.push(eval(i, row, ctx)?);
             }
-            build_array(elem, vals)
+            let nested = items.first().is_some_and(|e| e.ty().is_array());
+            build_array(elem, vals, nested)
         }
         Expr::Row(items, _) => {
             let mut vals = Vec::with_capacity(items.len());
@@ -1849,14 +1851,17 @@ pub fn array_op(
 }
 
 /// ARRAY[...]: nested arrays of equal shape become a multi-dimensional array.
-pub fn build_array(elem: DataType, vals: Vec<Value>) -> Result<Value> {
+pub fn build_array(elem: DataType, vals: Vec<Value>, nested: bool) -> Result<Value> {
     if vals.is_empty() {
         return Ok(Value::Array(Arc::new(ArrayValue::empty(elem))));
     }
-    let nested = vals.iter().any(|v| matches!(v, Value::Array(_)));
     // (int2vector and oidvector values are elements, not sub-arrays)
     if !nested || elem.is_array() || matches!(elem, DataType::Int2Vector | DataType::OidVector) {
         return Ok(Value::Array(Arc::new(ArrayValue::from_vec(elem, vals))));
+    }
+    // A constructor made entirely of NULL or empty subarrays is empty.
+    if vals.iter().all(|v| v.is_null() || matches!(v, Value::Array(a) if a.is_empty())) {
+        return Ok(Value::Array(Arc::new(ArrayValue::empty(elem))));
     }
     // Multi-dimensional: all sub-arrays must have the same dimensions.
     let mut dims: Option<Vec<(usize, i32)>> = None;
@@ -1889,11 +1894,8 @@ pub fn build_array(elem: DataType, vals: Vec<Value>) -> Result<Value> {
         }
     }
     let inner = dims.unwrap_or_default();
-    if inner.is_empty() {
-        return Ok(Value::Array(Arc::new(ArrayValue::empty(elem))));
-    }
     let mut all_dims = vec![(vals.len(), 1)];
-    all_dims.extend(inner.iter().map(|(l, _)| (*l, 1)));
+    all_dims.extend(inner);
     if all_dims.len() > 6 {
         bail!(
             PROGRAM_LIMIT_EXCEEDED,

@@ -22,9 +22,10 @@
 //! index  = per block: last key, offset, length, entry count
 //! ```
 //!
-//! A build reads both; it refuses a file (and a manifest) of a format past `FORMAT`.
+//! The SST footer version and the manifest version (`STORE_FORMAT`) are separate.
 
 use super::cache::{BlockCache, Buf, CachedBlock};
+use super::order;
 use crate::error::{Result, internal};
 use bytes::Bytes;
 use std::fs::File;
@@ -226,6 +227,19 @@ pub struct SstMeta {
     pub first_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
     pub last_key: Vec<u8>,
+    /// An L1 file made a separate input by the upgrade. Its timestamps
+    /// can interleave with other files until they are compacted together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlap: bool,
+    /// May contain a user key extending another. Older writers didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefixes: Option<bool>,
+    /// Checked legacy file. Reconstruct only these physical block
+    /// ranges [start, end) on reopen. Empty means already in order.
+    /// A repaired file must keep its physical block count and numbering
+    /// until compaction. Both mark_dead and clipped skip legacy_order() files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_spans: Option<Box<[(u32, u32)]>>,
     pub min_ts: u64,
     pub max_ts: u64,
     /// A transaction's spilled run linked in as its commit's file (`Store::commit_sorted`):
@@ -563,6 +577,7 @@ pub struct SstWriter {
     offset: u64,
     entries: u64,
     first_key: Option<Vec<u8>>,
+    prefixes: bool,
     min_ts: u64,
     max_ts: u64,
     codec: Codec,
@@ -816,6 +831,7 @@ impl SstWriter {
             offset: 0,
             entries: 0,
             first_key: None,
+            prefixes: false,
             min_ts: u64::MAX,
             max_ts: 0,
             codec,
@@ -847,6 +863,7 @@ impl SstWriter {
     /// (blocks held for a dictionary are written with `f`'s), compressing as `f`'s blocks are
     /// read (a file with a dictionary; without one, a writer that doesn't compress).
     pub fn can_copy_from(&self, f: &Arc<SstReader>) -> bool {
+        if f.legacy_order() { return false; }
         match &self.adopted {
             Some(a) => Arc::ptr_eq(a, f),
             None => {
@@ -906,6 +923,11 @@ impl SstWriter {
         if self.first_key.is_none() {
             self.first_key = Some(first.ok_or_else(|| internal("a copied block's first key"))?.to_vec());
         }
+        // Each copied block is prefix-free. A newly inserted predecessor
+        // might be a prefix of the first key in the copied block.
+        self.prefixes |= self.entries > 0 && (b == 0 || self.adopted.as_ref().is_none_or(|f| {
+            f.prefixes() || user_key(&self.prev_key) != user_key(f.block_last_key(b - 1))
+        }));
         self.out.write_all(data)?;
         self.index.push((last.to_vec(), self.offset, data.len() as u32, n));
         self.offset += data.len() as u64;
@@ -982,6 +1004,11 @@ impl SstWriter {
     pub fn add_from(&mut self, key: &[u8], value: Option<&[u8]>, from: Option<u64>) -> Result<()> {
         if self.first_key.is_none() {
             self.first_key = Some(key.to_vec());
+        } else if key.len() > self.prev_key.len() && key.len() > 8 && user_key(key).starts_with(user_key(&self.prev_key)) {
+            // Restart comparisons and shared-prefix runs within a block can
+            // still use byte order. The block index must compare versions.
+            self.prefixes = true;
+            self.finish_block()?;
         }
         let at_start = self.block_entries == 0;
         if self.v2 {
@@ -1056,6 +1083,9 @@ impl SstWriter {
     pub fn add_index_entry(&mut self, ukey: &[u8], version: &[u8; 8], table: &[u8], tail: usize) -> Result<()> {
         let ulen = ukey.len();
         let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        if restart && !self.prev_key.is_empty() && ulen > self.prev_key.len() - 8 && ukey.starts_with(user_key(&self.prev_key)) {
+            return self.add_index_entry_whole(ukey, version, table, tail);
+        }
         // (The bytes shared with the key before: found inside both user keys, they are the
         // whole keys' shared bytes too.)
         let common = if restart {
@@ -1648,6 +1678,9 @@ impl SstWriter {
             size: self.offset,
             entries: self.entries,
             first_key: self.first_key.unwrap_or_default(),
+            prefixes: Some(self.prefixes),
+            legacy_spans: None,
+            overlap: false,
             last_key: self.prev_key,
             min_ts: if self.min_ts == u64::MAX {
                 0
@@ -1719,7 +1752,10 @@ impl SstWriter {
     }
 }
 
+mod legacy;
+
 pub struct SstReader {
+    legacy: Box<[legacy::Source]>,
     pub meta: SstMeta,
     file: File,
     path: PathBuf,
@@ -2398,6 +2434,22 @@ impl Block {
         true
     }
 
+    /// Blocks contain no prefix pairs. A raw lower bound for a user
+    /// key can still stop on a shorter key's timestamp.
+    pub(super) fn seek_user(&self, key: &[u8], pos: &mut BlockPos) {
+        self.seek(key, pos);
+        while pos.index() < self.len() && user_key(pos.key()) < key {
+            self.step(pos);
+        }
+    }
+
+    pub(super) fn seek_version(&self, key: &[u8], pos: &mut BlockPos) {
+        self.seek_user(user_key(key), pos);
+        if pos.index() < self.len() && user_key(pos.key()) == user_key(key) && pos.key() < key {
+            self.seek_on(key, pos);
+        }
+    }
+
     /// `pos` at the first entry whose key is >= `key` (`len`: none).
     pub fn seek(&self, key: &[u8], pos: &mut BlockPos) {
         self.seek_from(self.restart_for(key), key, pos)
@@ -2819,7 +2871,7 @@ impl Block {
         // (Two loops: without a stop the one runs before it had, which inlines as that one did.)
         match (stop, ov) {
             // (No entry of the list in the block: none stops the run.)
-            (_, Some(o)) if o.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) => self.run_rows_to::<false, false, Overlay, false>(pos, ts, max, resolve, batch, &[], None, 0, None),
+            (_, Some(o)) if o.stop().is_none_or(|s| self.last_key().is_some_and(|l| order::cmp(l, s).is_lt())) => self.run_rows_to::<false, false, Overlay, false>(pos, ts, max, resolve, batch, &[], None, 0, None),
             (_, Some(o)) => self.run_rows_to::<true, false, O, false>(pos, ts, max, resolve, batch, &[], Some(o), 0, None),
             (None, None) => self.run_rows_to::<false, false, Overlay, false>(pos, ts, max, resolve, batch, &[], None, 0, None),
             (Some(s), None) => self.run_rows_to::<true, false, Overlay, false>(pos, ts, max, resolve, batch, s, None, 0, None),
@@ -3496,7 +3548,7 @@ impl Block {
         // (No entry of the list in the block: none stops the run. Its own instance (`O`'s, with no
         // list), not `run_rows_col`'s: a second caller of that one took it out of `Cursor::
         // run_into_cols`, where it is inlined (range reads with nothing over the table +0.9%).)
-        match ov.stop().is_none_or(|s| self.last_key().is_some_and(|l| short_cmp(l, s).is_lt())) {
+        match ov.stop().is_none_or(|s| self.last_key().is_some_and(|l| order::cmp(l, s).is_lt())) {
             true => self.run_rows_to::<false, true, O, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy)),
             false => self.run_rows_to::<true, true, O, false>(pos, ts, max, false, batch, &[], Some(ov), cbuf, Some(lazy)),
         }
@@ -3566,7 +3618,7 @@ impl Block {
         // known, as when the last row's user key begins `stop`: every key is compared.)
         let mut stop = match (STOP, &ov) {
             (false, _) => None,
-            (true, Some(o)) => o.stop_w().map(|(w, sl)| stop_in(w, sl, &kb, short.then_some(klen))),
+            (true, Some(o)) => o.stop_w().map(|(w, sl)| stop_in(w, sl - 8, &kb, short.then_some(klen))),
             (true, None) => Some(stop_at(stop, &kb, short.then_some(klen))),
         };
         let own = self.version() <= ts;
@@ -3649,7 +3701,7 @@ impl Block {
                             }
                             // (The list's next entry past the block: no stop for the rest of it.)
                             if let Some((w, sl, _)) = &stop
-                                && self.last_key().is_some_and(|l| short_cmp(l, &w[..*sl]).is_lt())
+                                && self.last_key().is_some_and(|l| short_cmp(user_key(l), &w[..*sl]).is_lt())
                             {
                                 stop = None;
                             }
@@ -3990,10 +4042,10 @@ impl<'a> Sides<'a> {
     pub fn new(ts: u64, resolve: bool, end: Option<&[u8]>) -> Option<Sides<'a>> {
         let mut x = Sides { s: smallvec::SmallVec::new(), cur: 0, ts, resolve, limit: [0; ZK], limit_len: 0, limited: false, limit_taken: false, done: [0; ZK], done_len: usize::MAX, base_max: u64::MAX, last: 0, undone: false, taken: 0 };
         if let Some(e) = end {
-            if e.len() > ZK {
+            if e.len() + 8 > ZK {
                 return None;
             }
-            (x.limit, x.limit_len, x.limited) = (key_buf(e), e.len(), true);
+            (x.limit, x.limit_len, x.limited) = (key_buf(e), e.len() + 8, true);
         }
         Some(x)
     }
@@ -4005,7 +4057,7 @@ impl<'a> Sides<'a> {
             return false;
         }
         let w = key_buf(k);
-        if !self.limited || cmp_keys(&w, k.len(), &self.limit, self.limit_len).is_lt() {
+        if !self.limited || cmp_versions(&w, k.len(), &self.limit, self.limit_len).is_lt() {
             (self.limit, self.limit_len, self.limited, self.limit_taken) = (w, k.len(), true, true);
         }
         true
@@ -4074,7 +4126,7 @@ impl<'a> Sides<'a> {
     #[inline(always)]
     fn within(&self, k: &[u8; ZK], kl: usize) -> bool {
         !self.limited
-            || match cmp_keys(k, kl, &self.limit, self.limit_len) {
+            || match cmp_versions(k, kl, &self.limit, self.limit_len) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => self.limit_taken,
                 std::cmp::Ordering::Greater => false,
@@ -4100,7 +4152,7 @@ impl<'a> Sides<'a> {
                 continue;
             }
             let ((a, an), (b, bn)) = (self.s[j].key(), self.s[m].key());
-            if cmp_keys(a, an, b, bn).is_lt() {
+            if cmp_versions(a, an, b, bn).is_lt() {
                 m = j;
             }
         }
@@ -4142,7 +4194,7 @@ impl<'a> Sides<'a> {
             let (k, kl) = self.s[j].key();
             (*k, kl)
         };
-        if !self.limited || cmp_keys(&k, kl, &self.limit, self.limit_len).is_le() {
+        if !self.limited || cmp_versions(&k, kl, &self.limit, self.limit_len).is_le() {
             (self.limit, self.limit_len, self.limited, self.limit_taken) = (k, kl, true, false);
         }
         self.s[j].live = false;
@@ -4163,13 +4215,13 @@ impl Sides<'_> {
     #[inline(always)]
     pub(crate) fn limit_in(&self, blk: &Block) -> Option<&[u8]> {
         let l = &self.limit[..self.limit_len];
-        (self.limited && blk.last_key().is_some_and(|k| short_cmp(l, k).is_le())).then_some(l)
+        (self.limited && blk.last_key().is_some_and(|k| order::cmp(l, k).is_le())).then_some(user_key(l))
     }
 
     /// Whether storage key `k` is before the limit (a row of the oldest source a run may take).
     #[inline(always)]
     pub fn before_limit(&self, k: &[u8]) -> bool {
-        !self.limited || short_cmp(k, &self.limit[..self.limit_len]).is_lt()
+        !self.limited || order::cmp(k, &self.limit[..self.limit_len]).is_lt()
     }
 
     /// The other sources' entries up to the batch's last row put in among the rows from `r0` on
@@ -4326,7 +4378,7 @@ impl Sides<'_> {
     #[inline(never)]
     fn undo(&mut self, blk: &Block, pos: &mut BlockPos, batch: &mut super::batch::RowBatch, j: usize, u: &[u8]) {
         batch.truncate(j);
-        blk.seek(u, pos);
+        blk.seek_user(u, pos);
         self.undone = true;
     }
 
@@ -4353,9 +4405,9 @@ impl Sides<'_> {
         batch.truncate(j);
         let mut to = u.to_vec();
         if !whole {
-            to.extend_from_slice(&[0xFF; 9]);
+            to.push(0);
         }
-        blk.seek(&to, pos);
+        blk.seek_user(&to, pos);
         self.undone = true;
     }
 }
@@ -4401,10 +4453,15 @@ struct OvEnt {
 /// A key against a limit in a buffer (its first `n` bytes).
 #[inline(always)]
 fn sst_cmp_limit(k: &[u8], w: &[u8; ZK], n: usize) -> std::cmp::Ordering {
-    short_cmp(k, &w[..n])
+    order::cmp(k, &w[..n])
 }
 
 /// Two keys in buffers, as `cmp` of their first `an` and `bn` bytes.
+#[inline(always)]
+fn cmp_versions(a: &[u8; ZK], an: usize, b: &[u8; ZK], bn: usize) -> std::cmp::Ordering {
+    if an == bn { cmp_words(a, b, an) } else { order::cmp(&a[..an], &b[..bn]) }
+}
+
 #[inline(always)]
 fn cmp_keys(a: &[u8; ZK], an: usize, b: &[u8; ZK], bn: usize) -> std::cmp::Ordering {
     cmp_words(a, b, an.min(bn)).then(an.cmp(&bn))
@@ -4449,6 +4506,20 @@ impl Overlay {
         self.ents[j].src as usize
     }
 
+    /// The first stop after clearing an overlay, before all versions
+    /// of the exclusive upper bound. Write directly into its key buffer.
+    pub fn limit_at_user(&mut self, k: &[u8]) -> bool {
+        debug_assert!(!self.limited);
+        if k.len() > ZK - 8 {
+            return false;
+        }
+        self.limit = [0; ZK];
+        self.limit[..k.len()].copy_from_slice(k);
+        self.limit_len = k.len() + 8;
+        self.limited = true;
+        true
+    }
+
     /// A run stops at `k` (a source's first entry not read, or the scan's end) once past the
     /// entries below it, when below the limit set: those at or past it are left out. False: a
     /// key too long to be a stop (no list then).
@@ -4458,7 +4529,7 @@ impl Overlay {
         }
         let mut w = [0u8; ZK];
         w[..k.len()].copy_from_slice(k);
-        if !self.limited || cmp_keys(&w, k.len(), &self.limit, self.limit_len).is_lt() {
+        if !self.limited || cmp_versions(&w, k.len(), &self.limit, self.limit_len).is_lt() {
             (self.limit, self.limit_len, self.limited) = (w, k.len(), true);
         }
         true
@@ -4472,7 +4543,7 @@ impl Overlay {
     /// The entries in key order (each source's, `next_source`, merged), those at or past the
     /// limit left out.
     pub fn finish(&mut self) {
-        let ord = |a: &OvEnt, b: &OvEnt| cmp_keys(&a.key, a.klen as usize, &b.key, b.klen as usize);
+        let ord = |a: &OvEnt, b: &OvEnt| cmp_versions(&a.key, a.klen as usize, &b.key, b.klen as usize);
         // (The sources with entries, each from where it's at to where the next begins.)
         let n = self.ents.len() as u32;
         let mut at: smallvec::SmallVec<[(u32, u32); 8]> = smallvec::SmallVec::new();
@@ -4502,7 +4573,7 @@ impl Overlay {
         debug_assert!(self.ents.is_sorted_by(|a, b| ord(a, b).is_lt()));
         if self.limited {
             let (lim, ll) = (&self.limit, self.limit_len);
-            let n = self.ents.partition_point(|e| cmp_keys(&e.key, e.klen as usize, lim, ll).is_lt());
+            let n = self.ents.partition_point(|e| cmp_versions(&e.key, e.klen as usize, lim, ll).is_lt());
             self.ents.truncate(n);
         }
     }
@@ -4545,6 +4616,9 @@ impl Overlay {
             let kl = e.klen as usize;
             let ul = kl - 8;
             let ver: [u8; 8] = e.key[ul..kl].try_into().unwrap();
+            if nk < ul && cmp_words(kb, &e.key, nk).is_eq() {
+                return Took::Row;
+            }
             let same = nk == ul && cmp_words(kb, &e.key, nk).is_eq();
             // (A newer version of the key than the entry's, as when the run's block is newer
             // than a source of the list: the run's entry first, the entry passed after it.)
@@ -4564,7 +4638,7 @@ impl Overlay {
             }
             let skip = e.vis && same;
             self.at += 1;
-            *stop = self.stop_w().map(|(w, sl)| stop_in(w, sl, kb, None));
+            *stop = self.stop_w().map(|(w, sl)| stop_in(w, sl - 8, kb, None));
             if skip {
                 return Took::Skip;
             }
@@ -4657,6 +4731,11 @@ impl<'a> ZipSide<'a> {
     #[inline(always)]
     fn ver(&self) -> u64 {
         !u64::from_be_bytes(self.k[self.klen - 8..self.klen].try_into().unwrap())
+    }
+
+    #[inline]
+    fn before(&self, other: &Self) -> bool {
+        cmp_versions(&self.k, self.klen, &other.k, other.klen).is_lt()
     }
 
     /// On to the next entry; false when it is past the block or its key is too long for `k`
@@ -4815,13 +4894,10 @@ impl<'a> ZipBound<'a> {
     #[inline(always)]
     fn past(&self, k: &[u8; ZK], klen: usize) -> bool {
         let blen = self.b.len();
-        if blen > ZK {
-            return &k[..klen] >= self.b;
+        if blen != klen {
+            return !order::cmp(&k[..klen], self.b).is_lt();
         }
-        match cmp_words(k, &self.w, klen.min(blen)) {
-            std::cmp::Ordering::Equal => klen >= blen,
-            o => o.is_gt(),
-        }
+        !cmp_words(k, &self.w, klen).is_lt()
     }
 }
 
@@ -4916,7 +4992,7 @@ fn zip_n<const N: usize>(
             }
         } else {
             for j in 1..N {
-                if cmp_words(&s[j].k, &s[m].k, s[j].klen.min(s[m].klen)).is_lt() {
+                if s[j].before(&s[m]) {
                     m = j;
                 }
             }
@@ -5017,7 +5093,7 @@ fn entries_n<const N: usize>(s: &mut [ZipSide; N], bound: Option<&[u8]>, f: &mut
     loop {
         let mut m = 0;
         for j in 1..N {
-            if cmp_words(&s[j].k, &s[m].k, s[j].klen.min(s[m].klen)).is_lt() {
+            if s[j].before(&s[m]) {
                 m = j;
             }
         }
@@ -5261,18 +5337,23 @@ impl Block {
             let suffix = &raw[pos..pos + unshared];
             // (What the key shares with the one before: the file's count may stop short, at
             // its restarts.)
-            let common = shared + key[shared..].iter().zip(suffix).take_while(|(a, b)| a == b).count();
+            let prev_len = key.len();
+            let mut common = shared + key[shared..].iter().zip(suffix).take_while(|(a, b)| a == b).count();
             key.truncate(shared);
             key.extend_from_slice(suffix);
             let mut value = (vl > 0).then(|| &raw[pos + unshared..end]);
             pos = end;
             let klen = key.len();
+            let mut original = [0; 8];
             if let Some(v) = link {
-                // (User keys are prefix-free: what two keys share ends before either's
-                // version, so no later key's shared bytes reach the version set here.)
-                if klen < 8 || common > klen - 8 {
+                // Old linked runs could share bytes of a version with
+                // the next user's extension. Keep the original version
+                // for decoding that key, never for sharing its new one.
+                if klen < 8 {
                     return Err(bad());
                 }
+                common = common.min(prev_len.saturating_sub(8)).min(klen - 8);
+                original.copy_from_slice(&key[klen - 8..]);
                 key[klen - 8..].copy_from_slice(&v);
                 // (A run's value: a tag (1: present, 2: a command id follows), then it.)
                 value = match value {
@@ -5317,6 +5398,9 @@ impl Block {
             out.extend_from_slice(&key[share..ukey]);
             if let (Some(v), None) = (value, tail) {
                 vals.extend_from_slice(v);
+            }
+            if link.is_some() && pos < raw.len() {
+                key[klen - 8..].copy_from_slice(&original);
             }
             n += 1;
         }
@@ -5401,12 +5485,19 @@ impl Expanded {
             .then(|| &self.data[e.val_off as usize..(e.val_off + e.val_len) as usize])
     }
 
-    /// The first entry whose key is >= `key`.
+    pub(super) fn seek_user(&self, key: &[u8]) -> usize {
+        self.seek_by(|k| user_key(k) < key)
+    }
+
     pub fn seek(&self, key: &[u8]) -> usize {
+        self.seek_by(|k| k < key)
+    }
+
+    fn seek_by(&self, before: impl Fn(&[u8]) -> bool) -> usize {
         let (mut lo, mut hi) = (0, self.ents.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.key(mid) < key {
+            if before(self.key(mid)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -5620,10 +5711,7 @@ impl SstReader {
             keys: Vec::with_capacity(index_buf.len()),
             ends: Vec::with_capacity(n),
             at: Vec::with_capacity(n),
-            common: 0,
-            words: Vec::new(),
-            top: Vec::new(),
-            words2: Vec::new(),
+            ..Default::default()
         };
         for _ in 0..n {
             let kl = get_varint(&index_buf, &mut pos)? as usize;
@@ -5670,7 +5758,8 @@ impl SstReader {
             }
         }
         let cache_id = cache.next_file_id();
-        Ok(SstReader {
+        let mut reader = SstReader {
+            legacy: Box::default(),
             meta,
             file,
             path,
@@ -5688,7 +5777,17 @@ impl SstReader {
             dict_at: dict,
             index_at: (f(0), f(1)),
             rels: std::sync::OnceLock::new(),
-        })
+        };
+        if reader.meta.prefixes.is_none() {
+            reader.check_order()?;
+        }
+        if reader.meta.legacy_spans.as_ref().is_some_and(|spans| !spans.is_empty()) {
+            // A recorded repair requires prefix-aware seeks even if
+            // the manifest's redundant flag disagrees.
+            reader.meta.prefixes = Some(true);
+            reader.restore_order()?;
+        }
+        Ok(reader)
     }
 
     /// Its dictionary as the file holds it (None: it has none), read again (a compaction
@@ -5864,7 +5963,7 @@ impl SstReader {
     /// estimate record of megabytes, which a range deletion's check of the keys before it
     /// would otherwise decompress whole).
     pub fn may_hold_range(&self, start: &[u8], end: &[u8]) -> bool {
-        let b = self.index.find(start);
+        let b = self.user_block(start);
         match self.index.at.get(b) {
             None => false,
             Some(&(_, _, 1)) if !end.is_empty() => user_key(self.index.key(b)) < end,
@@ -5880,11 +5979,11 @@ impl SstReader {
         if last < lo || first > hi {
             return Ok(false);
         }
-        if first >= lo {
+        if self.legacy_order() || self.meta.overlap || first >= lo {
             return Ok(true);
         }
         // (`lo` itself sorts before each of its versions: the first entry at or past it.)
-        let i = self.find_block(lo);
+        let i = self.user_block(lo);
         if i >= self.block_count() {
             return Ok(false);
         }
@@ -5916,20 +6015,81 @@ impl SstReader {
         self.rels.get_or_init(|| super::rels::Rels::of(self))
     }
 
-    /// Index of the first block whose last key is >= `key`.
-    pub fn find_block(&self, key: &[u8]) -> usize {
-        self.index.find(key)
+    pub(super) fn legacy_order(&self) -> bool {
+        !self.legacy.is_empty()
+    }
+
+    fn prefixes(&self) -> bool {
+        self.meta.prefixes != Some(false)
+    }
+
+    /// The first block whose last version reaches this MVCC seek, even
+    /// when the sought user is absent and a prefix of one in the file.
+    fn lower_block(&self, seek: &[u8]) -> usize {
+        self.partition(|k| order::cmp(k, seek).is_lt())
+    }
+
+    /// Exact point probe. If the file contains the key and no prefix
+    /// pairs, a byte comparison gives the same block.
+    pub fn find_block(&self, seek: &[u8]) -> usize {
+        self.locate::<false>(seek)
+    }
+
+    fn locate<const BATCH: bool>(&self, seek: &[u8]) -> usize {
+        if self.prefixes() {
+            return self.lower_block(seek);
+        }
+        let i = self.index.find_inner::<BATCH>(seek);
+        // The byte search is exact for equal-width separators and probe,
+        // even on a miss. Keep the end offsets out of this fast path.
+        if self.index.width == seek.len() && !seek.is_empty() {
+            return i;
+        }
+        // An absent probe could be the prefix of a stored key. Don't
+        // cache a block past it as covering all the keys from the probe.
+        if (i > 0 && self.index.key(i - 1).len() > seek.len()
+            && !order::cmp(self.index.key(i - 1), seek).is_lt())
+            || (i < self.block_count() && self.index.key(i).len() < seek.len()
+                && order::cmp(self.index.key(i), seek).is_lt())
+        {
+            return self.lower_block(seek);
+        }
+        i
+    }
+
+    fn partition(&self, before: impl Fn(&[u8]) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.block_count());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if before(self.index.key(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The first block containing a user key at or past `key`.
+    pub(super) fn user_block(&self, key: &[u8]) -> usize {
+        if !self.prefixes() {
+            let i = self.index.find(key);
+            if self.index.width == key.len() + 8 || i == self.block_count() || user_key(self.index.key(i)) >= key {
+                return i;
+            }
+        }
+        self.partition(|k| user_key(k) < key)
     }
 
     /// As `find_block`, with a short search for evenly spaced keys in a batch.
     pub(super) fn find_block_batched(&self, key: &[u8]) -> usize {
-        self.index.find_inner::<true>(key)
+        self.locate::<true>(key)
     }
 
     /// Whether `key` is at or below block `b`'s last key: past a key `find_block` found in
     /// `b`, it is in `b` too.
     pub fn block_holds(&self, b: usize, key: &[u8]) -> bool {
-        b < self.index.ends.len() && key <= self.index.key(b)
+        b < self.index.ends.len() && !order::cmp(key, self.index.key(b)).is_gt()
     }
 
     pub fn block(&self, i: usize) -> Result<CachedBlock> {
@@ -5940,6 +6100,11 @@ impl SstReader {
     /// when `fill` (compaction's reads don't: nobody asks for an input's blocks again, and
     /// they would push out what readers use).
     pub fn block_with(&self, i: usize, fill: bool) -> Result<CachedBlock> {
+        let physical = match self.legacy.get(i) {
+            Some(legacy::Source::Sorted(b)) => return Ok(b.clone()),
+            Some(legacy::Source::Disk(j)) => *j,
+            None => i,
+        };
         if let Some(b) = self.cache.get(self.cache_id, i as u32) {
             return Ok(b);
         }
@@ -5950,7 +6115,7 @@ impl SstReader {
         let bulk = fill && super::in_bulk_read();
         // (A block going into the cache has its buffer in the cache's own memory, `cache::Buf`.)
         let buf = |n: usize| self.cache.buffer(self.cache_id, i as u32, n, bulk);
-        let dead = self.dead.as_ref().and_then(|d| d.block(i));
+        let dead = self.dead.as_ref().and_then(|d| d.block(physical));
         let block = self.raw_block_in(i, (fill && dead.is_none()).then_some(&buf as &dyn Fn(usize) -> Option<Buf>))?;
         if query {
             // (The bytes read from the file: the block as stored.)
@@ -6077,12 +6242,15 @@ impl SstReader {
 /// A file's blocks: each one's last key (one buffer), offset and length. A point read's
 /// `find` searches `words`, one number per block: a search over the keys themselves
 /// (a vector each) missed the cache at every step, a sixth of TPC-H q20's fetches.
+#[derive(Default)]
 struct BlockIndex {
     keys: Vec<u8>,
     ends: Vec<u32>,
     /// Each block's offset, stored length and entry count (format 2's index records it;
     /// format 1's: 0, not known).
     at: Vec<(u64, u32, u32)>,
+    /// Common length of all block separators, or zero for a mixed index.
+    width: usize,
     /// The bytes every last key starts with.
     common: usize,
     /// Each last key's 8 bytes after `common`, as a big-endian number (zeros past its
@@ -6151,8 +6319,14 @@ impl BlockIndex {
         }
         // (Sorted keys: what the first and last share, all share.)
         let (a, b) = (self.key(0), self.key(n - 1));
+        let width = a.len();
         self.common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let words: Vec<u64> = (0..n).map(|i| word(&self.key(i)[self.common..])).collect();
+        self.width = if self.ends.windows(2).all(|e| (e[1] - e[0]) as usize == width) {
+            width
+        } else {
+            0
+        };
+        let words: Vec<u64> = (0..n).map(|i| word(self.key(i).get(self.common..).unwrap_or_default())).collect();
         self.top = words.iter().step_by(TOP).copied().collect();
         let long = words.windows(RUN + 1).any(|r| r[0] == r[RUN]);
         self.words2 = if long { (0..n).map(|i| word(self.key(i).get(self.common + 8..).unwrap_or_default())).collect() } else { Vec::new() };
@@ -6327,7 +6501,7 @@ mod tests {
                 .collect();
             keys.sort();
             keys.dedup();
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), width: 0, common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             for k in &keys {
                 ix.keys.extend_from_slice(k);
                 ix.ends.push(ix.keys.len() as u32);
@@ -6357,7 +6531,7 @@ mod tests {
     fn batched_block_bounds() {
         let key = |id: u32, version: u64| [id.to_be_bytes().as_slice(), &version.to_be_bytes()].concat();
         for gap in [0, 1000] {
-            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
+            let mut ix = BlockIndex { keys: Vec::new(), ends: Vec::new(), at: Vec::new(), width: 0, common: 0, words: Vec::new(), top: Vec::new(), words2: Vec::new() };
             let mut keys = Vec::new();
             for i in 1..=256 {
                 let id = i * 5 + if i > 100 { gap } else { 0 };
@@ -6743,7 +6917,10 @@ mod tests {
             kb[..b.len()].copy_from_slice(&b);
             let m = a.len().min(b.len());
             assert_eq!(cmp_words(&ka, &kb, m), a[..m].cmp(&b[..m]), "{a:?} {b:?}");
-            assert_eq!(ZipBound::new(&b).past(&ka, a.len()), a >= b, "{a:?} {b:?}");
+            if a.len() >= 8 && b.len() >= 8 {
+                let split = |k: &[u8]| (user_key(k).to_vec(), !key_ts(k));
+                assert_eq!(ZipBound::new(&b).past(&ka, a.len()), split(&a) >= split(&b), "{a:?} {b:?}");
+            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut ones = [0u32; 64];
@@ -7081,6 +7258,12 @@ mod tests {
         out
     }
 
+    // Independent of the reader comparator. A short codec-test key
+    // has no user part, and sorts by its entire stored suffix.
+    fn mixed_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        a.split_at(a.len().saturating_sub(8)).cmp(&b.split_at(b.len().saturating_sub(8)))
+    }
+
     /// Sorted entries of every kind a file holds: a table's rows, an index's entries (derived
     /// values, other values, tombstones), the store's own keys (some too short for a version),
     /// versions not the block's.
@@ -7119,7 +7302,7 @@ mod tests {
             }
             ents.push((k, v));
         }
-        ents.sort_by(|a, b| a.0.cmp(&b.0));
+        ents.sort_by(|a, b| mixed_order(&a.0, &b.0));
         ents.dedup_by(|a, b| a.0 == b.0);
         ents
     }
@@ -7302,13 +7485,13 @@ mod tests {
             let mut got = None;
             for b in g.find_block(k)..g.block_count() {
                 let (blk, mut pos) = (g.block(b).unwrap(), BlockPos::default());
-                blk.seek(k, &mut pos);
+                blk.seek_version(k, &mut pos);
                 if pos.index() < blk.len() {
                     got = Some((pos.key().to_vec(), blk.value_ref(&pos).map(<[u8]>::to_vec)));
                     break;
                 }
             }
-            assert_eq!(got.as_ref(), live.iter().find(|(l, _)| l >= k));
+            assert_eq!(got.as_ref(), live.iter().find(|(l, _)| !mixed_order(l, k).is_lt()));
         }
         assert_eq!(read(&f), ents);
         assert_eq!(DeadSet::decode(&dead.encode()).unwrap(), dead);
@@ -7438,7 +7621,7 @@ mod tests {
     /// A linked run's block decoded in one pass reads as the relinked block does.
     #[test]
     fn linked_blocks_decode_as_relinked() {
-        let ents: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..200u32)
+        let mut ents: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..200u32)
             .map(|i| {
                 let mut k = vec![0, 0, 0x40, 0x41, 0, 0, 0, 0, 0x20, (i / 40) as u8, (i % 40) as u8];
                 k.extend_from_slice(&(!5u64).to_be_bytes());
@@ -7452,6 +7635,11 @@ mod tests {
                 (k, v)
             })
             .collect();
+        // An older run could share the first entry's entire version
+        // with a following key. Relinking must not change its user bytes.
+        let k = mvcc(b"z", 5);
+        ents.push((k.clone(), None));
+        ents.push((mvcc(&k, 5), None));
         for restart in [RESTART, 3] {
             let raw = block_bytes(&ents, restart);
             let one = Block::decode_linked(&raw, 77).unwrap();

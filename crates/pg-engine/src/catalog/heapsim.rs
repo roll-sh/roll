@@ -1275,6 +1275,31 @@ impl Heap {
         self.visible_pages.n
     }
 
+    /// On an all-visible heap, a HOT successor has a redirect at its
+    /// chain root. Require every line pointer to be a normal tuple so
+    /// physical order is also bitmap order. Count slots, not tuples.
+    pub(crate) fn bitmap_in_heap_order(&self) -> bool {
+        self.all_visible_pages() == self.nblocks()
+            && self.pages.iter().map(|p| p.lps.len()).sum::<usize>() == self.versions
+    }
+
+    /// Can an index lookup reach only all-visible pages? A bulk extension
+    /// can leave an empty tail without visibility bits, even after VACUUM.
+    /// Account for every missing bit in that tail. A set bit there could
+    /// otherwise mask a non-visible page earlier in the heap.
+    pub(crate) fn lookup_pages_visible(&self) -> bool {
+        self.pages[self.all_visible_pages() as usize..].iter().all(|p| !p.all_visible && p.lps.is_empty())
+    }
+
+    /// A bitmap visits HOT successors at their roots. When all occupied
+    /// pages are visible, each such chain has a redirect. Require only
+    /// normal line pointers and account for every missing visibility bit
+    /// in an empty tail left by bulk extension.
+    pub(crate) fn bitmap_groups_in_heap_order(&self) -> bool {
+        self.lookup_pages_visible()
+            && self.pages.iter().map(|p| p.lps.len()).sum::<usize>() == self.versions
+    }
+
     /// The pages' prune hints, and whether the TIDs stored with rows are the model's (a
     /// reader can then name a row's page by its stored TID).
     pub fn prune_hints(&self) -> (std::sync::Arc<PruneHints>, bool) {
@@ -1612,6 +1637,14 @@ impl Heap {
     /// The rows a scan of the stored data finds (inserted by a committed transaction, not
     /// deleted by one): (TID, key, tuple length), in TID order.
     pub fn committed_rows(&self, v: &Vis) -> Vec<(Tid, &[u8], u32)> {
+        let mut out = self.committed_unsorted(v);
+        out.sort_unstable_by_key(|x| x.0);
+        out
+    }
+
+    /// As above in the key map's iteration order. A packed directory
+    /// needs key order only, and often already has it.
+    pub(crate) fn committed_unsorted(&self, v: &Vis) -> Vec<(Tid, &[u8], u32)> {
         let mut out = Vec::with_capacity(self.keys.len());
         for (k, _, latest) in self.keys.iter() {
             // (`locate` from the latest version: past versions aborted to the one they replaced.)
@@ -1629,7 +1662,6 @@ impl Heap {
                 out.push((tid, k, t.len as u32));
             }
         }
-        out.sort_unstable_by_key(|x| x.0);
         out
     }
 
@@ -3088,6 +3120,17 @@ impl Heap {
             if nlps < have.map_or(0, |l| l.len()) || nlps > MAX_HEAP_TUPLES {
                 return None;
             }
+            // The common case after a load: every saved pointer is an unlinked row
+            // (code 5), already in place with the right xmin. Leave its slots packed.
+            let xmin = if flags & 16 != 0 { 2 } else { lps::SETTLED_XMIN };
+            if let Some((codes, rest)) = b.split_at_checked(nlps)
+                && codes.iter().all(|&code| code == 5)
+                && have.is_some_and(|l| l.len() == nlps && l.plain_rows(xmin))
+            {
+                *b = rest;
+                pages.push((flags, Vec::new()));
+                continue;
+            }
             let mut lps = Vec::with_capacity(nlps);
             for j in 0..nlps {
                 let code = get_varint(b)?;
@@ -3265,6 +3308,33 @@ struct PruneScratch {
 }
 
 impl Heap {
+    /// A kept model with fixed-width keys in key order. The position in
+    /// the directory is the row number, even when the TIDs are out of
+    /// order. Each entry gives the block, offset and tuple length.
+    pub(crate) fn from_sorted(fillfactor: usize, keys: &[u8], width: usize, entries: &[u8]) -> Option<Self> {
+        let (slots, tail) = entries.as_chunks::<8>();
+        if !tail.is_empty() || slots.len() >= u32::MAX as usize {
+            return None;
+        }
+        let mut h = Self::new(fillfactor);
+        let mut tids = Vec::with_capacity(slots.len());
+        for (row, &[a, b, c, d, e, f, g, i]) in slots.iter().enumerate() {
+            let tid = (u32::from_le_bytes([a, b, c, d]), u16::from_le_bytes([e, f]));
+            let len = u16::from_le_bytes([g, i]);
+            let t = Tup { row: row as u32, ..Self::new_tup(len as usize, lps::SETTLED_XMIN) };
+            if !h.place_at(tid, t) {
+                return None;
+            }
+            tids.push(tid);
+        }
+        h.keys = super::keymap::KeyMap::from_sorted(keys, width, &tids)?;
+        h.disordered = !tids.is_sorted();
+        if !h.disordered {
+            h.last_placed = Some((keys[keys.len() - width..].to_vec(), *tids.last()?));
+        }
+        Some(h)
+    }
+
     /// Put `t` at `tid` unless a tuple (or a redirect) holds that line pointer already. Pages
     /// and the line pointers before it are made as needed. Line pointers made as gaps are
     /// dead: in PostgreSQL they hold versions pruned away or still dead, which only VACUUM
@@ -3282,11 +3352,16 @@ impl Heap {
             return false;
         }
         p.set_all_visible(false, &mut self.visible_pages);
-        while p.lps.len() < off as usize {
-            p.lps.push(Lp::Dead);
-        }
         p.used += maxalign(t.len as usize);
-        p.lps.set(off as usize - 1, Lp::Normal(t));
+        let i = off as usize - 1;
+        if i < p.lps.len() {
+            p.lps.set(i, Lp::Normal(t));
+        } else {
+            while p.lps.len() < i {
+                p.lps.push(Lp::Dead);
+            }
+            p.lps.push(Lp::Normal(t));
+        }
         p.new = false;
         self.versions += 1;
         true
@@ -3734,10 +3809,16 @@ mod tests {
         assert_eq!(h.nblocks(), 6);
         assert!(h.pages[4].new);
         assert_visible_count(&h, 0);
+        h.seed_all_visible(3);
+        assert!(!h.lookup_pages_visible());
+        h.seed_all_visible(4);
+        assert!(h.lookup_pages_visible());
         h.seed_all_visible(u32::MAX);
         assert_visible_count(&h, 6);
         h.insert_unkeyed(MAX_HEAP_TUPLE_SIZE, 2, &mut mode);
         assert!(!h.pages[4].new);
+        // A visible empty last page cannot make up for the inserted row.
+        assert!(!h.lookup_pages_visible());
         assert_visible_count(&h, 5);
     }
 
@@ -3770,6 +3851,14 @@ mod tests {
         h.truncate_vm();
         assert_eq!(h.read_shape(&image), Some(()));
         assert_visible_count(&h, 2);
+
+        // Restoring the same pointers may still change every row's xmin.
+        let mut frozen = image;
+        frozen[2] |= 16;
+        assert_eq!(h.read_shape(&frozen), Some(()));
+        assert!(h.page_all_frozen(0));
+        assert_eq!(h.read_shape(&image), Some(()));
+        assert!(!h.page_all_frozen(0));
 
         let mut empty = Heap::new(100);
         assert_eq!(empty.read_shape(&[0, 0, 0, 0]), Some(()));

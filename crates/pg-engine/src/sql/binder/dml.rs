@@ -715,6 +715,7 @@ impl Binder<'_, '_> {
                     }
                 }
                 r.exists_col = Some(at + block);
+                r.qualified_only = true;
                 self.level().scope.rels.push(r);
             }
         }
@@ -3062,7 +3063,13 @@ impl Binder<'_, '_> {
         }
         self.unreachable = Vec::new();
 
-        // RETURNING sees both, then merge_action().
+        // RETURNING sees both, then merge_action(). The join flag distinguishes a missing
+        // source from a real row whose fields are all NULL.
+        if let Some(col) = flag {
+            for r in &mut full.rels[..tgt] {
+                r.exists_col = Some(col);
+            }
+        }
         self.level().scope = full;
         let width = off + nt;
         let lvl = self.levels.len() - 1;

@@ -3158,7 +3158,7 @@ fn initplan_sublink(s: &crate::sql::expr::Subquery) -> bool {
     s.call.is_none()
         && matches!(
             s.kind,
-            crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Exists | crate::sql::expr::SubqueryKind::Array
+            crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Exists | crate::sql::expr::SubqueryKind::Array { .. }
         )
         && !s.params.iter().any(|p| !p.columns().is_empty())
         && !crate::exec::reads_enclosing(&s.plan, 0)

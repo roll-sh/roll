@@ -1,0 +1,44 @@
+> SELECT timestamp 'infinity' AT TIME ZONE interval '1 month', timestamptz '-infinity' AT TIME ZONE interval '1 day'
+timezone:timestamptz | timezone:timestamp
+infinity | -infinity
+-- SELECT 1
+
+> SELECT timestamp '2001-01-01' AT TIME ZONE interval '1 month'
+ERROR 22023: interval time zone "1 mon" must not include months or days
+
+> SELECT date_part('timezone', date '1900-02-28')
+ERROR 0A000: unit "timezone" not supported for type timestamp without time zone
+CONTEXT: SQL function "date_part" statement 1
+
+> SELECT extract(year FROM timetz '14:05:06-03') LIMIT 0
+ERROR 0A000: unit "year" not supported for type time with time zone
+
+> SELECT date_part('day', timetz '14:05:06-03') LIMIT 0
+ERROR 0A000: unit "day" not supported for type time with time zone
+
+> SELECT to_char(interval '1 month', 'IDDD') LIMIT 0
+to_char:text
+-- SELECT 0
+
+> SELECT to_char(time '24:00', 'Day') LIMIT 0
+to_char:text
+-- SELECT 0
+
+> CREATE TEMP TABLE dt44 (d date, t timetz, i interval)
+-- CREATE TABLE
+
+> INSERT INTO dt44 VALUES ('2024-01-01', '12:00+02', '2 days')
+-- INSERT 0 1
+
+> SELECT date_part('timezone', d) FROM dt44
+ERROR 0A000: unit "timezone" not supported for type timestamp without time zone
+
+> CREATE INDEX dt_tt ON dt44 ((extract(hour FROM t)))
+-- CREATE INDEX
+
+> CREATE INDEX dt_iv ON dt44 ((to_char(i, 'HH24:MI')))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> DROP TABLE dt44
+-- DROP TABLE
+

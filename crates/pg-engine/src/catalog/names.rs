@@ -3,7 +3,7 @@
 use super::system::SysTable;
 use super::{Catalog, PG_CATALOG_OID, quote_ident};
 use crate::error::{Error, Result, code};
-use crate::sql::func::registry;
+use crate::sql::func::{monitor::INFORMATION_SCHEMA_FUNCS, registry};
 use crate::types::DataType;
 use crate::types::text::NameResolver;
 use std::collections::HashMap;
@@ -23,6 +23,14 @@ fn builtin_names() -> &'static HashMap<u32, &'static str> {
         }
         m
     })
+}
+
+fn builtin_schema(name: &str) -> u32 {
+    if INFORMATION_SCHEMA_FUNCS.contains(&name) {
+        super::INFORMATION_SCHEMA_OID
+    } else {
+        PG_CATALOG_OID
+    }
 }
 
 /// pg_oids::PROCS by name.
@@ -130,14 +138,20 @@ impl CatalogNames {
                 }
             }
         }
-        if schemas.contains(&PG_CATALOG_OID) {
-            let builtin = |oid: u32, args: Vec<u32>| (PG_CATALOG_OID, oid, args);
+        // A registered information_schema function has its own pg_proc OID
+        // and must not also be visible through pg_catalog.
+        let schema = builtin_schema(fname);
+        if schemas.contains(&schema) {
             for d in registry().funcs.get(fname.as_str()).into_iter().flatten() {
-                procs.push(builtin(
+                procs.push((
+                    schema,
                     d.oid,
                     d.args.iter().map(crate::sql::func::param_oid).collect(),
                 ));
             }
+        }
+        if schemas.contains(&PG_CATALOG_OID) {
+            let builtin = |oid: u32, args: Vec<u32>| (PG_CATALOG_OID, oid, args);
             for d in crate::exec::agg::agg_registry().sigs(fname) {
                 procs.push(builtin(
                     d.oid,
@@ -150,17 +164,6 @@ impl CatalogNames {
                 if !procs.iter().any(|p| p.1 == *oid) {
                     procs.push(builtin(*oid, args.to_vec()));
                 }
-            }
-        }
-        // information_schema's own SQL functions (_pg_expandarray, ...).
-        if schemas.contains(&super::INFORMATION_SCHEMA_OID)
-            && crate::sql::func::monitor::INFORMATION_SCHEMA_FUNCS.contains(&fname.as_str())
-        {
-            for sig in super::system::builtin_proc_sigs()
-                .iter()
-                .filter(|s| s.name == fname.as_str())
-            {
-                procs.push((super::INFORMATION_SCHEMA_OID, sig.oid, sig.args.clone()));
             }
         }
         let mut out = Vec::new();
@@ -535,7 +538,14 @@ impl NameResolver for CatalogNames {
     }
 
     fn proc_signature(&self, oid: u32) -> Option<String> {
-        super::depend::procedure_description(&self.catalog, oid, &self.search_path)
+        let sig = super::depend::procedure_description(&self.catalog, oid, &self.search_path)?;
+        if let Some((name, _)) = sig.split_once('(')
+            && INFORMATION_SCHEMA_FUNCS.contains(&name)
+            && self.procedure_oid(&sig).ok() != Some(oid)
+        {
+            return Some(format!("information_schema.{sig}"));
+        }
+        Some(sig)
     }
 
     /// regprocout: the name alone if regprocin would find just this function by it, else
@@ -555,16 +565,7 @@ impl NameResolver for CatalogNames {
             None if range.is_some() => range?,
             None => {
                 let name = self.builtin_proc_name(oid)?;
-                let schema = if crate::sql::func::monitor::INFORMATION_SCHEMA_FUNCS
-                    .contains(&name.as_str())
-                {
-                    self.catalog
-                        .schema_by_name("information_schema")
-                        .map_or(PG_CATALOG_OID, |s| s.oid)
-                } else {
-                    PG_CATALOG_OID
-                };
-                (schema, name)
+                (builtin_schema(&name), name)
             }
         };
         if self.proc_oid(&quote_ident(&name)).ok() == Some(oid) {

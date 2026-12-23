@@ -281,6 +281,19 @@ pub struct Stmt {
     pub kind: StmtKind,
 }
 
+/// A bare variable in RETURN NEXT gets its own error message. Parentheses
+/// make it an expression, even if it binds to the same variable.
+pub(super) fn variable_name(src: &str) -> Option<String> {
+    let mut tokens = lex(src).ok()?;
+    if tokens.len() != 1 {
+        return None;
+    }
+    match tokens.pop()?.tok {
+        Tok::Word(name) | Tok::QIdent(name) => Some(name),
+        _ => None,
+    }
+}
+
 /// The `#variable_conflict error | use_variable | use_column` directive at the start of a body.
 pub fn variable_conflict(src: &str) -> Option<crate::sql::binder::VarConflict> {
     directive(src, "variable_conflict").and_then(|v| crate::sql::binder::VarConflict::parse(&v))

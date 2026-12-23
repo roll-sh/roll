@@ -4,6 +4,7 @@ use super::{BoxNode, ExecCtx, Node, Row, collect, eval_all};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::func::{FnCtx, SrfIter, call2};
+use crate::sql::paths::analyzejoins::row_types;
 use crate::sql::plan::{JoinKind, Plan, SetOpKind, SortKey, SrfCall};
 use crate::types::Value;
 use std::cell::RefCell;
@@ -314,8 +315,8 @@ impl Node for WholeScan {
         true
     }
 
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        self.scan.read_whole(ctx);
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        self.scan.read_whole_for(agg, ctx);
     }
 }
 
@@ -806,7 +807,10 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     match &**q {
                         Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
                         Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
-                        Plan::Sort { .. } => super::pghash::note_order_grouping(plan, q, ctx),
+                        // The Limit can favor a sorted SetOp even without ORDER BY.
+                        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => {
+                            super::pghash::note_order_grouping(plan, q, ctx)
+                        }
                         _ => {}
                     }
                 }
@@ -2814,7 +2818,7 @@ impl Node for FilterNode {
         Ok(None)
     }
 
-    fn read_whole(&mut self, ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, _agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
         self.input.read_whole(ctx);
     }
 }
@@ -3998,8 +4002,9 @@ impl Node for ProjectNode {
     }
 
     /// (A projection reads a row of its input for each of its own.)
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        self.input.read_whole(ctx);
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        let agg = agg.filter(|_| self.exprs.iter().all(super::agg::AggNode::batch_projection));
+        self.input.read_whole_for(agg, ctx);
     }
 
     fn whole_in_order(&mut self, _ctx: &ExecCtx) {
@@ -6066,18 +6071,6 @@ struct DistinctNode {
     nondet: Vec<Option<String>>,
 }
 
-/// A plan's column types as far as its nodes say (`col_types`, through a UNION ALL's first
-/// arm too), for comparing its rows.
-fn row_types(p: &Plan) -> Vec<crate::types::DataType> {
-    match p {
-        Plan::Append { inputs, .. } if !inputs.is_empty() => row_types(&inputs[0]),
-        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => {
-            row_types(input)
-        }
-        _ => crate::sql::paths::analyzejoins::col_types(p),
-    }
-}
-
 /// How a hashed DISTINCT keys its groups: by the row itself (`WholeRow`), the row normalised
 /// (bpchar, nondeterministic collations: `Normed`), DISTINCT ON's expressions (`OnKeys`).
 trait DistinctKey {
@@ -6113,7 +6106,7 @@ impl DistinctKey for OnKeys {
 }
 
 /// A hashed DISTINCT's or UNION's rows, given out a batch at a time.
-trait HashedRows {
+pub(super) trait HashedRows {
     fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 }
 
@@ -6379,12 +6372,7 @@ fn hashed_input<K: DistinctKey + 'static>(
 /// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
 /// them.
 fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
-    // (A set operation's columns are its first arm's.)
-    let mut typed = plan;
-    while let Plan::SetOp { left, .. } = typed {
-        typed = left;
-    }
-    let types = row_types(typed);
+    let types = row_types(plan);
     let keys: Vec<SortKey> = cols
         .iter()
         .map(|&c| {
@@ -6728,6 +6716,7 @@ struct SortedSetOpNode {
     first: Option<Arc<Plan>>,
     second: Option<Arc<Plan>>,
     swapped: bool,
+    records: Option<super::setop_sorted::RecordKeys>,
     keys: Vec<SortKey>,
     types: Vec<crate::types::DataType>,
     left: Option<BoxNode>,
@@ -6761,9 +6750,14 @@ impl SortedSetOpNode {
         // compare as the columns' types and collations do, `sort_keys`, and a group's row is
         // the first input's first in its Sort's order.)
         let types = row_types(left);
-        if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite()) {
+        if types.is_empty() || types.contains(&crate::types::DataType::Unknown) {
             return None;
         }
+        let records = if types.iter().any(|t| t.holds_composite()) {
+            Some(super::setop_sorted::RecordKeys::new(&types, [left.as_ref(), right.as_ref()].into_iter())?)
+        } else {
+            None
+        };
         // (Whether EXPLAIN shows it sorted, and which input it reads first, are found as the
         // in-memory operation finds them, when they are needed: a SetOp that fits costs what
         // `SetOpNode`'s does.)
@@ -6773,6 +6767,7 @@ impl SortedSetOpNode {
             first: Some(left.clone()),
             second: Some(right.clone()),
             swapped: false,
+            records,
             keys: Vec::new(),
             types,
             left: None,
@@ -6856,7 +6851,8 @@ impl SortedSetOpNode {
         }
         let (types, plan) = (&self.types, self.set.plan.as_ref().expect("a planned SetOp"));
         // (EXPLAIN ANALYZE of a sorted one: both inputs sorted, for the Sorts' own figures.)
-        let analyzed = match ctx.instr.borrow().is_some() {
+        // Hashing an input by its values alone skips cross-input record comparisons.
+        let analyzed = match self.records.is_some() || ctx.instr.borrow().is_some() {
             true => Self::sort_keys(plan, types, ctx),
             false => None,
         };
@@ -6996,7 +6992,14 @@ impl SortedSetOpNode {
                     self.rg = self.right_group(ctx)?;
                 }
                 let Some((x, n)) = &self.rg else { break 0 };
-                match Self::cmp(&self.keys, &row, x, ctx)? {
+                let cmp = match &self.records {
+                    Some(records) => {
+                        let (i, j) = if self.swapped { (1, 0) } else { (0, 1) };
+                        records.compare(self.keys.iter(), (i, &row), (j, x), true, ctx)?
+                    }
+                    None => Self::cmp(&self.keys, &row, x, ctx)?,
+                };
+                match cmp {
                     Ordering::Less => break 0,
                     Ordering::Equal => {
                         let n = *n;
@@ -7138,11 +7141,7 @@ impl SetOpNode {
     /// Its columns' types: its first arm's (its left input may be a set operation itself), as
     /// `sort_rows_by` types them.
     fn col_types(&self) -> Vec<crate::types::DataType> {
-        let mut typed: &Plan = &self.left;
-        while let Plan::SetOp { left, .. } = typed {
-            typed = left;
-        }
-        row_types(typed)
+        row_types(&self.left)
     }
 
     fn nondet(mut self, nondet: &[Option<String>]) -> Self {
@@ -7241,7 +7240,7 @@ impl SetOpNode {
             let counted = ctx
                 .instrumented()
                 .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect(), presorted: o.presorted.clone() });
-            return Ok(Box::new(super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx)?));
+            return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
         }
         let mut table = self.hashed_union(plan, ctx)?;
         Ok(Box::new(super::setop_sorted::sorted(
@@ -7954,6 +7953,9 @@ struct NestLoopNode {
     /// read a batch of outer rows at a time (`Ahead`), once tried (`whole`: asked, not tried
     /// yet).
     whole: bool,
+    /// Neither the outer plan nor the consumer can fail between probes.
+    batch_safe: bool,
+    bitmap_outer: bool,
     ahead: Option<Box<Ahead>>,
 }
 
@@ -8007,6 +8009,9 @@ struct Ahead {
     /// more than they save; TPC-H q02's SubPlan looks up 4 suppliers and their nations a
     /// run, 1,309 runs).
     rowwise: bool,
+    /// Modelled ties and full unique keys (even past the heap model)
+    /// must finish this probe before a fallible outer can advance.
+    single_probe: bool,
 }
 
 /// A lookup's remaining inner matches for the same outer row. The projection
@@ -8031,6 +8036,49 @@ impl ProjectedTail<'_> {
             *v = std::mem::replace(&mut inner[c as usize - self.nleft], Value::Null);
         }
         Ok(true)
+    }
+}
+
+/// Whether the probe reads a bitmap, and whether advancing to the next
+/// outer row can be done without an expression failing. A failure during
+/// read-ahead would skip the inner scans for the rows already collected.
+fn probe_batch(p: &Plan, ctx: &ExecCtx) -> (bool, bool) {
+    use crate::sql::plan::{Access, BitmapQual, JoinMethod};
+    use super::kernel::{compile, StoredCmps};
+    match p {
+        Plan::Scan(s) => {
+            let plain = match &s.access {
+                Access::Seq => true,
+                Access::Bitmap(q, _) => matches!(&**q, BitmapQual::Index { index, .. } if index.method == "btree"),
+                Access::Index { .. } | Access::Unplanned => s.index.as_ref().is_none_or(|(ix, _)| ix.method == "btree"),
+                _ => false,
+            };
+            let safe = plain && s.mark.is_none() && s.sample.is_none() && s.current_of.is_none()
+                && s.table.foreign.is_none() && !s.table.columns.iter().any(|c| c.virtual_gen)
+                && s.filter.as_ref().is_none_or(|f| compile(f).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact()));
+            (matches!(s.access, Access::Bitmap(..)), safe)
+        }
+        Plan::Join { kind, left, right, hash, cond, params, meta, nleft, nright } => {
+            let (bitmap, safe) = probe_batch(left, ctx);
+            if !safe || cond.is_some() {
+                return (bitmap, false);
+            }
+            // The hash build finishes before the first match. Only the
+            // probe and its key expressions run between matches.
+            if let Some((keys, _)) = hash {
+                return (bitmap, params.is_empty() && !meta.swapped && meta.method != Some(JoinMethod::Merge)
+                    && keys.iter().all(|e| matches!(e, Expr::Col(..))));
+            }
+            // A lower nested loop also evaluates its inner scan for
+            // each row. Require the same proof as for this lookup.
+            let lookup = !bitmap && params.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..)))
+                && matches!(&**right, Plan::Scan(s) if !s.table.columns.iter().any(|c| c.virtual_gen))
+                && super::lookup::Lookup::new(*kind, right, params, None, *nleft, *nright, None, true, ctx)
+                    .ok().flatten().is_some_and(|l| l.accepts_bitmap_batch());
+            (bitmap, lookup)
+        }
+        Plan::Project { input, .. } | Plan::Filter { input, .. } => (probe_batch(input, ctx).0, false),
+        _ => (false, false),
     }
 }
 
@@ -8313,6 +8361,8 @@ impl NestLoopNode {
             right_node: None,
             pick: None,
             whole: false,
+            batch_safe: false,
+            bitmap_outer: false,
             ahead: None,
         }
     }
@@ -8346,6 +8396,9 @@ impl NestLoopNode {
             self.whole,
             ctx,
         )?;
+        // A worker reads multiple outer rows before handing back a match.
+        let lk = lk.filter(|l| (!self.bitmap_outer && l.tie_index().is_none())
+            || (self.batch_safe && l.accepts_bitmap_batch()));
         let st = lk.map(|l| Arc::new(super::pipe::Stage::Lookup(Box::new(l))));
         self.stage = st.clone();
         Ok(st)
@@ -8606,7 +8659,11 @@ impl NestLoopNode {
     #[cold]
     #[inline(never)]
     fn start_ahead(&mut self, ctx: &ExecCtx) -> Result<()> {
-        if !self.streams(ctx) || self.stage.is_some() || self.inner.is_some() {
+        // Ahead emits joined rows. A semi or anti join uses the
+        // worker lookup only, stopping at its first inner match.
+        if !matches!(self.kind, JoinKind::Inner | JoinKind::Left)
+            || !self.streams(ctx) || self.stage.is_some() || self.inner.is_some()
+        {
             return Ok(());
         }
         let lk = super::lookup::Lookup::new(
@@ -8622,12 +8679,13 @@ impl NestLoopNode {
         )?;
         // (The inner rows a batch's values hold: the scan's own columns.)
         let table_wide = matches!(&*self.right_plan, Plan::Scan(s) if s.table.columns.len() == self.nright);
-        if let Some(lk) = lk.filter(|_| table_wide) {
+        if let Some(lk) = lk.filter(|l| table_wide && (!self.bitmap_outer || l.accepts_bitmap_batch())) {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 rowwise: !lk.batches(),
+                single_probe: (lk.unique || lk.tie_index().is_some()) && !(self.batch_safe && lk.accepts_bitmap_batch()),
                 tie_index: lk.tie_index().filter(|_| super::pgstat::scan_counts(ctx)),
                 lk: Box::new(lk),
                 sc,
@@ -8749,7 +8807,7 @@ impl NestLoopNode {
             // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
             // this one's.)
             let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
-            a.size = if a.rowwise { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
+            a.size = if a.rowwise || a.single_probe { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
             if a.tie_index.is_some() {
                 a.lk.drop_counts(&mut a.sc);
             } else {
@@ -8993,14 +9051,36 @@ impl Node for NestLoopNode {
         self.step(ctx)
     }
 
-    /// (An inner or left join's every outer row is read then, in its order: its outer side
-    /// is read whole too.)
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        if matches!(self.kind, JoinKind::Inner | JoinKind::Left) && self.cur.is_none() && self.unmatched_right.is_none() {
+    /// Semi and anti joins stop early only on the inner side. Like
+    /// inner and left joins they consume every outer row.
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        let first = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        if (matches!(self.kind, JoinKind::Inner | JoinKind::Left) || (first && agg.is_some()))
+            && self.cur.is_none() && self.unmatched_right.is_none()
+        {
             // (Its outer rows read ahead of its inner scans: only when reading them shows in
             // nothing that the rows between would come between.)
-            self.whole = plan_silent(&self.left_plan);
-            self.left.read_whole(ctx);
+            let (bitmap, outer_safe) = probe_batch(&self.left_plan, ctx);
+            let consumer_safe = agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch);
+            if first && (bitmap || !outer_safe || !consumer_safe || self.memo.is_some()
+                || !self.params.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..))))
+            {
+                return;
+            }
+            self.bitmap_outer = bitmap;
+            self.batch_safe = outer_safe && consumer_safe;
+            self.whole = plan_silent(&self.left_plan) && (!bitmap || self.batch_safe);
+            // Pass only the consumer guarantee down. Each nested loop
+            // checks its own outer plan before batching its probes.
+            let pass = consumer_safe && self.whole && !bitmap
+                && matches!(&*self.left_plan, Plan::Join { hash: None, .. })
+                && super::lookup::Lookup::new(
+                    self.kind, &self.right_plan, &self.params, self.cond.as_ref(),
+                    self.nleft, self.nright, None, true, ctx,
+                ).ok().flatten().is_some_and(|l| l.accepts_bitmap_batch());
+            if !first || pass {
+                self.left.read_whole_for(agg.filter(|_| pass), ctx);
+            }
         }
     }
 
@@ -9302,6 +9382,8 @@ struct HashJoinNode {
     level: u8,
     /// Whether that was tried.
     tried: bool,
+    /// The probe can charge heap fetches at exhaustion (Probe::whole).
+    whole_probe: bool,
     /// A right or full join's inner rows the workers matched (`pipe::Probe::matched`).
     shared_matched: Option<Arc<[std::sync::atomic::AtomicBool]>>,
     /// Whether its outer side was asked to leave out rows of keys the inner side lacks
@@ -9313,9 +9395,11 @@ struct HashJoinNode {
     outer_first: bool,
     /// An inner or semi merge join's end (ExecMergeJoin's MJ_ENDINNER): the merge order's
     /// keys and the last inner row's keys that can match (None: not known yet, or not
-    /// such a join); `merge_ended` once an outer row passes them.
+    /// such a join).
     merge_end: Option<Option<(Vec<SortKey>, Vec<Value>)>>,
-    merge_ended: bool,
+    /// The merge passed the last matching key, or the hash probe
+    /// proved empty when a pipeline tried to build its table.
+    probe_ended: bool,
     /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
     /// (`HashTuples`), until the outer side ends: EXPLAIN shows the sides the other way
     /// round when its costs say so, PostgreSQL hashing these rows.
@@ -9555,6 +9639,7 @@ impl HashJoinNode {
             rnorm,
             level: super::pipe::ALL,
             tried: false,
+            whole_probe: false,
             shared_matched: None,
             restricted: false,
             ready: false,
@@ -9584,7 +9669,7 @@ impl HashJoinNode {
             okeys: None,
             store_keys: None,
             rerun,
-            merge_ended: false,
+            probe_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
                 && matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti))
@@ -10445,6 +10530,7 @@ impl HashJoinNode {
         });
         self.shared_matched = matched.clone();
         Ok(Some(Arc::new(super::pipe::Stage::Hash(super::pipe::Probe {
+            whole: self.whole_probe,
             built,
             keys,
             cond,
@@ -10587,7 +10673,7 @@ impl HashJoinNode {
                 return Ok(None);
             }
             if self.cur.is_none() {
-                if self.merge_ended {
+                if self.probe_ended {
                     return Ok(None);
                 }
                 if self.msim.is_some() && self.table.is_none() {
@@ -10642,7 +10728,7 @@ impl HashJoinNode {
                             && self.merge_passed(&k, ctx)?
                         {
                             self.kbuf = k;
-                            self.merge_ended = true;
+                            self.probe_ended = true;
                             return Ok(None);
                         }
                         let span = self.table.as_ref().unwrap().lookup(&k);
@@ -10762,11 +10848,23 @@ impl HashJoinNode {
 impl Node for HashJoinNode {
     /// A fully consumed hash join reads every probe once the build succeeds.
     /// Leave early outer reads and merge joins on the demand-driven path.
-    fn read_whole(&mut self, ctx: &ExecCtx) {
-        if !self.merge && self.kind == JoinKind::Inner && !ctx.instrumented() && !self.build_waits(ctx)
-            && matches!(&*self.left_plan, Plan::Join { .. })
-        {
-            self.left.read_whole(ctx);
+    fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
+        if self.merge || self.kind != JoinKind::Inner || ctx.instrumented() || self.build_waits(ctx) {
+            return;
+        }
+        if matches!(&*self.left_plan, Plan::Scan(s) if matches!(s.access, crate::sql::plan::Access::Index { only: true, .. })) {
+            self.whole_probe = self.cond.is_none() && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..)))
+                && agg.is_some_and(super::agg::AggNode::counts_columns);
+        } else if matches!(&*self.left_plan, Plan::Join { .. }) {
+            fn exact(e: &Expr) -> bool {
+                use super::kernel::{compile, StoredCmps};
+                match e {
+                    Expr::Or(args) => args.iter().all(exact),
+                    _ => compile(e).as_ref().and_then(StoredCmps::of).is_some_and(|c| c.exact()),
+                }
+            }
+            let agg = agg.filter(|_| self.cond.as_ref().is_none_or(exact) && self.lkeys.iter().all(|e| matches!(e, Expr::Col(..))));
+            self.left.read_whole_for(agg, ctx);
         }
     }
 
@@ -10843,7 +10941,20 @@ impl Node for HashJoinNode {
             return Ok(None);
         }
         let with_spec = spec.is_some();
-        let Some(p) = self.probe_stage(ctx)? else {
+        let stage = match self.probe_stage(ctx) {
+            // As in start(), ExecHashJoin may read an outer row first.
+            // If there is none, the build never ran. Remember the end
+            // so the serial fallback cannot try the failed build again.
+            Err(e) if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) => {
+                self.outer_empty_or(e, ctx)?;
+                self.tried = true;
+                self.ready = true;
+                self.probe_ended = true;
+                return Ok(None);
+            }
+            stage => stage?,
+        };
+        let Some(p) = stage else {
             self.tried = !with_spec;
             return Ok(None);
         };
@@ -11191,11 +11302,12 @@ impl Node for WithNode {
         if self.queues && !matches!(r, Ok(Some(_))) {
             self.queues = false;
             ctx.after_running.set(false);
-            if r.is_err() {
+            if let Err(e) = r.and_then(|_| super::dml::check_statement_rechecks(ctx)) {
                 ctx.after_queue.borrow_mut().clear();
-                return r;
+                return Err(e);
             }
             super::trigger::run_queue(ctx)?;
+            return Ok(None);
         }
         r
     }

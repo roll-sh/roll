@@ -335,6 +335,7 @@ impl SysTable {
             name: Some(Arc::from(r.1)),
             fields: (*self.columns()).clone(),
             colls: Vec::new(),
+            domains: None,
         })))
     }
 
@@ -404,6 +405,7 @@ fn parse_cols(spec: &str) -> Vec<(String, DataType)> {
                         name: Some(Arc::from("pg_statistic")),
                         fields: parse_cols(spec),
                         colls: Vec::new(),
+                        domains: None,
                     }))
                 }
                 _ => DataType::from_name(base).unwrap_or_else(|| panic!("type {base}")),
@@ -4039,6 +4041,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     name: Some(Arc::from(name)),
                     fields: Vec::new(),
                     colls: Vec::new(),
+                    domains: None,
                 }));
                 push(
                     reltype,
@@ -6499,12 +6502,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     .get(&oid)
                     .map(|v| crate::sql::binder::views::view_updatability(ctx, v, false).1)
                     .unwrap_or_default();
-                let mut pos = 0;
                 for (i, cname, ty, col) in rel_columns(cat, oid, ctx) {
                     if col.as_ref().is_some_and(|c| c.dropped) {
                         continue;
                     }
-                    pos += 1;
                     // (A view's column: the collation its query derives, attcollation.)
                     let col = col.or_else(|| {
                         let coll = cat.views.get(&oid)?.collations.get(i - 1).cloned().flatten()?;
@@ -6519,14 +6520,14 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     };
                     let default = col.as_ref().and_then(|c| c.default.as_ref()).map(shown);
                     let generated = col.as_ref().and_then(|c| c.generated.as_ref()).map(shown);
-                    let upd = is_table || updatable.get(pos as usize - 1).copied().unwrap_or(false);
+                    let upd = is_table || updatable.get(i - 1).copied().unwrap_or(false);
                     out.push(info_column(
                         cat,
                         &dbname,
                         schema,
                         &name,
                         &cname,
-                        pos,
+                        i as i64,
                         &ty,
                         col.as_ref(),
                         upd,

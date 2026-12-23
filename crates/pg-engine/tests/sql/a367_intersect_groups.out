@@ -1,0 +1,180 @@
+> CREATE TABLE left_arm(i int, n numeric, flag bool) WITH (autovacuum_enabled=off)
+-- CREATE TABLE
+
+> CREATE TABLE right_arm(i bigint, n numeric, flag bool, pad text) WITH (autovacuum_enabled=off)
+-- CREATE TABLE
+
+> INSERT INTO left_arm VALUES (1, 1.50, true), (2, 1.50, false), (1, 1.50, true)
+-- INSERT 0 3
+
+> INSERT INTO right_arm VALUES (1, 1.500, true), (2, 1.500, false), (1, 1.500, true), (3, 3.750, true)
+-- INSERT 0 4
+
+> EXPLAIN SELECT i, n, flag FROM left_arm INTERSECT SELECT i, n, flag FROM right_arm
+QUERY PLAN:text
+HashSetOp Intersect  (cost=71.50..72.50 rows=400 width=41)
+  ->  Subquery Scan on "*SELECT* 1"  (cost=0.00..38.12 rows=1250 width=41)
+        ->  Seq Scan on left_arm  (cost=0.00..22.50 rows=1250 width=37)
+  ->  Seq Scan on right_arm  (cost=0.00..18.00 rows=800 width=41)
+-- EXPLAIN
+
+> SELECT i, n, flag FROM left_arm INTERSECT SELECT i, n, flag FROM right_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.50 | t
+2 | 1.50 | f
+-- SELECT 2
+
+> SELECT i, n, flag FROM right_arm INTERSECT SELECT i, n, flag FROM left_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.500 | t
+2 | 1.500 | f
+-- SELECT 2
+
+> SELECT i, n, flag FROM left_arm INTERSECT ALL SELECT i, n, flag FROM right_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.50 | t
+1 | 1.50 | t
+2 | 1.50 | f
+-- SELECT 3
+
+> SELECT i, n FROM left_arm INTERSECT SELECT i, n FROM right_arm ORDER BY i
+i:int8 | n:numeric
+1 | 1.50
+2 | 1.50
+-- SELECT 2
+
+> SELECT i, n FROM right_arm INTERSECT SELECT i, n FROM left_arm ORDER BY i
+i:int8 | n:numeric
+1 | 1.500
+2 | 1.500
+-- SELECT 2
+
+> EXPLAIN SELECT n, flag FROM left_arm INTERSECT SELECT n, flag FROM right_arm WHERE n > 1
+QUERY PLAN:text
+HashSetOp Intersect  (cost=50.09..50.75 rows=267 width=33)
+  ->  Seq Scan on right_arm  (cost=0.00..20.00 rows=267 width=33)
+        Filter: (n > '1'::numeric)
+  ->  Seq Scan on left_arm  (cost=0.00..22.50 rows=1250 width=33)
+-- EXPLAIN
+
+> SELECT n, flag FROM left_arm INTERSECT SELECT n, flag FROM right_arm WHERE n > 1 ORDER BY flag
+n:numeric | flag:bool
+1.500 | f
+1.500 | t
+-- SELECT 2
+
+> EXPLAIN SELECT n, flag FROM left_arm EXCEPT SELECT n, flag FROM right_arm
+QUERY PLAN:text
+HashSetOp Except  (cost=50.75..51.75 rows=400 width=33)
+  ->  Seq Scan on left_arm  (cost=0.00..22.50 rows=1250 width=33)
+  ->  Seq Scan on right_arm  (cost=0.00..18.00 rows=800 width=33)
+-- EXPLAIN
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT i, n FROM left_arm INTERSECT SELECT i, n FROM right_arm
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: (("*SELECT* 1".i)::bigint), "*SELECT* 1".n
+        ->  Subquery Scan on "*SELECT* 1"
+              ->  Seq Scan on left_arm
+  ->  Sort
+        Sort Key: right_arm.i, right_arm.n
+        ->  Seq Scan on right_arm
+-- EXPLAIN
+
+> SELECT i, n, flag FROM left_arm INTERSECT SELECT i, n, flag FROM right_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.50 | t
+2 | 1.50 | f
+-- SELECT 2
+
+> SELECT i, n, flag FROM right_arm INTERSECT SELECT i, n, flag FROM left_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.500 | t
+2 | 1.500 | f
+-- SELECT 2
+
+> SELECT i, n, flag FROM left_arm INTERSECT ALL SELECT i, n, flag FROM right_arm ORDER BY i
+i:int8 | n:numeric | flag:bool
+1 | 1.50 | t
+1 | 1.50 | t
+2 | 1.50 | f
+-- SELECT 3
+
+> RESET enable_hashagg
+-- RESET
+
+> INSERT INTO left_arm SELECT 1, 1.50, true FROM generate_series(1, 12)
+-- INSERT 0 12
+
+> ANALYZE left_arm
+-- ANALYZE
+
+> ANALYZE right_arm
+-- ANALYZE
+
+> EXPLAIN SELECT abs(n) FROM right_arm INTERSECT SELECT abs(n) FROM left_arm
+QUERY PLAN:text
+HashSetOp Intersect  (cost=2.28..2.29 rows=1 width=32)
+  ->  Seq Scan on left_arm  (cost=0.00..1.19 rows=15 width=32)
+  ->  Seq Scan on right_arm  (cost=0.00..1.05 rows=4 width=32)
+-- EXPLAIN
+
+> SELECT abs(n) FROM left_arm INTERSECT SELECT abs(n) FROM right_arm
+abs:numeric
+1.50
+-- SELECT 1
+
+> SELECT abs(n) FROM right_arm INTERSECT SELECT abs(n) FROM left_arm
+abs:numeric
+1.50
+-- SELECT 1
+
+> SELECT n, n+1 FROM right_arm INTERSECT SELECT n, n+1 FROM left_arm
+n:numeric | ?column?:numeric
+1.50 | 2.50
+-- SELECT 1
+
+> SELECT n+0, n+1 FROM left_arm INTERSECT SELECT n+0, n+1 FROM right_arm
+?column?:numeric | ?column?:numeric
+1.50 | 2.50
+-- SELECT 1
+
+> SELECT i, n FROM right_arm INTERSECT SELECT i, n FROM left_arm ORDER BY i
+i:int8 | n:numeric
+1 | 1.50
+2 | 1.50
+-- SELECT 2
+
+> SELECT DISTINCT n FROM left_arm INTERSECT SELECT n FROM right_arm
+n:numeric
+1.50
+-- SELECT 1
+
+> (SELECT n FROM left_arm UNION ALL SELECT n FROM left_arm) INTERSECT SELECT n FROM right_arm
+n:numeric
+1.500
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT i, n FROM right_arm INTERSECT SELECT i, n FROM left_arm ORDER BY i
+i:int8 | n:numeric
+1 | 1.50
+2 | 1.50
+-- SELECT 2
+
+> SELECT abs(n) FROM right_arm INTERSECT ALL SELECT abs(n) FROM left_arm
+abs:numeric
+1.50
+1.50
+1.50
+-- SELECT 3
+
+> RESET enable_hashagg
+-- RESET
+

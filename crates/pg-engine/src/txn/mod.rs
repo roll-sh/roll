@@ -272,6 +272,14 @@ impl Database {
                 c
             }
         };
+        let (from, to) = crate::catalog::stored_ix::relation_name_range();
+        for k in store.legacy_prefixes(&[twophase::record_range(), (&from, &to)])? {
+            if let Some(gid) = k.strip_prefix(twophase::PREFIX).and_then(|b| std::str::from_utf8(b).ok()) {
+                tracing::warn!(database = ?name, ?gid, "legacy prefix key: verify prepared transaction outcome before finishing it");
+            } else if let Some((oid, relation)) = crate::catalog::stored_ix::relation_name_key(&k) {
+                tracing::warn!(database = ?name, schema = ?catalog.schema_name(oid), ?relation, "legacy prefix key: verify relation against backup");
+            }
+        }
         // Its own oid counter until it joins a cluster's (`set_oids`): like Postgres's, it
         // never goes back, so oids a failed statement took aren't handed out again.
         let mut catalog = catalog;
@@ -486,25 +494,20 @@ impl Database {
     /// `reset`: the unlogged relations reset as this open began (after a crash); prepared
     /// transactions' writes to them are dropped, from their state records too.
     pub fn recover_prepared(self: &Arc<Self>, reset: &[u32]) -> Result<usize> {
-        let (from, to) = twophase::record_range();
-        let ts = self.store.visible_ts();
-        let records: Vec<(Vec<u8>, Bytes)> = self.store.scan(from, to, ts).collect::<Result<_>>()?;
+        let records = twophase::verified_records(self)?;
         let tp = self.twophase();
-        let mut n = 0;
+        let n = records.len();
         let reset: std::collections::HashSet<u32> = reset.iter().copied().collect();
         // (A key's first 4 bytes are its relation's oid, as `index_prefix` writes it.)
         let dropped = |k: &[u8]| k.get(..4).is_some_and(|o| reset.contains(&u32::from_be_bytes(o.try_into().expect("4 bytes"))));
-        for (key, v) in &records {
-            let filtered = if reset.is_empty() { None } else { twophase::without_writes(v, dropped)? };
-            if let Some(f) = &filtered {
-                self.store.commit(vec![(key.clone(), Some(Bytes::copy_from_slice(f)))], |_| Ok(()))?;
+        for (info, mut v) in records {
+            if !reset.is_empty() && let Some(f) = twophase::without_writes(&v, dropped)? {
+                v = f.into();
+                self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let v = filtered.as_deref().unwrap_or(&v[..]);
-            if let Some((info, mut txn)) = twophase::recover(self, v)? {
-                crate::repl::log::recovered(self, &mut txn, &info.gid)?;
-                tp.recovered(info, txn);
-                n += 1;
-            }
+            let mut txn = twophase::recover(self, &info, &v)?;
+            crate::repl::log::recovered(self, &mut txn, &info.gid)?;
+            tp.recovered(info, txn);
         }
         Ok(n)
     }
@@ -988,8 +991,8 @@ struct Savepoint {
     lock_id: u64,
     /// Lock ids of subtransactions released into this one.
     lock_ids: Vec<u64>,
-    deferred_len: usize,
-    deferred_triggers_len: usize,
+    deferred: DeferredMark<DeferredFk>,
+    deferred_triggers: DeferredMark<DeferredTrigger>,
     notifies_len: usize,
     modes: (HashMap<u32, bool>, Option<bool>),
     /// The subtransaction's own transaction id, given when it first writes (0: none yet).
@@ -1001,6 +1004,63 @@ struct Savepoint {
     seq_drops_len: usize,
     /// The change stream's next record number when it was made (`repl::log::rolled_back_to`).
     log_seq: u32,
+}
+
+/// A savepoint's view of a deferred event queue: its length then, and, once SET CONSTRAINTS
+/// has fired (removed) an event queued before the savepoint, a copy of the queue as it was,
+/// so ROLLBACK TO can put the fired events back (AfterTriggerEndSubXact un-marks the events
+/// fired since the subtransaction began). Until then the queue's first `len` events are the
+/// savepoint's, and rolling back only truncates.
+struct DeferredMark<T> {
+    len: usize,
+    saved: Option<Arc<[T]>>,
+}
+
+impl<T: Clone> DeferredMark<T> {
+    fn new(queue: &[T]) -> Self {
+        Self { len: queue.len(), saved: None }
+    }
+
+    /// ROLLBACK TO: the queue as it was at the savepoint.
+    fn restore(&mut self, queue: &mut Vec<T>) {
+        match self.saved.take() {
+            Some(saved) => {
+                queue.clear();
+                queue.extend_from_slice(&saved[..self.len]);
+            }
+            None => queue.truncate(self.len),
+        }
+    }
+
+    /// Remove the `due` events from `queue`, first saving it for the open savepoints
+    /// (`marks`, newest first) whose events are among them, when `undoable`.
+    fn take_due<'a>(
+        queue: &mut Vec<T>,
+        marks: impl Iterator<Item = &'a mut Self>,
+        due: impl Fn(&T) -> bool,
+        undoable: bool,
+    ) -> Vec<T>
+    where
+        T: 'a,
+    {
+        // A mark not yet saved still has its events at the head of the queue, and an older
+        // one's are a prefix of a newer one's: one copy, as long as the newest one's, serves
+        // every mark with a due event in its prefix (a released savepoint's parent among
+        // them). Events queued after a mark aren't its.
+        let mut marks = marks.filter(|m| m.saved.is_none()).peekable();
+        if undoable && let Some(newest) = marks.peek() {
+            debug_assert!(newest.len <= queue.len(), "a live savepoint must retain its queue prefix");
+            if let Some(first) = queue[..newest.len].iter().position(&due) {
+                let saved = Arc::<[T]>::from(&queue[..newest.len]);
+                for mark in marks.take_while(|m| m.len > first) {
+                    mark.saved = Some(saved.clone());
+                }
+            }
+        }
+        let (now, keep) = std::mem::take(queue).into_iter().partition(due);
+        *queue = keep;
+        now
+    }
 }
 
 /// A deferred constraint trigger event, fired at COMMIT or SET CONSTRAINTS ... IMMEDIATE.
@@ -1034,8 +1094,8 @@ pub struct DeferredFk {
     /// A deferrable unique or exclusion constraint's recheck of the row stored under this
     /// data key (the other fields then only name the constraint and table).
     pub recheck: Option<Vec<u8>>,
-    /// Checked when the statement ends (the constraint is deferrable but not deferred).
-    pub stmt: bool,
+    /// The command that must recheck this row at statement end. None while deferred.
+    pub stmt_cid: Option<u32>,
 }
 
 /// A heavyweight lock key as a transaction keeps it: inline up to 24 bytes (a relation's,
@@ -2400,11 +2460,7 @@ impl TxnState {
     /// out-of-line values. Keep the entries between those two ranges.
     pub(crate) fn begin_heap_replacement(&mut self, oid: u32) -> Result<Option<spill::FreshRun>> {
         use crate::storage::keys::index_prefix;
-        if self.read_only || self.isolation.txn_snapshot() || self.serializable_tracked()
-            || !self.savepoints.is_empty() || self.wrote || !self.writes.is_empty() || self.runs.is_some()
-            || self.sink.is_some() || self.held.is_some() || self.loading.is_some()
-            || !self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
-        {
+        if !self.can_restamp_heap(oid) {
             return Ok(None);
         }
         // An event trigger reads again at the statement's original snapshot.
@@ -2434,12 +2490,7 @@ impl TxnState {
         }
         self.delete_range(start, end)?;
         self.delete_range(crate::storage::toast::prefix(oid), crate::exec::toast::table_end(oid))?;
-        let ts = self.position() as u64 + 1;
-        self.journal.push((Vec::new(), None));
-        self.derived.clear();
-        let dir = self.db.store.spill_dir().join(self.id.to_string());
-        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        Ok(Some(runs.fresh_run(self.write_cid, ts, false)?))
+        self.new_heap_run().map(Some)
     }
 
     /// The replacement heap, once for each row in key order. Subsequent
@@ -2532,6 +2583,11 @@ impl TxnState {
                 self.combos.len() as u32 - 1
             }
         }
+    }
+
+    /// The running statement's write id, restored when a nested command returns.
+    pub(crate) fn write_cid(&self) -> u32 {
+        self.write_cid
     }
 
     /// Stamp this transaction's writes from now on with command id `cid`; returns the one
@@ -2918,12 +2974,27 @@ impl TxnState {
         if self.sink.is_none() || self.held.is_some() || self.loading.is_some() {
             return Ok(None);
         }
+        self.new_heap_run().map(|r| Some(r.dense_heap()))
+    }
+
+    /// VACUUM FULL can link the changed rows directly. The table lock
+    /// excludes writers, each key occurs once, and there is no earlier
+    /// write to supersede or snapshot conflict check to bypass.
+    pub(crate) fn can_restamp_heap(&self, oid: u32) -> bool {
+        !self.read_only && !self.isolation.txn_snapshot() && !self.serializable_tracked()
+            && self.savepoints.is_empty() && !self.wrote && self.writes.is_empty() && self.runs.is_none()
+            && self.sink.is_none() && self.held.is_none() && self.loading.is_none()
+            && self.holds_lock_mode(&locks::relation_key_bytes(self.db.oid, oid), LockMode::AccessExclusive)
+    }
+
+    pub(crate) fn new_heap_run(&mut self) -> Result<spill::FreshRun> {
+        self.cur_xid();
         let ts = self.position() as u64 + 1;
         self.journal.push((Vec::new(), None));
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.fresh_run(self.write_cid, ts, false).map(|r| Some(r.dense_heap()))
+        runs.fresh_run(self.write_cid, ts, false)
     }
 
     /// The new heap, once for each row in key order. Subsequent
@@ -4848,8 +4919,8 @@ impl TxnState {
             lock_journal_len: self.lock_journal.len(),
             lock_id: self.db.next_txn.fetch_add(1, Ordering::Relaxed),
             lock_ids: Vec::new(),
-            deferred_len: self.deferred.len(),
-            deferred_triggers_len: self.deferred_triggers.len(),
+            deferred: DeferredMark::new(&self.deferred),
+            deferred_triggers: DeferredMark::new(&self.deferred_triggers),
             notifies_len: self.notifies.len(),
             modes: (self.constraint_modes.clone(), self.all_deferred),
             xid: 0,
@@ -4909,11 +4980,11 @@ impl TxnState {
             self.journal_base = target;
             self.buf_bytes = 0;
         }
-        let sp = &self.savepoints[i];
+        let sp = &mut self.savepoints[i];
         let catalog = sp.catalog.clone();
         let journal_len = sp.lock_journal_len;
-        self.deferred.truncate(sp.deferred_len);
-        self.deferred_triggers.truncate(sp.deferred_triggers_len);
+        sp.deferred.restore(&mut self.deferred);
+        sp.deferred_triggers.restore(&mut self.deferred_triggers);
         self.notifies.truncate(sp.notifies_len);
         (self.constraint_modes, self.all_deferred) = sp.modes.clone();
         self.seq_drops.truncate(sp.seq_drops_len);
@@ -5086,6 +5157,20 @@ impl TxnState {
     /// The newest committed version's timestamp of `key` (ignoring our own writes).
     pub fn latest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
         self.db.store.latest_version_ts(key)
+    }
+
+    /// Remove the `due` deferred constraint checks to run them. `undoable`: a ROLLBACK TO an
+    /// open savepoint may follow and must find them pending again (SET CONSTRAINTS); not at
+    /// COMMIT or PREPARE, where an error ends the transaction.
+    pub(crate) fn take_deferred_checks(&mut self, due: impl Fn(&DeferredFk) -> bool, undoable: bool) -> Vec<DeferredFk> {
+        let marks = self.savepoints.iter_mut().rev().map(|sp| &mut sp.deferred);
+        DeferredMark::take_due(&mut self.deferred, marks, due, undoable)
+    }
+
+    /// `take_deferred_checks`, for the deferred constraint trigger events.
+    pub(crate) fn take_deferred_triggers(&mut self, due: impl Fn(&DeferredTrigger) -> bool, undoable: bool) -> Vec<DeferredTrigger> {
+        let marks = self.savepoints.iter_mut().rev().map(|sp| &mut sp.deferred_triggers);
+        DeferredMark::take_due(&mut self.deferred_triggers, marks, due, undoable)
     }
 
     /// Is a constraint with this (DEFERRABLE, INITIALLY DEFERRED) currently deferred?
@@ -6275,6 +6360,47 @@ fn active_clock() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rollback_to_restores_the_deferred_events_set_constraints_fired() {
+        use super::DeferredMark;
+        fn take(q: &mut Vec<u32>, sps: &mut [DeferredMark<u32>], due: impl Fn(&u32) -> bool) -> Vec<u32> {
+            DeferredMark::take_due(q, sps.iter_mut().rev(), due, true)
+        }
+        // Nested: the inner savepoint gets back what it saw, then the outer one.
+        let mut q = vec![1, 2];
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(3);
+        sps.push(DeferredMark::new(&q));
+        q.push(4);
+        assert_eq!(take(&mut q, &mut sps, |e| e % 2 == 1), [1, 3]);
+        assert_eq!(q, [2, 4]);
+        sps[1].restore(&mut q);
+        assert_eq!(q, [1, 2, 3]);
+        assert_eq!(take(&mut q, &mut sps, |_| true), [1, 2, 3]);
+        sps[1].restore(&mut q);
+        assert_eq!(q, [1, 2, 3]);
+        sps.pop();
+        sps[0].restore(&mut q);
+        assert_eq!(q, [1, 2]);
+        // Released: the events the child saw fired are the parent's to restore.
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(5);
+        sps.push(DeferredMark::new(&q));
+        assert_eq!(take(&mut q, &mut sps, |&e| e == 1), [1]);
+        sps.pop();
+        q.push(6);
+        sps[0].restore(&mut q);
+        assert_eq!(q, [1, 2]);
+        // Only what a savepoint saw is copied: none of its events fired, no copy.
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(7);
+        assert_eq!(take(&mut q, &mut sps, |&e| e == 7), [7]);
+        assert!(sps[0].saved.is_none());
+        // At COMMIT nothing is saved.
+        assert_eq!(DeferredMark::take_due(&mut q, sps.iter_mut().rev(), |_| true, false), [1, 2]);
+        assert!(sps[0].saved.is_none());
+    }
+
     #[test]
     fn sort_by_key_after_sorts_as_the_keys() {
         // Keys sharing a 3-byte prefix, then tails short, long, equal for 8 bytes, padded.

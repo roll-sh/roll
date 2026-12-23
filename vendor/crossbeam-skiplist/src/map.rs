@@ -559,6 +559,53 @@ where
     }
 }
 
+/// roll: a skip map with a bounded set of hints for interleaved insert
+/// streams. Removed entries may be retained until their slot is reused.
+pub struct HintedMap<K, V> {
+    // Drop every cached entry before its map. Neither field can be
+    // replaced independently, including through the public API.
+    slots: [base::InsertHint<K, V>; 16],
+    map: SkipMap<K, V>,
+}
+
+impl<K, V> fmt::Debug for HintedMap<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("HintedMap { .. }")
+    }
+}
+
+impl<K, V> Default for HintedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            map: SkipMap::new(),
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for HintedMap<K, V> {
+    type Target = SkipMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K: Ord + Send + 'static, V: Send + 'static> HintedMap<K, V> {
+    /// Like insert. Consecutive increasing keys in the same slot (modulo 16) can
+    /// skip most of the search. Collisions cost only a full search.
+    pub fn insert_hinted(&self, slot: usize, key: K, value: V) -> Entry<'_, K, V> {
+        let guard = &epoch::pin();
+        // SAFETY: slots and list belong to the same map, pinned with
+        // its default collector. No slot outlives the list.
+        Entry::new(unsafe {
+            self.map
+                .inner
+                .insert_hinted(key, value, guard, &self.slots[slot % self.slots.len()])
+        })
+    }
+}
+
 /// A reference-counted entry in a map.
 pub struct Entry<'a, K, V> {
     inner: ManuallyDrop<base::RefEntry<'a, K, V>>,

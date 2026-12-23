@@ -280,7 +280,9 @@ fn check_row_except(
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    check_rls(rls, row, ctx)?;
+    if !rls.is_empty() {
+        check_rls(rls, row, ctx)?;
+    }
     let t = &rules.table;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
@@ -1489,16 +1491,17 @@ fn defer_recheck(
     if index_conflict(t, bix, vals, exclude, Some(&Entering { token: None, row: None, key: Some(dkey), fresh: None }), Dirty::Partial, false, ctx)?.is_none() {
         return Ok(true);
     }
-    let deferred = ctx.txn.borrow().is_deferred(con.oid, con.deferral);
+    let mut txn = ctx.txn.borrow_mut();
+    let deferred = txn.is_deferred(con.oid, con.deferral);
     let item = DeferredFk {
         constraint: con.oid,
         table: t.oid,
         parent_side: false,
         values: Vec::new(),
         recheck: Some(dkey.to_vec()),
-        stmt: !deferred,
+        stmt_cid: (!deferred).then_some(txn.write_cid()),
     };
-    ctx.txn.borrow_mut().deferred.push(item);
+    txn.deferred.push(item);
     Ok(true)
 }
 
@@ -1519,10 +1522,20 @@ fn recheck_row(t: &Table, bix: &BoundIndex, dkey: &[u8], ctx: &ExecCtx) -> Resul
 
 /// Run the rechecks of deferrable constraints that are due when a statement ends.
 pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
-    if !ctx.txn.borrow().deferred.iter().any(|d| d.stmt) {
+    // WithNode holds the statement's AFTER events until all modifying CTEs
+    // have finished. Any of them can still remove a conflict.
+    if ctx.after_running.get() {
         return Ok(());
     }
-    run_deferred(ctx, &|d| d.stmt)
+    // A nested command must leave its caller's partially updated rows alone.
+    let txn = ctx.txn.borrow();
+    let cid = txn.write_cid();
+    let due = |d: &DeferredFk| d.stmt_cid == Some(cid);
+    if !txn.deferred.iter().any(due) {
+        return Ok(());
+    }
+    drop(txn);
+    run_deferred(ctx, &due, true)
 }
 
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
@@ -2317,20 +2330,13 @@ fn parent_violation(
 }
 
 /// Run the deferred constraint rechecks (all, or those of `only`), removing them from the
-/// queue.
-pub fn check_deferred(ctx: &ExecCtx, only: Option<&HashSet<u32>>) -> Result<()> {
-    run_deferred(ctx, &|d| only.is_none_or(|o| o.contains(&d.constraint)))
+/// queue (`undoable`: `TxnState::take_deferred_checks`).
+pub fn check_deferred(ctx: &ExecCtx, only: Option<&HashSet<u32>>, undoable: bool) -> Result<()> {
+    run_deferred(ctx, &|d| only.is_none_or(|o| o.contains(&d.constraint)), undoable)
 }
 
-fn run_deferred(ctx: &ExecCtx, due: &dyn Fn(&DeferredFk) -> bool) -> Result<()> {
-    let pending: Vec<DeferredFk> = {
-        let mut txn = ctx.txn.borrow_mut();
-        let (now, keep) = std::mem::take(&mut txn.deferred)
-            .into_iter()
-            .partition(|d| due(d));
-        txn.deferred = keep;
-        now
-    };
+fn run_deferred(ctx: &ExecCtx, due: &dyn Fn(&DeferredFk) -> bool, undoable: bool) -> Result<()> {
+    let pending = ctx.txn.borrow_mut().take_deferred_checks(due, undoable);
     let cat = ctx.catalog();
     let mut seen = HashSet::new();
     let mut bound: std::collections::HashMap<u32, Option<BoundIndex>> =
@@ -3433,9 +3439,19 @@ pub enum Inserted {
 /// A new row from values for the `target` columns, the others defaulted.
 pub fn new_row(rules: &TableRules, target: &[usize], src: Row, ctx: &ExecCtx) -> Result<Row> {
     let t = &rules.table;
-    // (Every column given, in order: the row as it is.)
-    if src.len() == t.columns.len() && target.len() == src.len() && target.iter().enumerate().all(|(i, c)| i == *c) {
-        return Ok(src);
+    // With only trailing defaults, extend the input in column order
+    // without building a second row and a bitmap of supplied columns.
+    if src.len() <= t.columns.len() && target.len() == src.len() && target.iter().enumerate().all(|(i, c)| i == *c) {
+        let mut row = src;
+        row.reserve_exact(t.columns.len() - row.len());
+        for (i, c) in t.columns.iter().enumerate().skip(row.len()) {
+            row.push(if !c.dropped && c.generated.is_none() && let Some(d) = &rules.defaults[i] {
+                eval(d, &[], ctx)?
+            } else {
+                Value::Null
+            });
+        }
+        return Ok(row);
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];
     let mut provided: smallvec::SmallVec<[bool; 32]> = smallvec::smallvec![false; t.columns.len()];
@@ -4249,6 +4265,8 @@ pub struct InsertNode {
     /// view checks or unique / exclusion indexes (but a COPY's unique indexes `fresh`
     /// covers), no ON CONFLICT or RETURNING (`insert_plain`).
     plain: bool,
+    /// A single-row source with no statement state to rebuild on restart.
+    reuse_single: bool,
     /// Keep a plain insert's rows for AFTER triggers or transition tables.
     queue_after: bool,
     /// Its rows not counted in pg_stat yet (`flush_plain_counts`).
@@ -4817,6 +4835,7 @@ impl InsertNode {
         }
         let sink_after = if bulk && select && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
+            reuse_single: simple && plan.copy.is_none() && !select && plan.route.is_none() && !rules.view && rules.triggers.is_empty(),
             queue_after: plain && trigger::wants_after(&rules.triggers, tt::INSERT, ctx),
             plan,
             source,
@@ -5272,9 +5291,14 @@ impl InsertNode {
         };
         let p = Prepared { row, dkey };
         ssi_insert(t, &rules.indexes, &p.dkey, &p.row, ctx)?;
-        let vals = index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?;
+        let entries = if rules.indexes.is_empty() {
+            None
+        } else {
+            Some(index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?)
+        };
         let Prepared { row, dkey } = p;
-        let tid = super::sizing::inserted_with(t, &rules.indexes, &dkey, &row, Some(&vals.vals), ctx)?;
+        let vals = entries.as_ref().map_or(&[][..], |v| v.vals.as_slice());
+        let tid = super::sizing::inserted_with(t, &rules.indexes, &dkey, &row, Some(vals), ctx)?;
         if !t.temporary && (plan.copy.is_some() || rules.checks.is_empty()) {
             plain_counts.set(plain_counts.get() + 1);
         } else {
@@ -5297,7 +5321,9 @@ impl InsertNode {
             kept
         };
         crate::repl::log::insert(t, &row, ctx)?;
-        put_index_entries_with(t, &rules.indexes, &vals.vals, &kept, fresh, prepared, ctx)?;
+        if !vals.is_empty() {
+            put_index_entries_with(t, &rules.indexes, vals, &kept, fresh, prepared, ctx)?;
+        }
         if let Some(buf) = scratch {
             buf.key = std::mem::take(&mut kept);
         }
@@ -5575,6 +5601,20 @@ impl Node for InsertNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
+        // A completed single-row INSERT can keep its node even with
+        // unique indexes. Their checks run per row in insert_prepared.
+        // Only a multi-row source or COPY starts a bulk load or FreshUnique.
+        let rules = &self.plan.rules;
+        if self.reuse_single {
+            debug_assert!(self.done && self.sink.is_none() && self.fresh.is_none() && self.after.is_empty());
+            ctx.txn.borrow_mut().output_cid();
+            trigger::statement(&[], &rules.table, true, tt::INSERT, &[], ctx)?;
+            self.source.restart(ctx)?;
+            self.done = false;
+            self.queue_mark = None;
+            self.source_done = false;
+            return Ok(());
+        }
         let mut source = std::mem::replace(&mut self.source, Box::new(super::Taken));
         *self = Self::start(self.plan.clone(), ctx, self.shape, |_, ctx| {
             source.restart(ctx)?;
@@ -5590,7 +5630,8 @@ impl Node for InsertNode {
         }
         if self.queue_mark.is_none() {
             self.queue_mark = Some(ctx.after_queue.borrow().len());
-            if self.plain && let Some(si) = StoredInsert::of(&self.plan, ctx) {
+            // One and Values never supply stored rows.
+            if self.plain && !at_most_one_row(&self.plan.source) && let Some(si) = StoredInsert::of(&self.plan, ctx) {
                 self.insert_each_stored(&si, ctx).inspect_err(|_| self.counts_on_error(ctx))?;
             }
         }
@@ -5659,6 +5700,13 @@ impl Node for InsertNode {
                 ctx.txn.borrow_mut().finish_load();
                 check_statement_rechecks(ctx)?;
                 let rules = &self.plan.rules;
+                // Nothing to queue or hoist. Other nodes of the same
+                // statement can still have pending AFTER events.
+                if self.reuse_single || (self.plain && self.plan.copy.is_none() && rules.triggers.is_empty()) {
+                    debug_assert!(self.plan.route.is_none() && self.after.is_empty());
+                    trigger::run_queue(ctx)?;
+                    return Ok(None);
+                }
                 // AFTER STATEMENT: UPDATE (ON CONFLICT) before INSERT, as ExecEndPlan fires them.
                 let events: &[u16] = match Self::events(&self.plan) {
                     [_, _] => &[tt::UPDATE, tt::INSERT],

@@ -81,8 +81,17 @@ struct Change {
 }
 
 impl Change {
-    fn committed(&self, xids: &Xids) -> bool {
-        self.confirmed || xids.known_committed(self.xid)
+    /// Share a single history lookup across adjacent changes whose
+    /// writers all belong to the same committed interval.
+    fn committed(&self, xids: &Xids, known: &mut std::ops::Range<u64>) -> bool {
+        if self.confirmed {
+            return true;
+        }
+        // An empty range at this xid also answers a repeated lookup.
+        if self.xid != known.start && !known.contains(&self.xid) {
+            *known = xids.committed_run(self.xid);
+        }
+        !known.is_empty()
     }
 }
 
@@ -110,8 +119,9 @@ impl Lines {
     fn prune(&mut self, horizon: u64, xids: &Xids) {
         // Replay in heap order even when writers acquired xids out of order.
         let n = self.pending.iter().position(|c| c.xid >= horizon).unwrap_or(self.pending.len());
+        let mut known = 0..0;
         for c in self.pending.drain(..n) {
-            if !c.committed(xids) {
+            if !c.committed(xids, &mut known) {
                 continue;
             }
             let old = &mut self.state[c.old as usize];
@@ -184,6 +194,17 @@ impl Page {
 
     fn full(&self) -> bool {
         self.lps & FULL != 0
+    }
+
+    fn pending(&self) -> bool {
+        self.older.any() || self.last.any()
+    }
+
+    // A later append can have filled the page since it entered the record.
+    // Use the same free space as enter() will give prune_on.
+    fn worth_pruning(&self, left: Option<(u16, u16)>, minfree: usize) -> bool {
+        let free = left.filter(|&(items, _)| items > self.items()).map_or(self.free, |(_, room)| room);
+        self.full() || (free as usize).saturating_sub(heapsim::ITEM_ID) < minfree
     }
 
     fn retire(&mut self, xid: u64, old: u16, hot: u16) {
@@ -299,6 +320,15 @@ impl Record {
         (set..set + WAYS).find(|&i| self.pages.get(i).is_some_and(|p| p.table == table && p.page == page))
     }
 
+    /// A shared check before taking either write lock. Recheck the
+    /// page's identity in prune_on in case another writer evicted it.
+    pub(super) fn pending_at(&self, e: &EstHeap, table: u32, page: u32, minfree: usize) -> bool {
+        self.page_at(table, page).is_some_and(|i| {
+            let p = &self.pages[i];
+            p.pending() && p.worth_pruning(e.page_left(page), minfree)
+        })
+    }
+
     /// The slot for `table`'s page `page`: its own, else an empty one of its set, else the
     /// one of the set updated least recently (its newest updater's xid the lowest), emptied.
     fn page_slot(&mut self, table: u32, page: u32) -> (usize, bool) {
@@ -375,26 +405,50 @@ impl Record {
         self.set_row(row, at.map(|t| (t.0, only)));
     }
 
-    /// heap_update of a row of `table` whose newest version is on `page` (`row`: its key's
-    /// hash), its new version `len` bytes, by transaction `xid`; `hot`: no indexed column
-    /// changes; versions dead to every snapshot are those of xids below `horizon`. First
-    /// heap_page_prune_opt, as the update's read of the page runs it (a page marked full, or
-    /// with less than its fillfactor's room or a tenth of a page free), then the new version
-    /// stays on the page when it fits. (The new version's TID when it stays, the tuples the
-    /// prune reclaimed.) The page being filled and the tail keep their room and line pointers
-    /// in `e`, the rest here.
+    /// heap_page_prune_opt on the first read of a page. An unrecorded
+    /// page has no known dead tuples. Don't evict another page for it.
+    pub(super) fn prune_on(&mut self, e: &mut EstHeap, table: u32, page: u32, minfree: usize, xids: &Xids) -> u64 {
+        let Some(i) = self.page_at(table, page) else { return 0 };
+        self.enter(i, true, table, page, e.page_left(page));
+        let p = &mut self.pages[i];
+        if !p.worth_pruning(None, minfree) {
+            return 0;
+        }
+        let d = p.prunable(xids.horizon(), xids);
+        if d.any() {
+            if !p.pending() {
+                e.prune_pages = e.prune_pages.saturating_sub(1);
+            }
+            p.free = p.free.saturating_add(d.bytes);
+            p.lps &= !FULL;
+            if e.pages > 0 && page == e.fill {
+                e.room = p.free as usize;
+            } else if let Some(t) = e.tail.as_mut().filter(|t| t.page == page) {
+                t.room = p.free as usize;
+            }
+        }
+        u64::from(d.redirect) + u64::from(d.only)
+    }
+
+    /// Pages that could be pruned, for a full scan in workers and
+    /// for restoring the scan hint after a clean close.
+    pub(super) fn pending(&self, table: u32) -> impl Iterator<Item = u32> {
+        self.pages.iter().filter(move |p| p.table == table && p.pending()).map(|p| p.page)
+    }
+
+    /// heap_update uses the space left by the scan that found the old
+    /// tuple. It does not prune again as this UPDATE fills the page.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn update_on(&mut self, e: &mut EstHeap, table: u32, (page, off): Tid, row: u64, len: usize, fillfactor: usize, xid: u64, horizon: u64, hot: bool, xids: &Xids) -> (Option<Tid>, u64) {
+    pub(super) fn update_on(&mut self, e: &mut EstHeap, table: u32, (page, off): Tid, row: u64, len: usize, xid: u64, hot: bool) -> Option<Tid> {
         self.alloc();
         let size = heapsim::maxalign(len);
-        let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
-        let minfree = reserve.max(heapsim::BLCKSZ / 10);
         let fill = e.pages > 0 && page == e.fill;
         let tail = !fill && e.tail.as_ref().is_some_and(|t| t.page == page);
         let only = self.row(row).is_some_and(|(p, only)| p == page && only);
         let (i, kept) = self.page_slot(table, page);
         self.enter(i, kept, table, page, e.page_left(page));
         let p = &mut self.pages[i];
+        e.prune_pages = e.prune_pages.saturating_add(usize::from(!p.pending()));
         // The fill and tail can have grown since the last update.
         if fill {
             p.lps = e.items | (p.lps & FULL);
@@ -402,15 +456,6 @@ impl Record {
         } else if let Some(t) = e.tail.as_ref().filter(|_| tail) {
             p.lps = t.items | (p.lps & FULL);
             p.free = t.room as u16;
-        }
-        let mut reclaimed = 0;
-        if p.full() || (p.free as usize).saturating_sub(heapsim::ITEM_ID) < minfree {
-            let d = p.prunable(horizon, xids);
-            if d.any() {
-                p.free = p.free.saturating_add(d.bytes);
-                reclaimed = u64::from(d.redirect) + u64::from(d.only);
-                p.lps &= !FULL;
-            }
         }
         let tid = p.place(size);
         if tid.is_none() {
@@ -439,18 +484,14 @@ impl Record {
         } else if let Some(t) = e.tail.as_mut().filter(|_| tail) {
             (t.room, t.items) = (p.free as usize, p.items());
         }
-        (tid, reclaimed)
+        tid
     }
 
-    /// heap_delete of a version of `len` bytes of `table` on `page` (fillfactor `fillfactor`),
-    /// by transaction `xid`: dead there until a prune at a horizon past `xid` (which an update's
-    /// read of the page runs, `update_on`), its line pointer LP_DEAD then, as a version moved off
-    /// the page, its room the page's again.
+    /// heap_delete leaves the version dead until a later page read or
+    /// VACUUM prunes it. Its line pointer stays LP_DEAD until VACUUM.
     /// `slot`: the previous deleted row's page slot, looked at first (the next row is likely on
     /// the same page); left at this one's.
-    /// `left`: the page's line pointers and free bytes as the page being filled left it
-    /// (`EstHeap::page_left`), for one entering the record (`enter`).
-    pub(super) fn deleted_on(&mut self, table: u32, (page, off): Tid, len: usize, xid: u64, slot: &mut usize, left: Option<(u16, u16)>) {
+    pub(super) fn deleted_on(&mut self, e: &mut EstHeap, table: u32, (page, off): Tid, len: usize, xid: u64, slot: &mut usize) {
         self.alloc();
         let size = heapsim::maxalign(len);
         let (i, kept) = match self.pages.get(*slot) {
@@ -458,8 +499,9 @@ impl Record {
             _ => self.page_slot(table, page),
         };
         *slot = i;
-        self.enter(i, kept, table, page, left);
+        self.enter(i, kept, table, page, e.page_left(page));
         let p = &mut self.pages[i];
+        e.prune_pages = e.prune_pages.saturating_add(usize::from(!p.pending()));
         p.retire(xid, off, 0);
         p.older.add(&Dead { dead: 1, bytes: size.min(u16::MAX as usize) as u16, newest: xid, ..Default::default() });
     }
@@ -521,13 +563,15 @@ impl Record {
     /// A lazy VACUUM of `table`: the dead versions and line pointers it removes on its kept
     /// pages (versions of xids below `horizon`; their line pointers unused, a HOT chain root's
     /// left a redirect, their room free), and those pages with room as its free space map.
-    pub(super) fn vacuumed(&mut self, table: u32, horizon: u64, xids: &Xids) {
-        if self.pages.is_empty() {
-            return;
-        }
+    /// Returns the pages with versions too recent to remove.
+    pub(super) fn vacuumed(&mut self, table: u32, horizon: u64, xids: &Xids) -> Box<[u32]> {
+        let mut pending = Vec::new();
         let mut fsm = Vec::new();
         for p in self.pages.iter_mut().filter(|p| p.table == table) {
             let d = p.prunable(horizon, xids);
+            if p.pending() {
+                pending.push(p.page);
+            }
             p.free = p.free.saturating_add(d.bytes);
             if let Some(lines) = &mut p.lines {
                 for (i, state) in lines.state.iter_mut().enumerate() {
@@ -548,6 +592,8 @@ impl Record {
         } else {
             self.fsm.insert(table, (fsm, 0));
         }
+        pending.sort_unstable();
+        pending.into_boxed_slice()
     }
 
     /// The record as a clean close keeps it (`kept::persist`): None when nothing is in it.
@@ -569,6 +615,7 @@ impl Record {
         let pages: Vec<(usize, &Page)> = self.pages.iter().enumerate().filter(|(_, p)| p.table != 0).collect();
         put(&mut b, pages.len() as u64);
         let mut prev = 0;
+        let mut known = 0..0;
         for (i, p) in pages {
             put(&mut b, (i - prev) as u64);
             prev = i;
@@ -578,7 +625,7 @@ impl Record {
             // A clean reopen has no abort history. Keep pending offsets
             // only with positive commit evidence, still subject to the horizon.
             let state = p.lines.iter().flat_map(|l| l.state.iter().enumerate()).filter(|(_, s)| **s != 0);
-            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids)).collect();
+            let pending: Vec<_> = p.lines.iter().flat_map(|l| &l.pending).filter(|c| c.committed(xids, &mut known)).collect();
             for v in [p.free, p.lps, state.clone().count() as u16, pending.len() as u16] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
@@ -812,6 +859,37 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_precheck_uses_the_current_fill_page() {
+        let mut r = Record::default();
+        let minfree = heapsim::prune_minfree(100);
+        let mut e = EstHeap { pages: 1, items: 100, room: minfree + heapsim::ITEM_ID, ..Default::default() };
+        r.deleted_on(&mut e, 16_384, (0, 1), 32, 10, &mut 0);
+        assert!(!r.pending_at(&e, 16_384, 0, minfree));
+        e.items += 1;
+        e.room -= 36;
+        assert!(r.pending_at(&e, 16_384, 0, minfree));
+    }
+
+    #[test]
+    fn a_partial_prune_keeps_the_scan_hint() {
+        let xids = Xids::new(10, |_| {});
+        let mut r = Record::default();
+        let mut e = EstHeap { pages: 1, items: 200, room: 400, ..Default::default() };
+        let first = xids.assign();
+        let mut slot = 0;
+        r.deleted_on(&mut e, 16_384, (0, 1), 32, first, &mut slot);
+        xids.finish(first, true);
+        let second = xids.assign();
+        assert_eq!(r.update_on(&mut e, 16_384, (0, 2), 42, 32, second, true), Some((0, 201)));
+        let minfree = heapsim::prune_minfree(100);
+        r.prune_on(&mut e, 16_384, 0, minfree, &xids);
+        assert_eq!((e.room, e.prune_pages), (396, 1));
+        xids.finish(second, true);
+        assert_eq!(r.prune_on(&mut e, 16_384, 0, minfree, &xids), 1);
+        assert_eq!((e.room, e.prune_pages), (428, 0));
+    }
 
     /// A redirect survives on-access pruning. Its dead heap-only successor
     /// can be reused as soon as the last snapshot releases it.

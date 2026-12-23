@@ -1,40 +1,16 @@
 //! XML expressions (parse_expr.c's transformXmlExpr / transformXmlSerialize).
 
 use super::Binder;
-use super::ast::{self, inner, with_pos};
+use super::ast::{inner, with_pos};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, XmlExpr, XmlOp};
 use crate::types::DataType;
 use crate::types::cast::CastContext;
 use crate::types::xml::map_sql_identifier_to_xml_name;
 use pg_query::NodeEnum;
-use pg_query::protobuf::{self as pb, Node};
+use pg_query::protobuf as pb;
 
 impl Binder<'_, '_> {
-    /// `coerce_to_specific_type`: an assignment coercion, or "argument of X must be type …".
-    fn coerce_specific(&mut self, e: Expr, to: &DataType, what: &str, n: &Node) -> Result<Expr> {
-        let loc = ast::location(n);
-        let what = what.to_string();
-        let target = to.clone();
-        self.coerce_with(e, to, CastContext::Assignment, &|from| {
-            Error::new(
-                code::DATATYPE_MISMATCH,
-                format!(
-                    "argument of {what} must be type {}, not type {}",
-                    target.display(),
-                    from.display()
-                ),
-            )
-        })
-        .map_err(|e| {
-            if e.code == code::DATATYPE_MISMATCH {
-                with_pos(e, loc)
-            } else {
-                e
-            }
-        })
-    }
-
     pub(crate) fn bind_xml_expr(&mut self, x: &pb::XmlExpr) -> Result<Expr> {
         let op = match pb::XmlExprOp::try_from(x.op).unwrap_or(pb::XmlExprOp::Undefined) {
             pb::XmlExprOp::IsXmlconcat => XmlOp::Concat,

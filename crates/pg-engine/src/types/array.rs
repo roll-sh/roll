@@ -34,6 +34,33 @@ impl ArrayValue {
         }
     }
 
+    /// accumArrayResultArr, shared by array_agg(anyarray) and ARRAY(SELECT ...).
+    /// The first input fixes every inner dimension, including its lower bound.
+    pub(crate) fn accumulate_array(&mut self, value: &Value) -> Result<()> {
+        let Value::Array(a) = value else {
+            crate::bail!(NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays");
+        };
+        if self.dims.is_empty() {
+            if a.is_empty() {
+                crate::bail!(ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays");
+            }
+            if a.ndims() >= 6 {
+                crate::bail!(
+                    PROGRAM_LIMIT_EXCEEDED,
+                    "number of array dimensions ({}) exceeds the maximum allowed (6)",
+                    a.ndims() + 1
+                );
+            }
+            self.dims.push((0, 1));
+            self.dims.extend_from_slice(&a.dims);
+        } else if self.dims[1..] != a.dims {
+            crate::bail!(ARRAY_SUBSCRIPT_ERROR, "cannot accumulate arrays of different dimensionality");
+        }
+        self.dims[0].0 += 1;
+        self.items.extend_from_slice(&a.items);
+        Ok(())
+    }
+
     pub fn ndims(&self) -> usize {
         self.dims.len()
     }

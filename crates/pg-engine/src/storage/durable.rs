@@ -47,6 +47,51 @@ impl DFile {
         })
     }
 
+    /// Enable sector writes on a fresh WAL only when the file reports that
+    /// alignment. All other files and unsupported platforms stay buffered.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) fn try_direct(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = self.file.as_raw_fd();
+        // SAFETY: the kernel fills the statx of this live descriptor. AT_EMPTY_PATH
+        // selects the descriptor itself. No writes have started yet.
+        unsafe {
+            let mut s: libc::statx = std::mem::zeroed();
+            libc::statx(fd, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_DIOALIGN, &mut s) == 0
+                && s.stx_mask & libc::STATX_DIOALIGN != 0
+                && s.stx_dio_offset_align == 512
+                && s.stx_dio_mem_align == 512
+                && self.set_direct(true).is_ok()
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub(super) fn try_direct(&self) -> bool {
+        false
+    }
+
+    pub(super) fn set_direct(&self, on: bool) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            // SAFETY: fcntl takes a live fd and the integer flags for F_SETFL.
+            // The caller has excluded every other write and sync on the file.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags == -1 || libc::fcntl(fd, libc::F_SETFL, if on {
+                    flags | libc::O_DIRECT
+                } else {
+                    flags & !libc::O_DIRECT
+                }) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        let _ = on;
+        Ok(())
+    }
+
     pub fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()> {
         // (A test's full disk: the part of the write it lets in, and ENOSPC.)
         #[cfg(feature = "powerloss")]

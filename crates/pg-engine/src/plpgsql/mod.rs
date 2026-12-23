@@ -124,13 +124,18 @@ pub fn check_do(ctx: &ExecCtx, body: &str, sql: &str) -> Result<()> {
         .map_err(|e| body_position(compile_context(e, "inline_code_block"), sql, body))
 }
 
-/// Compile with positions moved into `sql` (`function_parse_error_transpose`); an error
-/// without one says how far compiling got.
-/// convert_tuples_by_position's comparison of a returned row (`got`, its fields' domains
-/// `got_domains` where they are known) with the row a function is to return (`want`): the
-/// detail of the first difference, None when each field is of the same type as declared.
-/// PostgreSQL converts nothing here: a value of a domain's base type is not of the domain.
-fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types::RowType, got_domains: Option<&[Option<u32>]>) -> Option<String> {
+/// The anonymous tuple descriptor of a record variable or a caller's column list.
+pub(crate) fn record_type(cols: &[OutCol]) -> DataType {
+    let mut ty = DataType::row(cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
+    if let DataType::Row(row) = &mut ty {
+        Arc::make_mut(row).domains = Some(cols.iter().map(|c| c.domain).collect());
+    }
+    ty
+}
+
+/// convert_tuples_by_position compares fields as declared. A domain
+/// and its base type differ even if the value meets the constraints.
+fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types::RowType) -> Option<String> {
     if want.fields.len() != got.fields.len() {
         return Some(format!(
             "Number of returned columns ({}) does not match expected column count ({}).",
@@ -140,11 +145,12 @@ fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types:
     }
     let cat = ctx.catalog();
     let want_domains = cat.row_field_domains(want);
+    let got_domains = cat.row_field_domains(got);
     let want_at = |i: usize| want_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
-    let got_at = |i: usize| got_domains.and_then(|d| d.get(i).copied().flatten());
+    let got_at = |i: usize| got_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
     let i = want.fields.iter().zip(&got.fields).enumerate().position(|(i, ((_, w), (_, g)))| {
         let base = if w.typmod() >= 0 { w != g } else { w.without_typmod() != g.without_typmod() };
-        base || (got_domains.is_some() && got_at(i) != want_at(i))
+        base || ((got.oid != 0 || got_domains.is_some()) && got_at(i) != want_at(i))
     })?;
     let (name, w) = &want.fields[i];
     let g = &got.fields[i].1;
@@ -160,6 +166,8 @@ fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types:
     ))
 }
 
+/// Compile with positions moved into `sql` (`function_parse_error_transpose`); an error
+/// without one says how far compiling got.
 fn compile_checked(ctx: &ExecCtx, body: &str, spec: &compile::Spec, sql: &str) -> Result<()> {
     let mut env = CatalogEnv {
         ctx,
@@ -1539,7 +1547,7 @@ fn run_routine(
     let mut v = it.ret_val.take().unwrap_or(Value::Null);
     if let Some(from) = it.ret_ty.take()
         && !v.is_null()
-        && from != f.ret.without_typmod()
+        && (from != f.ret.without_typmod() || matches!(&f.ret, DataType::Row(r) if r.oid == 0))
         && !f.ret.is_polymorphic()
     {
         ctx.sess.set_frame(
@@ -1555,13 +1563,10 @@ fn run_routine(
                 )
                 .detail(detail)
             };
-            // (As declared: a value of the base type differs from a field of a domain, and
-            // the other way round, where the returned row's fields' domains are known.)
-            let got_domains = it.ret_row_domains.take();
-            if let Some(detail) = row_mismatch(ctx, want, got, got_domains.as_deref()) {
+            if let Some(detail) = row_mismatch(ctx, want, got) {
                 return Err(mismatch(detail));
             }
-            if got_domains.is_none() {
+            if got.oid == 0 && got.domains.is_none() {
                 it.check_result_fields(&v)?;
             }
         } else if !matches!(f.ret, DataType::Row(_)) {
@@ -1896,10 +1901,12 @@ struct Var {
     domain: Option<Arc<crate::sql::expr::DomainCoerce>>,
     /// Its collation, when not its type's.
     coll: Option<String>,
-    /// A `record` variable: the domains its fields were of when it was last assigned (a
-    /// query's output columns', a row expression's arguments'), for the check of a row it
-    /// returns (`row_mismatch`). None: not known, and the row is compared by base types.
-    rec_domains: Option<Vec<Option<u32>>>,
+}
+
+impl Var {
+    fn declared_domain(&self) -> Option<u32> {
+        self.domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid)
+    }
 }
 
 /// Where an assignment goes.
@@ -1997,9 +2004,6 @@ struct Interp<'c, 'a> {
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
-    /// The domains the fields of RETURN's row are of, where they are known and the result
-    /// type has a field of one (`returned_row_domains`), for the mismatch's detail.
-    ret_row_domains: Option<Vec<Option<u32>>>,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
     savepoints: usize,
@@ -2156,7 +2160,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             strict_multi,
             ret_val: None,
             ret_ty: None,
-            ret_row_domains: None,
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
@@ -2178,7 +2181,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             dynamic,
             domain: None,
             coll,
-            rec_domains: None,
         });
         self.scope.push((name.to_string(), slot));
         slot
@@ -2247,7 +2249,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let mut b = Binder::new(cx, Vec::new());
         let lvl = &mut b.levels[0];
         lvl.fn_args = Some(sig);
-        lvl.fn_arg_colls = self.vars.iter().map(|v| v.coll.clone()).collect();
+        lvl.pl_vars = self.vars.iter().map(|v| (v.coll.clone(), v.declared_domain())).collect();
         lvl.fn_name = self.fn_name.clone();
         lvl.fn_quals = quals;
         lvl.fn_aliases = aliases;
@@ -2503,7 +2505,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         self.cx().search_path.hash(&mut h);
         (id, stmt, targets).hash(&mut h);
         for v in &self.vars {
-            (&v.ty, &v.coll).hash(&mut h);
+            (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
+            if let DataType::Row(row) = &v.ty {
+                row.domains.hash(&mut h);
+            }
         }
         for e in self.ctx.enrs.borrow().iter() {
             (&e.name, &e.cols).hash(&mut h);
@@ -2533,7 +2538,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             .iter()
             .map(|e| (e.name.clone(), e.cols.clone()))
             .collect();
-        let colls: Vec<&Option<String>> = self.vars.iter().map(|v| &v.coll).collect();
+        let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
             "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}",
             self.body_key,
@@ -2552,7 +2557,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             self.cx().current_user(),
             row_security,
             enrs,
-            colls
+            pl_vars
         );
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).cloned()) {
             return Ok(c);
@@ -2648,11 +2653,20 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .map(|v| {
                     let c = Expr::Const(v.value.clone(), v.ty.clone());
                     // (A Const with the variable's collation, as the Param it replaces.)
-                    match &v.coll {
+                    let c = match &v.coll {
                         Some(coll) if v.ty.collatable() => Expr::Collate(
                             Box::new(c),
                             coll.clone(),
                             crate::sql::binder::IMPLICIT_COLLATE,
+                        ),
+                        _ => c,
+                    };
+                    // A substituted value still has the variable's declared
+                    // domain. Assignment has already checked its constraints.
+                    match &v.domain {
+                        Some(d) if d.fields.is_empty() => Expr::CoerceToDomain(
+                            Box::new(c),
+                            Arc::new(crate::sql::binder::domain_tag(d)),
                         ),
                         _ => c,
                     }
@@ -2794,39 +2808,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         )
     }
 
-    /// Evaluate an expression to one value (coerced to `target` when given).
-    /// The domains the fields of the row `e` gave (of type `ty`) are of: a named row type's as
-    /// the catalog declares them, a `record` variable's as it was assigned (`Var::rec_domains`),
-    /// a ROW(...)'s as its arguments are (a cast to a domain; anything else is of its base
-    /// type). None: not known (a record from a sub-select, say), and its fields are compared
-    /// by their base types; or no domain exists that one could be of.
-    fn row_domains(&self, e: &PlExpr, ty: &DataType) -> Option<Vec<Option<u32>>> {
-        let DataType::Row(got) = ty else { return None };
-        let cx = self.cx();
-        let cat = cx.catalog();
-        if cat.no_field_domains() {
-            return None;
-        }
-        if let Some(slot) = self.row_variable(e)
-            && self.vars[slot].dynamic
-            && (self.vars[slot].rec_domains.is_some() || got.oid == 0)
-        {
-            return self.vars[slot].rec_domains.clone();
-        }
-        if got.oid != 0 {
-            return Some(cat.row_field_domains(got).unwrap_or_else(|| vec![None; got.fields.len()]));
-        }
-        let c = self.compile(e, false, None).ok()?;
-        let Compiled::Query { simple: Some(exprs), .. } = &*c else { return None };
-        let [Expr::Row(args, _)] = &exprs[..] else { return None };
-        let b = Binder::new(self.ctx, Vec::new());
-        Some(args.iter().map(|a| b.declared_domain(a)).collect())
-    }
-
-    /// A returned row whose fields' domains are not known (`row_domains`: a sub-select's row,
-    /// an untyped record) was compared with the result row by base types only: the result
-    /// type's fields of domains still check its values, as the cast to the result type did
-    /// that RETURN NEXT made before it compared rows.
+    /// An untyped record was compared by base types only. Still check
+    /// the values against the result fields' domain constraints.
     fn check_result_fields(&self, v: &Value) -> Result<()> {
         let cx = self.cx();
         if !matches!(self.ret, DataType::Row(_)) || cx.with_catalog(|c| c.no_field_domains()) {
@@ -2838,15 +2821,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
     }
 
-    /// The variable `e` names, when it is nothing but a variable's name.
-    fn row_variable(&self, e: &PlExpr) -> Option<usize> {
-        let t = e.text.trim();
-        if t.is_empty() || !t.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return None;
-        }
-        self.lookup(&t.to_lowercase())
-    }
-
+    /// Evaluate an expression to one value (coerced to `target` when given).
     fn eval(&mut self, e: &PlExpr, target: Option<&DataType>) -> Result<(Value, DataType)> {
         self.eval_as(e, target, "PL/pgSQL expression", &e.text)
     }
@@ -2953,10 +2928,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             if parts.len() == 1
                 && let Some(s) = self.lookup(&parts[0])
             {
-                return Ok((
-                    self.vars[s].ty.clone(),
-                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
-                ));
+                return Ok((self.vars[s].ty.clone(), self.vars[s].declared_domain()));
             }
             if parts.len() == 2
                 && let Some(s) = self.lookup(&parts[0])
@@ -2969,10 +2941,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             if parts.len() == 2
                 && let Some(s) = self.label_lookup(&parts[0], &parts[1])
             {
-                return Ok((
-                    self.vars[s].ty.clone(),
-                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
-                ));
+                return Ok((self.vars[s].ty.clone(), self.vars[s].declared_domain()));
             }
         }
         // (Declarations are compiled with the function, before any statement of it runs: a
@@ -3207,8 +3176,6 @@ impl<'c, 'a> Interp<'c, 'a> {
                 // A record variable takes the shape of what's assigned.
                 var.ty = vty.clone();
             }
-            // (Its fields' domains are the assigner's to say, after this: `rec_domains`.)
-            var.rec_domains = None;
             var.value = v;
             return Ok(());
         }
@@ -3243,6 +3210,16 @@ impl<'c, 'a> Interp<'c, 'a> {
             && let Some((_, fd)) = d.fields.iter().find(|(i, _)| *i == f)
         {
             fd.check(&cur, ctx)?;
+        }
+        // A record's field type comes from its latest assignment, so the
+        // declaration couldn't install this check on the variable.
+        if var.dynamic
+            && let (Some(f), DataType::Row(row)) = (p.field, &var.ty)
+            && let Some(domains) = ctx.catalog().row_field_domains(row)
+            && let Some(&Some(oid)) = domains.get(f)
+            && let Some(check) = Binder::new(ctx, Vec::new()).domain_coerce(oid)?
+        {
+            check.check(&cur, ctx)?;
         }
         match p.field {
             Some(f) => {
@@ -3301,11 +3278,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     let n = rt.fields.len();
                     self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
                 }
-                let rty = DataType::row(
-                    cols.iter()
-                        .map(|c| (c.name.clone(), c.ty.clone()))
-                        .collect(),
-                );
+                let rty = record_type(cols);
                 let v = Value::Record(Arc::new(row));
                 let v = self.cast(v, &rty, &p.ty)?;
                 let vty = if p.ty == DataType::Record {
@@ -3314,9 +3287,6 @@ impl<'c, 'a> Interp<'c, 'a> {
                     p.ty.clone()
                 };
                 self.store(&p, v, &vty)?;
-                if self.vars[p.slot].dynamic {
-                    self.vars[p.slot].rec_domains = Some(cols.iter().map(|c| c.domain).collect());
-                }
                 return Ok(());
             }
         }
@@ -3481,11 +3451,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     Some(&ty)
                 };
                 let (v, vty) = self.eval_as(expr, target_ty, "PL/pgSQL assignment", shown)?;
-                let whole = p.field.is_none() && p.subscripts.is_empty() && p.key.is_none();
                 self.store(&p, v, &vty)?;
-                if whole && self.vars[p.slot].dynamic {
-                    self.vars[p.slot].rec_domains = self.row_domains(expr, &vty);
-                }
             }
             StmtKind::If { branches, else_ } => {
                 for (c, body) in branches {
@@ -3753,8 +3719,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                     if targets.len() == 1 && (cols.len() == 1 || whole) {
                         let p = self.place(&targets[0])?;
                         let v = self.cast(row[0].clone(), &vty, &p.ty)?;
-                        let pty = p.ty.clone();
-                        self.store(&p, v, &pty)?;
+                        // A record takes the element's tuple descriptor.
+                        let ty = if whole && p.ty == DataType::Record { &vty } else { &p.ty };
+                        self.store(&p, v, ty)?;
                     } else {
                         self.assign_row(targets, Some(row), &cols)?;
                     }
@@ -3819,7 +3786,6 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "cannot return non-composite value from function returning composite type",
                             ));
                         }
-                        self.ret_row_domains = if matches!(self.ret, DataType::Row(_)) { self.row_domains(e, &ty) } else { None };
                         self.ret_val = Some(v);
                         self.ret_ty = Some(ty);
                     } else {
@@ -3871,17 +3837,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                             && !v.is_null()
                         {
                             match &vty {
-                                DataType::Row(got) if vty != ret.without_typmod() => {
-                                    let known = self.row_domains(e, &vty);
-                                    if let Some(detail) = row_mismatch(&self.cx(), want, got, known.as_deref()) {
-                                        let what = if self.row_variable(e).is_some() {
+                                DataType::Row(got) if want.oid == 0 || vty != ret.without_typmod() => {
+                                    if let Some(detail) = row_mismatch(&self.cx(), want, got) {
+                                        let what = if parse::variable_name(&e.text).is_some_and(|n| self.lookup(&n).is_some()) {
                                             "wrong record type supplied in RETURN NEXT"
                                         } else {
                                             "returned record type does not match expected record type"
                                         };
                                         return Err(Error::new(code::DATATYPE_MISMATCH, what).detail(detail));
                                     }
-                                    if known.is_none() {
+                                    if got.oid == 0 && got.domains.is_none() {
                                         self.check_result_fields(&v)?;
                                     }
                                 }
@@ -3970,14 +3935,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 (
                                     if self.out_slots.len() == 1 { String::new() } else { self.vars[s].name.clone() },
                                     self.vars[s].ty.clone(),
-                                    self.vars[s].domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid),
+                                    self.vars[s].declared_domain(),
                                 )
                             })
                             .collect(),
-                        (DataType::Row(f), true) => f
-                            .iter()
-                            .map(|(n, t)| (n.clone(), t.clone(), None))
-                            .collect(),
+                        (DataType::Row(f), true) => {
+                            let domains = self.cx().catalog().row_field_domains(f);
+                            f.iter().enumerate().map(|(i, (n, t))| {
+                                (n.clone(), t.clone(), domains.as_ref().and_then(|d| d.get(i).copied().flatten()))
+                            }).collect()
+                        }
                         (DataType::Record, true) => cols
                             .iter()
                             .map(|c| (c.name.clone(), c.ty.clone(), c.domain))
@@ -5297,7 +5264,9 @@ fn bind_simple(
                 .map_err(internal_pos)?,
             None => e,
         };
-        outcols.push(OutCol::new(name, e.ty()));
+        let mut col = OutCol::new(name, e.ty());
+        col.domain = b.declared_domain(&e);
+        outcols.push(col);
         out.push(e);
     }
     let simple_expr = s.target_list.len() == 1

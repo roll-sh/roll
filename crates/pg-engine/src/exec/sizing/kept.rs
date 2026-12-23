@@ -1,9 +1,9 @@
 //! Heap and btree models kept across a clean close of their database, so a table's first
 //! statement after a restart doesn't read and decode every row to lay its models out again.
 //!
-//! What is kept is what `ensure` would compute from the stored rows: each live row's key,
-//! tuple length, TID and out-of-line values, and each btree index's key per row. Loading it
-//! runs the same layout (`heapsim::restored`, `Btree::build`) as reading the rows does.
+//! Keep the heap shape, each live row's key, length, TID and out-of-line values, and the
+//! index pages. Check v3 records before using even their planner sizes. A bad record is
+//! a cache miss, so `ensure` can lay the table out from the stored rows.
 //!
 //! - Written when the database closes cleanly (`persist`), from the models it has then,
 //!   one record per table under `[0; 7] ++ [0x23] ++ oid`, then a marker (`[0; 7] ++ [0x24]`).
@@ -38,8 +38,11 @@ pub fn with_kept_pages_dropped<R>(f: impl FnOnce() -> R) -> R {
     let _g = crate::scoped::set(&DROP_PAGES, true, "kept::DROP_PAGES");
     f()
 }
-/// 2: the heap's shape and each btree's pages (1: each btree's keys per row).
-const VERSION: u8 = 2;
+/// Version 2 kept the heap shape and btree pages. Version 3 adds sorted
+/// fixed-width rows and plain leaves. Its outer tag precedes even SIZED
+/// so older readers decline both the planner header and the body.
+const PACKED: u8 = 0x73;
+const VERSION: u8 = 3;
 /// A record's first byte: the rest as it is, or compressed (zstd).
 const RAW: u8 = 0xf0;
 const ZSTD: u8 = 0xf1;
@@ -50,20 +53,18 @@ fn key(oid: u32) -> Vec<u8> {
     k
 }
 
-/// What `ensure` lays a table's models out from: (key, tuple length, TID) per row in TID
-/// order, its out-of-line values, the heap's shape (`Heap::read_shape`), and its btree
-/// indexes as their pages were.
+/// A checked layout. Decode the heap and its shape together, before
+/// either the foreground or the background builder publishes anything.
 pub(super) struct Restore {
-    pub rows: KeptRows,
+    pub heap: Box<Heap>,
     pub exts: Vec<(Vec<u8>, Vec<NewExt>)>,
-    pub shape: Vec<u8>,
     pub btrees: HashMap<u32, Btree>,
 }
 
 /// A record's rows (key, tuple length, TID), their keys in one buffer: decoding makes no
 /// allocation per row.
 #[derive(Default)]
-pub(super) struct KeptRows {
+struct KeptRows {
     keys: Vec<u8>,
     /// Per row: where its key ends in `keys`, its tuple length, its TID.
     rows: Vec<(u32, u32, Tid)>,
@@ -150,7 +151,7 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
         for &oid in reset {
             rec.forget(oid);
         }
-        *db.relfiles.pages.lock() = rec;
+        *db.relfiles.pages.write() = rec;
     }
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
@@ -263,7 +264,8 @@ pub(super) fn sizes(db: &Database, cat: &Catalog, t: &Table) -> Option<Sizes> {
         }
     }
     let v = db.store.get(&key(t.oid), db.store.visible_ts()).ok()??;
-    let s = read_sizes(&v, cat.relfilenode(t.oid)?, token(cat, t)).0;
+    let (_, bytes) = envelope(&v)?;
+    let s = read_sizes(bytes, cat.relfilenode(t.oid)?, token(cat, t)).0;
     let mut rf = db.relfiles.of(t.oid).write();
     if !pending(&rf) {
         return None;
@@ -323,10 +325,7 @@ fn lay_out(db: &Database, oid: u32, building: Building<'_>) {
     let cat = db.catalog();
     let Some(t) = cat.tables.get(&oid) else { return };
     let Some((r, h)) = record(db, &cat, t) else { return };
-    let (mut heap, moved, _) = r.rows.restored(heap_fillfactor(t));
-    if moved || heap.read_shape(&r.shape).is_none() {
-        return;
-    }
+    let mut heap = *r.heap;
     let Ok(xmaxes) = kept_xmaxes(db, oid) else { return };
     apply_xmaxes(&mut heap, xmaxes);
     let mut rf = db.relfiles.of(oid).write();
@@ -385,7 +384,7 @@ fn persist_inner(db: &Database) -> Result<()> {
             if !db.twophase().writes_in(db.oid, &start, &prefix_end(&start))?.is_empty() {
                 continue;
             }
-            let Some(b) = encode(&rf, &cat, t, h, node, &v, &mut zc) else { continue };
+            let Some(b) = encode::<true>(&rf, &cat, t, h, node, &v, &mut zc) else { continue };
             keep.push(oid);
             if !rf.kept_stored.contains(&oid) || rf.kept_hash.get(&oid) != Some(&hash(&b)) {
                 writes.push((key(oid), Some(bytes::Bytes::from(b))));
@@ -399,7 +398,7 @@ fn persist_inner(db: &Database) -> Result<()> {
         }
     }
     // (The pages updates past the model changed, as they are now.)
-    let pages = db.relfiles.pages.lock().encode(xids);
+    let pages = db.relfiles.pages.read().encode(xids);
     if let Some(p) = &pages {
         tracing::info!(db = db.oid, bytes = p.len(), "kept the pages updates past the model changed");
     }
@@ -431,41 +430,84 @@ fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-/// Table `t`'s record: its live rows as `ensure` would read them (in TID order), with the
-/// keys its btree indexes have for them. None when its model can't say (rows not at their
-/// stored TIDs).
-fn encode(rf: &RelFiles, cat: &Catalog, t: &Table, h: &Heap, node: u32, v: &Vis, zc: &mut zstd::bulk::Compressor) -> Option<Vec<u8>> {
+/// Table `t`'s live rows and index pages. None if the rows aren't at
+/// their stored TIDs. Tests also write v2 for the row-by-row rebuild.
+fn encode<const V3: bool>(rf: &RelFiles, cat: &Catalog, t: &Table, h: &Heap, node: u32, v: &Vis, zc: &mut zstd::bulk::Compressor) -> Option<Vec<u8>> {
     if h.unstamped {
         return None;
     }
-    let rows = h.committed_rows(v);
-    if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-        return None;
-    }
-    let mut out = vec![VERSION];
+    let mut rows = h.committed_unsorted(v);
+    let mut out = vec![if V3 { VERSION } else { 2 }];
     out.extend_from_slice(&node.to_le_bytes());
     out.extend_from_slice(&token(cat, t).to_le_bytes());
     put(&mut out, heap_fillfactor(t) as u64);
     put(&mut out, rows.len() as u64);
+    let mut shape = Vec::new();
     let toast = rf.toast.get(&t.oid);
-    let (mut pk, mut pb): (&[u8], u32) = (&[], 0);
-    for &(tid, k, len) in &rows {
-        put(&mut out, zigzag(tid.0 as i64 - pb as i64));
-        put(&mut out, tid.1 as u64);
-        put(&mut out, len as u64);
-        put_suffix(&mut out, pk, k);
-        (pk, pb) = (k, tid.0);
-        let exts = toast.and_then(|x| x.rows.get(k)).map_or(&[][..], |e| &e[..]);
-        put(&mut out, exts.len() as u64);
-        for e in exts {
-            put(&mut out, e.col as u64);
-            put(&mut out, e.bytes as u64);
-            put(&mut out, e.sig);
+    let width = rows.first().map_or(0, |r| r.1.len());
+    if V3 && width != 0 && toast.is_none_or(|x| x.rows.is_empty()) && rows.iter().all(|r| r.1.len() == width) {
+        put(&mut out, width as u64);
+        // Check for duplicate TIDs and mark live slots for the shape in
+        // one pass, without sorting by TID and searching once per tuple.
+        let mut live = vec![[0u64; heapsim::MAX_HEAP_TUPLES.div_ceil(64)]; h.nblocks() as usize];
+        let slot = |(b, off): Tid| (b as usize, (off - 1) as usize / 64, 1u64 << ((off - 1) % 64));
+        for &(tid, _, _) in &rows {
+            let (page, word, bit) = slot(tid);
+            let bits = &mut live[page][word];
+            if *bits & bit != 0 {
+                return None;
+            }
+            *bits |= bit;
+        }
+        h.write_shape(&mut shape, &|tid| {
+            let (page, word, bit) = slot(tid);
+            live[page][word] & bit != 0
+        });
+        // Skip up to eight common table/index bytes for the radix key.
+        let start = width.saturating_sub(16).min(8);
+        let prefix = &rows[0].1[..start];
+        if width >= 16 && rows.iter().all(|r| r.1.starts_with(prefix)) {
+            crate::sort::radix_sort_by(&mut rows, |r| {
+                let bytes = &r.1[start..];
+                [u64::from_be_bytes(bytes[..8].try_into().unwrap()), u64::from_be_bytes(bytes[8..16].try_into().unwrap())]
+            }, |a, b| a.1.cmp(b.1));
+        } else {
+            rows.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        }
+        for &(_, k, _) in &rows {
+            out.extend_from_slice(k);
+        }
+        for &((blk, off), _, len) in &rows {
+            out.extend_from_slice(&blk.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&u16::try_from(len).ok()?.to_le_bytes());
+        }
+    } else {
+        // Variable widths and out-of-line values keep version 2's row encoding.
+        rows.sort_unstable_by_key(|r| r.0);
+        if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        h.write_shape(&mut shape, &|tid| rows.binary_search_by_key(&tid, |r| r.0).is_ok());
+        if V3 {
+            put(&mut out, 0);
+        }
+        let (mut pk, mut pb): (&[u8], u32) = (&[], 0);
+        for &(tid, k, len) in &rows {
+            put(&mut out, zigzag(tid.0 as i64 - pb as i64));
+            put(&mut out, tid.1 as u64);
+            put(&mut out, len as u64);
+            put_suffix(&mut out, pk, k);
+            (pk, pb) = (k, tid.0);
+            let exts = toast.and_then(|x| x.rows.get(k)).map_or(&[][..], |e| &e[..]);
+            put(&mut out, exts.len() as u64);
+            for e in exts {
+                put(&mut out, e.col as u64);
+                put(&mut out, e.bytes as u64);
+                put(&mut out, e.sig);
+            }
         }
     }
-    // (The pages' line pointers as they are: index entries keep their TIDs.)
-    let mut shape = Vec::new();
-    h.write_shape(&mut shape, &|tid| rows.binary_search_by_key(&tid, |r| r.0).is_ok());
     put(&mut out, shape.len() as u64);
     out.extend_from_slice(&shape);
     let ixs: Vec<u32> = index_oids(t).into_iter().filter(|o| rf.btrees.contains_key(o)).collect();
@@ -474,19 +516,35 @@ fn encode(rf: &RelFiles, cat: &Catalog, t: &Table, h: &Heap, node: u32, v: &Vis,
     for oid in ixs {
         out.extend_from_slice(&oid.to_le_bytes());
         let bt = &rf.btrees[&oid];
-        bt.write_image(&mut out);
+        bt.write_pages(&mut out, V3);
         ixs_sizes.push((oid, bt.nblocks(), bt.height()));
     }
     // (A small record as it is, a bigger one compressed: a tag says which.)
-    let mut z = sized_header(t, h, node, cat, &ixs_sizes);
+    let mut z = if V3 { vec![PACKED] } else { Vec::new() };
+    z.extend_from_slice(&sized_header(t, h, node, cat, &ixs_sizes));
     if out.len() < 1024 {
         z.push(RAW);
         z.extend_from_slice(&out);
-        return Some(z);
+    } else {
+        z.push(ZSTD);
+        z.extend_from_slice(&zc.compress(&out).ok()?);
     }
-    z.push(ZSTD);
-    z.extend_from_slice(&zc.compress(&out).ok()?);
+    if V3 {
+        z.extend_from_slice(&crc32fast::hash(&z).to_le_bytes());
+    }
     Some(z)
+}
+
+/// Verify the entire v3 record before using any of it, including planner sizes.
+fn envelope(v: &[u8]) -> Option<(u8, &[u8])> {
+    match *v.first()? {
+        PACKED => {
+            let (body, crc) = v.split_last_chunk::<4>()?;
+            (crc32fast::hash(body).to_le_bytes() == *crc).then_some((VERSION, body.get(1..)?))
+        }
+        RAW | ZSTD | SIZED => Some((2, v)),
+        _ => None,
+    }
 }
 
 /// The sizes a planner reads of a kept table before its models are laid out (`sizes`): its
@@ -566,7 +624,7 @@ impl<'a> Rd<'a> {
     fn delta(&mut self, prev: u64) -> Option<u64> {
         let z = self.get()?;
         let d = (z >> 1) as i64 ^ -((z & 1) as i64);
-        u64::try_from(prev as i64 + d).ok()
+        prev.checked_add_signed(d)
     }
     /// A key stored as its shared prefix with the previous key (the last `prev` bytes of
     /// `keys`) and the rest, appended to `keys`.
@@ -587,7 +645,8 @@ impl<'a> Rd<'a> {
 /// fillfactor `ff`. (The definition's hash covers the btrees' options kept with them.)
 fn decode(v: &[u8], node: u32, token: u64, ff: usize) -> Option<Restore> {
     let raw;
-    let (_, v) = read_sizes(v, node, token);
+    let (version, v) = envelope(v)?;
+    let (sizes, v) = read_sizes(v, node, token);
     let body = match v.split_first()? {
         (&RAW, b) => b,
         (&ZSTD, b) => {
@@ -597,7 +656,7 @@ fn decode(v: &[u8], node: u32, token: u64, ff: usize) -> Option<Restore> {
         _ => return None,
     };
     let mut r = Rd(body);
-    if r.take(1)? != [VERSION]
+    if r.take(1)? != [version]
         || u32::from_le_bytes(r.take(4)?.try_into().ok()?) != node
         || u64::from_le_bytes(r.take(8)?.try_into().ok()?) != token
         || r.get()? != ff as u64
@@ -605,8 +664,44 @@ fn decode(v: &[u8], node: u32, token: u64, ff: usize) -> Option<Restore> {
         return None;
     }
     let n = r.get()? as usize;
-    let mut rows = KeptRows { keys: Vec::new(), rows: Vec::with_capacity(n) };
+    let width = if version == 2 { 0 } else { r.get()? as usize };
     let mut exts = Vec::new();
+    let mut heap = if width != 0 {
+        let keys = r.take(n.checked_mul(width)?)?;
+        let entries = r.take(n.checked_mul(8)?)?;
+        Heap::from_sorted(ff, keys, width, entries)?
+    } else {
+        let rows = read_rows(&mut r, n, &mut exts)?;
+        let (h, moved, _) = rows.restored(ff);
+        if moved {
+            return None;
+        }
+        h
+    };
+    let len = r.get()? as usize;
+    heap.read_shape(r.take(len)?)?;
+    let mut btrees = HashMap::new();
+    for _ in 0..r.get()? {
+        let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+        if btrees.insert(oid, Btree::read_image(&mut r.0)?).is_some() {
+            return None;
+        }
+    }
+    if let Some(s) = sizes
+        && (s.heap != heap.nblocks() || s.btrees.len() != btrees.len() || s.btrees.iter().any(|&(oid, pages, height)| {
+            btrees.get(&oid).is_none_or(|b| b.nblocks() != pages || b.height() != height)
+        }))
+    {
+        return None;
+    }
+    r.0.is_empty().then_some(Restore { heap: Box::new(heap), exts, btrees })
+}
+
+fn read_rows(r: &mut Rd<'_>, n: usize, exts: &mut Vec<(Vec<u8>, Vec<NewExt>)>) -> Option<KeptRows> {
+    if n > r.0.len() / 6 {
+        return None;
+    }
+    let mut rows = KeptRows { keys: Vec::new(), rows: Vec::with_capacity(n) };
     let mut pb = 0u64;
     let mut prev = 0;
     for i in 0..n {
@@ -627,14 +722,7 @@ fn decode(v: &[u8], node: u32, token: u64, ff: usize) -> Option<Restore> {
             exts.push((rows.key(i).to_vec(), e));
         }
     }
-    let n = r.get()? as usize;
-    let shape = r.take(n)?.to_vec();
-    let mut btrees = HashMap::new();
-    for _ in 0..r.get()? {
-        let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
-        btrees.insert(oid, Btree::read_image(&mut r.0)?);
-    }
-    r.0.is_empty().then_some(Restore { rows, exts, shape, btrees })
+    Some(rows)
 }
 
 
@@ -667,6 +755,79 @@ mod tests {
             rf.toast.clear();
         }
         open(db, &[]).unwrap();
+    }
+
+    #[test]
+    fn packed_restore_matches_row_rebuild() {
+        fn run(packed: bool) -> Vec<Vec<Vec<Value>>> {
+            let (_dir, eng, mut s, _) = prepared();
+            s.query("CREATE EXTENSION pg_visibility;
+                CREATE TABLE hp(id int PRIMARY KEY, k int, pad text) WITH (fillfactor=75);
+                INSERT INTO hp SELECT i, i%11, repeat('x',60) FROM generate_series(1, 2000) i;
+                CREATE INDEX hp_k ON hp(k); DELETE FROM hp WHERE id BETWEEN 100 AND 400").unwrap();
+            s.query("VACUUM (ANALYZE) hp").unwrap();
+            s.query("INSERT INTO hp SELECT i, i%11, repeat('y',60) FROM generate_series(2001,2200) i").unwrap();
+            let mut reader = eng.connect(2, "postgres", "postgres", "old").unwrap();
+            reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM hp").unwrap();
+            s.query("UPDATE hp SET pad = 'hot' WHERE id%13=0; DELETE FROM hp WHERE id%53=0").unwrap();
+            s.query("VACUUM (ANALYZE) hp").unwrap();
+            reader.query("COMMIT").unwrap();
+            drop(reader);
+            let db = s.state.db.clone();
+            let cat = db.catalog();
+            let t = cat.tables.values().find(|t| t.name == "hp").unwrap();
+            let node = cat.relfilenode(t.oid).unwrap();
+            let v2 = {
+                let rf = db.relfiles.of(t.oid).read();
+                let mut zc = zstd::bulk::Compressor::new(1).unwrap();
+                encode::<false>(&rf, &cat, t, &rf.heaps[&t.oid], node, &Vis::new(db.xids()), &mut zc).unwrap()
+            };
+            reopen_models(&db);
+            if !packed {
+                db.store.commit(vec![(key(t.oid), Some(v2.into()))], |_| Ok(())).unwrap();
+            }
+            let (r, _) = record(&db, &cat, t).unwrap();
+            let live = r.heap.committed_rows(&Vis::new(db.xids()));
+            assert!(live.iter().any(|&(tid, _, _)| r.heap.hot_root(tid) != tid));
+            assert!(live.windows(2).any(|w| w[0].1 > w[1].1));
+            drop(r);
+            s.query("SET enable_seqscan=off; SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+            let mut out = Vec::new();
+            for q in [
+                "SELECT * FROM pg_visibility_map('hp') ORDER BY blkno",
+                "SELECT ctid,id FROM hp WHERE k=3",
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM hp WHERE id<950",
+                "INSERT INTO hp SELECT i, i%11, 'next' FROM generate_series(2201,2250) i RETURNING ctid",
+                "VACUUM (ANALYZE) hp",
+                "SELECT relname,relpages,relallvisible FROM pg_class WHERE relname IN ('hp','hp_pkey','hp_k') ORDER BY 1",
+                "SELECT ctid,id FROM hp WHERE k=3",
+            ] {
+                out.push(s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}")).pop().unwrap().rows);
+            }
+            assert!(out[2].iter().any(|row| row[0].as_str().is_some_and(|s| s.contains("Heap Fetches:"))));
+            out
+        }
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn damaged_kept_record_is_rebuilt_from_rows() {
+        let (_dir, _eng, mut s, t) = prepared();
+        let db = s.state.db.clone();
+        reopen_models(&db);
+        let mut bytes = db.store.get(&key(t.oid), db.store.visible_ts()).unwrap().unwrap().to_vec();
+        assert_eq!(bytes[0], PACKED);
+        assert!(envelope(&bytes[..bytes.len() - 1]).is_none());
+        bytes[0] = 0x74;
+        assert!(envelope(&bytes).is_none());
+        bytes[0] = PACKED;
+        *bytes.last_mut().unwrap() ^= 1;
+        db.store.commit(vec![(key(t.oid), Some(bytes.into()))], |_| Ok(())).unwrap();
+        assert!(record(&db, &db.catalog(), &t).is_none());
+        assert!(sizes(&db, &db.catalog(), &t).is_none());
+        let r = s.query("SELECT count(*) FROM ks").unwrap();
+        assert_eq!(r.last().unwrap().rows, vec![vec![Value::Int8(1500)]]);
+        assert!(db.relfiles.of(t.oid).read().heaps.contains_key(&t.oid));
     }
 
     #[test]

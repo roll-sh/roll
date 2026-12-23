@@ -87,3 +87,17 @@ deprecated). No other upstream line is edited.
 To re-sync: replace this directory with a newer upstream release and add `mark_removed` again (it
 uses only `NodeRef::mark_tower` and `hot_data.len`); a release with #1217, #1344 and b8c88aa57de3
 needs no copy of those fixes. Drop this copy once upstream has an equivalent of `mark_removed`.
+
+Insert hints for pg-engine's interleaved heap and index writes:
+
+- `map::HintedMap` keeps 16 optional predecessors. Each slot owns a reference like an
+  Entry and drops before its list. Only nodes inserted into that same map with height
+  at least three are published. The default collector protects readers during a swap.
+- `base::SkipList::search_from` can start at level two (zero based) on the first attempt
+  to insert a tower of height at most three. It checks the predecessor is strictly
+  below the key and its level-two successor reaches the key or the end. Mark checks,
+  comparisons below the start, duplicate handling and the installation CASes stay
+  the same. A marked predecessor forces a fresh search from the head. All retries,
+  including those building upper levels, start at the head.
+- `tests/roll.rs` checks interleaved streams, backfills, replacements, marked nodes
+  and concurrent removals. Ordinary SkipMap and SkipSet use no slots.

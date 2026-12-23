@@ -402,15 +402,44 @@ impl Item {
 #[derive(Clone, Debug)]
 struct Pivot {
     key: Option<Key>,
+    /// Leading bytes of the retained key, inline with the downlink.
+    /// Derived again on image load, never part of the stored tuple.
+    prefix: u64,
     natts: usize,
     tid: Option<Tid>,
     size: usize,
 }
 
 impl Pivot {
+    fn prefix(bytes: &[u8]) -> u64 {
+        if let Some(head) = bytes.first_chunk() {
+            return u64::from_be_bytes(*head);
+        }
+        let mut head = [0; 8];
+        head[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(head)
+    }
+
+    fn separator(key: &KeyBytes, keep: usize, nkey: usize, left: Option<Tid>) -> Self {
+        let natts = keep.min(nkey);
+        let mut p = Pivot {
+            key: Some(key.to_key()),
+            prefix: Self::prefix(key.key_bytes(natts)),
+            natts,
+            tid: None,
+            size: key.prefix_size(natts),
+        };
+        if keep > nkey {
+            p.size += PIVOT_TID;
+            p.tid = left;
+        }
+        p
+    }
+
     fn minus_inf() -> Pivot {
         Pivot {
             key: None,
+            prefix: 0,
             natts: 0,
             tid: None,
             size: MINUS_INF,
@@ -873,21 +902,21 @@ impl Btree {
         // (_bt_doinsert bypasses uniqueness for NULLs only when they are distinct.)
         let checking = self.opts.unique
             && (self.opts.nulls_not_distinct || !key.has_null(self.opts.nkey));
-        if checking {
-            self.kill_dead_duplicates(blk, &key, hint.dead);
-        }
+        let mut pos = if checking {
+            self.kill_dead_duplicates(blk, &key, tid, hint.dead)
+        } else {
+            self.page(blk).items.insert_pos(&key, tid, nkey)
+        };
         let p = self.pages[blk as usize].as_ref().expect("btree page");
-        let pos = p.items.insert_pos(&key, tid, nkey);
         let new = Item::plain(key, tid);
         let itemsz = new.size();
-        let uniquedup = checking
-            && [pos.checked_sub(1), Some(pos)]
-                .into_iter()
-                .flatten()
-                .filter(|&i| i < p.items.len())
-                .any(|i| p.items.get(i).key.keep_natts(&new.key, nkey) > nkey);
-        let mut pos = pos;
         if p.free() < itemsz {
+            let uniquedup = checking
+                && [pos.checked_sub(1), Some(pos)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&i| i < p.items.len())
+                    .any(|i| p.items.get(i).key.keep_natts(&new.key, nkey) > nkey);
             self.delete_or_dedup(blk, &new.key, itemsz, checking, uniquedup, hint);
             let p = self.pages[blk as usize].as_ref().expect("btree page");
             pos = p.items.insert_pos(&new.key, tid, nkey);
@@ -918,26 +947,34 @@ impl Btree {
     fn descend_for(&self, root: u32, key: &Key, tid: Tid) -> (u32, Path) {
         let mut stack = Path::new();
         let mut blk = root;
-        // (The key's first n attributes' bytes for each n a pivot keeps, read once: what
-        // `cmp_pivot` compares.)
+        // A full pivot with a different prefix needs no key fetch.
+        // Ties (including zero padding) and truncated pivots still
+        // compare the kept attributes and any separator TID.
         let nkey = self.opts.nkey;
         let kb = key.key_bytes(nkey);
-        let ends: smallvec::SmallVec<[usize; 4]> = (0..=nkey).map(|n| key.key_bytes(n).len()).collect();
+        let prefix = Pivot::prefix(kb);
         let above = |pv: &Pivot| -> bool {
+            if pv.natts == nkey && prefix != pv.prefix {
+                return prefix > pv.prefix;
+            }
             let Some(pk) = &pv.key else { return true };
             let n = pv.natts.min(nkey);
-            match kb[..ends[n]].cmp(pk.key_bytes(n)) {
+            let probe = if n == nkey { kb } else { key.key_bytes(n) };
+            match probe.cmp(pk.key_bytes(n)) {
                 Ordering::Equal => n < nkey || pv.tid.is_none_or(|t| tid > t),
                 x => x == Ordering::Greater,
             }
         };
-        debug_assert!(self.pages[root as usize].as_ref().is_none_or(|p| p.inner.iter().all(|(pv, _)| above(pv) == (self.cmp_pivot(key, tid, pv) == Ordering::Greater))));
         loop {
             let p = self.pages[blk as usize].as_ref().expect("btree page");
             if p.leaf {
                 return (blk, stack);
             }
             let i = p.inner.partition_point(|(pv, _)| above(pv)).saturating_sub(1);
+            debug_assert_eq!(
+                i,
+                p.inner.partition_point(|(pv, _)| self.cmp_pivot(key, tid, pv) == Ordering::Greater).saturating_sub(1)
+            );
             stack.push((blk, i));
             blk = p.inner[i].1;
         }
@@ -950,14 +987,11 @@ impl Btree {
         if !p.leaf || p.items.is_empty() {
             return None;
         }
-        let first = p.items.get(0);
-        let after_first = match first.key.key_bytes(self.opts.nkey).cmp(key.key_bytes(self.opts.nkey)) {
-            Ordering::Less => true,
-            Ordering::Equal => first.tids.first() < tid,
-            Ordering::Greater => false,
-        };
-        let below_high = p.high.as_ref().is_none_or(|h| self.cmp_pivot(key, tid, h) == Ordering::Less);
-        (after_first && below_high).then_some(self.last_leaf)
+        let first = p.items.key_bytes(0, self.opts.nkey);
+        if first.cmp(key.key_bytes(self.opts.nkey)).then_with(|| p.items.tids(0).first().cmp(&tid)).is_ge() {
+            return None;
+        }
+        p.high.as_ref().is_none_or(|h| self.cmp_pivot(key, tid, h) == Ordering::Less).then_some(self.last_leaf)
     }
 
     /// _bt_binsrch_posting and _bt_swap_posting: a heap TID inside the TID range of an equal
@@ -969,11 +1003,14 @@ impl Btree {
         let nkey = self.opts.nkey;
         let p = self.pages[blk as usize].as_ref().expect("btree page");
         let Some(at) = pos.checked_sub(1) else { return (new, pos) };
-        let it = p.items.get(at);
-        if it.tids.len() < 2 || !(it.tids.first() < tid && tid < it.tids.last()) || it.key.cmp_keys(&new.key, nkey) != Ordering::Equal {
+        // A singleton cannot split. Read its TIDs before decoding the key.
+        let tids = p.items.tids(at);
+        if tids.len() < 2 || !(tids.first() < tid && tid < tids.last())
+            || p.items.get(at).key.cmp_keys(&new.key, nkey) != Ordering::Equal
+        {
             return (new, pos);
         }
-        if it.dead {
+        if p.items.is_dead(at) {
             self.simple_delete(blk, hint);
             let p = self.pages[blk as usize].as_ref().expect("btree page");
             let pos = p.items.insert_pos(&new.key, tid, nkey);
@@ -992,17 +1029,24 @@ impl Btree {
     /// _bt_check_unique's hints: the entries with the new entry's key whose heap tuples are
     /// all dead to everyone get LP_DEAD (the next simple deletion pass removes them), from
     /// leaf `blk` on to the right while the key's entries go on.
-    fn kill_dead_duplicates(&mut self, mut blk: u32, key: &Key, dead: &dyn Fn(Tid) -> bool) {
+    /// Return the insertion position on the first leaf. Its lower bound
+    /// starts the equal-key walk. Only earlier first TIDs advance it.
+    fn kill_dead_duplicates(&mut self, first: u32, key: &Key, tid: Tid, dead: &dyn Fn(Tid) -> bool) -> usize {
         let nkey = self.opts.nkey;
         let kb = key.key_bytes(nkey);
+        let mut blk = first;
+        let mut pos = self.page(first).items.insert_pos(key, (0, 0), nkey);
         loop {
             let p = self.page(blk);
-            let mut i = p.items.partition_point_keys(nkey, |k, _| k < kb);
+            let mut i = if blk == first { pos } else { p.items.insert_pos(key, (0, 0), nkey) };
             while i < p.items.len() {
-                if p.items.key_bytes(i, nkey) != kb {
-                    return;
-                }
                 let it = p.items.get(i);
+                if it.key.key_bytes(nkey) != kb {
+                    return pos;
+                }
+                if blk == first && it.tids.first() < tid {
+                    pos += 1;
+                }
                 if !it.dead && it.tids.iter().all(dead) {
                     p.items.set_dead(i);
                 }
@@ -1012,7 +1056,7 @@ impl Btree {
             // keeps every key attribute and has it.)
             match (&p.high, p.right) {
                 (Some(Pivot { key: Some(h), natts, .. }), Some(r)) if *natts >= nkey && h.cmp_keys(key, nkey) == Ordering::Equal => blk = r,
-                _ => return,
+                _ => return pos,
             }
         }
     }
@@ -1097,8 +1141,12 @@ impl Btree {
         if p.items.is_empty() {
             return true;
         }
-        // (tid, item, promising, space freed)
-        let mut deltids: Vec<(Tid, usize, bool, usize)> = Vec::new();
+        // Sort by TID and then by item, the original order of ties.
+        // Look up space only for TIDs actually removed (often none).
+        let mut deltids = Vec::with_capacity(p.items.len());
+        let mut add = |(b, off): Tid, item: usize, promising: bool| {
+            deltids.push(((u64::from(b) << 16) | u64::from(off), (item << 1) | promising as usize));
+        };
         let mut nintervals = 0;
         let mut i = 0;
         while i < p.items.len() {
@@ -1122,44 +1170,48 @@ impl Btree {
                 let it = p.items.get(k);
                 let n = it.tids.len();
                 if n == 1 {
-                    deltids.push((it.tids.first(), k, dup, it.size() + ITEM_ID));
+                    add(it.tids.first(), k, dup);
                     continue;
                 }
                 let (lo, mid, hi) = (it.tids.first().0, it.tids.get(n / 2).0, it.tids.last().0);
                 let first = dup && lo == mid;
                 let last = dup && !first && mid == hi;
                 for (q, t) in it.tids.iter().enumerate() {
-                    deltids.push((t, k, (first && q == 0) || (last && q == n - 1), 6));
+                    add(t, k, (first && q == 0) || (last && q == n - 1));
                 }
             }
             i = j;
         }
         // index_delete_sort, then the heap blocks' groups in bottomup_sort_and_shrink's order.
-        deltids.sort_by_key(|d| d.0);
+        deltids.sort_unstable();
         // (first deltid, ntids, npromising)
         let mut groups: Vec<(usize, usize, usize)> = Vec::new();
         for (x, d) in deltids.iter().enumerate() {
             match groups.last_mut() {
-                Some(g) if deltids[g.0].0.0 == d.0.0 => {
+                Some(g) if deltids[g.0].0 >> 16 == d.0 >> 16 => {
                     g.1 += 1;
-                    g.2 += d.2 as usize;
+                    g.2 += d.1 & 1;
                 }
-                _ => groups.push((x, 1, d.2 as usize)),
+                _ => groups.push((x, 1, d.1 & 1)),
             }
         }
         for g in &mut groups {
             g.2 = if g.2 <= 4 { 4 } else { g.2.next_power_of_two() };
         }
-        groups.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| if a.1 == b.1 { Ordering::Equal } else { b.1.next_power_of_two().cmp(&a.1.next_power_of_two()) })
-                .then(a.0.cmp(&b.0))
-        });
-        groups.truncate(MAX_NBLOCKS);
+        // Each group starts at a distinct position, so even the cutoff
+        // among equally promising blocks is fully ordered.
+        let priority = |&(start, count, promising): &(usize, usize, usize)| {
+            (std::cmp::Reverse(promising), std::cmp::Reverse(count.next_power_of_two()), start)
+        };
+        if groups.len() > MAX_NBLOCKS {
+            groups.select_nth_unstable_by_key(MAX_NBLOCKS, priority);
+            groups.truncate(MAX_NBLOCKS);
+        }
+        groups.sort_unstable_by_key(priority);
         let mut favorable = 0;
         let mut lastblock: i64 = -1;
         for g in &groups {
-            let b = deltids[g.0].0.0 as i64;
+            let b = (deltids[g.0].0 >> 16) as i64;
             if lastblock != -1 && (b < lastblock - TOLERANCE_NBLOCKS || b > lastblock + TOLERANCE_NBLOCKS) {
                 break;
             }
@@ -1181,12 +1233,15 @@ impl Btree {
                 target /= 2;
             }
             accessed += 1;
-            for d in &deltids[g.0..g.0 + g.1] {
-                if !dead(d.0) {
+            for &(packed, tag) in &deltids[g.0..g.0 + g.1] {
+                let tid = ((packed >> 16) as u32, packed as u16);
+                if !dead(tid) {
                     continue;
                 }
-                gone.insert((d.1, d.0));
-                actual += d.3;
+                let k = tag >> 1;
+                gone.insert((k, tid));
+                let it = p.items.get(k);
+                actual += if it.tids.len() == 1 { it.size() + ITEM_ID } else { 6 };
                 if actual >= target {
                     final_block = true;
                 }
@@ -1405,21 +1460,7 @@ impl Btree {
         let (lastleft, firstright_key) = (key_at(cut - 1), key_at(cut));
         let lastleft_tid = orig(cut - 1).map_or_else(|| new.tids.last().copied(), |i| Some(items.get(i).tids.last()));
         let keepn = lastleft.keep_natts(firstright_key, nkey);
-        let high = if keepn <= nkey {
-            Pivot {
-                key: Some(firstright_key.to_key()),
-                natts: keepn,
-                tid: None,
-                size: firstright_key.prefix_size(keepn),
-            }
-        } else {
-            Pivot {
-                key: Some(firstright_key.to_key()),
-                natts: nkey,
-                tid: lastleft_tid,
-                size: firstright_key.prefix_size(nkey) + PIVOT_TID,
-            }
-        };
+        let high = Pivot::separator(firstright_key, keepn, nkey, lastleft_tid);
         let half = |range: std::ops::Range<usize>| -> (Leaf, usize) {
             // On append each half's old items are contiguous. Equal encoded
             // lengths need not mean equal tuple sizes on the PostgreSQL page.
@@ -2018,8 +2059,12 @@ impl Btree {
             if !p.leaf {
                 continue;
             }
-            let n: usize = p.items.iter().map(|it| it.tids.len()).sum();
-            if !p.items.iter().any(|it| it.tids.iter().any(|t| dead.contains(&t))) {
+            let mut n = 0;
+            if !(0..p.items.len()).any(|i| {
+                let tids = p.items.tids(i);
+                n += tids.len();
+                tids.iter().any(|t| dead.contains(&t))
+            }) {
                 left += n;
                 continue;
             }
@@ -2691,21 +2736,7 @@ impl Builder {
                 let lastleft = st.page.items.last().expect("item");
                 let k = lastleft.key.keep_natts(&last.key, nkey);
                 let lastleft_tid = lastleft.tids.last();
-                let high = if k <= nkey {
-                    Pivot {
-                        key: Some(last.key.clone()),
-                        natts: k,
-                        tid: None,
-                        size: last.key.prefix_size(k),
-                    }
-                } else {
-                    Pivot {
-                        key: Some(last.key.clone()),
-                        natts: nkey,
-                        tid: Some(lastleft_tid),
-                        size: last.key.prefix_size(nkey) + PIVOT_TID,
-                    }
-                };
+                let high = Pivot::separator(&last.key, k, nkey, Some(lastleft_tid));
                 newpage.used += last.size();
                 newpage.items.push(&last);
                 high
@@ -2826,12 +2857,18 @@ fn get_pivot(b: &mut &[u8]) -> Option<Pivot> {
         None
     };
     let tid = if flags & 2 != 0 { Some(get_tid(b)?) } else { None };
-    Some(Pivot { key, natts, tid, size })
+    let prefix = key.as_ref().map_or(0, |k| Pivot::prefix(k.key_bytes(natts)));
+    Some(Pivot { key, prefix, natts, tid, size })
 }
 
 impl Btree {
     /// The tree's image (`read_image`), its options with it.
     pub fn write_image(&self, out: &mut Vec<u8>) {
+        self.write_pages(out, false);
+    }
+
+    /// Version 3 of the kept record can copy plain leaves verbatim (flag 32).
+    pub(crate) fn write_pages(&self, out: &mut Vec<u8>, packed: bool) {
         let o = &self.opts;
         put(out, o.nkey as u64);
         put(out, o.unique as u64 | (o.dedup as u64) << 1 | (o.nulls_not_distinct as u64) << 2);
@@ -2846,7 +2883,8 @@ impl Btree {
                 continue;
             };
             let flags = 1 | (p.leaf as u64) << 1 | (p.right.is_some() as u64) << 2 | (p.high.is_some() as u64) << 3;
-            put(out, flags);
+            let plain = p.items.image().filter(|_| packed && p.leaf);
+            put(out, flags | (plain.is_some() as u64) << 5);
             if let Some(r) = p.right {
                 put(out, r as u64);
             }
@@ -2863,6 +2901,11 @@ impl Btree {
                 continue;
             }
             put(out, p.items.len() as u64);
+            if let Some((stride, bytes)) = plain {
+                put(out, stride as u64);
+                out.extend_from_slice(bytes);
+                continue;
+            }
             let mut prev: &[u8] = &[];
             for it in p.items.iter() {
                 let tids = it.tids;
@@ -2890,7 +2933,7 @@ impl Btree {
         let fillfactor = get(b)? as usize;
         let opts = BtreeOpts { nkey, unique: flags & 1 != 0, nulls_not_distinct: flags & 4 != 0, dedup: flags & 2 != 0, fillfactor };
         let n = get(b)? as usize;
-        if n == 0 || n > 1 << 24 {
+        if n == 0 || n > 1 << 24 || n - 1 > b.len() {
             return None;
         }
         let blk = |v: u64| u32::try_from(v).ok().filter(|&x| x >= 1 && (x as usize) < n);
@@ -2917,27 +2960,39 @@ impl Btree {
             let used = get(b)? as usize;
             let mut p = BPage { leaf, right, high, used, ..Default::default() };
             let m = get(b)? as usize;
-            if !leaf {
+            if flags & 32 != 0 {
+                if !leaf {
+                    return None;
+                }
+                let stride = get(b)? as usize;
+                p.items = Leaf::from_image(stride, take(b, stride.checked_mul(m)?)?)?;
+            } else if !leaf {
                 for _ in 0..m {
                     let pv = get_pivot(b)?;
                     p.inner.push((pv, blk(get(b)?)?));
                 }
             } else {
-                let mut prev: Vec<u8> = Vec::new();
-                let mut tids: Vec<Tid> = Vec::new();
+                let mut key = Vec::new();
+                let mut tids = Vec::new();
                 for _ in 0..m {
                     let f = get(b)?;
                     let shared = get(b)? as usize;
                     let len = get(b)? as usize;
-                    let mut k = Vec::with_capacity(shared + len);
-                    k.extend_from_slice(prev.get(..shared)?);
-                    k.extend_from_slice(take(b, len)?);
-                    if !Key::well_formed(&k) {
+                    if shared > key.len() {
+                        return None;
+                    }
+                    key.truncate(shared);
+                    key.extend_from_slice(take(b, len)?);
+                    if !Key::well_formed(&key) {
                         return None;
                     }
                     let nt = get(b)? as usize;
                     if nt == 0 || nt >= 1 << 16 {
                         return None;
+                    }
+                    if nt == 1 && f == 0 {
+                        p.items.push_image(get_tid(b)?, &key, m);
+                        continue;
                     }
                     tids.clear();
                     for _ in 0..nt {
@@ -2947,8 +3002,7 @@ impl Btree {
                     if f & 2 != 0 {
                         get(b)?;
                     }
-                    p.items.push_parts(f & 1 != 0, &tids, &k);
-                    prev = k;
+                    p.items.push_parts(f & 1 != 0, &tids, &key);
                 }
             }
             pages.push(Some(p));
@@ -3009,6 +3063,33 @@ mod tests {
     }
 
     #[test]
+    fn image_keeps_leaf_items_after_plain_prefix() {
+        let opts = BtreeOpts { nkey: 1, unique: false, nulls_not_distinct: false, dedup: true, fillfactor: 90 };
+        // Same-width keys followed by a wider one, a posting list or an LP_DEAD item.
+        for (width, posting, dead) in [(9, false, false), (4, true, false), (4, false, true)] {
+            let mut entries = Vec::new();
+            for i in 1..=6u8 {
+                let key = Key::new(&[vec![i; if i == 4 { width } else { 4 }]], &[24]);
+                if posting && i == 4 {
+                    entries.push((key.clone(), (129, 1)));
+                }
+                entries.push((key, (129, 130 + i as u16)));
+            }
+            let mut tree = Btree::build(opts.clone(), entries);
+            if dead {
+                tree.page(1).items.set_dead(3);
+            }
+            let mut image = Vec::new();
+            tree.write_image(&mut image);
+            let restored = Btree::read_image(&mut &image[..]).unwrap();
+            let mut copy = Vec::new();
+            restored.write_image(&mut copy);
+            assert_eq!(copy, image);
+            assert_eq!(restored.page_stats().dead_items, u64::from(dead));
+        }
+    }
+
+    #[test]
     fn packed_tree_keeps_large_null_keys_across_restart() {
         let opts = BtreeOpts { nkey: 32, unique: false, nulls_not_distinct: false, dedup: false, fillfactor: 90 };
         let mut b = Btree::new(opts);
@@ -3042,6 +3123,97 @@ mod tests {
         let mut w = v.clone();
         w.sort();
         assert_eq!(v, w);
+    }
+
+    /// Equal keys reach neighbouring leaves. The unique check marks
+    /// duplicates beyond the split but inserts on the starting leaf.
+    #[test]
+    fn unique_probe_across_leaves() {
+        let opts = BtreeOpts { nkey: 1, unique: true, nulls_not_distinct: false, dedup: false, fillfactor: 70 };
+        let key = || Key::new(&[vec![1; 9]], &[16]);
+        let mut tree = Btree::build(opts, (1..=1500).map(|i| (key(), (2 * i, 1))).collect());
+        let root = tree.root.unwrap();
+        let tid = (15, 1);
+        let (blk, _) = tree.descend_for(root, &key(), tid);
+        let right = tree.page(blk).right.unwrap();
+        tree.insert(key(), tid, &InsertHint { unchanged: false, dead: &|(b, _)| b % 4 == 0 });
+        let page = tree.page(blk);
+        assert_eq!(page.items.get(7).tids.first(), tid);
+        for b in [blk, right] {
+            for it in tree.page(b).items.iter() {
+                assert_eq!(it.dead, it.tids.first().0 % 4 == 0);
+            }
+        }
+    }
+
+    /// The six preferred heap blocks include the one with duplicates,
+    /// then the one with more TIDs and the first four tied blocks.
+    #[test]
+    fn bottomup_block_priority() {
+        let opts = BtreeOpts { nkey: 1, unique: false, nulls_not_distinct: false, dedup: false, fillfactor: 90 };
+        let key = |n: u8| Key::new(&[vec![n]], &[16]);
+        let mut entries: Vec<_> = (1..=10).map(|i| (key(20 - i), (u32::from(i), 1))).collect();
+        entries.extend((2..=10).map(|i| (key(20 + i), (7, u16::from(i)))));
+        entries.extend((2..=6).map(|i| (key(11), (9, i))));
+        let mut tree = Btree::build(opts, entries);
+        let seen = std::cell::RefCell::new(Vec::new());
+        tree.bottomup_pass(tree.root.unwrap(), 2048, &|t| {
+            seen.borrow_mut().push(t);
+            t.1 == 1
+        });
+        let expected: Vec<_> = (1..=6).map(|i| (9, i))
+            .chain((1..=10).map(|i| (7, i)))
+            .chain((1..=4).map(|b| (b, 1)))
+            .collect();
+        assert_eq!(*seen.borrow(), expected);
+        let page = tree.page(tree.root.unwrap());
+        assert_eq!(page.items.len(), 18);
+    }
+
+    /// Each key starts with TIDs 1 and 3 in a posting list. Insert 2
+    /// between them, crossing leaf boundaries in both directions.
+    #[test]
+    fn middle_tid_inserts_keep_multicolumn_order() {
+        let opts = BtreeOpts { nkey: 2, unique: false, nulls_not_distinct: false, dedup: true, fillfactor: 90 };
+        let key = |n: u32| Key::new(&[(n / 3).to_be_bytes().to_vec(), vec![(n % 3) as u8]], &[16, 24]);
+        let entries = (0..512).flat_map(|i| [(key(i), (i, 1)), (key(i), (i, 3))]).collect();
+        let mut tree = Btree::build(opts, entries);
+        let hint = InsertHint { unchanged: false, dead: &|_| false };
+        for i in 0..512 {
+            let n = i * 137 % 512;
+            tree.insert(key(n), (n, 2), &hint);
+        }
+        let mut want = (0..512).flat_map(|i| [(i, 1), (i, 2), (i, 3)]);
+        let mut at = tree.scan_leaf(&[]);
+        while let Some(blk) = at {
+            let leaf = tree.leaf_view(blk).unwrap();
+            for item in leaf.entries.iter() {
+                for tid in item.tids.iter() {
+                    assert_eq!(Some(tid), want.next());
+                    assert_eq!(item.key.key_bytes(2), key(tid.0).key_bytes(2));
+                }
+            }
+            at = leaf.right;
+        }
+        assert_eq!(want.next(), None);
+    }
+
+    /// Reopen before probing. Every first attribute occurs on multiple
+    /// leaves, so nearby keys differ only after the inline prefix.
+    #[test]
+    fn descent_after_reopen_matches_full_pivots() {
+        let opts = BtreeOpts { nkey: 2, unique: false, nulls_not_distinct: false, dedup: false, fillfactor: 90 };
+        let key = |n: u32| Key::new(&[vec![(n / 2048) as u8; 7], n.to_be_bytes().to_vec()], &[16, 24]);
+        let tree = Btree::build(opts, (0..8192).map(|i| (key(i), (i, 1))).collect());
+        let mut image = Vec::new();
+        tree.write_image(&mut image);
+        let restored = Btree::read_image(&mut &image[..]).unwrap();
+        let root = restored.root.unwrap();
+        for i in 0..8192 {
+            let (block, _) = restored.descend_for(root, &key(i), (i, 1));
+            let leaf = restored.leaf_view(block).unwrap();
+            assert!(leaf.entries.iter().any(|e| e.tids.first() == (i, 1)), "key {i}");
+        }
     }
 
     /// The cached rightmost leaf must give exactly the same tree as a fresh

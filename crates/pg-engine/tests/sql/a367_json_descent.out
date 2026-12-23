@@ -1,0 +1,132 @@
+> CREATE TABLE docs(i int, j jsonb)
+-- CREATE TABLE
+
+> INSERT INTO docs VALUES
+>   (1,'{"a":{"b":1},"z":[{"b":null},{"c":2}]}'),
+>   (2,'[{},{"b":2},[{"b":3}],null]'),
+>   (3,'{"b":4,"c":{"b":5}}'),
+>   (4,'{"a":0}'), (5,'null')
+-- INSERT 0 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.**.b'), jsonb_path_query_first(j,'strict $.**.b'), j @? 'strict $.**.b' FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb | jsonb_path_query_first:jsonb | ?column?:bool
+1 | [1, null] | 1 | t
+2 | [2, 3] | 2 | t
+3 | [4, 5] | 4 | t
+4 | [] | NULL | f
+5 | [] | NULL | f
+-- SELECT 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.**.b','{}',true), jsonb_path_exists(j,'strict $.**.b','{}',true) FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb | jsonb_path_exists:bool
+1 | [1, null] | t
+2 | [2, 3] | t
+3 | [4, 5] | t
+4 | [] | f
+5 | [] | f
+-- SELECT 5
+
+> SELECT i, j @@ 'strict exists($.**.b)', j @@ 'strict $.**.b == 3' FROM docs ORDER BY i
+i:int4 | ?column?:bool | ?column?:bool
+1 | t | f
+2 | t | t
+3 | t | f
+4 | f | f
+5 | f | f
+-- SELECT 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.**{1 to 2}.b'), jsonb_path_query_array(j,'strict $.**.a.b') FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb | jsonb_path_query_array:jsonb
+1 | [1, null] | [1]
+2 | [2, 3] | []
+3 | [5] | []
+4 | [] | []
+5 | [] | []
+-- SELECT 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.**.*.b'), jsonb_path_query_array(j,'strict $.**[*].b') FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb | jsonb_path_query_array:jsonb
+1 | [1] | [null]
+2 | [] | [2, 3]
+3 | [5] | []
+4 | [] | []
+5 | [] | []
+-- SELECT 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.**[0 to 4].b'), jsonb_path_query_array(j,'strict $.**.size()') FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb | jsonb_path_query_array:jsonb
+1 | [null] | [2]
+2 | [2, 3] | [4, 1]
+3 | [] | []
+4 | [] | []
+5 | [] | []
+-- SELECT 5
+
+> SELECT i, jsonb_path_query_array(j,'strict $.** ? (exists(@.b)).b') FROM docs ORDER BY i
+i:int4 | jsonb_path_query_array:jsonb
+1 | [1, null]
+2 | [2, 3]
+3 | [4, 5]
+4 | []
+5 | []
+-- SELECT 5
+
+> SELECT i, JSON_EXISTS(j,'strict $.**.b' ERROR ON ERROR), JSON_QUERY(j,'strict $.**.b' WITH ARRAY WRAPPER ERROR ON ERROR) FROM docs ORDER BY i
+i:int4 | json_exists:bool | json_query:jsonb
+1 | t | [1, null]
+2 | t | [2, 3]
+3 | t | [4, 5]
+4 | f | NULL
+5 | f | NULL
+-- SELECT 5
+
+> SELECT jsonb_path_query_array('[{"b":1}]','strict $.**.b'), jsonb_path_query_array('[{"b":1}]','lax $.**.b')
+jsonb_path_query_array:jsonb | jsonb_path_query_array:jsonb
+[1] | [1, 1]
+-- SELECT 1
+
+> SELECT jsonb_path_query_array('{"b":1}','strict $.**[0]'), jsonb_path_query_array('{"b":1}','strict $.**[*]')
+jsonb_path_query_array:jsonb | jsonb_path_query_array:jsonb
+[] | []
+-- SELECT 1
+
+> SELECT jsonb_path_query_array('{}','strict $.missing.**.b')
+ERROR 2203A: JSON object does not contain key "missing"
+
+> SELECT jsonb_path_query_array('{"b":1}','strict $.**.b + $.missing')
+ERROR 2203A: JSON object does not contain key "missing"
+
+> SELECT jsonb_path_query_array('{"a":{"b":"bad"}}','strict $.**.b.double()')
+ERROR 22036: argument "bad" of jsonpath item method .double() is invalid for type double precision
+
+> SELECT jsonb_path_query_array('{"a":[1,2]}','strict $.**["x"]')
+ERROR 22033: jsonpath array subscript is not a single numeric value
+
+> SELECT jsonb_path_query_array('[{"b":1},{"b":"bad"},{"b":2}]','strict $.**.b.double()','{}',true)
+jsonb_path_query_array:jsonb
+[1]
+-- SELECT 1
+
+> DROP TABLE docs
+-- DROP TABLE
+
+> SELECT jsonb_path_query_array('{"b":1,"d":{"b":[2]}}','strict ($.**.b)[0]')
+jsonb_path_query_array:jsonb
+[2]
+-- SELECT 1
+
+> SELECT jsonb_path_query_array('{"b":"bad","d":{"b":"1"}}','strict $.**.b.double()','{}',true)
+jsonb_path_query_array:jsonb
+[1]
+-- SELECT 1
+
+> SELECT jsonb_path_exists('{"b":"bad","d":{"b":"1"}}','strict $.**.b.double()','{}',true)
+jsonb_path_exists:bool
+t
+-- SELECT 1
+
+> SELECT jsonb_path_match('{"b":"bad","d":{"b":"1"}}','strict exists($.**.b.double())')
+jsonb_path_match:bool
+t
+-- SELECT 1
+

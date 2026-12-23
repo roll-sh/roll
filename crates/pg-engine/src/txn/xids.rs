@@ -77,6 +77,9 @@ struct State {
     /// The running ones that are subtransactions' (a snapshot's subxip, not its xip).
     subs: BTreeSet<u64>,
     aborted: BTreeSet<u64>,
+    /// In `complete_from..next`, every id was assigned or recovered
+    /// here and every abort is still recorded.
+    complete_from: u64,
     /// Failed syncs, by database and commit timestamp. Like the abort
     /// history, needed only when reopening within the same engine.
     uncertain: Vec<(u32, u64, Vec<u64>)>,
@@ -115,6 +118,9 @@ pub struct Xids {
     /// `xmin_now` as of the state's last change (`publish`), stored before `completions`
     /// counts it: what a session registers in its slot (`register_snapshot_in`).
     run_now: std::sync::atomic::AtomicU64,
+    /// Past startup, recovery gaps and the highest abort, even if it
+    /// was forgotten. Below run_now these ids must have committed.
+    committed_from: std::sync::atomic::AtomicU64,
     /// The sessions' slots of registered xmins (`xmin_slot`), which `publish` reads.
     slots: Mutex<Vec<std::sync::Arc<XminShared>>>,
 }
@@ -267,6 +273,7 @@ impl Xids {
                 running: BTreeSet::new(),
                 subs: BTreeSet::new(),
                 aborted: BTreeSet::new(),
+                complete_from: next,
                 uncertain: Vec::new(),
                 latest_completed: next - 1,
                 snapshots: Default::default(),
@@ -284,6 +291,7 @@ impl Xids {
             horizon_now: std::sync::atomic::AtomicU64::new(next),
             completions: std::sync::atomic::AtomicU64::new(0),
             run_now: std::sync::atomic::AtomicU64::new(next),
+            committed_from: std::sync::atomic::AtomicU64::new(next),
             slots: Mutex::new(Vec::new()),
         }
     }
@@ -409,9 +417,13 @@ impl Xids {
             r.set(xid, if committed { Recent::COMMITTED } else { Recent::ABORTED });
         }
         if !committed {
+            // Aborts need not finish in xid order. Move the floor
+            // before publish lets run_now advance past this xid.
+            self.committed_from.fetch_max(xid + 1, std::sync::atomic::Ordering::Relaxed);
             s.aborted.insert(xid);
-            if s.aborted.len() > ABORTED_KEPT {
-                s.aborted.pop_first();
+            if s.aborted.len() > ABORTED_KEPT && let Some(lost) = s.aborted.pop_first() {
+                // A long-running transaction can abort out of xid order.
+                s.complete_from = s.complete_from.max(lost + 1);
             }
         }
         s.latest_completed = s.latest_completed.max(xid);
@@ -430,9 +442,12 @@ impl Xids {
             if let Some(r) = &self.recent {
                 r.set(x, Recent::RUNNING);
             }
-            if x >= s.next {
-                s.next = x + 1;
+            if x > s.next {
+                // Recovery skipped ids this instance never assigned.
+                s.complete_from = x;
+                self.committed_from.fetch_max(x, std::sync::atomic::Ordering::Relaxed);
             }
+            s.next = s.next.max(x + 1);
         }
         s.subs.extend(subs.iter().copied());
         self.publish(&s);
@@ -686,10 +701,35 @@ impl Xids {
             .retain(|_, e| !(e.db == db && e.owner == owner));
     }
 
-    /// Positive commit evidence for reuse of an estimated heap slot.
-    /// Unlike pg_xact_status, never assume a forgotten abort committed.
-    pub(crate) fn known_committed(&self, xid: u64) -> bool {
-        self.recent.as_ref().and_then(|r| r.get(xid)) == Some("committed")
+    /// Acquire run_now first. Its publication under the mutex includes
+    /// every floor increase up to that point. A newer floor can only
+    /// shorten this interval, possibly to empty.
+    fn committed_suffix(&self) -> std::ops::Range<u64> {
+        let end = self.current_xmin();
+        self.committed_from.load(std::sync::atomic::Ordering::Relaxed)..end
+    }
+
+    /// Consecutive ids known to have committed, starting at `xid`. An
+    /// empty range gives no permission to reuse a heap slot. Unlike
+    /// pg_xact_status, never assume a forgotten abort committed.
+    pub(crate) fn committed_run(&self, xid: u64) -> std::ops::Range<u64> {
+        let Some(recent) = &self.recent else { return xid..xid };
+        if let Some(status) = recent.get(xid) {
+            return xid..xid + u64::from(status == "committed");
+        }
+        let committed = self.committed_suffix();
+        if committed.contains(&xid) {
+            return xid..committed.end;
+        }
+        let s = self.state.lock();
+        if !(s.complete_from..s.next).contains(&xid) {
+            return xid..xid;
+        }
+        // A page can have a different updater for every line pointer.
+        // Stop at the first exception, including xid itself if necessary.
+        let running = s.running.range(xid..).next().copied().unwrap_or(s.next);
+        let aborted = s.aborted.range(xid..).next().copied().unwrap_or(s.next);
+        xid..running.min(aborted)
     }
 
     /// pg_xact_status(): in progress, committed or aborted.
@@ -711,5 +751,85 @@ impl Xids {
         } else {
             "committed"
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_suffix_stops_at_running_ids_and_excludes_gaps_and_aborts() {
+        let ids = Xids::new(100, |_| {});
+        ids.recover_running(110, &[111]);
+        let older = ids.assign();
+        let newer = ids.assign_sub();
+        ids.finish(newer, false);
+        ids.finish(older, false);
+        let first = ids.assign();
+        ids.finish(first, true);
+        let running = ids.assign();
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(ids.committed_suffix().is_empty());
+        ids.finish(110, true);
+        ids.finish(111, true);
+        assert_eq!(ids.committed_suffix(), first..running);
+        assert_eq!(ids.committed_run(first), first..running);
+        assert!(ids.committed_run(newer).is_empty());
+        ids.finish(running, true);
+        assert_eq!(ids.committed_suffix(), first..ids.next());
+    }
+
+    #[test]
+    fn old_slot_reuse_requires_complete_history() {
+        let ids = Xids::new(100, |_| {});
+        let early = ids.assign();
+        let committed = ids.assign();
+        ids.finish(committed, true);
+        let aborted = ids.assign_sub();
+        ids.finish(aborted, false);
+        let later = ids.assign();
+        ids.finish(later, true);
+        let running = ids.assign();
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(ids.committed_run(99).is_empty());
+        assert_eq!(ids.committed_run(committed), committed..aborted);
+        assert!(ids.committed_run(aborted).is_empty());
+        assert_eq!(ids.committed_run(later), later..running);
+        assert!(ids.committed_run(running).is_empty());
+        assert!(ids.committed_run(ids.next()).is_empty());
+
+        // The general status API assumes an evicted abort committed.
+        // Slot reuse must decline it, even after an older id finishes.
+        for _ in 0..ABORTED_KEPT {
+            ids.finish(ids.assign(), false);
+        }
+        ids.finish(early, false);
+        assert_eq!(ids.status(aborted).unwrap(), "committed");
+        assert!(ids.committed_run(aborted).is_empty());
+        assert_eq!(ids.committed_run(later), later..running);
+    }
+
+    #[test]
+    fn recovery_does_not_certify_skipped_ids() {
+        let ids = Xids::new(100, |_| {});
+        ids.recover_running(110, &[111]);
+        assert_eq!(ids.committed_suffix().start, 110);
+        let writer = ids.assign();
+        ids.uncertain(1, 7, vec![writer]);
+        ids.finish(writer, false);
+        for _ in 0..RECENT {
+            ids.finish(ids.assign(), true);
+        }
+        assert!(ids.committed_run(105).is_empty());
+        assert!(ids.committed_run(110).is_empty());
+        assert!(ids.committed_run(111).is_empty());
+        assert!(ids.committed_run(writer).is_empty());
+        ids.recovered(1, 7);
+        assert_eq!(ids.committed_run(writer), writer..ids.next());
     }
 }

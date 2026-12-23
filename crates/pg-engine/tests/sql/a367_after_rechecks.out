@@ -1,0 +1,65 @@
+> CREATE TABLE w(id int, v int UNIQUE DEFERRABLE INITIALLY IMMEDIATE)
+-- CREATE TABLE
+
+> INSERT INTO w VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> WITH a AS (UPDATE w SET v = 3 WHERE id = 2 RETURNING 1)
+> UPDATE w SET v = 2 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM w ORDER BY id
+id:int4 | v:int4
+1 | 2
+2 | 3
+-- SELECT 2
+
+> WITH a AS (UPDATE w SET v = 2 WHERE id = 2 RETURNING 1)
+> SELECT count(*) FROM a
+ERROR 23505: duplicate key value violates unique constraint "w_v_key"
+DETAIL: Key (v)=(2) already exists.
+OBJECTS: schema=public table=w constraint=w_v_key
+
+> CREATE TABLE parent(id int PRIMARY KEY)
+-- CREATE TABLE
+
+> CREATE TABLE child(pid int DEFAULT 0 UNIQUE DEFERRABLE INITIALLY IMMEDIATE
+>     REFERENCES parent ON DELETE SET DEFAULT)
+-- CREATE TABLE
+
+> INSERT INTO parent VALUES (0), (1), (2)
+-- INSERT 0 3
+
+> INSERT INTO child VALUES (1), (2)
+-- INSERT 0 2
+
+> DO $$
+> BEGIN
+>   DELETE FROM parent WHERE id IN (1, 2);
+> EXCEPTION WHEN unique_violation THEN
+>   RAISE NOTICE 'caught';
+> END $$
+NOTICE 00000: caught
+CONTEXT: PL/pgSQL function inline_code_block line 5 at RAISE
+-- DO
+
+> SELECT * FROM child ORDER BY pid
+pid:int4
+1
+2
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM parent WHERE id IN (1, 2)
+ERROR 23505: duplicate key value violates unique constraint "child_pid_key"
+DETAIL: Key (pid)=(0) already exists.
+OBJECTS: schema=public table=child constraint=child_pid_key
+
+> SELECT * FROM child ORDER BY pid
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+

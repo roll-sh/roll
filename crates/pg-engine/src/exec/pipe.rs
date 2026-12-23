@@ -694,6 +694,9 @@ pub fn joined(l: &[Value], r: Inner, keep: Option<&[bool]>, spare: usize) -> Row
 /// One hash join's probe, as a worker runs it over the join's outer rows.
 pub struct Probe {
     pub built: Arc<Built>,
+    /// The join and its reader consume the entire probe side without
+    /// evaluating expressions that can interrupt a batch.
+    pub whole: bool,
     /// The outer keys and how each is normalised.
     pub keys: Vec<(K, Norm)>,
     /// The join condition beyond the keys, over the joined row.

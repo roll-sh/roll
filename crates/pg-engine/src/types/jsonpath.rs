@@ -1023,6 +1023,12 @@ impl Parser {
         if base.is_predicate() && !matches!(base, Node::Exists(_)) && !parenthesized {
             return Err(self.err());
         }
+        // Parentheses don't end an accessor chain. In particular, the
+        // accessors in ($.**.a).b still run inside the recursive descent.
+        if let Node::Chain(root, mut prefix) = base {
+            prefix.extend(accs);
+            return Ok(Node::Chain(root, prefix));
+        }
         Ok(Node::Chain(Box::new(base), accs))
     }
 
@@ -1553,6 +1559,7 @@ fn soft(c: &'static str, msg: impl Into<String>) -> Fail {
 }
 
 /// Evaluation context.
+#[derive(Clone)]
 pub struct Exec<'a> {
     root: &'a Jsonb,
     vars: Option<&'a Jsonb>,
@@ -1560,6 +1567,10 @@ pub struct Exec<'a> {
     /// `vars`.
     dt_vars: &'a [(String, DateTime)],
     strict: bool,
+    /// Strict mode still forbids array wrapping and unwrapping below .**,
+    /// but a structural mismatch there just skips the current item.
+    structural_errors: bool,
+    silent: bool,
     /// The `_tz` function variants: date/time conversions may use the session time zone.
     pub use_tz: bool,
     pub tz: super::datetime::TimeZone,
@@ -1604,6 +1615,8 @@ pub fn query_with(
         vars,
         dt_vars: &[],
         strict: path.strict,
+        structural_errors: path.strict,
+        silent,
         use_tz,
         tz: tz.clone(),
         notice,
@@ -1643,6 +1656,8 @@ pub fn query_partial_with(
         vars,
         dt_vars: &[],
         strict: path.strict,
+        structural_errors: path.strict,
+        silent,
         use_tz,
         tz: tz.clone(),
         notice,
@@ -1824,6 +1839,8 @@ pub fn query_items(
         vars,
         dt_vars,
         strict: path.strict,
+        structural_errors: path.strict,
+        silent,
         use_tz,
         tz: tz.clone(),
         notice: &|_| {},
@@ -1875,6 +1892,8 @@ pub fn exists_with(
             vars,
             dt_vars: &[],
             strict: path.strict,
+            structural_errors: path.strict,
+            silent,
             use_tz,
             tz: tz.clone(),
             notice,
@@ -1901,6 +1920,8 @@ pub fn exists_with(
             vars,
             dt_vars: &[],
             strict: false,
+            structural_errors: false,
+            silent,
             use_tz,
             tz: tz.clone(),
             notice,
@@ -1995,7 +2016,7 @@ impl<'a> Exec<'a> {
         match n {
             Node::Chain(base, accs) => {
                 for it in self.eval(base, None, None)? {
-                    self.chain_dfs(it, accs, out)?;
+                    self.chain_dfs(it, accs, out, None)?;
                 }
                 Ok(())
             }
@@ -2027,17 +2048,36 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn chain_dfs(&self, it: It<'a>, accs: &[Acc], out: &mut Vec<It<'a>>) -> R<()> {
+    fn chain_dfs(&self, it: It<'a>, accs: &[Acc], out: &mut Vec<It<'a>>, last: Option<i64>) -> R<()> {
         let Some((a, rest)) = accs.split_first() else {
             out.push(it);
             return Ok(());
         };
         let mut next = Vec::new();
-        // (Depth first, as executeItemUnwrapTargetArray: the items an unwrapped array gave
-        // before an error go through the rest of the path first.)
-        let r = self.access(a, it, &mut next, None);
+        if let Acc::Any(first, end) = a {
+            let cx = Exec { structural_errors: false, ..self.clone() };
+            // Level zero is tried separately. For a container, PostgreSQL
+            // continues with its children even after a silenced error here.
+            if *first == 0 {
+                let container = matches!(it.json(), Some(Jsonb::Array(_) | Jsonb::Object(_)));
+                match crate::stack::grow(|| cx.chain_dfs(it.clone(), rest, out, last)) {
+                    Err(Fail::Soft(_)) if container && self.silent => {}
+                    result => result?,
+                }
+            }
+            if let It::J(j) = &it {
+                self.descend(j, 1, *first, *end, &mut next);
+            }
+            for x in next {
+                crate::stack::grow(|| cx.chain_dfs(x, rest, out, last))?;
+            }
+            return Ok(());
+        }
+        // The items an unwrapped array gave before an error go through the
+        // rest of the path first.
+        let r = self.access(a, it, &mut next, last);
         for x in next {
-            self.chain_dfs(x, rest, out)?;
+            crate::stack::grow(|| self.chain_dfs(x, rest, out, last))?;
         }
         r
     }
@@ -2084,8 +2124,14 @@ impl<'a> Exec<'a> {
             }
             Node::Chain(base, accs) => {
                 let mut items = self.eval(base, cur, last)?;
-                for a in accs {
+                for (i, a) in accs.iter().enumerate() {
                     let mut next = Vec::new();
+                    if matches!(a, Acc::Any(..)) {
+                        for it in items {
+                            self.chain_dfs(it, &accs[i..], &mut next, last)?;
+                        }
+                        return Ok(next);
+                    }
                     for it in items {
                         self.access(a, it, &mut next, last)?;
                     }
@@ -2200,7 +2246,7 @@ impl<'a> Exec<'a> {
             Acc::Key(k) => match it {
                 It::J(Cow::Borrowed(j @ Jsonb::Object(_))) => match j.get(k) {
                     Some(v) => out.push(It::J(Cow::Borrowed(v))),
-                    None if self.strict => {
+                    None if self.structural_errors => {
                         return Err(soft(
                             code::SQL_JSON_MEMBER_NOT_FOUND,
                             format!("JSON object does not contain key \"{k}\""),
@@ -2210,7 +2256,7 @@ impl<'a> Exec<'a> {
                 },
                 It::J(Cow::Owned(j @ Jsonb::Object(_))) => match j.get(k) {
                     Some(v) => out.push(It::owned(v.clone())),
-                    None if self.strict => {
+                    None if self.structural_errors => {
                         return Err(soft(
                             code::SQL_JSON_MEMBER_NOT_FOUND,
                             format!("JSON object does not contain key \"{k}\""),
@@ -2218,7 +2264,7 @@ impl<'a> Exec<'a> {
                     }
                     None => {}
                 },
-                _ if self.strict => {
+                _ if self.structural_errors => {
                     return Err(soft(
                         code::SQL_JSON_MEMBER_NOT_FOUND,
                         "jsonpath member accessor can only be applied to an object",
@@ -2233,7 +2279,7 @@ impl<'a> Exec<'a> {
                 It::J(Cow::Owned(j @ Jsonb::Object(_))) => {
                     out.extend(j.into_object().unwrap_or_default().into_iter().map(|(_, v)| It::owned(v)))
                 }
-                _ if self.strict => {
+                _ if self.structural_errors => {
                     return Err(soft(
                         code::SQL_JSON_OBJECT_NOT_FOUND,
                         "jsonpath wildcard member accessor can only be applied to an object",
@@ -2246,12 +2292,13 @@ impl<'a> Exec<'a> {
                     out.extend(a.iter().map(|x| It::J(Cow::Borrowed(x))))
                 }
                 It::J(Cow::Owned(j @ Jsonb::Array(_))) => out.extend(j.into_array().unwrap_or_default().into_iter().map(It::owned)),
-                _ if self.strict => {
+                _ if self.structural_errors => {
                     return Err(soft(
                         code::SQL_JSON_ARRAY_NOT_FOUND,
                         "jsonpath wildcard array accessor can only be applied to an array",
                     ));
                 }
+                _ if self.strict => {}
                 it => out.push(it),
             },
             Acc::Index(subs) => {
@@ -2260,12 +2307,13 @@ impl<'a> Exec<'a> {
                         a.iter().map(|x| It::J(Cow::Borrowed(x))).collect()
                     }
                     It::J(Cow::Owned(j @ Jsonb::Array(_))) => j.into_array().unwrap_or_default().into_iter().map(It::owned).collect(),
-                    _ if self.strict => {
+                    _ if self.structural_errors => {
                         return Err(soft(
                             code::SQL_JSON_ARRAY_NOT_FOUND,
                             "jsonpath array accessor can only be applied to an array",
                         ));
                     }
+                    _ if self.strict => return Ok(()),
                     // Lax mode treats a non-array as a one-element array.
                     it => vec![it],
                 };
@@ -2303,7 +2351,7 @@ impl<'a> Exec<'a> {
                         Some(t) => idx(t)?,
                         None => lo,
                     };
-                    if self.strict && (lo < 0 || lo > hi || hi >= size) {
+                    if self.structural_errors && (lo < 0 || lo > hi || hi >= size) {
                         return Err(soft(
                             code::INVALID_SQL_JSON_SUBSCRIPT,
                             "jsonpath array subscript is out of bounds",
@@ -2317,14 +2365,7 @@ impl<'a> Exec<'a> {
                     }
                 }
             }
-            Acc::Any(first, last) => {
-                if *first == 0 {
-                    out.push(it.clone());
-                }
-                if let It::J(j) = &it {
-                    self.descend(j, 1, *first, *last, out);
-                }
-            }
+            Acc::Any(..) => unreachable!("recursive descent runs the rest of the chain"),
             Acc::Filter(p) => {
                 if self.pred(p, Some(&it), last)? == Tri::True {
                     out.push(it);
@@ -2383,12 +2424,13 @@ impl<'a> Exec<'a> {
                 Some(Jsonb::Array(a)) => {
                     out.push(It::owned(Jsonb::Number(Numeric::from_i64(a.len() as i64))))
                 }
-                _ if self.strict => {
+                _ if self.structural_errors => {
                     return Err(soft(
                         code::SQL_JSON_ARRAY_NOT_FOUND,
                         "jsonpath item method .size() can only be applied to an array",
                     ));
                 }
+                _ if self.strict => {}
                 _ => out.push(It::owned(Jsonb::Number(Numeric::from_i64(1)))),
             },
             Method::Abs | Method::Floor | Method::Ceiling => match it.json() {
@@ -2801,7 +2843,15 @@ impl<'a> Exec<'a> {
     }
 
     fn pred(&self, n: &Node, cur: Option<&It<'a>>, last: Option<i64>) -> R<Tri> {
-        crate::stack::grow(|| self.pred_here(n, cur, last))
+        // Predicate operands run with errors silenced even in a throwing
+        // query. This matters when .** tries its starting container.
+        crate::stack::grow(|| {
+            if self.silent {
+                self.pred_here(n, cur, last)
+            } else {
+                Exec { silent: true, ..self.clone() }.pred_here(n, cur, last)
+            }
+        })
     }
 
     fn pred_here(&self, n: &Node, cur: Option<&It<'a>>, last: Option<i64>) -> R<Tri> {

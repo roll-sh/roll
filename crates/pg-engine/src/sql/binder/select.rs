@@ -1834,20 +1834,18 @@ impl Binder<'_, '_> {
         let limit = match s.limit_count.as_deref() {
             Some(n) => {
                 let e = self.in_clause(Clause::Limit, |b| b.bind_expr(n))?;
+                let e = self.coerce_specific(e, &DataType::Int8, "LIMIT", n)?;
                 var_free(&e, n, "LIMIT")?;
-                if matches!(e, Expr::Const(Value::Null, _)) {
-                    None
-                } else {
-                    Some(self.coerce_implicit(e, &DataType::Int8)?)
-                }
+                (!matches!(e, Expr::Const(Value::Null, _))).then_some(e)
             }
             None => None,
         };
         let offset = match s.limit_offset.as_deref() {
             Some(n) => {
                 let e = self.in_clause(Clause::Offset, |b| b.bind_expr(n))?;
+                let e = self.coerce_specific(e, &DataType::Int8, "OFFSET", n)?;
                 var_free(&e, n, "OFFSET")?;
-                Some(self.coerce_implicit(e, &DataType::Int8)?)
+                Some(e)
             }
             None => None,
         };
@@ -3054,49 +3052,38 @@ impl Binder<'_, '_> {
                 };
             }
         } else if !on_cols.is_empty() {
-            // Sort by the DISTINCT ON keys (then the rest of ORDER BY), keep the first per key.
-            let mut keys: Vec<SortKey> = Vec::new();
-            for (i, c) in on_cols.iter().enumerate() {
-                match sort_keys.get(i) {
-                    Some(k)
-                        if matches!(&k.expr, Expr::Col(x, _) if x == c)
-                            || on_cols.contains(&match &k.expr {
-                                Expr::Col(x, _) => *x,
-                                _ => usize::MAX,
-                            }) =>
-                    {
-                        keys.push(k.clone())
+            // The ORDER BY prefix may permute the DISTINCT ON keys or
+            // omit some of them. Add each missing key under its own ordering.
+            let mut keys: Vec<SortKey> = sort_keys
+                .iter()
+                .filter(|k| matches!(k.expr, Expr::Col(c, _) if on_cols.contains(&c)) || !constant_key(k))
+                .cloned()
+                .collect();
+            let mut on = Vec::with_capacity(on_cols.len());
+            for &c in &on_cols {
+                let col = Expr::Col(c, proj[c].ty());
+                let key = match keys.iter().position(|k| matches!(k.expr, Expr::Col(i, _) if i == c)) {
+                    Some(i) => &keys[i],
+                    None => {
+                        let default = pb::SortBy { location: -1, ..Default::default() };
+                        let key = self.sort_key_for(proj[c].clone(), &default)?;
+                        keys.push(SortKey { expr: col.clone(), ..key });
+                        keys.last().unwrap()
                     }
-                    _ => keys.push(SortKey {
-                        expr: Expr::Col(*c, proj[*c].ty()),
-                        desc: false,
-                        nulls_first: false,
-                        using: None,
-                    }),
-                }
-            }
-            for k in sort_keys.iter().skip(on_cols.len()) {
-                if !constant_key(k) {
-                    keys.push(k.clone());
-                }
+                };
+                // The projected column alone has lost the expression's
+                // collation. Compare duplicates under the sort's collation.
+                on.push(match key.using.as_ref().and_then(|op| op.coll.as_ref()) {
+                    Some(k) if !k.deterministic && col.ty().collatable() => {
+                        Expr::Collate(Box::new(col), k.name.clone(), -1)
+                    }
+                    _ => col,
+                });
             }
             plan = Plan::Sort {
                 input: Arc::new(plan),
                 keys,
             };
-            // Keys under a nondeterministic collation carry it (see nondeterministic_key).
-            let on = on_cols
-                .iter()
-                .map(|c| {
-                    let col = Expr::Col(*c, proj[*c].ty());
-                    match self.nondeterministic_key(&proj[*c]) {
-                        Expr::Collate(_, n, l) if !matches!(&proj[*c], Expr::Collate(..)) => {
-                            Expr::Collate(Box::new(col), n, l)
-                        }
-                        _ => col,
-                    }
-                })
-                .collect();
             plan = Plan::Distinct {
                 input: Arc::new(plan),
                 on: Some(on),
@@ -3397,15 +3384,16 @@ impl Binder<'_, '_> {
             } else {
                 rt.name.clone()
             };
+            let mut origin = (0, 0);
             let expr = if reads.is_some_and(|r| r.unread(out.len(), &name)) {
                 let skip = std::mem::replace(&mut self.skip_procs, true);
-                let e = self.bind_expr(val);
+                let e = self.bind_expr_with_origin(val, &mut origin);
                 self.skip_procs = skip;
                 e?
             } else {
-                self.bind_expr(val)?
+                self.bind_expr_with_origin(val, &mut origin)?
             };
-            let (table, attnum) = self.column_origin(&expr);
+            let (table, attnum) = if origin.0 == 0 { self.column_origin(&expr) } else { origin };
             let domain = self.declared_domain(&expr);
             out.push(Target {
                 name,
@@ -3494,9 +3482,7 @@ impl Binder<'_, '_> {
                 ));
             }
             let mut rowtype_cols = Vec::new();
-            for r in (self.scope().rels.iter())
-                .filter(|r| r.exists_col.is_none() && !r.qualified_only)
-            {
+            for r in self.scope().rels.iter().filter(|r| !r.qualified_only) {
                 for c in r.cols.iter().filter(|c| !c.hidden && !c.merged) {
                     rowtype_cols.push(c.rowtype_col);
                     out.push(Target {
@@ -5277,13 +5263,7 @@ impl Binder<'_, '_> {
                             p => (p, Vec::new()),
                         };
                         self.view_raised = raised;
-                        for (i, (c, vc)) in cols.iter_mut().zip(&vcols).enumerate() {
-                            // A query over a view depends on the view's columns.
-                            (c.table, c.attnum) = if self.deps.is_some() || self.refs.is_some() {
-                                (v.oid, i as i16 + 1)
-                            } else {
-                                (vc.table, vc.attnum)
-                            };
+                        for (c, vc) in cols.iter_mut().zip(&vcols) {
                             c.collation = vc.collation.clone().map(super::Coll::implicit);
                             // The domain the view's query gives the column (a cast to one, a
                             // domain column that isn't a plain table column any more): the
@@ -5307,6 +5287,9 @@ impl Binder<'_, '_> {
                 rel.src = Some(rv.location);
                 rel.rel = Some(v.oid);
                 for (i, c) in rel.cols.iter_mut().enumerate() {
+                    // RowDescription names the view, including its computed columns.
+                    c.table = v.oid;
+                    c.attnum = i as i16 + 1;
                     c.src = (i >= colnames.len() || implicit_cols).then_some(rv.location);
                 }
                 for (c, n) in rel.cols.iter_mut().zip(&colnames) {
@@ -6331,12 +6314,17 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, _) = super::resolve_type_name(
+                let (t, d) = super::resolve_type_name(
                     &self.cat,
                     &self.ctx.search_path,
                     c.type_name.as_ref().unwrap(),
                 )?;
-                cols.push(OutCol::new(c.colname.clone(), t));
+                let mut col = OutCol::new(c.colname.clone(), t);
+                if fdef.language == "plpgsql" {
+                    col.domain = d;
+                    col.domain_array = self.domain_array(d);
+                }
+                cols.push(col);
             }
         }
         // A C function: its native code, as a built-in function in FROM runs.
@@ -6698,16 +6686,16 @@ impl Binder<'_, '_> {
                         _ => false,
                     };
                     // The side's column, coerced to the merged type when it isn't of it.
-                    let value = match kind {
+                    let (value, table, attnum) = match kind {
                         JoinKind::Full => {
                             let l = self.coerce_implicit(lc.clone(), &ty)?;
                             let r = self.coerce_implicit(rc.clone(), &ty)?;
-                            Expr::Coalesce(vec![l, r], ty.clone())
+                            (Expr::Coalesce(vec![l, r], ty.clone()), 0, 0)
                         }
-                        _ if right && rt != ty => self.coerce_implicit(rc.clone(), &ty)?,
-                        _ if right => rc.clone(),
-                        _ if lt != ty => self.coerce_implicit(lc.clone(), &ty)?,
-                        _ => lc.clone(),
+                        _ if right && rt != ty => (self.coerce_implicit(rc.clone(), &ty)?, 0, 0),
+                        _ if right => (rc.clone(), rcol.table, rcol.attnum),
+                        _ if lt != ty => (self.coerce_implicit(lc.clone(), &ty)?, 0, 0),
+                        _ => (lc.clone(), lcol.table, lcol.attnum),
                     };
                     // Not FULL: the column of the side it comes from, with its collation.
                     let collation = match kind {
@@ -6720,14 +6708,21 @@ impl Binder<'_, '_> {
                     {
                         r.dangerous = true;
                     }
+                    // A stored definition tracks the USING name through the join
+                    // (merged_src). Renaming one input must not rename that name.
+                    let (table, attnum) = if self.refs.is_some() || self.deps.is_some() || self.deparse {
+                        (0, 0)
+                    } else {
+                        (table, attnum)
+                    };
                     let i = merged.cols.len();
                     merged.cols.push(ScopeCol {
                         name: n.clone(),
                         expr: value,
                         hidden: false,
                         merged: false,
-                        table: 0,
-                        attnum: 0,
+                        table,
+                        attnum,
                         collation,
                         src: index.map(|j| super::refs::merged_src(j, i)),
                         rowtype_col: None,
@@ -7277,7 +7272,7 @@ fn visible_names(s: &Scope) -> Vec<String> {
 fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<String>, String)>> {
     let rels: Vec<&ScopeRel> = rels
         .iter()
-        .filter(|r| quals.is_some() || r.exists_col.is_none() && !r.qualified_only)
+        .filter(|r| quals.is_some() || !r.qualified_only)
         .collect();
     let mut out = Vec::new();
     for r in &rels {
@@ -9117,11 +9112,7 @@ impl Binder<'_, '_> {
         // theirs against them as it runs.
         if record && fdef.language == "plpgsql" {
             let mut f = fdef.clone();
-            f.ret = DataType::row(
-                cols.iter()
-                    .map(|c| (c.name.clone(), c.ty.clone()))
-                    .collect(),
-            );
+            f.ret = crate::plpgsql::record_type(&cols);
             let (body, _) = b.bind_user_body(&f, args)?;
             return Ok((body, cols));
         }

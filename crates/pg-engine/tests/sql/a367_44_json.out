@@ -1,0 +1,45 @@
+> SELECT json_object('a': 1, NULL: NULL, 'b': 2 ABSENT ON NULL RETURNING json)
+json_object:json
+{"a" : 1, "b" : 2}
+-- SELECT 1
+
+> SELECT json_object(NULL: NULL ABSENT ON NULL WITHOUT UNIQUE KEYS RETURNING text)
+json_object:text
+{}
+-- SELECT 1
+
+> SELECT json_object(NULL: NULL ABSENT ON NULL WITH UNIQUE KEYS)
+ERROR 22004: null value not allowed for object key
+
+> SELECT json_object('a': 1, NULL: NULL ABSENT ON NULL RETURNING jsonb)
+ERROR 22023: argument 3: key must not be null
+
+> SELECT json_object('a': 1, 'a': NULL, NULL: 2 ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)
+ERROR 22023: argument 5: key must not be null
+
+> SELECT json_object('a': 1, 'a': NULL ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)
+ERROR 22030: duplicate JSON object key value
+
+> SELECT jsonb_set('{"a":[]}', '{a,NULL}', '1')
+ERROR 22004: path element at position 2 is null
+
+> SELECT jsonb_insert('[0]', '{NULL}', '1')
+ERROR 22004: path element at position 1 is null
+
+> SELECT '[0]'::jsonb #- '{NULL}'
+ERROR 22004: path element at position 1 is null
+
+> SELECT jsonb_set('[]', '{NULL}', '1', false), jsonb_set('{"a":1}', '{missing,NULL}', '1')
+jsonb_set:jsonb | jsonb_set:jsonb
+[] | {"a": 1}
+-- SELECT 1
+
+> SELECT jsonb_set('{}', ARRAY[['a']], '1')
+ERROR 2202E: wrong number of array subscripts
+
+> SELECT json_object('a': 1, 'a': 'null'::jsonb ABSENT ON NULL RETURNING jsonb),
+>        json_object('a': 1, 'a': 'null'::jsonb ABSENT ON NULL RETURNING json)
+json_object:jsonb | json_object:json
+{"a": 1} | {"a" : 1, "a" : null}
+-- SELECT 1
+

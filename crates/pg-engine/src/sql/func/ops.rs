@@ -47,11 +47,17 @@ cmp_fns! {
 /// types declare different collations has none (`ROW(x COLLATE "C", 1)` against `ROW(x, 1)`),
 /// which fails as a string comparison without a collation does; and when every column
 /// compared equal, the rows must have as many columns.
-fn check_record_columns(lt: &T, rt: &T, a: &Value, b: &Value, c: &FnCtx, ordering: bool) -> Result<()> {
-    let (T::Row(l), T::Row(r)) = (lt, rt) else {
-        return Ok(());
-    };
-    if l.fields.is_empty() || r.fields.is_empty() {
+pub(crate) fn check_record_columns(
+    (l, r): (&crate::types::RowType, &crate::types::RowType),
+    (a, b): (&Value, &Value),
+    ctx: &crate::exec::ExecCtx,
+    coll: Option<&crate::types::collation::Collation>,
+    ordering: bool,
+    fixed: bool,
+) -> Result<()> {
+    // An operator may have only a placeholder type, even inside another
+    // record. The set operation has verified its whole constructor tree.
+    if !fixed && (l.fields.is_empty() || r.fields.is_empty()) {
         return Ok(());
     }
     let (Value::Record(x), Value::Record(y)) = (a, b) else {
@@ -59,20 +65,24 @@ fn check_record_columns(lt: &T, rt: &T, a: &Value, b: &Value, c: &FnCtx, orderin
     };
     // (`colls` isn't part of a row type's equality.)
     let same_colls = l.oid == r.oid && (l.oid != 0 || l.colls == r.colls);
-    let cat = c.exec.catalog();
+    let cat = ctx.catalog();
     let field = |rt: &crate::types::RowType, i: usize| {
         crate::types::collation::field_collation(&cat, rt, i).unwrap_or_else(|| "default".into())
     };
-    let fields = c.coll.and_then(|k| k.fields.as_ref());
+    let fields = coll.and_then(|k| k.fields.as_ref());
+    // A missing descriptor can stand for several different constructors.
+    // Only compare domains when both records' declarations are known.
+    let domains = l.domains.as_deref().zip(r.domains.as_deref());
     let n = l.fields.len().min(r.fields.len());
     for i in 0..n {
         let ((_, ft), (_, gt)) = (&l.fields[i], &r.fields[i]);
-        if ft.oid() != gt.oid() {
+        let (ld, rd) = domains.and_then(|(l, r)| Some((*l.get(i)?, *r.get(i)?))).unwrap_or_default();
+        if ld.unwrap_or_else(|| ft.oid()) != rd.unwrap_or_else(|| gt.oid()) {
             return Err(err!(
                 DATATYPE_MISMATCH,
                 "cannot compare dissimilar column types {} and {} at record column {}",
-                ft.without_typmod().display(),
-                gt.without_typmod().display(),
+                cat.format_type(&ft.without_typmod(), ld, &ctx.search_path),
+                cat.format_type(&gt.without_typmod(), rd, &ctx.search_path),
                 i + 1
             ));
         }
@@ -98,7 +108,11 @@ fn check_record_columns(lt: &T, rt: &T, a: &Value, b: &Value, c: &FnCtx, orderin
             )
             .hint("Use the COLLATE clause to set the collation explicitly."));
         }
-        let o = match fields.and_then(|f| f.get(i)).and_then(Option::as_ref) {
+        let fc = fields.and_then(|f| f.get(i)).and_then(Option::as_deref);
+        if fixed && let (T::Row(a), T::Row(b)) = (ft, gt) {
+            check_record_columns((a, b), (p, q), ctx, fc, ordering, true)?;
+        }
+        let o = match fc {
             Some(fc) => crate::types::collation::cmp_values(fc, p, q),
             None => p.cmp_total(q),
         };
@@ -119,7 +133,9 @@ macro_rules! record_cmp_fns {
     ($($name:ident => ($ordering:expr, $test:expr)),* $(,)?) => {
         $(fn $name(a: &[Value], c: &FnCtx) -> Result<Value> {
             let (lt, rt) = (c.arg_type(0), c.arg_type(1));
-            check_record_columns(&lt, &rt, &a[0], &a[1], c, $ordering)?;
+            if let (T::Row(l), T::Row(r)) = (&lt, &rt) {
+                check_record_columns((l, r), (&a[0], &a[1]), c.exec, c.coll, $ordering, false)?;
+            }
             let o = cmp_in(&a[0], &a[1], c);
             Ok(Value::Bool($test(o)))
         })*

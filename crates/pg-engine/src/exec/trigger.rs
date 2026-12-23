@@ -776,7 +776,9 @@ pub fn run_queue(ctx: &ExecCtx) -> Result<()> {
     if r.is_err() {
         ctx.after_queue.borrow_mut().clear();
     }
-    r
+    // Referential actions can queue new unique or exclusion rechecks after
+    // the writing node has finished, including on DELETE.
+    r.and_then(|()| super::dml::check_statement_rechecks(ctx))
 }
 
 fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
@@ -890,19 +892,15 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
 }
 
 /// Fire deferred constraint triggers (all, or those of the constraints in `only`), removing
-/// them from the queue.
-pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>>) -> Result<()> {
+/// them from the queue (`undoable`: `TxnState::take_deferred_checks`).
+pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>>, undoable: bool) -> Result<()> {
     let mut bound: std::collections::HashMap<u32, (Arc<Table>, Rc<Vec<BoundTrigger>>)> =
         std::collections::HashMap::new();
     loop {
-        let pending: Vec<crate::txn::DeferredTrigger> = {
-            let mut txn = ctx.txn.borrow_mut();
-            let (now, keep) = std::mem::take(&mut txn.deferred_triggers)
-                .into_iter()
-                .partition(|d| only.is_none_or(|o| o.contains(&d.constraint)));
-            txn.deferred_triggers = keep;
-            now
-        };
+        let pending = ctx
+            .txn
+            .borrow_mut()
+            .take_deferred_triggers(|d| only.is_none_or(|o| o.contains(&d.constraint)), undoable);
         if pending.is_empty() {
             return Ok(());
         }

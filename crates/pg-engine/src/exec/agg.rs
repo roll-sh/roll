@@ -874,65 +874,51 @@ impl Accum for XmlAgg {
     }
 }
 
+fn array_agg(init: &AggInit) -> Result<Box<dyn Accum>> {
+    match first_elem(init) {
+        T::Array(elem) => Ok(Box::new(ArrayStack(Arc::new(ArrayValue::empty(*elem))))),
+        elem => Ok(Box::new(ArrayAgg { items: Vec::new(), elem })),
+    }
+}
+
 struct ArrayAgg {
     items: Vec<Value>,
     elem: T,
-    any: bool,
 }
 impl Accum for ArrayAgg {
     fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
-        self.any = true;
         self.items.push(a[0].clone());
         Ok(())
     }
-    // (accumArrayResult; an array of arrays is built another way, accumArrayResultArr.)
     fn grown(&self) -> Option<Grown<'_>> {
-        if !self.any || self.elem.is_array() {
+        if self.items.is_empty() {
             return None;
         }
         Some(Grown::Elems(self.items.len() as u32, self.items.last().filter(|v| !v.is_null())))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
-        if !self.any {
+        if self.items.is_empty() {
             return Ok(Value::Null);
-        }
-        if self.elem.is_array() || self.items.iter().any(|v| matches!(v, Value::Array(_))) {
-            // array_agg(anyarray): stack into one more dimension.
-            if self.items.iter().any(Value::is_null) {
-                bail!(NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays");
-            }
-            let elem = self.elem.elem().cloned().unwrap_or(T::Text);
-            let mut dims: Option<Vec<(usize, i32)>> = None;
-            let mut items = Vec::new();
-            for v in &self.items {
-                let Value::Array(x) = v else { continue };
-                if x.is_empty() {
-                    bail!(ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays");
-                }
-                match &dims {
-                    None => dims = Some(x.dims.clone()),
-                    Some(d) if d.iter().map(|p| p.0).ne(x.dims.iter().map(|p| p.0)) => {
-                        bail!(
-                            ARRAY_SUBSCRIPT_ERROR,
-                            "cannot accumulate arrays of different dimensionality"
-                        )
-                    }
-                    _ => {}
-                }
-                items.extend(x.items.iter().cloned());
-            }
-            let mut all = vec![(self.items.len(), 1)];
-            all.extend(dims.unwrap_or_default());
-            return Ok(Value::Array(Arc::new(ArrayValue {
-                elem,
-                dims: all,
-                items,
-            })));
         }
         Ok(Value::Array(Arc::new(ArrayValue::from_vec(
             self.elem.clone(),
             self.items.clone(),
         ))))
+    }
+}
+
+/// array_agg(anyarray) checks each input at transition time, in aggregate order.
+struct ArrayStack(Arc<ArrayValue>);
+
+impl Accum for ArrayStack {
+    fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
+        Arc::make_mut(&mut self.0).accumulate_array(&a[0])
+    }
+    fn result(&self, _: &ExecCtx) -> Result<Value> {
+        if self.0.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Array(self.0.clone()))
     }
 }
 
@@ -1775,34 +1761,8 @@ fn register(b: &mut Builder) {
         AggKind::Normal,
     );
     b.norm("xmlagg", vec![Xml], Xml, |_| Ok(Box::new(XmlAgg(None))));
-    b.add(
-        "array_agg",
-        vec![AnyNonArray],
-        Ret::PolyArray,
-        |i| {
-            Ok(Box::new(ArrayAgg {
-                items: Vec::new(),
-                elem: first_elem(i),
-                any: false,
-            }))
-        },
-        false,
-        AggKind::Normal,
-    );
-    b.add(
-        "array_agg",
-        vec![AnyArray],
-        Ret::Fixed(AnyArray),
-        |i| {
-            Ok(Box::new(ArrayAgg {
-                items: Vec::new(),
-                elem: first_elem(i),
-                any: false,
-            }))
-        },
-        false,
-        AggKind::Normal,
-    );
+    b.add("array_agg", vec![AnyNonArray], Ret::PolyArray, array_agg, false, AggKind::Normal);
+    b.add("array_agg", vec![AnyArray], Ret::Fixed(AnyArray), array_agg, false, AggKind::Normal);
     b.add(
         "json_agg",
         vec![AnyElement],
@@ -3519,19 +3479,25 @@ impl AggNode {
     /// through hash join probes in its workers, `pipe`): when the input is one that can and
     /// every key and aggregate can be: kernels for the keys and arguments, exact
     /// aggregates without DISTINCT, ORDER BY, FILTER or direct arguments.
-    fn partial_run(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
+    fn partial_run(
+        &self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool,
+        bitmap: bool, ctx: &ExecCtx,
+    ) -> Result<bool> {
         // (Refused once, refused again: a rescanned input (a correlated SubPlan's, run per
         // outer row: TPC-H q20's 8,332 runs) is the node that refused, its scan started. The
         // keys and aggregates were compiled again for each run, 1.3% of q20.)
         if self.no_parts.get() {
             return Ok(false);
         }
-        let r = self.partial_run_once(input, colls, seq, streamed, ctx)?;
+        let r = self.partial_run_once(input, colls, seq, streamed, bitmap, ctx)?;
         self.no_parts.set(!r);
         Ok(r)
     }
 
-    fn partial_run_once(&self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool, ctx: &ExecCtx) -> Result<bool> {
+    fn partial_run_once(
+        &self, input: &mut BoxNode, colls: &[Option<KeyNorm>], seq: bool, streamed: bool,
+        bitmap: bool, ctx: &ExecCtx,
+    ) -> Result<bool> {
         use super::kernel::compile;
         if ctx.instrumented() || self.split(ctx) {
             return Ok(false);
@@ -3585,6 +3551,22 @@ impl AggNode {
         let unordered = !seq && !streamed && self.parts_unordered(&aggs, ctx);
         let mut spec = super::partial::Spec::new(keys, trim, aggs, seq, unordered, &key_types);
         spec.whole_stream = streamed && self.whole;
+        // A direct bitmap can be replayed if a group crosses the real
+        // memory limit. Keep fallible expressions on the row path.
+        if bitmap {
+            if proj.is_some()
+                || !matches!(key_types.as_slice(), [T::Int2 | T::Int4 | T::Int8])
+                || !matches!(spec.keys.as_slice(), [super::kernel::K::Col(_)])
+                || !spec.aggs.iter().zip(&self.aggs).all(|((arg, _, state), a)| match (arg, state) {
+                    (None | Some(super::kernel::K::Col(_)), Partial::Count(_)) => true,
+                    (Some(_), Partial::SumNum(_)) => Self::bounded_numeric(&a.args[0], 2),
+                    _ => false,
+                })
+            {
+                return Ok(false);
+            }
+            spec.bitmap_groups = true;
+        }
         let spec = Arc::new(spec);
         Ok(match proj {
             Some(_) => input.pipeline_projected(spec, ctx)?,
@@ -3740,6 +3722,64 @@ impl AggNode {
                 Ok(st)
             })
             .collect()
+    }
+
+    /// Columns and constants, bounded numeric arithmetic and simple
+    /// date fields cannot interrupt an outer scan between two matches.
+    pub(super) fn batch_projection(mut e: &crate::sql::expr::Expr) -> bool {
+        use crate::sql::expr::Expr;
+        while let Expr::SqlSyntax(x) = e { e = x; }
+        match e {
+            Expr::Col(..) | Expr::Const(..) => true,
+            Expr::Call(f, args, _) if matches!(args.as_slice(), [Expr::Const(Value::Text(unit), _), Expr::Col(_, T::Date)]
+                if crate::sql::func::datetime::extract_date_field(f.imp, unit).is_some()) => true,
+            _ => Self::bounded_numeric(e, 3),
+        }
+    }
+
+    /// A numeric typmod limits precision and scale magnitude to 1000.
+    /// Even eight such factors fit numeric's precision and scale limits.
+    fn bounded_numeric(e: &crate::sql::expr::Expr, depth: u8) -> bool {
+        use crate::sql::expr::Expr;
+        match e {
+            Expr::Col(_, T::Numeric(m)) => *m >= 4,
+            Expr::Const(v, _) => super::kernel::small_num(v).is_some_and(|(_, scale)| scale <= 1000),
+            Expr::Cast(a, T::Int2 | T::Int4 | T::Int8, T::Numeric(m), _) if *m < 4 => matches!(&**a, Expr::Col(..) | Expr::Const(..)),
+            Expr::Call(f, args, T::Numeric(_)) if depth > 0 && crate::sql::func::ops::num_op(f.imp).is_some() => {
+                args.iter().all(|arg| Self::bounded_numeric(arg, depth - 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// A count over plain columns consumes every probe. A hashed DISTINCT
+    /// count can also do so without evaluating a sort expression.
+    pub(super) fn counts_columns(&self) -> bool {
+        let column = |e: &crate::sql::expr::Expr| matches!(e, crate::sql::expr::Expr::Col(..));
+        self.groups.iter().all(column) && self.aggs.iter().all(|a| {
+            a.user.is_none() && a.def.sig.name == "count" && a.filter.is_none() && a.order_by.is_empty()
+                && a.args.iter().all(column) && (!a.distinct || hash_distinct(a))
+        })
+    }
+
+    /// A join may read ahead only if evaluating the groups and
+    /// advancing the aggregates cannot stop it partway through a batch.
+    pub(super) fn accepts_bitmap_batch(&self) -> bool {
+        use crate::sql::expr::Expr;
+        let sum = |e: &Expr| match (e, self.below().as_deref()) {
+            (Expr::Col(i, _), Some(crate::sql::plan::Plan::Project { exprs, .. })) =>
+                exprs.get(*i).is_some_and(|arg| Self::bounded_numeric(arg, 3)),
+            _ => Self::bounded_numeric(e, 2),
+        };
+        let plain = |e: &Expr| matches!(e, Expr::Col(..) | Expr::Const(..));
+        self.groups.iter().all(plain) && self.aggs.iter().all(|a| {
+            a.user.is_none() && a.filter.is_none() && !a.distinct && a.order_by.is_empty() && match a.def.sig.name {
+                "count" => a.args.iter().all(plain),
+                "array_agg" => a.args.iter().all(plain) && !a.arg_types[0].is_array(),
+                "sum" => matches!(a.arg_types.as_slice(), [T::Numeric(_)]) && sum(&a.args[0]),
+                _ => false,
+            }
+        })
     }
 
     fn run(&mut self, ctx: &ExecCtx) -> Result<Vec<Row>> {
@@ -3944,22 +3984,30 @@ impl AggNode {
                 true => self.hash_spill(ctx),
                 false => None,
             };
-            let may_spill =
-                spill.as_ref().is_some_and(|s| s.entry_size * self.estimated_groups(ctx) > s.mem.mem_limit as f64 / 2.0);
+            // Charge the planner's groups, not the rows the bitmap selects.
+            // Only a modelled bitmap can replay the scan, so other paths
+            // keep their original safety margin.
+            let bitmap = spill.is_some() && hashed.slots() > 0 && input.pending_bitmap(ctx);
+            let may_spill = spill.as_ref().is_some_and(|s| {
+                let limit = s.mem.mem_limit as f64;
+                s.entry_size * self.estimated_groups(ctx) > if bitmap { limit } else { limit / 2.0 }
+            });
             let parts = presorted_agg.is_none()
                 && trims_only
                 && !may_spill
-                && self.partial_run(&mut input, &colls, hash_order, false, ctx)?;
+                && self.partial_run(&mut input, &colls, hash_order, false, bitmap, ctx)?;
             let mut narrow: Option<(std::rc::Rc<NarrowIn>, bool)> = None;
             if parts {
-                spill = None;
+                if !bitmap {
+                    spill = None;
+                }
             } else {
                 // (Every row of the input is read before a group goes out: an index scan run
                 // again for each enclosing row reads its later runs as a lookup, `WholeScan`.)
                 if !self.whole_tried.replace(true) {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
-                input.read_whole(ctx);
+                input.read_whole_for(Some(self), ctx);
                 // (And in the input's order: a sequential scan's from its chunks, its rows of
                 // the columns read alone where it makes them so, a batch at a time where it
                 // has them, the keys and aggregates computed over such rows: `NarrowIn`.)
@@ -4092,6 +4140,9 @@ impl AggNode {
                     if found.is_none() && let Some(sp) = &mut spill {
                         let len = super::workmem::minimal_tuple_len(&groups[gi].0, &group_types, ctx);
                         sp.new_group(len, hashed.slots());
+                        if parts && sp.spilling {
+                            break;
+                        }
                     }
                     last = Some(gi);
                     let states = &mut groups[gi].1;
@@ -4202,7 +4253,24 @@ impl AggNode {
                                     map.push(gi);
                                 }
                             }
-                            if hash_order {
+                            if let Some(sp) = &mut spill {
+                                // Replay in first-seen order, including lookups
+                                // that grow simplehash before finding an old key.
+                                for &l in &p.seq {
+                                    let g = map[l as usize];
+                                    hashed.lookup(ghash[g], g);
+                                    if g as u64 >= sp.mem.ngroups {
+                                        let len = super::workmem::minimal_tuple_len(&groups[g].0, &group_types, ctx);
+                                        sp.new_group(len, hashed.slots());
+                                        if sp.spilling {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if sp.spilling {
+                                    break;
+                                }
+                            } else if hash_order {
                                 for &l in &p.seq {
                                     let g = map[l as usize];
                                     hashed.lookup(ghash[g], g);
@@ -4224,6 +4292,16 @@ impl AggNode {
                 };
                 turn!(&row, &self.groups, key_kernels, &self.aggs, None);
             }
+            }
+            if parts && spill.as_ref().is_some_and(|sp| sp.spilling) {
+                // Only a bitmap with a saved key set keeps the spill
+                // tracker while consuming parts. Retry once without parts,
+                // letting the ordinary aggregate partition the original rows.
+                input.replay_bitmap(ctx)?;
+                self.no_parts.set(true);
+                self.input = Some(input);
+                drop((groups, index, ints, counts, hashed, ghash));
+                return self.run(ctx);
             }
             for (i, n) in std::mem::take(&mut counts).into_iter().enumerate() {
                 if n != 0 {
@@ -4528,7 +4606,7 @@ impl AggNode {
 }
 
 impl Node for AggNode {
-    fn read_whole(&mut self, _ctx: &ExecCtx) {
+    fn read_whole_for(&mut self, _agg: Option<&AggNode>, _ctx: &ExecCtx) {
         self.whole = true;
     }
 
@@ -4722,7 +4800,7 @@ impl AggNode {
             None => return Ok(None),
         }
         let mut input = self.input.take().unwrap();
-        let parts = self.partial_run(&mut input, &colls, false, true, ctx)?;
+        let parts = self.partial_run(&mut input, &colls, false, true, false, ctx)?;
         Ok(Some(Stream {
             input,
             parts,
@@ -4856,7 +4934,7 @@ impl AggNode {
         if colls.iter().any(Option::is_some) {
             return Ok(Err(input));
         }
-        if !node.partial_run(&mut input, &colls, false, true, ctx)? {
+        if !node.partial_run(&mut input, &colls, false, true, false, ctx)? {
             return Ok(Err(input));
         }
         node.stream = Some(Box::new(Stream {

@@ -321,20 +321,36 @@ fn json_object(a: &[Value], c: &FnCtx) -> Result<Value> {
     let (absent, unique) = (f & ABSENT_ON_NULL != 0, f & UNIQUE_KEYS != 0);
     let binary = matches!(c.ret, T::Jsonb);
     let mut seen = std::collections::HashSet::new();
+    let mut duplicate = false;
     let mut text = String::from("{");
     let mut pairs = Vec::new();
     for i in (1..a.len()).step_by(2) {
-        let k = key_text(&a[i], &c.arg_type(i), c)?;
-        let v = &a[i + 1];
-        // (keys are unique counting the absent ones)
-        if unique && !seen.insert(k.clone()) {
-            return Err(dup_key((!binary).then_some(k.as_str())));
+        // jsonb_build_object_worker checks for a NULL key before skipping an
+        // absent value. Both builders count absent keys for uniqueness.
+        if binary && a[i].is_null() {
+            return Err(Error::new(code::INVALID_PARAMETER_VALUE, format!("argument {i}: key must not be null")));
         }
-        if absent && v.is_null() {
+        let v = &a[i + 1];
+        let skip = absent && v.is_null();
+        if skip && !unique {
+            continue;
+        }
+        let k = key_text(&a[i], &c.arg_type(i), c)?;
+        if unique && !seen.insert(k.clone()) {
+            if !binary {
+                return Err(dup_key(Some(&k)));
+            }
+            // JSONB checks duplicates when the object closes, after all keys.
+            duplicate = true;
+        }
+        if skip {
             continue;
         }
         if binary {
-            pairs.push((k, value_to_jsonb(v, &c.arg_type(i + 1), c.exec.fmt())?));
+            let value = value_to_jsonb(v, &c.arg_type(i + 1), c.exec.fmt())?;
+            if !absent || !matches!(value, Jsonb::Null) {
+                pairs.push((k, value));
+            }
         } else {
             if text.len() > 1 {
                 text.push_str(", ");
@@ -343,6 +359,9 @@ fn json_object(a: &[Value], c: &FnCtx) -> Result<Value> {
             text.push_str(" : ");
             value_to_json_text(v, &c.arg_type(i + 1), c.exec.fmt(), &mut text)?;
         }
+    }
+    if duplicate {
+        return Err(dup_key(None));
     }
     if binary {
         return Ok(Value::Jsonb(Arc::new(Jsonb::object(pairs))));

@@ -536,7 +536,7 @@ impl Deparser<'_, '_> {
             } else {
                 format!("({})", label.name)
             }),
-            K::Array => self.buf.push_str(&if label.init {
+            K::Array { .. } => self.buf.push_str(&if label.init {
                 reference
             } else {
                 format!("ARRAY({})", label.name)

@@ -433,6 +433,35 @@ struct Position<'a, K, V> {
     right: [Shared<'a, Node<K, V>>; MAX_HEIGHT],
 }
 
+// roll: one installed predecessor high enough to start a short search.
+// Only HintedMap owns these. Each slot belongs to one list for its whole
+// lifetime and holds one reference, like an Entry. Never copy a slot
+// between lists, even if they share a collector.
+const HINT_HEIGHT: usize = 3;
+
+pub(crate) struct InsertHint<K, V>(Atomic<Node<K, V>>);
+
+#[cfg(feature = "std")]
+impl<K, V> Default for InsertHint<K, V> {
+    fn default() -> Self {
+        Self(Atomic::null())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<K, V> Drop for InsertHint<K, V> {
+    fn drop(&mut self) {
+        // SAFETY: installed only by insert_hinted on the default collector.
+        // Release before the list is dropped, also for an unlinked node.
+        unsafe {
+            let guard = &epoch::pin();
+            if let Some(old) = NodeRef::from_shared(self.0.load(Ordering::Relaxed, guard)) {
+                old.decrement(guard);
+            }
+        }
+    }
+}
+
 /// Frequently modified data associated with a skip list.
 struct HotData {
     /// The seed for random height generation.
@@ -614,7 +643,7 @@ where
 
     /// Finds an entry with the specified key, or inserts a new `key`-`value` pair if none exist.
     pub fn get_or_insert(&self, key: K, value: V, guard: &Guard) -> RefEntry<'_, K, V> {
-        self.insert_internal(key, || value, |_| false, guard)
+        self.insert_internal(key, || value, |_| false, guard, None)
     }
 
     /// Finds an entry with the specified key, or inserts a new `key`-`value` pair if none exist,
@@ -629,7 +658,7 @@ where
     where
         F: FnOnce() -> V,
     {
-        self.insert_internal(key, value, |_| false, guard)
+        self.insert_internal(key, value, |_| false, guard, None)
     }
 
     /// Returns an iterator over all entries in the skip list.
@@ -923,6 +952,21 @@ where
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
+        self.search_from(key, guard, None)
+    }
+
+    // roll: start below a hint only for a tower no taller than HINT_HEIGHT.
+    // On any restart use a full search (including when the hint was removed).
+    fn search_from<'a, Q>(
+        &'a self,
+        key: &Q,
+        guard: &'a Guard,
+        mut hint: Option<&InsertHint<K, V>>,
+    ) -> Position<'a, K, V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         unsafe {
             'search: loop {
                 // The result of this search.
@@ -948,6 +992,27 @@ where
 
                 // The predecessor node
                 let mut pred = self.head.as_tower();
+
+                // roll: the epoch pin keeps the loaded node alive even if the
+                // slot is replaced. Require a strict predecessor. The tag
+                // and successor lookahead just save a restart or a long
+                // walk for random keys. The loop below handles both.
+                // Check the tag before dereferencing here: an unlinked
+                // hint can outlive the successor on its marked link.
+                if let Some(slot) = hint.take() {
+                    if let Some(h) = NodeRef::from_shared(slot.0.load(Ordering::Acquire, guard)) {
+                        if h.key.borrow() < key {
+                            let next = h.get_level(HINT_HEIGHT - 1).load_consume(guard);
+                            if next.tag() == 0
+                                && NodeRef::from_shared(next)
+                                    .map_or(true, |n| n.key.borrow() >= key)
+                            {
+                                pred = h.as_tower();
+                                level = HINT_HEIGHT;
+                            }
+                        }
+                    }
+                }
 
                 // roll: the node that ended the level above, its key compared there. Going down
                 // a level from `pred`, a search often meets the same node first (with towers of
@@ -1031,6 +1096,8 @@ where
         value: F,
         replace: CompareF,
         guard: &Guard,
+        // roll: only insert_hinted preselects a height.
+        hinted: Option<(&InsertHint<K, V>, usize)>,
     ) -> RefEntry<'_, K, V>
     where
         F: FnOnce() -> V,
@@ -1045,10 +1112,18 @@ where
             let guard = &*(guard as *const _);
 
             let mut search;
+            // roll: upper levels aren't needed for a short new tower.
+            let mut hint = hinted.and_then(|(slot, height)| {
+                if height <= HINT_HEIGHT {
+                    Some(slot)
+                } else {
+                    None
+                }
+            });
             loop {
                 // First try searching for the key.
                 // Note that the `Ord` implementation for `K` may panic during the search.
-                search = self.search_position(&key, guard);
+                search = self.search_from(&key, guard, hint.take());
 
                 let r = match search.found {
                     Some(r) => r,
@@ -1077,7 +1152,7 @@ where
             // create value before creating node, so extra allocation doesn't happen if value() function panics
             let value = value();
             // Create a new node.
-            let height = self.random_height();
+            let height = hinted.map_or_else(|| self.random_height(), |(_, h)| h);
             let (node, n) = {
                 // The reference count is initially two to account for:
                 // 1. The entry that will be returned.
@@ -1266,12 +1341,42 @@ where
     K: Ord + Send + 'static,
     V: Send + 'static,
 {
+    // roll: only HintedMap uses this. The slot must belong to this list
+    // and be dropped before it. Every installed hint was linked at all
+    // three levels before publication, or marked during construction
+    // (in which case its top link is marked and search_from ignores it).
+    #[cfg(feature = "std")]
+    pub(crate) unsafe fn insert_hinted(
+        &self,
+        key: K,
+        value: V,
+        guard: &Guard,
+        slot: &InsertHint<K, V>,
+    ) -> RefEntry<'_, K, V> {
+        let height = self.random_height();
+        let entry = self.insert_internal(key, || value, |_| true, guard, Some((slot, height)));
+        if height >= HINT_HEIGHT {
+            // SAFETY: entry holds a live reference. Transfer one more to
+            // the slot and release the old one under this same guard.
+            unsafe {
+                if entry.node.try_increment() {
+                    let p = Shared::from(entry.node.ptr.as_ptr() as *const _);
+                    if let Some(old) = NodeRef::from_shared(slot.0.swap(p, Ordering::AcqRel, guard))
+                    {
+                        old.decrement(guard);
+                    }
+                }
+            }
+        }
+        entry
+    }
+
     /// Inserts a `key`-`value` pair into the skip list and returns the new entry.
     ///
     /// If there is an existing entry with this key, it will be removed before inserting the new
     /// one.
     pub fn insert(&self, key: K, value: V, guard: &Guard) -> RefEntry<'_, K, V> {
-        self.insert_internal(key, || value, |_| true, guard)
+        self.insert_internal(key, || value, |_| true, guard, None)
     }
 
     /// Inserts a `key`-`value` pair into the skip list and returns the new entry.
@@ -1289,7 +1394,7 @@ where
     where
         F: Fn(&V) -> bool,
     {
-        self.insert_internal(key, || value, compare_fn, guard)
+        self.insert_internal(key, || value, compare_fn, guard, None)
     }
 
     /// Removes an entry with the specified `key` from the map and returns it.

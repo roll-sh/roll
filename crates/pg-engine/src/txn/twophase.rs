@@ -47,6 +47,33 @@ pub struct Info {
     /// The role that prepared it (GetUserId()).
     pub owner: u32,
     pub db: u32,
+    /// New state records need independent evidence they are still pending.
+    pub(crate) witnessed: bool,
+}
+
+// Fixed length, disjoint from the variable-length GID records. A single
+// resurrected state record must never authorize a second finish.
+const PENDING: &[u8; 8] = &[0, 0, 0, 0, 0, 0, 0, 0x2c];
+const PENDING_END: &[u8; 8] = &[0, 0, 0, 0, 0, 0, 0, 0x2d];
+
+impl Info {
+    fn pending_key(&self) -> Vec<u8> {
+        [PENDING.as_slice(), &self.xid.to_be_bytes()].concat()
+    }
+
+    fn identity(&self) -> Bytes {
+        [&self.db.to_le_bytes()[..], &self.prepared_at.to_le_bytes(), self.gid.as_bytes()].concat().into()
+    }
+
+    /// Both entries go through the same commit, with logical records if enabled.
+    pub(crate) fn records(&self, state: Vec<u8>) -> Vec<crate::storage::wal::Entry> {
+        vec![(record_key(&self.gid), Some(state.into())), (self.pending_key(), Some(self.identity()))]
+    }
+
+    pub(crate) fn removals(&self) -> impl Iterator<Item = crate::storage::wal::Entry> {
+        std::iter::once((record_key(&self.gid), None))
+            .chain(self.witnessed.then(|| (self.pending_key(), None)))
+    }
 }
 
 struct Gxact {
@@ -159,9 +186,35 @@ impl TwoPhase {
             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "prepared transaction belongs to another database")
                 .hint("Connect to the database where the transaction was prepared to finish it."));
         }
-        let txn = g.txn.take().ok_or_else(|| internal("prepared transaction without its state"))?;
+        let info = g.info.clone();
+        let txn = g.txn.as_ref().ok_or_else(|| internal("prepared transaction without its state"))?;
         g.busy = true;
-        Ok((g.info.clone(), txn))
+        let g = if info.witnessed {
+            // Keep the transaction and its locks attached until the check
+            // succeeds. Disk I/O must not hold the cluster-wide registry.
+            let database = txn.db.clone();
+            let store = &database.store;
+            drop(l);
+            let pending = store.get(&info.pending_key(), store.visible_ts());
+            l = self.list.lock();
+            let g = l.iter_mut().find(|g| g.busy && g.info.gid == gid && g.info.xid == info.xid)
+                .ok_or_else(Error::crash_shutdown)?;
+            let value = pending.inspect_err(|_| g.busy = false)?;
+            if value != Some(info.identity()) {
+                // A live prepared transaction cannot have lost its marker.
+                // Keep it claimed until restart, never roll it back here.
+                drop(l);
+                store.fence();
+                return Err(invalid_pending("missing or mismatched live prepared transaction witness",
+                    &database.name, Some(info.xid), Some(&info.gid)).fatal());
+            }
+            g
+        } else {
+            g
+        };
+        let txn = g.txn.take()
+            .ok_or_else(|| internal("prepared transaction without its state"))?;
+        Ok((info, txn))
     }
 
     /// A recovered prepared transaction (at startup).
@@ -247,8 +300,9 @@ impl<'a> Dec<'a> {
         Dec { b, at: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.b.get(self.at..self.at + n).ok_or_else(corrupt)?;
-        self.at += n;
+        let end = self.at.checked_add(n).ok_or_else(corrupt)?;
+        let s = self.b.get(self.at..end).ok_or_else(corrupt)?;
+        self.at = end;
         Ok(s)
     }
     pub fn u8(&mut self) -> Result<u8> {
@@ -279,7 +333,94 @@ impl<'a> Dec<'a> {
     }
 }
 
-const MAGIC: &[u8] = b"R2PC\x01";
+const LEGACY: &[u8] = b"R2PC\x01";
+const MAGIC: &[u8] = b"R2PC\x02";
+
+fn invalid_pending(why: &str, db: &str, xid: Option<u64>, gid: Option<&str>) -> Error {
+    let mut message = format!("{why} in database {db:?}");
+    if let Some(xid) = xid {
+        message.push_str(&format!(", xid {xid}"));
+    }
+    if let Some(gid) = gid.filter(|s| s.len() < GIDSIZE && !s.chars().any(char::is_control)) {
+        message.push_str(&format!(", GID {gid:?}"));
+    }
+    Error::new(code::DATA_CORRUPTED, message)
+}
+
+fn header(d: &mut Dec<'_>) -> Result<Info> {
+    let witnessed = match d.take(MAGIC.len())? {
+        MAGIC => true,
+        LEGACY => false,
+        _ => return Err(corrupt()),
+    };
+    let info = Info {
+        gid: d.str()?,
+        xid: d.u64()?,
+        prepared_at: d.u64()? as i64,
+        owner: d.u32()?,
+        db: d.u32()?,
+        witnessed,
+    };
+    if info.gid.len() >= GIDSIZE || info.xid == 0 || info.xid == u64::MAX {
+        return Err(corrupt());
+    }
+    Ok(info)
+}
+
+/// Check both directions at one snapshot before taking any lock, marking
+/// an xid running or letting the unlogged-table reset rewrite a record.
+pub(super) fn verified_records(db: &Database) -> Result<Vec<(Info, Bytes)>> {
+    let ts = db.store.visible_ts();
+    let mut pending = BTreeMap::new();
+    for row in db.store.scan(PENDING, PENDING_END, ts) {
+        let (key, value) = row?;
+        let gid = value.get(12..).filter(|s| s.len() < GIDSIZE).and_then(|s| std::str::from_utf8(s).ok());
+        let xid = u64::from_be_bytes(key[PENDING.len()..].try_into()
+            .map_err(|_| invalid_pending("invalid prepared transaction witness key", &db.name, None, gid))?);
+        if gid.is_none() {
+            return Err(invalid_pending("invalid prepared transaction witness", &db.name, Some(xid), None));
+        }
+        pending.insert(xid, (value, false));
+    }
+    let mut records = Vec::new();
+    for row in db.store.scan(PREFIX, PREFIX_END, ts) {
+        let (key, value) = row?;
+        let info = header(&mut Dec::new(&value))?;
+        let invalid = |why| invalid_pending(why, &db.name, Some(info.xid), Some(&info.gid));
+        if key.strip_prefix(PREFIX) != Some(info.gid.as_bytes()) {
+            return Err(invalid("prepared transaction identifier does not match its key"));
+        }
+        if info.db != db.oid {
+            continue; // Copied from a template database.
+        }
+        if info.witnessed {
+            let Some((found, matched)) = pending.get_mut(&info.xid) else {
+                // A stale copy of a finished GID. Its outcome cannot be
+                // inferred from the absence of the marker.
+                tracing::warn!(database = ?db.name, gid = ?info.gid, xid = info.xid,
+                    "ignoring prepared transaction record without a pending witness");
+                continue;
+            };
+            if *matched || *found != info.identity() {
+                return Err(invalid("mismatched prepared transaction witness"));
+            }
+            *matched = true;
+        } else {
+            tracing::warn!(database = ?db.name, gid = ?info.gid, xid = info.xid,
+                "legacy prepared transaction has no witness. Verify its outcome before finishing it");
+        }
+        records.push((info, value));
+    }
+    // A witness can also be from the template. An unmatched local one
+    // means we cannot restore its transaction's locks, so refuse to open.
+    for (xid, (value, matched)) in pending {
+        if !matched && value.starts_with(&db.oid.to_le_bytes()) {
+            let gid = std::str::from_utf8(&value[12..]).ok();
+            return Err(invalid_pending("orphan prepared transaction witness", &db.name, Some(xid), gid));
+        }
+    }
+    Ok(records)
+}
 
 /// State record `b` without the writes whose keys `drop` picks (None: it has none), the rest
 /// as it was. After a crash, unlogged relations are reset before prepared transactions are
@@ -287,11 +428,7 @@ const MAGIC: &[u8] = b"R2PC\x01";
 /// PostgreSQL: COMMIT PREPARED then finds nothing of them to apply.
 pub fn without_writes(b: &[u8], drop: impl Fn(&[u8]) -> bool) -> Result<Option<Vec<u8>>> {
     let mut d = Dec::new(b);
-    if d.take(MAGIC.len())? != MAGIC {
-        return Err(corrupt());
-    }
-    d.str()?;
-    d.take(8 + 8 + 4 + 4)?;
+    header(&mut d)?;
     d.str()?;
     d.u8()?;
     for _ in 0..d.u64()? {
@@ -335,8 +472,10 @@ impl crate::txn::TxnState {
     }
 
     /// COMMIT PREPARED: its state record goes in the commit of its writes.
-    pub fn remove_state_record(&mut self, gid: &str) {
-        self.record(record_key(gid), None, false);
+    pub(crate) fn remove_state_record(&mut self, info: &Info) {
+        for (key, value) in info.removals() {
+            self.record(key, value, false);
+        }
     }
 
     /// The checks a commit makes that a prepared transaction's commit mustn't fail on, run
@@ -504,23 +643,11 @@ impl crate::txn::TxnState {
 
 /// RecoverPreparedTransactions: the prepared transaction state record `b` describes, made
 /// again on `db` (just opened, before any session): its id running, its writes and catalog
-/// changes buffered, its locks and predicate locks held by its dummy backend. None: the
-/// record is another database's (a copy of its files).
-pub fn recover(db: &Arc<Database>, b: &[u8]) -> Result<Option<(Info, Txn)>> {
+/// changes buffered, its locks and predicate locks held by its dummy backend.
+/// The state has already passed the paired checks in `verified_records`.
+pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> {
     let mut d = Dec::new(b);
-    if d.take(MAGIC.len())? != MAGIC {
-        return Err(corrupt());
-    }
-    let info = Info {
-        gid: d.str()?,
-        xid: d.u64()?,
-        prepared_at: d.u64()? as i64,
-        owner: d.u32()?,
-        db: d.u32()?,
-    };
-    if info.db != db.oid {
-        return Ok(None);
-    }
+    header(&mut d)?;
     let iso = Isolation::parse(&d.str()?).ok_or_else(corrupt)?;
     let read_only = d.u8()? != 0;
     let mut t = db.begin(iso, read_only, Arc::new(AtomicBool::new(false)));
@@ -613,5 +740,5 @@ pub fn recover(db: &Arc<Database>, b: &[u8]) -> Result<Option<(Info, Txn)>> {
             t.ddl_reads = Some(Box::new(super::DdlReads { fresh, ..Default::default() }));
         }
     }
-    Ok(Some((info, t)))
+    Ok(t)
 }

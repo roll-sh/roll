@@ -183,6 +183,28 @@ fn hashed_key<'a>(rows: &[Row], arena: &'a [u8], asc: u32, row: u32) -> &'a [u8]
 }
 
 impl KeyMap {
+    /// A clean close can put all the live keys in ascending order, so
+    /// restore them as the fixed-width prefix without probing each one.
+    pub(super) fn from_sorted(keys: &[u8], width: usize, tids: &[Tid]) -> Option<Self> {
+        let asc = u32::try_from(tids.len()).ok()?;
+        if width == 0 || asc == 0 || asc == NO_ROW || width.checked_mul(tids.len())? != keys.len() {
+            return None;
+        }
+        let chunks = keys.chunks_exact(width);
+        if !chunks.clone().zip(chunks.skip(1)).all(|(a, b)| a < b) {
+            return None;
+        }
+        Some(Self {
+            asc,
+            asc_present: asc,
+            asc_tids: tids.iter().copied().map(AscTid::new).collect(),
+            asc_bytes: keys.to_vec(),
+            asc_keys: AscKeys::Fixed(width),
+            max_key: keys[keys.len() - width..].to_vec(),
+            ..Self::default()
+        })
+    }
+
     /// Reclaim a large load's key buffer at VACUUM and after a restore. The
     /// ascending keys are strictly increasing. With a common prefix and a
     /// fixed width, n distinct keys between x and x+n-1 fill every position.

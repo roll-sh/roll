@@ -508,6 +508,51 @@ fn prepared_statements_restart_their_trees() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM fired"), Some(Value::Int8(37)));
 }
 
+#[test]
+fn restarted_single_insert_assigns_defaults_and_command_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE hist (i int CHECK (i > 0), n serial, x int DEFAULT 7, y text)").unwrap();
+    s.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    let sql = "INSERT INTO hist(i) VALUES ($1)";
+    s.query("BEGIN").unwrap();
+    for i in 1..=12 {
+        assert_eq!(ext(&mut s, "hist", sql, &[Some(&i.to_string())]).unwrap(), "INSERT 0 1");
+        assert_eq!(one(&mut s, "SELECT count(*) FROM hist WHERE i = n AND x = 7 AND y IS NULL"), Some(Value::Int8(i)));
+    }
+    s.query("COMMIT").unwrap();
+    assert!(ext(&mut s, "hist", sql, &[Some("-1")]).unwrap_err().contains("violates check constraint"));
+    assert_eq!(ext(&mut s, "hist", sql, &[Some("14")]).unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT n FROM hist WHERE i = 14"), Some(Value::Int4(14)));
+    s.query("ALTER TABLE hist ALTER x SET DEFAULT 9").unwrap();
+    assert_eq!(ext(&mut s, "hist", sql, &[Some("15")]).unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT x FROM hist WHERE i = 15"), Some(Value::Int4(9)));
+}
+
+#[test]
+fn restarted_inserts_recheck_deferrable_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE u (i int CONSTRAINT u_key UNIQUE DEFERRABLE)").unwrap();
+    s.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    let sql = "INSERT INTO u VALUES ($1)";
+    let insert = |s: &mut pg_engine::session::Session, i| ext(s, "ins", sql, &[Some(i)]);
+    for i in ["1", "2", "3"] {
+        assert_eq!(insert(&mut s, i).unwrap(), "INSERT 0 1");
+    }
+    s.query("BEGIN").unwrap();
+    s.query("SET CONSTRAINTS u_key DEFERRED").unwrap();
+    assert_eq!(insert(&mut s, "2").unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM u WHERE i = 2"), Some(Value::Int8(2)));
+    s.query("ROLLBACK").unwrap();
+    // After rollback the very next execution must fail at statement end.
+    s.query("BEGIN").unwrap();
+    assert!(insert(&mut s, "2").unwrap_err().contains("duplicate key value"));
+    s.query("ROLLBACK").unwrap();
+    assert_eq!(insert(&mut s, "4").unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM u"), Some(Value::Int8(4)));
+}
+
 /// A prepared range read bound again and again as its range widens and narrows: each custom
 /// plan is the scan of the plan before chosen again (`Analyzed::rechosen`, run over the tree
 /// the plan before ran: `Node::adopt`) while the same path wins, and planned afresh when
@@ -745,26 +790,31 @@ fn an_execution_bound_again_counts_one_plan() {
     assert_eq!(counts_of(&mut a, "b1"), (Value::Int8(0), Value::Int8(7)));
 }
 
-/// A row PL/pgSQL returns whose fields' types it does not know (a sub-select's row: compared
-/// with the result row by base types, where PostgreSQL refuses the row) is still checked
-/// against the domains of the result type's fields, by the interpreter, at the statement
-/// (`Interp::check_result_fields`): RETURN NEXT cast the row to the result type before it
-/// compared rows, and that cast was the check. A value that meets them is returned.
+/// A subquery's row descriptor survives both custom and cached plans.
+/// A base value cannot fill a domain field, even when it meets the check.
 #[test]
-fn a_returned_row_of_unknown_types_meets_the_result_fields_domains() {
+fn returned_subqueries_keep_their_declared_field_types() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = engine_session(open_store(dir.path()), "kept");
     s.query("CREATE DOMAIN ud AS int CHECK (VALUE > 0)").unwrap();
     s.query("CREATE TYPE uct AS (f ud, g text)").unwrap();
     s.query("CREATE FUNCTION un(i int) RETURNS SETOF uct LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT (SELECT ROW(i, 'x'::text)); END $$").unwrap();
     s.query("CREATE FUNCTION ur(i int) RETURNS uct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT ROW(i, 'x'::text)); END $$").unwrap();
-    for (sql, at) in [("SELECT * FROM un(0)", "at RETURN NEXT"), ("SELECT ur(0)", "while casting return value to function's return type")] {
-        let e = s.query(sql).map(|_| ()).unwrap_err();
-        assert_eq!(e.code, "23514", "{sql}: {e:?}");
-        assert!(format!("{:?}", e.context).contains(at), "{sql}: raised in the function, {at}: {e:?}");
+    for i in 0..8 {
+        for (sql, at) in [
+            (format!("SELECT * FROM un({i})"), "at RETURN NEXT"),
+            (format!("SELECT ur({i})"), "while casting return value to function's return type"),
+        ] {
+            let e = s.query(&sql).map(|_| ()).unwrap_err();
+            assert_eq!(e.code, "42804", "{sql}: {e:?}");
+            assert!(format!("{:?}", e.context).contains(at), "{sql}: raised in the function, {at}: {e:?}");
+        }
     }
-    assert_eq!(one(&mut s, "SELECT (un(3)).f"), Some(Value::Int4(3)));
-    assert_eq!(one(&mut s, "SELECT (ur(4)).f"), Some(Value::Int4(4)));
+    s.query("CREATE FUNCTION ok(i ud) RETURNS uct LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT ROW(i, 'x'::text)); END $$").unwrap();
+    for i in 1..=8 {
+        assert_eq!(one(&mut s, &format!("SELECT (ok({i})).f")), Some(Value::Int4(i)));
+    }
+    assert_eq!(s.query("SELECT ok(0)").map(|_| ()).unwrap_err().code, "23514");
 }
 
 /// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays

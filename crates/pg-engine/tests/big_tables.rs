@@ -393,6 +393,271 @@ fn insert_into_vacuum_holes() {
     });
 }
 
+/// PostgreSQL 18.6 checks whether to prune when the scan reaches
+/// a page. Filling it further during the same visit cannot trigger
+/// another check partway through the UPDATE.
+#[test]
+fn prune_once_per_page_visit() {
+    with_max_versions(10, || {
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off)");
+            if indexed {
+                run(&mut s, "CREATE INDEX p_i ON p(i);
+                    SET enable_seqscan=off;
+                    SET enable_bitmapscan=off");
+            }
+            // 204 tuples leave 820 bytes for the next tuple. The first
+            // update takes that below the 819-byte prune threshold.
+            run(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(1,204) i;
+                DELETE FROM p WHERE i>199");
+            let placed = rows(&mut s, "UPDATE p SET v=v+1 WHERE i<=26 RETURNING i,ctid");
+            assert_eq!(placed.len(), 26);
+            assert_eq!(&placed[21..], [
+                "[Int4(22), Tid(0, 226)]", "[Int4(23), Tid(1, 1)]", "[Int4(24), Tid(1, 2)]",
+                "[Int4(25), Tid(1, 3)]", "[Int4(26), Tid(1, 4)]",
+            ], "indexed {indexed}");
+            // The next visit can prune. The old HOT roots and deleted
+            // rows keep their offsets, so new tuples start at 227.
+            let more = rows(&mut s, "UPDATE p SET v=v+1 WHERE i<=5 RETURNING i,ctid");
+            assert_eq!(more[0], "[Int4(1), Tid(0, 227)]");
+            assert_eq!(more[4], "[Int4(5), Tid(0, 231)]");
+        }
+    });
+}
+
+/// A TID fetch goes straight to the tuple. A TID range scan reads and
+/// prunes the page, even when none of the requested offsets is live.
+#[test]
+fn prune_tid_range_but_not_direct_fetches() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        for (sql, expected) in [
+            ("SELECT i FROM p WHERE ctid='(0,5)'", "[Tid(1, 4)]"),
+            ("SELECT i FROM p WHERE ctid=ANY(ARRAY['(0,5)'::tid,'(0,60)'])", "[Tid(1, 4)]"),
+            ("DELETE FROM p WHERE ctid='(0,50)'", "[Tid(1, 4)]"),
+            ("UPDATE p SET v=v+1 WHERE ctid='(0,50)'", "[Tid(1, 5)]"),
+            ("SELECT i FROM p WHERE ctid >= '(0,5)' AND ctid < '(0,7)'", "[Tid(0, 230)]"),
+        ] {
+            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off);
+                INSERT INTO p SELECT i,i FROM generate_series(1,200) i;
+                UPDATE p SET v=v+1 WHERE i<=10");
+            run(&mut s, sql);
+            let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(201,220) i RETURNING ctid");
+            assert_eq!(placed[19], expected, "{sql}");
+            run(&mut s, "DROP TABLE p");
+        }
+    });
+}
+
+#[test]
+fn generated_tid_qual_puts_ctid_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE TABLE p(i int,v int);
+        SET enable_seqscan=off");
+    for equality in ["p.ctid = v.column1", "v.column1 = p.ctid"] {
+        let plan = s.query(&format!("EXPLAIN (COSTS OFF) SELECT i FROM p WHERE EXISTS
+            (SELECT 1 FROM (VALUES ('(0,1)'::tid), ('(0,2)'::tid)) v WHERE {equality})")).unwrap();
+        let cond = plan[0].rows.iter().find_map(|r| r[0].as_str()?.trim().strip_prefix("TID Cond: "));
+        assert_eq!(cond, Some(r#"(ctid = "*VALUES*".column1)"#));
+    }
+}
+
+/// Only workers fetching rows on the last page make room there.
+#[test]
+fn parallel_index_prunes_visited_pages() {
+    use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        for (sql, aggregate, expected) in [
+            ("SELECT sum(v) FROM pi WHERE i >= 19889", "[Int8(2233886)]", "[Tid(88, 244)]"),
+            ("SELECT sum(v) FROM pi WHERE i < 1500", "[Int8(1124250)]", "[Tid(89, 18)]"),
+            ("SELECT sum(i) FROM pi WHERE i >= 19889", "[Int8(2233784)]", "[Tid(88, 244)]"),
+            ("SELECT count(*) FROM pi WHERE i >= 19889", "[Int8(112)]", "[Tid(88, 244)]"),
+            ("SELECT sum(v) FROM pi WHERE i >= 19889 AND v < 0", "[Null]", "[Tid(88, 244)]"),
+            ("SELECT 1/(v-v) FROM pi WHERE i >= 19889", "22012", "[Tid(88, 244)]"),
+        ] {
+            run(&mut s, "CREATE TABLE pi(i int,v int) WITH (autovacuum_enabled=off);
+                INSERT INTO pi SELECT i,i FROM generate_series(1,20000) i;
+                CREATE INDEX pi_i ON pi(i);
+                VACUUM ANALYZE pi;
+                UPDATE pi SET v=v+1 WHERE i BETWEEN 19889 AND 19990;
+                SET max_parallel_workers_per_gather=2;
+                SET parallel_setup_cost=0;
+                SET parallel_tuple_cost=0;
+                SET min_parallel_table_scan_size=0;
+                SET min_parallel_index_scan_size=0;
+                SET enable_seqscan=off;
+                SET enable_bitmapscan=off");
+            let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+            let before = workers();
+            if aggregate == "22012" {
+                assert_eq!(s.query(sql).unwrap_err().code, aggregate);
+            } else {
+                assert_eq!(rows(&mut s, sql), [aggregate], "{sql}");
+            }
+            assert!(workers() > before, "{sql}");
+            run(&mut s, "RESET ALL");
+            let placed = rows(&mut s, "INSERT INTO pi SELECT i,i FROM generate_series(20001,20030) i RETURNING ctid");
+            assert_eq!(placed[29], expected, "{sql}");
+            run(&mut s, "DROP TABLE pi");
+        }
+    });
+}
+
+#[test]
+fn vacuum_marks_only_pages_without_pending_versions_all_visible() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut reader = eng.connect(1, "postgres", "postgres", "r").unwrap();
+        run(&mut s, "CREATE TABLE rv(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO rv SELECT i,i FROM generate_series(1,20000) i;
+            CREATE INDEX rv_i ON rv(i);
+            VACUUM rv;
+            SET enable_seqscan=off;
+            SET enable_bitmapscan=off");
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(20000)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i BETWEEN 19000 AND 19100;
+            VACUUM rv");
+        let pages = "SELECT relpages, relallvisible FROM pg_class WHERE relname='rv'";
+        let fetches = |s: &mut Session, pred: &str| {
+            let plan = s.query(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+                SELECT count(i) FROM rv WHERE {pred}")).unwrap();
+            let n = plan[0].rows.iter().find_map(|r| r[0].as_str()?.trim().strip_prefix("Heap Fetches: "));
+            n.unwrap().parse::<usize>().unwrap()
+        };
+        // Page 84 holds 18985..19210. Probe through its first fifteen
+        // surviving entries, so the range also covers all-visible pages.
+        for commit in [false, true] {
+            if commit {
+                run(&mut reader, "COMMIT");
+            }
+            assert_eq!(rows(&mut s, pages), ["[Int4(89), Int4(88)]"]);
+            assert_eq!(fetches(&mut s, "i < 5000"), 0);
+            assert_eq!(fetches(&mut s, "i BETWEEN 18801 AND 18999"), 15);
+            assert_eq!(fetches(&mut s, "i > 19210"), 0);
+        }
+        run(&mut s, "SET max_parallel_workers_per_gather=2;
+            SET parallel_setup_cost=0;
+            SET parallel_tuple_cost=0;
+            SET min_parallel_table_scan_size=0;
+            SET min_parallel_index_scan_size=0");
+        let workers = || pg_engine::exec::scan::PAR_INDEX_WORKERS.with(|v| v.get());
+        let index_fetches = |s: &mut Session| {
+            run(s, "SELECT pg_stat_force_next_flush()");
+            let r = s.query("SELECT idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname='rv_i'").unwrap();
+            r[0].rows[0][0].as_i64().unwrap()
+        };
+        let before = index_fetches(&mut s);
+        let started = workers();
+        assert_eq!(rows(&mut s, "SELECT count(i) FROM rv WHERE i < 19000"), ["[Int8(18999)]"]);
+        assert!(workers() > started);
+        assert_eq!(index_fetches(&mut s) - before, 15);
+        run(&mut s, "VACUUM rv");
+        assert_eq!(rows(&mut s, pages), ["[Int4(89), Int4(89)]"]);
+        assert_eq!(fetches(&mut s, "i > 18800"), 0);
+
+        // The first rows still carry the TIDs stamped before the heap
+        // crossed the model limit. Now the affected page is theirs.
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(19899)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i=20;
+            VACUUM rv");
+        assert_eq!(fetches(&mut s, "i <= 10"), 10);
+        assert_eq!(fetches(&mut s, "i BETWEEN 227 AND 240"), 0);
+        run(&mut reader, "COMMIT");
+    });
+}
+
+#[test]
+fn vacuum_with_an_old_snapshot_still_needs_heap_fetches() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut reader = eng.connect(1, "postgres", "postgres", "r").unwrap();
+        run(&mut s, "CREATE TABLE rv(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO rv SELECT i,i FROM generate_series(1,1000) i;
+            CREATE INDEX rv_i ON rv(i);
+            VACUUM rv;
+            SET enable_seqscan=off;
+            SET enable_bitmapscan=off");
+        run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(1000)]"]);
+        run(&mut s, "DELETE FROM rv WHERE i%50=0;
+            VACUUM rv");
+        let all_visible = |s: &mut Session| {
+            let plan = rows(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(i) FROM rv WHERE i<900");
+            assert!(plan.iter().any(|l| l.contains("Index Only Scan")), "{plan:?}");
+            plan.iter().find(|l| l.contains("Heap Fetches")).unwrap().contains("Heap Fetches: 0")
+        };
+        assert!(!all_visible(&mut s));
+        assert_eq!(rows(&mut reader, "SELECT count(*) FROM rv"), ["[Int8(1000)]"]);
+        run(&mut reader, "COMMIT");
+        assert!(!all_visible(&mut s));
+        run(&mut s, "VACUUM rv");
+        assert!(all_visible(&mut s));
+    });
+}
+
+/// A SELECT can make space for a later INSERT. With no intervening
+/// page read the last four tuples instead go to a new page.
+#[test]
+fn prune_on_heap_read_before_insert() {
+    with_max_versions(10, || {
+        for scan in ["none", "sequential", "index", "count", "reopen"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off)");
+            if scan == "index" {
+                run(&mut s, "CREATE UNIQUE INDEX p_i ON p(i)");
+            }
+            run(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(1,200) i;
+                UPDATE p SET v=v+1 WHERE i<=10");
+            if scan == "index" {
+                run(&mut s, "SET enable_seqscan=off;
+                    SET enable_bitmapscan=off");
+            }
+            if scan == "count" {
+                assert_eq!(rows(&mut s, "SELECT count(*) FROM p"), ["[Int8(200)]"]);
+            } else if scan != "none" {
+                assert_eq!(rows(&mut s, "SELECT v FROM p WHERE i=190"), ["[Int4(190)]"]);
+            }
+            if scan == "reopen" {
+                drop(s);
+                eng.shutdown();
+                eng = open(dir.path());
+                s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            }
+            let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(201,220) i RETURNING ctid");
+            assert_eq!(placed[19], if scan == "none" { "[Tid(1, 4)]" } else { "[Tid(0, 230)]" }, "{scan}");
+        }
+
+        // Stopping on the first page leaves the second page untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE p(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO p SELECT i,i FROM generate_series(1,426) i;
+            UPDATE p SET v=v+1 WHERE i>226 AND i<=236");
+        assert_eq!(rows(&mut s, "SELECT i FROM p LIMIT 1"), ["[Int4(1)]"]);
+        let placed = rows(&mut s, "INSERT INTO p SELECT i,i FROM generate_series(427,446) i RETURNING ctid");
+        assert_eq!(placed[19], "[Tid(2, 4)]");
+    });
+}
+
 /// VACUUM frees the redirects of HOT chains that left their page. PostgreSQL
 /// 18.6 reuses the lowest free line pointer on each subsequent UPDATE.
 /// RETURNING and a later scan see the same version even when its TID
@@ -455,6 +720,51 @@ fn free_space_map_skips_rolled_back_deletes() {
                 ["[Int4(1), Tid(0, 1)]", "[Int4(350), Tid(0, 2)]", "[Int4(352), Tid(0, 3)]", "[Int4(354), Tid(0, 4)]"]);
             assert_eq!(rows(&mut s, "SELECT count(*), count(DISTINCT ctid) FROM t"), ["[Int8(480), Int8(480)]"]);
         }
+    });
+}
+
+/// PostgreSQL 18.6 reuses both committed holes even when the first
+/// delete's xid has fallen out of the recent-status cache. The older
+/// rolled-back delete must never make the live first slot available.
+#[test]
+fn vacuum_reuses_slots_past_recent_xids() {
+    with_max_versions(10, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE x(i int,v int) WITH (autovacuum_enabled=off);
+            CREATE TABLE y(i int,v int) WITH (autovacuum_enabled=off);
+            INSERT INTO x SELECT i,i FROM generate_series(1,200) i;
+            INSERT INTO y SELECT * FROM x;
+            BEGIN;
+            DELETE FROM x WHERE i=1;
+            DELETE FROM y WHERE i=1;
+            ROLLBACK;
+            BEGIN;
+            DELETE FROM x WHERE i=2;
+            DELETE FROM y WHERE i=2;
+            COMMIT;
+            BEGIN;
+            DELETE FROM x WHERE i=3;
+            DELETE FROM y WHERE i=3;
+            COMMIT");
+        for _ in 0..4095 {
+            run(&mut s, "SELECT pg_current_xact_id()");
+        }
+        let check = |s: &mut Session, table: &str| {
+            run(s, &format!("VACUUM {table}"));
+            assert_eq!(rows(s, &format!("INSERT INTO {table} VALUES(201,42),(202,42) RETURNING ctid")),
+                ["[Tid(0, 2)]", "[Tid(0, 3)]"], "{table}");
+            assert_eq!(rows(s, &format!("SELECT i,ctid FROM {table} WHERE i IN (1,201,202) ORDER BY i")),
+                ["[Int4(1), Tid(0, 1)]", "[Int4(201), Tid(0, 2)]", "[Int4(202), Tid(0, 3)]"]);
+            assert_eq!(rows(s, &format!("SELECT count(*), count(DISTINCT ctid) FROM {table}")), ["[Int8(200), Int8(200)]"]);
+        };
+        check(&mut s, "x");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        check(&mut s, "y");
     });
 }
 
@@ -977,6 +1287,46 @@ fn rewrite_index_pages_and_entries() {
     assert_eq!(rewritten(false), rewritten(true));
 }
 
+/// VACUUM FULL packs a heap in key order during its measurement scan.
+/// A partial index matching every row forces the separate rewrite.
+#[test]
+fn vacuum_full_repack() {
+    let rewrite = |partial| with_max_versions(100, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE vf (id int NOT NULL, a int, v text) WITH (fillfactor=60, autovacuum_enabled=off);
+            CREATE UNIQUE INDEX vf_id ON vf (id)");
+        let predicate = if partial { " WHERE id > 0" } else { "" };
+        run(&mut s, &format!("CREATE INDEX vf_a ON vf (a){predicate}"));
+        let data: String = (1..=3000).map(|i| {
+            let v = "x".repeat(if i % 53 == 0 { 9000 } else { i % 100 });
+            format!("{i}\t{}\t{v}\n", i % 19)
+        }).collect();
+        s.query_copy("COPY vf FROM STDIN", data.as_bytes()).unwrap();
+        run(&mut s, "DELETE FROM vf WHERE id % 7 = 3");
+        let values = "SELECT id, xmin, md5(v) FROM vf ORDER BY id";
+        let before = rows(&mut s, values);
+        let linked = pg_engine::storage::LINKED_RUNS.load(Ordering::Relaxed);
+        run(&mut s, "VACUUM FULL vf");
+        if !partial {
+            assert!(pg_engine::storage::LINKED_RUNS.load(Ordering::Relaxed) > linked);
+        }
+        let locations = "SELECT id, ctid, a FROM vf WHERE id > 0 ORDER BY id";
+        let packed = rows(&mut s, locations);
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples, relallvisible FROM pg_class WHERE relname IN ('vf','vf_id','vf_a') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, values), before);
+        run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+        assert_eq!(rows(&mut s, locations), packed);
+        (packed, stats)
+    });
+    assert_eq!(rewrite(false), rewrite(true));
+}
+
 /// CLUSTER of a table past the model, some of its values out of line: its rows stored once,
 /// with the places the rewritten heap gives them (`sizing::clustered_estimate`); debug builds lay
 /// the heap out again after it and check that no row moves (`measure_rewritten_laid`). The rows
@@ -1013,6 +1363,59 @@ fn cluster_past_the_model() {
         assert_eq!(rows(&mut s, "SELECT count(*) FROM cl WHERE a = 7"), [format!("[Int8({at7})]")]);
         assert_eq!(rows(&mut s, "SELECT sum(id) FROM cl WHERE id > 100"), [format!("[Int8({past100})]")]);
     });
+}
+
+/// More than one batch of inline tuples. Compare a spilled index-order
+/// rewrite with a forced sort, including after undo and reopen. A wider
+/// last row makes the copy switch to decoded rows after a compact prefix.
+#[test]
+fn cluster_inline_batches() {
+    let copy = |scan, wide| with_max_versions(100, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE cl (id int, k int, v text) WITH (fillfactor=65, autovacuum_enabled=off);
+            CREATE UNIQUE INDEX cl_id ON cl (id);
+            CREATE INDEX cl_k ON cl (k DESC NULLS LAST, id)");
+        let data: String = (1..=4500).map(|i| {
+            let k = if i % 23 == 0 { "\\N".into() } else { (i % 31).to_string() };
+            format!("{i}\t{k}\tvalue {i}\n")
+        }).collect();
+        s.query_copy("COPY cl FROM STDIN", data.as_bytes()).unwrap();
+        if wide {
+            run(&mut s, "INSERT INTO cl VALUES (4501, 13, repeat('w', 200))");
+        }
+        run(&mut s, "DELETE FROM cl WHERE id % 17 = 0;
+            SET min_parallel_table_scan_size = 0;
+            SET max_parallel_maintenance_workers = 1");
+        let all = "SELECT id, k, v, xmin FROM cl WHERE id > 0 ORDER BY id";
+        let before = rows(&mut s, all);
+        run(&mut s, &format!("SET enable_indexscan = {scan};\nBEGIN;\nSAVEPOINT p;\nCLUSTER cl USING cl_k;\nROLLBACK TO p;\nCOMMIT"));
+        assert_eq!(rows(&mut s, all), before);
+        drop(s);
+        eng.shutdown();
+        let eng = with_txn_spill_bytes(16 << 10, || open(dir.path()));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, &format!("SET enable_indexscan = {scan};
+            SET min_parallel_table_scan_size = 0;
+            SET max_parallel_maintenance_workers = 1"));
+        let builds = pg_engine::exec::parscan::index_builds();
+        run(&mut s, "CLUSTER cl USING cl_k");
+        assert_eq!(pg_engine::exec::parscan::index_builds() - builds, 2);
+        let places = rows(&mut s, "SELECT id, ctid FROM cl ORDER BY ctid");
+        let stats = rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('cl','cl_id','cl_k') ORDER BY 1");
+        drop(s);
+        eng.shutdown();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+        assert_eq!(rows(&mut s, all), before);
+        assert_eq!(rows(&mut s, "SELECT id, ctid FROM cl ORDER BY k DESC NULLS LAST, id"), places);
+        (places, stats)
+    });
+    for wide in [false, true] {
+        assert_eq!(copy("on", wide), copy("off", wide));
+    }
 }
 
 /// Keys whose first 16 bytes tie, with NULLs and mixed directions. The index-order
@@ -2182,6 +2585,14 @@ fn vacuum_keeps_xmins_of_unchanged_tables() {
     run(&mut s, "VACUUM vx");
     assert!(n() > base);
     assert_eq!(rows(&mut s, q), third);
+
+    // PG 18.6: a TOAST-only pass must reach the first out-of-line
+    // value even when there are several batches of small rows first.
+    run(&mut s, "INSERT INTO vx SELECT 3001, string_agg(md5(i::text), '') FROM generate_series(1,400) i;\n\
+                 INSERT INTO vx VALUES (3002, 'tail');\n\
+                 VACUUM (PROCESS_MAIN false) vx");
+    let toast = "SELECT c.relfrozenxid = (SELECT xmin FROM vx WHERE id = 3001) FROM pg_class c WHERE c.oid = (SELECT reltoastrelid FROM pg_class WHERE relname = 'vx')";
+    assert_eq!(rows(&mut s, toast), ["[Bool(true)]"]);
 }
 
 /// A modelled table keeps its pages across a restart (`heapsim::restored`: each row back at

@@ -27,6 +27,22 @@ fn bare(e: &Expr) -> &Expr {
     }
 }
 
+/// Comparison types of a set operation or DISTINCT. The binder has coerced
+/// the arms to common SQL types. Follow the first through nested operations
+/// so an unhashable column (notably record) doesn't become Unknown. Individual
+/// record field types still belong to each constructor.
+pub(crate) fn row_types(mut p: &Plan) -> Vec<DataType> {
+    loop {
+        p = match p {
+            Plan::SetOp { left, .. } => left,
+            Plan::Append { inputs, .. } if !inputs.is_empty() => &inputs[0],
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. }
+            | Plan::Barrier { input, .. } => input,
+            _ => return col_types(p),
+        };
+    }
+}
+
 /// The types of a plan's columns, as far as the plan says (else Unknown).
 pub(crate) fn col_types(p: &Plan) -> Vec<DataType> {
     let w = plan_width(p);

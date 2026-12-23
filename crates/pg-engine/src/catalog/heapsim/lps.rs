@@ -248,6 +248,13 @@ impl Lps {
         self.slot_at(i).is_some_and(|s| s.tag() <= T_FULL)
     }
 
+    /// A shape restore of unlinked rows with this xmin would leave every
+    /// slot unchanged. Small slots have no forward links or HOT update flags.
+    pub fn plain_rows(&self, xmin: u64) -> bool {
+        let plain = |s: Slot| s.tag() == T_SMALL && bits(s.0, HOT_AT, 1) == 0 && bits(s.0, XMIN_AT, 2) == xmin;
+        if self.run_n != 0 { plain(self.run) } else { self.slots.iter().copied().all(plain) }
+    }
+
     /// Normal line pointers.
     pub fn normal(&self) -> usize {
         self.run_n as usize + self.slots.iter().filter(|s| s.tag() <= T_FULL).count()
@@ -373,7 +380,9 @@ impl Lps {
         // (The page's own xmin's versions: their two bits rewritten.)
         if self.own_n > 0 {
             if v.removable(self.own) && v.state(self.own) == Xs::Committed {
-                for s in self.slots.iter_mut().filter(|s| s.owns()) {
+                // On an append page only its last few slots usually remain
+                // unsettled. Both forms have exact counts, so stop there.
+                for s in self.slots.iter_mut().rev().filter(|s| s.owns()).take(self.own_n as usize) {
                     s.0 = (s.0 & !(3 << XMIN_AT)) | (SETTLED_XMIN << XMIN_AT);
                 }
                 self.own_n = 0;
@@ -397,15 +406,12 @@ impl Lps {
             return oldest;
         }
         // One pass over the slots: settled versions take their small form, the rest of
-        // `full` is laid out again in slot order (a version at a time would move the last
+        // `full` is laid out again in reverse slot order (a version at a time would move the last
         // whole one into each freed place, and look for its slot).
         let old = std::mem::take(&mut self.full);
         // (At most what was there: no growing a version at a time.)
         let mut keep = Vec::with_capacity(old.len());
-        for s in &mut self.slots {
-            if s.tag() != T_FULL {
-                continue;
-            }
+        for s in self.slots.iter_mut().rev().filter(|s| s.tag() == T_FULL).take(old.len()) {
             let mut t = old[s.low() as usize];
             if settles(&t) && v.removable(t.xmin) && v.state(t.xmin) == Xs::Committed {
                 let x = std::mem::replace(&mut t.xmin, SETTLED_XMIN);
