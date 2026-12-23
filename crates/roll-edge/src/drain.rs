@@ -5,7 +5,8 @@
 //!
 //! 1. `/healthz` fails at once; the listeners keep accepting and serving while the NLB takes the
 //!    node out (its health check every 5 s, out after 2 failures, then the NLB acting on it: the
-//!    delay, 40 s);
+//!    delay, 40 s), and each HTTP answer closes its connection, so the ones a proxy keeps open move
+//!    too;
 //! 2. the listeners stop accepting (a connection that still arrives is refused, or hangs where a
 //!    supervisor holds the socket open: the delay has to outlast the NLB), and keep-alive HTTP connections close after their request in flight;
 //! 3. the products drain: each hands its tenants to other nodes and closes those tenants'

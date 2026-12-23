@@ -80,7 +80,10 @@ pub struct HttpsConfig {
 pub const ALPN: &[&[u8]] = &[b"http/1.1"];
 
 /// Serve HTTPS on `listener` until the drain stops accepting; then keep-alive connections are
-/// closed after their request in flight, so clients reconnect through another node. Requests in
+/// closed after their request in flight, so clients reconnect through another node. From the drain's
+/// start each answer already says `Connection: close`: a load balancer moves new connections only,
+/// and Cloudflare keeps its own busy for as long as they last, so without it a stopping node had as
+/// many requests in its last second as before, and closing under them failed some. Requests in
 /// flight (a clone, a forwarded push) aren't cut by the edge: they finish, or end with the process.
 pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<HttpsConfig>, routes: Arc<dyn Routes>, drain: Drain) -> std::io::Result<()> {
     let opts = cfg.listen;
@@ -99,9 +102,16 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                 Ok(Err(e)) => return debug!(%peer, error = %e, "edge: TLS handshake failed"),
                 Err(_) => return debug!(%peer, "edge: TLS handshake timed out"),
             };
+            let stopping = drain.clone();
             let svc = hyper::service::service_fn(move |req| {
-                let (cfg, routes, accepted) = (cfg.clone(), routes.clone(), accepted.clone());
-                async move { Ok::<_, Infallible>(handle(req, &accepted, &cfg, routes.as_ref()).await) }
+                let (cfg, routes, accepted, stopping) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone());
+                async move {
+                    let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
+                    if stopping.is_draining() && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+                        resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    }
+                    Ok::<_, Infallible>(resp)
+                }
             });
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
