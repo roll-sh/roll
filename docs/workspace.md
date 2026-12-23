@@ -115,16 +115,16 @@ of it they reach, new ones too), a project, or a resource on one of an org's pro
 - **The person's own.** Only a signed-in person's session reads or changes them, never a token
   (403), as with their invites. At most 100 a person (409 `limit`).
 
-The personal sidebar lists them under "From your organisations": an org shown whole as a group of
-its projects (the same rows as the person's own, with what their agents do and what waits on
-someone), then what's pinned one by one, each with the org's name and mark. The group's "+"
-(`components/workspace/own-view-menu.tsx`) picks orgs and projects; an org is also shown or hidden
-from the context switcher while it's the context, a project is pinned from its top bar, a resource
-from its sheet's More menu (`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`). Opening an
-org's project shown there keeps the person in their own view (`useFollowScope`); any other opens
-in the org's context. Home has those projects too, and says what in them is failing, waits on the
-person or has a secret to fix; `/dashboard/code` lists the repositories of orgs shown whole. The
-month's spend stays each context's own.
+The sidebar lists every project the person reaches, wherever they are: the context's first, then the
+rest, each with its org's picture and name, in the order the person drags them into
+(`lib/project-list.ts`; docs/code/agents-design.md, "Projects"). Nothing is hidden and nothing is
+picked in a menu. Resources pinned from an org's canvas are under "From your organisations"
+(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`), pinned from a resource's "…" menu or its
+sheet's More. The API's `org` and `project` shortcuts have no control in the dashboard: everything
+they would show already shows. Opening an org's project keeps the person where they are. Their own
+Home counts every one of these: what runs in them and costs, and what in them is failing, waits on
+the person or has a secret to fix; an org's Home has the org's alone. `/dashboard/code` lists every repository they
+reach. The month's spend stays each context's own.
 
 ## Tables
 

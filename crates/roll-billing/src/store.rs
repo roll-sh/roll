@@ -286,6 +286,64 @@ fn free_asleep(lines: &mut [Line], asleep: &[i64], free_gb: u32, month_ms: i64) 
     }
 }
 
+/// What the account used on each of the `days` days from `start_ms` (a UTC midnight), at list price
+/// less each month's free sleeping disk (`asleep_free_gb`, or what a settled month had), as its
+/// statement has it. Hours of a machine are spread over the days they ran on; anything else is its
+/// own day's.
+pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize, asleep_free_gb: u32) -> code_sql::Result<Vec<Nanos>> {
+    use crate::DAY_MS;
+    let mut out = vec![0; days];
+    let end_ms = start_ms + days as i64 * DAY_MS;
+    // Hours are split at a month's end when they're recorded, so none begins before `start_ms`'s month.
+    let first = crate::period_of(start_ms);
+    let from = crate::period_start_ms(&first).unwrap_or(start_ms);
+    // Each month's sleeping GB-milliseconds and how many GB of them are free.
+    let mut months = std::collections::HashMap::new();
+    let asleep: Vec<(String, i64)> = c.query(
+        "SELECT period, SUM(asleep_gb_ms) FROM billing_usage WHERE account = ? AND period >= ? GROUP BY period",
+        params![account, first],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (period, used) in asleep {
+        let free = settled(c, account, &period)?.map_or(asleep_free_gb, |s| s.asleep_free_gb);
+        months.insert(period, (used, free));
+    }
+    // Every sleeping item of a month is free by the same share.
+    let charged = |period: &str, asleep: bool, nanos: Nanos| match months.get(period) {
+        Some(&(used, free)) if asleep => nanos - crate::machines::asleep_free(nanos, used, free, crate::period_ms(period)),
+        _ => nanos,
+    };
+    // The many that fit in a day are summed there; only the few over a midnight are read one by one.
+    const FITS: &str = "(unit <> 'hours' OR (at_ms % 86400000) + quantity * 3600000.0 <= 86400000.0)";
+    const ASLEEP: &str = "CASE WHEN asleep_gb_ms > 0 THEN 1 ELSE 0 END";
+    let whole: Vec<(i64, String, i64, Nanos)> = c.query(
+        &format!("SELECT at_ms / 86400000, period, {ASLEEP}, SUM(amount_nanos) FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND {FITS} GROUP BY at_ms / 86400000, period, {ASLEEP}"),
+        params![account, first, start_ms, end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    for (day, period, asleep, nanos) in whole {
+        if let Some(d) = usize::try_from(day - start_ms / DAY_MS).ok().and_then(|i| out.get_mut(i)) {
+            *d += charged(&period, asleep > 0, nanos);
+        }
+    }
+    let over: Vec<(i64, f64, String, i64, Nanos)> = c.query(
+        &format!("SELECT at_ms, quantity, period, asleep_gb_ms, amount_nanos FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND NOT {FITS}"),
+        params![account, first, from, end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    for (at, hours, period, asleep, nanos) in over {
+        let nanos = charged(&period, asleep > 0, nanos);
+        let ms = (hours * 3_600_000.0).round() as i64;
+        // What's used up to a moment, so the days' parts add up to the item exactly.
+        let by = |t: i64| (nanos as i128 * (t - at).clamp(0, ms) as i128 / ms.max(1) as i128) as Nanos;
+        for (i, d) in out.iter_mut().enumerate() {
+            let day = start_ms + i as i64 * DAY_MS;
+            *d += by(day + DAY_MS) - by(day);
+        }
+    }
+    Ok(out)
+}
+
 pub fn usage_total(c: &Conn<'_>, account: &str, period: &str, asleep_free_gb: u32) -> code_sql::Result<Nanos> {
     Ok(lines(c, account, period, asleep_free_gb)?
         .iter()

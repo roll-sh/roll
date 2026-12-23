@@ -3223,6 +3223,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
+| `GET …/bots/usage` | member | → `BotsDays`: each bot's last 30 days | 404 | R |
 | `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
 | `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
 | `POST …/bots/{handle}/estop` | member (on), admin (off) | `{on}` → `Bot` | 403 when a member turns it off | W |
@@ -4004,30 +4005,31 @@ is the machine id from the first turn until that machine goes away, and `home_on
 the connection. Public profiles keep only the kind and label of the home.
 
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
-below Projects; the phone's drawer has it too)
-- A messenger's roster: one row per bot the viewer works with (theirs and their orgs'): the
-  living head at 28px (`BotAvatar` with its state and `activity`, "writing" while the answer
-  streams, asleep when off or paused), the name, the time of the viewer's chat's last line at the
-  right (muted, mono; a clock while it works), and one line (`rosterLine`, `lib/bots-team.ts`):
-  what it's doing while it works ("Reading src/lib.rs", "Asks: Keep going with the rest?"), else
-  why it can't run ("Paused."), else the chat's last line ("You: …" for the viewer's own), else
-  its role when they've never written. Unread replies put a count in the accent and brighten the
-  name; they clear as the chat is read. No "bot" chip inside the section. Its colour tints the
-  row faintly on hover (7%) and while its panel is open (11%).
+right under the nav; the phone's drawer has it too)
+- A face and a name each, and nothing else unless it's for the viewer (their request: the sidebar
+  must be clean and confuse nobody). At a row's end: a number in the accent for what the bot has
+  for them (its question, its unread replies), which also brightens the name; else "working"
+  while it's at work. No last lines, times, groups or "bot" chips here: what it's doing, asks or
+  last said (`rosterLine`, `lib/bots-team.ts`) is in the hover card, its chat, and the row's
+  accessible name. The head is alive at 26px (`BotAvatar` with its state and `activity`, asleep
+  when off or paused). Its colour tints the row faintly on hover (7%) and while its chat is open
+  (11%), beside the page or full screen.
+- Nobody has to arrange them (`rosterOrder`, `lib/bot-together.ts`, pure): managers first, then the bots
+  that report to nobody, the last talked with first, then the managers' teams. The order is settled
+  when that set of bots first shows, so no message and no work ever moves a row. A person can: they
+  drag a row (⌥↑/⌥↓ on it, or "Move to top" in its menu), and from then on the bots stand as they
+  put them, a new one after them, until "Back to roll's order" (`lib/arrange.ts`, kept per browser).
+- Every bot shows. A click on the heading folds the section, which then keeps the open bot and an
+  accent dot when one has something for the viewer; dragging the heading puts Bots under Projects or
+  back. **+** opens New bot (screen 3).
 - Right-click or the row's hover **…** opens a `pop` menu: Open, Profile, Start fresh, and Pause
   or Resume for whoever may.
-- The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
-  first, then working, on hold, idle, off (stopped or paused); newest chat first within each,
-  then by name. A row that changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
-- The header's count is only what waits on the viewer; **Needs you** sits at the top while there
-  is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
-- The first eight rows show; **Show all N** opens the rest in place.
-- A manager's team sits under it (`groupTeams`, `lib/bot-together.ts`: each report after its
-  manager, indented 14px with a hairline guide, in the order the rows sort), with the team's
-  size in mono after its name and a chevron in the gutter that folds it away (kept per browser,
-  `roll.bots.folded`). A bot that just joined the roster slides in (200 ms; none under reduced
-  motion).
-- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
+- The row model is `teamRow` (`lib/bots-team.ts`, pure): asking the viewer, working, on hold, idle
+  or off (stopped or paused), and the words for it.
+- **Needs you** (every bot's open questions in one list) is `/dashboard/bots/inbox`, from ⌘K; in the
+  sidebar each question is its own bot's number. A bot made while the page is open slides in
+  (200 ms; none under reduced motion).
+- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card beside the sidebar: its head, its name,
   what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
   while it works. Nothing else.
 - A row is a link to the bot's expanded address; a plain click opens the panel instead.
@@ -4205,9 +4207,16 @@ over Home)
 
 **4. A bot, expanded** (`/dashboard/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
 a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
-- The panel filling the window, a messenger edge to edge: the slim header, the transcript and
-  the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
-  the header and "Bots" as the crumb (the header names the bot).
+- Two sides under the slim header (the user's request): the chat, and beside it from 1160px a live
+  canvas of what the bot is doing (`components/bots/bot-canvas.tsx`; the graph is `lib/bot-canvas.ts`,
+  pure). Narrower, the chat alone. The line between them drags. The profile slides over the right.
+  **Shrink** in the header and "Bots" as the crumb (the header names the bot).
+- The canvas has the bot, what it's on (the viewer's chat by what they asked, its pull requests and
+  issues with their step and plan) and every agent each started, going or over (the newest 8 of
+  those over, back to the last Start fresh); a manager's team stands under it, each with theirs. An
+  agent is its thread's own card from the owner's mirror (`thread` ids of `live.agents` and
+  `Turn.agents`), or its name and state when the viewer can't read the thread. Clicking one, there or
+  in the chat, opens its conversation in the canvas's place; a teammate opens its own page.
 - **Instructions** (in the profile): an editor and revisions; each revision opens as a diff.
 - **What it remembers**: a list of entries with a "private" tag where it applies, provenance
   ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.

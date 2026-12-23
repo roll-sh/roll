@@ -131,7 +131,7 @@ export function HoverActions({ children, className = "", ...data }: { children: 
     <div
       ref={ref}
       {...data}
-      className={`pointer-events-none absolute right-2 bottom-[calc(100%+6px)] z-10 flex before:absolute before:inset-x-0 before:top-full before:h-2 before:content-[''] translate-y-1 items-center gap-0.5 rounded-lg border border-line-2 bg-popover p-0.5 text-fg/80 opacity-0 shadow-pop inset-shadow-highlight transition-[opacity,translate] duration-150 ease-out starting:translate-y-1! starting:opacity-0! motion-reduce:transition-none group-hover/card:pointer-events-auto group-hover/card:translate-y-0 group-hover/card:opacity-100 focus-within:pointer-events-auto focus-within:translate-y-0 focus-within:opacity-100 ${armed ? "" : "hidden"} ${className}`}
+      className={`pointer-events-none absolute right-2 bottom-[calc(100%+6px)] z-10 flex before:absolute before:inset-x-0 before:top-full before:h-2 before:content-[''] translate-y-1 items-center gap-0.5 rounded-lg border border-pop bg-popover p-0.5 text-fg/80 opacity-0 shadow-pop inset-shadow-highlight transition-[opacity,translate] duration-150 ease-out starting:translate-y-1! starting:opacity-0! motion-reduce:transition-none group-hover/card:pointer-events-auto group-hover/card:translate-y-0 group-hover/card:opacity-100 focus-within:pointer-events-auto focus-within:translate-y-0 focus-within:opacity-100 ${armed ? "" : "hidden"} ${className}`}
       data-nodrag
       data-touch-tools
     >
@@ -361,6 +361,9 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   const start = startNew && runnable && !project.clone_status ? () => startNew(project.id) : undefined;
   const open = !stats.threads ? start ?? (() => setAgentsView({ kind: "settings", target: `p:${project.id}` })) : undefined;
   const enter = open ?? (drill && drilled !== project.id ? () => drill(project.id) : undefined);
+  // Ready and with nothing in it: one row (what it is, where, and starting there), so the projects
+  // with work keep the canvas.
+  const bare = !!start && !stats.threads && !error;
   const title = open ? (start ? `Start an agent in ${project.name}` : `${project.name} settings`) : `Open ${project.name}: its threads by status (F)`;
   return (
     <div
@@ -380,8 +383,18 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
     <Card width={272} tint={projectColor(project)} label={`Project ${project.name}`}>
       <TintedHeader>
         <ProjectIcon project={project} className="size-6" />
-        <span data-title className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.015em]">{project.name}</span>
-        {!stats.threads && <span className="text-[11.5px] text-subtle">0 threads</span>}
+        <span data-title className={`min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] ${bare ? "" : "flex-1"}`}>{project.name}</span>
+        {bare && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle" title={project.path}>
+            <span data-line>{project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine?.info?.home)}</span>
+          </span>
+        )}
+        {bare && (
+          <button data-nodrag onClick={start} aria-label={`Start an agent in ${project.name}`} className={`${btn} shrink-0`}>
+            <Plus className="size-3.5" /> Start
+          </button>
+        )}
+        {!stats.threads && !bare && <span className="text-[11.5px] text-subtle">0 threads</span>}
         <HoverActions>
           {startNew && !project.clone_status && (
             <Tool label={runnable ? "New agent here (or drag onto the canvas)" : (notReadyReason(machine) ?? "New agent here")} launch={`p:${project.id}`} disabled={!runnable} onClick={() => startNew(project.id)}>
@@ -398,7 +411,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           <Menu label="More for this project" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
         </HoverActions>
       </TintedHeader>
-      <div className="flex items-center gap-2 px-3 pt-2.5 pb-3 font-mono text-[11px] text-subtle">
+      {!bare && <div className="flex items-center gap-2 px-3 pt-2.5 pb-3 font-mono text-[11px] text-subtle">
         {project.git?.branch && (
           <span data-line className="flex shrink-0 items-center gap-1" title={project.git.dirty ? "Uncommitted changes" : undefined}>
             <GitBranch className="size-3" />
@@ -414,42 +427,28 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
             <ArrowUpRight className="size-3" />
           </a>
         )}
-      </div>
-      {home && (
-        <Link
-          data-nodrag
-          href={`/dashboard/projects/${home.id}`}
-          title={`Open ${home.name}'s page`}
-          className="mx-3 -mt-1 mb-2.5 flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-md text-[11.5px] text-muted transition-colors hover:text-fg"
-        >
-          <RollProjectIcon project={home} className="size-3.5" />
-          <span className="truncate">In {home.name}</span>
-          <ArrowUpRight className="size-3 shrink-0" />
-        </Link>
-      )}
+        {home && (
+          <Link data-nodrag href={`/dashboard/projects/${home.id}`} title={`In ${home.name}: open its page`} className="flex max-w-1/2 shrink-0 items-center gap-1.5 font-sans text-[11.5px] text-muted transition-colors hover:text-fg">
+            <RollProjectIcon project={home} className="size-3.5" />
+            <span className="truncate">{home.name}</span>
+          </Link>
+        )}
+      </div>}
       {stats.threads > 0 && <StatsRows stats={stats} providers={providersFor(client.data, machine?.id)} />}
-      {project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
+      {!bare && project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
       {project.clone_status && (
         <p role="status" className={`px-3 pb-3 text-[12px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>
           {cloneLabel(project.clone_status)}
         </p>
       )}
-      {!project.clone_status && !stats.threads && startNew && online && (
-        <div className="px-3 pb-3">
-          {start ? (
-            <button data-nodrag onClick={start} className={`${btn} w-full justify-center`}>
-              <Plus className="size-3.5" /> Start an agent
-            </button>
-          ) : (
-            // The machine can't run one yet: its card has the steps; this says where.
-            <p data-line className="text-[11.5px] text-subtle">
-              {notReadyReason(machine)}.{" "}
-              <button type="button" data-nodrag onClick={() => openMachineSettings(machine!.id, "Providers")} className="text-muted underline-offset-2 hover:text-fg hover:underline">
-                Set one up
-              </button>
-            </p>
-          )}
-        </div>
+      {!project.clone_status && !stats.threads && startNew && online && !start && (
+        // The machine can't run one yet: its card has the steps; this says where.
+        <p data-line className="px-3 pb-3 text-[11.5px] text-subtle">
+          {notReadyReason(machine)}.{" "}
+          <button type="button" data-nodrag onClick={() => openMachineSettings(machine!.id, "Providers")} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+            Set one up
+          </button>
+        </p>
       )}
       {error && (
         <p className="px-3 pb-3 text-[12px] text-danger">

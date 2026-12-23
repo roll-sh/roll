@@ -1,4 +1,4 @@
-import { Eraser, MessageCircle, Pause, Play, UserRound } from "lucide-react";
+import { ArrowUpToLine, Eraser, ListRestart, MessageCircle, Pause, Play, UserRound } from "lucide-react";
 import { useState } from "react";
 import { Menu, MenuItem, MenuPopup, MenuSeparator } from "@/components/agents/ui/menu";
 import { openTeammate } from "@/lib/bots-panel";
@@ -6,8 +6,8 @@ import { chatChanged, putTeamBot, type TeamRow } from "@/lib/bots-team";
 import { useViewer } from "@/lib/viewer";
 import { noticeFailed } from "@/lib/notice";
 
-/** A row's menu (a right-click, or its "…"): Open, Profile, Start fresh, Pause or Resume. */
-export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onClose: () => void }) {
+/** A row's menu (a right-click, or its "…"): Open, Profile, Start fresh, its place in the list, Pause or Resume. */
+export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onTop?: () => void; onReset?: () => void; onClose: () => void }) {
   const b = r.bot;
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
@@ -27,7 +27,7 @@ export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | {
         anchor={point ? { getBoundingClientRect: () => DOMRect.fromRect({ x: point.x, y: point.y, width: 0, height: 0 }) } : ((anchor as Element | null) ?? undefined)}
         align={point ? "start" : "end"}
         sideOffset={point ? 2 : 4}
-        className="w-48"
+        className="w-52"
       >
         <MenuItem onClick={() => view()}>
           <MessageCircle className="size-3.5" />
@@ -49,6 +49,18 @@ export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | {
           <Eraser className="size-3.5" />
           Start fresh
         </MenuItem>
+        {onTop && (
+          <MenuItem onClick={onTop}>
+            <ArrowUpToLine className="size-3.5" />
+            Move to top
+          </MenuItem>
+        )}
+        {onReset && (
+          <MenuItem onClick={onReset}>
+            <ListRestart className="size-3.5" />
+            Back to roll&apos;s order
+          </MenuItem>
+        )}
         {pauses && (
           <>
             <MenuSeparator />

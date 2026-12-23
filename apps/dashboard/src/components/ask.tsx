@@ -115,7 +115,7 @@ export function AskPanel({
   icon?: (jump: Jump) => ReactNode;
   /** Ask this one instead of roll. */
   to?: AskTo | null;
-  /** Where a question goes (the palette: the agents, as Home's prompt). Without it the panel is the
+  /** Where a question goes (the palette: the agents). Without it the panel is the
    *  landing page's demonstration and answers from its script; the dashboard never shows that. */
   onAsk?: (q: string) => void;
 }) {

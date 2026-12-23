@@ -35,9 +35,8 @@ import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
-import { useFollowScope, useOrgs } from "@/lib/org-scope";
-import { inOwnView, useShortcuts } from "@/lib/shortcuts";
-import { LivesIn, PinButton } from "./shortcuts";
+import { useOrgs } from "@/lib/org-scope";
+import { LivesIn } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -126,13 +125,10 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
 
 function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; tab: ProjectTab; children?: ReactNode }) {
   const navigate = useNavigate();
-  // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
-  // One the person shows in their own view opens there: they stay where they manage everything.
-  const kept = useShortcuts();
-  useFollowScope(project.owner || null, kept.status === "loading" ? null : inOwnView(project, kept.list));
   // Where it really lives, named beside it; a person may pin it to their own view.
   const orgs = useOrgs();
-  const owningOrg = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;
+  const memberOf = orgs.orgs.find((o) => o.id === project.owner);
+  const owningOrg = memberOf ?? project.org;
   // The tab says which project, and which of its pages ("Previews · shop").
   useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
@@ -504,7 +500,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             <span className="max-md:hidden">Agents</span>
             <AgentsWorking repos={repos} />
           </button>
-          {owningOrg && <PinButton kind="project" refId={project.id} compact />}
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>
@@ -913,7 +908,7 @@ function Pop({ open, at, width = MENU_W, onClose, children }: { open: boolean; a
       aria-hidden={!open}
       inert={!open}
       style={spot ? { left, top, width } : { width }}
-      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
+      className={`z-30 overflow-hidden rounded-xl border border-pop bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
         open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}
       onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}

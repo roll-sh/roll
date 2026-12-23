@@ -2270,6 +2270,9 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     // A member reads the summary; statements and the cap are the owners' and admins'.
     let (s, v) = does(bob, get.clone(), "/v1/orgs/acme/billing", None).await;
     assert_eq!((s, v["plan"].as_str(), v["account"].as_str(), &v["internal"]), (200, Some("free"), org["id"].as_str(), &serde_json::Value::Null), "a person's org is a customer's: {v}");
+    let (s, v) = does(bob, get.clone(), "/v1/orgs/acme/billing/days", None).await;
+    assert_eq!((s, v["usd"].as_array().map(Vec::len)), (200, Some(30)), "a member reads the days' totals: {v}");
+    assert_eq!(does(cy, get.clone(), "/v1/orgs/acme/billing/days", None).await.0, 404);
     assert_eq!(does(bob, get.clone(), "/v1/orgs/acme/billing/statements/current", None).await.0, 403);
     assert_eq!(does(bob, put.clone(), "/v1/orgs/acme/billing/cap", Some(serde_json::json!({ "cap_usd": "10" }))).await.0, 403);
     assert_eq!(does(bob, post.clone(), "/v1/orgs/acme/billing/portal", None).await.0, 403);

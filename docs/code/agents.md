@@ -2361,17 +2361,17 @@ The surface has three views:
     Nothing is ever one tall column. A project's (or a section's) threads fill a grid of cells,
     row by row, every grid sharing its column widths and each row as tall as its tallest cell, so
     cards line up across projects. Thread cards have a fixed height. One count of cards to a row
-    holds for every grid. Growing right, projects stack down the screen, each beside its grid, and
-    a machine sits either beside its projects or over them (in from it, a trunk down the indent),
+    holds for every grid. Growing right, projects run side by side as far as the screen's
+    width at Fit's zoom takes them (`Wraps.flow`), then start another row, each beside its grid; the
+    ones with no threads come after the rest and share rows of their own. A machine sits either beside its projects or over them (in from it, a trunk down the indent),
     so it doesn't take a column that's empty under it. Growing down, projects sit side by side,
     every grid in a row starting at one line, or wrap into rows of 2–6 under the machine (a trunk
     down the indent to a bus over each row). A machine with one project (or the one drilled into)
     sits beside it as a band, the project's grid or sections under the band with the whole width;
     listed down the screen, a machine with more projects sits beside its first one too, the others
     listed under it (its grid a step further in, the machine's trunk left of it).
-    A phone lists projects down. Machines wrap into columns (rows); machines with nothing open
-    share one stack, placed where the canvas grows least (often under a short machine beside a
-    tall one). The canvas lays out every arrangement for its real room (above the
+    A phone lists projects down. Machines wrap into columns (rows); each machine with nothing open
+    goes where the canvas grows least (often under a machine beside its projects). The canvas lays out every arrangement for its real room (above the
     prompt bar, which it follows as it mounts and grows, beside any panel) and judges each at the
     zoom Fit will use: constraints first, counted (cut off at the right; a grid of two or more one
     column wide where the screen has room for two from where it starts; an empty rectangle a sixth
@@ -2406,10 +2406,10 @@ The surface has three views:
     section header's dot. The card keeps its frame, colours and size; nothing moves. Readability
     comes from the layout, folding, drilling in and Fit.
   - **Fit** (`fitPlan`, `fitTo`) frames everything, filling most of the room above the prompt bar
-    (6 % of it clear each side, at least 40 px), if that's 65 % or more (100 % on a phone): a few
+    (6 % of it clear each side, at least 40 px), if that's 55 % or more (100 % on a phone): a few
     points under where cards read best (75 %) beats a cut-off canvas. Else, from the top, it zooms out as far as 55 % (titles still read) to keep
     everything running, waiting on you or failed (a conflicting change, a failed fork or subagent
-    on the card too; and the open card) in view, and as far as 50 % so no
+    on the card too; and the open card) in view, and so no
     column is cut at the right (centred, 24 px in from each side); the minimap and panning reach
     the rest. The canvas ends above the prompt bar: under it, the zoom bar and a phone's waiting
     request it fades into its own colour over 24 px (`data-chrome-band`), so nothing reads in the
@@ -2603,8 +2603,8 @@ The surface has three views:
   row (the footer says so). One word alone is never a goal on Enter. A conflicting change's
   conversation has "Ask to rebase #N" (the header's message to its agent), and the open
   conversation has its publish ("Publish as a change", "Publish again (#N)"). The same goal can be typed in the prompt bar at the bottom of the canvas ("What should
-  the agents get done?", Orchestrate or One agent). Home (`/dashboard`) has the same
-  question at its top (`workspace/home-prompt.tsx`): sending it there puts the goal in the prompt
+  the agents get done?", Orchestrate or One agent). A goal
+  asked in the palette (⌘K, `palette-ask.tsx`) goes in the prompt
   bar as its draft and opens the agents (`composeGoal` in `lib/agents-compose.ts`; the bar takes
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
   draft changing when it's in another window). Nothing starts until it's sent from the bar, where

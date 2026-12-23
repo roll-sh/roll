@@ -22,7 +22,6 @@ import {
   COMPACT_SPACING,
   linkCurve,
   nearCurve,
-  placeAccess,
   dropIndex,
   fitPlan,
   fitTo,
@@ -41,6 +40,7 @@ import {
   SPACING,
   toWorld,
   withOrder,
+  workFirst,
   type Arrow,
   type CanvasShape,
   type Direction,
@@ -144,7 +144,7 @@ export const AgentsCanvas = memo(forwardRef<
     /** More of the canvas's own controls, first in its toolbar (+ Add). */
     tools?: ReactNode;
   }
->(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host, links = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
+>(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
   // A card shown inside another stands for that one.
   const selected = selectedKey && (host?.get(selectedKey) ?? selectedKey);
   const reduced = useReducedMotion();
@@ -237,7 +237,6 @@ export const AgentsCanvas = memo(forwardRef<
     [sizes, defaultSize, graph],
   );
 
-  const arranged = useMemo(() => arrange(graph, preview ? withOrder(order, preview.parent, preview.list) : order), [graph, order, preview]);
   // What each node's children are to the layout: a machine's projects and a drilled project's
   // status sections are lanes, a project's or a section's threads the items of a grid.
   const level = useCallback(
@@ -249,10 +248,13 @@ export const AgentsCanvas = memo(forwardRef<
     },
     [graph],
   );
+  const arranged = useMemo(() => workFirst(arrange(graph, preview ? withOrder(order, preview.parent, preview.list) : order), level), [graph, order, preview, level]);
   // A drilled project's status groups are sections: a header row over their cards.
   const isSection = useCallback((k: string) => graph.nodes.get(k)?.kind === "group", [graph]);
   // The screen the layout is planned for (`planWraps`) and fitted to (`roomFor`), coarse.
   const [screen, setScreen] = useState<Size>({ w: 1440, h: 760 });
+  // A phone's access cards sit under everything, with no lines up to them: a machine's card names what it goes through.
+  const links = screen.w < 640 ? NO_LINKS : allLinks;
   // Fit pressed again when the first didn't show everything: laid out and framed for all of it.
   const [overview, setOverview] = useState(false);
   const mattersRef = useRef(matters);
@@ -281,28 +283,26 @@ export const AgentsCanvas = memo(forwardRef<
     };
     const spacing = density === "compact" ? COMPACT_SPACING : SPACING;
     // A phone is one list of cards as wide as each other: no indents (the trunk runs beside them).
-    // The access cards are a column of their own, left of the rest (`placeAccess`): the tree is
-    // laid out (and planned for the room it leaves) without them, its idle machines kept left.
+    // The access cards are a column of their own, left of the rest, or under it on a phone
+    // (`placeAccess`): not in the tree, but in what's planned for.
     const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
     const shared = sharedProjectEdges(graph);
-    const shape: CanvasShape = { shared, direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, left: access.length > 0 };
+    const shape: CanvasShape = { shared, direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, access: { cards: access, near: (card) => links.filter((l) => l.to === card).map((l) => l.from), under: screen.w < 640 } };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
     const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
-    const room = screen.w - (access.length ? ACCESS_ROOM : 0);
     let wraps = NO_WRAPS;
     if (wrap) {
-      const parts = [direction, density ?? "", room, screen.h, overview, access.length > 0, shared.length > 0, tree.roots.join(",")];
+      const parts = [direction, density ?? "", screen.w, screen.h, overview, access.map((k) => `${k} ${size(k).w}x${size(k).h}`).join(), shared.length > 0, tree.roots.join(",")];
       for (const [k, n] of tree.nodes) {
         const s = size(k);
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
       }
       const sig = parts.join("|");
-      wraps = planned.current?.sig === sig ? planned.current.wraps : planWraps(tree, size, shape, { ...roomFor(room, screen.h), overview }, important);
+      wraps = planned.current?.sig === sig ? planned.current.wraps : planWraps(tree, size, shape, { ...roomFor(screen.w, screen.h), overview }, important);
       planned.current = { sig, wraps };
     }
     const laid = layoutCanvas(tree, size, shape, wraps);
-    placeAccess(laid.positions, size, access, (card) => links.filter((l) => l.to === card).map((l) => l.from));
     return { ...laid, size, wraps, shape };
   }, [graph, sizeOf, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, links]);
   const { positions } = shown;
@@ -673,12 +673,14 @@ export const AgentsCanvas = memo(forwardRef<
         edges: [...shown.routes.keys()],
         // What the planner was given, to replay it without a browser.
         input: {
-          tree: { roots: arranged.roots, nodes: Object.fromEntries([...arranged.nodes].map(([k, n]) => [k, n.children])) },
+          tree: { roots: arranged.roots.filter((k) => graph.nodes.get(k)?.kind !== "access"), nodes: Object.fromEntries([...arranged.nodes].map(([k, n]) => [k, n.children])) },
           sizes: Object.fromEntries(nodes.map((n) => [n.key, { w: n.w, h: n.h }])),
           direction: shown.shape.direction,
           levels,
           sections,
           spacing: shown.shape.spacing,
+          access: { cards: shown.shape.access?.cards ?? [], near: Object.fromEntries((shown.shape.access?.cards ?? []).map((k) => [k, shown.shape.access!.near(k)])), under: shown.shape.access?.under },
+          shared: shown.shape.shared,
           screen,
           important: nodes.filter((n) => n.important).map((n) => n.key),
         },
@@ -1183,7 +1185,7 @@ export const AgentsCanvas = memo(forwardRef<
       {wireGhost && <WireGhost {...wireGhost} />}
       <Minimap ref={minimap} positions={positions} sizeOf={shownSize} nodes={graph.nodes} engine={engine} framed={following} />
       {/* At the top while a phone's waiting request sits at the bottom (`data-waiting` above), so both can be reached. */}
-      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-line-2 p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
         {tools && (
           <>
             {tools}
@@ -1303,7 +1305,7 @@ function LaunchGhost({ source, from, to, over }: { source: string; from: Point; 
       </svg>
       <div
         role="status"
-        className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-subtle" : "text-fg"}`}
+        className={`pointer-events-none absolute z-20 rounded-md border border-pop px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-subtle" : "text-fg"}`}
         style={{ left: to.x + 14, top: to.y + 12 }}
       >
         {label}
@@ -1329,7 +1331,7 @@ function WireGhost({ from, to, over, name }: { from: Point; to: Point; over: str
         <path d={`M ${from.x} ${from.y} C ${from.x - d} ${from.y}, ${to.x + d} ${to.y}, ${to.x} ${to.y}`} fill="none" stroke="var(--accent)" strokeOpacity={over ? 0.9 : 0.6} strokeWidth={1.5} strokeDasharray={over ? undefined : "4 4"} strokeLinecap="round" />
         <circle cx={to.x} cy={to.y} r={4} fill="var(--accent)" fillOpacity={over ? 0.9 : 0.5} />
       </svg>
-      <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-line-2 px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
+      <div role="status" className={`pointer-events-none absolute z-20 rounded-md border border-pop px-2 py-1 text-[11.5px] whitespace-nowrap shadow-pop glass ${over ? "text-fg" : "text-subtle"}`} style={{ left: to.x - 14, top: to.y + 12, transform: "translateX(-100%)" }}>
         {over ? `Connect to ${name ?? "this"}` : "Drop on a model access card"}
       </div>
     </>
@@ -1345,7 +1347,7 @@ function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at:
     <div
       data-link-tools
       data-nodrag
-      className="fade-in absolute top-0 left-0 z-30 flex origin-top-left items-center gap-1 rounded-lg border border-line-2 p-0.5 text-[12px] whitespace-nowrap text-fg shadow-pop inset-shadow-highlight glass"
+      className="fade-in absolute top-0 left-0 z-30 flex origin-top-left items-center gap-1 rounded-lg border border-pop p-0.5 text-[12px] whitespace-nowrap text-fg shadow-pop inset-shadow-highlight glass"
       style={{ transform: `translate(${at.x}px, ${at.y}px) scale(${1 / k}) translate(-50%, calc(-100% - 10px))` }}
     >
       {asking ? (
@@ -1371,8 +1373,6 @@ function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at:
 }
 
 const NO_LINKS: readonly CanvasLink[] = [];
-/** The room the access column takes from the screen a layout is planned for (px, at about the zoom Fit lands on). */
-const ACCESS_ROOM = Math.round((272 + ACCESS_GAP) * 0.75);
 /** Two labels in the gap are at least this far apart (world px). */
 const LABEL_ROW = 22;
 /** How near a line the pointer has to be to pick it (screen px). */

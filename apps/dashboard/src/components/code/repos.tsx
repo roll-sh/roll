@@ -8,7 +8,6 @@ import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { repoInScope, useOrgs } from "@/lib/org-scope";
-import { shownOrgs, useShortcuts } from "@/lib/shortcuts";
 import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy } from "../ui";
 import { useDismiss, walkArrows } from "../menu-keys";
@@ -60,16 +59,14 @@ export function CodeRepos() {
   const ws = useWorkspace();
   const { info, repos: listed, offline, refresh } = useRepoList();
   const orgs = useOrgs();
-  const kept = useShortcuts();
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   // An admin sees every owner's repositories; the owner they picked (the crumb's) shows first,
   // and "All owners" shows the rest.
   const shown = useShownOwner();
-  // The switcher's context (lib/org-scope.ts): an org's repositories, or (personal) those under
-  // none of the person's orgs, and of the orgs they show in their own view. An admin's personal context keeps every owner's.
-  const ctx = orgs.scope !== "personal" || !shown?.admin;
-  const every = listed && ctx ? listed.filter((r) => repoInScope(r, orgs.scope, orgs.orgs, shownOrgs(kept.list))) : listed;
+  // The switcher's context (lib/org-scope.ts): an org's repositories, or (personal) every
+  // one the person reaches.
+  const every = listed ? listed.filter((r) => repoInScope(r, orgs.scope, orgs.orgs)) : listed;
   const [allOwners, setAllOwners] = useState(false);
   const scope = shown?.admin && shown.owner ? shown.owner : null;
   const outside = every && scope ? every.filter((r) => r.owner !== scope).length : 0;
@@ -333,7 +330,7 @@ function ProjectMenu({
         {!bare && <ChevronDown className="size-3.5 opacity-60" />}
       </button>
       {open && (
-        <span role="menu" className={`rise absolute z-30 block w-56 ${bare ? "top-[62%] left-1/2 -translate-x-1/2" : "top-full right-0 mt-1.5"} rounded-xl border border-line-2 bg-popover p-1 text-left font-normal text-fg shadow-pop inset-shadow-highlight`}>
+        <span role="menu" className={`rise absolute z-30 block w-56 ${bare ? "top-[62%] left-1/2 -translate-x-1/2" : "top-full right-0 mt-1.5"} rounded-xl border border-pop bg-popover p-1 text-left font-normal text-fg shadow-pop inset-shadow-highlight`}>
           <span className="block px-2 pt-1 pb-1 text-[10.5px] font-medium text-subtle">Which project?</span>
           {projects.map((p) =>
             href ? (

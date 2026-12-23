@@ -207,7 +207,7 @@ function UndoNotice({ toast }: { toast: NonNullable<typeof toastNow> }) {
       animate={{ opacity: 1, y: 0, transition: t }}
       exit={{ opacity: 0, y: at.top ? -6 : 6, transition: reduced ? { duration: 0 } : POP_OUT }}
       style={{ ...(at.left === null ? {} : { left: at.left }), ...(at.bottom === null ? {} : { bottom: at.bottom }) }}
-      className={`fixed left-1/2 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-lg border border-outline px-3 py-2 text-[12.5px] shadow-pop inset-shadow-highlight glass ${
+      className={`fixed left-1/2 z-[70] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-lg border border-pop px-3 py-2 text-[12.5px] shadow-pop inset-shadow-highlight glass ${
         at.top ? "top-[calc(env(safe-area-inset-top)+3.75rem)]" : "bottom-[calc(max(1rem,env(safe-area-inset-bottom))+4.75rem)]"
       }`}
     >

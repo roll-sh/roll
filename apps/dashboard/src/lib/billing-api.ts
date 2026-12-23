@@ -137,6 +137,14 @@ export interface BillingSummary {
   internal_mark: boolean | null;
 }
 
+/** What was used a day at list price, before the plan's included usage: 30 days (UTC), today the last. */
+export interface BillingDays {
+  account: string;
+  /** The first day's unix day. */
+  start: number;
+  usd: Usd[];
+}
+
 export interface StatementLine {
   /** `machines`, … */
   product: string;
@@ -209,6 +217,7 @@ export const billingApi = {
   plans: () => call<PlansAndPrices>("GET", "/v1/billing/plans"),
   /** Any member of the org (a person: their own). */
   summary: (o: BillingOwner) => call<BillingSummary>("GET", base(o)),
+  days: (o: BillingOwner) => call<BillingDays>("GET", `${base(o)}/days`),
   /** An org's owners and admins. */
   statement: (o: BillingOwner, period: Period = "current") => call<Statement>("GET", `${base(o)}/statements/${encodeURIComponent(period)}`),
   /** An amount, or `null` for the plan's default (twice its price). 409 on free: it has none. */

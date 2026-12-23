@@ -126,13 +126,34 @@ export function projectInScope(p: Pick<WorkspaceProject, "owner">, scope: Scope)
   return scope === "personal" ? !owner.startsWith("org_") : owner === scope;
 }
 
+/** Whose a project is, for a row that isn't the context's own: a picture's `name` (none: someone else's) and what to call them. */
+export interface Whose {
+  kind: "org" | "me" | "person";
+  name: string | null;
+  label: string;
+}
+
 /**
- * Whether a repository is in the context: under the org's name, or (personal) under none of the
- * person's orgs but those they show in their own view (`shown`, `lib/shortcuts.ts`).
+ * Who a project belongs to, when that isn't who the sidebar stands in: another org (one the person
+ * isn't in too, for a project they were invited to), themselves while they're in an org, or
+ * another person. `null` for the context's own, which needs no saying.
  */
-export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[], shown: ReadonlySet<string> = new Set()): boolean {
-  if (scope === "personal") return !orgs.some((o) => o.name === r.owner && !shown.has(o.id));
-  return orgs.find((o) => o.id === scope)?.name === r.owner;
+export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: Pick<OrgsState, "orgs" | "scope">, me: { id: string; handle: string } | null): Whose | null {
+  const owner = p.owner ?? "";
+  if (owner.startsWith("org_")) {
+    if (owner === s.scope) return null;
+    const org = s.orgs.find((o) => o.id === owner) ?? p.org;
+    return org ? { kind: "org", name: org.name, label: org.display_name || org.name } : { kind: "person", name: null, label: "Shared with you" };
+  }
+  // The operator's are everyone's who sees them.
+  if (!owner || !me) return null;
+  if (owner !== me.id) return { kind: "person", name: null, label: "Shared with you" };
+  return s.scope === "personal" ? null : { kind: "me", name: me.handle, label: me.handle };
+}
+
+/** Whether a repository is in the context: under the org's name, or anyone's in the person's own. */
+export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[]): boolean {
+  return scope === "personal" || orgs.find((o) => o.id === scope)?.name === r.owner;
 }
 
 /**
@@ -171,18 +192,16 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
 }
 
 /**
- * A page about one owner selects its context (Vercel's team in the URL): an org's project or
- * billing is that org's, so the sidebar, its spend card and Home follow; `owner` is `usr_…` (or
+ * A page about one owner selects its context (Vercel's team in the URL): an org's billing is that
+ * org's, so the sidebar and Home follow. A project's page doesn't: the sidebar lists it wherever
+ * it's from, saying whose it is (`whoseProject`), and stays as it was. `owner` is `usr_…` (or
  * `"me"`) for the person's own (`"personal"`), `org_…` for an org they're in; `null` says nothing yet. Anything else
- * (an org they aren't in, still loading) leaves the context as it is. An org's project the person
- * shows in their own view (`ownView`; null while that's still being read) opens there without
- * leaving it.
+ * (an org they aren't in, still loading) leaves the context as it is.
  */
-export function useFollowScope(owner: string | null | undefined, ownView: boolean | null = false) {
+export function useFollowScope(owner: string | null | undefined) {
   const orgs = useOrgs();
   const want: Scope | null = owner == null ? null : owner.startsWith("org_") ? (orgs.orgs.some((o) => o.id === owner) ? (owner as Scope) : null) : "personal";
   useEffect(() => {
-    if (!want || want === state.scope || (state.scope === "personal" && ownView !== false)) return;
-    setScope(want);
-  }, [want, ownView]);
+    if (want && want !== state.scope) setScope(want);
+  }, [want]);
 }

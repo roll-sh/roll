@@ -332,6 +332,12 @@ export interface BotUsage {
   tokens: { input: number; output: number; cache_read: number };
   by_credential: { mode: CredentialMode; turns: number; minutes: number; usd: number }[];
 }
+/** What each of an owner's bots did a day (UTC), 30 of them, today the last; only bots that did something. */
+export interface BotsDays {
+  /** Unix day of the first. */
+  start: number;
+  bots: { handle: string; turns: number[]; minutes: number[]; tokens: number[] }[];
+}
 export interface AuditEntry {
   id: number;
   /** The bot the row is about, `@handle`; null for the owner's own settings. */
@@ -1329,6 +1335,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     access: (owner: string, handle: string) => get<BotAccessSettings>(`${botBase(owner, handle)}/access?view=settings`),
     setAccess: (owner: string, handle: string, access: BotAccessInput) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
+    days: (owner: string) => get<BotsDays>(`/v1/code/agents/${e(owner)}/bots/usage`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     /** Its work: sessions on changes and issues, newest first (a chat is never here). */
     /** Its work, newest first, 50 a page: `before` is the last row's `updated_at`. */

@@ -1,4 +1,4 @@
-import { Cable, Check, ChevronsUpDown, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Owner } from "@/lib/code-api";
@@ -12,6 +12,8 @@ import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
+import { formatUsd } from "@/lib/billing-api";
+import { useContextBilling } from "@/lib/billing-summary";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
@@ -44,6 +46,7 @@ export function AccountMenu() {
   const navigate = useNavigate();
   const user = session.status === "signed_in" ? session.user : null;
   const operator = useOperatorToken();
+  const billing = useContextBilling();
   const [open, setOpen] = useState(false);
   const [owners, setOwners] = useState<readonly Owner[] | null>(null);
   const [q, setQ] = useState("");
@@ -86,15 +89,15 @@ export function AccountMenu() {
         className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
       >
         <Avatar name={user?.name || owner} />
-        <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[12.5px] font-medium">{user?.name || owner}</span>
-          <span className="block truncate text-[10.5px] text-subtle">{user ? user.email : admin ? "Admin token" : "Signed in"}</span>
+        <span title={user?.email} className="min-w-0 flex-1 truncate text-[13px] font-medium">
+          {user?.name || owner}
+          {!user && admin && <span className="font-normal text-subtle"> · admin token</span>}
         </span>
         <ChevronsUpDown className="size-3.5 text-subtle" />
       </button>
 
       <div
-        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-xl border border-pop bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
         inert={!open}
@@ -143,6 +146,10 @@ export function AccountMenu() {
             <UserRound className="size-3.5" /> Sign in as yourself
           </Link>
         )}
+        <Link href={billing.status === "ready" ? billing.href : "/dashboard#usage"} onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <ChartNoAxesColumn className="size-3.5" /> Usage
+          {billing.status === "ready" && <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">{formatUsd(billing.summary.usage_usd)}</span>}
+        </Link>
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> MCP &amp; access
         </Link>

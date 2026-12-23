@@ -37,8 +37,8 @@ it("keeps a project's branches out of the strays", () => {
   expect(mine.branches).toBe(2);
 });
 
-it("lists the repositories of an org shown in the person's own view", () => {
-  const orgs = [{ id: "org_1", name: "acme" }, { id: "org_2", name: "globex" }];
-  const mine = (owner: string) => repoInScope({ owner }, "personal", orgs, new Set(["org_1"]));
-  expect([mine("ana"), mine("acme"), mine("globex")]).toEqual([true, true, false]);
+it("lists every repository in the person's own view, and an org's alone in the org's", () => {
+  const orgs = [{ id: "org_1", name: "acme" }];
+  const list = (scope: "personal" | "org_1") => ["ana", "acme"].filter((owner) => repoInScope({ owner }, scope, orgs));
+  expect([list("personal"), list("org_1")]).toEqual([["ana", "acme"], ["acme"]]);
 });

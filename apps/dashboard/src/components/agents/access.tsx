@@ -362,7 +362,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         }
       : undefined;
   return (
-    <Card width={272} label={`${c.label} ${c.name}`} onClick={popup} className={c.readOnly ? "" : "[[data-connecting]_&]:border-accent/45 [[data-connecting]_&]:shadow-card-hover"}>
+    <Card width={240} label={`${c.label} ${c.name}`} onClick={popup} className={c.readOnly ? "" : "[[data-connecting]_&]:border-accent/45 [[data-connecting]_&]:shadow-card-hover"}>
       <span aria-hidden data-port className={cn("absolute top-[24.5px] -right-[3.5px] size-[7px] rounded-full border transition-colors duration-150 [[data-greek]_&]:hidden", users.length ? "border-subtle bg-subtle" : "border-line-3 bg-panel")} />
       <div className="space-y-2 px-3 pt-2.5 pb-3">
         <div className="flex items-center gap-2.5">

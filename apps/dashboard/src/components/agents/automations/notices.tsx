@@ -152,7 +152,7 @@ const Toast = forwardRef<HTMLLIElement, { notice: Notice; onDismiss: () => void 
       transition={reduced ? { duration: 0 } : DRAWER}
       onPointerEnter={() => (hover.current = true)}
       onPointerLeave={() => (hover.current = false)}
-      className="pointer-events-auto rounded-[10px] border border-outline glass shadow-pop inset-shadow-highlight"
+      className="pointer-events-auto rounded-[10px] border border-pop glass shadow-pop inset-shadow-highlight"
     >
       <div className="flex items-start gap-2.5 py-2.5 pr-2 pl-3">
         <Icon className={cn("mt-px size-4 shrink-0", tones[n.level])} strokeWidth={1.75} aria-hidden />

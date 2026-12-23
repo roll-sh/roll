@@ -1,5 +1,5 @@
 import { KeyRound } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
@@ -7,29 +7,36 @@ import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, u
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
-import type { WorkspaceProject } from "@/lib/workspace-api";
-import type { ResourceView } from "@/lib/workspace-resources";
-import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
-import { inContext, scopedOrg, useOrgs } from "@/lib/org-scope";
+import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
 import { useContextBilling } from "@/lib/billing-summary";
 import { AppShell } from "../app-shell";
-import { Loaded, LoadFailed, SkeletonCards } from "../loading";
-import { AgentRow, threadsOf, useAgentsState } from "./agents";
+import { onDemand } from "../on-demand";
+import { LoadFailed } from "../loading";
+import { threadsOf, useAgentsState } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
-import { HomePrompt } from "./home-prompt";
+import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton } from "./home-panels";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { inOwnView, useShortcuts } from "@/lib/shortcuts";
+import { useBotDays, useNumbers, useSpend } from "@/lib/home-numbers";
+import { useRoster } from "@/lib/bots-roster";
+import { useProjectList } from "@/lib/project-list";
+import { useViewer } from "@/lib/viewer";
 import { takeReturn } from "@/lib/return-to";
 
+// They show only once their data is here, so their code isn't in the page's first load.
+const NumbersPanel = onDemand(() => import("./home-numbers").then((m) => m.NumbersPanel));
+const ModelsPanel = onDemand(() => import("./home-numbers").then((m) => m.ModelsPanel));
+const ProjectsPanel = onDemand(() => import("./home-numbers").then((m) => m.ProjectsPanel));
+const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
+
 /**
- * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
- * the month); on the left what you act on (a goal for the agents, the
- * projects with their canvases small, what's left to set up, the agents at work); on the right
- * what you read (the month's spend and where it goes, every resource by product, what's in no
- * project yet). Everything is from the workspace store and the agents' mirror: figures that
- * didn't load are a dash, never "$0.00".
+ * `/dashboard`: what wants the viewer, then how things are going: what was spent and what the agents
+ * did a day at a time, beside the month's plan and the models, then each bot's days, what each project runs and
+ * costs, and the resources by product. In the person's own view it's everything they reach, in an
+ * org's the org's. It's to read: bots, projects and agents are opened in the sidebar. A panel with
+ * nothing in it isn't there. The page lays itself out by its own width, which a bot's panel beside
+ * it narrows.
  */
 export function Home() {
   // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
@@ -40,24 +47,31 @@ export function Home() {
   }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
-  // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
-  const { projects, inventory, loose, branches, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
-  const inOrg = scopedOrg(orgs);
-  // The orgs' projects the person shows in their own view: what they want is said here too.
-  const kept = useShortcuts([ws.projects, orgs.orgs]);
-  const shown = orgs.scope === "personal" ? ws.projects.filter((p) => p.owner?.startsWith("org_") && inOwnView(p, kept.list)) : [];
-  const showsHere = (project: string) => shows(project) || shown.some((p) => p.id === project);
-  const billing = useContextBilling();
-  const { data: agents, problem } = useAgentsState();
   const personal = orgs.scope === "personal";
-  const ready = ws.status !== "loading";
+  // The switcher's context (lib/org-scope.ts): an org's Home reads the org's alone. What a person
+  // pays for is still their own projects', not their orgs'.
+  const context = inContext(ws.projects, ws.inventory, orgs.scope);
+  const listed = useProjectList().projects.filter((r) => personal || projectInScope(r.project, orgs.scope));
+  const projects = listed.map((r) => r.project);
+  const inventory = personal ? ws.inventory : context.inventory;
+  const billing = useContextBilling();
+  const { data: agents } = useAgentsState();
+  const viewer = useViewer();
+  const me = viewer.status === "signed_in" ? viewer.handle : null;
+  const org = personal ? null : (orgs.orgs.find((o) => o.id === orgs.scope)?.name ?? null);
+  // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
+  const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
+  const numbers = useNumbers(owners, me);
+  const spend = useSpend(owners, me, billing.status === "loading" ? undefined : billing.status !== "none" || billing.why !== "off");
+  const roster = useRoster().bots;
+  const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();
-  const waitingOn = known ? [...projects, ...shown].flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
+  const waitingOn = known ? projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
   // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
-  const wants = known ? [...attention([...projects, ...shown], shown.length ? ws.inventory : inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
+  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
@@ -65,106 +79,92 @@ export function Home() {
   const emptiest = projects.find((p) => !p.resources.length) ?? projects[0];
 
   return (
-    <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={personal} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
+    <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
       <h1 className="sr-only">Home</h1>
-      {(wants.length > 0 || waiting > 0) && (
-        <ul className="arrive mb-3 flex flex-wrap gap-1.5">
-          {waiting > 0 && (
-            <li>
-              <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
-                <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
-                {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
-              </button>
-            </li>
-          )}
-          {wants.map((w) => (
-            <li key={w.key}>
-              <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
-                <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
-                {w.text}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <div className="grid items-start gap-3 lg:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
-          <HomePrompt agents={agents} problem={problem} ideas={ideas(inventory)} />
-
-          <section>
-            <div className="flex h-9 items-center gap-2 px-0.5">
-              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">{inOrg ? `${inOrg.display_name || inOrg.name}'s projects` : "Projects"}</h2>
-              {known && <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>}
-            </div>
-            {ws.status === "error" ? (
-              <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
-            ) : (
-              <Loaded ready={ready} skeleton={<SkeletonCards count={2} className="lg:grid-cols-2" />}>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {projects.map((p) => (
-                    <ProjectCard key={p.id} project={p} ws={ws} />
-                  ))}
-                  {/* The row's free place (the header's button makes one too): never a card alone on a row. */}
-                  {projects.length % 2 === (projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
-                </div>
-              </Loaded>
+      <div className="@container flex flex-col gap-2.5">
+        {(wants.length > 0 || waiting > 0) && (
+          <ul className="arrive mb-1 flex flex-wrap gap-1.5">
+            {waiting > 0 && (
+              <li>
+                <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
+                  <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
+                  {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
+                </button>
+              </li>
             )}
-          </section>
+            {wants.map((w) => (
+              <li key={w.key}>
+                <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
+                  <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
+                  {w.text}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
 
-          {shown.length > 0 && <FromOrgs projects={shown} />}
-
-          {threads.length > 0 && (
-            <Panel title="Agents" aside={threads.length}>
-              <div className="grid gap-px border-t border-line p-1.5 sm:grid-cols-2">
-                {threads.slice(0, 6).map((t) => (
-                  <AgentRow key={t.id} thread={t} />
-                ))}
-              </div>
-            </Panel>
-          )}
-
-          {known && steps.some((s) => !s.done) && (
-            <NextSteps
-              steps={steps}
-              act={{
-                project: { label: "New project", run: openNewProject },
-                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
-                agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
-              }}
-            />
-          )}
+        <div className="flex flex-col gap-2.5 @4xl:flex-row">
+          <div className="min-w-0 flex-1 empty:hidden">
+            {/* An open daemon has nobody whose numbers these would be. */}
+            {(me || org || viewer.status === "checking") && (
+              <Suspense fallback={<NumbersSkeleton />}>
+                <NumbersPanel numbers={numbers} spend={spend} />
+              </Suspense>
+            )}
+          </div>
+          {/* As tall as the chart: the last panel takes what's left. */}
+          <div className="flex shrink-0 flex-col gap-2.5 empty:hidden @4xl:w-[320px] @4xl:*:last:flex-1">
+            <MonthPanel ws={ws} projects={context.projects} billing={billing} known={known} />
+            {numbers && (
+              <Suspense>
+                <ModelsPanel models={numbers.models} />
+              </Suspense>
+            )}
+          </div>
         </div>
 
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
-          <MonthPanel ws={ws} projects={projects} billing={billing} known={known} ready={ready} />
-          {known && <FleetPanel ws={ws} inventory={inventory} branches={branches} />}
-          {known && loose.length > 0 && <LoosePanel loose={loose} />}
+        {known && steps.some((s) => !s.done) && (
+          <NextSteps
+            steps={steps}
+            act={{
+              project: { label: "New project", run: openNewProject },
+              resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
+              repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
+              agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+            }}
+          />
+        )}
+
+        {ws.status === "error" && <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />}
+        {/* Two columns, each as long as what's in it; one alone takes the whole width. */}
+        <div className="flex flex-col gap-2.5 @3xl:flex-row @3xl:items-start">
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
+            {bots.length > 0 && (
+              <Suspense>
+                <BotsPanel bots={bots} />
+              </Suspense>
+            )}
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
+            {known && (
+              <Suspense>
+                <ProjectsPanel listed={listed} needs={needs} ws={ws} />
+              </Suspense>
+            )}
+            {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
+            {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
+          </div>
         </div>
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix shows={showsHere} />
-      <RecentlyDeleted shows={shows} />
+      <SecretsToFix shows={(project) => personal || context.shows(project)} />
+      <RecentlyDeleted shows={context.shows} />
     </AppShell>
   );
 }
 
 const PILL = "flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-colors duration-150 hover:bg-fg/[0.04]";
-
-/** Goals that fit what the workspace holds: about what's failing first, then its repositories, then anything. */
-function ideas(inventory: Map<string, ResourceView>): string[] {
-  const views = [...inventory.values()];
-  const failed = views.find((v) => v.state === "failed");
-  const repo = views.find((v) => v.kind === "repo");
-  // Without a repository there are no pull requests, checks or changes to ask about (a new
-  // install offered them): what an agent can do there is make things.
-  const work = repo
-    ? [`Review the open pull requests in ${repo.name}`, "Fix the failing checks", "Write tests for what changed today"]
-    : ["Set up a project for my app: a service, a database and a cache", "Start a repository for a new app", "Explain what roll can run and what it costs"];
-  return [...(failed ? [`Find out why ${failed.name} is failing and fix it`] : []), ...work].slice(0, 3);
-}
 
 /** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the context's projects: nothing when none. */
 function SecretsToFix({ shows }: { shows: (project: string) => boolean }) {
@@ -269,28 +269,6 @@ function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
               {busy === deletedKey(p) ? "Restoring…" : "Restore"}
             </button>
           </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/**
- * In the person's own Home: the projects of their orgs they show there (docs/workspace.md,
- * "Shortcuts"), each with the org it lives in.
- */
-function FromOrgs({ projects }: { projects: WorkspaceProject[] }) {
-  const ws = useWorkspace();
-  const { orgs } = useOrgs();
-  return (
-    <section aria-label="From your organisations">
-      <div className="flex h-9 items-center gap-2 px-0.5">
-        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
-        <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {projects.map((p) => (
-          <ProjectCard key={p.id} project={p} ws={ws} lives={orgs.find((o) => o.id === p.owner)} />
         ))}
       </div>
     </section>

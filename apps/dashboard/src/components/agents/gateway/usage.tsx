@@ -262,7 +262,7 @@ export function StackedColumns({
       {hover !== null && (
         <div
           role="tooltip"
-          className="pointer-events-none absolute top-1 z-10 min-w-44 rounded-[10px] border border-outline bg-popover px-2.5 py-2 text-[12px] shadow-pop inset-shadow-highlight"
+          className="pointer-events-none absolute top-1 z-10 min-w-44 rounded-[10px] border border-pop bg-popover px-2.5 py-2 text-[12px] shadow-pop inset-shadow-highlight"
           style={{ left: Math.min(width - 190, Math.max(0, at(hover) + 12)) }}
         >
           <p className="mb-1 text-[11px] text-subtle">{long(stack.at[hover])}</p>

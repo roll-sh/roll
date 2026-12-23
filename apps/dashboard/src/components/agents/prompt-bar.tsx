@@ -103,7 +103,7 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
     setDraft((d) => (!d.text && !d.picked && d.project ? { ...d, project: null } : d));
   };
 
-  // A goal typed somewhere else (Home's prompt) while the bar is on screen: it's the draft now,
+  // A goal typed somewhere else (the palette) while the bar is on screen: it's the draft now,
   // open with the cursor in it, and nothing starts until it's sent from here.
   const takeGoal = useRef((_: string) => {});
   takeGoal.current = (text) => {
