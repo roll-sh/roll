@@ -3470,6 +3470,24 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
+## Cost of comparing record fields in sorted set operations (cand/a367-31b, 2026-12-23)
+
+| Query | First revision Δ instructions | Base M instructions | Revised M instructions | Change | Base M cycles | Revised M cycles | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Text 200k | +1.391% | 497.550 | 491.314 | -1.253% | 219.198 | 221.349 | +0.981% |
+| Float 200k | -0.153% | 509.085 | 507.856 | -0.241% | 180.069 | 180.870 | +0.445% |
+| Integer 1M | -0.044% | 1731.409 | 1728.267 | -0.182% | 658.263 | 645.498 | -1.939% |
+| Text 1M | +2.149% | 3241.982 | 3204.342 | -1.161% | 1244.383 | 1233.383 | -0.884% |
+| Text + id 1M | +1.569% | 5692.370 | 5656.888 | -0.623% | 2143.976 | 2149.314 | +0.249% |
+| UNION 1M | +0.708% | 1061.888 | 1052.145 | -0.917% | 336.906 | 349.727 | +3.806% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Plain dist against `81e883dd4c`. First revision `24f0e80c00`, revised `4f55d793df`. |
+| Work | Lane A, 2 GiB engine cache, 4 MB work_mem. Server cgroup user counters per query. Three runs after warmup per arm, both orders. |
+| Inputs | Scoreboard fact sorts and bulk1m sorts, all external merges. Text + id spilled 33,176 kB. UNION of two overlapping 500k integer series, hash aggregation off, 750k rows. Plans, results and settings matched. |
+| Limits | Foreign cores 0.20 and 0.21 initially, 0.95 and 1.19 revised. Cycles are diagnostic. An excluded reverse run at 1.66 cores also had higher UNION cycles. No timing claim. |
+
 ## Estimated heap slots after 4,096 transactions (cand/a367-27b, 2026-12-22)
 
 | VACUUM, million user instructions | Base for `3fd1eb02b0` | Per-writer lookup | Change | Base for `a765e553a0` | Shared lookup | Change | Shared lookup, extra instructions per deleted row |

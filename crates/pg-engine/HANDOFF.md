@@ -13947,6 +13947,17 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Scalar sort cost of record comparisons (cand/a367-31b, 2026-12-23)
+
+The record check on each comparison cost 2.15% more user instructions
+on a million text rows. Choose the comparison before sifting down the
+heap and keep each run's keys in the merge between calls. Hoisting alone
+still cost 0.311% on 200k text rows. A merged UNION passes its remaining
+arm straight to Unique once there is no other arm to compare with.
+As of a367-31, Merge Append advances the winner on the next request.
+With LIMIT, EXPLAIN ANALYZE can therefore count one fewer input row.
+BENCH has both orders against 81e883dd4c. No change to the spill format.
+
 ## Comparing anonymous records in set operations (cand/a367-31, 2026-12-23)
 
 UNION, INTERSECT and EXCEPT used values alone and could return rows
