@@ -42041,6 +42041,19 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Reuse the outer row at the final join match (agent 365, cand/a365-18, 2026-12-23)
+
+Reserve the final lookup's columns in a chain that feeds a row batch. Aggregates still borrow pairs.
+An unbatched inner hash join over a join can take the outer row at the last match after key checks
+when it has no join filter. The new double LEFT JOIN case checks ties and NULLs across batch tails.
+At SF 0.05 on merged PGO, q09 fell from 97.60 to 90.25 ms and all 22 from 534.95 to 525.70 ms.
+Measured alone, q09 took 83.70 ms vs PostgreSQL 18.6's 88.70 ms. Plain dist still trailed by 8.75 ms.
+All ordered rows match PG. Plans with and without costs and 506 counter tuples match base.
+The existing q10 plan shape difference, cost differences and 40 counter differences from PG remain.
+Alternating single executions cleared q15. Watch q16 (+1.96% wall) and q04 (+1.22% user cycles).
+Neither uses row reuse. Cycle samples in the changed functions did not increase. Cause unresolved.
+Deferred cache bypass and repeat point reads to keep scan and visibility decisions unchanged.
+
 ## Packed models at clean close (agent 365, cand/a365-17, 2026-12-23)
 
 Write v3 on clean close. Keep v2 reads. Check CRC before using even planner sizes and validate
