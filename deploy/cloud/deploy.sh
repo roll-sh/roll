@@ -1479,6 +1479,16 @@ cmd_current() {
   echo "$image"
 }
 
+# Prints the target groups whose live health check isn't the template's (GET :7070/healthz). Any
+# other check (a TCP one on a public port, say) can't see a node stopping: the load balancer keeps
+# sending it connections until it's gone, and each replaced node drops some.
+wrong_health_checks() {
+  local lb
+  lb=$(aws elbv2 describe-load-balancers --names "$STACK" --query 'LoadBalancers[0].LoadBalancerArn' --output text) || return 1
+  aws elbv2 describe-target-groups --load-balancer-arn "$lb" --output json |
+    jq -r '.TargetGroups[] | select([.HealthCheckProtocol, .HealthCheckPort, .HealthCheckPath] != ["HTTP", "7070", "/healthz"]) | "\(.Port): \(.HealthCheckProtocol) \(.HealthCheckPort)\(.HealthCheckPath // "")"'
+}
+
 cmd_status() {
   outputs
   local name names td tag
@@ -1503,6 +1513,13 @@ cmd_status() {
   for name in "$SERVICE" "$CANARY"; do
     service "$name" | jq -r '"\(.serviceName): \(.runningCount)/\(.desiredCount) running, zone rebalancing \(.availabilityZoneRebalancing // "DISABLED")",(.deployments[] | "  \(.status) \(.rolloutState) \(.taskDefinition | split("/")[-1]) \(.runningCount)/\(.desiredCount)")'
   done
+  local wrong
+  if ! wrong=$(wrong_health_checks); then
+    log "health checks: can't read them"
+  elif [ -n "$wrong" ]; then
+    log "WARNING: health checks changed by hand, stopping nodes will drop connections (README, \"How it fits together\"):"
+    sed 's/^/  /' <<<"$wrong" >&2
+  fi
   IFS=, read -r -a names <<<"$ALARMS"
   aws cloudwatch describe-alarms --alarm-names "${names[@]}" --query 'MetricAlarms[].[AlarmName, StateValue]' --output text
 }

@@ -22,6 +22,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::net::{TcpListener, TcpSocket};
 
+/// The API's listener. The load balancer's health checks (`/healthz`) come in on it with a PROXY
+/// protocol header in front, everyone else's requests without one.
+pub struct Api(pub TcpListener);
+
+impl axum::serve::Listener for Api {
+    type Io = roll_edge::proxy_protocol::SkipHeader<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (tcp, peer) = axum::serve::Listener::accept(&mut self.0).await;
+        // No Nagle: a WebSocket's small frames (a gateway's `open`, roll code's events) would
+        // otherwise wait for the peer's delayed ACK.
+        let _ = tcp.set_nodelay(true);
+        (roll_edge::proxy_protocol::SkipHeader::new(tcp), peer)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// Sockets [`reserve`] bound for port-0 listeners and no product took yet, `--cluster-listen`'s
 /// listener (listening from the start), the address of every listener [`bind`] opened, and the
 /// supervisor's sockets not taken yet.

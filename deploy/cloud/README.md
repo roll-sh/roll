@@ -302,7 +302,12 @@ nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../.
 - The task uses host networking. The node owns the instance's ports, so two nodes never share an
   instance. That includes the canary.
 - The NLB's targets are the instances. The instance group registers each one in all nine target
-  groups. The health check (`GET :7070/healthz`) decides which instances get traffic.
+  groups. The health check (`GET :7070/healthz`) decides which instances get traffic: it's how the
+  NLB learns that a node is stopping, before the node stops taking connections. The NLB puts its
+  PROXY protocol header in front of these checks too, so the internal port skips one. Never swap
+  the check for a TCP one: a stopping node still accepts, so the NLB sends to it until it's gone
+  (that was so from launch day to 23 December 2026, and every replaced node dropped requests).
+  `deploy.sh status` warns when a live check isn't the template's.
 - Secrets come from Secrets Manager, sealed with the stack's KMS key. Nodes reach S3 and DynamoDB
   through free gateway endpoints. There is no NAT gateway: instances have public addresses, and
   their security group only admits the NLB and the other nodes.

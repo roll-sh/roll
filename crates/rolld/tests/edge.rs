@@ -50,6 +50,18 @@ async fn healthz(http: &reqwest::Client, api: &str) -> u16 {
     http.get(format!("{api}/healthz")).send().await.map_or(0, |r| r.status().as_u16())
 }
 
+/// `GET /healthz` as the NLB asks: a PROXY protocol v2 header (`LOCAL`), then the request.
+async fn nlb_healthz(api: &str) -> u16 {
+    let mut tcp = tokio::net::TcpStream::connect(api.trim_start_matches("http://")).await.unwrap();
+    let mut ask = roll_edge::proxy_protocol::V2_SIGNATURE.to_vec();
+    ask.extend_from_slice(&[0x20, 0x00, 0, 0]);
+    ask.extend_from_slice(b"GET /healthz HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n");
+    tcp.write_all(&ask).await.unwrap();
+    let mut out = String::new();
+    let _ = tcp.read_to_string(&mut out).await;
+    out.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
     // Two rustls providers are linked (the stream client brings aws-lc-rs): pick one.
@@ -90,6 +102,7 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
         assert!(rolld.0.try_wait().unwrap().is_none(), "rolld exited:\n{}", run.tail());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(nlb_healthz(&api).await, 200, "the load balancer's own health check");
     let mut roots = RootCertStore::empty();
     for c in CertificateDer::pem_file_iter(certs.join("edge.crt")).unwrap() {
         roots.add(c.unwrap()).unwrap();
@@ -181,6 +194,7 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(healthz(&http, &api).await, 503);
+    assert_eq!(nlb_healthz(&api).await, 503);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(https(https_port, &roots, "api.roll.localhost", "/v1/redis").await.0, 200, "still serving while the NLB lets go");
     loop {

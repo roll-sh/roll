@@ -6,7 +6,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 /// The v2 signature.
 pub const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -100,6 +102,99 @@ async fn read_v1<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Header> {
     }
 }
 
+/// A stream that may start with a v2 header, read as if it had none: a listener that serves plain
+/// clients and the NLB's health checks alike. The NLB puts the header in front of its health
+/// checks too when the target group has PROXY protocol on, whichever port they go to.
+///
+/// What the header says is dropped: anyone who reaches the port could have written it, so the
+/// peer stays the connection's.
+pub struct SkipHeader<S> {
+    inner: S,
+    state: Skip,
+}
+
+enum Skip {
+    /// The first bytes, while they could still be a header's 16 fixed ones.
+    Head { buf: [u8; 16], len: usize },
+    /// The rest of a header.
+    Body { left: usize },
+    /// No header: the bytes read to find out, handed on from `at`.
+    Replay { buf: [u8; 16], at: usize, len: usize },
+    Through,
+}
+
+impl<S> SkipHeader<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner, state: Skip::Head { buf: [0; 16], len: 0 } }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SkipHeader<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                Skip::Head { buf, len } => {
+                    let mut into = ReadBuf::new(&mut buf[*len..]);
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut into))?;
+                    let got = into.filled().len();
+                    *len += got;
+                    let sig = (*len).min(V2_SIGNATURE.len());
+                    if got == 0 || buf[..sig] != V2_SIGNATURE[..sig] {
+                        this.state = Skip::Replay { buf: *buf, at: 0, len: *len };
+                    } else if *len == buf.len() {
+                        let left = u16::from_be_bytes([buf[14], buf[15]]) as usize;
+                        if buf[12] >> 4 != 2 || left > MAX_V2_BODY {
+                            return Poll::Ready(Err(invalid("bad PROXY v2 header")));
+                        }
+                        this.state = Skip::Body { left };
+                    }
+                }
+                Skip::Body { left: 0 } => this.state = Skip::Through,
+                Skip::Body { left } => {
+                    let mut dropped = [0u8; MAX_V2_BODY];
+                    let mut into = ReadBuf::new(&mut dropped[..*left]);
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut into))?;
+                    match into.filled().len() {
+                        0 => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                        n => *left -= n,
+                    }
+                }
+                Skip::Replay { buf, at, len } if *at < *len => {
+                    let n = (*len - *at).min(out.remaining());
+                    out.put_slice(&buf[*at..*at + n]);
+                    *at += n;
+                    return Poll::Ready(Ok(()));
+                }
+                Skip::Replay { .. } => this.state = Skip::Through,
+                Skip::Through => return Pin::new(&mut this.inner).poll_read(cx, out),
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SkipHeader<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// A v2 `PROXY` header for a TCP connection from `source` to `destination` (tests, and hops
 /// that pass a client's address on).
 pub fn encode_v2(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
@@ -131,6 +226,7 @@ pub fn encode_v2(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn v1_v2_local_and_bounds() {
@@ -166,5 +262,34 @@ mod tests {
         let long = format!("PROXY TCP4 {}\r\n", "1".repeat(200));
         assert!(read(&mut long.as_bytes()).await.is_err());
         assert!(read(&mut &b"GET / HTTP/1.1\r\n\r\n"[..]).await.is_err());
+    }
+    #[tokio::test]
+    async fn a_header_is_skipped_only_where_there_is_one() {
+        // However the bytes are cut up on the way.
+        async fn through(bytes: &[u8], cut: usize) -> io::Result<Vec<u8>> {
+            let (mut tx, rx) = tokio::io::duplex(cut);
+            let bytes = bytes.to_vec();
+            tokio::spawn(async move { tx.write_all(&bytes).await });
+            let mut out = Vec::new();
+            SkipHeader::new(rx).read_to_end(&mut out).await?;
+            Ok(out)
+        }
+        let get = b"GET /healthz HTTP/1.1\r\n\r\n";
+        let mut local = V2_SIGNATURE.to_vec();
+        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        let proxied = encode_v2("[2001:db8::1]:5555".parse().unwrap(), "[2001:db8::2]:7070".parse().unwrap());
+        for cut in [1, 7, 16, 4096] {
+            for header in [&b""[..], &local, &proxied] {
+                assert_eq!(through(&[header, get].concat(), cut).await.unwrap(), get);
+            }
+            // Nothing, less than a header, and what only starts like one.
+            for plain in [&b""[..], b"GET", b"\r\n\r\nGET / HTTP/1.1\r\n\r\n"] {
+                assert_eq!(through(plain, cut).await.unwrap(), plain);
+            }
+            let mut long = V2_SIGNATURE.to_vec();
+            long.extend_from_slice(&[0x21, 0x11, 0xff, 0xff]);
+            assert!(through(&long, cut).await.is_err());
+            assert!(through(&proxied[..30], cut).await.is_err(), "cut off inside the header");
+        }
     }
 }
