@@ -1491,16 +1491,17 @@ fn defer_recheck(
     if index_conflict(t, bix, vals, exclude, Some(&Entering { token: None, row: None, key: Some(dkey), fresh: None }), Dirty::Partial, false, ctx)?.is_none() {
         return Ok(true);
     }
-    let deferred = ctx.txn.borrow().is_deferred(con.oid, con.deferral);
+    let mut txn = ctx.txn.borrow_mut();
+    let deferred = txn.is_deferred(con.oid, con.deferral);
     let item = DeferredFk {
         constraint: con.oid,
         table: t.oid,
         parent_side: false,
         values: Vec::new(),
         recheck: Some(dkey.to_vec()),
-        stmt: !deferred,
+        stmt_cid: (!deferred).then_some(txn.write_cid()),
     };
-    ctx.txn.borrow_mut().deferred.push(item);
+    txn.deferred.push(item);
     Ok(true)
 }
 
@@ -1521,10 +1522,15 @@ fn recheck_row(t: &Table, bix: &BoundIndex, dkey: &[u8], ctx: &ExecCtx) -> Resul
 
 /// Run the rechecks of deferrable constraints that are due when a statement ends.
 pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
-    if !ctx.txn.borrow().deferred.iter().any(|d| d.stmt) {
+    // A nested command must leave its caller's partially updated rows alone.
+    let txn = ctx.txn.borrow();
+    let cid = txn.write_cid();
+    let due = |d: &DeferredFk| d.stmt_cid == Some(cid);
+    if !txn.deferred.iter().any(due) {
         return Ok(());
     }
-    run_deferred(ctx, &|d| d.stmt, true)
+    drop(txn);
+    run_deferred(ctx, &due, true)
 }
 
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),

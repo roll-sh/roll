@@ -13947,6 +13947,19 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Statement-end constraint checks in nested DML (cand/a367-38, 2026-12-23)
+
+An UPDATE shifting unique keys from (1, 2) to (2, 3) briefly has two 2s.
+An INSERT inside its PL/pgSQL expression checked the unfinished UPDATE
+and raised 23505. PostgreSQL 18.6 returns UPDATE 2. Queue each immediate
+unique or exclusion recheck with its writing command ID. Nested commands
+restore the caller's ID on return. Deferred checks keep their existing timing.
+Assert that the newest unsaved savepoint still has its whole queue prefix
+before saving it. The a367_nested_rechecks golden also checks that a real
+inner violation is caught and a real outer violation rolls back both writes.
+All 889 goldens and the ten review cases matched in process and over the wire.
+No performance claim. Prepared statements and ALTER SEQUENCE are next.
+
 ## COPY text and CSV record boundaries (cand/a367-37b, 2026-12-23)
 
 Remember the first line ending across chunks. Validate end markers, handle

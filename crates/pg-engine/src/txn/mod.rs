@@ -1048,13 +1048,13 @@ impl<T: Clone> DeferredMark<T> {
         // every mark with a due event in its prefix (a released savepoint's parent among
         // them). Events queued after a mark aren't its.
         let mut marks = marks.filter(|m| m.saved.is_none()).peekable();
-        if undoable
-            && let Some(newest) = marks.peek()
-            && let Some(first) = queue[..newest.len].iter().position(&due)
-        {
-            let saved = Arc::<[T]>::from(&queue[..newest.len]);
-            for mark in marks.take_while(|m| m.len > first) {
-                mark.saved = Some(saved.clone());
+        if undoable && let Some(newest) = marks.peek() {
+            debug_assert!(newest.len <= queue.len(), "a live savepoint must retain its queue prefix");
+            if let Some(first) = queue[..newest.len].iter().position(&due) {
+                let saved = Arc::<[T]>::from(&queue[..newest.len]);
+                for mark in marks.take_while(|m| m.len > first) {
+                    mark.saved = Some(saved.clone());
+                }
             }
         }
         let (now, keep) = std::mem::take(queue).into_iter().partition(due);
@@ -1094,8 +1094,8 @@ pub struct DeferredFk {
     /// A deferrable unique or exclusion constraint's recheck of the row stored under this
     /// data key (the other fields then only name the constraint and table).
     pub recheck: Option<Vec<u8>>,
-    /// Checked when the statement ends (the constraint is deferrable but not deferred).
-    pub stmt: bool,
+    /// The command that must recheck this row at statement end. None while deferred.
+    pub stmt_cid: Option<u32>,
 }
 
 /// A heavyweight lock key as a transaction keeps it: inline up to 24 bytes (a relation's,
@@ -2592,6 +2592,11 @@ impl TxnState {
                 self.combos.len() as u32 - 1
             }
         }
+    }
+
+    /// The running statement's write id, restored when a nested command returns.
+    pub(crate) fn write_cid(&self) -> u32 {
+        self.write_cid
     }
 
     /// Stamp this transaction's writes from now on with command id `cid`; returns the one
