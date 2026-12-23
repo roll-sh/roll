@@ -158,7 +158,8 @@ impl FuncDef {
 
 impl std::fmt::Debug for FuncDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}({:?})", self.name, self.args)
+        // (Its identity, as an expression's: plans and calls are compared by this text.)
+        write!(f, "{}@{}{}({:?})", self.name, self.oid, if self.spread { " VARIADIC" } else { "" }, self.args)
     }
 }
 

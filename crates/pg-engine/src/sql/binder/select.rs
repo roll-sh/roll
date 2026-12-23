@@ -7821,11 +7821,14 @@ fn post_agg_with(
         Expr::Subquery(mut sq) => {
             let tx = |c: Expr| post_agg_with(c, groups, ng, mask_col, scope, outer_keys, pass);
             sq.left = std::mem::take(&mut sq.left).into_iter().map(tx).collect::<Result<_>>()?;
+            let called = sq.func.is_some();
             sq.params = std::mem::take(&mut sq.params)
                 .into_iter()
                 .map(|c| {
                     tx(c).map_err(|mut e| {
-                        if e.code == code::GROUPING_ERROR
+                        // (A user's function called: its arguments are this level's.)
+                        if !called
+                            && e.code == code::GROUPING_ERROR
                             && let Some(rest) = e.message.strip_prefix("column \"")
                             && let Some((name, _)) = rest.split_once("\" must appear")
                         {

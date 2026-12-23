@@ -983,15 +983,14 @@ impl Expr {
         }
     }
 
-    /// Structural equality (for matching GROUP BY expressions): the same Debug text. (The
-    /// second is compared as it is written, stopping where it differs: expressions holding
-    /// big constants, a pgvector query's, are compared often.)
+    /// Whether the two are one expression, as PostgreSQL's equal() has it: of the same shape,
+    /// and naming the same functions, operators, types and collations by what they are (their
+    /// oids), not by how they print. (`impl Debug` writes the same identity out, for the keys
+    /// made of it: the two are held together here.)
     pub fn same_as(&self, other: &Expr) -> bool {
-        if let Some(same) = same_shape(self, other) {
-            debug_assert_eq!(same, self.same_text(other), "same_shape({self:?}, {other:?})");
-            return same;
-        }
-        self.same_text(other)
+        let same = crate::stack::grow(|| same(self, other));
+        debug_assert_eq!(same, self.same_text(other), "same({self:?}, {other:?})");
+        same
     }
 
     fn same_text(&self, other: &Expr) -> bool {
@@ -1026,9 +1025,7 @@ impl Expr {
             }
             // (Sublinks below a call or a cast: `abs((SELECT 1))`.)
             (Expr::Call(d, a, t), Expr::Call(e, b, u)) => {
-                d.oid == e.oid
-                    && d.name == e.name
-                    && t == u
+                same_call(d, t, e, u)
                     && a.len() == b.len()
                     && a.iter().zip(b).all(|(x, y)| x.same_query_as(y))
             }
@@ -1060,105 +1057,220 @@ impl Expr {
     }
 }
 
-/// What `same_as` (equal Debug texts) answers, told from the expressions' shapes when they
-/// settle it: two columns, outer references or parameters by their numbers, calls by their
-/// callees and arguments, and texts that start with different characters. None: only the
-/// texts tell. (The planner compares clause sides with expressions per join relation, and
-/// formatting them was a tenth of planning a catalog join.)
-fn same_shape(a: &Expr, b: &Expr) -> Option<bool> {
+/// `same_as`. (Every kind is named, with every field it holds: a new one doesn't compile
+/// until it is said whether two expressions may differ in it.)
+fn same(a: &Expr, b: &Expr) -> bool {
     use Expr::*;
-    /// The first byte of the expression's Debug text, where it is fixed.
-    fn lead(e: &Expr) -> Option<u8> {
-        match e {
-            Col(..) => Some(b'#'),
-            Outer(..) => Some(b'^'),
-            Param(..) => Some(b'$'),
-            Cast(..) | Relabel(..) | Collate(..) | IsNull(..) | BoolTest(..) | IsDistinct(..) | InList(..)
-            | ArrayOp { .. } | Subscript(..) | Field(..) => Some(b'('),
-            Call(d, ..) => d.name.as_bytes().first().copied(),
-            _ => None,
-        }
-    }
+    let all = |xs: &[Expr], ys: &[Expr]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y));
+    let some = |x: &Option<Expr>, y: &Option<Expr>| match (x, y) {
+        (Some(x), Some(y)) => same(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let boxed = |x: &Option<Box<Expr>>, y: &Option<Box<Expr>>| match (x, y) {
+        (Some(x), Some(y)) => same(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let subs = |xs: &[(Option<Expr>, Option<Expr>, bool)], ys: &[(Option<Expr>, Option<Expr>, bool)]| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|((l, u, s), (m, v, t))| s == t && some(l, m) && some(u, v))
+    };
     match (a, b) {
-        (SqlSyntax(_), _) | (_, SqlSyntax(_)) => None,
-        (Col(x, _), Col(y, _)) => Some(x == y),
-        (Outer(l, i, _), Outer(m, j, _)) => Some(l == m && i == j),
-        (Param(x, _), Param(y, _)) => Some(x == y),
-        (Call(d, xs, _), Call(e, ys, _)) => {
-            if d.name != e.name {
-                return Some(false);
-            }
-            if xs.len() != ys.len() {
-                return None;
-            }
-            let mut all = true;
-            for (x, y) in xs.iter().zip(ys) {
-                match same_shape(x, y) {
-                    Some(false) => return Some(false),
-                    Some(true) => {}
-                    None => all = false,
-                }
-            }
-            all.then_some(true)
+        // (A call written in SQL syntax is that call.)
+        (SqlSyntax(x), y) | (y, SqlSyntax(x)) => same(x, y),
+        (Const(v, t), Const(w, u)) => same_type(t, u) && same_value(v, w),
+        // (One row's column, or parameter, has one type.)
+        (Col(i, _), Col(j, _)) => i == j,
+        (Outer(l, i, _), Outer(m, j, _)) => l == m && i == j,
+        (Param(i, _), Param(j, _)) => i == j,
+        (Call(f, xs, t), Call(g, ys, u)) => same_call(f, t, g, u) && all(xs, ys),
+        // (A relabeling is a cast that computes nothing. What it casts from is `e`'s type.)
+        (Cast(x, _, t, k), Cast(y, _, u, l)) => same_cast((t, *k), (u, *l)) && same(x, y),
+        (Cast(x, _, t, k), Relabel(y, u)) | (Relabel(y, u), Cast(x, _, t, k)) => same_cast((t, *k), (u, false)) && same(x, y),
+        (Relabel(x, t), Relabel(y, u)) => same_cast((t, false), (u, false)) && same(x, y),
+        (And(xs), And(ys)) | (Or(xs), Or(ys)) => all(xs, ys),
+        (Not(x), Not(y)) => same(x, y),
+        (IsNull(x, n), IsNull(y, m)) => n == m && same(x, y),
+        (BoolTest(x, k), BoolTest(y, l)) => k == l && same(x, y),
+        (IsDistinct(x, y, n, f), IsDistinct(v, w, m, g)) => n == m && same_fn(f, g) && same(x, v) && same(y, w),
+        (Case { operand, whens, else_, ty }, Case { operand: o, whens: ws, else_: e, ty: t }) => {
+            same_type(ty, t)
+                && boxed(operand, o)
+                && boxed(else_, e)
+                && whens.len() == ws.len()
+                && whens.iter().zip(ws).all(|((c, r), (d, q))| same(c, d) && same(r, q))
         }
-        // (A cast and a relabeling to one type print alike: `(e)::t`.)
-        (Cast(x, _, t, _) | Relabel(x, t), Cast(y, _, u, _) | Relabel(y, u)) if t == u => same_shape(x, y),
-        // (`{v:?}::{typname}`: values of another variant print otherwise; those whose Debug
-        // is their value compare by it.)
-        (Const(v, t), Const(w, u)) => {
-            use crate::types::Value as V;
-            if std::mem::discriminant(v) != std::mem::discriminant(w) {
-                return Some(false);
-            }
-            let same = match (v, w) {
-                (V::Null, V::Null) => true,
-                (V::Bool(a), V::Bool(b)) => a == b,
-                (V::Int2(a), V::Int2(b)) => a == b,
-                (V::Int4(a), V::Int4(b)) => a == b,
-                (V::Int8(a), V::Int8(b)) => a == b,
-                (V::Oid(a), V::Oid(b)) => a == b,
-                (V::Char(a), V::Char(b)) => a == b,
-                (V::Text(a), V::Text(b)) => a == b,
-                _ => return None,
-            };
-            if !same {
-                Some(false)
-            } else if t == u {
-                Some(true)
-            } else {
-                None
-            }
+        (CaseTest(_), CaseTest(_)) => true,
+        (Coalesce(xs, t), Coalesce(ys, u)) | (Array(xs, t), Array(ys, u)) | (Row(xs, t), Row(ys, u)) => same_type(t, u) && all(xs, ys),
+        (MinMax(xs, g, t, f), MinMax(ys, h, u, e)) => g == h && same_type(t, u) && same_fn(f, e) && all(xs, ys),
+        (NullIf(x, y, f, t), NullIf(v, w, g, u)) => same_type(t, u) && same_fn(f, g) && same(x, v) && same(y, w),
+        (InList(x, xs, n), InList(y, ys, m)) => {
+            n == m && same(x, y) && xs.len() == ys.len() && xs.iter().zip(ys).all(|((v, f), (w, g))| same_fn(f, g) && same(v, w))
         }
-        // (A constant's text starts with its value's variant name, derived Debug: an
-        // uppercase letter, which no other lead is but a call's.)
-        (Const(..), e) | (e, Const(..)) if lead(e).is_some_and(|x| !x.is_ascii_uppercase()) => Some(false),
-        _ => match (lead(a), lead(b)) {
-            (Some(x), Some(y)) if x != y => Some(false),
-            _ => None,
-        },
+        (ArrayOp { left, right, op, all }, ArrayOp { left: l, right: r, op: o, all: a }) => all == a && same_fn(op, o) && same(left, l) && same(right, r),
+        (Subquery(x), Subquery(y)) => same_subquery(x, y),
+        (Subscript(x, i, _), Subscript(y, j, _)) => same(x, y) && subs(i, j),
+        (Field(x, i, _), Field(y, j, _)) => i == j && same(x, y),
+        (
+            Assign { base, subs: at, field, value, ty },
+            Assign { base: b, subs: at2, field: f, value: v, ty: t },
+        ) => field == f && same_type(ty, t) && same(base, b) && subs(at, at2) && same(value, v),
+        (Agg(i, _), Agg(j, _)) | (Window(i, _), Window(j, _)) | (Srf(i, _), Srf(j, _)) => i == j,
+        (Grouping(x), Grouping(y)) => x == y,
+        (Default(_), Default(_)) => true,
+        (CoerceToDomain(x, d), CoerceToDomain(y, e)) => d.oid == e.oid && d.array == e.array && same(x, y),
+        (Collate(x, c, _), Collate(y, d, _)) => c == d && same(x, y),
+        (Xml(x), Xml(y)) => {
+            let XmlExpr { op, name, named_args, arg_names, args, document, indent, target } = &**x;
+            *op == y.op
+                && *name == y.name
+                && *arg_names == y.arg_names
+                && *document == y.document
+                && *indent == y.indent
+                && same_cast((target, false), (&y.target, false))
+                && all(named_args, &y.named_args)
+                && all(args, &y.args)
+        }
+        (RowCompare(x), RowCompare(y)) => {
+            let self::RowCompare { op, cmps, eqs } = &**x;
+            *op == y.op && all(cmps, &y.cmps) && all(eqs, &y.eqs)
+        }
+        (
+            Const(..) | Col(..) | Outer(..) | Param(..) | Call(..) | Cast(..) | Relabel(..) | And(..) | Or(..) | Not(..) | IsNull(..)
+            | BoolTest(..) | IsDistinct(..) | Case { .. } | CaseTest(..) | Coalesce(..) | Array(..) | Row(..) | MinMax(..) | NullIf(..)
+            | InList(..) | ArrayOp { .. } | Subquery(..) | Subscript(..) | Field(..) | Assign { .. } | Agg(..) | Window(..) | Srf(..)
+            | Grouping(..) | Default(..) | CoerceToDomain(..) | Collate(..) | Xml(..) | RowCompare(..),
+            _,
+        ) => false,
     }
 }
 
+/// The type itself, whatever its modifier. (Of two types with one name, a schema's each, the
+/// oids tell; the engine's own have none and go by theirs.)
+fn same_type(t: &DataType, u: &DataType) -> bool {
+    let o = t.oid();
+    o == u.oid() && (o != 0 || t.typname() == u.typname())
+}
+
+/// What a cast to `t` does, `explicit` or not: its length coercion's modifier too, and for a
+/// string type whether what doesn't fit is cut or refused (varchar(varchar, int, bool)'s last).
+fn same_cast((t, k): (&DataType, bool), (u, l): (&DataType, bool)) -> bool {
+    same_type(t, u) && t.typmod() == u.typmod() && (cuts(t, k) == cuts(u, l))
+}
+
+fn cuts(t: &DataType, explicit: bool) -> bool {
+    explicit && t.typmod() >= 0 && matches!(t, DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Bit(_) | DataType::Varbit(_))
+}
+
+/// The function: of the engine's own without an oid, by its name.
+fn same_fn(f: &FuncDef, g: &FuncDef) -> bool {
+    f.oid == g.oid && f.name == g.name
+}
+
+/// The function called the same way for the same result type (funcresulttype, funcvariadic;
+/// JSON_VALUE's RETURNING with its modifier).
+fn same_call(f: &FuncDef, t: &DataType, g: &FuncDef, u: &DataType) -> bool {
+    same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.typmod() == u.typmod())
+}
+
+/// Equal values, of one variant and written alike (datumIsEqual: -0.0 isn't 0.0, 1.0 isn't 1.00).
+fn same_value(v: &Value, w: &Value) -> bool {
+    use crate::types::Value as V;
+    if std::mem::discriminant(v) != std::mem::discriminant(w) {
+        return false;
+    }
+    match (v, w) {
+        (V::Null, V::Null) => true,
+        (V::Bool(a), V::Bool(b)) => a == b,
+        (V::Int2(a), V::Int2(b)) => a == b,
+        (V::Int4(a), V::Int4(b)) => a == b,
+        (V::Int8(a), V::Int8(b)) => a == b,
+        (V::Oid(a), V::Oid(b)) => a == b,
+        (V::Char(a), V::Char(b)) => a == b,
+        (V::Text(a), V::Text(b)) => a == b,
+        _ => format!("{v:?}") == format!("{w:?}"),
+    }
+}
+
+/// A user's function called is that call (the body it runs as is the function's); any other
+/// sub-select is itself alone (`same_query_as` compares two).
+fn same_subquery(a: &Subquery, b: &Subquery) -> bool {
+    match (&a.call, &b.call) {
+        (Some(c), Some(d)) => {
+            same_fn(&c.def, &d.def) && same_type(&a.ty, &b.ty) && a.params.len() == b.params.len() && a.params.iter().zip(&b.params).all(|(x, y)| same(x, y))
+        }
+        (None, None) => a.id == b.id,
+        _ => false,
+    }
+}
+
+/// The expression's identity written out: what two expressions `same_as` each other agree on,
+/// for keys and comparisons made of text. EXPLAIN and the other deparsers have writers of
+/// their own; nothing shown to a user is taken from here.
 impl fmt::Debug for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// `same_type`.
+        struct Ty<'a>(&'a DataType);
+        impl fmt::Display for Ty<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0.typname())?;
+                match self.0.oid() {
+                    o if o >= crate::catalog::FIRST_USER_OID => write!(f, "@{o}"),
+                    _ => Ok(()),
+                }
+            }
+        }
+        /// `same_cast`.
+        struct To<'a>(&'a DataType, bool);
+        impl fmt::Display for To<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", Ty(self.0))?;
+                match self.0.typmod() {
+                    m if m >= 0 => write!(f, "({m}{})", if cuts(self.0, self.1) { "!" } else { "" }),
+                    _ => Ok(()),
+                }
+            }
+        }
+        /// `same_fn`.
+        struct Fun<'a>(&'a FuncDef);
+        impl fmt::Display for Fun<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}@{}", self.0.name, self.0.oid)
+            }
+        }
+        fn subscripts(f: &mut fmt::Formatter<'_>, subs: &[(Option<Expr>, Option<Expr>, bool)]) -> fmt::Result {
+            subs.iter().try_for_each(|(lo, hi, slice)| match slice {
+                true => write!(f, "[{lo:?}:{hi:?}]"),
+                false => write!(f, "[{lo:?}, {hi:?}]"),
+            })
+        }
         match self {
-            Expr::Const(v, t) => write!(f, "{v:?}::{}", t.typname()),
+            Expr::Const(v, t) => write!(f, "{v:?}::{}", Ty(t)),
             Expr::Col(i, _) => write!(f, "#{i}"),
             Expr::Outer(l, i, _) => write!(f, "^{l}#{i}"),
             Expr::Param(i, _) => write!(f, "${}", i + 1),
-            Expr::Call(d, args, _) => write!(f, "{}({:?})", d.name, args),
-            // (With the typmod: `same_as` must tell `t::char(8)` from `t::bpchar`, an index on the
-            // first holding cut-down keys, as Postgres's equal() compares resulttypmod.)
-            Expr::Cast(e, _, t, _) | Expr::Relabel(e, t) => match t.typmod() {
-                m if m >= 0 => write!(f, "({e:?})::{}({m})", t.typname()),
-                _ => write!(f, "({e:?})::{}", t.typname()),
-            },
+            Expr::Call(d, args, t) => {
+                write!(f, "{}{}({args:?}):{}", Fun(d), if d.spread { " VARIADIC" } else { "" }, Ty(t))?;
+                match t.typmod() {
+                    m if d.oid == 0 && m >= 0 => write!(f, "({m})"),
+                    _ => Ok(()),
+                }
+            }
+            Expr::Cast(e, _, t, k) => write!(f, "({e:?})::{}", To(t, *k)),
+            Expr::Relabel(e, t) => write!(f, "({e:?})::{}", To(t, false)),
             Expr::SqlSyntax(e) => e.fmt(f),
             Expr::Collate(e, c, _) => write!(f, "({e:?} COLLATE {c})"),
             Expr::Xml(x) => write!(
                 f,
-                "XML{:?}({:?}, {:?}, {:?}, {:?})",
-                x.op, x.name, x.arg_names, x.named_args, x.args
+                "XML{:?}{}{}:{}({:?}, {:?}, {:?}, {:?})",
+                x.op,
+                if x.document { " DOCUMENT" } else { "" },
+                if x.indent { " INDENT" } else { "" },
+                To(&x.target, false),
+                x.name,
+                x.arg_names,
+                x.named_args,
+                x.args
             ),
             Expr::RowCompare(rc) => write!(f, "ROWCMP{}({:?}, {:?})", rc.op, rc.cmps, rc.eqs),
             Expr::And(a) => write!(f, "AND{a:?}"),
@@ -1166,76 +1278,40 @@ impl fmt::Debug for Expr {
             Expr::Not(e) => write!(f, "NOT({e:?})"),
             Expr::IsNull(e, n) => write!(f, "({e:?}) IS {}NULL", if *n { "NOT " } else { "" }),
             Expr::BoolTest(e, k) => write!(f, "({e:?}) {k:?}"),
-            Expr::IsDistinct(a, b, n, _) => write!(
-                f,
-                "({a:?}) IS {}DISTINCT FROM ({b:?})",
-                if *n { "NOT " } else { "" }
-            ),
-            Expr::Case {
-                operand,
-                whens,
-                else_,
-                ..
-            } => write!(f, "CASE {operand:?} {whens:?} ELSE {else_:?}"),
+            Expr::IsDistinct(a, b, n, eq) => write!(f, "({a:?}) IS {}DISTINCT {} FROM ({b:?})", if *n { "NOT " } else { "" }, Fun(eq)),
+            Expr::Case { operand, whens, else_, ty } => write!(f, "CASE:{} {operand:?} {whens:?} ELSE {else_:?}", Ty(ty)),
             Expr::CaseTest(_) => write!(f, "CASETEST"),
-            Expr::Coalesce(a, _) => write!(f, "COALESCE{a:?}"),
-            Expr::MinMax(a, g, _, _) => write!(f, "{}{a:?}", if *g { "GREATEST" } else { "LEAST" }),
-            Expr::NullIf(a, b, _, _) => write!(f, "NULLIF({a:?},{b:?})"),
+            Expr::Coalesce(a, t) => write!(f, "COALESCE:{}{a:?}", Ty(t)),
+            Expr::MinMax(a, g, t, less) => write!(f, "{}:{} {}{a:?}", if *g { "GREATEST" } else { "LEAST" }, Ty(t), Fun(less)),
+            Expr::NullIf(a, b, eq, t) => write!(f, "NULLIF:{} {}({a:?},{b:?})", Ty(t), Fun(eq)),
             Expr::InList(e, l, n) => {
-                write!(
-                    f,
-                    "({e:?}) {}IN {:?}",
-                    if *n { "NOT " } else { "" },
-                    l.iter().map(|x| &x.0).collect::<Vec<_>>()
-                )
+                write!(f, "({e:?}) {}IN [", if *n { "NOT " } else { "" })?;
+                l.iter().try_for_each(|(x, eq)| write!(f, "{} {x:?}, ", Fun(eq)))?;
+                write!(f, "]")
             }
-            Expr::ArrayOp {
-                left,
-                right,
-                op,
-                all,
-            } => {
-                write!(
-                    f,
-                    "({left:?}) {} {}({right:?})",
-                    op.name,
-                    if *all { "ALL" } else { "ANY" }
-                )
-            }
-            // A function's body run as a subquery is that call (equal calls are equal
-            // expressions, as GROUP BY / ORDER BY matching wants).
+            Expr::ArrayOp { left, right, op, all } => write!(f, "({left:?}) {} {}({right:?})", Fun(op), if *all { "ALL" } else { "ANY" }),
             Expr::Subquery(s) => match &s.call {
-                Some(c) => write!(f, "CALL {}({:?})", c.def.name, s.params),
+                Some(c) => write!(f, "CALL {}({:?}):{}", Fun(&c.def), s.params, Ty(&s.ty)),
                 None => write!(f, "SUBQUERY#{}", s.id),
             },
-            Expr::Array(a, _) => write!(f, "ARRAY{a:?}"),
-            Expr::Row(a, _) => write!(f, "ROW{a:?}"),
-            // (With the subscripts: this text is what matching takes for equality, and
-            // `a[1]` isn't `a[2]`.)
+            Expr::Array(a, t) => write!(f, "ARRAY:{}{a:?}", Ty(t)),
+            Expr::Row(a, t) => write!(f, "ROW:{}{a:?}", Ty(t)),
             Expr::Subscript(e, i, _) => {
                 write!(f, "({e:?})")?;
-                for (lo, hi, slice) in i {
-                    match slice {
-                        true => write!(f, "[{lo:?}:{hi:?}]")?,
-                        false => write!(f, "[{lo:?}]")?,
-                    }
-                }
-                Ok(())
+                subscripts(f, i)
             }
             Expr::Field(e, i, _) => write!(f, "({e:?}).{i}"),
-            Expr::Assign {
-                base,
-                subs,
-                field,
-                value,
-                ..
-            } => write!(f, "ASSIGN({base:?}, {}, {field:?}, {value:?})", subs.len()),
+            Expr::Assign { base, subs, field, value, ty } => {
+                write!(f, "ASSIGN:{}({base:?}, ", Ty(ty))?;
+                subscripts(f, subs)?;
+                write!(f, ", {field:?}, {value:?})")
+            }
             Expr::Agg(i, _) => write!(f, "AGG#{i}"),
             Expr::Window(i, _) => write!(f, "WIN#{i}"),
             Expr::Grouping(c) => write!(f, "GROUPING{c:?}"),
             Expr::Srf(i, _) => write!(f, "SRF#{i}"),
             Expr::Default(_) => write!(f, "DEFAULT"),
-            Expr::CoerceToDomain(e, d) => write!(f, "({e:?})::{}", d.name),
+            Expr::CoerceToDomain(e, d) => write!(f, "({e:?})::{}@{}{}", d.name, d.oid, if d.array { "[]" } else { "" }),
         }
     }
 }
@@ -2394,5 +2470,79 @@ pub fn check_row_types(e: &Expr, recorded: &[(u32, Vec<DataType>)]) -> crate::er
     match bad {
         Some(m) => Err(crate::error::Error::new(crate::error::code::DATATYPE_MISMATCH, m)),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(oid: u32, name: &str) -> Arc<FuncDef> {
+        let mut d = (*super::super::func::display_op(name, vec![DataType::Int4], DataType::Int4)).clone();
+        d.oid = oid;
+        Arc::new(d)
+    }
+
+    fn domain(oid: u32, array: bool) -> Arc<DomainCoerce> {
+        Arc::new(DomainCoerce {
+            oid,
+            name: "d".into(),
+            shown: "d".into(),
+            schema: "s".into(),
+            array,
+            not_null: false,
+            checks: Vec::new(),
+            tag: false,
+            base: None,
+            fields: Vec::new(),
+        })
+    }
+
+    /// Expressions that print alike but name different things, or do them another way, aren't
+    /// the same, and don't make the same key.
+    #[test]
+    fn expressions_are_told_apart_by_what_they_name() {
+        let i = || Expr::Col(0, DataType::Int4);
+        let b = |e: Expr| Box::new(e);
+        let call = |d: Arc<FuncDef>, t: DataType| Expr::Call(d, vec![i()], t);
+        let spread = |oid: u32| {
+            let mut d = (*def(oid, "f")).clone();
+            d.spread = true;
+            Arc::new(d)
+        };
+        let cast = |t: DataType, k: bool| Expr::Cast(b(i()), DataType::Text, t, k);
+        let all = [
+            call(def(16400, "f"), DataType::Int4),
+            call(def(16401, "f"), DataType::Int4),
+            call(def(16400, "f"), DataType::Text),
+            call(spread(16400), DataType::Int4),
+            call(def(0, "JSON_VALUE"), DataType::Varchar(5)),
+            call(def(0, "JSON_VALUE"), DataType::Varchar(6)),
+            cast(DataType::Varchar(-1), true),
+            cast(DataType::Varchar(7), true),
+            cast(DataType::Varchar(7), false),
+            cast(DataType::Varchar(8), true),
+            Expr::CoerceToDomain(b(i()), domain(16500, false)),
+            Expr::CoerceToDomain(b(i()), domain(16501, false)),
+            Expr::CoerceToDomain(b(i()), domain(16500, true)),
+            Expr::Array(vec![], DataType::Array(Box::new(DataType::Int4))),
+            Expr::Array(vec![], DataType::Array(Box::new(DataType::Text))),
+            Expr::InList(b(i()), vec![(i(), def(16402, "="))], false),
+            Expr::InList(b(i()), vec![(i(), def(16403, "="))], false),
+            Expr::IsDistinct(b(i()), b(i()), false, def(16402, "=")),
+            Expr::IsDistinct(b(i()), b(i()), false, def(16403, "=")),
+            Expr::ArrayOp { left: b(i()), right: b(i()), op: def(16402, "="), all: false },
+            Expr::ArrayOp { left: b(i()), right: b(i()), op: def(16403, "="), all: false },
+        ];
+        for (x, a) in all.iter().enumerate() {
+            for (y, b) in all.iter().enumerate() {
+                assert_eq!(a.same_as(b), x == y, "{a:?} and {b:?}");
+                assert_eq!(format!("{a:?}") == format!("{b:?}"), x == y);
+            }
+        }
+        // What casts nothing is the relabeling it is in PostgreSQL; the flag matters only
+        // where it says what is cut.
+        assert!(cast(DataType::Text, true).same_as(&cast(DataType::Text, false)));
+        assert!(cast(DataType::Text, true).same_as(&Expr::Relabel(b(i()), DataType::Text)));
     }
 }
