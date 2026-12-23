@@ -529,6 +529,30 @@ fn restarted_single_insert_assigns_defaults_and_command_ids() {
     assert_eq!(one(&mut s, "SELECT x FROM hist WHERE i = 15"), Some(Value::Int4(9)));
 }
 
+#[test]
+fn restarted_inserts_recheck_deferrable_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE u (i int CONSTRAINT u_key UNIQUE DEFERRABLE)").unwrap();
+    s.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    let sql = "INSERT INTO u VALUES ($1)";
+    let insert = |s: &mut pg_engine::session::Session, i| ext(s, "ins", sql, &[Some(i)]);
+    for i in ["1", "2", "3"] {
+        assert_eq!(insert(&mut s, i).unwrap(), "INSERT 0 1");
+    }
+    s.query("BEGIN").unwrap();
+    s.query("SET CONSTRAINTS u_key DEFERRED").unwrap();
+    assert_eq!(insert(&mut s, "2").unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM u WHERE i = 2"), Some(Value::Int8(2)));
+    s.query("ROLLBACK").unwrap();
+    // After rollback the very next execution must fail at statement end.
+    s.query("BEGIN").unwrap();
+    assert!(insert(&mut s, "2").unwrap_err().contains("duplicate key value"));
+    s.query("ROLLBACK").unwrap();
+    assert_eq!(insert(&mut s, "4").unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM u"), Some(Value::Int8(4)));
+}
+
 /// A prepared range read bound again and again as its range widens and narrows: each custom
 /// plan is the scan of the plan before chosen again (`Analyzed::rechosen`, run over the tree
 /// the plan before ran: `Node::adopt`) while the same path wins, and planned afresh when

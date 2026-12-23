@@ -918,15 +918,15 @@ impl Btree {
     fn descend_for(&self, root: u32, key: &Key, tid: Tid) -> (u32, Path) {
         let mut stack = Path::new();
         let mut blk = root;
-        // (The key's first n attributes' bytes for each n a pivot keeps, read once: what
-        // `cmp_pivot` compares.)
+        // Most pivots keep the whole key. Only read an earlier
+        // attribute's end when a truncated pivot actually needs it.
         let nkey = self.opts.nkey;
         let kb = key.key_bytes(nkey);
-        let ends: smallvec::SmallVec<[usize; 4]> = (0..=nkey).map(|n| key.key_bytes(n).len()).collect();
         let above = |pv: &Pivot| -> bool {
             let Some(pk) = &pv.key else { return true };
             let n = pv.natts.min(nkey);
-            match kb[..ends[n]].cmp(pk.key_bytes(n)) {
+            let probe = if n == nkey { kb } else { key.key_bytes(n) };
+            match probe.cmp(pk.key_bytes(n)) {
                 Ordering::Equal => n < nkey || pv.tid.is_none_or(|t| tid > t),
                 x => x == Ordering::Greater,
             }
@@ -950,14 +950,11 @@ impl Btree {
         if !p.leaf || p.items.is_empty() {
             return None;
         }
-        let first = p.items.get(0);
-        let after_first = match first.key.key_bytes(self.opts.nkey).cmp(key.key_bytes(self.opts.nkey)) {
-            Ordering::Less => true,
-            Ordering::Equal => first.tids.first() < tid,
-            Ordering::Greater => false,
-        };
-        let below_high = p.high.as_ref().is_none_or(|h| self.cmp_pivot(key, tid, h) == Ordering::Less);
-        (after_first && below_high).then_some(self.last_leaf)
+        let first = p.items.key_bytes(0, self.opts.nkey);
+        if first.cmp(key.key_bytes(self.opts.nkey)).then_with(|| p.items.tids(0).first().cmp(&tid)).is_ge() {
+            return None;
+        }
+        p.high.as_ref().is_none_or(|h| self.cmp_pivot(key, tid, h) == Ordering::Less).then_some(self.last_leaf)
     }
 
     /// _bt_binsrch_posting and _bt_swap_posting: a heap TID inside the TID range of an equal
@@ -969,11 +966,14 @@ impl Btree {
         let nkey = self.opts.nkey;
         let p = self.pages[blk as usize].as_ref().expect("btree page");
         let Some(at) = pos.checked_sub(1) else { return (new, pos) };
-        let it = p.items.get(at);
-        if it.tids.len() < 2 || !(it.tids.first() < tid && tid < it.tids.last()) || it.key.cmp_keys(&new.key, nkey) != Ordering::Equal {
+        // A singleton cannot split. Read its TIDs before decoding the key.
+        let tids = p.items.tids(at);
+        if tids.len() < 2 || !(tids.first() < tid && tid < tids.last())
+            || p.items.get(at).key.cmp_keys(&new.key, nkey) != Ordering::Equal
+        {
             return (new, pos);
         }
-        if it.dead {
+        if p.items.is_dead(at) {
             self.simple_delete(blk, hint);
             let p = self.pages[blk as usize].as_ref().expect("btree page");
             let pos = p.items.insert_pos(&new.key, tid, nkey);
@@ -3158,6 +3158,34 @@ mod tests {
         assert_eq!(*seen.borrow(), expected);
         let page = tree.page(tree.root.unwrap());
         assert_eq!(page.items.len(), 18);
+    }
+
+    /// Each key starts with TIDs 1 and 3 in a posting list. Insert 2
+    /// between them, crossing leaf boundaries in both directions.
+    #[test]
+    fn middle_tid_inserts_keep_multicolumn_order() {
+        let opts = BtreeOpts { nkey: 2, unique: false, nulls_not_distinct: false, dedup: true, fillfactor: 90 };
+        let key = |n: u32| Key::new(&[(n / 3).to_be_bytes().to_vec(), vec![(n % 3) as u8]], &[16, 24]);
+        let entries = (0..512).flat_map(|i| [(key(i), (i, 1)), (key(i), (i, 3))]).collect();
+        let mut tree = Btree::build(opts, entries);
+        let hint = InsertHint { unchanged: false, dead: &|_| false };
+        for i in 0..512 {
+            let n = i * 137 % 512;
+            tree.insert(key(n), (n, 2), &hint);
+        }
+        let mut want = (0..512).flat_map(|i| [(i, 1), (i, 2), (i, 3)]);
+        let mut at = tree.scan_leaf(&[]);
+        while let Some(blk) = at {
+            let leaf = tree.leaf_view(blk).unwrap();
+            for item in leaf.entries.iter() {
+                for tid in item.tids.iter() {
+                    assert_eq!(Some(tid), want.next());
+                    assert_eq!(item.key.key_bytes(2), key(tid.0).key_bytes(2));
+                }
+            }
+            at = leaf.right;
+        }
+        assert_eq!(want.next(), None);
     }
 
     /// The cached rightmost leaf must give exactly the same tree as a fresh

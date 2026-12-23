@@ -4265,6 +4265,8 @@ pub struct InsertNode {
     /// view checks or unique / exclusion indexes (but a COPY's unique indexes `fresh`
     /// covers), no ON CONFLICT or RETURNING (`insert_plain`).
     plain: bool,
+    /// A single-row source with no statement state to rebuild on restart.
+    reuse_single: bool,
     /// Keep a plain insert's rows for AFTER triggers or transition tables.
     queue_after: bool,
     /// Its rows not counted in pg_stat yet (`flush_plain_counts`).
@@ -4833,6 +4835,7 @@ impl InsertNode {
         }
         let sink_after = if bulk && select && large_insert_source(&plan.source) { 0 } else { SINK_AFTER };
         Ok(InsertNode {
+            reuse_single: simple && plan.copy.is_none() && !select && plan.route.is_none() && !rules.view && rules.triggers.is_empty(),
             queue_after: plain && trigger::wants_after(&rules.triggers, tt::INSERT, ctx),
             plan,
             source,
@@ -5598,12 +5601,11 @@ impl Node for InsertNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        // A completed plain VALUES insert without triggers has neither
-        // routing nor conflict state. Only a multi-row source or COPY
-        // can start a bulk load or fresh unique checks. The command id
-        // and BEFORE STATEMENT event still belong to this execution.
+        // A completed single-row INSERT can keep its node even with
+        // unique indexes. Their checks run per row in insert_prepared.
+        // Only a multi-row source or COPY starts a bulk load or FreshUnique.
         let rules = &self.plan.rules;
-        if self.plain && rules.triggers.is_empty() && self.plan.copy.is_none() && at_most_one_row(&self.plan.source) {
+        if self.reuse_single {
             debug_assert!(self.done && self.sink.is_none() && self.fresh.is_none() && self.after.is_empty());
             ctx.txn.borrow_mut().output_cid();
             trigger::statement(&[], &rules.table, true, tt::INSERT, &[], ctx)?;
@@ -5700,7 +5702,7 @@ impl Node for InsertNode {
                 let rules = &self.plan.rules;
                 // Nothing to queue or hoist. Other nodes of the same
                 // statement can still have pending AFTER events.
-                if self.plain && self.plan.copy.is_none() && rules.triggers.is_empty() {
+                if self.reuse_single || (self.plain && self.plan.copy.is_none() && rules.triggers.is_empty()) {
                     debug_assert!(self.plan.route.is_none() && self.after.is_empty());
                     trigger::run_queue(ctx)?;
                     return Ok(None);

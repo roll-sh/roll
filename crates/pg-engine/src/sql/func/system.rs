@@ -439,13 +439,12 @@ fn lock_sequence(
     seq: Arc<crate::catalog::Sequence>,
     c: &FnCtx,
 ) -> Result<Arc<crate::catalog::Sequence>> {
-    let name = seq.name.clone();
     let mut txn = c.exec.txn.borrow_mut();
     txn.lock_relation(
         seq.oid,
         LockMode::RowExclusive,
         WaitPolicy::Block,
-        &|| name.clone(),
+        &|| seq.name.clone(),
     )?;
     // (Looked up again only when the lock's wait let a catalog change in.)
     let version = txn.catalog_version();
