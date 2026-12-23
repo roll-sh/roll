@@ -36731,6 +36731,52 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## nextval without a sync under the sequences' lock (a364-46, 2026-12-23)
+
+Lane B, plain dist f0091e97b7 → 2c4fe9ae95 → 2c4fe9ae95 → f0091e97b7, at
+2.993 GHz. INSERT setup as in a364-44 below, plus 128k commits at c32. TPC-B is
+pgbench scale 1, prepared, 8 clients, 64k transactions. For TPC-B the p99
+column is the mean latency. Per-build means, then each pair's change.
+
+| Cell | Build | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs | Peak MiB | Bytes/op | Switches/op |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| INSERT c1 | base | 67751 | 196053 | 68.63 | 12472.5 | 117.0 | 51.40 | 2129 | 1.044 |
+| INSERT c1 | candidate | 67731 | 195465 | 68.49 | 12571.0 | 118.5 | 51.65 | 2045 | 1.016 |
+| | change, pairs | | -1.76 / +1.20% | -1.46 / +1.09% | +2.45 / -0.81% | -4.03 / +7.27% | | | -2.95 / -2.53% |
+| INSERT c8 | base | 67371 | 261714 | 91.15 | 35784.0 | 489.5 | 105.55 | 1217 | 3.898 |
+| INSERT c8 | candidate | 67272 | 255402 | 88.72 | 37132.5 | 454.5 | 106.80 | 1181 | 3.551 |
+| | change, pairs | | -4.49 / -0.24% | -4.62 / -0.61% | +6.46 / +1.21% | -13.09 / -0.22% | | | -8.84 / -8.98% |
+| INSERT c32 | base | 68608 | 268625 | 90.74 | 41300.5 | 2629.0 | 138.75 | 997 | 4.786 |
+| INSERT c32 | candidate | 68360 | 261698 | 88.25 | 42589.5 | 2762.5 | 139.70 | 991 | 4.122 |
+| | change, pairs | | -4.58 / -0.48% | -4.54 / -0.87% | +5.11 / +1.22% | +4.86 / +5.32% | | | -17.53 / -10.11% |
+| TPC-B c8 | base | 308237 | 1174650 | 417.01 | 5366.9 | 1490.5 | 80.00 | 2097 | 10.767 |
+| TPC-B c8 | candidate | 307961 | 1165800 | 414.23 | 5380.7 | 1487.0 | 80.25 | 2097 | 10.767 |
+| | change, pairs | | +0.02 / -1.51% | -0.13 / -1.19% | +0.53 / -0.01% | -0.47 / +0.00% | | | -0.00 / +0.00% |
+
+Mean / peak foreign cores were 0.20 / 0.62 and 0.20 / 0.55. Row counts,
+distinct IDs, sums and TPC-B balances agreed. The c8 and c32 pairs agree in
+sign but differ in size. p99 at c32 is worse in both.
+The later fix for the first value after RESTART (one test per nextval) was
+not measured again.
+
+Context switches per INSERT at c8, sampled as in a364-45 (3252 samples).
+
+| roll wait site | -45 | -46 | of it yield |
+|---|---:|---:|---:|
+| Group commit condition variable and mutex | 1.210 | 1.123 | 0.035 |
+| Heap and B-tree model shard | 0.280 | 0.287 | 0.208 |
+| Commit lock | 0.232 | 0.173 | 0.123 |
+| Sequence | 0.213 | 0.025 | 0.019 |
+| Unique key | 0.095 | 0.089 | 0.078 |
+| Transaction end | 0.039 | 0.047 | 0.032 |
+| Yields, all sites | 0.679 | | 0.498 |
+
+PostgreSQL 18.6 after SIGKILL (wal_writer_delay 10 s), value handed out again:
+open or aborted transaction yes, synchronous_commit off yes, committed SELECT
+nextval that logged no, committed SELECT nextval under another session's
+record yes, cached value after its batch's transaction aborted yes, committed
+INSERT under another session's record no.
+
 ## Inline B-tree pivot prefixes and tail settling (a364-45, 2026-12-23)
 
 Lane B, plain dist ae3738f452 → f0091e97b7 → f0091e97b7 → ae3738f452.

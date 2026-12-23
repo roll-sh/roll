@@ -47743,6 +47743,22 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**nextval logs ahead without a sync** (a364-46, 2026-12-23).
+Every 32nd value synced the WAL under the mutex all sessions' nextval takes.
+Now the record is only appended (XLogInsert) and commits flush it: a
+transaction that drew a value under a record not durable yet waits for it at
+a synchronous commit, whoever logged it, also for values cached by CACHE n.
+18.6 waits only for its own (killed the same way, it returned such values
+again). The first value after RESTART or setval(…, false) is now logged: a
+committed one came again after a crash. nextval fails on a fenced store. A thread that takes the sync lock and
+is durable already now wakes the waiters that saw it taken (50 ms before).
+Tried by a235, a243 and a256, lost or unclear at c32 on loaded hosts. Quiet,
+plain dist: INSERT c8 +3.77% TPS, switches 3.90 → 3.55 a commit, p99 −7.2%.
+c32 +3.12% TPS, switches 4.79 → 4.12, but p99 +5.1%. c1 and TPC-B c8 flat.
+Sequence lock waits 0.21 → 0.03, model lock unchanged at 0.29. PG is at 3.09.
+Open: ALTER SEQUENCE RESTART (and identity RESTART) survives ROLLBACK, older
+bug. nextval assigns no XID. Next: wait queues per group (a364-47).
+
 **Shorter model writes, INSERT context switches** (a364-45, 2026-12-23).
 B-tree pivots carry their key's first 8 bytes, so a descent fetches a key
 only on ties and truncated pivots. Settling walks slots from the page's end
