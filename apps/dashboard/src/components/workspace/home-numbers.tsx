@@ -228,7 +228,7 @@ function Swatch({ slice, on }: { slice: Slice | undefined; on: string | null }) 
   return <i aria-hidden className={`size-2 shrink-0 rounded-[2.5px] transition-opacity duration-150 ${on && on !== slice?.key ? "opacity-30" : ""}`} style={{ background: slice?.color }} />;
 }
 
-/** The models the tokens went to, as parts of them all. */
+/** The models the tokens went to, as parts of them all. Alone beside the chart, the ring stands over the list. */
 export function ModelsPanel({ models }: { models: Numbers["models"] }) {
   const [on, setOn] = useState<string | null>(null);
   if (!models.length) return null;
@@ -236,14 +236,14 @@ export function ModelsPanel({ models }: { models: Numbers["models"] }) {
   const all = sum(slices.map((s) => s.value));
   const read = slices.find((s) => s.key === on);
   return (
-    <Panel title="Models" aside={`last ${SPAN} days`}>
-      <div className="flex items-center gap-4 border-t border-line px-3.5 py-4">
+    <Panel title="Models" aside={`last ${SPAN} days`} className="group/models flex flex-col">
+      <div className="flex flex-1 items-center gap-4 border-t border-line px-3.5 py-4 @4xl:group-only/models:flex-col @4xl:group-only/models:justify-evenly">
         <Ring slices={slices} size={116} on={on} onOn={setOn}>
           {/* A model's tokens are what went in and out; the figure above counts cached ones too, so no total here. */}
           <span className="text-[17px] leading-none font-semibold tracking-[-0.04em] tabular-nums">{read ? tokens(read.value) : models.length}</span>
           <span className="mt-1 text-[10.5px] text-subtle">{read ? "in and out" : models.length === 1 ? "model" : "models"}</span>
         </Ring>
-        <ul className="min-w-0 flex-1">
+        <ul className="min-w-0 flex-1 @4xl:group-only/models:w-full @4xl:group-only/models:flex-none">
           {slices.map((s) => (
             <li key={s.key} onPointerEnter={() => setOn(s.key)} onPointerLeave={() => setOn(null)} className="flex h-6 items-center gap-2 text-[12px]">
               <Swatch slice={s} on={on} />

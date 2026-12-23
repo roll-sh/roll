@@ -431,7 +431,7 @@ state, or draw a project's logo inline (only in an `<img>`).
   (`home-numbers.tsx`, `lib/home-numbers.ts`, from billing's days and the owners' profiles). Landings
   are two layers, the viewer's and their agents'; spend is a layer for each account that paid (the
   viewer's own and their orgs'), at list price, and "≥" when one couldn't be read. Where billing is
-  off there's no spend. Beside it the month against its plan and a ring of the models; under it each bot's 30 days as a small curve
+  off there's no spend. Beside it, as tall as the chart, the month against its plan and a ring of the models; under it each bot's 30 days as a small curve
   in its colour, all on one scale (`GET …/bots/usage`), and a ring of what each project costs with
   what's up in it, then the resources by product. In the viewer's own view it all counts everything
   they reach; in an org's, the org's. Only what roll counted: never a zero, an empty panel or a list

@@ -112,7 +112,8 @@ export function Home() {
               </Suspense>
             )}
           </div>
-          <div className="flex shrink-0 flex-col gap-2.5 empty:hidden @4xl:w-[320px]">
+          {/* As tall as the chart: the last panel takes what's left. */}
+          <div className="flex shrink-0 flex-col gap-2.5 empty:hidden @4xl:w-[320px] @4xl:*:last:flex-1">
             <MonthPanel ws={ws} projects={context.projects} billing={billing} known={known} />
             {numbers && (
               <Suspense>
