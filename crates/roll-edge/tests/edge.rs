@@ -324,6 +324,41 @@ async fn healthz_follows_serving_and_draining() {
     tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
 }
 
+/// A stopping node answers on the connections a proxy keeps open, and has each one closed by the
+/// answer, not under a request: the load balancer only moves new connections.
+#[tokio::test]
+async fn a_draining_node_closes_a_kept_connection_with_its_answer() {
+    let hosts = hosts();
+    let cert = roll_edge::tls::self_signed(&hosts.all_cert_names()).unwrap();
+    let store = CertStore::new();
+    store.install(&cert.parse().unwrap());
+    let api = axum::Router::new().route("/", get(|| async { "answer" }));
+    let routes = move |_: &Host, _: &Uri, _: &HeaderMap| Target::Router(api.clone());
+    let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe: None };
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let drain = Drain::new();
+    drain.set_serving(true);
+    tokio::spawn(roll_edge::http::serve(l, roll_edge::tls::server_config(store, roll_edge::http::ALPN), Arc::new(cfg), Arc::new(routes), drain.clone()));
+
+    let mut kept = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "api.roll.test", &connector(&[leaf(&cert)], None)).await;
+    let ask = b"GET / HTTP/1.1\r\nHost: api.roll.test\r\n\r\n";
+    kept.write_all(ask).await.unwrap();
+    let mut buf = vec![0; 4096];
+    let mut first = String::new();
+    while !first.ends_with("answer") {
+        let n = kept.read(&mut buf).await.unwrap();
+        assert!(n > 0, "kept open: {first}");
+        first.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(!first.to_lowercase().contains("connection: close"), "{first}");
+    drain.start();
+    kept.write_all(ask).await.unwrap();
+    let mut rest = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), kept.read_to_string(&mut rest)).await.expect("closed after its answer");
+    assert!(rest.starts_with("HTTP/1.1 200") && rest.to_lowercase().contains("connection: close") && rest.ends_with("answer"), "{rest}");
+}
+
 #[tokio::test]
 async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
     use roll_edge::splice::{Handlers, Hop, Signer, splice};
