@@ -111,10 +111,10 @@ impl SeqState {
         } else {
             self.last
         };
-        let next = if next > seq.max
+        let wraps = next > seq.max
             || next < seq.min
-            || (self.is_called && self.last.checked_add(seq.increment).is_none())
-        {
+            || (self.is_called && self.last.checked_add(seq.increment).is_none());
+        let next = if wraps {
             if !seq.cycle {
                 let which = if seq.increment > 0 {
                     "maximum"
@@ -133,8 +133,10 @@ impl SeqState {
             next
         };
         // Log ahead in chunks so most calls don't write. The first value after a restart or
-        // setval(…, false) always does: their record names it as the next one still.
+        // setval(…, false) always does: their record names it as the next one still. So does
+        // the first after a wrap, on the other side of what is logged.
         let past_logged = !self.is_called
+            || wraps
             || if seq.increment > 0 {
                 next > self.logged_to
             } else {
@@ -940,10 +942,12 @@ impl Database {
     /// shutdown checkpoint writes their pages (only a crash skips values).
     pub fn persist_sequences(&self) -> Result<()> {
         let cat = self.catalog();
-        let seqs = self.seqs.lock();
-        for (oid, st) in seqs.iter() {
+        let mut seqs = self.seqs.lock();
+        for (oid, st) in seqs.iter_mut() {
             if st.logged_to != st.last && cat.sequences.contains_key(oid) {
                 self.log_seq(*oid, st.last, st.is_called)?;
+                // (A session still running draws from here: its next value logs again.)
+                (st.logged_to, st.logged_ts) = (st.last, 0);
             }
         }
         Ok(())
@@ -6526,6 +6530,26 @@ mod tests {
         assert_eq!(txn.commit().unwrap_err().severity, crate::error::Severity::Fatal);
         // (Also a value logged ahead already.)
         assert!(db.nextval_logged(&seq, &other.seq_logged).is_err());
+    }
+
+    /// A session still running at a clean shutdown draws after the positions were saved: its
+    /// committed value doesn't come again when the database opens.
+    #[test]
+    fn a_draw_after_persist_sequences_is_kept() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(EngineOptions { data_dir: dir.path().into(), ..Default::default() }).unwrap();
+        let e = open();
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE SEQUENCE s; CREATE TABLE t (v bigint); INSERT INTO t VALUES (nextval('s'))").unwrap();
+        s.state.db.persist_sequences().unwrap();
+        s.query("INSERT INTO t VALUES (nextval('s'))").unwrap();
+        s.state.db.store.close().unwrap();
+        drop((s, e));
+        let e = open();
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        let r = s.query("SELECT nextval('s') > max(v) FROM t").unwrap();
+        assert!(matches!(r.last().unwrap().rows[0][0], crate::types::Value::Bool(true)));
     }
 
     #[test]

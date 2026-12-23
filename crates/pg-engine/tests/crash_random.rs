@@ -1864,6 +1864,11 @@ fn power_cut_keeps_drawn_sequence_values() {
         ("restart committed", "CREATE SEQUENCE s; SELECT nextval('s')", &["BEGIN", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')", "COMMIT"], &[], 900, ""),
         ("restart undrawn", "CREATE SEQUENCE s; SELECT nextval('s')", &["ALTER SEQUENCE s RESTART 900"], &[], 899, ""),
         ("truncate uncommitted", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int); INSERT INTO t (w) VALUES (0), (0)", &["BEGIN", "TRUNCATE t RESTART IDENTITY", "INSERT INTO t (w) VALUES (0)"], &["SELECT 1"], 2, "1,2"),
+        ("identity restart uncommitted", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int); INSERT INTO t (w) VALUES (0), (0)", &["BEGIN", "ALTER TABLE t ALTER v RESTART WITH 900", "INSERT INTO t (w) VALUES (0)"], &["SELECT 1"], -2, "1,2"),
+        ("cycle", "CREATE SEQUENCE s MAXVALUE 100 CYCLE", &["SELECT max(nextval('s')) FROM generate_series(1, 100)", "SELECT nextval('s')", "SELECT nextval('s')"], &[], 2, ""),
+        ("prepared", "CREATE SEQUENCE s", &["BEGIN", "SELECT nextval('s')"], &["BEGIN", "SELECT nextval('s')", "PREPARE TRANSACTION 'p'"], 2, ""),
+        ("procedure", "CREATE SEQUENCE s", &["BEGIN", "SELECT nextval('s')"], &["DO $$BEGIN PERFORM nextval('s'); COMMIT; PERFORM nextval('s'); ROLLBACK; END$$"], 2, ""),
+        ("asynchronous owner", "CREATE SEQUENCE s", &["SET synchronous_commit = off", "INSERT INTO t VALUES (nextval('s'))"], &["INSERT INTO t VALUES (nextval('s'))"], 2, "1,2"),
         ("identity", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int)", &["BEGIN", "INSERT INTO t (w) VALUES (0)"], &["INSERT INTO t (w) VALUES (0)"], 2, "2"),
     ];
     if let Ok(dir) = std::env::var("POWER_SEQ_CHILD") {

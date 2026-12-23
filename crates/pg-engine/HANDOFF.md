@@ -47834,6 +47834,23 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**A sequence's new file belongs to its transaction** (a364-47, 2026-12-23).
+18.6 gives a sequence a new file for every ALTER SEQUENCE option but OWNED BY,
+for identity options and TRUNCATE ... RESTART IDENTITY. Rolling one back left
+roll with the new value (901 for 3), as did savepoints and a crash before
+COMMIT. TxnState::seq_files now keeps the new state, with nextval and setval on
+it. The commit writes its record, a rollback drops it, PREPARE carries it.
+Others read the old state and wait to draw: identity RESTART and TRUNCATE did
+not lock the sequence, nor did setval. A committed new file ends the values
+other sessions cached. After its wait nextval uses the new increment, and a
+second ALTER SEQUENCE applies on the first (it failed as a schema change).
+Also logged now: the first value after a CYCLE wrap, and draws of a session
+still running when a clean shutdown saved the positions. Both came again.
+Golden a364_sequence_new_file, spec roll-sequence-new-file, power cuts, twophase.
+No speed cell: nextval gains one lookup in an empty map.
+Left: pg_sequences shows the old value where 18.6 waits. roll-ios-modelled-fetches
+differed once in the compact pass of a loaded run, then matched 9 of 9.
+
 **nextval logs ahead without a sync** (a364-46, 2026-12-23).
 Every 32nd value synced the WAL under the mutex all sessions' nextval takes.
 Now the record is only appended (XLogInsert) and commits flush it: a
