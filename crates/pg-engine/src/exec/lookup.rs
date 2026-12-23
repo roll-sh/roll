@@ -391,6 +391,8 @@ pub struct Lookup {
     cond: Option<K>,
     pub kind: JoinKind,
     pub nright: usize,
+    /// Last lookup of a join chain delivering owned rows to a scan batch.
+    pub(super) row_batch: bool,
     /// The joined rows' columns anything reads (None: all).
     pub keep: Option<Box<[bool]>>,
     /// Scans made and rows fetched, for the statistics (`flush`).
@@ -624,6 +626,7 @@ impl Lookup {
             cond: cond_k,
             kind,
             nright,
+            row_batch: false,
             keep,
             loops: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
@@ -2030,7 +2033,7 @@ impl Lookup {
     }
 
     /// The join's rows for outer row `l` and its inner `rows` (`width` values a row), in
-    /// order, to `f`. `next`: a stage after this one makes each a row of its own, with room
+    /// order, to `f`. `next`: the consumer needs each as a row of its own, with room
     /// for that many more values (`pipe::spare`): the rows are made here, the inner rows'
     /// values moved into them, not copied (the caller is done with `rows`), and the last
     /// row's outer values too. `cp`: the stage's lists (`pipe::Copies`).
@@ -2047,6 +2050,7 @@ impl Lookup {
             _ => {
                 let keep = self.keep.as_deref();
                 let last = rows.len().saturating_sub(self.width);
+                let next = next.or(self.row_batch.then_some(0));
                 let Some(spare) = next.filter(|_| !rows.is_empty()) else {
                     for r in rows.chunks_exact(self.width) {
                         f(Joined::Pair { l: &l, r: super::pipe::Inner::plain(r), keep });

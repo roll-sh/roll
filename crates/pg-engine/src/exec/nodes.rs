@@ -8380,7 +8380,7 @@ impl NestLoopNode {
 
     /// Its inner scans as a stage a parallel scan's workers run (`lookup`), when they can
     /// be one.
-    fn lookup_stage(&mut self, ctx: &ExecCtx) -> Result<Option<Arc<super::pipe::Stage>>> {
+    fn lookup_stage(&mut self, ctx: &ExecCtx, output: bool) -> Result<Option<Arc<super::pipe::Stage>>> {
         // (A memoized inner side scans once per distinct key: its scans' counts differ.)
         if self.memo.is_some() || self.fixed || self.right.is_some() {
             return Ok(None);
@@ -8399,7 +8399,13 @@ impl NestLoopNode {
         // A worker reads multiple outer rows before handing back a match.
         let lk = lk.filter(|l| (!self.bitmap_outer && l.tie_index().is_none())
             || (self.batch_safe && l.accepts_bitmap_batch()));
-        let st = lk.map(|l| Arc::new(super::pipe::Stage::Lookup(Box::new(l))));
+        let st = lk.map(|mut l| {
+            // A row batch would copy the final pair immediately. Reserve space
+            // in the preceding join's rows and let the last match take them.
+            l.row_batch = output && matches!(&*self.left_plan, Plan::Join { .. })
+                && matches!(l.kind, JoinKind::Inner | JoinKind::Left);
+            Arc::new(super::pipe::Stage::Lookup(Box::new(l)))
+        });
         self.stage = st.clone();
         Ok(st)
     }
@@ -8822,7 +8828,7 @@ impl NestLoopNode {
         use super::pipe::Item;
         if !self.tried {
             self.tried = true;
-            if let Some(st) = self.lookup_stage(ctx)?
+            if let Some(st) = self.lookup_stage(ctx, true)?
                 && let Some(l) = self.left.pipeline(vec![st], None, ctx)?
             {
                 self.level = l + 1;
@@ -9134,7 +9140,7 @@ impl Node for NestLoopNode {
             return Ok(None);
         }
         let with_spec = spec.is_some();
-        let Some(st) = self.lookup_stage(ctx)? else {
+        let Some(st) = self.lookup_stage(ctx, above.is_empty() && !with_spec)? else {
             self.tried = !with_spec;
             return Ok(None);
         };
@@ -9377,6 +9383,8 @@ struct HashJoinNode {
     keep: Option<Box<[bool]>>,
     /// `keep` reads none of them (`reads_none`, asked once): its rows are of no columns.
     none: bool,
+    /// An inner hash join can consume its outer row at the final match.
+    take_last: bool,
     /// Its probes run in a parallel scan's workers below (`pipe`): the level of its rows
     /// (`pipe::ALL`: not).
     level: u8,
@@ -9632,6 +9640,7 @@ impl HashJoinNode {
         let keep = join_keep(need, cond.as_ref(), nleft + nright);
         HashJoinNode {
             none: reads_none(keep.as_deref()),
+            take_last: false,
             keep,
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
             carried: meta.hash_carried.clone(),
@@ -10642,6 +10651,11 @@ impl HashJoinNode {
                 }
             }
         }
+        // Preserve the outer buffer for batch file reads and leave merge
+        // joins, join filters and unmatched rows on their ordinary paths.
+        self.take_last = !self.none && !self.merge && self.kind == JoinKind::Inner
+            && self.cond.is_none() && matches!(&*self.left_plan, Plan::Join { .. })
+            && !self.batching.as_ref().is_some_and(|b| b.hj.batched());
         self.ready = true;
         Ok(Continue(()))
     }
@@ -10781,6 +10795,13 @@ impl HashJoinNode {
                     for &x in self.rerun.iter() {
                         eval(&self.lkeys[x], l, ctx)?;
                     }
+                }
+                if self.take_last && *i == span.1 {
+                    let Some((mut outer, ..)) = self.cur.take() else { unreachable!() };
+                    let r = t.inner(j);
+                    // Avoid doubling a wide outer row just to append a few columns.
+                    outer.reserve_exact(r.width());
+                    return Ok(Some(Item::Row(super::pipe::joined_from(outer, r, self.keep.as_deref()), level)));
                 }
                 // (Nothing above reads the joined row: one of no columns, `reads_none`.)
                 let combined = match none {

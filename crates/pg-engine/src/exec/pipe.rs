@@ -850,10 +850,14 @@ pub enum Stage {
 
 /// The values stages `from..` add to a row going through them in place: a row made before
 /// them is made with room for those (`Vec::with_capacity`), so each stage's `joined_from`
-/// extends it instead of moving it to a bigger allocation. (Not the last stage's: its rows go
-/// out as pairs, `Probe::emit`'s `own_last`, a row made of each only where one is needed.)
+/// extends it in place. Include the last lookup when it delivers owned
+/// rows to the batch. Partial aggregates can read a pair by reference.
 pub fn spare(stages: &[Arc<Stage>], from: usize) -> usize {
-    stages.get(from..stages.len().saturating_sub(1)).unwrap_or(&[]).iter().map(|s| match &**s {
+    let end = match stages.last().map(|s| &**s) {
+        Some(Stage::Lookup(l)) if l.row_batch => stages.len(),
+        _ => stages.len().saturating_sub(1),
+    };
+    stages.get(from..end).unwrap_or(&[]).iter().map(|s| match &**s {
         Stage::Hash(p) => p.nright,
         Stage::Lookup(l) => l.nright,
     }).sum()

@@ -1172,6 +1172,10 @@ const LOOKUP_QUERIES: &[&str] = &[
     // An error in a key at a late row; a key of another type (int4 meeting an int8).
     "SELECT count(*) FROM big b JOIN big2 c ON c.k = b.id * 10000 WHERE b.id > 214000",
     "SELECT count(*), sum(c.id) FROM big b JOIN big2 c ON c.k = b.id::int8 + 7 WHERE b.id < 5000",
+    // The last lookup in a chain returns three matches for the first c.id
+    // and a NULL-extended row for each of the other two. Keep both sides'
+    // text and the outer numeric intact across the last match and batch tails.
+    "SELECT b.id, b.x, c.id, c.v, d.id, d.v FROM big b LEFT JOIN big2 c ON c.k = b.id LEFT JOIN big2 d ON d.k = c.id WHERE b.id < 100",
     // Full index scans read by the workers (an index-only count, a grouping along an index).
     "SELECT count(*) FROM big2",
     "SELECT k, count(*), sum(id) FROM big2 WHERE id > 10 GROUP BY k HAVING sum(id) > 1000000",
@@ -1271,6 +1275,7 @@ fn parallel_lookups_match_serial_inner() {
     assert!(!a.is_empty(), "{stat_serial}");
     assert_eq!(b, a.iter().map(|x| 2 * x).collect::<Vec<_>>(), "{stat_serial} {stat_parallel}");
     assert!(serial[12][0].starts_with("ERROR: integer out of range"), "{:?}", serial[12]);
+    assert_eq!(serial[14].len(), 99 * 5);
     assert!(serial[0].len() > 1000, "{}", serial[0].len());
     assert!(serial[2].len() > 100, "{}", serial[2].len());
     assert!(serial[4].iter().any(|r| r.contains("Null")), "{:?}", &serial[4][..3]);
