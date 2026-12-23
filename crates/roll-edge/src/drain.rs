@@ -4,10 +4,10 @@
 //! SIGTERM, [`Drain::stop`] runs the stop in this order, so a client is moved once:
 //!
 //! 1. `/healthz` fails at once; the listeners keep accepting and serving while the NLB takes the
-//!    node out (its health check every 5 s, out after 2 failures, then deregistration: the delay,
-//!    15 s);
-//! 2. the listeners stop accepting (a connection that still arrives is refused, and its client
-//!    goes to another node), and keep-alive HTTP connections close after their request in flight;
+//!    node out (its health check every 5 s, out after 2 failures, then the NLB acting on it: the
+//!    delay, 40 s);
+//! 2. the listeners stop accepting (a connection that still arrives is refused, or hangs where a
+//!    supervisor holds the socket open: the delay has to outlast the NLB), and keep-alive HTTP connections close after their request in flight;
 //! 3. the products drain: each hands its tenants to other nodes and closes those tenants'
 //!    connections itself, gradually, as it lets each one go;
 //! 4. the edge closes the connections still open: the ones no product here owns (spliced on to

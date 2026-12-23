@@ -214,8 +214,9 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   `singleton(name)`; rolld passes `LocalSingleton` until the merge.
 - **Healthy** (`/healthz` 200) once a certificate is loaded and until SIGTERM. Then, in this
   order (`roll_edge::drain`), so a client moves once: `/healthz` fails at once; the public
-  listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (15 s) while the NLB takes the
-  node out; they stop accepting (a late connection is refused and goes to another node) and
+  listeners keep accepting and serving for `ROLL_EDGE_DRAIN_DELAY` (40 s) while the NLB takes the
+  node out, with the dashboard's server beside them until then; they stop accepting (a late
+  connection would hang on the socket the supervisor holds, so the delay outlasts the NLB) and
   keep-alive HTTP connections close after their request in flight; the products drain, each
   closing its own tenants' connections gradually as it hands them off (Redis over 2 s, CQL over
   a second, queues over the 5–10 s after their queues moved, since their connections don't need to
@@ -655,7 +656,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01 only |
 | `ROLL_DASHBOARD_UPSTREAM` | `http://127.0.0.1:3000` | the dashboard container in the same task |
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
-| `ROLL_EDGE_DRAIN_DELAY` | `15` | seconds the public listeners keep serving after `/healthz` starts failing |
+| `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
 | `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |

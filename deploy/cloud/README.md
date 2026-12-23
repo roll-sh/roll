@@ -774,8 +774,8 @@ stack update's change reaches the nodes even if a deploy got in its way.
   either to save money once losing a zone's capacity for a while is acceptable.
 - `InstanceType`, `InstanceType2` and `InstanceType3` (t4g.medium, c6g.large, c7g.large: same
   size) are tried in order, so one type running out in a zone doesn't stop a launch.
-- A stopping node drains: it fails its health check, the NLB takes it out within about 15 s, it
-  hands its leases over and exits, within 120 s. Spot's two-minute notice, scale-in and instance
+- A stopping node drains: it fails its health check, the NLB takes it out within about 25 s while it
+  goes on serving for 40 s, then it hands its leases over and exits, within 120 s. Spot's two-minute notice, scale-in and instance
   refreshes all drain the node first (ECS managed draining).
 - New ECS-optimized AMIs: update the stack (the launch template reads the latest AMI from SSM),
   then replace instances gradually:

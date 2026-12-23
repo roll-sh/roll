@@ -60,7 +60,7 @@ x-node: &node
     # queues' connection details name the edge's AMQPS port, so that one is published as it is too.
     ROLL_EDGE_KAFKA: 0.0.0.0:${ROLL_E2E_KAFKA_PORT:-29092}
     ROLL_EDGE_AMQPS: 0.0.0.0:${ROLL_E2E_AMQPS_PORT:-25671}
-    # The cloud waits 15 s for the NLB (checks every 5 s, 2 failures); HAProxy here checks every
+    # The cloud waits 40 s for the NLB (checks every 5 s, 2 failures); HAProxy here checks every
     # second, so 5 s covers it.
     ROLL_EDGE_DRAIN_DELAY: "5"
     # 90 in the cloud.
