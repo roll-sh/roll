@@ -1460,6 +1460,327 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
+/// A semi or anti probe reads a unique prefix in index order, not
+/// insertion order, and stops at its first qualifying row.
+#[test]
+fn modelled_prefix_first_match() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT (i+3)/4,i,CASE WHEN i<6 THEN 0 ELSE 1 END FROM generate_series(12000,1,-1) i; \
+             CREATE TABLE probe(i int,k int,v int,pad text); \
+             INSERT INTO probe SELECT i, CASE WHEN i=5 THEN NULL WHEN i=4 THEN 5000 ELSE i END, 0, repeat('x',100) \
+             FROM generate_series(1,12000) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_bitmapscan=off; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        for (neg, count) in [("", 2), ("NOT", 3)] {
+            let q = format!("SELECT count(*) FROM probe p WHERE p.i<=5 AND {neg} EXISTS \
+                             (SELECT 1 FROM t WHERE t.k=p.k AND t.v<>p.v)");
+            let before = ios_stats(&mut s);
+            let started = pg_engine::exec::lookup::started();
+            assert_eq!(out(&mut s, &q), [format!("[Int8({count})]")]);
+            // PostgreSQL 18.6 reads 4, 2, 1 and 0 entries. NULL starts no scan.
+            assert_eq!(delta(before, ios_stats(&mut s)), [4, 7, 7, 7]);
+            assert!(pg_engine::exec::lookup::started() > started, "{:?}", out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")));
+        }
+    });
+}
+
+/// Updating the first tuple of each four-way tie moves it to the last
+/// heap TID. A semi or anti probe must stop in TID order even if the
+/// entry that qualifies comes first in storage order.
+#[test]
+fn modelled_first_match_in_heap_order() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(TENTH).unwrap();
+        s.query(
+            "CREATE TABLE n3(k int, v int, pad text) WITH (fillfactor=100); \
+             INSERT INTO n3 SELECT (i+3)/4, CASE WHEN i%4=1 THEN 1 ELSE 0 END, repeat('y',60) FROM generate_series(1,12000) i; \
+             CREATE INDEX n3_k ON n3(k); UPDATE n3 SET pad=repeat('z',80) WHERE v=1; \
+             UPDATE n3 SET v=0 WHERE k%2=0 AND v=1; \
+             CREATE TABLE probe(i int,k int,v int,g int,pad text); \
+             INSERT INTO probe SELECT i,i%3001,i%2,i%7,repeat('x',100) FROM generate_series(1,12000) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) n3").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_bitmapscan=off; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        // PostgreSQL 18.6 reaches all four entries for v=1 and just the first for v=0.
+        for (n, neg, v, count, read) in [(40, "", 1, 20, 160), (3000, "", 1, 1500, 12000), (3000, "NOT", 0, 0, 3000)] {
+            let q = format!("SELECT count(*) FROM probe p WHERE p.i<={n} AND {neg} EXISTS \
+                             (SELECT 1 FROM n3 WHERE n3.k=p.k AND n3.v={v})");
+            let before = probe_stats(&mut s, "n3_k");
+            assert_eq!(out(&mut s, &q), [format!("[Int8({count})]")]);
+            assert_eq!(delta(before, probe_stats(&mut s, "n3_k")), [n, read, read, read], "{q}");
+        }
+    });
+}
+
+/// A bitmap probe with displaced inserts, joined on the first column
+/// of a composite primary key. The outer rows keep heap order and each
+/// probe returns its matches in the second column's order.
+#[test]
+fn modelled_bitmap_prefix_lookup() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT i % 2000, i / 2000, i FROM generate_series(5999,0,-1) i; \
+             CREATE TABLE probe (i int,k int,d int,pad text) WITH (fillfactor=70); \
+             INSERT INTO probe SELECT i, i%2000, i%100, CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0",
+        ).unwrap();
+        let join = "FROM probe LEFT JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let q = format!("SELECT array_agg(v) {join}");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on probe") && plan.contains("Index Scan using t_pkey"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, &q);
+        s.query("ROLLBACK; SET max_parallel_workers_per_gather=2").unwrap();
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::started();
+        let bitmap = pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(out(&mut s, &q) == serial, "prefix join order changed");
+        assert!(pg_engine::exec::lookup::started() > started, "no lookup");
+        assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(std::sync::atomic::Ordering::Relaxed) > bitmap, "no bitmap");
+        let after = ios_stats(&mut s);
+        assert_eq!(delta(before, after), [1800, 5400, 5400, 5400]);
+        assert_eq!(out(&mut s, &format!("SELECT v {join} LIMIT 1")), ["[Int4(10)]"]);
+        assert_eq!(delta(after, ios_stats(&mut s)), [1, 1, 1, 1]);
+
+        // A failing aggregate stops inside the bitmap. PostgreSQL 18.6
+        // fetched 212 outer rows, stopping at the last tie of probe 212.
+        let fetched = |s: &mut Session| {
+            let r = out(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let join = "FROM probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let err = format!("SELECT sum((CASE WHEN v=5824 THEN 'bad' ELSE '1' END)::int) {join}");
+        let mut counts = Vec::new();
+        for workers in [2, 0] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            let before = ios_stats(&mut s);
+            let outer = fetched(&mut s);
+            assert_eq!(s.query(&err).unwrap_err().code, "22P02");
+            counts.push((delta(before, ios_stats(&mut s)), fetched(&mut s) - outer));
+        }
+
+        // VACUUM leaves a redirect. The bitmap visits the HOT chain at
+        // its original line pointer, before the next physical tuple.
+        s.query("SET max_parallel_workers_per_gather=2; UPDATE probe SET pad=pad||'' WHERE i=10").unwrap();
+        s.query("VACUUM probe").unwrap();
+        let hot = out(&mut s, &format!("SELECT array_position(array_agg(probe.i),10),count(*) {join}"));
+        assert_eq!(hot, ["[Int4(1), Int8(5400)]"], "counts {counts:?}");
+        assert_eq!(counts, [([212, 636, 636, 636], 212); 2]);
+
+        // A prefix can produce multiple rows even on a unique index.
+        s.query("SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+        let q = "SELECT sum((CASE WHEN v = 2010 THEN 'bad' ELSE '1' END)::int) \
+                 FROM (VALUES (10),(11)) q(i) JOIN t ON t.k=q.i";
+        let before = ios_stats(&mut s);
+        let started = pg_engine::exec::lookup::serial_started();
+        assert_eq!(s.query(q).unwrap_err().code, "22P02");
+        assert!(pg_engine::exec::lookup::serial_started() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 2, 2, 2]);
+    });
+}
+
+fn prefix_error_setup(s: &mut Session) {
+    s.query(
+        "CREATE TABLE t (k int,b int,v int,PRIMARY KEY(k,b)); \
+         INSERT INTO t SELECT i%2000,i/2000,i FROM generate_series(5999,0,-1) i; \
+         CREATE TABLE probe (i int,k int,d int,pad text); \
+         INSERT INTO probe SELECT i,i%2000,i%100,CASE WHEN i%460<400 THEN repeat('p',300) ELSE '' END \
+         FROM generate_series(1,12000) i; CREATE INDEX probe_d ON probe(d)",
+    ).unwrap();
+    s.query("VACUUM (ANALYZE) t, probe").unwrap();
+    s.query(
+        "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+         SET enable_material=off; SET enable_memoize=off; SET enable_seqscan=off",
+    ).unwrap();
+}
+
+/// PostgreSQL 18.6 stops the outer scan on the row whose third inner
+/// match raises the error, including through a subquery boundary.
+#[test]
+fn prefix_error_outer_fetches() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        prefix_error_setup(&mut s);
+        let fetched = |s: &mut Session| {
+            let r = out(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let mut got = Vec::new();
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for clause in ["", "OFFSET 0", "LIMIT 1000"] {
+                let join = if clause.is_empty() {
+                    s.query("SET enable_bitmapscan=off").unwrap();
+                    "probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25".to_string()
+                } else {
+                    s.query("SET enable_bitmapscan=on").unwrap();
+                    format!("(SELECT * FROM probe WHERE d>=10 AND d<25 {clause}) p JOIN t ON t.k=p.k")
+                };
+                let q = format!("SELECT sum((CASE WHEN v=5824 THEN 'bad' ELSE '1' END)::int) FROM {join}");
+                let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                let scan = if clause.is_empty() { "Index Scan using probe_d" } else { "Bitmap Heap Scan on probe" };
+                assert!(plan.contains(scan) && plan.contains("Index Scan using t_pkey"), "{plan}");
+                let before = ios_stats(&mut s);
+                let outer = fetched(&mut s);
+                assert_eq!(s.query(&q).unwrap_err().code, "22P02");
+                let inner = delta(before, ios_stats(&mut s));
+                let n = if clause.is_empty() { 1700 } else { 310 };
+                assert_eq!(inner, [n, 3 * n, 3 * n, 3 * n], "{plan}");
+                got.push(fetched(&mut s) - outer);
+            }
+        }
+        assert_eq!(got, [1700, 310, 310, 1700, 310, 310]);
+    });
+}
+
+/// A failing outer row leaves the preceding probes complete. PostgreSQL
+/// 18.6 reaches i=3010 after 33 index rows or 490 bitmap rows.
+#[test]
+fn prefix_error_inner_probes() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        prefix_error_setup(&mut s);
+        s.query(
+            "CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i; \
+             CREATE TABLE tn (k int,b int,v int); INSERT INTO tn SELECT * FROM t; CREATE INDEX tn_k ON tn(k)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) u, tn").unwrap();
+        let filter = "FROM probe JOIN t ON t.k=probe.k WHERE d>=10 AND d<25 AND \
+                      (CASE WHEN probe.i=3010 THEN 'bad' ELSE '1' END)::int=1";
+        let projected = "SELECT count(*), count(x) FROM (SELECT k, 1/(i-3010) x FROM probe \
+                         WHERE d>=10 AND d<25 OFFSET 0) p JOIN t ON t.k=p.k";
+        let joined = "SELECT count(*) FROM probe JOIN u ON u.i=probe.i AND \
+                      (CASE WHEN u.w=3010 THEN 'bad' ELSE '1' END)::int=1 JOIN t ON t.k=probe.k WHERE d>=10 AND d<25";
+        let count = format!("SELECT count(*) {filter}");
+        let array = format!("SELECT array_length(array_agg(v),1) {filter}");
+        let ties = count.replace("JOIN t ON t.k", "JOIN tn ON tn.k");
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for (bitmap, probes) in [("off", 33), ("on", 490)] {
+                s.query(&format!("SET enable_bitmapscan={bitmap}")).unwrap();
+                for (q, code, index) in [
+                    (count.as_str(), "22P02", "t_pkey"),
+                    (&array, "22P02", "t_pkey"),
+                    (projected, "22012", "t_pkey"),
+                    (joined, "22P02", "t_pkey"),
+                    (&ties, "22P02", "tn_k"),
+                ] {
+                    let before = probe_stats(&mut s, index);
+                    assert_eq!(s.query(q).unwrap_err().code, code);
+                    let rows = probes * 3;
+                    assert_eq!(delta(before, probe_stats(&mut s, index)), [probes, rows, rows, rows],
+                        "{q}, bitmap={bitmap}, workers={workers}");
+                }
+            }
+        }
+    });
+}
+
+/// A failed hash build in the outer plan must first count the probe
+/// that PostgreSQL's ExecHashJoin reads before starting its Hash.
+#[test]
+fn lookup_hash_build_error() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        prefix_error_setup(&mut s);
+        s.query("CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i").unwrap();
+        s.query("VACUUM (ANALYZE) u").unwrap();
+        s.query("SET enable_hashjoin=on").unwrap();
+        let scans = |s: &mut Session| {
+            let r = out(s, "SELECT seq_scan FROM pg_stat_user_tables WHERE relname='probe'");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap()
+        };
+        let query = |full| {
+            let key = if full { "AND t.b=1" } else { "" };
+            format!("SELECT count(*) FROM probe JOIN u ON u.w=probe.i JOIN t ON t.k=probe.k {key} \
+                     WHERE probe.d>=10 AND probe.d<25 AND u.i<3000 AND \
+                     (CASE WHEN u.i=2990 THEN 'bad' ELSE '1' END)::int=1")
+        };
+        for workers in [0, 2] {
+            s.query(&format!("SET max_parallel_workers_per_gather={workers}")).unwrap();
+            for (bitmap, seq, full, expected) in [
+                ("on", "off", true, [1, 1800, 0, 1]),
+                ("on", "off", false, [1, 1800, 0, 1]),
+                ("off", "off", false, [1, 1, 1, 1]),
+                ("off", "on", false, [0, 0, 0, 0]),
+            ] {
+                s.query(&format!("SET enable_bitmapscan={bitmap}; SET enable_seqscan={seq}")).unwrap();
+                let q = query(full);
+                let before = probe_stats(&mut s, "probe_d");
+                let n = scans(&mut s);
+                assert_eq!(s.query(&q).unwrap_err().code, "22P02");
+                assert_eq!(delta(before, probe_stats(&mut s, "probe_d")), expected, "{workers} {bitmap} {seq} {full}");
+                assert_eq!(scans(&mut s) - n, i64::from(seq == "on"));
+            }
+        }
+
+        // Without any outer row the failing build must stay unobserved,
+        // even when a declined pipeline falls back to the serial join.
+        s.query("SET enable_seqscan=off; DELETE FROM probe WHERE d>=10 AND d<25").unwrap();
+        assert_eq!(out(&mut s, &query(true)), ["[Int8(0)]"]);
+    });
+}
+
+/// Above the heap model's size limit, an outer failure can still
+/// interrupt a batch of unique probes. Count every preceding lookup.
+#[test]
+fn lookup_error_past_heap_model() {
+    on_session_thread(|| {
+        pg_engine::exec::sizing::with_max_versions(1000, || {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = open_tenth(dir.path());
+            let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            prefix_error_setup(&mut s);
+            s.query("CREATE TABLE u (i int PRIMARY KEY, w int); INSERT INTO u SELECT i,i FROM generate_series(1,12000) i").unwrap();
+            s.query("VACUUM (ANALYZE) u").unwrap();
+            s.query("SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+            let q = "SELECT count(*) FROM probe JOIN u ON u.i=probe.i WHERE d>=10 AND d<25 AND \
+                     (CASE WHEN probe.i=3010 THEN 'bad' ELSE '1' END)::int=1";
+            let outer = probe_stats(&mut s, "probe_d");
+            let inner = probe_stats(&mut s, "u_pkey");
+            assert_eq!(s.query(q).unwrap_err().code, "22P02");
+            let done = delta(outer, probe_stats(&mut s, "probe_d"))[3] - 1;
+            assert!(done > 1);
+            assert_eq!(delta(inner, probe_stats(&mut s, "u_pkey")), [done; 4]);
+        });
+    });
+}
+
 /// Equal keys in a nonunique index are in heap order, even after inserts
 /// reuse space near the start of the heap. Compare the full join with the
 /// same snapshot through the serial path and check PostgreSQL's scan counts.
@@ -2041,6 +2362,84 @@ fn modelled_bitmap_aggregate() {
         let started = inline_started();
         assert_eq!(out(&mut s, &q), out(&mut s, "SELECT 1359::bigint, 1530.25"));
         assert_eq!(inline_started(), started);
+    });
+}
+
+/// The bitmap visits rows in heap order even when inserts fill earlier
+/// pages. Compare the hash groups in output order with a serial run.
+#[test]
+fn modelled_bitmap_groups() {
+    on_session_thread(|| {
+        use pg_engine::exec::parscan::{inline_started, started_here};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t(k int, d int, v numeric(15,2), pad text) WITH (fillfactor=70); \
+             INSERT INTO t SELECT CASE WHEN i%11<>0 THEN i%67 END, i%100, \
+             CASE WHEN i%19<>0 THEN (i%37)*0.01 END, CASE WHEN i%460<400 THEN repeat('x',760) ELSE '' END \
+             FROM generate_series(1,12000) i; CREATE INDEX t_pkey ON t(d)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("SET enable_seqscan=off; SET enable_indexscan=off; SET max_parallel_workers_per_gather=0").unwrap();
+        let q = "SELECT k, count(*), sum(v*(1-v)) FROM t WHERE d>=10 AND d<25 GROUP BY k";
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan") && plan.contains("HashAggregate"), "{plan}");
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        assert_eq!(serial.len(), 68);
+        let before = ios_stats(&mut s);
+        let started = inline_started();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(inline_started() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 1800, 0, 1800]);
+
+        s.query("SET max_parallel_workers_per_gather=2").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+
+        // A failing argument cannot precharge every selected row.
+        let started = started_here();
+        for (expr, code) in [("1/(d-10)", "22012"), ("d::numeric(1,0)", "22003")] {
+            let bad = format!("SELECT k, sum({expr}) FROM t WHERE d>=10 AND d<25 GROUP BY k");
+            let before = ios_stats(&mut s);
+            assert_eq!(s.query(&bad).unwrap_err().code, code);
+            assert_eq!(started_here(), started);
+            assert_eq!(delta(before, ios_stats(&mut s)), [1, 1800, 0, 1]);
+        }
+
+        // The groups fit even when a group per selected row would not.
+        s.query("SET work_mem='64kB'").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+
+        // Leave the distinct count stale. The hash table spills after
+        // parts have started. Keep serial spill order and charge one scan.
+        s.query("INSERT INTO t SELECT i, i%100, i*0.01, '' FROM generate_series(12001,24000) i").unwrap();
+        s.query("VACUUM t").unwrap();
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        assert_eq!(serial.len(), 1868);
+        let before = ios_stats(&mut s);
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert!(started_here() > started);
+        assert_eq!(delta(before, ios_stats(&mut s)), [1, 3600, 0, 3600]);
+
+        // A HOT successor is visited at its chain root. Compare at the
+        // new work_mem and in the new heap order after the update.
+        s.query("RESET work_mem; UPDATE t SET pad=pad||'' WHERE d=10").unwrap();
+        s.query("VACUUM t").unwrap();
+        s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+        let serial = out(&mut s, q);
+        s.query("ROLLBACK").unwrap();
+        let started = started_here();
+        assert_eq!(out(&mut s, q), serial);
+        assert_eq!(started_here(), started);
     });
 }
 
@@ -3762,11 +4161,15 @@ fn reordered_heaps_through_batches_inner() {
 
 /// `t_pkey`'s idx_scan, idx_tup_read, idx_tup_fetch, and the table's idx_tup_fetch.
 fn ios_stats(s: &mut Session) -> [i64; 4] {
+    probe_stats(s, "t_pkey")
+}
+
+fn probe_stats(s: &mut Session, index: &str) -> [i64; 4] {
     out(s, "SELECT pg_stat_force_next_flush()");
     let r = out(
         s,
-        "SELECT i.idx_scan, i.idx_tup_read, i.idx_tup_fetch, t.idx_tup_fetch FROM pg_stat_user_indexes i \
-         JOIN pg_stat_user_tables t USING (relid) WHERE i.indexrelname = 't_pkey'",
+        &format!("SELECT i.idx_scan, i.idx_tup_read, i.idx_tup_fetch, t.idx_tup_fetch FROM pg_stat_user_indexes i \
+         JOIN pg_stat_user_tables t USING (relid) WHERE i.indexrelname = '{index}'"),
     );
     let n: Vec<i64> = r[0].split("Int8(").skip(1).map(|x| x[..x.find(')').unwrap()].parse().unwrap()).collect();
     [n[0], n[1], n[2], n[3]]
@@ -3822,6 +4225,51 @@ fn modelled_index_group_stream() {
         s.query("UPDATE t SET v = v + 1 WHERE k = 0 AND id = 23").unwrap();
         assert_eq!(out(&mut s, q), serial.0);
         assert_eq!(workers(), before + 2, "prunable page");
+    });
+}
+
+#[test]
+fn modelled_index_only_hash_probe() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::PAR_INDEX_WORKERS;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t(k int, id int, v int, pad text, PRIMARY KEY(k,id)) WITH (fillfactor=75); \
+             INSERT INTO t SELECT i%503, i, i%7, repeat('x',100) FROM generate_series(1,12000) i; \
+             CREATE TABLE u(k int,z int); INSERT INTO u SELECT i, i%5 FROM generate_series(1,47) i; \
+             CREATE TABLE x(id int, label varchar(100)); INSERT INTO x VALUES(7,'bad'),(17,'bad'),(23,'skip')",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query(
+            "ANALYZE u; SET enable_seqscan=off; SET enable_bitmapscan=off; \
+             SET enable_mergejoin=off; SET enable_nestloop=off; SET min_parallel_index_scan_size=0; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        let q = "SELECT u.z, count(DISTINCT t.id) FROM t JOIN u ON t.k=u.k \
+                 WHERE t.id NOT IN (SELECT id FROM x WHERE label LIKE '%bad%') GROUP BY u.z ORDER BY 1";
+        let workers = || PAR_INDEX_WORKERS.with(|v| v.get());
+        let before = workers();
+        // Without stats on x, PostgreSQL sees the bad escape only
+        // while checking the first index entry.
+        let a = ios_stats(&mut s);
+        assert_eq!(s.query(&q.replace("%bad%", r"%b\")).unwrap_err().code, "22025");
+        assert_eq!(delta(a, ios_stats(&mut s)), [1, 1, 0, 0]);
+        s.query("ANALYZE x").unwrap();
+        let a = ios_stats(&mut s);
+        // PostgreSQL 18.6 counts even entries whose probe has no match.
+        let expected = [216, 240, 238, 216, 216].into_iter().enumerate()
+            .map(|(i, n)| format!("[Int4({i}), Int8({n})]")).collect::<Vec<_>>();
+        assert_eq!(out(&mut s, q), expected);
+        assert_eq!(delta(a, ios_stats(&mut s)), [1, 12000, 0, 0]);
+        assert_eq!(workers(), before + 1, "{:?}", out(&mut s, &format!("EXPLAIN {q}")));
+        s.query("INSERT INTO x VALUES(NULL,'bad')").unwrap();
+        assert!(out(&mut s, q).is_empty());
+        assert_eq!(workers(), before + 2);
+        s.query("DELETE FROM x WHERE id IS NULL; UPDATE t SET v=42 WHERE id=1").unwrap();
+        assert_eq!(out(&mut s, q), expected);
+        assert_eq!(workers(), before + 2, "page no longer all-visible");
     });
 }
 

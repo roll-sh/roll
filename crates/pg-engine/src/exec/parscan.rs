@@ -515,6 +515,19 @@ impl<F> DisplacedFill<F> {
         DisplacedFill { inner, skip: Vec::new(), put: Vec::new(), batch: RowBatch::default(), at: (0, 0), done: false, lz: LazyRows::default(), count: None }
     }
 
+    /// Apply the bitmap before restoring heap order. KeyedFill walks
+    /// ascending keys. A displaced row is put back only if selected,
+    /// before the next selected key at or past its original anchor.
+    pub(super) fn keyed(mut self, set: Arc<KeySet>) -> DisplacedFill<KeyedFill<F>> {
+        let mut at = usize::MAX;
+        self.skip.retain(|k| set.has(&mut at, k));
+        self.put.retain(|(_, _, k, _)| set.has(&mut at, k));
+        let mut out = DisplacedFill::new(KeyedFill::new(self.inner, set));
+        out.skip = self.skip;
+        out.put = self.put;
+        out
+    }
+
     /// Its lists in order.
     pub fn ready(mut self) -> Self {
         self.skip.sort_unstable();
@@ -827,6 +840,17 @@ impl KeySet {
 
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
+    }
+
+    /// Undo `word` for a bitmap whose aggregate must spill the original
+    /// rows. The prefix was stored in native order, the suffix left-aligned.
+    pub(super) fn data_keys(&self) -> Vec<Vec<u8>> {
+        self.words.iter().map(|word| {
+            let mut k = Vec::with_capacity(self.len);
+            k.extend_from_slice(&self.prefix.to_ne_bytes());
+            k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
+            k
+        }).collect()
     }
 
     /// Whether `key` is one of the set's. `at`: the first of its words not below the last

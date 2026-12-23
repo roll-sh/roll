@@ -1021,7 +1021,9 @@ impl Engine {
         // After a crash, unlogged relations come back empty (before prepared transactions
         // take their locks again).
         let mut reset = Vec::new();
-        if self.unlogged_reset.lock().remove(&entry.oid) {
+        // Opening serializes retries. Keep the marker until prepared
+        // recovery has also filtered its writes to the reset relations.
+        if self.unlogged_reset.lock().contains(&entry.oid) {
             reset = db.reset_unlogged()?;
             if !reset.is_empty() {
                 info!(database = %entry.name, relations = reset.len(), "reset unlogged relations");
@@ -1035,6 +1037,7 @@ impl Engine {
                 let _ = self.save(&r);
             }
         }
+        self.unlogged_reset.lock().remove(&entry.oid);
         // (The change stream's floors hold back for the prepared ones' ids, running now.)
         self.repl.opened(&db);
         // The models its last clean close kept (valid until the next one; dropped now if
@@ -2717,31 +2720,26 @@ impl Cluster for Engine {
                 format!("database \"{name}\" already exists"),
             ));
         }
-        let source = match template {
-            None | Some("template0" | "template1") => None,
-            Some(t) => {
-                let e = self.entry(t).ok_or_else(|| {
-                    Error::new(
-                        code::INVALID_CATALOG_NAME,
-                        format!("template database \"{t}\" does not exist"),
-                    )
-                })?;
-                if let (n, p) = self.count_other_backends(e.oid)
-                    && n + p > 0
-                {
-                    let mut err = Self::busy_with(t, n, p);
-                    err.message = format!("source database \"{t}\" is being accessed by other users");
-                    return Err(err);
-                }
-                Some(e)
-            }
-        };
+        let t = template.unwrap_or("template1");
+        let src = self.entry(t).ok_or_else(|| {
+            Error::new(code::INVALID_CATALOG_NAME, format!("template database \"{t}\" does not exist"))
+        })?;
+        // Built-in templates bootstrap fresh storage, but a pending
+        // prepared transaction still prevents using one as the source.
+        let bootstrap = matches!(t, "template0" | "template1");
+        if (!bootstrap || self.twophase.in_database(src.oid) != 0)
+            && let (n, p) = self.count_other_backends(src.oid)
+            && n + p > 0
+        {
+            let mut err = Self::busy_with(t, n, p);
+            err.message = format!("source database \"{t}\" is being accessed by other users");
+            return Err(err);
+        }
         let oid = self.oids.take(0, 1);
         let dir = self.db_dir(oid);
-        if let Some(src) = &source {
+        if !bootstrap {
             // A copy of a quiet database: its files are complete once it's closed (and stay
             // so while it is kept closed).
-            let t = template.unwrap_or_default();
             let _closed = self.close_now(src.oid, |n| Self::source_busy(t, n))?;
             copy_dir(&self.db_dir(src.oid), &dir, self.opts.sync)?;
         } else {

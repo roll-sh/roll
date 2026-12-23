@@ -70,8 +70,14 @@ pub(super) fn unsettled(out: &mut Vec<&'static str>) {
 
 impl Binder<'_, '_> {
     pub fn bind_expr(&mut self, n: &Node) -> Result<Expr> {
+        self.bind_expr_with_origin(n, &mut (0, 0))
+    }
+
+    /// Only a direct column reference supplies an origin. Bind subexpressions
+    /// through bind_expr so their columns cannot become the target's origin.
+    pub(super) fn bind_expr_with_origin(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         if self.levels.last().is_none_or(|l| l.st.pass_marks.is_empty()) {
-            return self.bind_expr_unmarked(n);
+            return self.bind_expr_unmarked(n, origin);
         }
         // (A grouping key's occurrence inside a select-list item or HAVING, not the whole
         // item: `SelectState::pass_marks`. Marked as `SqlSyntax(SqlSyntax(_))`, which is
@@ -85,22 +91,22 @@ impl Binder<'_, '_> {
             && !matches!(inner(n), Some(NodeEnum::AConst(_)))
             && lv.st.pass_marks.contains(&super::select::strip_locations(&format!("{n:?}")));
         self.level().st.pass_depth += 1;
-        let r = self.bind_expr_unmarked(n);
+        let r = self.bind_expr_unmarked(n, origin);
         self.level().st.pass_depth -= 1;
         let e = r?;
         Ok(if mark { Expr::SqlSyntax(Box::new(Expr::SqlSyntax(Box::new(e)))) } else { e })
     }
 
-    fn bind_expr_unmarked(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_expr_unmarked(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         // Collations are checked once per expression, when the whole of it is bound
         // (assign_query_collations), not for each subexpression again: that was quadratic
         // in the expression's depth.
         let lvl = self.levels.len();
         if self.expr_top == lvl {
-            return self.bind_node(n);
+            return self.bind_node(n, origin);
         }
         let outer = std::mem::replace(&mut self.expr_top, lvl);
-        let r = self.bind_node(n);
+        let r = self.bind_node(n, origin);
         self.expr_top = outer;
         let e = r?;
         // Different explicit collations meeting is an error (assign_collations).
@@ -112,27 +118,27 @@ impl Binder<'_, '_> {
         Ok(e)
     }
 
-    fn bind_node(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_node(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         // (transformExprRecurse's check_stack_depth.)
-        crate::stack::guard(|| self.bind_node_here(n))
+        crate::stack::guard(|| self.bind_node_here(n, origin))
     }
 
-    fn bind_node_here(&mut self, n: &Node) -> Result<Expr> {
+    fn bind_node_here(&mut self, n: &Node, origin: &mut (u32, i16)) -> Result<Expr> {
         let Some(e) = inner(n) else {
             return Err(crate::error::internal("empty expression node"));
         };
         match e {
-            NodeEnum::ColumnRef(c) => self.bind_column_ref(c),
+            NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
             NodeEnum::AConst(c) => Ok(self.bind_const(c)?),
-            NodeEnum::TypeCast(tc) => self.bind_type_cast(tc),
+            NodeEnum::TypeCast(tc) => self.bind_type_cast(tc, origin),
             NodeEnum::AExpr(a) => self.bind_aexpr(a),
             NodeEnum::BoolExpr(b) => self.bind_bool_expr(b),
             NodeEnum::NullTest(t) => {
                 self.whole_var_ref = false;
                 let arg = self.bind_expr(t.arg.as_deref().unwrap())?;
                 if let Expr::Param(i, DataType::Unknown) = &arg {
-                    self.untyped_params.push(*i);
+                    self.leave_untyped(*i);
                 }
                 let whole_var = std::mem::take(&mut self.whole_var_ref);
                 let not = t.nulltesttype == pb::NullTestType::IsNotNull as i32;
@@ -295,7 +301,7 @@ impl Binder<'_, '_> {
                     } else {
                         let e = self.bind_expr(a)?;
                         if let Expr::Param(i, DataType::Unknown) = &e {
-                            self.untyped_params.push(*i);
+                            self.leave_untyped(*i);
                         }
                         args.push(e);
                     }
@@ -312,10 +318,10 @@ impl Binder<'_, '_> {
                     .enumerate()
                     .map(|(i, a)| (format!("f{}", i + 1), a.ty()))
                     .collect();
-                let ty = self.with_field_colls(DataType::row(fields), &args);
+                let ty = self.with_field_types(DataType::row(fields), &args);
                 Ok(Expr::Row(args, ty))
             }
-            NodeEnum::AIndirection(ind) => self.bind_indirection(ind),
+            NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
                 let coll = names(&c.collname);
                 let arg = self.bind_expr(c.arg.as_deref().unwrap())?;
@@ -420,7 +426,7 @@ impl Binder<'_, '_> {
 
     // ── names ──
 
-    fn bind_column_ref(&mut self, c: &pb::ColumnRef) -> Result<Expr> {
+    fn bind_column_ref(&mut self, c: &pb::ColumnRef, origin: &mut (u32, i16)) -> Result<Expr> {
         let fs = fields(c);
         let loc = c.location;
         let names: Vec<&str> = fs
@@ -445,7 +451,7 @@ impl Binder<'_, '_> {
                     loc,
                 ));
             }
-            if let Some(e) = self.find_rel_row(&names, loc)? {
+            if let Some(e) = self.find_rel_row(&names, loc, origin)? {
                 return Ok(e);
             }
             // A PL/pgSQL row or record variable: `new.*` is the variable itself.
@@ -479,17 +485,17 @@ impl Binder<'_, '_> {
         }
         match names.as_slice() {
             [col] => {
-                if let Some(e) = self.find_column(None, col, loc)? {
+                if let Some(e) = self.find_column_with_origin(None, col, loc, origin)? {
                     return Ok(e);
                 }
                 // A bare relation name is a whole-row reference.
-                if let Some(e) = self.find_rel_row(&[col], loc)? {
+                if let Some(e) = self.find_rel_row(&[col], loc, origin)? {
                     return Ok(e);
                 }
                 Err(self.missing_column(None, col, loc))
             }
             [rel, col] => {
-                if let Some(e) = self.find_column(Some(&[rel]), col, loc)? {
+                if let Some(e) = self.find_column_with_origin(Some(&[rel]), col, loc, origin)? {
                     return Ok(e);
                 }
                 // As in Postgres, `a.b` is never `column.field` (that's `(a).b` or `t.a.b`).
@@ -503,7 +509,7 @@ impl Binder<'_, '_> {
                 Err(self.missing_rel(rel, loc))
             }
             [schema, rel, col] => {
-                if let Some(e) = self.find_column(Some(&[schema, rel]), col, loc)? {
+                if let Some(e) = self.find_column_with_origin(Some(&[schema, rel]), col, loc, origin)? {
                     return Ok(e);
                 }
                 if let Some(base) = self.find_column(Some(&[schema]), rel, loc)? {
@@ -536,7 +542,7 @@ impl Binder<'_, '_> {
                         loc,
                     ));
                 }
-                match self.find_column(Some(&[schema, rel]), col, loc)? {
+                match self.find_column_with_origin(Some(&[schema, rel]), col, loc, origin)? {
                     Some(e) => Ok(e),
                     None => Err(self.missing_rel(rel, loc)),
                 }
@@ -603,7 +609,7 @@ impl Binder<'_, '_> {
             // entry: its `*SELECT* n` / `*VALUES*` relations are among the unreachable.)
             if r.anonymous
                 || r.join_rte
-                || r.exists_col.is_some()
+                || (r.qualified_only && r.exists_col.is_some())
                 || (r.alias.is_empty() && r.table.is_none() && r.rel.is_none())
             {
                 continue;
@@ -796,7 +802,13 @@ impl Binder<'_, '_> {
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
             Expr::Field(r, f, t) if matches!(**r, Expr::Outer(1, ..)) => {
-                Some(match self.inline_arg(lvl, r)? {
+                let record = self.inline_arg(lvl, r)?;
+                // A plain constant would lose the field's declared domain.
+                // Keep the FieldSelect over the constant record in that case.
+                if l.var_conflict.is_some() && self.declared_domain(e).is_some() {
+                    return Some(Expr::Field(Box::new(record), *f, t.clone()));
+                }
+                Some(match record {
                     Expr::Const(Value::Record(v), _) => {
                         Expr::Const(v.get(*f).cloned().unwrap_or(Value::Null), t.clone())
                     }
@@ -814,6 +826,16 @@ impl Binder<'_, '_> {
         qual: Option<&[&str]>,
         col: &str,
         loc: i32,
+    ) -> Result<Option<Expr>> {
+        self.find_column_with_origin(qual, col, loc, &mut (0, 0))
+    }
+
+    fn find_column_with_origin(
+        &mut self,
+        qual: Option<&[&str]>,
+        col: &str,
+        loc: i32,
+        origin: &mut (u32, i16),
     ) -> Result<Option<Expr>> {
         // PL/pgSQL variables visible from here, and how they compete with columns.
         let pl = self
@@ -875,7 +897,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     // RETURNING's old / new, and a rule action's, are only reached by name.
-                    None if r.exists_col.is_some() || r.qualified_only => {}
+                    None if r.qualified_only => {}
                     None => {
                         for c in r.cols.iter().filter(|c| {
                             !c.hidden
@@ -935,7 +957,7 @@ impl Binder<'_, '_> {
                             .iter()
                             .filter(|r| match qual {
                                 Some(q) => Self::rel_matches(r, q),
-                                None => r.exists_col.is_none() && !r.qualified_only,
+                                None => !r.qualified_only,
                             })
                             .find_map(|r| {
                                 vr.iter()
@@ -1013,7 +1035,7 @@ impl Binder<'_, '_> {
                 && crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == col)
                 && scope.rels.iter().any(|r| {
                     r.table.is_some()
-                        && qual.map_or(r.exists_col.is_none() && !r.qualified_only, |q| {
+                        && qual.map_or(!r.qualified_only, |q| {
                             Self::rel_matches(r, q)
                         })
                 })
@@ -1106,6 +1128,9 @@ impl Binder<'_, '_> {
                 return Err(lateral_ref_error(refname, lat, loc));
             }
             if let Some(e) = found {
+                // Capture the named column before a virtual generation expression
+                // or an updatable view's RETURNING expression hides its identity.
+                *origin = used;
                 self.note_col(used.0, used.1);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
@@ -1155,7 +1180,7 @@ impl Binder<'_, '_> {
         for r in &scope.rels {
             // (Unqualified, a relation inside a JOIN is reached through the join, which
             // has no system columns.)
-            if qual.map_or(r.exists_col.is_some() || r.qualified_only || r.in_join, |q| {
+            if qual.map_or(r.qualified_only || r.in_join, |q| {
                 !Self::rel_matches(r, q)
             }) {
                 continue;
@@ -1200,7 +1225,12 @@ impl Binder<'_, '_> {
     }
 
     /// Whole-row reference to a relation.
-    fn find_rel_row(&mut self, qual: &[&str], loc: i32) -> Result<Option<Expr>> {
+    fn find_rel_row(
+        &mut self,
+        qual: &[&str],
+        loc: i32,
+        origin: &mut (u32, i16),
+    ) -> Result<Option<Expr>> {
         for lvl in self.visible_levels().collect::<Vec<_>>() {
             let Some(r) = self.levels[lvl]
                 .scope
@@ -1259,6 +1289,7 @@ impl Binder<'_, '_> {
                 }
                 return Ok(Some(self.lift(lvl, e)));
             }
+            *origin = (table.unwrap_or(0), 0);
             self.whole_var_ref = r.whole_var;
             let row_ref = super::refs::RowRef {
                 loc,
@@ -1306,7 +1337,7 @@ impl Binder<'_, '_> {
                 }
                 _ => {
                     let exprs: Vec<Expr> = cols.iter().map(|(_, e)| e.clone()).collect();
-                    self.with_field_colls(DataType::row(fields), &exprs)
+                    self.with_field_types(DataType::row(fields), &exprs)
                 }
             };
             let mut row = Expr::Row(cols.into_iter().map(|(_, e)| e).collect(), ty.clone());
@@ -1318,7 +1349,7 @@ impl Binder<'_, '_> {
                     ty: ty.clone(),
                 };
             }
-            // RETURNING old / new: NULL when there is no such row.
+            // RETURNING old / new or a MERGE source: NULL when there is no such row.
             if let Some(c) = exists {
                 row = Expr::Case {
                     operand: None,
@@ -1486,6 +1517,12 @@ impl Binder<'_, '_> {
             }
             self.params.resize(i + 1, DataType::Unknown);
         }
+        if matches!(self.params[i], DataType::Unknown) {
+            if self.unknown_params.len() <= i {
+                self.unknown_params.resize(i + 1, Default::default());
+            }
+            self.unknown_params[i].location.get_or_insert(loc);
+        }
         // (A void parameter stays one: a function call drops it as an argument; so does one
         // declared as a domain, whose type the result keeps.)
         if self.param_consts
@@ -1525,7 +1562,7 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn bind_type_cast(&mut self, tc: &pb::TypeCast) -> Result<Expr> {
+    fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
         let tn = tc.type_name.as_ref().unwrap();
         let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
         if self.refs.is_some() {
@@ -1605,7 +1642,8 @@ impl Binder<'_, '_> {
                 .map_err(|e| with_pos(e, tc.location))?;
             return Ok(Expr::Relabel(Box::new(e), ty));
         }
-        let e = self.bind_expr(arg)?;
+        let mut source = (0, 0);
+        let e = self.bind_expr_with_origin(arg, &mut source)?;
         // coerce_type: an unknown NULL cast to anyarray / anyrange / ... is a constant of that
         // pseudo-type (anyelement and the other "any" types leave it unknown).
         if matches!(e, Expr::Const(Value::Null, DataType::Unknown))
@@ -1642,6 +1680,10 @@ impl Binder<'_, '_> {
             && self.declared_domain(&e).is_some();
         if relabel {
             return Ok(Expr::Relabel(Box::new(e), ty));
+        }
+        // A no-op cast leaves the original Var in the target list.
+        if source.0 != 0 && domain.is_none() && e.ty() == ty {
+            *origin = source;
         }
         Self::record_to_composite(&e, &ty).map_err(|x| with_pos(x, if tc.location >= 0 { tc.location } else { ast::location(arg) }))?;
         let out = self.cast_explicit(e, &ty).map_err(|e| {
@@ -1800,7 +1842,7 @@ impl Binder<'_, '_> {
             return Ok(None);
         }
         let (row, array) = match ty {
-            DataType::Row(r) if r.oid != 0 => (r.clone(), false),
+            DataType::Row(r) if r.oid != 0 || r.domains.is_some() => (r.clone(), false),
             DataType::Array(e) => match &**e {
                 DataType::Row(r) if r.oid != 0 => (r.clone(), true),
                 _ => return Ok(None),
@@ -2691,10 +2733,15 @@ impl Binder<'_, '_> {
         crate::types::collation::for_type(&self.cat, &ty)
     }
 
-    /// An anonymous row type over `args` with the field collations they derive other than
-    /// the default (`RowType::colls`).
-    fn with_field_colls(&self, ty: DataType, args: &[Expr]) -> DataType {
-        let DataType::Row(rt) = &ty else { return ty };
+    /// Capture field collations and declared domains before this query level
+    /// loses their source columns. Record comparisons need the declared OIDs.
+    fn with_field_types(&self, mut ty: DataType, args: &[Expr]) -> DataType {
+        let DataType::Row(rt) = &mut ty else { return ty };
+        if !self.deparse && !self.cat.no_field_domains() {
+            // Even all-base fields are known here. A CASE or UNION of
+            // differing descriptors loses that information in unify_types.
+            Arc::make_mut(rt).domains = Some(args.iter().map(|arg| self.declared_domain(arg)).collect());
+        }
         let colls: Vec<Option<Arc<str>>> = args
             .iter()
             .map(|a| match a.ty().collatable().then(|| self.collation_of(a)) {
@@ -2707,10 +2754,8 @@ impl Binder<'_, '_> {
         if self.deparse || colls.iter().all(Option::is_none) {
             return ty;
         }
-        DataType::Row(Arc::new(crate::types::RowType {
-            colls,
-            ..(**rt).clone()
-        }))
+        Arc::make_mut(rt).colls = colls;
+        ty
     }
 
     /// A comparison over composite values (or arrays or ranges of them) under their fields'
@@ -4328,14 +4373,26 @@ impl Binder<'_, '_> {
                     }
                 })
                 .collect();
-            let v = crate::sql::expr::build_array(elem, vals)?;
+            let v = crate::sql::expr::build_array(elem, vals, multidims)?;
             return Ok(Expr::Const(v, arr_ty));
         }
         Ok(Expr::Array(items, arr_ty))
     }
 
-    fn bind_indirection(&mut self, ind: &pb::AIndirection) -> Result<Expr> {
-        let mut base = self.bind_expr(ind.arg.as_deref().unwrap())?;
+    fn bind_indirection(&mut self, ind: &pb::AIndirection, origin: &mut (u32, i16)) -> Result<Expr> {
+        let mut source = (0, 0);
+        let mut base = self.bind_expr_with_origin(ind.arg.as_deref().unwrap(), &mut source)?;
+        // (table).field is a column Var. A field of a composite column isn't.
+        if source.0 != 0 && source.1 == 0
+            && let [item] = ind.indirection.as_slice()
+            && let Some(NodeEnum::String(field)) = inner(item)
+            && let DataType::Row(fields) = base.ty()
+            && let Some(i) = fields.iter().position(|(n, _)| n == &field.sval)
+            && let Some((rel, attnums)) = self.rowtype_attnums(fields.oid)
+            && let Some(&attnum) = attnums.get(i)
+        {
+            *origin = (rel, attnum);
+        }
         let arg_loc = ind.arg.as_deref().map_or(-1, super::ast::location);
         // Where the first slice's bound is (for "does not support slices").
         let slice_loc = ind
@@ -4934,22 +4991,22 @@ impl Binder<'_, '_> {
                 } else {
                     cols[0].ty.clone()
                 };
-                let ty = if ct.is_array() {
-                    ct
-                } else {
-                    DataType::array_of(ct)
-                };
-                // (ARRAY() of a domain: its array type; of an array of one: that, as it is.)
-                if let Some(d) = cols[0].domain.and_then(|d| match self.cat.domain_type(d)? {
-                    (x, false) if !x.base.is_array() => Some(x.array_oid).filter(|&a| a != 0),
-                    (_, true) => Some(d),
-                    _ => None,
-                }) {
-                    self.sub_domains.insert(id, d);
+                // A domain over an array is one element. An array of a domain
+                // contributes a subarray and keeps its array type.
+                let mut nested = ct.is_array();
+                if let Some(d) = cols[0].domain
+                    && let Some((domain, array)) = self.cat.domain_type(d)
+                {
+                    nested = array;
+                    let oid = if array { d } else { domain.array_oid };
+                    if oid != 0 {
+                        self.sub_domains.insert(id, oid);
+                    }
                 }
+                let ty = if nested { ct } else { DataType::array_of(ct) };
                 Ok(Expr::Subquery(Box::new(Subquery {
                     id,
-                    kind: SubqueryKind::Array,
+                    kind: SubqueryKind::Array { nested },
                     plan,
                     params,
                     left: vec![],
@@ -10610,7 +10667,7 @@ fn spec_fn(u: &crate::catalog::Function, f: impl Fn(&crate::catalog::AggSpec) ->
 
 /// A mark of domain (or array-of-domain) type `dc` on a value, checking nothing and shown as
 /// the value alone (`DomainCoerce::tag`).
-fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCoerce {
+pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::expr::DomainCoerce {
     crate::sql::expr::DomainCoerce {
         oid: dc.oid,
         name: dc.name.clone(),

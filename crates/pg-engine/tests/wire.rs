@@ -400,6 +400,30 @@ fn rows_before_an_error() {
 }
 
 #[test]
+fn window_rows_before_an_error() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    let sum = "SELECT sum(10/(i-3)) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM generate_series(1,5) i";
+    assert_eq!(c.query(sum), ["T sum:20/-1", "D -5", "D -15", "E 22012"]);
+    assert_eq!(c.query(&format!("{sum} LIMIT 1")), ["T sum:20/-1", "D -5", "C SELECT 1"]);
+    assert_eq!(c.query(&format!("{sum} ORDER BY i DESC")), ["T sum:20/-1", "E 22012"]);
+    c.parse("", "SELECT array_agg(a) OVER (ORDER BY i) FROM (VALUES (1, ARRAY[1]), (2, '{}'::int[])) v(i,a) ORDER BY i");
+    c.bind("", "");
+    c.execute("", 0);
+    assert_eq!(c.sync(), ["D {{1}}", "E 2202E"]);
+    assert_eq!(
+        c.query("SELECT nth_value(i,3-i) OVER w, sum(10/(i-4)) OVER w FROM generate_series(1,5) i WINDOW w AS (ORDER BY i)"),
+        ["T nth_value:23/-1 sum:20/-1", "D NULL|-3", "D 1|-8", "E 22016"]
+    );
+    // Builtins run before aggregate transitions even when the partition spills.
+    assert_eq!(c.query("SET work_mem = '64kB'"), ["C SET"]);
+    assert_eq!(
+        c.query("SELECT sum(10/(i-3)) OVER w, nth_value(i,3-i) OVER w FROM generate_series(1,3000) i WINDOW w AS (ORDER BY i ROWS UNBOUNDED PRECEDING)"),
+        ["T sum:20/-1 nth_value:23/-1", "D -5|NULL", "D -15|1", "E 22016"]
+    );
+}
+
+#[test]
 fn transactions_and_portals() {
     let s = server(AuthMethod::ScramSha256);
     runtime().block_on(async {
@@ -4091,6 +4115,45 @@ fn sequence_columns_and_unplanned_on_conflict_describe() {
     s.engine.shutdown();
 }
 
+/// RowDescription carries the analyzed column's relation and attribute number,
+/// even if rewriting expands the column to an expression.
+#[test]
+fn describe_view_and_generated_columns() {
+    let s = server(AuthMethod::Trust);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute(
+            "CREATE TABLE t(id int, n int, g int GENERATED ALWAYS AS (n + 1) VIRTUAL,
+                      h int GENERATED ALWAYS AS (n + 1) VIRTUAL);
+             CREATE VIEW v AS SELECT n, id, n*2 AS doubled, g FROM t",
+        )
+        .await
+        .unwrap();
+        let ids = c.query_one(
+            "SELECT 't'::regclass::oid, 'v'::regclass::oid, 'pg_prepared_statements'::regclass::oid",
+            &[],
+        ).await.unwrap();
+        let (t, v, p): (u32, u32, u32) = (ids.get(0), ids.get(1), ids.get(2));
+        for (sql, expected) in [
+            ("SELECT * FROM v", vec![(v, 1), (v, 2), (v, 3), (v, 4)]),
+            ("UPDATE v SET n = 1 RETURNING n, doubled, g", vec![(v, 1), (v, 3), (v, 4)]),
+            ("SELECT g, h, n+1 FROM t", vec![(t, 3), (t, 4), (0, 0)]),
+            ("SELECT t, (t).g, g::int, n::text FROM t", vec![(t, 0), (t, 3), (t, 3), (0, 0)]),
+            ("SELECT id FROM v JOIN t USING(id)", vec![(v, 2)]),
+            ("SELECT id FROM v FULL JOIN t USING(id)", vec![(0, 0)]),
+            ("UPDATE t SET n = g RETURNING old.g, new.g, h", vec![(t, 3), (t, 3), (t, 4)]),
+            ("SELECT name, result_types FROM pg_prepared_statements", vec![(p, 1), (p, 5)]),
+        ] {
+            let st = c.prepare(sql).await.unwrap();
+            let origins: Vec<_> = st.columns().iter()
+                .map(|col| (col.table_oid().unwrap_or(0), col.column_id().unwrap_or(0)))
+                .collect();
+            assert_eq!(origins, expected, "{sql}");
+        }
+    });
+    s.engine.shutdown();
+}
+
 /// Binary date / timestamp / timestamptz input takes what the output function can print, or
 /// infinity (date_recv's IS_VALID_DATE, timestamp_recv's IS_VALID_TIMESTAMP).
 #[test]
@@ -4366,6 +4429,27 @@ fn custom_plan_stable_casts_fail_at_bind() {
         c.execute("", 0);
         assert_eq!(c.sync(), want, "{value}");
     }
+    s.engine.shutdown();
+}
+
+/// PostgreSQL 18.6 folds a one-row subquery's constants into the target list during
+/// planning, before RowDescription in simple query and at Bind in extended query.
+#[test]
+fn pulled_up_constants_fail_during_planning() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    let sql = "select (x+y)::text from (select '[1,3)'::int4range x, '[5,7)'::int4range y) t";
+    assert_eq!(c.query(sql), ["E 22000"]);
+    c.parse("", sql);
+    assert!(c.sync().is_empty());
+    c.bind("", "");
+    assert_eq!(c.sync(), ["E 22000"]);
+    assert_eq!(c.query("select 1/x from (select 0 x) t limit 0"), ["E 22012"]);
+    assert_eq!(c.query("select x::int from (select 'a'::text x) t where false"), ["E 22P02"]);
+    let guarded = "select case when x=0 then (random()*0)::int else 1/x end from (select 0 x) s";
+    assert_eq!(c.query(guarded), ["T case:23/-1", "D 0", "C SELECT 1"]);
+    // A real row-dependent error still follows RowDescription.
+    assert_eq!(c.query("select 1/x from (values(0),(1)) v(x)"), ["T ?column?:23/-1", "E 22012"]);
     s.engine.shutdown();
 }
 

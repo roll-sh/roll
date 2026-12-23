@@ -190,6 +190,163 @@ Pick cores no other benchmark pins at the time (`docker inspect` the running con
 cpusets), ports in your range, and a container name of your own. A run's raw lines are in
 `$SB_DATA/score-<mode>.tsv`, every client's output in `$SB_DATA/logs/`.
 
+## Equal-clock scoreboard against PostgreSQL 18.6 (2026-12-23)
+
+At the same measured 2.993 GHz, roll finished the ten analytic queries **1.396×** as fast
+as PostgreSQL and the 22 TPC-H queries **1.254×** as fast at SF0.05 and **2.719×** at SF1.
+TPC-B-like reached **1.091×** PostgreSQL's throughput with eight clients. All measured
+loads were faster. The two orders split on INSERT c1 and SF1 q02, both within 1% of parity.
+
+**Where roll was slower in both orders**
+
+- INSERT c8 0.953×, bulk 100k 0.943×, CLUSTER 0.869× and VACUUM FULL 0.470×.
+  CLUSTER used fewer user instructions (8.13 vs 9.06 G) and less CPU time, yet took
+  265 ms longer. VACUUM FULL used 15.21 vs 7.05 G instructions and took 1.35 s longer.
+- TPC-H SF0.05 q02 0.564×, q05 0.882×, q07 0.647×, q08 0.722×, q09 0.853×,
+  q11 0.701×, q14 0.357×, q19 0.531×, q20 0.393× and q21 0.557×.
+- TPC-H SF1 q11 0.893× and q20 0.806×.
+
+**Other tradeoffs.** INSERT c8 and update_indexed c32 had higher p99 latency (PG / roll
+0.776× and 0.696×). Server CPU per transaction was higher for INSERT at both client counts
+and TPC-B c1. Peak memory was higher for CLUSTER, both ALTER rewrites, VACUUM FULL,
+the SF1 load and the first two SF1 queries. The peak over all 22 SF1 queries was lower.
+
+**How to read the table.** Each value is the mean of two passes. Ratios above 1 favour roll.
+Speed is roll / PG for TPS and PG / roll for elapsed time. The CPU ratio is PG / roll.
+Bold ratios are below 1. A trailing ~ means the two run orders disagreed on the winner.
+TPS rows give server CPU in µs/transaction and writes in bytes/transaction. All other rows
+use ms of server CPU and MiB written. Mean and p99 are client latencies in ms. A dash means
+the metric was unavailable or measured only for the whole phase.
+
+| Cell | Unit | PG 18.6 | roll | Speed | CPU PG / roll | CPU ratio | Peak MiB PG / roll | Writes PG / roll | Mean ms PG / roll | p99 ms PG / roll |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| pgbench init s1 | ms | 418.58 | 320.06 | 1.308× | 279.47 / 167.13 | 1.672× | 118.1 / 46.1 | 110.7 / 6.7 | — | — |
+| read-only c1 | TPS | 17,148.3 | 30,423.2 | 1.774× | 45.39 / 32.85 | 1.381× | 112.4 / 35.0 | 2.5 / 0.0 | 0.058 / 0.033 | — |
+| read-only c8 | TPS | 60,948.7 | 88,363.3 | 1.450× | 62.56 / 39.11 | 1.600× | 123.3 / 39.0 | 0.2 / 0.0 | 0.132 / 0.090 | — |
+| read-only c32 | TPS | 60,012.8 | 104,723.7 | 1.745× | 65.88 / 37.71 | 1.747× | 160.4 / 45.9 | 0.1 / 0.0 | 0.534 / 0.305 | — |
+| TPC-B c1 | TPS | 2,583.9 | 3,174.8 | 1.229× | 290.34 / 301.46 | **0.963×** | 114.5 / 48.7 | 25,372.7 / 2,096.1 | 0.387 / 0.315 | — |
+| TPC-B c8 | TPS | 4,651.1 | 5,074.1 | 1.091× | 555.09 / 438.33 | 1.266× | 127.6 / 68.4 | 18,792.7 / 2,097.8 | 1.720 / 1.577 | — |
+| TPC-B c32 | TPS | 3,404.1 | 4,492.1 | 1.320× | 853.16 / 500.12 | 1.706× | 170.4 / 94.2 | 21,700.1 / 2,096.0 | 9.401 / 7.126 | — |
+| pgbench init s10 | ms | 2,069.58 | 1,144.84 | 1.808× | 2,118.23 / 1,027.86 | 2.061× | 262.8 / 193.5 | 998.3 / 26.9 | — | — |
+| OLTP load 100k | ms | 494.75 | 424.09 | 1.167× | 407.69 / 329.44 | 1.238× | 110.7 / 50.9 | 100.1 / 9.2 | — | — |
+| point_select c8 | TPS | 62,782.0 | 95,230.0 | 1.517× | 62.71 / 37.85 | 1.657× | 116.3 / 41.6 | 0.5 / 0.0 | 0.127 / 0.083 | 0.235 / 0.145 |
+| range_scan_100 c8 | TPS | 21,696.5 | 34,420.5 | 1.586× | 183.71 / 114.92 | 1.599× | 116.8 / 35.7 | 0.5 / 0.0 | 0.367 / 0.232 | 0.604 / 0.377 |
+| INSERT c1 | TPS | 11,758.5 | 11,798.0 | 1.003×~ | 57.61 / 70.80 | **0.814×** | 109.6 / 53.8 | 17,117.4 / 2,129.3 | 0.084 / 0.084 | 0.129 / 0.119 |
+| INSERT c8 | TPS | 36,899.5 | 35,168.5 | **0.953×** | 87.84 / 92.96 | **0.945×** | 131.8 / 108.3 | 7,298.5 / 1,219.3 | 0.216 / 0.227 | 0.391 / 0.503 |
+| update_indexed c8 | TPS | 27,234.5 | 34,011.5 | 1.249× | 125.48 / 99.12 | 1.266× | 134.9 / 108.0 | 7,263.0 / 967.4 | 0.292 / 0.234 | 0.528 / 0.460 |
+| update_indexed c32 | TPS | 29,475.0 | 31,136.0 | 1.056× | 124.80 / 114.87 | 1.087× | 179.9 / 158.4 | 2,803.3 / 995.7 | 1.075 / 1.021 | 2.357 / 3.387 |
+| SCRAM 100 + 10 DBs | ms | 4,983.87 | 3,825.49 | 1.303× | 1,807.88 / 202.37 | 8.934× | 246.0 / 49.3 | 330.8 / 43.2 | — | — |
+| SCRAM connect + SELECT 1 | ms | 9.83 | 6.83 | 1.439× | 5.97 / 0.71 | 8.467× | — | — | — | — |
+| Bulk 100k | ms | 1,014.29 | 1,076.02 | **0.943×** | 905.12 / 1,004.66 | **0.901×** | 177.1 / 86.4 | 74.6 / 32.2 | — | — |
+| DDL 100 | ms | 1,039.95 | 339.21 | 3.066× | 916.35 / 245.36 | 3.735× | 174.3 / 50.2 | 18.4 / 5.6 | — | — |
+| CLUSTER | ms | 1,757.95 | 2,023.00 | **0.869×** | 2,427.12 / 2,234.06 | 1.086× | 255.4 / 350.3 | 306.8 / 39.1 | — | — |
+| ALTER TYPE | ms | 1,843.47 | 1,101.94 | 1.673× | 2,561.22 / 1,153.19 | 2.221× | 251.2 / 388.3 | 368.4 / 41.0 | — | — |
+| ADD volatile | ms | 1,463.87 | 1,206.70 | 1.213× | 2,238.44 / 1,256.69 | 1.781× | 255.6 / 501.9 | 383.8 / 40.5 | — | — |
+| CTAS | ms | 727.06 | 505.74 | 1.438× | 742.91 / 513.21 | 1.448× | 165.6 / 81.8 | 288.4 / 30.1 | — | — |
+| VACUUM | ms | 371.97 | 243.55 | 1.527× | 471.54 / 255.70 | 1.844× | 90.0 / 73.1 | 51.8 / 2.6 | — | — |
+| VACUUM FULL | ms | 1,199.49 | 2,553.72 | **0.470×** | 1,929.89 / 2,551.27 | **0.756×** | 247.8 / 316.9 | 289.4 / 95.6 | — | — |
+| CREATE INDEX | ms | 507.02 | 442.44 | 1.146× | 1,108.94 / 727.44 | 1.524× | 190.1 / 143.5 | 0.2 / 8.3 | — | — |
+| Analytic load 200k | ms | 1,270.04 | 996.83 | 1.274× | 1,234.25 / 924.06 | 1.336× | 126.9 / 73.3 | 248.7 / 30.2 | — | — |
+| Analytic 10 | ms | 713.15 | 511.00 | 1.396× | 852.35 / 659.22 | 1.293× | 139.8 / 77.8 | — | — | — |
+| seq_filter | ms | 22.85 | 13.10 | 1.744× | 43.23 / 33.65 | 1.285× | 123.5 / 50.0 | — | — | — |
+| sort_float | ms | 104.90 | 65.20 | 1.609× | 104.75 / 65.08 | 1.609× | 125.9 / 60.0 | — | — | — |
+| sort_text | ms | 154.05 | 83.75 | 1.839× | 154.04 / 83.56 | 1.843× | 139.8 / 71.8 | — | — | — |
+| top_n | ms | 28.70 | 10.25 | 2.800× | 53.31 / 29.45 | 1.810× | 122.8 / 56.9 | — | — | — |
+| hash_agg | ms | 39.35 | 26.10 | 1.508× | 71.79 / 72.54 | **0.990×~** | 122.8 / 60.9 | — | — | — |
+| count_distinct | ms | 62.40 | 52.45 | 1.190× | 62.29 / 52.25 | 1.192× | 123.7 / 70.1 | — | — | — |
+| hash_join | ms | 68.75 | 67.60 | 1.017× | 130.98 / 119.35 | 1.097× | 136.4 / 77.2 | — | — | — |
+| window | ms | 200.00 | 177.90 | 1.124× | 200.05 / 177.78 | 1.125× | 126.2 / 77.7 | — | — | — |
+| index_range | ms | 9.30 | 8.50 | 1.094× | 9.21 / 8.34 | 1.103× | 122.6 / 52.2 | — | — | — |
+| numeric_sum | ms | 22.85 | 6.15 | 3.715× | 22.70 / 17.21 | 1.319× | 123.3 / 52.9 | — | — | — |
+| Analytic 10 incl. checkpoint | ms | 1,113.84 | 952.07 | 1.170× | 866.66 / 660.56 | 1.312× | 139.8 / 77.8 | 0.1 / 0.0 | — | — |
+| SF0.05 load | ms | 3,187.23 | 2,959.93 | 1.077× | 3,016.27 / 2,497.38 | 1.208× | 178.6 / 159.6 | 477.9 / 72.4 | — | — |
+| SF0.05 total | ms | 905.80 | 722.40 | 1.254× | 1,553.66 / 1,132.74 | 1.372× | 182.1 / 157.2 | — | — | — |
+| SF0.05 q01 | ms | 174.00 | 30.85 | 5.640× | 511.10 / 67.99 | 7.517× | 167.1 / 136.2 | — | — | — |
+| SF0.05 q02 | ms | 17.50 | 31.05 | **0.564×** | 17.33 / 30.86 | **0.562×** | 164.6 / 137.9 | — | — | — |
+| SF0.05 q03 | ms | 38.00 | 30.75 | 1.236× | 66.95 / 69.96 | **0.957×** | 171.2 / 143.2 | — | — | — |
+| SF0.05 q04 | ms | 50.35 | 32.25 | 1.561× | 92.18 / 32.12 | 2.870× | 171.5 / 144.6 | — | — | — |
+| SF0.05 q05 | ms | 19.50 | 22.10 | **0.882×** | 31.84 / 45.70 | **0.697×** | 171.4 / 144.4 | — | — | — |
+| SF0.05 q06 | ms | 20.80 | 14.80 | 1.405× | 20.71 / 31.94 | **0.648×** | 171.4 / 145.0 | — | — | — |
+| SF0.05 q07 | ms | 27.65 | 42.75 | **0.647×** | 47.69 / 42.59 | 1.120× | 171.8 / 145.2 | — | — | — |
+| SF0.05 q08 | ms | 28.10 | 38.90 | **0.722×** | 46.97 / 38.78 | 1.211× | 173.5 / 144.7 | — | — | — |
+| SF0.05 q09 | ms | 101.20 | 118.70 | **0.853×** | 101.12 / 118.50 | **0.853×** | 178.1 / 150.4 | — | — | — |
+| SF0.05 q10 | ms | 46.35 | 42.55 | 1.089× | 121.04 / 79.74 | 1.518× | 177.6 / 151.4 | — | — | — |
+| SF0.05 q11 | ms | 5.15 | 7.35 | **0.701×** | 4.77 / 6.84 | **0.697×** | 176.0 / 153.0 | — | — | — |
+| SF0.05 q12 | ms | 42.90 | 23.85 | 1.799× | 79.69 / 63.48 | 1.255× | 176.0 / 153.0 | — | — | — |
+| SF0.05 q13 | ms | 44.95 | 29.20 | 1.539× | 44.73 / 67.46 | **0.663×** | 176.0 / 151.8 | — | — | — |
+| SF0.05 q14 | ms | 8.60 | 24.10 | **0.357×** | 8.47 / 23.98 | **0.353×** | 176.2 / 150.2 | — | — | — |
+| SF0.05 q15 | ms | 11.55 | 10.25 | 1.127× | 11.43 / 18.99 | **0.602×** | 176.2 / 150.9 | — | — | — |
+| SF0.05 q16 | ms | 22.20 | 16.65 | 1.333× | 21.79 / 33.71 | **0.646×** | 176.9 / 151.4 | — | — | — |
+| SF0.05 q17 | ms | 33.70 | 14.75 | 2.285× | 33.53 / 34.97 | **0.959×** | 176.9 / 151.2 | — | — | — |
+| SF0.05 q18 | ms | 145.90 | 73.35 | 1.989× | 145.75 / 169.26 | **0.861×** | 176.9 / 157.2 | — | — | — |
+| SF0.05 q19 | ms | 5.10 | 9.60 | **0.531×** | 4.96 / 9.44 | **0.525×** | 176.9 / 157.2 | — | — | — |
+| SF0.05 q20 | ms | 7.00 | 17.80 | **0.393×** | 6.86 / 17.61 | **0.390×** | 177.1 / 151.1 | — | — | — |
+| SF0.05 q21 | ms | 45.60 | 81.80 | **0.557×** | 125.20 / 120.03 | 1.043× | 177.1 / 149.4 | — | — | — |
+| SF0.05 q22 | ms | 9.70 | 9.00 | 1.078× | 9.56 / 8.81 | 1.085× | 177.1 / 150.6 | — | — | — |
+| SF0.05 total incl. checkpoint | ms | 1,569.28 | 1,408.92 | 1.114× | 1,570.49 / 1,134.47 | 1.384× | 182.1 / 157.2 | 0.1 / 0.0 | — | — |
+| SF1 load | ms | 48,044.70 | 44,130.92 | 1.089× | 51,372.36 / 38,698.77 | 1.327× | 999.0 / 1,369.8 | 9,694.3 / 1,268.6 | — | — |
+| SF1 total | ms | 16,724.00 | 6,151.75 | 2.719× | 43,878.63 / 15,306.41 | 2.867× | 1,705.0 / 1,548.2 | — | — | — |
+| SF1 q01 | ms | 3,235.25 | 329.05 | 9.832× | 9,924.45 / 975.78 | 10.171× | 791.7 / 1,266.1 | — | — | — |
+| SF1 q02 | ms | 269.20 | 266.55 | 1.010×~ | 383.16 / 294.80 | 1.300× | 793.5 / 1,288.5 | — | — | — |
+| SF1 q03 | ms | 732.90 | 361.25 | 2.029× | 2,079.54 / 1,049.39 | 1.982× | 1,413.2 / 1,392.0 | — | — | — |
+| SF1 q04 | ms | 224.65 | 94.50 | 2.377× | 635.97 / 262.30 | 2.425× | 1,454.0 / 1,392.7 | — | — | — |
+| SF1 q05 | ms | 378.20 | 200.90 | 1.883× | 1,093.60 / 413.74 | 2.643× | 1,496.9 / 1,392.7 | — | — | — |
+| SF1 q06 | ms | 576.80 | 246.30 | 2.342× | 1,628.96 / 527.53 | 3.088× | 1,565.3 / 1,406.8 | — | — | — |
+| SF1 q07 | ms | 435.85 | 267.55 | 1.629× | 1,256.12 / 756.80 | 1.660× | 1,553.8 / 1,406.0 | — | — | — |
+| SF1 q08 | ms | 222.10 | 177.70 | 1.250× | 626.44 / 393.66 | 1.591× | 1,597.8 / 1,437.0 | — | — | — |
+| SF1 q09 | ms | 1,615.80 | 749.15 | 2.157× | 4,235.85 / 2,192.39 | 1.932× | 1,661.2 / 1,476.8 | — | — | — |
+| SF1 q10 | ms | 763.90 | 412.30 | 1.853× | 2,018.59 / 1,097.80 | 1.839× | 1,678.1 / 1,548.2 | — | — | — |
+| SF1 q11 | ms | 94.85 | 106.25 | **0.893×** | 94.67 / 106.05 | **0.893×** | 1,648.3 / 1,548.2 | — | — | — |
+| SF1 q12 | ms | 752.00 | 334.20 | 2.250× | 2,218.65 / 997.17 | 2.225× | 1,658.0 / 1,492.4 | — | — | — |
+| SF1 q13 | ms | 876.35 | 625.70 | 1.401× | 2,307.17 / 1,413.79 | 1.632× | 1,690.8 / 1,525.9 | — | — | — |
+| SF1 q14 | ms | 183.95 | 137.15 | 1.341× | 487.02 / 278.09 | 1.751× | 1,674.7 / 1,515.4 | — | — | — |
+| SF1 q15 | ms | 368.60 | 112.65 | 3.272× | 1,017.23 / 255.13 | 3.987× | 1,681.2 / 1,507.1 | — | — | — |
+| SF1 q16 | ms | 332.50 | 174.65 | 1.904× | 788.26 / 521.39 | 1.512× | 1,664.5 / 1,510.9 | — | — | — |
+| SF1 q17 | ms | 911.70 | 108.55 | 8.399× | 1,016.87 / 267.80 | 3.797× | 1,652.5 / 1,510.6 | — | — | — |
+| SF1 q18 | ms | 3,714.00 | 887.40 | 4.185× | 9,294.26 / 2,127.33 | 4.369× | 1,705.0 / 1,504.2 | — | — | — |
+| SF1 q19 | ms | 75.90 | 32.00 | 2.372× | 206.19 / 87.22 | 2.364× | 1,668.2 / 1,482.2 | — | — | — |
+| SF1 q20 | ms | 116.85 | 145.00 | **0.806×** | 116.67 / 169.93 | **0.687×** | 1,661.1 / 1,488.4 | — | — | — |
+| SF1 q21 | ms | 704.25 | 342.65 | 2.055× | 2,040.12 / 1,001.93 | 2.036× | 1,675.2 / 1,489.0 | — | — | — |
+| SF1 q22 | ms | 138.40 | 40.30 | 3.434× | 408.85 / 116.38 | 3.513× | 1,672.3 / 1,490.0 | — | — | — |
+| SF1 total incl. checkpoint | ms | 17,406.66 | 6,776.60 | 2.569× | 43,936.78 / 15,308.53 | 2.870× | 1,705.0 / 1,548.2 | 0.1 / 0.0 | — | — |
+
+**Method and checks**
+
+- Lane B, Xeon W-2295. One server at a time in PG/roll/roll/PG order per group. Plain dist
+  `cd8b57e45e`, format 4, and PostgreSQL 18.6 by digest `77f585…1873`. Each server had
+  8 GiB available, a 2 GiB cache, 4 MiB work_mem, 2 workers per Gather and 8 total.
+  Both reported fsync and synchronous_commit on and `scram-sha-256:postgres` over TCP.
+  PostgreSQL used maintenance_work_mem 256 MiB and max_wal_size 8 GiB, roll 64 MiB and 1 GiB.
+- pgbench 18.6 prepared, scale 1, up to 4 client threads. Read-only ran 100k/240k/320k
+  transactions at 1/8/32 clients, then TPC-B-like ran 12k/28k/16k. Init used `-I dtGvp`.
+  On a fresh 100k-account OLTP load, point and range ran 240k and 80k operations, then
+  INSERT 40k/120k and UPDATE 100k/100k. No errors. History and account checksums matched.
+- TPS excludes setup and CHECKPOINT. Server CPU and writes include both. Loads, bulk, DDL
+  and the full connection phase use wall time through CHECKPOINT. Connect includes 50
+  individual connects with SELECT 1, 100 held sessions, 10 databases and 2.5 s of sleeps.
+  The separate connect row measures each of the first 50 sessions.
+- Each maintenance statement used a fresh copy of the stopped server's data. Loaded 1M
+  rows into `m(id int, a int, b text, c float8)`, indexed a and id, deleted 10% and
+  checkpointed. Autovacuum disabled on m. CLUSTER used the a index, ALTER converted c
+  to numeric, ADD used `(random() * 100)::int`, CTAS selected all columns, and CREATE
+  INDEX built a btree on c. psql timed each statement. Counters included settling to
+  one quiet second. These write counts omit later writeback, particularly PostgreSQL's
+  CREATE INDEX, which charged only 0.2 MiB in that window. All copies retained 900k
+  rows with matching sums of id and a.
+- Analytic and TPC-H use the bench client's queries once each after loading. Totals sum
+  query times. The additional checkpoint rows include connection, sampling and checkpoint
+  overhead. Per-query CPU uses cgroup deltas at result boundaries, so the first includes
+  setup. Peak memory is sampled anonymous plus shared memory every 50 ms, including
+  resident data from earlier work. TPC-H hashes matched at both scales. Eight analytic
+  hashes matched directly. Parallel float sums in hash_agg and hash_join varied on PG.
+  Both outputs matched byte for byte with parallel workers disabled.
+- Per-CPU minimum and maximum set to 3 GHz for servers on 10/11/28/29 and clients on
+  12/13/30/31, then restored after each pair. Perf measured 2.993 GHz to three decimals
+  in every retained client and server window (3 × cycles / ref-cycles, no multiplexing).
+  Replaced an analytic pair whose client dropped to 2.948 GHz. Across 14 lane B holds,
+  mean foreign load ranged from 0.20 to 0.41 cores and the highest five-second peak was 0.87.
+  The fixed-clock results do not predict automatic frequency scaling.
+
 ## Historical modes (2026-11-08, agent 180)
 
 `roll-engine --mode efficient|performance` (HANDOFF "Modes"): efficient, the default, is the
@@ -3470,6 +3627,55 @@ G (-21.7%).
 | Analytic 200k, peak anon + shmem MiB | 91.1 | 90.1 | −1.13% |
 | Same settings, OLTP then analytic, three fresh clusters per arm per order | Lane A | Base first 0.56 foreign cores | Reverse 0.42 |
 
+## COPY record parsing (cand/a367-37b, 2026-12-23)
+
+| First revision (4c55c2cd9a) | G instructions | Change | G cycles | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench server s1 | 1.09731 → 1.09697 | -0.032% | 0.422 → 0.416 | 253.5 → 266.7 |
+| pgbench server s10 | 7.75455 → 7.93253 | +2.295% | 2.931 → 3.005 | 913.1 → 906.7 |
+| OLTP 100k | 2.15920 → 2.15911 | -0.004% | 0.900 → 0.899 | 298.6 → 280.7 |
+| Analytic 200k | 6.35656 → 6.35611 | -0.007% | 2.608 → 2.623 | 706.8 → 688.9 |
+| pgbench COPY s1 | 1.54793 → 1.51944 | -1.840% | 0.601 → 0.591 | 302.9 → 296.8 |
+| pgbench COPY s10 | 11.46027 → 11.52826 | +0.593% | 4.347 → 4.348 | 1261.5 → 1255.2 |
+| Text COPY 1M | 6.24067 → 6.23996 | -0.011% | 2.437 → 2.423 | 801.6 → 804.5 |
+| CSV COPY 1M | 14.99536 → 15.18946 | +1.294% | 5.222 → 5.355 | 1413.1 → 1436.4 |
+
+| Revised parser (37b) | G instructions | Change | G cycles | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench server s1 | 1.09739 → 1.09737 | -0.001% | 0.421 → 0.439 | 247.3 → 274.7 |
+| pgbench server s10 | 7.92847 → 7.57651 | -4.439% | 2.975 → 2.872 | 928.6 → 922.6 |
+| OLTP 100k | 2.15911 → 2.15924 | +0.006% | 0.909 → 0.929 | 287.8 → 288.8 |
+| Analytic 200k | 6.35758 → 6.35727 | -0.005% | 2.661 → 2.718 | 735.2 → 776.3 |
+| pgbench COPY s1 | 1.54840 → 1.53527 | -0.848% | 0.601 → 0.627 | 310.5 → 306.4 |
+| pgbench COPY s10 | 11.45565 → 11.33060 | -1.092% | 4.371 → 4.312 | 1240.9 → 1257.2 |
+| Text COPY 1M | 6.23995 → 6.17503 | -1.040% | 2.424 → 2.416 | 813.6 → 824.9 |
+| CSV COPY 1M | 14.97858 → 9.88298 | -34.019% | 5.209 → 3.909 | 1428.3 → 1151.6 |
+
+| Conditions | Reading |
+|---|---|
+| Comparison | Plain dist from 4dccaec8b2 with each parser change, base / candidate / candidate / base means. The same revised parser was carried to 503b02ed70 for integration tests. |
+| Isolation | Lane A, 0.20 and 0.20 foreign cores initially, 0.29 and 0.23 revised. Fresh cluster per arm, 2 GiB cache, fsync and synchronous_commit on. Server cgroup user counters through CHECKPOINT, client time excluding CHECKPOINT. |
+| Inputs | pgbench 18.6 -i -I dtGvp generates rows on the server. Lowercase g uses COPY. The OLTP and analytic loads use INSERT SELECT. The 1M-row mixed int, int, text, float8 file went through psql COPY FROM STDIN as text and CSV. Both round-tripped to the same text digest as the source. |
+| Limits | Only instruction counts have a +0.3% threshold. Server scale 10 varied independently of COPY (7.23 and 7.93 G instructions on the revised build). No general timing or server-generation win inferred. |
+
+## Cost of comparing record fields in sorted set operations (cand/a367-31b, 2026-12-23)
+
+| Query | First revision Δ instructions | Base M instructions | Revised M instructions | Change | Base M cycles | Revised M cycles | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Text 200k | +1.391% | 497.550 | 491.314 | -1.253% | 219.198 | 221.349 | +0.981% |
+| Float 200k | -0.153% | 509.085 | 507.856 | -0.241% | 180.069 | 180.870 | +0.445% |
+| Integer 1M | -0.044% | 1731.409 | 1728.267 | -0.182% | 658.263 | 645.498 | -1.939% |
+| Text 1M | +2.149% | 3241.982 | 3204.342 | -1.161% | 1244.383 | 1233.383 | -0.884% |
+| Text + id 1M | +1.569% | 5692.370 | 5656.888 | -0.623% | 2143.976 | 2149.314 | +0.249% |
+| UNION 1M | +0.708% | 1061.888 | 1052.145 | -0.917% | 336.906 | 349.727 | +3.806% |
+
+| Conditions | Reading |
+|---|---|
+| Builds | Plain dist against `81e883dd4c`. First revision `24f0e80c00`, revised `4f55d793df`. |
+| Work | Lane A, 2 GiB engine cache, 4 MB work_mem. Server cgroup user counters per query. Three runs after warmup per arm, both orders. |
+| Inputs | Scoreboard fact sorts and bulk1m sorts, all external merges. Text + id spilled 33,176 kB. UNION of two overlapping 500k integer series, hash aggregation off, 750k rows. Plans, results and settings matched. |
+| Limits | Foreign cores 0.20 and 0.21 initially, 0.95 and 1.19 revised. Cycles are diagnostic. An excluded reverse run at 1.66 cores also had higher UNION cycles. No timing claim. |
+
 ## Estimated heap slots after 4,096 transactions (cand/a367-27b, 2026-12-22)
 
 | VACUUM, million user instructions | Base for `3fd1eb02b0` | Per-writer lookup | Change | Base for `a765e553a0` | Shared lookup | Change | Shared lookup, extra instructions per deleted row |
@@ -3522,6 +3728,135 @@ G (-21.7%).
 | Work | Fresh cluster per arm. pgbench -i -I dtGvp -s 1, then bench OLTP and analytic loads. Whole server cgroup user counters through CHECKPOINT, client wall excluding CHECKPOINT. Cgroup memory includes retained memory from preceding loads. |
 | Settings | 2 GiB roll block cache or PostgreSQL shared_buffers, 64 MiB maintenance_work_mem, 100 connections, fsync and synchronous_commit on. |
 | Validation | Four ordered digests and 19 relation page and tuple counts matched across all four runs. |
+
+## Page visibility after VACUUM on estimated heaps (cand/a367-26c, 2026-12-22)
+
+| 20k rows, index on i, old snapshot, DELETE 19000–19100 and VACUUM | PostgreSQL 18.6 | Base | 26b | 26c |
+|---|---:|---:|---:|---:|
+| Heap Fetches for i < 5000 | 0 | 0 | 4,999 | 0 |
+| Heap Fetches for i > 18800 | 226 | 0 | 1,099 | 125 |
+| All-visible pages of 89 | 88 | 89 | 89 | 88 |
+| After releasing the snapshot | Unchanged | Unchanged | Unchanged | Unchanged |
+| After the next VACUUM, fetches for both ranges and all-visible pages | 0, 0, 89 | 0, 0, 89 | 0, 0, 89 | 0, 0, 89 |
+| Differences from PostgreSQL in the separate 346-line pruning probe | — | 91 | 2 | 2 |
+| Missing fetches in the two probes | — | — | — | 101 and 17 deleted entries |
+
+| 26b plain dist | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 500k point c8 | 31,708 → 31,719 | +0.03% | 68,733 → 68,223 | -0.74% | 115,191 → 116,580 | +1.21% |
+| 500k range c8 | 255,863 → 255,441 | -0.17% | 331,507 → 328,151 | -1.01% | 36,200 → 36,862 | +1.83% |
+
+| 26b plain dist, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 54.6 → 57.5 | 1,194.2 → 1,192.5 | 59.3 → 58.0 |
+| 500k range c8 | 298.2 → 291.5 | 1,286.1 → 1,286.8 | 156.7 → 167.8 |
+
+| 26c plain dist, server totals | Instructions (G) | Change | Cycles (G) | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 1.0968 → 1.0971 | +0.03% | 0.431 → 0.439 | 260.5 → 240.3 |
+| OLTP load, 100k | 2.1565 → 2.1564 | 0.00% | 0.930 → 0.917 | 292.9 → 302.1 |
+| Analytic load, 200k | 6.3460 → 6.3473 | +0.02% | 2.719 → 2.681 | 743.8 → 743.1 |
+
+| 26c plain dist | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 100k point c8 | 31,809 → 31,834 | +0.08% | 64,731 → 65,163 | +0.67% | 122,408 → 122,630 | +0.18% |
+| 100k range c8 | 240,371 → 240,334 | -0.02% | 295,449 → 302,749 | +2.47% | 40,488 → 39,068 | -3.51% |
+| 100k update c8 | 86,076 → 85,711 | -0.42% | 198,690 → 200,966 | +1.15% | 36,429 → 35,826 | -1.66% |
+| 100k update c32 | 98,714 → 98,953 | +0.24% | 234,454 → 234,752 | +0.13% | 35,969 → 35,591 | -1.05% |
+| 500k point c8 | 31,732 → 31,724 | -0.02% | 68,322 → 68,676 | +0.52% | 119,815 → 119,471 | -0.29% |
+| 500k range c8 | 255,646 → 255,473 | -0.07% | 328,995 → 332,050 | +0.93% | 37,030 → 36,742 | -0.78% |
+| 500k update c8 | 67,440 → 67,449 | +0.01% | 188,724 → 190,784 | +1.09% | 36,254 → 36,112 | -0.39% |
+
+| 26c plain dist, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 52.5 → 58.0 | 1,197.2 → 1,199.3 | 58.8 → 57.8 |
+| 500k range c8 | 291.1 → 303.3 | 1,263.9 → 1,264.6 | 219.7 → 217.0 |
+
+| 26c merged PGO, server totals | Instructions (G) | Change | Cycles (G) | Client ms |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 0.9964 → 0.9963 | -0.01% | 0.421 → 0.391 | 259.3 → 252.9 |
+| OLTP load, 100k | 1.8004 → 1.8004 | 0.00% | 0.771 → 0.772 | 280.2 → 265.8 |
+| Analytic load, 200k | 5.5084 → 5.5102 | +0.03% | 2.381 → 2.324 | 680.2 → 646.2 |
+
+| 26c merged PGO | Instructions/op | Change | Cycles/op | Change | TPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| 100k point c8 | 24,628 → 24,597 | -0.12% | 36,489 → 36,165 | -0.89% | 161,542 → 161,900 | +0.22% |
+| 100k range c8 | 211,950 → 210,913 | -0.49% | 205,313 → 201,874 | -1.67% | 52,540 → 54,724 | +4.16% |
+| 100k update c8 | 68,519 → 68,998 | +0.70% | 132,231 → 128,394 | -2.90% | 42,804 → 44,832 | +4.74% |
+| 100k update c32 | 80,643 → 80,470 | -0.21% | 168,753 → 168,757 | 0.00% | 43,456 → 42,875 | -1.34% |
+| 500k point c8 | 24,588 → 24,540 | -0.20% | 39,614 → 38,805 | -2.04% | 164,097 → 163,336 | -0.46% |
+| 500k range c8 | 223,270 → 222,710 | -0.25% | 232,548 → 230,337 | -0.95% | 48,360 → 49,309 | +1.96% |
+| 500k update c8 | 57,476 → 57,598 | +0.21% | 126,863 → 126,509 | -0.28% | 42,999 → 44,722 | +4.01% |
+
+| 26c merged PGO, 500k after 5,154 updates | Cache misses/op | Context switches/1k | CPU migrations/1k |
+|---|---:|---:|---:|
+| 500k point c8 | 45.4 → 41.5 | 1,049.7 → 1,047.3 | 70.4 → 73.7 |
+| 500k range c8 | 280.7 → 258.0 | 1,255.6 → 1,248.5 | 156.5 → 180.5 |
+
+| Conditions | Reading |
+|---|---|
+| Builds | `7a928238c8` → `c4fe74d93d` (26b) or `7338ea4694` (26c). Plain dist ran base first then change first, twice. Both PGO builds used the same two merged profiles and ran in both orders once. |
+| 26b plain dist, lane A | 0.79, 0.68, 0.64, 0.11 foreign cores in run order |
+| 26c plain dist, lane A | 0.12, 0.06, 0.08, 0.06 foreign cores in run order |
+| 26c merged PGO, lane A | 0.38, 0.28 foreign cores in run order |
+| Sequence | Fresh database, 2 GiB cache and default durability. Three loads, reads and indexed updates on 100k rows, reload 500k, update every 97th account, CHECKPOINT, then reads and indexed updates. |
+| Work per arm | 500k point lookups, 200k ranges of 100 rows and 176k indexed updates per client count. Server counters include the trailing CHECKPOINT. Client times and TPS exclude it. |
+| Validation | Matching settings, four ordered load digests and 500k account digests after reads, plus a final digest after updates for 26c. All clients reported zero errors. |
+| Lane exclusions for PGO | Reverse runs at 1.49, 1.00, 1.08 and 1.32 foreign cores missed the below-one-core cutoff. |
+| Range profile | Plain dist, 0.05 foreign cores, user cycles every 4,000,003. At 100k rows the model is active. No estimated page prune samples. At 500k rows the estimated heap is active. |
+| Range hot spot | Samples at `fetch_dense_ref+0x971` after the row header load rose from 206 to 314 at 100k and 250 to 420 at 500k. Same instructions there. Only ten field offsets elsewhere in the function changed, each by eight bytes. |
+| Merged PGO | Profile `29bce66f638d` covered all 3,590 hot functions. Layout differed for 12 of 300 functions (3.28% of counts). Range cycles fell in both orders at 100k and by 0.95% on average at 500k. Short runs and order effects limit TPS comparisons. |
+
+## Direct TID fetches and parallel index pruning (cand/a367-26b, 2026-12-22)
+
+| Probe after UPDATE, last inserted CTID | PostgreSQL 18.6 | Base | Change |
+|---|---|---|---|
+| Direct TID, ANY or DELETE by TID | (1,4) | (0,230) | (1,4) |
+| UPDATE by TID | (1,5) | (0,231) | (1,5) |
+| TID range | (0,230) | (0,230) | (0,230) |
+| Parallel index, index-only, count or filter rejecting every row | (88,244) | (89,18) | (88,244) |
+| Disjoint parallel index range or no scan | (89,18) | (89,18) | (89,18) |
+| Heap Fetches after VACUUM with an old snapshot, after COMMIT, after another VACUUM | 899, 899, 0 | 0, 0, 0 | 882, 882, 0 |
+
+| Plain dist | Instructions, base → change | Difference | Cycles, base → change | Client ms, base → change |
+|---|---:|---:|---:|---:|
+| pgbench init, scale 1 | 1.0966 → 1.0971 G | +0.05% | 0.441 → 0.449 G | 271.7 → 281.1 |
+| OLTP load, 100k | 2.1565 → 2.1564 G | 0.00% | 0.938 → 0.929 G | 306.2 → 329.5 |
+| Analytic load, 200k | 6.3462 → 6.3489 G | +0.04% | 2.669 → 2.735 G | 757.1 → 755.1 |
+
+| OLTP | Instructions/op, base → change | Difference | Cycles/op, base → change | TPS, base → change |
+|---|---:|---:|---:|---:|
+| 100k point_select, 8 clients | 31,775 → 31,777 | +0.01% | 64,216 → 65,528 | 124,248 → 120,608 |
+| 100k range_scan_100, 8 clients | 240,370 → 240,398 | +0.01% | 293,482 → 301,369 | 40,512 → 38,162 |
+| 100k update_indexed, 8 clients | 85,675 → 85,154 | -0.61% | 199,227 → 198,202 | 35,909 → 34,201 |
+| 100k update_indexed, 32 clients | 98,700 → 98,472 | -0.23% | 236,557 → 236,801 | 34,826 → 33,130 |
+| 500k point_select, 8 clients | 31,636 → 31,651 | +0.05% | 68,783 → 69,088 | 120,210 → 115,485 |
+| 500k range_scan_100, 8 clients | 255,380 → 255,365 | -0.01% | 329,282 → 333,887 | 36,978 → 36,067 |
+| 500k update_indexed, 8 clients | 67,250 → 67,271 | +0.03% | 190,079 → 189,181 | 35,609 → 36,213 |
+
+| Conditions | Reading |
+|---|---|
+| Plain dist | `7a928238c8` vs `c4fe74d93d`, means of both orders, fresh databases, 2 GiB cache and default durability. |
+| Lane A | Base first 0.10 foreign cores, change first 0.13. Short timings are indicative. |
+| Work | Server user counters through CHECKPOINT, client time before CHECKPOINT. Five seconds per OLTP cell. The 500k heap had 5,154 updates before the point reads, then the ranges and indexed updates. |
+| SQL | With a 10-version model limit, differences against PostgreSQL 18.6 fell from 91 to 2 in 346 lines. Both differences are Heap Fetches for the 882 live entries in a range with 17 additional deleted entries in PostgreSQL. All 176 lines of the earlier placement probe matched. |
+| Validation | Four ordered load digests and settings matched in all four runs. Zero client errors. |
+| Fixed reads | Five-second read TPS fell in both orders. An isolated run on fresh tables without preceding loads of other tables used 500k point and 200k range queries per arm at 8 clients. Lane A had 0.13 foreign cores with the change first and 0.07 in reverse. The slowdown did not repeat. Both table digests matched. |
+| Fixed work | Base first, 0.16 foreign cores. Each cell ran 100,000 operations on each build. Both final account digests matched. |
+
+| Fixed work | Instructions/op, base → change | Difference |
+|---|---:|---:|
+| 100k range_scan_100, 8 clients | 240,750 → 240,792 | +0.02% |
+| 100k update_indexed, 8 clients | 80,454 → 80,773 | +0.40% |
+| 100k update_indexed, 32 clients | 95,053 → 95,105 | +0.06% |
+| 500k update_indexed, 8 clients | 67,078 → 67,257 | +0.27% |
+
+| Isolated reads, both orders | Instructions/op, base → change | Difference | Cycles/op, base → change | TPS, base → change |
+|---|---:|---:|---:|---:|
+| 100k point_select | 31,731 → 31,722 | −0.03% | 67,593 → 66,142 | 116,768 → 118,267 |
+| 100k range_scan_100 | 239,701 → 239,912 | +0.09% | 299,999 → 299,652 | 38,649 → 39,047 |
+| 500k point_select | 31,482 → 31,460 | −0.07% | 69,940 → 70,254 | 113,852 → 116,264 |
+| 500k range_scan_100 | 243,897 → 244,022 | +0.05% | 322,245 → 323,826 | 36,002 → 37,046 |
 
 ## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
 
@@ -13745,6 +14080,248 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 / 38,953; the second format 5 run at 15,780 tps against 35,919); pgbench_accounts' 100-row range read
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
+
+## Packed models on a clean restart, TPC-H SF 0.05 (agent 365, 2026-12-23)
+
+| Comparison | Conditions |
+|---|---|
+| Plain dist 3315a6f946 → 6d517da13a before rebase, format 4 | Lane C at 2.993 GHz, 2 GiB cache, two workers per Gather, eight maximum |
+| Base, packed, packed, base | Private copies of the same load, warm OS cache, fresh process per query |
+| Mean first call, then mean of five-call medians on fresh connections | Server counters per query include connect, SET and background threads. Wire ms exclude connect and SET. |
+| Counts, result hashes and plan shapes match PostgreSQL 18.6 | Costed plans equal between roll builds |
+| Mean first-use server peak RSS, MiB | q21 204.8 → 170.4, q09 202.6 → 162.1, q14 160.8 → 137.7 |
+
+| Query | Window | M user instructions | Δ | M cycles | Δ | Wire ms | Δ | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| q21 | First | 2051.31 → 1597.53 | -22.12% | 1322.89 → 1093.97 | -17.30% | 227.20 → 171.70 | -24.43% | 0.08/0.03 |
+| q21 | Warm | 291.77 → 291.51 | -0.09% | 217.09 → 214.53 | -1.18% | 28.75 → 28.25 | -1.74% | 0.08/0.03 |
+| q09 | First | 2306.25 → 1862.35 | -19.25% | 1380.46 → 1112.88 | -19.38% | 396.00 → 337.35 | -14.81% | 0.12/0.09 |
+| q09 | Warm | 497.89 → 489.89 | -1.61% | 337.56 → 314.49 | -6.83% | 111.50 → 104.35 | -6.41% | 0.12/0.09 |
+| q14 | First | 1374.67 → 940.09 | -31.61% | 749.92 → 526.11 | -29.84% | 196.95 → 140.90 | -28.46% | 0.02/0.15 |
+| q14 | Warm | 118.64 → 116.77 | -1.58% | 68.54 → 67.24 | -1.90% | 21.90 → 21.45 | -2.05% | 0.02/0.15 |
+
+| Clean close comparison | Conditions |
+|---|---|
+| Plain dist 3315a6f946 → 28f4fe2d6f before rebase | First close after renaming all eight tables to force writes, then a separate read-only restart and close. |
+| Sum of eight kept records before SST compression | Database directory bytes from `du -sb`. Both v3 writers produced identical records. |
+
+| Clean close | SIGTERM to exit, ms | Δ | Kept bytes | Δ | Database bytes | Δ | Foreign cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Changed tables | 258.79 → 298.43 | +15.32% | 4,933,642 → 5,368,573 | +8.82% | 40,585,233 → 41,012,194 | +1.05% | 0.01/0.00 |
+| Read-only resume | 250.25 → 169.33 | -32.34% | 4,933,642 → 5,368,573 | +8.82% | 40,585,575 → 41,012,536 | +1.05% | 0.22/0.18 |
+
+## TPC-H SF 0.05 on a clean restart (agent 365, 2026-12-23)
+
+| Diagnostic profiles | Settings |
+|---|---|
+| Plain dist 6589887e09 and PostgreSQL 18.6 | Lane C at 2.993 GHz, 2 GiB caches, two workers per Gather, eight maximum |
+| One first and one second execution per query | New server per query, private data copy, warm OS cache, zero cgroup read bytes |
+| Fresh connections, matching result hashes and counts | Server totals include connect, SET and background threads. Wire times exclude connect and SET. |
+
+| Query | Engine | M user instructions 1 → 2 | Extra M | M cycles 1 → 2 | CPU ms 1 → 2 | Wire ms 1 → 2 | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|
+| q21 | PG | 555.6 → 460.3 | 95.3 | 652.1 → 432.7 | 220.2 → 142.3 | 68.9 → 52.1 | 0.32 |
+| q21 | roll | 2444.4 → 287.6 | 2156.9 | 1594.0 → 227.9 | 538.5 → 79.0 | 282.0 → 30.5 | 0.00 |
+| q09 | PG | 652.8 → 528.3 | 124.4 | 582.8 → 451.1 | 193.2 → 147.4 | 166.3 → 141.9 | 0.63 |
+| q09 | roll | 2700.8 → 477.1 | 2223.7 | 1508.6 → 342.8 | 507.8 → 115.4 | 438.3 → 114.4 | 0.07 |
+| q14 | PG | 89.4 → 47.4 | 42.0 | 171.8 → 57.2 | 62.2 → 15.6 | 20.3 → 12.7 | 0.35 |
+| q14 | roll | 1771.3 → 117.0 | 1654.3 | 880.8 → 76.2 | 296.4 → 25.7 | 228.2 → 24.6 | 0.00 |
+
+| Extra instruction samples on 6589887e09 and PostgreSQL 18.6 | First minus second |
+|---|---|
+| `perf record -e instructions:upp -c 4000003`, LBR stacks | Approximate weights. Samples may miss frames. |
+| Models | Includes the builder and foreground restore. The four columns after Models are subsets. |
+| SST | ZSTD decompression under SstReader outside model restoration |
+
+| Query | roll extra | Models | Builder | Btree::read_image | KeptRows::restored | Heap::read_shape | SST | PG extra | pg_checksum_page |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q21 | 493 | 288 | 92 | 102 | 107 | 22 | 163 | 24 | 15 |
+| q09 | 497 | 285 | 81 | 92 | 105 | 21 | 194 | 31 | 14 |
+| q14 | 355 | 285 | 80 | 93 | 106 | 23 | 59 | 9 | 3 |
+
+| Alternating plain dist comparison | 6589887e09 → 3315a6f946 |
+|---|---|
+| Lane C at 2.993 GHz, same settings, counters without sampling | Base, candidate, candidate, base. Fresh copy of the same saved models per start. |
+| Mean of two starts per build | First execution, then five warm calls on a second connection. Warm counters per call and median wire time. |
+| Checks | Costed plans match across roll builds. Plan shapes, row counts and result hashes match PostgreSQL 18.6. Cost estimates differ. |
+
+| Query | Window | M user instructions | Δ | M cycles | Δ | Wire ms | Δ | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| q21 | First | 2444.74 → 2046.33 | -16.30% | 1451.37 → 1331.28 | -8.27% | 257.00 → 227.60 | -11.44% | 0.13/0.13 |
+| q21 | Warm | 286.86 → 286.97 | +0.04% | 226.54 → 228.90 | +1.04% | 29.95 → 30.25 | +1.00% | 0.13/0.13 |
+| q09 | First | 2700.72 → 2302.53 | -14.74% | 1520.24 → 1398.34 | -8.02% | 439.10 → 411.95 | -6.18% | 0.16/0.15 |
+| q09 | Warm | 494.15 → 494.20 | +0.01% | 379.85 → 385.75 | +1.55% | 125.95 → 127.45 | +1.19% | 0.16/0.15 |
+| q14 | First | 1771.89 → 1373.43 | -22.49% | 892.18 → 765.03 | -14.25% | 230.45 → 200.55 | -12.97% | 0.14/0.09 |
+| q14 | Warm | 117.66 → 117.66 | +0.00% | 77.05 → 75.68 | -1.78% | 25.20 → 25.00 | -0.79% | 0.14/0.09 |
+
+## TPC-H first-match lookups on composite keys (agent 365, 2026-12-23)
+
+| Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | q13 | 240.80 → 240.84 | +0.02% | 191.60 → 197.28 | +2.96% | 24.30 → 26.25 | +8.02% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | q21 | 524.61 → 286.74 | -45.34% | 376.09 → 225.38 | -40.07% | 73.10 → 24.15 | -66.96% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | excluding q21 | 4229.46 → 4229.81 | +0.01% | 3040.13 → 3126.17 | +2.83% | 543.00 → 567.35 | +4.48% |
+| Plain dist, cd8b57e45e → 8ed909fbc3, 5 runs | 0.05 | all | 4754.07 → 4516.55 | -5.00% | 3416.21 → 3351.56 | -1.89% | 616.10 → 591.50 | -3.99% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | q13 | 214.09 → 214.04 | -0.02% | 182.66 → 174.22 | -4.62% | 21.95 → 21.95 | -0.00% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | q21 | 477.87 → 270.68 | -43.36% | 347.70 → 215.35 | -38.07% | 57.25 → 22.75 | -60.26% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | excluding q21 | 3878.19 → 3878.42 | +0.01% | 2910.68 → 2898.86 | -0.41% | 488.30 → 487.80 | -0.10% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 11 runs | 0.05 | all | 4356.06 → 4149.09 | -4.75% | 3258.38 → 3114.20 | -4.42% | 545.55 → 510.55 | -6.42% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 5 runs | 1 | q13 | 3148.88 → 3146.70 | -0.07% | 5252.66 → 5359.04 | +2.03% | 547.00 → 546.15 | -0.16% |
+| Merged PGO, cd8b57e45e → 8ed909fbc3, 5 runs | 1 | q21 | 4346.58 → 4346.48 | -0.00% | 3422.65 → 3406.98 | -0.46% | 284.10 → 280.65 | -1.21% |
+
+## TPC-H counts over unique index-only hash probes (agent 365, 2026-12-23)
+
+| Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | q13 | 241.10 → 241.01 | -0.03% | 199.87 → 204.27 | +2.20% | 25.80 → 26.30 | +1.94% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | q16 | 275.01 → 134.56 | -51.07% | 145.00 → 100.03 | -31.01% | 39.00 → 22.10 | -43.33% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | excluding q16 | 4726.11 → 4726.52 | +0.01% | 3645.20 → 3643.73 | -0.04% | 672.10 → 681.50 | +1.40% |
+| Plain dist, 559f0294e3 → 1f972ef1f8, 5 runs | 0.05 | all | 5001.12 → 4861.08 | -2.80% | 3790.21 → 3743.76 | -1.23% | 711.10 → 703.60 | -1.05% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | q13 | 214.48 → 214.52 | +0.02% | 181.18 → 181.11 | -0.04% | 22.75 → 22.60 | -0.66% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | q16 | 246.02 → 120.60 | -50.98% | 123.45 → 82.81 | -32.92% | 31.80 → 17.80 | -44.03% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | excluding q16 | 4231.63 → 4231.00 | -0.01% | 3233.75 → 3212.76 | -0.65% | 531.65 → 531.55 | -0.02% |
+| Merged PGO, b152f6f257 → a28e1f42be, 11 runs | 0.05 | all | 4477.65 → 4351.60 | -2.82% | 3357.20 → 3295.57 | -1.84% | 563.45 → 549.35 | -2.50% |
+| Merged PGO, b152f6f257 → a28e1f42be, 5 runs | 1 | q13 | 3147.95 → 3147.73 | -0.01% | 5379.62 → 5487.47 | +2.00% | 571.30 → 582.75 | +2.00% |
+| Merged PGO, b152f6f257 → a28e1f42be, 5 runs | 1 | q16 | 1686.41 → 1686.55 | +0.01% | 1145.76 → 1156.60 | +0.95% | 137.80 → 142.85 | +3.66% |
+
+## TPC-H integer groups on exact bitmaps (agent 365, 2026-12-23)
+
+| Plain dist 95bf56e017 → 8d1a975f79, 200k rows, 100 groups | Base ms | New ms | Δ |
+|---|---:|---:|---:|
+| sum(price × (1 − disc)), 4 MB | 39.31 | 9.72 | -75.28% |
+| sum(price), 4 MB | 36.22 | 8.92 | -75.38% |
+| q15 view, 4 MB | 79.69 | 16.47 | -79.33% |
+| sum(price × (1 − disc)), 64 MB | 39.67 | 9.03 | -77.22% |
+
+| Plain dist q15, mean of two five-run medians | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| SF 0.05 | 168.63 → 63.31 | -62.45% | 133.33 → 50.11 | -62.42% | 33.70 → 13.05 | -61.28% |
+| SF 0.2 | 284.31 → 283.89 | -0.15% | 241.08 → 243.79 | +1.12% | 25.30 → 26.00 | +2.77% |
+| SF 1 | 1046.25 → 1046.25 | -0.00% | 963.14 → 959.71 | -0.36% | 108.10 → 109.05 | +0.88% |
+
+| Merged PGO q15, mean of two 11-run medians | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| SF 0.05 | 138.36 → 60.43 | -56.32% | 115.85 → 45.97 | -60.32% | 27.65 → 12.90 | -53.35% |
+| SF 0.2 | 270.12 → 270.25 | +0.05% | 231.28 → 230.49 | -0.34% | 22.25 → 22.10 | -0.67% |
+| SF 1 | 1011.44 → 1011.66 | +0.02% | 872.27 → 888.49 | +1.86% | 94.65 → 97.80 | +3.33% |
+
+| SF 0.05, merged PGO, 95bf56e017 → 8d1a975f79 | M instructions | Δ | M cycles | Δ | Wall ms, mean of two 11-run medians | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 312.27 → 312.28 | +0.00% | 177.79 → 177.89 | +0.06% | 15.65 → 15.55 | -0.64% |
+| q03 | 187.06 → 187.11 | +0.03% | 127.87 → 127.56 | -0.24% | 20.05 → 19.65 | -2.00% |
+| q06 | 119.77 → 119.46 | -0.25% | 89.44 → 86.79 | -2.97% | 12.60 → 12.40 | -1.59% |
+| q07 | 174.70 → 174.71 | +0.01% | 135.82 → 135.04 | -0.57% | 32.10 → 31.65 | -1.40% |
+| q09 | 422.53 → 422.72 | +0.04% | 371.63 → 375.90 | +1.15% | 89.45 → 88.45 | -1.12% |
+| q11 | 25.22 → 25.26 | +0.16% | 16.99 → 17.25 | +1.52% | 4.95 → 5.05 | +2.02% |
+| q13 | 215.06 → 215.31 | +0.12% | 176.12 → 176.67 | +0.31% | 23.50 → 21.95 | -6.60% |
+| q14 | 93.95 → 93.97 | +0.02% | 67.97 → 68.78 | +1.20% | 16.35 → 16.90 | +3.36% |
+| q15 | 138.36 → 60.43 | -56.32% | 115.85 → 45.97 | -60.32% | 27.65 → 12.90 | -53.35% |
+| q16 | 245.46 → 245.77 | +0.13% | 121.80 → 122.54 | +0.60% | 30.70 → 30.25 | -1.47% |
+| q20 | 49.55 → 49.60 | +0.10% | 46.62 → 48.20 | +3.38% | 11.35 → 11.95 | +5.29% |
+| q21 | 478.72 → 478.88 | +0.03% | 347.64 → 346.92 | -0.21% | 56.35 → 55.60 | -1.33% |
+| excluding q15 | 4412.73 → 4414.92 | +0.05% | 3226.07 → 3212.52 | -0.42% | 533.45 → 524.75 | -1.63% |
+| all | 4551.09 → 4475.35 | -1.66% | 3341.92 → 3258.49 | -2.50% | 561.10 → 537.65 | -4.18% |
+
+## TPC-H prefix and tie probes after the hash build correction (agent 365, 2026-12-22)
+
+| SF 0.05, plain dist, e5b0973c8c → 2bee3a75ad | M user instructions | Δ | M cycles | Δ | Wall ms, mean of two five-run medians | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 198.35 → 198.34 | -0.01% | 135.88 → 133.73 | -1.58% | 22.55 → 21.55 | -4.43% |
+| q05 | 158.26 → 158.22 | -0.03% | 126.92 → 126.67 | -0.20% | 21.80 → 22.00 | +0.92% |
+| q07 | 189.81 → 189.79 | -0.01% | 140.83 → 145.57 | +3.37% | 34.95 → 37.60 | +7.58% |
+| q09 | 481.14 → 481.40 | +0.06% | 383.72 → 387.70 | +1.04% | 92.85 → 94.35 | +1.62% |
+| q13 | 240.98 → 242.35 | +0.57% | 188.97 → 192.05 | +1.63% | 24.75 → 25.20 | +1.82% |
+| all | 4989.38 → 4990.89 | +0.03% | 3484.93 → 3497.40 | +0.36% | 623.45 → 626.95 | +0.56% |
+
+| SF 0.05, plain dist, 15-run focused medians, 12d → 12e | M instructions | Δ | M cycles | Δ | Wall ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 108.98 → 108.99 | +0.004% | 70.89 → 70.49 | -0.559% | 16.60 → 16.40 | -1.205% |
+| q07 | 187.65 → 187.65 | -0.001% | 130.18 → 129.38 | -0.611% | 31.10 → 30.05 | -3.376% |
+| q13 | 240.72 → 240.73 | +0.003% | 183.51 → 180.53 | -1.620% | 22.65 → 21.15 | -6.623% |
+
+## TPC-H prefix and tie probes after the outer error correction (agent 365, 2026-12-22)
+
+| SF 0.05, plain dist, a314ef41a3 → 328c79104f | M user instructions | Δ | M cycles | Δ | Wall ms, mean of four five-run medians | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 198.07 → 198.07 | -0.002% | 137.58 → 149.91 | +8.96% | 21.25 → 22.90 | +7.76% |
+| q05 | 158.16 → 158.13 | -0.02% | 128.81 → 131.82 | +2.34% | 22.25 → 22.25 | +0.000% |
+| q07 | 189.76 → 189.79 | +0.01% | 146.72 → 148.90 | +1.48% | 36.55 → 38.25 | +4.65% |
+| q09 | 481.08 → 481.30 | +0.05% | 397.76 → 424.32 | +6.68% | 96.92 → 104.65 | +7.97% |
+| q13 | 240.86 → 240.77 | -0.04% | 188.88 → 187.83 | -0.56% | 25.85 → 25.77 | -0.29% |
+| all | 4984.86 → 4984.73 | -0.002% | 3592.65 → 3598.66 | +0.17% | 657.83 → 668.40 | +1.61% |
+
+## TPC-H bitmap prefix joins after the outer fetch correction (agent 365, 2026-12-22)
+
+| SF 0.05, merged PGO, 2a94e850cb → e1b2e7bc8e | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 361.98 → 186.29 | -48.54 | 261.14 → 129.37 | -50.46 | 56.45 → 21.40 | -62.09 |
+| q05 | 269.52 → 145.14 | -46.15 | 203.87 → 113.83 | -44.17 | 52.70 → 19.20 | -63.57 |
+| q07 | 308.20 → 178.00 | -42.25 | 264.61 → 139.08 | -47.44 | 68.00 → 36.35 | -46.54 |
+| q09 | 512.98 → 429.16 | -16.34 | 449.77 → 395.55 | -12.06 | 110.95 → 103.15 | -7.03 |
+| q13 | 213.55 → 213.63 | +0.03 | 180.10 → 179.77 | -0.19 | 23.45 → 25.20 | +7.46 |
+| q20 | 49.41 → 49.41 | +0.01 | 46.96 → 48.12 | +2.47 | 12.40 → 13.00 | +4.84 |
+| q21 | 476.93 → 477.37 | +0.09 | 352.07 → 343.85 | -2.33 | 59.75 → 65.65 | +9.87 |
+| all | 5092.83 → 4567.90 | -10.31 | 3802.15 → 3385.01 | -10.97 | 725.95 → 633.75 | -12.70 |
+
+| SF 0.05, plain dist, 7dca8ea0d1 → ebef86c8dc | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+|---|---:|---:|---:|---:|---:|---:|
+| q05 | 158.01 → 157.99 | -0.01 | 130.43 → 131.13 | +0.53 | 21.75 → 23.65 | +8.74 |
+| q07 | 189.42 → 189.52 | +0.05 | 154.40 → 153.03 | -0.88 | 40.30 → 38.95 | -3.35 |
+| q09 | 479.90 → 479.95 | +0.01 | 423.22 → 434.54 | +2.68 | 103.70 → 105.20 | +1.45 |
+| q13 | 240.78 → 240.70 | -0.04 | 195.38 → 197.21 | +0.94 | 25.95 → 26.70 | +2.89 |
+| all | 4978.77 → 4979.61 | +0.02 | 3646.35 → 3686.72 | +1.11 | 663.65 → 667.30 | +0.55 |
+
+| SF1, merged PGO, 2a94e850cb → e1b2e7bc8e | M instructions | Δ % | M cycles | Δ % | Wall ms | Δ % |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 2935.18 → 2934.67 | -0.02 | 2393.34 → 2347.14 | -1.93 | 236.30 → 236.90 | +0.25 |
+| q05 | 1565.95 → 1566.07 | +0.01 | 1402.44 → 1406.25 | +0.27 | 208.80 → 202.75 | -2.90 |
+| q07 | 1765.81 → 1764.94 | -0.05 | 2474.58 → 2592.20 | +4.75 | 246.95 → 259.05 | +4.90 |
+| q09 | 5399.18 → 5400.56 | +0.03 | 7379.90 → 7273.00 | -1.45 | 663.60 → 668.15 | +0.69 |
+| q13 | 3146.19 → 3148.75 | +0.08 | 5749.61 → 5701.03 | -0.84 | 657.30 → 672.35 | +2.29 |
+| q20 | 441.29 → 441.13 | -0.04 | 484.52 → 493.02 | +1.76 | 124.90 → 137.20 | +9.85 |
+| q21 | 4349.05 → 4348.51 | -0.01 | 3501.65 → 3620.01 | +3.38 | 333.20 → 338.55 | +1.61 |
+| all | 57094.87 → 57093.33 | -0.00 | 51183.35 → 51423.29 | +0.47 | 5582.30 → 5654.95 | +1.30 |
+
+| Conditions | Reading |
+|---|---|
+| Lane C, format 4 | B/N/N/B with fresh snapshots and servers, 2 GiB cache and workers 2 per Gather / 8 maximum. Warmup then five runs per query at SF 0.05 and one at SF1. Mean of both passes, client wall time and server cgroup user counters. |
+| Scope | Plain dist compares 12b with the outer fetch correction. Merged PGO compares the complete candidate with origin. Both binaries used the same profile. AggNode::run and Lookup::batch changed size among the hottest 300 functions, 0.18% of counts. |
+| Foreign cores | SF 0.05 plain 0.00 / 0.00 and PGO 0.49 / 0.08. SF1 PGO 0.38 / 0.57. Excluded an earlier series with holds over one core. |
+| SF1 variability | Five warm runs per window at 0.60 / 0.81 foreign cores gave q07/q13/q20/q21 wall changes of −3.32/−3.51/+5.62/+3.00%. Twelve-run cycle profiles at 0.42 cores gave q13/q20/q21 wall +1.45/−1.16/−2.29% and cycles −2.17/−0.96/+1.21%. |
+| Results | All 22 row counts and hashes matched PostgreSQL 18.6 at both scales. Plans with costs off matched for SF 0.05 q03/q04/q05/q07/q09/q13 and SF1 q02/q08/q11/q20. The SF1 cost estimates still differ from PostgreSQL. |
+
+## TPC-H composite key prefix joins (agent 365, 2026-12-22)
+
+| SF 0.05 | Query | Base → new M user instructions | Δ % | Base → new M cycles | Δ % | Base → new ms (mean of medians) | Δ % | PostgreSQL 18.6 M instructions |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | q05 | 325.49 → 165.47 | -49.16 | 222.67 → 123.94 | -44.34 | 54.05 → 20.30 | -62.44 | 94.83 |
+| plain dist | q07 | 346.16 → 189.86 | -45.15 | 264.47 → 129.38 | -51.08 | 64.40 → 31.55 | -51.01 | 173.57 |
+| plain dist | q03 | 407.81 → 198.18 | -51.40 | 279.42 → 132.42 | -52.61 | 57.05 → 21.00 | -63.19 | 212.41 |
+| plain dist | q13 | 240.87 → 240.86 | -0.00 | 183.15 → 178.52 | -2.53 | 24.95 → 23.60 | -5.41 | 265.93 |
+| plain dist | q04 | 175.03 → 175.08 | +0.03 | 115.72 → 110.60 | -4.43 | 28.60 → 26.30 | -8.04 | 407.98 |
+| plain dist | q09 | 577.68 → 485.92 | -15.88 | 485.28 → 353.21 | -27.22 | 117.05 → 83.75 | -28.45 | 519.23 |
+| merged PGO | q05 | 268.70 → 144.90 | -46.07 | 200.78 → 113.33 | -43.55 | 50.00 → 19.10 | -61.80 | 94.83 |
+| merged PGO | q07 | 308.05 → 177.63 | -42.34 | 258.77 → 136.23 | -47.36 | 63.20 → 34.90 | -44.78 | 173.57 |
+| merged PGO | q03 | 362.40 → 186.08 | -48.65 | 253.89 → 125.92 | -50.40 | 52.75 → 19.60 | -62.84 | 212.41 |
+| merged PGO | q13 | 214.03 → 214.01 | -0.01 | 171.25 → 167.26 | -2.33 | 22.05 → 22.55 | +2.27 | 265.93 |
+| merged PGO | q04 | 155.50 → 155.47 | -0.02 | 99.03 → 97.72 | -1.33 | 24.85 → 24.25 | -2.41 | 407.98 |
+| merged PGO | q09 | 510.89 → 426.76 | -16.47 | 449.85 → 355.20 | -21.04 | 106.45 → 86.70 | -18.55 | 519.23 |
+| merged PGO | all 22 | 5096.88 → 4570.18 | -10.33 | 3713.46 → 3228.48 | -13.06 | 691.75 → 571.30 | -17.41 | 7159.75 |
+
+| SF1, 22 queries | Base → new G user instructions | Δ % | Base → new G cycles | Δ % | Base → new total ms | Δ % | Peak anon + shmem MiB, B/N/N/B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain dist | 61.35068 → 61.34957 | -0.00 | 50.98431 → 50.20895 | -1.52 | 5532.85 → 5447.65 | -1.54 | 1618.6 / 1617.5 / 1619.9 / 1619.6 |
+| merged PGO | 57.04148 → 57.05129 | +0.02 | 48.65302 → 47.99205 | -1.36 | 5084.35 → 5017.30 | -1.32 | 1617.1 / 1617.0 / 1617.5 / 1620.5 |
+
+| Conditions | Reading |
+|---|---|
+| Builds and data | Plain `1d3bb28caa` → `d8ac5a8bed`, merged PGO `90f4210c20` → `280c3bf0d7`, format 4, 2 GiB cache, workers 2 per Gather / 8 maximum |
+| Lane C | Fresh server and snapshot per arm, warm then five runs per query at SF 0.05 and one at SF1, B/N/N/B, server cgroup perf and client wall time |
+| PostgreSQL 18.6 | Separate warm three-run SF 0.05 comparison on origin 1d3bb28caa, 0.00 foreign cores |
+| plain dist foreign cores | SF 0.05 0.00 / 0.00, SF1 0.00 / 0.00 |
+| merged PGO foreign cores | SF 0.05 0.00 / 0.00, SF1 0.00 / 0.00 |
+| PGO layout | Both arms used the merged profiles. Only Lookup::batch changed size among the top 300 functions (0.07% of counts). |
+| Results | All measured row counts and hashes matched PostgreSQL 18.6. The SF1 plans for q02, q08, q11 and q20 matched the base. |
 
 ## TPC-H full-key join statistics (agent 365, 2026-12-22)
 
@@ -36086,6 +36663,506 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Method | maint3, fresh copy per arm and cell, 900k live rows after DELETE, two indexes, server cgroup through 3 quiet seconds, 200 ms memory sampling |
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
+
+## Batched xmin scan in plain VACUUM (a364-43, 2026-12-23)
+
+Lane B, fresh plain dist servers, 100k Bulk after idle, one pass
+per server. Both server and client ran at 2.993 GHz. Cache 2 GiB,
+fsync and synchronous commit on, format 5 off. Mean / peak foreign
+load 0.45 / 0.60 cores. VACUUM time is the client step after DELETE.
+All other columns cover the ten steps plus the final checkpoint.
+Peak covers anonymous and shared memory sampled every 50 ms.
+
+| Build in run order | VACUUM ms | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 518bff03e5 | 74 | 6.323 | 3.067 | 1026.2 | 1075.4 | 82.4 | 32.23 |
+| 6642774b70 | 51 | 6.186 | 3.034 | 1015.5 | 1077.3 | 82.8 | 32.21 |
+| 6642774b70 | 58 | 6.139 | 3.019 | 1010.5 | 1071.7 | 87.4 | 32.21 |
+| 518bff03e5 | 74 | 6.325 | 3.051 | 1021.0 | 1076.3 | 87.3 | 32.21 |
+| Mean change | −26.35% | −2.55% | −1.05% | −1.04% | −0.12% | +0.29% | −0.02% |
+
+Whole-run wall time split by order. The VACUUM step and whole-run
+instructions and cycles improved in both orders.
+
+### INSERT after the memtable hints
+
+Lane B, PG 18.6 then plain dist 518bff03e5. Same clock and durability.
+After loading 100k accounts and inserting 40k rows at c1, profile
+120k prepared commits at c8 and the final checkpoint. Signatures agreed.
+Mean / peak foreign cores were 0.26 / 0.73. First matching category per
+cycle sample (period 4,000,003, DWARF 24 KiB), scaled by server CPU.
+Profiler overhead is included. Use this run only to locate costs.
+
+| Server CPU µs/commit | PG 18.6 | roll |
+|---|---:|---:|
+| Parse and bind | 6.05 | 4.39 |
+| Executor INSERT | 4.34 | 14.94 |
+| Index maintenance and unique checks | 8.16 | 11.79 |
+| WAL record build | 2.17 | 0.35 |
+| Memtable insert | — | 5.54 |
+| Commit including WAL writes and sync | 13.50 | 26.25 |
+| Locks without caller | 11.28 | 0.01 |
+| Socket input | 6.23 | 6.24 |
+| Socket output | 13.83 | 14.04 |
+| Background flush | — | 3.21 |
+| Other storage | 0.06 | 0.11 |
+| Other and unresolved | 24.85 | 12.30 |
+| Total | 90.46 | 99.16 |
+| Cycle samples | 7685 | 8321 |
+
+The commit gap is hard to interpret because PG has 11.28 µs of locks
+without a caller. The clearest excess is executor INSERT (+10.60 µs).
+Heap bookkeeping takes 3.98 µs there, identity 1.93 and restart 1.16.
+The B-tree model takes 5.24 µs in the index category. These include
+wait handling. They do not measure critical section lengths.
+## Memtable insertion hints (a364-42, 2026-12-23)
+
+Lane B, plain dist e7fdf8841b → 1a33b029db → 1a33b029db → e7fdf8841b.
+Fresh servers at 2.993 GHz with the client at the same clock, 2 GiB cache,
+fsync and synchronous commit on, format 5 off. Per-build means. The
+workloads below start with 100k accounts. INSERT runs 40k commits at
+one client then 120k at eight. The separate random indexed UPDATE
+control runs 80k at eight. Signatures agree. Server counters include the
+checkpoint after each cell. TPS and latency cover the client loop.
+
+| Cell | Build | User ins/op | Cycles/op | CPU µs/op | TPS | Peak MiB | Bytes/op | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| INSERT c1 | base | 72052 | 203380 | 71.05 | 12056.5 | 51.3 | 2129 | 121 |
+| INSERT c1 | hints | 70416 | 199645 | 70.00 | 12241 | 51.5 | 2129 | 118 |
+| INSERT c8 | base | 71466 | 268602 | 93.38 | 34422 | 106.0 | 1219 | 534 |
+| INSERT c8 | hints | 69988 | 265509 | 92.47 | 34972.5 | 107.4 | 1218 | 506 |
+| UPDATE c8 | base | 80209 | 280333 | 96.56 | 34947 | 57.0 | 931 | 446.5 |
+| UPDATE c8 | hints | 80276 | 279952 | 96.69 | 34645 | 56.8 | 932 | 460 |
+| Separate INSERT c1 | base | 72126 | 205958 | 71.93 | 11929 | 51.6 | 2129 | 126 |
+| Separate INSERT c1 | blocking only (ba88f4836c, dropped) | 62425 | 170248 | 61.99 | 11232.5 | 51.0 | 2129 | 131.5 |
+
+Bulk ran once per fresh server after idle (100k rows, including final
+checkpoint). Peak is server anonymous and shared memory sampled at 50 ms.
+
+| Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 6.347 | 2.933 | 981.5 | 1019.9 | 80.2 | 32.2 |
+| hints | 6.317 | 2.846 | 952.6 | 1018.5 | 85.6 | 32.2 |
+
+Mean / peak foreign cores were 0.32 / 0.56 for INSERT, 0.42 / 0.72
+for UPDATE, 0.31 / 0.49 for blocking only and 0.43 / 0.63 for bulk.
+Both orders cut INSERT c8 instructions and p99. UPDATE cycles split.
+The bulk CPU improvement includes a slow base VACUUM (93 vs 70 ms on
+the other pass). Hints add 128 bytes per map and may retain up to 16
+removed entries. The reason for the sampled bulk peak difference is uncertain.
+
+### Follow-up controls (a364-42b)
+
+Same plain dist builds and settings. Random indexed UPDATE on 100k
+accounts, 80k commits at c8 then 160k at c32, base/hints/hints/base.
+The account count, distinct IDs and balance sum agreed. Mean / peak
+foreign load was 0.30 / 0.64 cores.
+
+| Clients | Build | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs |
+|---|---|---:|---:|---:|---:|---:|
+| 8 | base | 79592 | 296670 | 102.38 | 32399.5 | 497.5 |
+| 8 | hints | 79652 | 294469 | 101.75 | 32538.5 | 485 |
+| 32 | base | 94693 | 346755 | 118.59 | 29747 | 3446 |
+| 32 | hints | 94128 | 342743 | 117.33 | 30002 | 3428 |
+
+The c8 instruction cost repeated (+0.08%). Cycles fell in both orders
+at both client counts. The earlier c8 TPS and p99 losses did not repeat.
+
+The same 100k Bulk script after idle, base/hints/hints/base then
+base/hints. Mean / peak foreign cores were 0.39 / 0.82 and 0.86 / 0.90.
+Excluded two holds with means of 1.28 and 1.05. All peaks are in MiB.
+
+| Build | 50 ms samples | Mean | ~5 ms samples | Mean | Mean process VmHWM |
+|---|---|---:|---|---:|---:|
+| base | 87.4, 84.4, 80.9 | 84.23 | 87.37, 87.23, 83.51 | 86.04 | 124.97 |
+| hints | 85.6, 86.2, 82.8 | 84.87 | 87.84, 86.16, 82.78 | 85.59 | 124.48 |
+
+The earlier +5.4 MiB was within run and sampling variation. Changing
+only the sampling interval on the same runs reverses the mean delta.
+VmHWM includes file-backed pages. Mean instructions were 6.350 → 6.318 G,
+cycles 3.059 → 3.042 G, CPU 1024 → 1016 ms, wall 1094 → 1057 ms and
+writes 32.21 MiB on both builds.
+
+In a separate diagnostic build, the same binary ran each pair in
+both orders. Both samplers measured anonymous plus shared memory
+in MiB. The second slept 5 ms between reads.
+
+| Mode | 50 ms | 5 ms | Mean / peak foreign cores |
+|---|---:|---:|---:|
+| Normal hints | 82.40 | 83.60 | 0.92 / 1.93 |
+| Clear at rotation | 86.85 | 86.84 | 0.92 / 1.93 |
+| 16 active slots | 85.20 | 86.08 | 0.62 / 1.44 |
+| 1 active slot, same allocation | 83.10 | 86.31 | 0.62 / 1.44 |
+
+The 50k-entry memtable held one hint to 72 key and value bytes at
+rotation in all eight runs. At rotation, flush and drop no hint held a
+removed node or the last reference. Clearing at rotation left zero
+hints at flush and drop. The slots cost 128 bytes per live memtable on
+this host. Each can retain one removed node and its key and value
+backing allocations. No hint owns a memtable or adds per-session state.
+
+## Bulk and single-row INSERT CPU profiles (a364-42, 2026-12-23)
+
+Lane B, PostgreSQL 18.6 and plain dist cb27d7bf68 (the measured -41
+build). Server and client 2.993 GHz, 2 GiB cache, synchronous commit
+and fsync on. One 100k bulk run after idle, or 100k accounts followed
+by 40k INSERTs at one client and 120k at eight. Each column includes
+checkpoint. Mean / peak foreign cores were 0.45 / 0.80 for bulk and
+0.19 / 0.51 for INSERT. Row counts, distinct IDs, timestamp counts
+and sums of deltas agreed.
+
+| CPU estimate | Bulk PG ms | Bulk roll ms | c1 PG µs/op | c1 roll µs/op | c8 PG µs/op | c8 roll µs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| Parse and bind | 0 | 0 | 3.56 | 3.24 | 6.33 | 4.59 |
+| Executor insert and COPY in | 93.16 | 161.83 | 2.38 | 8.31 | 4.32 | 14.54 |
+| Index build, maintenance and conflict checks | 394.24 | 322.31 | 5.83 | 6.74 | 8.03 | 11.58 |
+| WAL record build | 44.55 | 5.39 | 1.06 | 0.29 | 2.09 | 0.45 |
+| Memtable insert | — | 16.18 | — | 3.49 | — | 5.37 |
+| Socket spin polling | — | 0 | — | 16.25 | — | 0.02 |
+| Other socket input | 1.35 | 0 | 5.11 | 0.18 | 5.97 | 5.98 |
+| Socket output | 2.70 | 6.74 | 11.92 | 11.16 | 13.13 | 14.60 |
+| Commit including WAL writes and sync | 14.85 | 25.62 | 13.70 | 15.86 | 12.77 | 26.67 |
+| Background roll-flush | — | 115.98 | — | 0 | — | 3.21 |
+| UPDATE and DELETE | 55.36 | 242.74 | — | — | — | — |
+| VACUUM and ANALYZE | 67.51 | 161.83 | — | — | — | — |
+| Other storage | 4.05 | 10.79 | 0.15 | 0.14 | 0.05 | 0.15 |
+| Locks without caller | 0 | 0 | 0 | 0 | 10.93 | 0 |
+| Other and unresolved | 251.13 | 62.03 | 18.51 | 9.30 | 26.34 | 12.38 |
+| Server CPU with profiler | 928.90 | 1131.44 | 62.22 | 74.96 | 89.96 | 99.56 |
+| Cycle samples | 688 | 839 | 1644 | 2103 | 7644 | 8354 |
+
+Approximate split by first matching call stack category, perf cycles
+period 4,000,003, DWARF 24 KiB. Zero means no samples. Polling uses
+the nonblocking recv call site in IdleRead (456 and 2 samples).
+Incomplete PostgreSQL stacks, inlining and different background work
+limit direct phase comparisons. In particular the 10.93 µs without a
+caller at c8 could include commit waits. Use unprofiled pairs for speed.
+
+## Modeled B-tree writes (a364-41, 2026-12-23)
+
+Lane B, plain dist 8589bb1b7c → cb27d7bf68 → cb27d7bf68 → 8589bb1b7c,
+2.993 GHz server and client. Fresh servers, 2 GiB cache, synchronous commit
+and fsync on. The 100k bulk script ran once per server after idle.
+Counters and wall include the final checkpoint. Peak is sampled server
+anonymous plus shared memory. UPDATE and VACUUM are client step times.
+
+| Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB | UPDATE ms | VACUUM ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 6.482 | 3.056 | 1021.9 | 1071.7 | 83.2 | 32.2 | 385.5 | 75.5 |
+| new | 6.348 | 2.963 | 989.3 | 1052.1 | 85.4 | 32.2 | 354.0 | 72.5 |
+
+INSERT used 100k accounts, 40k commits at c1 then 120k at c8, with
+a checkpoint after each. TPS and p99 cover the client loop. Counters
+include checkpoint. Row counts, distinct IDs, timestamps present and
+delta sums matched across builds and PostgreSQL 18.6.
+
+| Clients | Build | User ins/op | Cycles/op | CPU µs/op | TPS | Peak MiB | Bytes/op | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | base | 71928 | 208335 | 72.82 | 11836 | 51.2 | 2129 | 0.1280 |
+| 1 | new | 72073 | 207243 | 72.48 | 11857 | 50.8 | 2129 | 0.1270 |
+| 8 | base | 71894 | 274394 | 95.31 | 34238 | 106.2 | 1219 | 0.5080 |
+| 8 | new | 71547 | 273693 | 95.22 | 34252 | 105.1 | 1219 | 0.5145 |
+
+Mean / peak foreign cores (5 s peaks) were 0.38 / 0.79 for
+bulk and 0.25 / 0.54 for INSERT. Separate cycle profiles of roll
+and PostgreSQL 18.6 used period 4,000,003. Those holds averaged 2.13
+and 1.02 foreign cores respectively and are excluded from timings.
+
+## CLUSTER of inline tuples (a364-40, 2026-12-23)
+
+Lane B at 2.993 GHz, same setup as the equal-clock scoreboard. Plain dist
+26f10e5ea8 and 225f2291da in base → new → new → base order. The two roll
+builds started from copies of one stopped server image after deleting
+10% of 1M rows with two btrees. PostgreSQL 18.6 references are from the
+scoreboard. Server CPU and writes include settling. Peak is sampled
+anonymous plus shared memory.
+
+| Statement | Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CLUSTER | base | 8.132 | 6.958 | 2326 | 2106 | 350.5 | 39.1 |
+| CLUSTER | new | 7.590 | 4.559 | 1524 | 1426 | 308.6 | 39.1 |
+| CLUSTER | PG 18.6 | 9.058 | 7.241 | 2427 | 1758 | 255.4 | 306.8 |
+| VACUUM | base | 2.115 | 0.769 | 257 | 245 | 73.0 | 2.6 |
+| VACUUM | new | 2.098 | 0.759 | 254 | 241 | 72.9 | 2.6 |
+| VACUUM | PG 18.6 | 1.911 | 1.385 | 472 | 372 | 90.0 | 51.8 |
+| VACUUM FULL | base | 5.414 | 2.537 | 848 | 833 | 154.7 | 32.5 |
+| VACUUM FULL | new | 5.420 | 2.554 | 854 | 837 | 154.1 | 32.5 |
+| VACUUM FULL | PG 18.6 | 7.052 | 5.744 | 1930 | 1199 | 247.8 | 289.4 |
+
+CLUSTER wall time in the two orders was 2117 → 1416 and 2095 → 1436 ms.
+Row checksums, sampled ctids and xmins, heap and index relpages,
+reltuples and relallvisible matched between builds. Mean / peak
+foreign cores were 0.34 / 0.63 for CLUSTER, 0.44 / 0.54 for VACUUM,
+0.42 / 0.62 for FULL and 0.66 / 1.50 for the profile (5 s peaks).
+
+In the separate CLUSTER profile (cycles every 4,000,003, zero samples
+lost), the connection used 2,158 ms CPU. Cloning and dropping decoded
+values accounted for 20% of server cycles, and sizing and re-encoding
+them for another 15%. Keeping inline tuples packed through the sort lets
+index workers read integer keys directly from the stored bytes.
+The original rows and the reordered batches still coexist with the
+transaction buffer, leaving the peak 53 MiB above 18.6.
+
+Selecting the VACUUM scan loop once recovers the 0.73% instruction cost
+of a364-39 on ordinary VACUUM (2.100 G before that change). FULL used
+0.12% more instructions and 0.65% more cycles in this pair.
+
+## VACUUM FULL in storage order (a364-39, 2026-12-23)
+
+Lane B, same 2.993 GHz and maintenance setup as the equal-clock scoreboard.
+Plain dist cd8b57e45e (only docs changed through 503b02ed70) and 26f10e5ea8,
+base → new → new → base. Each arm started from a copy of the same stopped
+server after deleting 10% of 1M rows with two btrees. PostgreSQL 18.6
+reference from that scoreboard. Server CPU and writes include settling.
+Peak is sampled anonymous plus shared memory.
+
+| Statement | Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| VACUUM FULL | base | 15.213 | 7.942 | 2654 | 2647 | 292.6 | 95.6 |
+| VACUUM FULL | new | 5.414 | 2.544 | 851 | 833 | 153.8 | 32.5 |
+| VACUUM FULL | PG 18.6 | 7.052 | 5.744 | 1930 | 1199 | 247.8 | 289.4 |
+| ALTER TYPE | base | 6.868 | 3.491 | 1167 | 1110 | 386.8 | 41.0 |
+| ALTER TYPE | new | 6.906 | 3.456 | 1155 | 1103 | 377.6 | 41.0 |
+| VACUUM | base | 2.100 | 0.768 | 257 | 244 | 73.0 | 2.6 |
+| VACUUM | new | 2.115 | 0.786 | 263 | 250 | 73.1 | 2.6 |
+| VACUUM repeat | base | 2.100 | 0.766 | 256 | 244 | 73.2 | 2.6 |
+| VACUUM repeat | new | 2.115 | 0.774 | 259 | 246 | 72.9 | 2.6 |
+
+| Check | Result |
+|---|---|
+| VACUUM FULL wall ms by order | 2660 → 836 and 2633 → 830 |
+| Same on both builds | Row counts and sums, sampled ctids and xmins, heap and index relpages and reltuples |
+| Separate profile, 4,000,003 cycles per sample, none lost | roll 2709 ms connection CPU in 2729 ms elapsed, PG 1141 ms leader CPU and ~649 ms across four index workers in 1245 ms elapsed |
+| CPU saved | `file_get` and `Block::seek` alone took 9.2% of samples. One scan avoids the point reads, transaction map, second scan and merging those writes at commit. |
+| Ordinary VACUUM | Extra checks in the shared scan cost 0.73% instructions in both pairs, 2.4% and 1.1% wall. The PG reference was 372 ms. |
+| Lane B foreign cores, mean / 5 s peak | FULL 0.34 / 0.61, ALTER 0.33 / 0.55, VACUUM 0.39 / 0.58 and 0.35 / 0.54, profile 0.49 / 0.81 |
+
+## TPC-B-like at a fixed clock (a364-37, 2026-12-23)
+
+| Scale 1, eight clients, in run order | TPS | TPS/GHz | Wall kcycles/txn | Mean latency ms | Server CPU µs/txn | Busy kcycles/txn | User instructions/txn | Connection instructions/txn | Peak MiB | Bytes written/txn |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| PostgreSQL 18.6 | 4599.1 | 1536.6 | 650.8 | 1.739 | 560.58 | 1561.2 | 500779 | 479662 | 126.5 | 19716 |
+| roll plain dist | 5038.9 | 1683.5 | 594.0 | 1.588 | 444.98 | 1199.0 | 306904 | 299948 | 67.5 | 2098 |
+| roll plain dist | 5073.9 | 1695.3 | 589.9 | 1.577 | 442.45 | 1190.6 | 306868 | 299956 | 67.7 | 2098 |
+| PostgreSQL 18.6 | 4569.4 | 1526.7 | 655.0 | 1.751 | 568.61 | 1577.9 | 490932 | 469099 | 126.6 | 19724 |
+| PG mean | 4584.2 | 1531.6 | 652.9 | 1.745 | 564.60 | 1569.5 | 495856 | 474380 | 126.5 | 19720 |
+| roll mean | 5056.4 | 1689.4 | 591.9 | 1.583 | 443.71 | 1194.8 | 306886 | 299952 | 67.6 | 2098 |
+
+| Conditions | Details |
+|---|---|
+| Lane B, 0.24 foreign cores, peak 0.64 | Fresh servers, PostgreSQL 18.6 by digest and SELECT version(), roll plain dist `e2cceb6f81` on format 4. Both used 2 GiB cache, fsync and synchronous_commit on. |
+| pgbench 18.6, prepared | Scale 1, 12k c1 warm then 28k c8 j4 per pass, fixed seeds. Zero failures. History counts and sums of aid and delta matched across all four passes. |
+| Xeon W-2295 | Set lane B client and server CPU limits to 3 GHz during the pair and restored them afterwards. Both cgroups measured 2.993 GHz in every pass at 3 × cycles/ref-cycles without multiplexing. Wall kcycles/txn = server GHz × 10⁶ / TPS. |
+| Server totals | CPU, busy cycles summed across threads, instructions and writes through CHECKPOINT. TPS excludes it. Connection instructions from per-thread counters after connect. Peak anonymous memory plus shared memory sampled every 200 ms. |
+| Equal clocks | roll delivered 9.56% and 11.04% more TPS. On average it used 9.34% fewer wall cycles and 21.41% less CPU time per transaction. The earlier variable-clock comparison (a364-31) used a different roll build. |
+
+## Prepared single-row INSERT (a364-36, 2026-12-23)
+
+| Plain dist, base / candidate | TPS | CPU µs/op | User instructions/op | User cycles/op | GHz | MiB | Charged B/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2936 / 2864 | 326.18 / 335.52 | 404325 / 410706 | 582354 / 591021 | 4.08 / 4.09 | 50.3 / 50.2 | 2098 / 2098 |
+| TPC-B 8 | 3705 / 3885 | 564.43 / 536.27 | 310238 / 309472 | 708535 / 703621 | 2.31 / 2.42 | 69.1 / 69.1 | 2097 / 2097 |
+| INSERT 8 | 37112 / 37496 | 82.72 / 80.38 | 80054 / 69843 | 184812 / 175685 | 4.09 / 4.08 | 120.0 / 117.9 | 1248 / 1234 |
+
+| Prepared scale 1, connection user instructions/txn | Base / candidate |
+|---|---:|
+| TPC-B 1 | 391119 / 401624 |
+| TPC-B 8 | 298724 / 300585 |
+
+| Traced c8, mean µs | Base wall | Candidate wall | Base CPU | Candidate CPU |
+|---|---:|---:|---:|---:|
+| Handoff | 21.65 | 20.65 | — | — |
+| Hold | 252.44 | 242.46 | 179.16 | 171.46 |
+| Finish branch UPDATE | 35.91 | 35.29 | 35.49 | 34.92 |
+| Send branch reply | 17.46 | 16.79 | 17.25 | 16.55 |
+| Receive INSERT | 45.98 | 44.41 | 13.21 | 12.70 |
+| History INSERT | 31.71 | 28.58 | 31.59 | 28.49 |
+| Send INSERT reply | 14.94 | 14.28 | 14.73 | 14.07 |
+| Receive END | 37.15 | 36.23 | 12.00 | 11.51 |
+| END to WAL write | 20.92 | 20.39 | 20.69 | 20.19 |
+| WAL write | 39.05 | 37.53 | 24.98 | 24.16 |
+| fdatasync | 3.80 | 3.68 | 3.69 | 3.57 |
+| Sync return to signal | 5.53 | 5.29 | 5.53 | 5.30 |
+| Signal to signal | 274.09 | 263.11 | — | — |
+| All sync completion intervals | 273.40 | 262.18 | — | — |
+
+| Closer alternation, base / candidate | TPS | CPU µs/txn | User instructions/txn | User cycles/txn | Total cycles/txn | GHz |
+|---|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2809 / 2788 | 340.36 / 345.93 | 409034 / 409908 | 587412 / 583718 | 1355969 / 1359147 | 4.05 / 4.00 |
+| 16 history INSERTs per transaction | 4698 / 4938 | 138.88 / 129.98 | 469062 / 441609 | 338266 / 322570 | 445583 / 425129 | 3.36 / 3.44 |
+
+| Conditions | Details |
+|---|---|
+| Plain dist fbe2425f31 / e8577418a3 | Lane B, format 4, 2 GiB cache, synchronous commit and fsync on. Two live servers. Means of passes with fixed work per arm. Server CPU and counters through CHECKPOINT, TPS excludes it. GHz from 3 × cycles/ref-cycles. Peak anonymous plus shmem sampled every 200 ms. |
+| Base, candidate, candidate, base within each cell | 0.04 foreign cores (peak 0.28). Prepared scale 1, 4k warm, then 8k c1 and 12k c8 j4 per pass. After a 100k OLTP load, 80k INSERTs per pass, equal counts and no errors. Second INSERT passes differed in background work, so their instruction gap cannot be credited to this change. |
+| Traced c8 j4 | 0.09 foreign cores (peak 0.42). Syscall tracer as in a364-32. Fresh servers, 6k prepared warm then 39,200 transactions. Linked both ends for 36,607 / 36,264. Higher candidate clocks (2.26 / 2.36 GHz) affect all phases. The untraced c8 TPS gain also tracks clock speed. |
+| Closer alternation | 0.10 foreign cores (peak 0.29). First order then its reverse within each cell. 4k warm, 6k c1 per pass, connection user instructions 395087 / 389577. Then one client, 2500 pipelined transactions per pass, each BEGIN, 16 prepared pgbench history INSERTs and END. Identical counts and sums across 188k rows. |
+| Isolated insert effect | Each of four candidate passes used fewer instructions and user cycles than every base pass. CPU and throughput varied more. The history transaction saved 5.85% user instructions and 4.64% user cycles. No claim of an end-to-end TPC-B win. |
+| Discarded plain dist 89ae41a5b4 | 512 ordered memtable lists. Fresh servers, 0.50 foreign cores (peak 1.56). TPC-B c8 TPS +2.0%, INSERT c8 −1.45%. Closer alternation at 0.42 foreign cores (peak 1.15) gave −2.9% and −6.76% respectively. |
+
+## Prepared transaction witness (a364-35, 2026-12-23)
+
+The verify build's `prepared_wal_pairs_the_state_and_witness` replayed the two
+WAL records of each read-only prepare and finish. It re-encoded the same
+entries with and without the witness using WalWriter::append. Byte counts
+include framing and exclude sector padding.
+
+| GID bytes | Action | Without witness | With witness | Added |
+|---:|---|---:|---:|---:|
+| 4 | PREPARE | 145 | 179 | 34 |
+| 4 | COMMIT PREPARED | 31 | 49 | 18 |
+| 199 | PREPARE | 537 | 767 | 230 |
+| 199 | ROLLBACK PREPARED | 227 | 245 | 18 |
+
+PREPARE adds 30 bytes plus the GID length and another byte at 115 bytes.
+Either finish adds 18 bytes and one point read. The entry count can also
+cross a varint boundary. Both entries share the same durability decision.
+An SST ingest uses the extra entry directly. Physical writes depend on padding.
+
+Downgrade probe with the unmodified reader from `4be66b0943`. Both a copy
+after durable PREPARE before shutdown and the cleanly closed directory
+failed with “corrupt prepared transaction state” at open. With the database
+removed from `prepared_dbs` both failed on first connection. The older v1
+fixture in `prefix_catalog_keys_and_prepared_gids_survive_restart` still loads.
+
+## MVCC user-key order follow-up (a364-34b, 2026-12-23)
+
+| Plain dist base / revised fix | Ops/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB | Cycles change |
+|---|---:|---:|---:|---:|---:|---:|
+| OLTP load | 249084 / 250997 | 3.41 / 3.40 | 22680 / 22710 | 11565 / 11334 | — | -2.00% |
+| INSERT c8 | 38179 / 39076 | 80.00 / 78.70 | 80208 / 81151 | 179592 / 179491 | 175.7 / 177.9 | -0.06% |
+| Point c8 | 104693 / 108618 | 34.73 / 33.42 | 37664 / 37820 | 85793 / 82419 | 130.4 / 129.9 | -3.93% |
+| Text sort | 14.9 / 15.2 | 67147.81 / 65756.23 | 498716524 / 498807770 | 229046943 / 225228861 | 165.0 / 164.3 | -1.67% |
+| Hash aggregate | 44.2 / 45.9 | 65446.23 / 62254.17 | 304974701 / 304958128 | 226650457 / 215695443 | 151.3 / 151.1 | -4.83% |
+| Index range | 162.6 / 171.2 | 6065.58 / 5788.60 | 64875862 / 65302870 | 21219583 / 20288866 | 139.2 / 139.1 | -4.39% |
+
+| Merged PGO base / original fix | Ops/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB | Cycles change |
+|---|---:|---:|---:|---:|---:|---:|
+| OLTP load | 278574 / 260656 | 2.83 / 3.14 | 19155 / 19146 | 9207 / 9998 | — | +8.60% |
+| INSERT c8 | 46498 / 46190 | 64.03 / 64.78 | 66942 / 67741 | 128713 / 130355 | 178.2 / 176.1 | +1.28% |
+| Point c8 | 145258 / 144548 | 24.92 / 24.95 | 29568 / 29757 | 52098 / 52461 | 129.2 / 130.6 | +0.70% |
+
+| Conditions | Details |
+|---|---|
+| Lane B | Base `9de507923e`, revised plain dist `3bd66e7cf8`, original fix PGO `5759b6ce32`. Base/new/new/base with 0.15 and 0.16 foreign cores respectively. Same settings as a364-34 below. |
+| Work | After pgbench, load 100k accounts through CHECKPOINT, update 160k and 192k rows at c8 and c32, insert 160k, restore balances, then 640k point queries. Plain only, load 200k analytic facts then 24 repetitions after one warmup. |
+| PGO | Each arm trained once. Both built with the same merged profile `d86e077f`, zero of 3,607 hot functions missing. 25/300 hot function layouts differed (5.62% weight). |
+| Load follow-up, original PGO pair | Isolated eight consecutive 100k loads and checkpoints, 6.332 / 6.212 G cycles, 0.32 foreign cores. At period 4,000,003 the top samples in both were in InsertNode::plain_row (21.6 / 19.5%), at the same indirect load and test. SST add_from accounted for 1.64 / 2.06%. |
+| Load by statement after pgbench, original PGO builds | Separate psql calls and counters, base/new/new/base, 0.31 foreign cores. M cycles per 100k accounts for INSERT SELECT 710 / 705, CREATE INDEX 116 / 111, VACUUM ANALYZE 169 / 173 and CHECKPOINT 0.73 / 0.72. Neither follow-up reproduced the uninterrupted load's 8.6% increase. |
+| Plain profile before revisions | No out-of-line comparator among hot symbols. Skiplist search_position took 4.77 / 4.98% of INSERT cycles. Point file_first took 3.01 / 2.45%. The leading allocator samples hit the same instruction in both builds. |
+
+## MVCC user-key order (a364-34, 2026-12-22)
+
+| Plain dist base / candidate | Rows, transactions or queries/s | CPU µs/op | User instructions/op | User cycles/op | Peak MiB |
+|---|---:|---:|---:|---:|---:|
+| pgbench load | 294536 / 281162 | 1.59 / 1.56 | 10966 / 10976 | 4333 / 4344 | — |
+| TPC-B 8 | 3884 / 3914 | 536.12 / 533.26 | 309554 / 310368 | 690578 / 689667 | 59.1 / 59.3 |
+| OLTP load | 251092 / 230672 | 3.36 / 3.53 | 22668 / 22678 | 11129 / 11725 | — |
+| Indexed UPDATE 8 | 37257 / 37416 | 83.94 / 84.22 | 85478 / 85489 | 196667 / 198928 | 97.5 / 97.7 |
+| Indexed UPDATE 32 | 37072 / 36234 | 94.86 / 97.40 | 98032 / 98514 | 224231 / 232166 | 174.8 / 174.1 |
+| INSERT 8 | 39196 / 37193 | 77.88 / 81.34 | 80161 / 81240 | 175263 / 181708 | 176.1 / 176.1 |
+| Point 8 | 105660 / 99218 | 34.46 / 36.76 | 39163 / 39233 | 82364 / 88335 | 127.7 / 128.7 |
+| Range 100, c8 | 21829 / 21566 | 171.49 / 172.89 | 535471 / 537342 | 580517 / 591099 | 128.9 / 130.1 |
+| Analytic load | 237699 / 230766 | 4.52 / 4.61 | 38261 / 38362 | 16190 / 16259 | — |
+| Text sort | 15.6 / 14.8 | 64368.00 / 67649.04 | 498596369 / 498639640 | 219842268 / 230168203 | 156.9 / 161.1 |
+| Hash aggregate | 45.0 / 43.0 | 63498.75 / 66966.21 | 305008591 / 305027918 | 215094990 / 221899358 | 147.9 / 148.1 |
+| Index range | 152.5 / 143.1 | 6564.00 / 7024.21 | 65244549 / 65709222 | 20425762 / 21609447 | 136.8 / 138.1 |
+
+| Mean cumulative SST totals | Files | Blocks | Bytes | Records | Files marked for prefix search |
+|---|---:|---:|---:|---:|---:|
+| pgbench load | 7 / 7 | 980 / 980 | 1240283.5 / 1240284.5 | 200116.0 / 200116.0 | — / 0 |
+| OLTP load | 12 / 12 | 2076 / 2076 | 5485994.0 / 5485994.5 | 556242.0 / 556242.0 | — / 0 |
+| Analytic load | 20 / 20 | 8904 / 8904.5 | 25032707.0 / 25042106.0 | 1608250.0 / 1608250.0 | — / 0 |
+| After shutdown | 24 / 24 | 14417 / 14417.5 | 31038333.5 / 31050341.5 | 1608358.0 / 1608358.0 | — / 0 |
+
+| Conditions | Details |
+|---|---|
+| Lane B, plain dist | `9de507923e` vs `5759b6ce32`, base/new/new/base, fresh server per pass with `--cache-mb 2048`, default row blocks, fsync and synchronous commits on. Foreign load 0.19 cores (peak 0.56). |
+| Loads | Timed through CHECKPOINT, per account for pgbench scale 1 and OLTP 100k, per fact for analytic 200k. SST totals across databases include preceding cells. The old manifest has no flag. Neither candidate run marked a file for prefix search. The final means differ by 0.5 blocks and 0.039% bytes. |
+| Transactions | 28k prepared TPC-B at c8 j4 (connection instructions 300635 / 302728), 160k and 192k indexed updates at c8 and c32, 160k inserts, then restore balances before 128k point and 16k range reads at c8. Server counters through CHECKPOINT, TPS excludes it. |
+| Queries | One warmup then 12 repetitions per pass. Throughput from mean psql query time. CPU and counters from the server cgroup, peak anon + shmem sampled every 200 ms. |
+| Validation | Zero transaction errors. Account signatures, insert counts and analytic results agreed. INSERT p99 rose from 0.426 to 0.479 ms and point p99 from 0.155 to 0.164 ms. |
+| Cost | Both pairs lost throughput on INSERT (5.0%, 5.2%) and point reads (4.9%, 7.3%). INSERT used 1.35% more instructions. Point reads used 0.18% more but took 7.25% more cycles. The relative contributions of the comparator and binary layout remain unmeasured. |
+| Comparisons | Plain dist disassembly of Merge::min shows one memcmp for equal lengths, one over the shorter user part for different lengths. A tie on unequal version lengths is possible only for short codec inputs. |
+
+| Legacy open, plain dist on lane B, warm filesystem | Start through first row, ms | Peak RSS through first row, KiB | Reordered blocks and source map, bytes |
+|---|---:|---:|---:|
+| Original on independent copies | 35.9 / 36.8 | 53916 / 52968 | — |
+| Candidate on independent copies | 487.2 / 479.0 | 54368 / 54368 | 9680 |
+| Candidate reopen with v6 manifest | 32.8 | 53332 | 9680 |
+
+| Upgrade check | Result |
+|---|---|
+| 10M rows, 128 MiB cache, 0.21 foreign cores | 11 SSTs, 37907 blocks, 105620261 bytes. All opens returned 10M rows and GIDs x and xx. Warnings named both GIDs and public.t and public.tbb. |
+| Kill during second upgrade after 12640859 bytes read | Original v4 MANIFEST and SST checksums unchanged, restart completed. Original binary refused v6 on startup. |
+| Old `7a928238c8` fixture | Both prepared transactions committed on the new binary. Repaired view used 15600 bytes. |
+| Forced boundaries on the original binary | Old compaction lost 7 of 9 tombstones. Finishing xx again succeeded for both outcomes. ROLLBACK then COMMIT exposed a rolled-back insert. RENAME left both names readable. |
+
+## Direct WAL sectors (a364-32, 2026-12-22)
+
+| Plain dist base / split writes | TPS | CPU µs/op | User instructions/op | User kcycles/op | Charged B/op | Peak MiB | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2836 / 2737 | 337.55 / 350.40 | 423389 / 420725 | 595 / 603 | 9427 / 2097 | 51.0 / 49.7 | — |
+| TPC-B 8 | 3685 / 3695 | 561.12 / 563.51 | 308229 / 309535 | 693 / 701 | 9305 / 2097 | 71.1 / 70.4 | — |
+| Indexed UPDATE 8 | 36002 / 36325 | 86.61 / 86.29 | 85258 / 85076 | 201 / 204 | 4293 / 1041 | 100.0 / 99.3 | .401 / .407 |
+| Indexed UPDATE 32 | 35585 / 35779 | 98.68 / 98.02 | 98219 / 98757 | 234 / 235 | 3317 / 921 | 178.2 / 177.4 | 2.961 / 2.938 |
+| INSERT 8 | 37319 / 38007 | 81.38 / 81.28 | 80434 / 80805 | 181 / 181 | 4641 / 1358 | 179.5 / 177.7 | .435 / .453 |
+| TPC-B 1, interleaved separately | 2813 / 2788 | 341.26 / 345.31 | 412525 / 419547 | 600 / 598 | 9303 / 2098 | 62.5 / 62.6 | — |
+
+| Conditions | Details |
+|---|---|
+| Lane B 0.20 foreign cores, peak 0.68 | 46fb514619 vs 2ec4066f68 on 1a0a0768d4 (same base source). Storage diff identical after replay on 7a928238c8. Base/new/new/base, format 4, 2 GiB cache, fsync and synchronous_commit on, commit_delay zero. |
+| Per fresh server | Prepared scale 1, 16k c1 j1 then 28k c8 j4. Load 100k accounts, 160k and 192k indexed updates then 160k inserts. Zero errors, equal account checksums and insert counts. |
+| Server cgroup through final CHECKPOINT, TPS excludes it | Sampled peak anon + shmem every 200 ms. Charged bytes sum io.stat as in scoreboard (md2 and both member disks). On md2 alone UPDATE 32 fell from 1658 to 460 B/op. Prior PG 18.6 target 2352 charged B/op. |
+| TPC-B per-connection user instructions | 413732 / 410996 c1, 303548 / 303524 c8. Separate c1 on two live servers, equal seeds, 8k warm and 16k per pass, 0.16 foreign cores, peak 0.41. Connection instructions 406511 / 411887. TPS −1.95% and +0.20%. |
+| Unsplit direct writes | INSERT 8 lost 4.0% TPS over four interleaved 160k comparisons (0.00 foreign). A traced 1 KiB pwrite averaged 27 µs within a 4 KiB block, 161 µs across one, 46.5 µs split at the boundary. Diagnostic runs 0.00 and 0.02 foreign cores. |
+| Per-write data sync instead of a separate fdatasync, 0.19 foreign cores | Dropped. INSERT 8 lost 2.5% and indexed UPDATE 32 lost 2.3% TPS. |
+| WAL footprint | Padding adds 0–511 bytes per group and can increase recovery memory. SIGKILL and reopen with the other binary twice, 4,096 inserts per pass. New WAL records occupied 1,312,256 bytes with 1,704 padded. Old records occupied 948,587 bytes. Both readers recovered all rows. |
+
+## Branch-row handoff in TPC-B-like, scale 1 (a364-32, 2026-12-22)
+
+| Mean µs per linked transaction | PostgreSQL 18.6 | Plain dist 46fb514619 |
+|---|---:|---:|
+| Release signal to next branch wait return | 11.11 | 21.54 |
+| Wait return through next release signal | 227.21 | 260.67 |
+| • On CPU, including WAL system calls | 139.32 | 181.64 |
+| • Off CPU in WAL write and fdatasync | 16.97 | 16.66 |
+| • Other off CPU | 70.92 | 62.37 |
+| Signal to signal | 238.31 | 282.21 |
+| Between all adjacent fdatasync completions, including unmatched | 234.94 | 281.42 |
+
+| Holder wall time in µs, including CPU | PostgreSQL 18.6 | Plain dist |
+|---|---:|---:|
+| Finish branch UPDATE | 33.87 | 36.20 |
+| Send both statement replies | 23.84 | 33.28 |
+| Receive INSERT and END | 86.48 | 84.96 |
+| History INSERT | 21.14 | 31.55 |
+| END to WAL write | 8.02 | 20.73 |
+| WAL write (median bytes 8192 / 281) | 6.34 | 6.52 |
+| fdatasync | 37.11 | 41.30 |
+| fdatasync return to release signal | 10.42 | 6.14 |
+
+| Trace conditions | Details |
+|---|---|
+| Lane B, 0.62 foreign cores, peak 2.50 | PG then roll. Verified PG 18.6, format 4, 2 GiB cache, synchronous commit and fsync on. Fresh servers, prepared, 6k c1 warm then 39,200 c8 j4 each, same seeds. |
+| Server syscall boundaries, monotonic and thread CPU clocks | Link SIGURG by destination and epoll return, futex wake and wait by address including indirect wakeups. 29,698 PG and 37,197 roll with both links. Wait return approximates grant and includes the recheck in holder time. Tracing adds overhead. |
+| Handoffs with incoming link, roll | 15,107 of 38,155 signalled via another thread. Mean time from prior sync return to wait return 39.42 µs via another thread, 20.58 otherwise. |
+| Server perf cycles every 4,000,003 | History INSERT and END before write mostly user code (roll 665/695 and 445/479). Sends mostly kernel (697/719). |
+
+| Plain dist base / deferred XID notifications (1b44ede63e, dropped) | TPS | CPU µs/txn | User instructions | Connection instructions | User kcycles |
+|---|---:|---:|---:|---:|---:|
+| Timed TPC-B 1 | 2831 / 2948 | 337.01 / 322.85 | 413101 / 392638 | 408218 / 387570 | 595 / 578 |
+| Timed TPC-B 8 | 3808 / 4022 | 540.04 / 494.49 | 310552 / 315230 | 307728 / 308934 | 701 / 800 |
+| Timed INSERT 8 | 38290 / 37267 | 79.10 / 80.64 | 68831 / 73129 | — | 172 / 174 |
+| Fixed TPC-B 1 | 2849 / 2874 | 337.04 / 334.13 | 421098 / 419939 | 412654 / 415591 | 594 / 599 |
+| Fixed TPC-B 8 | 3879 / 3816 | 535.38 / 542.23 | 314950 / 316061 | 305873 / 306611 | 714 / 736 |
+
+| Gate | Details |
+|---|---|
+| Lane B, untraced, base/new/new/base | Base 46fb514619 has the same source as 1a0a0768d4. Format 4, synchronous commit and fsync on. Server cgroup counters through CHECKPOINT, TPS excludes it. Zero failures. |
+| Timed, 0.71 foreign cores, peak 2.24 | Fresh servers, 10 s c1 then 10 s c8, 5 s INSERT after 100k OLTP load. The faster candidate c8 pass alone had 0.71 foreign server cores and a background flush. |
+| Fixed, 0.10 foreign cores, peak 0.85 | Two servers, equal seeds. 8k warm, 16k c1 and 28k c8 per pass. TPS at c8 +0.91% and −3.86%. No consistent win. |
+| Separate trace, 0.82 foreign cores, peak 1.17 | Successful futex waits only. Indirect signals fell from 14,844/37,849 to 5,467/37,710. Sync return to wait return across attributed links fell from 25.06 to 21.68 µs. |
 
 ## Row-lock waits in TPC-B-like, scale 1 (a364-31, 2026-12-22)
 

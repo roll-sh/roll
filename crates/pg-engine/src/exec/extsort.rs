@@ -69,7 +69,11 @@ impl Tapes {
     }
 }
 
+type RecordInputs = Option<std::sync::Arc<super::setop_sorted::RecordKeys>>;
+
 pub struct ExtSort {
+    /// A sort mixing different anonymous record descriptors (see record_inputs).
+    records: RecordInputs,
     /// The keys as compared: columns of the rows held (narrowed rows' places; keys that
     /// aren't columns are evaluated as rows come and appended to them).
     keys: Vec<SortKey>,
@@ -241,6 +245,7 @@ impl ExtSort {
             }
         }
         ExtSort {
+            records: None,
             keys: keys2,
             cols,
             given: keys.to_vec(),
@@ -270,6 +275,13 @@ impl ExtSort {
             kernels: super::nodes::arith_kernels(keys.iter().map(|k| &k.expr)),
             bounded: false,
         }
+    }
+
+    /// A UNION above different ROW constructors carries its input number at
+    /// the end of each row. Keep that value on output, outside the tuple layout.
+    pub(super) fn record_inputs(&mut self, keys: std::sync::Arc<super::setop_sorted::RecordKeys>) {
+        self.records = Some(keys);
+        self.width += 1;
     }
 
     /// The sorted tuple is `target`: expressions over the input's row, each one of its columns
@@ -705,7 +717,10 @@ impl ExtSort {
         // (Each row's tape bytes beside it, for the merge passes.)
         let sizes: Vec<u32> = rows.iter().map(|r| if self.narrowed { 0 } else { self.sizes(r, ctx).1 as u32 }).collect();
         // (The next runs' rows are packed as they come.)
-        self.packed = Some(Packed::default());
+        // Packed keys omit the input number needed to compare record types.
+        if self.records.is_none() {
+            self.packed = Some(Packed::default());
+        }
         if self.tapes.is_none() {
             let max = self.mem.tapes.unwrap_or(6);
             self.tapes = Some(Tapes { file: TempFile::create(ctx)?, tapes: Vec::new(), runs: 0, max, pg: Vec::new() });
@@ -788,6 +803,13 @@ impl ExtSort {
 
     /// One run's rows in tuplesort's order.
     fn sort_run(&self, rows: Vec<Row>, ctx: &ExecCtx) -> Result<Vec<Row>> {
+        if let Some(records) = &self.records {
+            let mut rows = rows;
+            let mut compare = |a: &Row, b: &Row| records.tagged(a, b, &self.keys, ctx);
+            let mut cmp = super::pgsort::Cmp::new(&mut compare);
+            super::pgsort::pg_qsort(&mut rows, &mut cmp);
+            return cmp.err.map_or(Ok(rows), Err);
+        }
         super::nodes::sort_rows(rows, &self.keys, ctx)
     }
 
@@ -798,7 +820,8 @@ impl ExtSort {
             if let Some(st) = self.stored.take() {
                 return Ok((st.sorted(), SortMethod::Quicksort, kb));
             }
-            let mut rows = super::nodes::sort_rows(std::mem::take(&mut self.rows), &self.keys, ctx)?;
+            let input = std::mem::take(&mut self.rows);
+            let mut rows = self.sort_run(input, ctx)?;
             if self.cols.iter().any(|&c| c >= self.width) {
                 for r in &mut rows {
                     r.truncate(self.width);
@@ -821,7 +844,7 @@ impl ExtSort {
         let mem = (!self.narrowed).then(|| self.mem.merge_buffer_mem(t.tapes.len(), !byval));
         let width = self.width;
         let keys = self.keys;
-        let (m, blocks) = merge_runs(t, keys, width, self.random, mem, ctx)?;
+        let (m, blocks) = merge_runs(t, keys, width, self.random, mem, self.records, ctx)?;
         let kb = (blocks * BLCKSZ) as u64 / 1024;
         let m = Box::new(m);
         Ok((if m.packer.is_some() { Sorted::MergePacked(m) } else { Sorted::Merge(m) }, method, kb))
@@ -917,7 +940,7 @@ impl TapeSim {
 /// mergeruns: merge passes while some tape holds more than one run (or, with random
 /// access, until one run is left), then the final merge's rows as they're read; and the
 /// blocks the tape set ends with (`TapeSim`; `mem`: tape_buffer_mem, None: the runs' blocks).
-fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem: Option<i64>, ctx: &ExecCtx) -> Result<(Merge, i64)> {
+fn merge_runs(mut t: Tapes, mut keys: Vec<SortKey>, width: usize, random: bool, mem: Option<i64>, records: RecordInputs, ctx: &ExecCtx) -> Result<(Merge, i64)> {
     let mut sim = mem.map(|mem| TapeSim {
         high: workmem::tape_blocks(&t.pg),
         free: 0,
@@ -946,7 +969,7 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
                     srcs.push(t.file.reader(s, e)?);
                 }
             }
-            let (m, _) = Merge::begin(t.file, srcs, keys, width, ctx)?;
+            let (m, _) = Merge::begin(t.file, srcs, keys, width, records, ctx)?;
             return Ok((m, blocks));
         }
         if let Some(s) = &mut sim {
@@ -967,14 +990,16 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
             left -= srcs.len();
             let out = t.select();
             let start = t.file.pos();
-            let (mut m, firsts) = Merge::begin_borrowed(srcs, &keys, ctx)?;
+            // The merge owns its keys for the whole run, including the final
+            // merge. Move them between runs only.
+            let (mut m, firsts) = Merge::begin_runs(srcs, keys, records.clone(), ctx)?;
             if let Some(s) = &mut sim {
                 s.out = out;
                 for (i, w) in firsts.into_iter().enumerate() {
                     s.read_tuple(i, w);
                 }
             }
-            while let Some((r, src, w, next)) = m.next_entry(&keys, ctx)? {
+            while let Some((r, src, w, next)) = m.next_entry(ctx)? {
                 ctx.check()?;
                 if let Some(s) = &mut sim {
                     s.write(w as i64);
@@ -982,6 +1007,7 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
                 }
                 t.file.write_sized_row(w, &r)?;
             }
+            keys = m.keys;
             if let Some(s) = &mut sim {
                 // (markrunend.)
                 s.write(4);
@@ -1002,7 +1028,7 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
             if let Some((s, e)) = t.tapes.first_mut().and_then(VecDeque::pop_front) {
                 srcs.push(t.file.reader(s, e)?);
             }
-            let (m, _) = Merge::begin(t.file, srcs, keys, width, ctx)?;
+            let (m, _) = Merge::begin(t.file, srcs, keys, width, records, ctx)?;
             return Ok((m, blocks));
         }
     }
@@ -1011,6 +1037,7 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
 /// A merge of sorted runs through tuplesort's heap (tuplesort_heap_insert / replace_top /
 /// delete_top): (row, source, its tape bytes) entries, the top the smallest.
 pub struct Merge {
+    records: RecordInputs,
     heap: Vec<(Row, usize, u32)>,
     /// The heap's rows' keys packed into numbers, entry by entry (`fastsort::Packer`), while
     /// every row read has had keys that pack (`packer`): the heap compares them, not the
@@ -1062,9 +1089,8 @@ const AHEAD_ROWS: usize = 32;
 const AHEAD_BYTES: usize = 4096;
 
 impl Merge {
-    fn begin(file: TempFile, srcs: Vec<RowReader>, keys: Vec<SortKey>, width: usize, ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
-        let (mut m, firsts) = Merge::begin_borrowed(srcs, &keys, ctx)?;
-        m.keys = keys;
+    fn begin(file: TempFile, srcs: Vec<RowReader>, keys: Vec<SortKey>, width: usize, records: RecordInputs, ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
+        let (mut m, firsts) = Merge::begin_runs(srcs, keys, records, ctx)?;
         m.width = width;
         m._file = Some(file);
         Ok((m, firsts))
@@ -1072,15 +1098,16 @@ impl Merge {
 
     /// beginmerge: each source's first row into the heap; their tape bytes (None: the source
     /// is empty).
-    fn begin_borrowed(mut srcs: Vec<RowReader>, keys: &[SortKey], ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
+    fn begin_runs(mut srcs: Vec<RowReader>, keys: Vec<SortKey>, records: RecordInputs, ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
         let mut m = Merge {
             heap: Vec::with_capacity(srcs.len()),
             packed: Vec::with_capacity(srcs.len()),
-            packer: super::fastsort::Packer::of(keys),
+            packer: if records.is_some() { None } else { super::fastsort::Packer::of(&keys) },
+            records,
             srcs: Vec::new(),
             ahead: Vec::new(),
-            keys: Vec::new(),
-            bpchar: Some(super::nodes::bpchar_keys(keys)).filter(|b| b.iter().any(|&x| x)).unwrap_or_default(),
+            bpchar: Some(super::nodes::bpchar_keys(&keys)).filter(|b| b.iter().any(|&x| x)).unwrap_or_default(),
+            keys,
             width: usize::MAX,
             _file: None,
         };
@@ -1096,7 +1123,7 @@ impl Merge {
                 m.packed.push(pk);
                 while j > 0 {
                     let p = (j - 1) >> 1;
-                    if m.cmp_at(j, p, keys, ctx)? != Ordering::Less {
+                    if m.cmp_at(j, p, ctx)? != Ordering::Less {
                         break;
                     }
                     m.heap.swap(j, p);
@@ -1140,11 +1167,15 @@ impl Merge {
 
     /// The heap's entries `i` and `j` compared.
     #[inline]
-    fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
-        match self.packer {
-            Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
-            None if self.bpchar.is_empty() => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
-            None => cmp_bpchar(&self.heap[i].0, &self.heap[j].0, keys, &self.bpchar, ctx),
+    fn cmp_at(&self, i: usize, j: usize, ctx: &ExecCtx) -> Result<Ordering> {
+        if self.packer.is_some() {
+            return Ok(self.packed[i].cmp(&self.packed[j]));
+        }
+        let (a, b, keys) = (&self.heap[i].0, &self.heap[j].0, &self.keys);
+        match &self.records {
+            Some(records) => records.tagged(a, b, keys, ctx),
+            None if self.bpchar.is_empty() => cmp(a, b, keys, ctx),
+            None => cmp_bpchar(a, b, keys, &self.bpchar, ctx),
         }
     }
 
@@ -1176,10 +1207,7 @@ impl Merge {
 
     /// The next row (the input's columns only).
     pub fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let keys = std::mem::take(&mut self.keys);
-        let r = self.next_entry(&keys, ctx);
-        self.keys = keys;
-        Ok(r?.map(|(mut r, ..)| {
+        Ok(self.next_entry(ctx)?.map(|(mut r, ..)| {
             r.truncate(self.width);
             r
         }))
@@ -1187,7 +1215,7 @@ impl Merge {
 
     /// The top row, its source and tape bytes, and what was read from that source in its
     /// place (the next row's tape bytes; None: its run ended).
-    fn next_entry(&mut self, keys: &[SortKey], ctx: &ExecCtx) -> Result<Option<(Row, usize, u32, Option<u32>)>> {
+    fn next_entry(&mut self, ctx: &ExecCtx) -> Result<Option<(Row, usize, u32, Option<u32>)>> {
         if self.heap.is_empty() {
             return Ok(None);
         }
@@ -1213,12 +1241,12 @@ impl Merge {
                 last
             }
         };
-        let (row, w) = self.replace_top(next, keys, ctx)?;
+        let (row, w) = self.replace_top(next, ctx)?;
         Ok(Some((row, src, w, got)))
     }
 
     /// tuplesort_heap_replace_top: `t` sifted down from the top; the old top returned.
-    fn replace_top(&mut self, t: (Row, usize, u32), keys: &[SortKey], ctx: &ExecCtx) -> Result<(Row, u32)> {
+    fn replace_top(&mut self, t: (Row, usize, u32), ctx: &ExecCtx) -> Result<(Row, u32)> {
         // (Keys that pack: the numbers' loop. A row whose keys don't ends the packing here,
         // and it is sifted by the rows' values with the others, as below.)
         if self.packer.is_some() {
@@ -1227,35 +1255,40 @@ impl Merge {
                 return Ok(self.replace_top_packed(t, tk));
             }
         }
-        let n = self.heap.len();
+        // Choose once per replacement. A text key can make two comparisons at
+        // every level of the heap, neither of which needs a record type test.
+        let keys = &self.keys;
+        match &self.records {
+            Some(records) => Self::replace_by(&mut self.heap, t, |a, b| records.tagged(a, b, keys, ctx)),
+            None if self.bpchar.is_empty() => Self::replace_by(&mut self.heap, t, |a, b| cmp(a, b, keys, ctx)),
+            None => Self::replace_by(&mut self.heap, t, |a, b| cmp_bpchar(a, b, keys, &self.bpchar, ctx)),
+        }
+    }
+
+    fn replace_by(
+        heap: &mut [(Row, usize, u32)],
+        t: (Row, usize, u32),
+        compare: impl Fn(&Row, &Row) -> Result<Ordering>,
+    ) -> Result<(Row, u32)> {
+        let n = heap.len();
         let mut i = 0;
         loop {
             let mut j = 2 * i + 1;
             if j >= n {
                 break;
             }
-            if j + 1 < n
-                && if self.bpchar.is_empty() {
-                    cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)?
-                } else {
-                    cmp_bpchar(&self.heap[j].0, &self.heap[j + 1].0, keys, &self.bpchar, ctx)?
-                } == Ordering::Greater
-            {
+            if j + 1 < n && compare(&heap[j].0, &heap[j + 1].0)? == Ordering::Greater {
                 j += 1;
             }
-            let o = if self.bpchar.is_empty() {
-                cmp(&t.0, &self.heap[j].0, keys, ctx)?
-            } else {
-                cmp_bpchar(&t.0, &self.heap[j].0, keys, &self.bpchar, ctx)?
-            };
+            let o = compare(&t.0, &heap[j].0)?;
             if o != Ordering::Greater {
                 break;
             }
-            self.heap.swap(i, j);
+            heap.swap(i, j);
             i = j;
         }
         // (The old top sank to `i` through the swaps: `t` takes its place.)
-        let old = std::mem::replace(&mut self.heap[i], t);
+        let old = std::mem::replace(&mut heap[i], t);
         Ok((old.0, old.2))
     }
 

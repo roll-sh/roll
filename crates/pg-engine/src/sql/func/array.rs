@@ -82,12 +82,9 @@ fn array_cat(a: &[Value], _: &FnCtx) -> Result<Value> {
                 return Ok(a[0].clone());
             }
             let (nx, ny) = (x.ndims(), y.ndims());
+            // Each inner dimension must match in both length and lower bound.
             if nx == ny {
-                if x.dims[1..]
-                    .iter()
-                    .map(|d| d.0)
-                    .ne(y.dims[1..].iter().map(|d| d.0))
-                {
+                if x.dims[1..] != y.dims[1..] {
                     return Err(Error::new(code::ARRAY_SUBSCRIPT_ERROR, "cannot concatenate incompatible arrays")
                         .detail("Arrays with differing element dimensions are not compatible for concatenation."));
                 }
@@ -102,11 +99,7 @@ fn array_cat(a: &[Value], _: &FnCtx) -> Result<Value> {
                 })))
             } else if nx + 1 == ny {
                 // Prepend an element (sub-array) to a higher-dimensional array.
-                if x.dims
-                    .iter()
-                    .map(|d| d.0)
-                    .ne(y.dims[1..].iter().map(|d| d.0))
-                {
+                if x.dims != y.dims[1..] {
                     return Err(Error::new(
                         code::ARRAY_SUBSCRIPT_ERROR,
                         "cannot concatenate incompatible arrays",
@@ -126,11 +119,7 @@ fn array_cat(a: &[Value], _: &FnCtx) -> Result<Value> {
                     items,
                 })))
             } else if nx == ny + 1 {
-                if y.dims
-                    .iter()
-                    .map(|d| d.0)
-                    .ne(x.dims[1..].iter().map(|d| d.0))
-                {
+                if y.dims != x.dims[1..] {
                     return Err(Error::new(
                         code::ARRAY_SUBSCRIPT_ERROR,
                         "cannot concatenate incompatible arrays",

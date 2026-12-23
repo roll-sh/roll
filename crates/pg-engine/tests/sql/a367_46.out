@@ -1,0 +1,42 @@
+> CREATE TABLE pub46 (i int PRIMARY KEY)
+-- CREATE TABLE
+
+> SELECT pg_relation_is_publishable(0::regclass) AS missing,
+>        pg_relation_is_publishable('pg_class'::regclass) AS catalog,
+>        pg_relation_is_publishable('pub46'::regclass) AS ordinary,
+>        pg_relation_is_publishable('pub46_pkey'::regclass) AS idx
+missing:bool | catalog:bool | ordinary:bool | idx:bool
+NULL | f | t | f
+-- SELECT 1
+
+> DROP TABLE pub46
+-- DROP TABLE
+
+> SELECT i, ntile(3-i) OVER (ORDER BY i), ntile(NULLIF(i,1)) OVER (ORDER BY i)
+> FROM generate_series(1,5) i
+i:int4 | ntile:int4 | ntile:int4
+1 | 1 | NULL
+2 | 1 | 1
+3 | 1 | 1
+4 | 2 | 1
+5 | 2 | 2
+-- SELECT 5
+
+> CREATE TEMP SEQUENCE win46
+-- CREATE SEQUENCE
+
+> SELECT sum(nextval('win46')) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING)
+> FROM generate_series(1,5) i LIMIT 2
+sum:numeric
+1
+3
+-- SELECT 2
+
+> SELECT currval('win46')
+currval:int8
+2
+-- SELECT 1
+
+> DROP SEQUENCE win46
+-- DROP SEQUENCE
+

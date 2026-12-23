@@ -276,3 +276,57 @@ fn searches_read_as_a_sorted_map() {
     }
     assert!(checks > 8_000 && found > 1_000, "{checks} range checks, {found} keys found");
 }
+
+/// Interleaved runs with gaps, backfills, replacements, marks and unlinks.
+/// A hint can be stale, equal, ahead or from another stream at each step.
+#[test]
+fn insert_hints_preserve_order() {
+    use crossbeam_skiplist::map::HintedMap;
+    let map = HintedMap::<u64, u64>::default();
+    let mut model = std::collections::BTreeMap::new();
+    for round in 0..TAIL as u64 {
+        for stream in 0..6 {
+            let k = (stream << 32) + 2 * round;
+            let slot = (stream % 4) as usize;
+            for x in [k, k.saturating_sub(5), k] {
+                map.insert_hinted(slot, x, round);
+                model.insert(x, round);
+            }
+            if round % 7 == 0 {
+                assert!(map.get(&k).unwrap().mark_removed());
+                model.remove(&k);
+            } else if round % 11 == 0 {
+                assert!(map.remove(&k).is_some());
+                model.remove(&k);
+            }
+        }
+        if round % 53 == 0 {
+            assert!(map.iter().map(|e| (*e.key(), *e.value())).eq(model.iter().map(|(&k, &v)| (k, v))));
+        }
+    }
+    assert!(map.iter().map(|e| (*e.key(), *e.value())).eq(model));
+}
+
+#[test]
+fn racing_hint_replacements_and_removals() {
+    use crossbeam_skiplist::map::HintedMap;
+    let map = HintedMap::<u64, u64>::default();
+    std::thread::scope(|s| {
+        for t in 0..THREADS {
+            let map = &map;
+            s.spawn(move || {
+                for i in 0..ROUNDS {
+                    let k = u64::from(i * THREADS + t);
+                    let e = map.insert_hinted((t % 2) as usize, k, !k);
+                    match k % 3 {
+                        0 => assert!(e.mark_removed()),
+                        1 => assert!(map.remove(&k).is_some()),
+                        _ => assert_eq!(*map.get(&k).unwrap().value(), !k),
+                    }
+                }
+            });
+        }
+    });
+    let keep = (0..u64::from(ROUNDS * THREADS)).filter(|k| k % 3 == 2);
+    assert!(map.iter().map(|e| (*e.key(), *e.value())).eq(keep.map(|k| (k, !k))));
+}

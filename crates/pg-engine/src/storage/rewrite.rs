@@ -652,7 +652,7 @@ impl Store {
             || self.discard.ranges().iter().any(|(s, e)| s.as_slice() < end && (e.is_empty() || start < e.as_slice()))
             || view.memtables().any(|m| {
                 m.map
-                    .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
+                    .range::<super::Version, _>((Bound::Included(super::Version::of(&super::order::first(start))), Bound::Unbounded))
                     .next()
                     .is_some_and(|e| user_key(e.key()) < end)
             })
@@ -1147,7 +1147,7 @@ impl Store {
                 let (k, v) = merge.sources[i].head().expect("a head entry");
                 let uk = user_key(k);
                 if uk >= start && uk < end {
-                    merge.seek(end);
+                    merge.seek(&super::order::first(end));
                     continue;
                 }
                 if w.is_none() {
@@ -1176,18 +1176,18 @@ impl Store {
     /// no reader of the range takes it for a source and nothing of it is copied. None: they
     /// aren't its last (`outside` copies the others), or its format holds no entry counts.
     fn clipped(&self, x: &Arc<SstReader>, start: &[u8], end: &[u8]) -> Result<Option<Arc<SstReader>>> {
-        if x.meta.dv.is_some() || user_key(&x.meta.last_key) >= end || user_key(&x.meta.first_key) >= start {
+        if x.legacy_order() || x.meta.dv.is_some() || user_key(&x.meta.last_key) >= end || user_key(&x.meta.first_key) >= start {
             return Ok(None);
         }
         let Ok(counts) = x.block_entries() else { return Ok(None) };
         // (`start` sorts before each of its versions: the first entry at or past it.)
-        let b = x.find_block(start);
+        let b = x.user_block(start);
         if b >= x.block_count() || counts.len() != x.block_count() {
             return Ok(None);
         }
         let blk = x.raw_block(b)?;
         let mut pos = sst::BlockPos::default();
-        blk.seek(start, &mut pos);
+        blk.seek_user(start, &mut pos);
         let first = pos.index();
         let last_key = match (first, b) {
             (0, 0) => return Ok(None),
@@ -1269,7 +1269,7 @@ impl Store {
         let old: std::collections::HashSet<u64> = p.base.iter().map(|b| b.0).chain(p.deletes.iter().copied()).filter(|&id| !stays(id)).collect();
         let mut l1: Vec<Arc<SstReader>> = view.l1.iter().filter(|s| !old.contains(&s.meta.id)).cloned().collect();
         l1.extend(readers);
-        l1.sort_by(|a, b| a.meta.first_key.cmp(&b.meta.first_key));
+        l1.sort_by(|a, b| user_key(&a.meta.first_key).cmp(user_key(&b.meta.first_key)));
         {
             let mut m = self.manifest.lock();
             let mut next = m.clone();

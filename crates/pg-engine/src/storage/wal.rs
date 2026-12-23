@@ -30,7 +30,30 @@ pub struct WalWriter {
     zeroed: u64,
     /// Zero-fill this much at a time (0: never, records extend the file).
     prealloc: u64,
+    /// Direct groups each occupy whole sectors. An unaligned immediate
+    /// write switches the rest of this file back to buffered I/O.
+    direct: bool,
+    /// Offset in buf of the last record's length word.
+    last: usize,
 }
+
+/// A WAL prefix selected under the commit lock. The leader keeps sync_lock
+/// through the write and sync. Any failure fences the store.
+pub(super) struct Group {
+    file: std::sync::Arc<DFile>,
+    write: Option<(u64, Vec<u8>)>,
+}
+
+impl Group {
+    pub(super) fn sync(self) -> std::io::Result<()> {
+        if let Some((offset, bytes)) = self.write {
+            direct::write(&self.file, offset, &bytes)?;
+        }
+        self.file.sync_data()
+    }
+}
+
+mod direct;
 
 /// How far ahead a synced WAL is zero-filled: an fdatasync of records written into
 /// allocated, already-sized space has no file metadata to flush (Postgres zero-fills its WAL
@@ -61,6 +84,8 @@ impl WalWriter {
         let prealloc = if sync { PREALLOC } else { 0 };
         let bytes = file.metadata()?.len();
         Ok(WalWriter {
+            direct: sync && bytes == 0 && file.try_direct(),
+            last: 0,
             file: std::sync::Arc::new(file),
             seq,
             max_ts: 0,
@@ -75,6 +100,7 @@ impl WalWriter {
     /// Append commit `ts`'s record, in memory: `flush` writes it (`sync` too).
     pub fn append(&mut self, ts: u64, entries: &[Entry]) {
         let at = self.buf.len();
+        self.last = at;
         self.buf.extend_from_slice(&[0u8; 8]);
         self.buf.extend_from_slice(&ts.to_le_bytes());
         put_varint(&mut self.buf, entries.len() as u64);
@@ -105,12 +131,14 @@ impl WalWriter {
     /// with "database is closed".) Writes into zero-filled space need none.
     pub fn append_reserved(&mut self, ts: u64, entries: &[Entry]) -> Result<()> {
         let (len, bytes, max_ts) = (self.buf.len(), self.bytes, self.max_ts);
+        let last = self.last;
         self.append(ts, entries);
         if self.prealloc > 0
             && self.bytes > self.zeroed
             && let Err(e) = self.zero_fill(self.bytes)
         {
             self.buf.truncate(len);
+            self.last = last;
             (self.bytes, self.max_ts) = (bytes, max_ts);
             return Err(e);
         }
@@ -121,19 +149,59 @@ impl WalWriter {
     fn zero_fill(&mut self, end: u64) -> Result<()> {
         // (A zero record length ends replay: the zeroes past the last record are no records.)
         let to = end.max(self.zeroed + self.prealloc);
-        let zeros = vec![0u8; (to - self.zeroed) as usize];
-        self.file.write_all_at(&zeros, self.zeroed)?;
+        let to = if self.direct {
+            let to = to.next_multiple_of(4096);
+            direct::zero(&self.file, self.zeroed, (to - self.zeroed) as usize)?;
+            to
+        } else {
+            let zeros = vec![0u8; (to - self.zeroed) as usize];
+            self.file.write_all_at(&zeros, self.zeroed)?;
+            to
+        };
         self.zeroed = to;
         Ok(())
+    }
+
+    pub(super) fn direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Direct pwrite can block on I/O. Detach the reserved prefix so the
+    /// next group can append meanwhile. No two groups write the same sector.
+    /// Pad inside the final checksummed record, after its counted entries.
+    pub(super) fn group(&mut self) -> Result<Group> {
+        let write = if self.direct && !self.buf.is_empty()
+            && self.bytes <= self.zeroed && self.buf.len() <= u32::MAX as usize - 511
+        {
+            let end = self.buf.len().next_multiple_of(512);
+            if end != self.buf.len() {
+                self.buf.resize(end, 0);
+                let record = &mut self.buf[self.last..];
+                let len = (record.len() - 8) as u32;
+                let crc = crc32fast::hash(&record[8..]);
+                record[..4].copy_from_slice(&len.to_le_bytes());
+                record[4..8].copy_from_slice(&crc.to_le_bytes());
+            }
+            let offset = self.written;
+            self.written += end as u64;
+            self.bytes = self.written;
+            Some((offset, std::mem::replace(&mut self.buf, Vec::with_capacity(512))))
+        } else {
+            self.flush()?;
+            None
+        };
+        Ok(Group { file: self.handle(), write })
     }
 
     /// `append`, written now (with the records appended before it). On an error it is taken
     /// back: the commit fails.
     pub fn append_now(&mut self, ts: u64, entries: &[Entry]) -> Result<()> {
         let (len, bytes, max_ts) = (self.buf.len(), self.bytes, self.max_ts);
+        let last = self.last;
         self.append(ts, entries);
         if let Err(e) = self.flush() {
             self.buf.truncate(len);
+            self.last = last;
             (self.bytes, self.max_ts) = (bytes, max_ts);
             return Err(e);
         }
@@ -145,6 +213,12 @@ impl WalWriter {
     pub fn flush(&mut self) -> Result<()> {
         if self.buf.is_empty() {
             return Ok(());
+        }
+        // Immediate (including async) writes keep their buffered behavior.
+        // The store excludes outstanding direct writes before calling flush.
+        if self.direct {
+            self.file.set_direct(false)?;
+            self.direct = false;
         }
         let end = self.written + self.buf.len() as u64;
         if self.prealloc > 0 && end > self.zeroed {
@@ -240,4 +314,56 @@ pub fn replay(path: &Path, mut f: impl FnMut(u64, Vec<Entry>)) -> Result<u64> {
         pos += 8 + len;
     }
     Ok(max_ts)
+}
+
+#[test]
+fn replay_sector_groups_then_buffered_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = wal_path(dir.path(), 1);
+    let mut wal = WalWriter::create(dir.path(), 1, true).unwrap();
+    // Exercise the same framing on filesystems without direct I/O.
+    wal.direct = true;
+    let record = |i: u8, size| (vec![i], Some(Bytes::from(vec![i; size])));
+    let mut expected = Vec::new();
+    let mut add = |wal: &mut WalWriter, i, size| {
+        let entries = vec![record(i, size)];
+        wal.append_reserved(u64::from(i), &entries).unwrap();
+        expected.push((u64::from(i), entries));
+    };
+    add(&mut wal, 1, 25);
+    add(&mut wal, 2, 200);
+    let first = wal.group().unwrap();
+    assert_eq!(wal.bytes, 512);
+    // Appends can reserve more space while the leader writes its own
+    // detached prefix. The new record cannot land in that prefix.
+    add(&mut wal, 3, PREALLOC as usize);
+    first.sync().unwrap();
+    let mut one = Vec::new();
+    replay(&path, |ts, entries| one.push((ts, entries))).unwrap();
+    assert_eq!(one, [(1, vec![record(1, 25)]), (2, vec![record(2, 200)])]);
+    wal.group().unwrap().sync().unwrap();
+    let prefix = wal.bytes;
+    assert_eq!(prefix, 512 + PREALLOC + 512);
+    add(&mut wal, 4, 491); // 21 header, key and length bytes, exactly one sector.
+    wal.group().unwrap().sync().unwrap();
+    assert_eq!(wal.bytes, prefix + 512);
+    add(&mut wal, 5, 3180); // One record across two file blocks.
+    wal.group().unwrap().sync().unwrap();
+    add(&mut wal, 6, 37);
+    let entries = vec![record(7, 50)];
+    wal.append_now(7, &entries).unwrap();
+    assert!(!wal.direct());
+    expected.push((7, entries));
+    wal.append_reserved(8, &[]).unwrap();
+    wal.group().unwrap().sync().unwrap();
+    expected.push((8, vec![]));
+    drop(wal);
+    let mut actual = Vec::new();
+    replay(&path, |ts, entries| actual.push((ts, entries))).unwrap();
+    assert!(actual == expected);
+    // Torn final sector of group 2. Only group 1 was acknowledged.
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(prefix - 512).unwrap();
+    actual.clear();
+    replay(&path, |ts, entries| actual.push((ts, entries))).unwrap();
+    assert_eq!(actual, one);
 }

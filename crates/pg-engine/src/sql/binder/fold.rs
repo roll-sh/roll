@@ -94,6 +94,30 @@ impl Cx<'_, '_> {
         Some(self.pending.iter().find(|(x, _)| x.same_as(e)).map_or(err, |(_, r)| r.clone()))
     }
 
+    /// A short-circuit test may itself have become constant during pull-up, even
+    /// when a volatile arm prevents folding the whole expression.
+    fn constant(&self, e: &Expr, operand: Option<&Value>) -> Option<Value> {
+        if let Expr::Const(v, _) = e {
+            return Some(v.clone());
+        }
+        let mut plain = true;
+        e.walk(&mut |x| match x {
+            Expr::Const(..) | Expr::Cast(..) | Expr::Not(_) | Expr::BoolTest(..) | Expr::IsNull(..)
+            | Expr::And(_) | Expr::Or(_) | Expr::Coalesce(..) => {}
+            Expr::Call(d, ..) if !d.is_srf() => {}
+            Expr::CaseTest(_) if operand.is_some() => {}
+            _ => plain = false,
+        });
+        if !plain || !e.is_immutable() {
+            return None;
+        }
+        let value = || eval(e, &[], self.ctx);
+        match operand {
+            Some(v) => self.ctx.with_case_value(v.clone(), value),
+            None => value(),
+        }.ok()
+    }
+
     /// eval_const_expressions over `e`; the sub-selects it reads go to `subs`.
     fn expr<'e>(&self, e: &'e Expr, subs: &mut Vec<(&'e Subquery, bool)>) -> Option<Error> {
         match e {
@@ -107,7 +131,7 @@ impl Cx<'_, '_> {
                     if let Some(x) = self.expr(a, &mut mine) {
                         return Some(x);
                     }
-                    if matches!(a, Expr::Const(Value::Bool(b), _) if *b != and) {
+                    if matches!(self.constant(a, None), Some(Value::Bool(b)) if b != and) {
                         return None;
                     }
                 }
@@ -120,13 +144,14 @@ impl Cx<'_, '_> {
                 {
                     return Some(x);
                 }
+                let value = operand.as_deref().and_then(|o| self.constant(o, None));
                 for (c, r) in whens {
                     if let Some(x) = self.expr(c, subs) {
                         return Some(x);
                     }
-                    match c {
-                        Expr::Const(Value::Bool(false) | Value::Null, _) => continue,
-                        Expr::Const(Value::Bool(true), _) => return self.expr(r, subs),
+                    match self.constant(c, value.as_ref()) {
+                        Some(Value::Bool(false) | Value::Null) => continue,
+                        Some(Value::Bool(true)) => return self.expr(r, subs),
                         _ => {
                             if let Some(x) = self.expr(r, subs) {
                                 return Some(x);
@@ -141,7 +166,7 @@ impl Cx<'_, '_> {
                     if let Some(x) = self.expr(a, subs) {
                         return Some(x);
                     }
-                    if matches!(a, Expr::Const(v, _) if !v.is_null()) {
+                    if self.constant(a, None).is_some_and(|v| !v.is_null()) {
                         break;
                     }
                 }
@@ -481,68 +506,30 @@ fn unfolded(e: &Expr) -> bool {
     }
 }
 
-/// Whether `e` is a tree of immutable calls and casts over constants, in one pass from the
-/// leaves; `found` set at an `unfolded` one (or, `subs`, at a sub-select reading a constant
-/// for an outer reference), where the scan stops.
-fn const_tree(e: &Expr, found: &mut bool, subs: bool) -> bool {
-    crate::stack::grow(|| {
-        if *found {
-            return false;
+/// A pulled-up column can become the last constant argument of a call or cast
+/// after binding. Look for the innermost such expression: every larger immutable
+/// tree contains one, and first_error checks the whole tree in evaluation order.
+fn const_fold(e: &Expr) -> bool {
+    crate::stack::grow(|| match e {
+        Expr::Const(..) => false,
+        Expr::Call(d, args, _) => {
+            (args.iter().all(Expr::is_const) && d.volatility == 'i' && !d.is_srf())
+                || args.iter().any(const_fold)
         }
-        match e {
-            Expr::Const(..) => true,
-            Expr::Call(d, args, _) => {
-                let (mut tree, mut consts) = (true, true);
-                for a in args {
-                    tree &= const_tree(a, found, subs);
-                    consts &= a.is_const();
-                    if *found && subs {
-                        return false;
-                    }
-                }
-                let tree = tree && d.volatility == 'i' && !d.is_srf();
-                *found |= tree && !consts;
-                tree
-            }
-            Expr::Cast(a, ..) => {
-                // (Only a constant tree below is checked whole: those are small.)
-                let tree = const_tree(a, found, subs) && e.is_immutable();
-                *found |= tree && !a.is_const();
-                tree
-            }
-            _ => {
-                if subs
-                    && let Expr::Subquery(s) = e
-                    && (s.params.iter().any(Expr::is_const) || const_params(&s.plan))
-                {
-                    *found = true;
-                    return false;
-                }
-                for c in e.children() {
-                    const_tree(c, found, subs);
-                    if *found && subs {
-                        return false;
-                    }
-                }
-                false
-            }
-        }
+        Expr::Cast(a, ..) if a.is_const() => e.is_immutable(),
+        Expr::Cast(a, ..) => const_fold(a),
+        Expr::Subquery(s) if s.params.iter().any(Expr::is_const) || const_params(&s.plan) => true,
+        _ => e.children().into_iter().any(const_fold),
     })
 }
 
 /// Whether planning `p` may fold what binding couldn't: a sub-select reading a constant its
 /// level put in place of an outer reference (`Cx::fold_outer`), or a tree of constants put
-/// together after binding (`unfolded`).
+/// together after binding.
 pub(crate) fn const_params(p: &Plan) -> bool {
     crate::stack::grow(|| {
-        let mut found = false;
-        for e in exprs(p) {
-            const_tree(e, &mut found, true);
-            if found {
-                return true;
-            }
-        }
-        crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c))
+        exprs(p).into_iter().any(const_fold)
+            || crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c))
     })
 }
 

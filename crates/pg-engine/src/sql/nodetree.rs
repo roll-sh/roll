@@ -4604,7 +4604,7 @@ impl Tree<'_, '_, '_> {
             SubqueryKind::Any => (2, Some(())),
             SubqueryKind::RowCompare => (3, Some(())),
             SubqueryKind::Scalar => (4, None),
-            SubqueryKind::Array => (6, None),
+            SubqueryKind::Array { .. } => (6, None),
         };
         let q = self.nested(|t| t.select(sel, false, true))?;
         let (test, opname) = match oper {

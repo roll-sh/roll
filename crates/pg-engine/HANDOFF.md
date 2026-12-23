@@ -13947,6 +13947,318 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Built-in function declarations (cand/a367-45, 2026-12-23)
+
+The five pg_proc fields already matched PostgreSQL 18.6. Registration now
+takes volatility and strictness from pg_proc for functions and operators.
+This corrected 67 distinct volatility flags and eight strictness flags.
+Keeping information_schema OIDs fixes _pg_index_position's parallel safety
+and schema lookup. All 3413 rendered signatures match (3402 before).
+For textanycat and anytextcat, the resolved call follows the output cast.
+
+Verify matched 247/249 focused probes (126 before). Fixes include seven
+stale prepared results, 79 index outcomes, a Gather, NULL JSON recordsets
+and error timing. Both remaining probes call pg_relation_is_publishable(0),
+which returns false instead of NULL. Its body is unchanged. Another 329/329
+schema and concatenation checks match. No performance claim.
+
+## JSON nulls and date/time evaluation (cand/a367-44, 2026-12-23)
+
+JSON_OBJECT now checks keys in PostgreSQL order under ABSENT ON NULL.
+For JSONB it drops JSON nulls before duplicate keys can replace earlier
+values. JSONB updates check path dimensions first and report 22004 for
+a NULL path element they reach. Infinite timestamps bypass interval zone
+validation. Constant date_part(text, date) errors carry the SQL context.
+
+timetz extraction is immutable and to_char(interval, text) is stable.
+This fixes all 38 error timing differences and three index decisions.
+Against PostgreSQL 18.6, verify matched 2411/2411 wire cases (2358 before).
+Focused matches rose from 1113 to 1392/1392 for JSON, 812 to 956/956 for
+date/time and 29 to 46/46 for contexts, indexes and binds. No speed claim.
+
+## Stacking array inputs (cand/a367-43, 2026-12-23)
+
+array_agg and ARRAY(SELECT ...) now check each subarray's lengths and
+lower bounds in order, and reject a seventh dimension. ARRAY[...] preserves
+inner bounds too. A NULL array differs from a NULL element, and a domain
+over an array is one element. The golden comes from PostgreSQL 18.6.
+
+The verify build matched 2358/2411 wire cases (2356 before), including all
+180 array cases. Remaining differences are 11 JSON and 42 date/time cases.
+Focused array matches rose from 95/233 to 214/233. A buffered window still
+loses earlier rows before an error in 18 cases, and one ordered aggregate
+reports a later argument error first. Of 144 type probes, 132 match. The
+12 misses involve array_agg of int2vector or oidvector. No speed claim.
+
+## Constant errors after subquery pull-up (cand/a367-42, 2026-12-23)
+
+Check surviving immutable calls and casts whose arguments became constant
+during planning. Keep a filtered literal row's values for the target list
+and respect short-circuit tests that become constant. Dropped outputs do
+not raise errors. A bad range union fails before RowDescription or at Bind,
+even with LIMIT 0. Row-dependent errors still follow RowDescription.
+
+Against PostgreSQL 18.6 the verify build matched 1389/1389 wire cases
+(up from 1378, closing all 11 range differences), 844/844 earlier cases,
+218/218 folding probes (up from 148) and 144/144 short-circuit probes.
+The fix reuses the planner's expression scan. No wire changes, additional
+writes or performance claim.
+
+## COPY inputs and domain defaults (cand/a367-41, 2026-12-23)
+
+COPY FROM coerces supplied fields and actual defaults to their domains
+once. An omitted column without a default stays NULL even for a NOT NULL
+domain. Explicit NULLs, generated values and table constraints still get
+checked. A DEFAULT marker needs a real default. For domain errors, recover
+the field text before rounding from the retained COPY line only on failure.
+
+PostgreSQL 18.6 wire matches rose from 1375/1389 to 1378/1389. All 220
+domain cases, 175 focused probes (115 before) and 82 checks of evaluation
+order and counts match. All 892 goldens passed locally and over the wire.
+No performance claim. The 11 remaining differences are noncontiguous
+range unions and differences over constant subqueries. roll sends
+RowDescription before the same 22000 error that PG sends on its own.
+
+## RowDescription column origins (cand/a367-40, 2026-12-23)
+
+Keep the relation OID and attribute number from name lookup, even for
+virtual columns with identical expressions. Views, including
+pg_prepared_statements, report their own columns. JOIN USING reports
+the uncoerced input when possible. Stored definitions still track the
+join for renames. PostgreSQL 18.6 matches rose from 815/844 to 844/844 wire
+cases and from 12/82 to 82/82 origin checks (Query and Parse/Describe).
+All 891 goldens passed in process and over the wire. No performance claim.
+
+The -38b review found an open issue. An AFTER UPDATE trigger named
+`"Afix"` can repair a duplicate before `Unique_ConstraintTrigger_*` in
+PostgreSQL (UPDATE 1). roll checks first and raises 23505. A fix needs
+per-row unique rechecks ordered with user triggers by trigger name.
+
+## Immediate rechecks after CTEs and referential actions (cand/a367-38b, 2026-12-23)
+
+WithNode already holds AFTER events while the main query and modifying
+CTEs finish. Hold their immediate rechecks too. A later CTE can resolve
+a temporary duplicate, so the review case now returns UPDATE 1. When
+the AFTER queue drains, check again for rows changed by referential
+actions. An ON DELETE SET DEFAULT duplicate now raises 23505 at DELETE
+and the PL/pgSQL exception handler can catch it. Explicit deferral still
+waits for SET CONSTRAINTS or transaction end.
+All 891 goldens and four extra files matched in process and over the wire,
+including PostgreSQL 18.6 cases for SET NULL, ON UPDATE CASCADE and
+a two-level cascade. No performance claim. Column origins are next.
+
+## Prepared parameter types and sequence bounds (cand/a367-39, 2026-12-23)
+
+Remember where an unknown parameter first appeared. An untyped use before
+a later cast can raise 42P08. SQL PREPARE and Parse reject missing types
+before publishing a statement. Use assignment coercion for LIMIT and OFFSET
+and check explicit casts to unknown. ALTER SEQUENCE validates the retained
+value against the new bounds unless RESTART supplies a replacement. This
+preserves an uncalled 32768 on a failed change to smallint.
+PostgreSQL 18.6 wire matches rose from 802 to 815 of 844 and from 90 to
+159 of 159 additional cases. All 890 goldens passed locally and over the wire.
+Only column origins remain in that sweep (11 pg_prepared_statements,
+6 views, 12 virtual generated columns). No performance claim.
+
+## Statement-end constraint checks in nested DML (cand/a367-38, 2026-12-23)
+
+An UPDATE shifting unique keys from (1, 2) to (2, 3) briefly has two 2s.
+An INSERT inside its PL/pgSQL expression checked the unfinished UPDATE
+and raised 23505. PostgreSQL 18.6 returns UPDATE 2. Queue each immediate
+unique or exclusion recheck with its writing command ID. Nested commands
+restore the caller's ID on return. Deferred checks keep their existing timing.
+Assert that the newest unsaved savepoint still has its whole queue prefix
+before saving it. The a367_nested_rechecks golden also checks that a real
+inner violation is caught and a real outer violation rolls back both writes.
+All 889 goldens and the ten review cases matched in process and over the wire.
+No performance claim. Prepared statements and ALTER SEQUENCE are next.
+
+## COPY text and CSV record boundaries (cand/a367-37b, 2026-12-23)
+
+Remember the first line ending across chunks. Validate end markers, handle
+escaped newlines and count quoted CSV line breaks. Decode numeric escapes
+as bytes after checking raw NULL and DEFAULT markers. For LF chunks without
+text escapes or CSV quotes, borrow fields and scan for LF with memchr.
+PostgreSQL 18.6 wire matches rose from 790 to 802 of 844, COPY from 111
+to 123 of 123. Another 156 COPY cases matched at three message sizes.
+Open differences cover prepared statements (23), ALTER SEQUENCE (1), and
+metadata for views (6) and virtual generated columns (12).
+Plain dist on 4dccaec8b2, text and CSV 1M used 1.04% and 34.02% fewer
+instructions. Dropped split_terminator because text cost rose 1.49%.
+See BENCH for the other loads, wall times and pgbench variation.
+
+## MERGE source rows and column positions (cand/a367-36, 2026-12-23)
+
+Use MERGE's source flag for whole rows in RETURNING. A missing source
+yields NULL while an actual row of NULLs remains a composite. Keep OLD
+and NEW qualified so unqualified source columns and * stay visible.
+Use the attribute number for information_schema.columns.ordinal_position
+and dtd_identifier, preserving gaps after DROP COLUMN.
+All 26 MERGE and eight metadata queries differed on 579ea99a7f and now
+match PostgreSQL 18.6. Four are in the golden, which passed in process
+and over the wire. The other 30 covered joins, subqueries, VALUES, empty
+sources, views and repeated column changes. No performance claim.
+
+## Deferred checks across ROLLBACK TO (cand/a367-35, 2026-12-23)
+
+On 579ea99a7f a savepoint kept only the deferred queues' lengths. SET
+CONSTRAINTS ... IMMEDIATE removes the events it fires from inside the
+queue, so ROLLBACK TO a savepoint taken after a violation but before
+its repair lost the check. COMMIT then kept an orphan FK row or a
+deferrable UNIQUE duplicate (18.6: 23503, 23505). Now the first removal
+from a savepoint's part of a queue copies that part once (shared by
+every affected savepoint, including a released child's parent), and
+ROLLBACK TO puts it back, like AfterTriggerEndSubXact. SAVEPOINT still
+only records lengths. COMMIT and PREPARE fire without copying. Golden
+a367_deferred_savepoints, recorded on 18.6, covers both directions of
+FK, UNIQUE, RELEASE, nesting, named and toggled modes, a failing
+SET CONSTRAINTS and user constraint trigger order. Base missed 6 COMMIT
+errors and fired the triggers in the wrong order. Open: SET CONSTRAINTS
+inside PL/pgSQL (also via EXECUTE) is 0A000 here, so exception blocks
+can't exercise this.
+
+## DISTINCT ON collations and array bounds (cand/a367-34, 2026-12-23)
+
+On d88e6d05c6, 2,801 of 2,808 queries matched PostgreSQL 18.6 (seed
+36734, 216 queries per area). Three DISTINCT ON results kept duplicates
+under a nondeterministic ICU collation. Preserve the ORDER BY prefix,
+bind omitted keys with their own ordering and compare projected keys
+under the sort's collation. Four array errors had different details.
+Reduced cases showed that concatenation accepted unequal inner lower
+bounds and only failed on a later row. Compare both lengths and lower
+bounds for matching dimensions, including when adding a subarray.
+All 2,808 now match, including 388 errors. So do 19 golden queries
+(13 differed on base) and 327 additional probes including views, 64 kB
+sorts and 100 array pairs. No other failures in this sample.
+
+## Strict JSONPath recursive descent (cand/a367-33, 2026-12-23)
+
+On 508a5afb0f, 430/432 deterministic queries matched 18.6 (seed 36733,
+30 rows, 72 each on joins, aggregates, windows, JSON, date/time and text).
+Both misses were `strict $.**.b`. The silent existence test returned NULL
+for all 30 documents and query_array lost two nested matches.
+Skip structural mismatches throughout the suffix of `.**`, including
+parenthesized chains. Keep strict array rules (lax mode duplicates a
+match under an array). A silenced error at the starting container still
+allows descent into its children. The sweep now matches, as do 19 golden
+SELECTs (17 differed), 160 extra JSONPath probes (88 differed) and 15
+checks with both GIN classes and sequential scans. No other failures
+in this sample. No performance claim.
+
+## Nested set operations and domains in anonymous rows (cand/a367-32, 2026-12-23)
+
+Follow the first arm for the SQL column types used to choose hashing or
+sorting. An Append or SetOp used to hide a record as Unknown and allow
+hashing. For the individual fields, use a nested arm's descriptor only
+when its constructors agree. Capture declared domains when binding ROW
+and compare their OIDs only with both declarations known. Treating a
+mixed CASE as base fields raised a false 42804.
+The reviewed a367-31b missed 11 errors in the initial 22 SELECTs.
+The expanded 24 SELECTs, one EXPLAIN and 66 extra SELECTs match 18.6,
+including late errors with 64 kB work_mem. Five extra plans still differ
+on Sorts over constant Results or a subquery's flattened Append.
+Mixed runtime descriptors remain open. No change to merge or spill code.
+
+## Scalar sort cost of record comparisons (cand/a367-31b, 2026-12-23)
+
+The record check on each comparison cost 2.15% more user instructions
+on a million text rows. Choose the comparison before sifting down the
+heap and keep each run's keys in the merge between calls. Hoisting alone
+still cost 0.311% on 200k text rows. A merged UNION passes its remaining
+arm straight to Unique once there is no other arm to compare with.
+As of a367-31, Merge Append advances the winner on the next request.
+With LIMIT, EXPLAIN ANALYZE can therefore count one fewer input row.
+BENCH has both orders against 81e883dd4c. No change to the spill format.
+
+## Comparing anonymous records in set operations (cand/a367-31, 2026-12-23)
+
+UNION, INTERSECT and EXCEPT used values alone and could return rows
+where PostgreSQL 18.6 raises 42804 or 42P22. For inputs with different
+fixed ROW descriptors, compare the declared field types and collations
+only as each comparison reaches them. INTERSECT and EXCEPT merge sorted
+groups even in memory. A single UNION sort carries the input number
+through temporary runs. Merge Append knows the input and waits for the
+next request before advancing it, so LIMIT 1 can avoid a LIMIT 2 error.
+Always merging gave the wrong error order for a Sort over Append.
+The original so1 UNION returned four rows instead of 42804. The new
+golden matches on 29 SELECTs and 63 more probe statements match too.
+Open separately for ORDER BY and DISTINCT over mixed records, record
+shapes chosen at runtime, and 42883 for matching untyped literal fields.
+
+## Sorted INTERSECT and EXCEPT over grouped inputs (cand/a367-30, 2026-12-23)
+
+PostgreSQL 18.6 drops a hash path when a sorted SetOp ties it within 1%
+on both startup and total cost. Apply that comparison again to surviving
+paths after LIMIT adjusts the costs. Execution follows the limited plan.
+On the 10k-row golden, 57 groups sort, 58 hash, and 58 with LIMIT 2 sort.
+The last query returned 29 and 54 on 274d880c3d, and now returns 0 and 1.
+Across the golden and extra probes, 16 of 27 SELECTs and 6 of 9 plans
+differed before. All now match, including ALL, OFFSET and disabled sorts.
+Planning reuses the DISTINCT path comparison. Opening a LIMIT over these
+operations records its plan once for the executor. No per-row checks.
+Open separately, SELECT DISTINCT over an analyzed all-true boolean column
+estimates one row where PostgreSQL estimates two.
+
+## INTERSECT input order and numeric scale (cand/a367-29, 2026-12-22)
+
+INTERSECT returns the first input's copy of equal values. On 27a138c826
+it could return 1.500 where PostgreSQL 18.6 returned 1.50. EXPLAIN and
+execution now estimate groups from each input before coercing its columns.
+Repeated expressions share the variables they read. A boolean contributes
+a separate factor of two. Grouped, DISTINCT and nested set operations use
+their estimated rows. Ties keep the left input, as EXCEPT always does.
+The new golden went from 12 of 18 SELECTs and 4 of 5 plans differing to
+all matching, including sorted and hashed plans before and after ANALYZE.
+Another 24 SELECTs and 6 plans matched. The extra expression statistics
+work is confined to planning and set operation startup. No per-row change.
+The runtime CASE over different record descriptors below remains open.
+
+## PL/pgSQL record results and domains (cand/a367-28, 2026-12-22)
+
+Closes the two returned-row items in agent 363's open list. Anonymous rows
+carry the declared field domains from binding through subqueries, variables
+and caller column lists. RETURN, RETURN NEXT and RETURN QUERY compare them
+by position. Assigning a record field checks its current domain. The plan
+cache distinguishes records whose base types agree but whose domains differ.
+PostgreSQL 18.6 disagreed with 12 of the first 22 SELECTs on 9de507923e.
+All 30 SELECTs in a367_plpgsql_records now match, including SQLSTATEs.
+Open in a separate probe. A nonconstant CASE choosing between ROW(1::pos)
+and ROW(0) has no single descriptor. With a positive integer domain pos,
+the second arm fails the fallback value check (23514) instead of the row
+type check (42804). The selected arm's descriptor would have to travel
+with its value. A base value satisfying the check can still pass there.
+
+## Page visibility after VACUUM on estimated heaps (cand/a367-26c, 2026-12-22)
+
+VACUUM retains the sorted page numbers that still have pending versions.
+Index-only scans count fetches on those pages until the next VACUUM.
+A write still invalidates the map. This affects counters, never row visibility.
+Pruning checks the shard first and skips write locks when a page has enough
+space and is not flagged full. Interrupted scans prune marked pages on release,
+without an executor context to count reclaimed tuples. See BENCH for costs.
+- P1 open. Heap Fetches omits 101 or 17 deleted index entries in the probes,
+  and a page reached only by deleted entries stays unpruned (s7 last CTID
+  (88,113) versus PostgreSQL 18.6 (50,227)).
+- P2 open. PostgreSQL can prune in the planner via `get_actual_variable_endpoint`.
+- P3 fixed. Generated TID equalities put `ctid` first. A separate plan gap
+  remains for IN over SELECT from VALUES (ANY versus a nested loop).
+- P4 open. A busy shard can still prevent an opportunistic prune.
+
+## Direct TID fetches and parallel index pruning (cand/a367-26b, 2026-12-22)
+
+Direct TID fetches skip pruning even when the estimate needs a scan to
+find the tuple. TID ranges still prune. Parallel index and bitmap workers
+mark retained pages before filtering or aggregation. At exhaustion the
+leader prunes only those reached. The set is bounded by the page record.
+A shared lookup skips both write locks on missing or clean pages.
+VACUUM leaves the estimated heap off the all-visible path when an old
+snapshot still needs versions. Heap Fetches counts 882 live entries
+versus PostgreSQL 18.6's 899 including 17 deleted entries. Both reach
+zero after the next VACUUM. See BENCH for the placement and cost tables.
+SIGKILL still loses the retained page record, stopping pruning on those
+pages. UPDATE after VACUUM can still choose another page
+because its free-space search skips the fill and tail (estpages::fsm_page).
+
 ## Pruning estimated heap pages on access (cand/a367-26, 2026-12-22)
 
 Check the retained page when the scan reaches it, before filtering.
@@ -13960,7 +14272,7 @@ A SELECT before INSERT changes the last CTID from (1,4) to (0,230).
 Checking every subsequent read cost 18% extra instructions on 500k
 range scans. A pending-page count now stops the checks after cleanup.
 The table must still have retained positions and a free cleanup lock.
-The 4096-XID history limit remains. BENCH has the plain dist costs.
+For older transactions see a367-27b. BENCH has the plain dist costs.
 
 ## INSERT after VACUUM on estimated heaps (cand/a367-25b, 2026-12-22)
 
@@ -41729,6 +42041,95 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Packed models at clean close (agent 365, cand/a365-17, 2026-12-23)
+
+Write v3 on clean close. Keep v2 reads. Check CRC before using even planner sizes and validate
+the heap shape before publication. Unknown or invalid records cause a rebuild from stored rows.
+Fixed-width keys without TOAST use a sorted directory. Restore plain B-tree leaves in one copy.
+The first writer sorted twice and added 77 ms at close. Mark live slots in a bitmap and radix
+sort by key instead. Both writers produced identical bytes on the eight TPC-H tables.
+At SF 0.05, plain dist first q21, q09 and q14 saved 454, 444 and 435 M instructions and
+56, 59 and 56 ms respectively. Kept bytes rose 8.82% and database bytes rose 1.05%.
+Close after renames cost 40 ms more. Closing after read-only resume saved 81 ms.
+6589887e09 reopened v3, matched results and rewrote all eight models as v2.
+Fully lazy restore could leave 0.90/0.93/0.33 G extra instructions over warm, optimistically.
+Execution may still need displaced row order, index ties or HOT roots. Separate planner headers
+from full layout first. Dropped LZ4 for its disk cost. Warm q09 is a separate target.
+
+## First execution after a clean restart (agent 365, cand/a365-16, 2026-12-23)
+
+At SF 0.05, q21, q09 and q14 took 2.16, 2.22 and 1.65 billion extra instructions on first use.
+PostgreSQL 18.6 took 95, 124 and 42 million extra. Both servers had warm OS caches.
+Model restoration accounts for 58%, 57% and 80% of extra samples. SST decompression accounts
+for 33%, 39% and 17%. The planner can restore a table before the background builder reaches it.
+Reuse the preceding key buffer and restore uniform B-tree leaves directly in their final layout.
+Append heap slots once. Skip rewriting unlinked rows only when the saved xmin already matches.
+Keep validation, HOT links, visibility, model scheduling and the persisted format unchanged.
+Against 6589887e09 on plain dist, first execution used 16.3%, 14.7% and 22.5% fewer instructions.
+Wire times fell from 257 to 228 ms, 439 to 412 ms and 230 to 201 ms respectively.
+Warm q21 and q09 times rose 1.0% and 1.2% on average but changed direction between passes.
+Rebuilding the row key map and decompressing blocks on first touch remain. Warm q09 is separate.
+
+## First-match lookups on composite keys (agent 365, cand/a365-15, 2026-12-23)
+
+q21 was 28.75 ms behind PostgreSQL 18.6 at SF 0.05. Nested loops took 61% of instruction samples.
+For a fully consumed aggregate, workers can probe a prefix of a modelled unique index in key order.
+Require non-null keys and immediate uniqueness. Reject bitmap inputs and fallible expressions.
+Semi and anti probes stop and charge statistics at the first qualifying entry. Keep serial fallback.
+Plain dist q21 73.10 → 24.15 ms. The other 21 rose 4.48% on wall with +0.01% instructions.
+Merged PGO q21 57.25 → 22.75 ms, all 22 down 6.42%, other 21 down 0.10%. Layout diff 0/300.
+The q02, q04, q07 and q14 increases reversed in cycle profiles. SF1 q21 already uses worker probes.
+Watch SF1 q13. Its profile rose 6% in cycles, then fell 0.89% alternating every execution.
+All ordered results matched PG. Costed plans and 12,022 statements matched base, including 840
+stats queries. Both arms differ from PG on 536 statements and q10’s plan. Next gap is q09.
+13b follow-ups include bounding replay keys by work_mem, resetting no_parts on rescan and
+avoiding a second index scan when stale estimates admit a sparse or oversized bitmap.
+
+## Counts over unique index-only probes (agent 365, cand/a365-14, 2026-12-23)
+
+At SF 0.05, 15.7 ms of q16's 17 ms excess over PostgreSQL 18.6 was execution and delivery.
+A count on columns that consumes every row above an inner hash join can use IosAhead on a modelled
+index-only scan. Test each key before decoding the rest. Count even the misses with IosVis.
+Require nondeferrable unique entries on non-null columns, visible pages and a clean
+snapshot. Keep fallible filters serial, including LIKE patterns with a trailing escape.
+Merged PGO q16 31.8 → 17.8 ms, 246 → 121 M instructions. All 22 queries 563.45 → 549.35 ms.
+SF1 partsupp already exceeds the heap model limit. q16 instructions stayed level.
+All ordered results matched PG. Costed plans and 11,416 statements including 730 stats
+queries matched base. Both arms still differed from PG on 510 statements and q10's plan.
+Watch q13 at SF1 and q14 and q17 at SF 0.05. Their initial increases fell within 0.7%
+on median wall time or reversed when switching servers after each execution or batch.
+
+## Integer hash groups on exact bitmaps (agent 365, cand/a365-13b, 2026-12-23)
+
+A HashAggregate on one integer column can group exact bitmap chunks in heap order for
+counts and bounded numeric sums. Require visible pages, normal line pointers and an
+exact residual filter. Keep HOT redirects and fallible expressions on the row path.
+Dropped the late one-group-per-entry bound from 13. It read 25k entries before refusing
+100 groups at 4 MB. Check PostgreSQL's hash size estimate first. Follow actual simplehash
+growth and group memory as rows arrive. On unexpected spill, partition the original rows
+using the saved keys. This refetches heap rows but charges the bitmap only once.
+All 11,004 comparisons matched base, including 658 statistics queries. There were 502
+existing differences from 18.6. All 22 SF 0.05 ordered outputs and q15 plans match 18.6.
+Merged PGO saved 53% of q15 wall and 4.18% overall. SF 0.2 and SF1 exceed the 400k model
+limit and keep their old path. SF1 +3.33% wall reversed in a 31-run profile. Watch q20.
+See ~/.cache/a365/round13b/review.md and round13bp/inter.md. Next is q16's hash probe.
+
+## Batched composite key prefixes (agent 365, cand/a365-12e, 2026-12-22)
+
+Inner and left joins batch probes of a modelled btree prefix with distinct complete keys.
+Restore displaced rows to heap order and use serial bitmaps for HOT redirects. Accept
+unmarked tail pages only when they account for every missing visibility bit and are empty.
+Check the outer plan, lookup and consumer before batching modelled ties, prefixes and
+serial full unique keys. Unmodelled nonunique probes can still read ahead on error.
+Gating those broke the batch rescan test for an overflowing key. On hash build failure,
+read the first probe if 18.6 would. An empty probe ends the join even on pipeline fallback.
+All 72 review files at workers 0 and 2 have no new differences from 18.6. Above the model
+a different heap order can still put the failing row at fetch 31 instead of 34.
+12c cut SF 0.05 wall by 12.70% on merged PGO. Plain dist 12d → 12e moved the 22 by
++0.03% instructions, +0.36% cycles and +0.56% wall. Watch SF1 q13, q20 and q21.
+Open in `~/.cache/rv-a365-12b/sql/deep3.sql` as on base. An old repeatable-read snapshot
+after a concurrent HOT update and VACUUM sees the right values in a different order.
+
 ## Statistics on a failed full-key join (agent 365, cand/a365-11b, 2026-12-22)
 
 A cast error on the third match charged all 16 ties of the first probe.
@@ -47328,6 +47729,172 @@ while a definite abort still lets safe_end advance. A stale rotation
 checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
+
+**Plain VACUUM xmin scan** (a364-43, 2026-12-23).
+Read up to 256 values at once through TxnScan and split each header once.
+Skip TOAST layout only when the stored tuple fits, counting dropped and
+virtual columns as NULL. Decode larger or unsized rows as before.
+PG 18.6 held the TOAST horizon at the lone wide row after 3000 small
+ones. Limiting the search to one batch failed the big_tables test.
+Plain dist 100k Bulk, VACUUM 74 → 54.5 ms, whole run −2.55% instructions,
+−1.04% CPU, wall flat, sampled peak +0.25 MiB. Kept both changes.
+Next try prepared INSERT restart and modeled B-tree leaf costs. At c8
+executor INSERT took 14.94 vs PG 4.34 µs/commit. PG lacked callers for
+11.28 µs of lock samples, making the larger commit gap uncertain.
+
+**Memtable insertion hints** (a364-42, 2026-12-23).
+One skip list keeps 16 recent predecessor references. Only short inserts
+start from a verified predecessor. Tall towers, stale positions and retries
+search from the head. No WAL, order, trim, format or polling policy change.
+Dropping the strict inequality failed the mixed insertion test.
+Plain dist INSERT c1/c8 instructions −2.27/−2.07%, c8 TPS +1.6%, p99 −5.2%.
+Follow-up (-42b) indexed UPDATE c8/c32 cycles −0.74/−1.16%, TPS +0.43/+0.86%.
+Bulk peak (three runs per build) +0.63 MiB at 50 ms, −0.44 MiB at ~5 ms.
+No removed nodes held at rotation, flush or drop. Algorithm unchanged.
+Dropped blocking recv (v42-off.patch), c1 CPU −13.8% but TPS −5.8%.
+Next try batched xmin and TOAST checks on plain VACUUM (v43-header.patch).
+CLUSTER follow-ups from -40 review remain open. After updating indexed
+values, ties use entry keys over heap TIDs. PREPARE can hold recently dead
+tuples missing here (PG 2703 pages / 500000 tuples, roll 2317 / 428572).
+VACUUM FULL heap and NULL-heavy CLUSTER index pages differed by one.
+The stale TID mutant failed big_tables:1413 in plain verify on reopened rows.
+
+**Modeled B-tree writes** (a364-41, 2026-12-23).
+A unique probe also finds the insertion position on the starting leaf.
+Bottom-up deletion sorts compact TIDs, selects six heap blocks with the
+same tie order and looks up space only for dead tuples. VACUUM keeps
+surviving TIDs packed. Tests cover cross-leaf duplicates, cutoff ties
+and LP_DEAD marks. Changing placement and taking five blocks both failed.
+Bulk 100k UPDATE 386 → 354 ms, total CPU 1022 → 989 ms, peak +2.2 MiB.
+INSERT c1 and c8 throughput level. Next inspect plain VACUUM on TOAST
+tables, then INSERT socket polling at c1 and memtable searches at c8.
+As reviewed for a364-39, new_heap_run calls cur_xid once per run so
+Repack assigns an XID on its first write. ALTER and CTAS already have
+one from the logging check or open_sink, with no savepoints on either path.
+VACUUM FULL has long omitted RECENTLY_DEAD versions still held
+by an old snapshot. Results agree but ctids and stats can differ
+(roll 401 pages / 16100 tuples, PG 18.6 449 / 18100).
+
+**CLUSTER of inline tuples** (a364-40, 2026-12-23).
+For a plain btree copy past the heap model, keep short complete scalar
+rows packed instead of retaining decoded values in index order. Keep
+the old xmin, replace the TID at the table fillfactor and feed the same
+bytes to the existing sink and parallel index builds. A wide row, missing
+column or tracked compression takes the decoded path. No new storage path.
+big_tables compares a forced sort across spill, rollback and restart.
+Keeping old TIDs instead failed the reopen check. Plain dist wall time
+2106 → 1426 ms (18.6 1758), CPU 2326 → 1524 ms and peak 350 → 309 MiB
+(18.6 255). To lower peak further, release the original tuples before
+filling the sink. Pick the VACUUM loop before scanning so ordinary VACUUM
+pays no per-row FULL checks (2.115 → 2.098 G instructions).
+
+**VACUUM FULL in storage order** (a364-39, 2026-12-23).
+For an estimated heap in key order with ordinary column btrees, the scan
+that measures pages also places rows at the heap fillfactor. It streams
+only changed TIDs to sorted transaction runs, preserving xmin and TOAST
+pointers. No range deletion. The AccessExclusive lock excludes writers.
+Transaction snapshots, prior writes, displaced rows and indexes with expressions
+still use the separate pass. The test compares ctids and stats to a partial
+index forcing that pass, including after reopen. Ignoring fillfactor failed.
+Plain dist FULL 2647 → 833 ms, peak 293 → 154 MiB (18.6 1199 ms and
+248 MiB). Ordinary VACUUM pays 0.73% more instructions for the extra
+checks. If that matters, specialize the measurement loop. CLUSTER still
+changes keys, so it needs a separate improvement to its fresh writes.
+
+**Equal-clock scoreboard against 18.6** (a364-38, 2026-12-23).
+See BENCH for plain dist cd8b57e45e at 2.993 GHz on both sides. All loads,
+the ten analytic queries and the TPC-H totals were faster. Slower in both
+orders were INSERT c8, bulk 100k, CLUSTER, VACUUM FULL, ten SF0.05 queries
+and SF1 q11 and q20. VACUUM FULL used 15.21 vs 7.05 G instructions.
+INSERT c8 used 71.9k vs 73.9k but cost 5.8% more CPU. At c32 indexed
+UPDATE gained 5.6% TPS with p99 up from 2.36 to 3.39 ms.
+All 44 TPC-H hashes matched. The two parallel float aggregates matched
+with parallel workers disabled. No code change. Raw logs and scripts in
+~/.cache/a364/score38, including the excluded first analytic pair.
+
+**TPC-B-like at the same clock** (a364-37, 2026-12-23).
+At scale 1 with eight clients, plain dist e2cceb6f81 averaged 5056 TPS
+against PostgreSQL 18.6's 4584. Both clients and servers measured 2.993 GHz
+on all four passes. roll used 592k elapsed cycles per transaction against
+653k and 444 µs of server CPU against 565 µs. See BENCH for the pair.
+With automatic frequency scaling, a364-31 saw roll at 2.36 GHz and PG at
+3.51 GHz. That older roll build trailed by 17.8% in TPS. The result here
+shows no remaining deficit at equal clocks. It does not predict throughput
+under the default governor or isolate clock effects from intervening changes.
+Left lock handoff and commit order alone. All lane B CPU limits restored.
+
+**Restarting single-row INSERTs** (a364-36, 2026-12-23).
+For completed, plain, trigger-free VALUES inserts, restart the source
+and reset the execution flags. Assign the command ID and register the
+statement event again. Keep COPY, routing, unique checks and multi-row
+sources on the ordinary restart path. Extend an ordered prefix of values
+with trailing defaults. Avoid empty RLS, index and trigger work, still
+draining pending AFTER events. No changes to locks, storage or WAL.
+Prepared history inserts in groups of 16 saved 5.85% user instructions
+and 4.64% user cycles. TPC-B 8 gained 4.9% TPS at a 5% faster clock.
+TPC-B 1 lost 2.45%, then 0.74% in a closer comparison. See BENCH.
+Dropped the memtable directory (89ae41a5b4, ~/.cache/a364/patches/w36-memmap.patch).
+It reduced instructions but hurt INSERT throughput. The branch-row
+handoff and time before WAL write remain open.
+
+**Prepared transaction witnesses** (a364-35, 2026-12-23).
+Each new R2PC v2 PREPARE stores its database, timestamp and GID under a
+second key ending in the full transaction ID. Either finish deletes both
+records atomically. Recovery checks both directions before restoring locks,
+filtering unlogged writes or replaying logical changes. A lone v2 GID warns
+and stays out of pg_prepared_xacts. An orphan or mismatch blocks recovery.
+The finishing session rechecks the witness while holding the exclusive claim.
+A read error allows retry. Losing a live witness would require a storage bug.
+It fences the store. On restart the transaction is **discarded**. Its effects
+are absent and either finish returns 42704. A mismatch still blocks recovery.
+Older readers refuse v2 records. Finish all prepared transactions before downgrade.
+Legacy v1 records still open with a warning and require independent verification.
+No outcome history is kept. Loss of both deletions remains undetectable.
+See BENCH for the WAL costs and downgrade checks.
+
+**User keys that are prefixes of other keys** (a364-34b, 2026-12-23).
+Compare the full key before the inverted timestamp in memory, seeks and
+merges. Split an SST block before a strict extension so byte seeks still work.
+Reuse range bounds and skip separator length checks at matching fixed widths.
+On upgrade, check unmarked files once and save the affected block ranges.
+No v6 build shipped without support for these ranges.
+Rebuild their sorted views in memory on open until compaction. Many overlapping
+L1 files can move to L0, making the first compaction large. SST and WAL bytes
+keep their codecs. **One-way upgrade** on the next MANIFEST write, including
+flush, compaction or clean shutdown. Older binaries refuse v6. Column blocks stay off by default.
+Older compactions could lose newer values or deletes, reverting updates or
+resurrecting finished GIDs and stale names. Warnings name surviving suspect
+GIDs and relations even across files. The directory cannot reveal every lost version.
+Check prepared outcomes against an external transaction log before finishing them.
+Audit aliases and restore from backup if needed. See BENCH for costs.
+
+**Synchronous WAL groups on fresh sectors** (a364-32, 2026-12-22).
+On Linux glibc with 512-byte statx direct I/O alignment, write each
+group to new sectors. Pad inside the last record's length and CRC,
+after its counted entries. Older readers skip the padding. Detach the
+reserved prefix under commit, then write and fdatasync under sync_lock.
+A failure fences the store. Small writes crossing a 4 KiB boundary
+split there before the sync. No added wait. The first immediate write
+drains direct I/O and switches that WAL to buffered writes.
+UPDATE 32 charged bytes fell 3317 to 921. TPS roughly level. INSERT 8
+p99 rose 3.9%. TPC-B 1 lost 3.5% TPS, 0.9% interleaved. See BENCH.
+WAL files can grow faster and replay reads a whole file into memory.
+Consider streaming recovery. Dropped unsplit writes (INSERT −4%) and
+RWF_DSYNC (~/.cache/a364/patches/w32-rwf-dsync.patch).
+
+**Branch-row lock hold time at scale 1** (a364-32, 2026-12-22).
+Linked the wake after each WAL sync to the next branch writer's
+wait return. In roll vs PG 18.6 the handoff took 21.5 vs 11.1 µs,
+then the next holder took 260.7 vs 227.2 µs including the recheck.
+On CPU 181.6 vs 139.3, off CPU in WAL I/O 16.7 vs 17.0, other
+off CPU 62.4 vs 70.9 µs. See BENCH for the proxy and sampling limits.
+History INSERT, replies and END before the write account for most
+of the holder gap. Skiplist search took 91/479 END samples before
+the write. The lower effective clock in a364-31 also matters.
+Notifying additional XID grantees after unlocking the mutex cut
+indirect wakeups from 39% to 14% but saved only 3.4 µs in the trace.
+Untraced c8 TPS gained 5.6% timed but lost 1.6% at fixed work. Dropped
+(~/.cache/a364/patches/w32-grantees.patch). Throughput gap remains.
 
 **Row-lock waits at scale 1** (a364-31, 2026-12-22).
 Kept a compact-lock cancellation test. Two writers queue behind an

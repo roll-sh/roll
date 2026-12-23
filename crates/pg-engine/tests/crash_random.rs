@@ -1742,7 +1742,9 @@ fn power_cut_keeps_a_prefix_of_concurrent_commits() {
                         let mut n = 0;
                         s.commit_grouped(Vec::new(), |_, w| {
                             n = seq.fetch_add(1, Ordering::Relaxed);
-                            w.push((format!("seq{n:08}").into_bytes(), Some(vec![7u8; 300].into())));
+                            // Unpadded 9, 90, 91, ... force prefix pairs in
+                            // the same memtable and across successive flushes.
+                            w.push((format!("seq{n}").into_bytes(), Some(vec![7u8; 300].into())));
                             Ok(())
                         }, |_| {}, |_| {}).unwrap();
                         println!("acked {n}");
@@ -1770,13 +1772,70 @@ fn power_cut_keeps_a_prefix_of_concurrent_commits() {
             let acked = whole.lines().filter_map(|l| l.strip_prefix("acked ")?.parse::<u64>().ok()).max();
             pg_engine::storage::powerloss::power_cut(&data, &shadow, keep).unwrap();
             let s = Store::open(&data.join("db"), opts()).unwrap();
-            let have: Vec<u64> = s
+            let mut have: Vec<u64> = s
                 .scan(b"seq", b"seq~", s.visible_ts())
                 .map(|r| String::from_utf8_lossy(&r.unwrap().0)[3..].parse::<u64>().unwrap())
                 .collect();
+            assert!(have.is_sorted_by_key(|n| n.to_string()), "keys out of order after power loss");
+            for n in &have {
+                assert_eq!(s.get(format!("seq{n}").as_bytes(), s.visible_ts()).unwrap().as_deref(), Some(&[7; 300][..]));
+            }
+            have.sort_unstable();
             let what = format!("cut after {us} us (keeping {keep:?}): {} commits there, {acked:?} the last acknowledged", have.len());
             assert!(have.iter().enumerate().all(|(i, &n)| i as u64 == n), "{what}: not a prefix: {:?}", have.iter().enumerate().find(|(i, n)| *i as u64 != **n));
             assert!(acked.is_none_or(|a| (have.len() as u64) > a), "{what}: an acknowledged commit is lost");
         }
+    }
+}
+
+/// Only the acknowledged PREPARE leaves a pending transaction. Either
+/// acknowledged finish removes the state and its witness together.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_prepare_and_finish() {
+    use std::os::unix::process::ExitStatusExt;
+    if let Ok(dir) = std::env::var("POWER_PREPARE_CHILD") {
+        let e = open(Path::new(&dir));
+        let mut s = e.connect(1, "postgres", "postgres", "prepare").unwrap();
+        s.query("CREATE TABLE t(i int); CREATE UNLOGGED TABLE u(i int)").unwrap();
+        s.query("BEGIN; INSERT INTO t VALUES (1); INSERT INTO u VALUES (2); PREPARE TRANSACTION 'p'").unwrap();
+        let finish = std::env::var("POWER_PREPARE_FINISH").unwrap();
+        if !finish.is_empty() {
+            s.query(&format!("{finish} PREPARED 'p'")).unwrap();
+        }
+        sigkill();
+    }
+    for finish in ["", "COMMIT", "ROLLBACK"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
+        std::fs::create_dir_all(&data).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "power_cut_after_prepare_and_finish", "--nocapture"])
+            .env("POWER_PREPARE_CHILD", &data)
+            .env("POWER_PREPARE_FINISH", finish)
+            .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(9), "{finish}: {}", String::from_utf8_lossy(&out.stderr));
+        pg_engine::storage::powerloss::power_cut(&data, &shadow, None).unwrap();
+        let e = open(&data);
+        let mut s = e.connect(1, "postgres", "postgres", "recover").unwrap();
+        let store = &s.state.db.store;
+        let key = pg_engine::txn::twophase::record_key("p");
+        let state = store.get(&key, store.visible_ts()).unwrap();
+        if finish.is_empty() {
+            // Removing the unlogged writes must preserve the format guard.
+            assert!(state.unwrap().starts_with(b"R2PC\x02"));
+            assert_eq!(texts(&mut s, "SELECT gid FROM pg_prepared_xacts"), ["p"]);
+            assert!(texts(&mut s, "SELECT * FROM t").is_empty());
+            s.query("COMMIT PREPARED 'p'").unwrap();
+        } else {
+            assert!(state.is_none());
+            assert!(texts(&mut s, "SELECT gid FROM pg_prepared_xacts").is_empty());
+        }
+        assert_eq!(one(&mut s, "SELECT i::text FROM t"), if finish == "ROLLBACK" { "" } else { "1" });
+        assert!(texts(&mut s, "SELECT * FROM u").is_empty());
+        drop(s);
+        e.shutdown();
     }
 }

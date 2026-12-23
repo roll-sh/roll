@@ -361,11 +361,10 @@ struct EstHeap {
     limit: u32,
     /// Rows whose latest version has a lock's xmax (`estlocks`), by their keys' hashes.
     locks: estlocks::Locks,
-    /// Every page is all-visible as the visibility map past the model has it: a lazy VACUUM
-    /// left them so (its relallvisible), and nothing wrote since (heap_insert, heap_update and
-    /// heap_delete clear a page's bit; which page isn't known here, so any write clears this).
-    /// False: an index-only scan's every entry is a heap fetch, as before. In memory only.
-    vm: bool,
+    /// The pages a lazy VACUUM could not mark all-visible. Keep its
+    /// exceptions until the next VACUUM, even if a scan prunes the page.
+    /// None before VACUUM or after a write invalidates this in-memory map.
+    vm: Option<Arc<[u32]>>,
 }
 
 /// A map keyed by hashes already mixed (`key_hash`): used as they are.
@@ -511,7 +510,7 @@ impl EstHeap {
             sent: None,
             limit: 0,
             locks: Default::default(),
-            vm: false,
+            vm: None,
         }
     }
 
@@ -527,7 +526,7 @@ impl EstHeap {
     /// pages past the first fresh.
     fn add_in(&mut self, len: usize, fillfactor: usize, mut bulk: Option<BulkOf>, put: Put) -> Option<Tid> {
         // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
-        self.vm = false;
+        self.vm = None;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
         // The space measured by packing live rows afresh can be split
         // over many pages. Once the actual page search failed, place the
@@ -646,7 +645,7 @@ impl EstHeap {
     /// Appends extend the current run. Other writes have their own TID.
     fn placed(&mut self, key: &[u8], tid: Option<Tid>, appended: bool) {
         self.writes += 1;
-        self.vm = false;
+        self.vm = None;
         let Some(tid) = tid else {
             self.unplace();
             return;
@@ -804,11 +803,51 @@ impl EstHeap {
     }
 }
 
-/// Whether every page of table `t`, too big to model, is all-visible as its visibility map
-/// past the model has it (`EstHeap::vm`): an index-only scan's entries are then no heap
-/// fetches. False: not known, every entry a fetch, as before.
+/// A batch can share one answer unless VACUUM left a partial map.
+pub(super) fn estimated_visibility(t: u32, db: &Database) -> Option<bool> {
+    if !db.relfiles.maybe_vm(t) {
+        return Some(false);
+    }
+    match db.relfiles.of(t).read().estimated.get(&t).and_then(|e| e.vm.as_deref()) {
+        None => Some(false),
+        Some([]) => Some(true),
+        Some(_) => None,
+    }
+}
+
 pub fn estimated_all_visible(t: u32, db: &Database) -> bool {
-    db.relfiles.maybe_vm(t) && db.relfiles.of(t).read().estimated.get(&t).is_some_and(|e| e.vm)
+    estimated_visibility(t, db) == Some(true)
+}
+
+pub(super) fn estimated_entry_visible(t: u32, key: &[u8], ctx: &ExecCtx) -> bool {
+    entry_visible(t, key, &mut 0, &ctx.sess.db, || ctx.snapshot().map(|s| s.ts()))
+}
+
+fn entry_visible(t: u32, key: &[u8], run: &mut usize, db: &Database, ts: impl FnOnce() -> Option<u64>) -> bool {
+    let files = &db.relfiles;
+    if !files.maybe_vm(t) {
+        return false;
+    }
+    let pending = {
+        let rf = files.of(t).read();
+        let Some(e) = rf.estimated.get(&t) else { return false };
+        let Some(pages) = &e.vm else { return false };
+        let Some(&first) = pages.first() else { return true };
+        // A prefix loaded before the heap crossed the model limit can
+        // precede every affected page. Its TIDs are in the rows only.
+        if e.order == EstOrder::InOrder && e.runs.first().is_some_and(|(k, page, _)| key < k.as_slice() && *page < first) {
+            return true;
+        }
+        if let Some(page) = e.scan_page(key, run, files) {
+            return pages.binary_search(&page).is_err();
+        }
+        pages.clone()
+    };
+    // A partial map and no placement in the estimate. Read the stored
+    // header at the scan snapshot, without holding either model lock.
+    let Some(ts) = ts() else { return false };
+    let Ok(Some((_, Some(row)))) = db.store.get_version_raw(key, ts) else { return false };
+    super::scan::stored_tid(&row).is_some_and(|(page, _)| pending.binary_search(&page).is_err())
 }
 
 /// The ctid of row `key` of table `table` too big to model, keyed by row ids, when its
@@ -2550,13 +2589,11 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         lens.into_iter().zip(stored).map(|((k, len), tid)| (k, len, tid)).collect();
     // (A kept record's btrees as their pages were, and its heap's shape.)
     let mut trees = HashMap::new();
-    let mut shape = None;
-    let mut kept_rows = None;
+    let mut kept_heap = None;
     if let Some(r) = restore {
-        kept_rows = Some(r.rows);
+        kept_heap = Some(r.heap);
         exts = r.exts;
         trees = r.btrees;
-        shape = Some(r.shape);
     }
     // Prepared transactions' writes (a restart recovers them before any model exists): each
     // write's xid, key, and the version it made (its length and stored TID; None: a delete).
@@ -2589,8 +2626,13 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     if heap_missing && !rf.heaps.contains_key(&t.oid) {
         // (Every row where its stored TID says: rows never move when a database reopens, nor
         // when a rolled-back TRUNCATE or rewrite gives the table its old storage back.)
-        let (mut h, mut moved, mut tids) = match kept_rows.take() {
-            Some(k) => k.restored(heap_fillfactor(t)),
+        let (mut h, mut moved, mut tids) = match kept_heap {
+            // A kept record already has every requested tree. There are
+            // no entries in `built` that need row numbers remapped to TIDs.
+            Some(heap) => {
+                restored_shape = true;
+                (*heap, false, Vec::new())
+            }
             None => heapsim::restored(heap_fillfactor(t), std::mem::take(&mut rows)),
         };
         // (A row a prepared transaction rewrote: its entries point at the version it made, as
@@ -2613,9 +2655,7 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         // (Kept: its pages, line pointers, visibility map and free space map as they were.
         // Otherwise, the first model of the table since the database was opened: the pages
         // its last VACUUM left all-visible stay so, as Postgres's visibility map keeps them.)
-        if shape.as_ref().is_some_and(|s| h.read_shape(s).is_some()) {
-            restored_shape = true;
-        } else if !rf.dropped.contains(&t.oid)
+        if !restored_shape && !rf.dropped.contains(&t.oid)
             && let Some(st) = ctx.catalog().relstats.get(&t.oid)
         {
             h.seed_all_visible(st.allvisible.max(0) as u32);
@@ -3996,7 +4036,7 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
     let db = &ctx.sess.db;
     let mut rf = db.relfiles.of(t.oid).write();
     let Some(e) = rf.estimated.get_mut(&t.oid) else { return };
-    e.vm = false;
+    e.vm = None;
     let mut rec = db.relfiles.pages.write();
     // (The run and the record's page slot the previous row was in: the next is likely there.)
     let (mut run, mut slot) = (0, 0);
@@ -4168,7 +4208,24 @@ pub(super) struct EstPrune {
 pub(super) struct EstIndexPages {
     db: Arc<Database>,
     table: u32,
+    minfree: usize,
+    completed: std::sync::atomic::AtomicBool,
     visited: FastMap<u32, std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for EstIndexPages {
+    fn drop(&mut self) {
+        // A stopped scan (LIMIT, park or error) has no executor context
+        // for statistics. The last owner still knows exactly which pages
+        // the workers reached. Never infer a full scan on this path.
+        if !*self.completed.get_mut() {
+            for (&page, seen) in &mut self.visited {
+                if *seen.get_mut() {
+                    prune_estimated(&self.db, self.table, page, self.minfree);
+                }
+            }
+        }
+    }
 }
 
 impl EstIndexPages {
@@ -4217,6 +4274,9 @@ impl EstPrune {
             None => {
                 let rf = shard.read();
                 let Some(e) = rf.estimated.get(&table) else { return };
+                if e.prune_pages == 0 {
+                    return;
+                }
                 let Some(b) = e.scan_page(key, &mut self.run, &db.relfiles) else { return };
                 b
             }
@@ -4233,7 +4293,7 @@ impl EstPrune {
         if visited.is_empty() {
             return None;
         }
-        let pages = Arc::new(EstIndexPages { db, table, visited });
+        let pages = Arc::new(EstIndexPages { db, table, minfree: self.minfree, completed: false.into(), visited });
         self.index = Some(pages.clone());
         Some(pages)
     }
@@ -4247,6 +4307,7 @@ impl EstPrune {
                     self.visit(table, page, ctx);
                 }
             }
+            index.completed.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if full {
             let pages: Vec<_> = ctx.sess.db.relfiles.pages.read().pending(table).collect();
             for page in pages {
@@ -4259,22 +4320,29 @@ impl EstPrune {
         if self.last.replace(page) == Some(page) {
             return;
         }
-        // Drop the shared check before locking the shard. Writers
-        // always take the shard before the database's page cache.
-        let db = &ctx.sess.db;
-        if !db.relfiles.pages.read().pending_at(table, page) {
-            return;
-        }
-        let Some(mut rf) = db.relfiles.of(table).try_write() else { return };
-        let Some(e) = rf.estimated.get_mut(&table) else { return };
-        let before = e.page_left(page);
-        let reclaimed = db.relfiles.pages.write().prune_on(e, table, page, self.minfree, db.xids());
-        if e.page_left(page) != before {
-            estkeep::touched(db, table, e);
-        }
-        drop(rf);
+        let reclaimed = prune_estimated(&ctx.sess.db, table, page, self.minfree);
         super::pgstat::count_reclaimed(ctx, table, reclaimed);
     }
+}
+
+fn prune_estimated(db: &Database, table: u32, page: u32, minfree: usize) -> u64 {
+    let shard = db.relfiles.of(table);
+    {
+        // Another reader may have finished pruning since start().
+        let Some(rf) = shard.try_read() else { return 0 };
+        let Some(e) = rf.estimated.get(&table) else { return 0 };
+        if e.prune_pages == 0 || !db.relfiles.pages.read().pending_at(e, table, page, minfree) {
+            return 0;
+        }
+    }
+    let Some(mut rf) = shard.try_write() else { return 0 };
+    let Some(e) = rf.estimated.get_mut(&table) else { return 0 };
+    let before = e.page_left(page);
+    let reclaimed = db.relfiles.pages.write().prune_on(e, table, page, minfree, db.xids());
+    if e.page_left(page) != before {
+        estkeep::touched(db, table, e);
+    }
+    reclaimed
 }
 
 /// A sequential scan of the table starts: every page it reads may be pruned.
@@ -4315,10 +4383,16 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
 
 /// Whether index scans fetching rows of `table` can't change the models
 /// (`fetched`'s pruning, `index_scanned`'s LP_DEAD marks): neither is modelled, or every
-/// page of the heap is all-visible (nothing to prune, no dead tuple an entry points at).
-pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
+/// page the scan can reach is all-visible. A batched heap lookup can also
+/// skip a tail of empty pages. Keep the stricter check for other scans.
+pub fn fetches_change_nothing(table: u32, db: &Database, allow_empty_tail: bool) -> bool {
     let rf = db.relfiles.of(table).read();
-    rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks())
+    rf.heaps.get(&table).is_none_or(|h| h.all_visible_pages() >= h.nblocks() || (allow_empty_tail && h.lookup_pages_visible()))
+}
+
+/// Can an ordered bitmap scan take its chunks in physical heap order?
+pub(super) fn bitmap_in_heap_order(table: u32, db: &Database) -> bool {
+    db.relfiles.of(table).read().heaps.get(&table).is_some_and(|h| h.bitmap_in_heap_order())
 }
 
 /// Restore a forward btree scan's order within one equal key. On an
@@ -4328,7 +4402,7 @@ pub fn fetches_change_nothing(table: u32, db: &Database) -> bool {
 pub(super) fn order_lookup(db: &Database, table: u32, keys: &[u8], spans: &mut [(u32, u32)]) -> bool {
     let rf = db.relfiles.of(table).read();
     let Some(h) = rf.heaps.get(&table) else { return false };
-    if h.all_visible_pages() < h.nblocks() {
+    if !h.lookup_pages_visible() {
         return false;
     }
     let mut placed = true;
@@ -4536,11 +4610,13 @@ impl Fetcher {
 /// the chunk's fetches and the dead tuples their prunes reclaimed added up in `counts` for the
 /// scan's statistics, which counts them at its end.
 pub struct IosVis {
-    fetcher: Fetcher,
+    heap: IosHeap,
     counts: Arc<IosCounts>,
-    /// The model's snapshot as the scan began, and its transaction's id: what its entries'
-    /// versions are.
-    snap: Arc<(crate::types::snapshot::Snapshot, Option<u64>)>,
+}
+
+enum IosHeap {
+    Model(Fetcher, Arc<(crate::types::snapshot::Snapshot, Option<u64>)>),
+    Estimated(u32, Arc<Database>, u64),
 }
 
 /// What a scan's `IosVis`es fetched and reclaimed.
@@ -4553,7 +4629,11 @@ pub struct IosCounts {
 impl IosVis {
     /// None when the table's heap isn't modelled. `snap`: `IosVis::snapshot`.
     pub fn new(table: u32, counts: Arc<IosCounts>, snap: Arc<(crate::types::snapshot::Snapshot, Option<u64>)>, ctx: &ExecCtx) -> Option<IosVis> {
-        Some(IosVis { fetcher: Fetcher::new(table, ctx)?, counts, snap })
+        Some(IosVis { heap: IosHeap::Model(Fetcher::new(table, ctx)?, snap), counts })
+    }
+
+    pub(super) fn estimated(table: u32, counts: Arc<IosCounts>, ts: u64, ctx: &ExecCtx) -> Self {
+        Self { heap: IosHeap::Estimated(table, ctx.sess.db.clone(), ts), counts }
     }
 
     /// The model's snapshot of the scan's transaction, taken as it begins (the transactions
@@ -4566,18 +4646,27 @@ impl IosVis {
     /// Whether every page of the heap is all-visible as the model watches it (`Fetcher::
     /// all_visible`): `entries` then counts no fetch and reads no key.
     pub fn all_visible(&self) -> bool {
-        self.fetcher.all_visible()
+        matches!(&self.heap, IosHeap::Model(f, _) if f.all_visible())
     }
 
     /// The entries whose rows are `keys` taken (`Fetcher::index_only`).
     pub fn entries(&mut self, keys: &[&[u8]]) {
         use std::sync::atomic::Ordering::Relaxed;
-        let (snap, own) = &*self.snap;
-        let n = self.fetcher.index_only(keys, &|x| snap.visible(x) || Some(x) == *own);
+        let (n, r) = match &mut self.heap {
+            IosHeap::Model(f, snapshot) => {
+                let (snap, own) = &**snapshot;
+                let n = f.index_only(keys, &|x| snap.visible(x) || Some(x) == *own);
+                (n, f.take_reclaimed())
+            }
+            IosHeap::Estimated(table, db, ts) => {
+                let mut run = 0;
+                let n = keys.iter().filter(|key| !entry_visible(*table, key, &mut run, db, || Some(*ts))).count();
+                (n as u64, 0)
+            }
+        };
         if n > 0 {
             self.counts.fetched.fetch_add(n, Relaxed);
         }
-        let r = self.fetcher.take_reclaimed();
         if r > 0 {
             self.counts.reclaimed.fetch_add(r, Relaxed);
         }
@@ -6515,6 +6604,62 @@ fn install_rewritten_estimate(t: &Table, mut est: EstHeap, ctx: &ExecCtx) {
     full_next(&ctx.sess.db, &mut rf, t.oid);
 }
 
+/// VACUUM FULL in storage order. The measurement scan already has the
+/// original row, its key and its tuple length. Only the TID changes.
+/// Keep the old TOAST pointers even when measuring the detoasted values.
+pub(crate) struct Repack {
+    est: EstHeap,
+    ff: usize,
+    limit: u64,
+    run: Option<crate::txn::spill::FreshRun>,
+}
+
+impl Repack {
+    pub(crate) fn start(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<Box<Self>>> {
+        // No index expression may read a half-written heap. Require at
+        // least one index so the measure cannot skip an unchanged heap.
+        let plain = !indexes.is_empty() && indexes.iter().all(|b| {
+            b.index.method == "btree" && b.predicate.is_none()
+                && b.keys.iter().all(|k| matches!(k, Expr::Col(i, _) if *i < t.columns.len()))
+        });
+        if !plain || !ctx.txn.borrow().can_restamp_heap(t.oid) || ensure(t, indexes, ctx)?
+            || !matches!(estimated_order(t, ctx), Some((EstOrder::InOrder, _)))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Self {
+            est: EstHeap { order: EstOrder::InOrder, ..EstHeap::default() },
+            ff: heap_fillfactor(t),
+            limit: ctx.sess.db.store.txn_spill_bytes().max(1) as u64,
+            run: None,
+        })))
+    }
+
+    pub(crate) fn row(&mut self, k: &[u8], raw: &[u8], len: usize, ctx: &ExecCtx) -> Result<()> {
+        self.est.writes += 1;
+        let tid = self.est.add_in(len, self.ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?;
+        if super::scan::stored_tid(raw) != Some(tid) {
+            if let Some(full) = self.run.take_if(|r| r.heap_full(self.limit)) {
+                ctx.txn.borrow_mut().finish_heap_run(full)?;
+            }
+            if self.run.is_none() {
+                self.run = Some(ctx.txn.borrow_mut().new_heap_run()?);
+            }
+            self.run.as_mut().expect("a heap run").push_row(k, &super::scan::with_tid(raw, tid)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, t: &Table, ctx: &ExecCtx) -> Result<()> {
+        if let Some(run) = self.run {
+            ctx.txn.borrow_mut().finish_heap_run(run)?;
+        }
+        install_rewritten_estimate(t, self.est, ctx);
+        Ok(())
+    }
+}
+
 /// A CLUSTER copy past the modelling limit. The row count already decides that
 /// `loaded` would install an in-order estimate and `rewritten_given` would replace
 /// it. Build the final estimate directly, packing the live tuples for the index
@@ -6524,21 +6669,45 @@ pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecC
         return Ok(None);
     }
     debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
-    let ff = heap_fillfactor(t);
-    let mut est = EstHeap { order: EstOrder::InOrder, ..EstHeap::default() };
+    let mut layout = ClusterLayout::new(t);
     let mut tids = Vec::with_capacity(rows.len());
-    let mut packer = relsize::HeapPacker::default();
     for (k, r) in rows {
         ctx.check()?;
         let raw = write_len(t, r, Some(k), ctx);
         let len = unpinned_layout(t, r, ctx, raw).0;
-        packer.push(relsize::heap_tuple_of_len(len));
-        est.writes += 1;
-        tids.push(est.add_in(len, ff, None, Put::Row(Some(k)))
-            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))?);
+        tids.push(layout.place(k, len)?);
     }
-    untrack(&ctx.sess.db, t, Some(est));
-    Ok(Some((tids, packer.pages())))
+    Ok(Some((tids, layout.finish(t, ctx))))
+}
+
+/// The physical heap respects fillfactor. The live-page count for
+/// measuring indexes packs the same tuples without that reserve.
+pub(crate) struct ClusterLayout {
+    est: EstHeap,
+    ff: usize,
+    packer: relsize::HeapPacker,
+}
+
+impl ClusterLayout {
+    pub(crate) fn new(t: &Table) -> Self {
+        Self {
+            est: EstHeap { order: EstOrder::InOrder, ..EstHeap::default() },
+            ff: heap_fillfactor(t),
+            packer: relsize::HeapPacker::default(),
+        }
+    }
+
+    pub(crate) fn place(&mut self, k: &[u8], len: usize) -> Result<Tid> {
+        self.packer.push(relsize::heap_tuple_of_len(len));
+        self.est.writes += 1;
+        self.est.add_in(len, self.ff, None, Put::Row(Some(k)))
+            .ok_or_else(|| crate::error::internal("a rewritten heap places every row"))
+    }
+
+    pub(crate) fn finish(self, t: &Table, ctx: &ExecCtx) -> i32 {
+        untrack(&ctx.sess.db, t, Some(self.est));
+        self.packer.pages()
+    }
 }
 
 /// `rewritten` (no `order`: storage order) of a heap whose rows aren't stored yet, `rows` in
@@ -7183,7 +7352,7 @@ pub(crate) fn truncate_empty(t: &Table, ctx: &ExecCtx) -> Option<VacuumReport> {
     let mut report = VacuumReport::default();
     report.heap.rel_pages = e.pages;
     report.heap.scanned = e.pages;
-    *e = EstHeap { limit: max_limit(), order: EstOrder::InOrder, vm: true, ..Default::default() };
+    *e = EstHeap { limit: max_limit(), order: EstOrder::InOrder, vm: Some(Arc::default()), ..Default::default() };
     db.relfiles.pages.write().forget(t.oid);
     full_next(db, &mut rf, t.oid);
     Some(report)
@@ -7201,12 +7370,10 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
-            e.prune_pages = ctx.sess.db.relfiles.pages.write().vacuumed(t.oid, horizon, ctx.sess.db.xids());
-            // An old snapshot can still need versions on these pages.
-            e.vm = e.prune_pages == 0;
-            if e.vm {
-                ctx.sess.db.relfiles.note_vm(t.oid);
-            }
+            let pending = ctx.sess.db.relfiles.pages.write().vacuumed(t.oid, horizon, ctx.sess.db.xids());
+            e.prune_pages = pending.len();
+            e.vm = Some(pending.into());
+            ctx.sess.db.relfiles.note_vm(t.oid);
             e.search_fsm = true;
             e.fsm_target = None;
         }
@@ -7756,16 +7923,23 @@ pub fn heap_scan_splits(t: &Table, tids_read: bool, ctx: &ExecCtx) -> bool {
     })
 }
 
+/// Can an ordered group scan take bitmap rows in physical tuple order?
+pub(super) fn bitmap_groups_in_heap_order(t: &Table, ctx: &ExecCtx) -> bool {
+    ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(Heap::bitmap_groups_in_heap_order)
+}
+
 /// Whether no page of the table's modelled heap has a prunable xid: a scan reaching its
 /// pages prunes nothing (`heap_scan_splits`).
 pub fn heap_unprunable(t: &Table, ctx: &ExecCtx) -> bool {
     ctx.sess.db.relfiles.of(t.oid).read().heaps.get(&t.oid).is_some_and(|h| !h.any_prunable())
 }
 
-/// The pages at the end of table `t`'s file (too big to model) a bulk extension added and
-/// nothing used yet: VACUUM doesn't set them all-visible (lazy_scan_new_or_empty).
-pub fn estimated_fresh_pages(t: u32, db: &Database) -> u32 {
-    db.relfiles.of(t).read().estimated.get(&t).map_or(0, |e| e.fresh)
+/// VACUUM skips unused bulk extension pages and pages that still
+/// have versions an older snapshot might need.
+pub fn estimated_not_visible(t: u32, db: &Database) -> u32 {
+    db.relfiles.of(t).read().estimated.get(&t).map_or(0, |e| {
+        e.fresh.saturating_add(e.vm.as_ref().map_or(0, |pages| pages.len() as u32))
+    })
 }
 
 /// The heap-order rank of a row of table `t` (too big to model) as a scan in heap order reads

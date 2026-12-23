@@ -403,6 +403,18 @@ pub trait Node {
         0
     }
 
+    /// Grouped parts of an exact bitmap keep its selected keys until
+    /// the hash aggregate knows it will not spill.
+    fn pending_bitmap(&self, _ctx: &ExecCtx) -> bool {
+        false
+    }
+
+    /// Discard the partial aggregates and read the selected rows from
+    /// the start, without reading or charging the bitmap index again.
+    fn replay_bitmap(&mut self, _ctx: &ExecCtx) -> Result<()> {
+        Err(crate::error::internal("a scan without a bitmap to replay"))
+    }
+
     /// The next row, with the stages it has been through, or part (after `pipeline`).
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<pipe::Item>> {
         Ok(self.next(ctx)?.map(|r| pipe::Item::Row(r, pipe::ALL)))
@@ -445,7 +457,14 @@ pub trait Node {
     /// nothing but an error (a hash join's build): a node that can may read ahead of the rows
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
     /// index scans read together: `NestLoopNode::ahead`).
-    fn read_whole(&mut self, _ctx: &ExecCtx) {}
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        self.read_whole_for(None, ctx);
+    }
+
+    /// As read_whole, with the consuming aggregate when no intervening
+    /// expression can fail. A bitmap join needs that stronger guarantee
+    /// before it charges scans for rows its reader has yet to see.
+    fn read_whole_for(&mut self, _agg: Option<&agg::AggNode>, _ctx: &ExecCtx) {}
 
     /// Asked by a projection whose every row is read (`whole_in_order`), before
     /// `project_columns`: this node gives such a reader the columns from its chunks
@@ -2277,20 +2296,20 @@ impl<'a> ExecCtx<'a> {
                 let rows = self.subquery_rows(s, row, Some(1))?;
                 Ok(Value::Bool(!rows.is_empty()))
             }
-            SubqueryKind::Array => {
+            SubqueryKind::Array { nested } => {
                 let rows = self.subquery_rows(s, row, None)?;
                 let elem = s.ty.elem().cloned().unwrap_or(DataType::Text);
-                let items: Vec<Value> = rows
-                    .iter()
-                    .map(|r| r.first().cloned().unwrap_or(Value::Null))
-                    .collect();
-                if items.iter().any(|v| matches!(v, Value::Array(_)))
-                    && !elem.is_array()
-                    && !matches!(elem, DataType::Int2Vector | DataType::OidVector)
-                {
-                    return crate::sql::expr::build_array(elem, items);
-                }
-                Ok(Value::Array(Arc::new(ArrayValue::from_vec(elem, items))))
+                let items = rows.iter().map(|r| r.first().unwrap_or(&Value::Null));
+                let array = if nested {
+                    let mut array = ArrayValue::empty(elem);
+                    for v in items {
+                        array.accumulate_array(v)?;
+                    }
+                    array
+                } else {
+                    ArrayValue::from_vec(elem, items.cloned().collect())
+                };
+                Ok(Value::Array(Arc::new(array)))
             }
             SubqueryKind::Any | SubqueryKind::All | SubqueryKind::RowCompare => {
                 let all = s.kind == SubqueryKind::All;

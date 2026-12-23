@@ -274,6 +274,9 @@ pub struct Spec {
     /// A GroupAggregate in index order whose caller reads every group. A scan can
     /// read ahead without counting entries past the last group the caller asks for.
     pub whole_stream: bool,
+    /// An exact bitmap may feed a hash aggregate that can replay its
+    /// selected rows in heap order if the estimate proves too small.
+    pub(super) bitmap_groups: bool,
 }
 
 impl Spec {
@@ -297,7 +300,7 @@ impl Spec {
         key_types: &[crate::types::DataType],
     ) -> Spec {
         let words = Layout::of(&trim, &aggs, key_types).map(Arc::new);
-        Spec { keys, trim, aggs, seq, words, unordered, whole_stream: false }
+        Spec { keys, trim, aggs, seq, words, unordered, whole_stream: false, bitmap_groups: false }
     }
 }
 

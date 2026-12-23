@@ -28,8 +28,110 @@ use crate::error::Result;
 use crate::sql::expr::Expr;
 use crate::sql::plan::{Plan, SortKey};
 use std::sync::Arc;
-use crate::types::{DataType, Value};
+use crate::types::{DataType, RowType, Value};
 use std::cmp::Ordering;
+
+/// Anonymous records have one SQL type but each ROW constructor has its own field
+/// types. A set operation may compare two of those descriptors only once it has
+/// reached that key of two actual rows. Only infer a descriptor through a set
+/// operation if all its possible sources have the same field types.
+pub(super) struct RecordKeys {
+    types: Vec<Vec<Option<Arc<RowType>>>>,
+}
+
+impl RecordKeys {
+    pub(super) fn new<'a>(types: &[DataType], arms: impl Iterator<Item = &'a Plan>) -> Option<Self> {
+        if !types.iter().any(|t| matches!(t, DataType::Row(rt) if rt.oid == 0)) {
+            return None;
+        }
+        let inputs: Vec<Vec<_>> = arms
+            .map(|arm| (0..types.len()).map(|i| fixed_record(arm, i)).collect())
+            .collect();
+        let differs = (0..types.len()).any(|i| {
+            let mut rows = inputs.iter().filter_map(|cols| cols[i].as_ref());
+            rows.next().is_some_and(|first| rows.any(|r| different(first, r)))
+        });
+        differs.then_some(Self { types: inputs })
+    }
+
+    /// The last value of a tagged row is its arm number, private to this sort.
+    pub(super) fn tagged(&self, a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
+        let arm = |row: &Row| match row.last() {
+            Some(Value::Int8(i)) => *i as usize,
+            _ => unreachable!("a tagged sort row"),
+        };
+        self.compare(keys.iter(), (arm(a), a), (arm(b), b), true, ctx)
+    }
+
+    pub(super) fn compare<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a SortKey>,
+        (i, a): (usize, &Row),
+        (j, b): (usize, &Row),
+        ordering: bool,
+        ctx: &ExecCtx,
+    ) -> Result<Ordering> {
+        for k in keys {
+            let Expr::Col(c, _) = k.expr else { unreachable!("set operation column") };
+            if let (Some(l), Some(r)) = (&self.types[i][c], &self.types[j][c]) {
+                let coll = k.using.as_ref().and_then(|op| op.coll.as_deref());
+                crate::sql::func::ops::check_record_columns((l, r), (&a[c], &b[c]), ctx, coll, ordering, true)?;
+            }
+            let o = compare_values(&a[c], &b[c], k, ctx)?;
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+        }
+        Ok(Ordering::Equal)
+    }
+}
+
+/// record_cmp uses type OIDs, ignoring field names and typmods.
+fn different(a: &RowType, b: &RowType) -> bool {
+    a.colls != b.colls || a.domains != b.domains || a.fields.len() != b.fields.len()
+        || a.fields.iter().zip(&b.fields).any(|((_, l), (_, r))| {
+            l.oid() != r.oid() || matches!((l, r), (DataType::Row(x), DataType::Row(y)) if different(x, y))
+        })
+}
+
+fn fixed_record(plan: &Plan, col: usize) -> Option<Arc<RowType>> {
+    fn constructor(e: &Expr) -> Option<Arc<RowType>> {
+        match e {
+            Expr::Row(items, DataType::Row(rt)) if rt.oid == 0 => {
+                for item in items {
+                    if matches!(item.ty(), DataType::Row(r) if r.oid == 0) {
+                        constructor(item)?;
+                    }
+                }
+                Some(rt.clone())
+            }
+            Expr::Const(Value::Record(_), DataType::Row(rt)) if rt.oid == 0 => Some(rt.clone()),
+            _ => None,
+        }
+    }
+    match plan {
+        Plan::Project { exprs, input } => match exprs.get(col)? {
+            Expr::Col(i, _) => fixed_record(input, *i),
+            e => constructor(e),
+        },
+        Plan::Values { rows, .. } => common_record(rows.iter().map(|row| constructor(row.get(col)?))),
+        Plan::Append { inputs, .. } => common_record(inputs.iter().map(|p| fixed_record(p, col))),
+        Plan::SetOp { left, right, .. } => common_record([left, right].into_iter().map(|p| fixed_record(p, col))),
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. }
+        | Plan::Barrier { input, .. } | Plan::Distinct { input, .. } => fixed_record(input, col),
+        _ => None,
+    }
+}
+
+fn common_record(mut inputs: impl Iterator<Item = Option<Arc<RowType>>>) -> Option<Arc<RowType>> {
+    let first = inputs.next()??;
+    for input in inputs {
+        if different(&first, input?.as_ref()) {
+            return None;
+        }
+    }
+    Some(first)
+}
 
 /// The order of the Sorts PostgreSQL's plan has below a Unique or a SetOp: the set
 /// operation's columns `cols`, ascending, each under its collation where that doesn't sort by
@@ -117,17 +219,91 @@ pub(super) fn union(
     norms: Vec<Option<KeyNorm>>,
     counted: Option<&Counted>,
     ctx: &ExecCtx,
-) -> Result<Rows> {
+) -> Result<Box<dyn super::nodes::HashedRows>> {
+    if let Some(records) = RecordKeys::new(&order.types, arms.iter().map(AsRef::as_ref)) {
+        let records = Arc::new(records);
+        let mut sorts = Sorts::new(&order, merged, arms.len(), counted);
+        if !merged {
+            // One Sort above Append. Keep the arm number through its runs and
+            // merge passes, without counting it as a column of the SQL tuple.
+            let keys: Vec<_> = order.keys.iter().map(|(_, k)| k.clone()).collect();
+            let mut sort = super::extsort::ExtSort::new(&keys, order.types.clone(), None, None, false, ctx);
+            sort.record_inputs(records.clone());
+            sorts.slots[0] = Slot::Sort(Box::new(sort));
+        }
+        for (arm, plan) in arms.iter().enumerate() {
+            super::for_rows(plan, ctx, |node| {
+                while let Some(mut row) = node.next(ctx)? {
+                    if !merged {
+                        row.push(Value::Int8(arm as i64));
+                    }
+                    sorts.put(arm, row, ctx)?;
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(Box::new(RecordUnion {
+            streams: sorts.finish(ctx)?,
+            merge: merged.then(|| Merge::new(arms.len())),
+            records,
+            order,
+            prev: None,
+        }));
+    }
     // (No group with rows that differ: the groups' rows in the columns' order are the form's
     // output. Under EXPLAIN ANALYZE the form itself runs: its Sorts' figures are theirs.)
     let streams = match read(arms, &norms, Sorts::new(&order, merged && arms.len() > 1, arms.len(), counted), ctx)? {
         Read::Groups(groups) => {
             let mut groups = groups.into_iter();
-            return sorted(order, &mut || Ok(groups.next()), ctx);
+            return Ok(Box::new(sorted(order, &mut || Ok(groups.next()), ctx)?));
         }
         Read::Sorted(streams) => streams,
     };
-    Ok(Rows::new(streams, order, norms, true))
+    Ok(Box::new(Rows::new(streams, order, norms, true)))
+}
+
+/// Keep each input's descriptor with its stream, including when its sort spills.
+/// The merge compares keys in sort order. Unique then tests the next row against
+/// the last one emitted, checking the least significant key first.
+struct RecordUnion {
+    streams: Vec<super::extsort::Sorted>,
+    merge: Option<Merge<(usize, Row)>>,
+    records: Arc<RecordKeys>,
+    order: Order,
+    prev: Option<(usize, Row)>,
+}
+
+impl super::nodes::HashedRows for RecordUnion {
+    fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let keys = || self.order.keys.iter().map(|(_, k)| k);
+        loop {
+            let (i, row) = match &mut self.merge {
+                Some(merge) => {
+                    // The heap asks if the child precedes the parent. PostgreSQL
+                    // compares the parent against the child, visible in the error.
+                    let next = merge.next(
+                        &mut |i| Ok(self.streams[i].next(ctx)?.map(|row| (i, row))),
+                        &mut |(j, b), (i, a)| self.records.compare(keys(), (*i, a), (*j, b), true, ctx).map(Ordering::reverse),
+                    )?;
+                    let Some(pair) = next else { return Ok(None) };
+                    pair
+                }
+                None => {
+                    let Some(mut row) = self.streams[0].next(ctx)? else { return Ok(None) };
+                    let Some(Value::Int8(i)) = row.pop() else { unreachable!("a tagged sort row") };
+                    (i as usize, row)
+                }
+            };
+            ctx.check()?;
+            if let Some((j, prev)) = &self.prev
+                && self.records.compare(keys().rev(), (i, &row), (*j, prev), false, ctx)? == Ordering::Equal
+            {
+                continue;
+            }
+            self.prev = Some((i, row.clone()));
+            return Ok(Some(row));
+        }
+    }
 }
 
 /// A UNION whose arms all come in the form's order (an index's: `SetOpOrder::presorted`), where
@@ -849,20 +1025,25 @@ impl<T> Merge<T> {
             for i in (0..self.heap.len() / 2).rev() {
                 self.sink(i, cmp)?;
             }
-        }
-        let Some(&arm) = self.heap.first() else { return Ok(None) };
-        let out = self.head[arm].take();
-        self.head[arm] = pull(arm)?;
-        if self.head[arm].is_none() {
-            // (Its last row: the heap's last arm takes the root.)
-            let last = self.heap.pop().expect("a root");
-            if self.heap.is_empty() {
-                return Ok(out);
+        } else if let Some(&arm) = self.heap.first() {
+            // ExecMergeAppend advances the last winner on the next call. A LIMIT
+            // may stop before that comparison (and its record type error).
+            // With one arm left its head was just taken and its next row
+            // wins unconditionally. Pass it straight to Unique.
+            if self.heap.len() == 1 {
+                let row = pull(arm)?;
+                if row.is_none() {
+                    self.heap.clear();
+                }
+                return Ok(row);
             }
-            self.heap[0] = last;
+            self.head[arm] = pull(arm)?;
+            if self.head[arm].is_none() {
+                self.heap.swap_remove(0);
+            }
+            self.sink(0, cmp)?;
         }
-        self.sink(0, cmp)?;
-        Ok(out)
+        Ok(self.heap.first().and_then(|&arm| self.head[arm].take()))
     }
 
     /// The arm at `i` down to its place: under the child that goes first (the right one only

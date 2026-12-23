@@ -9,7 +9,7 @@ pub mod ast;
 pub(crate) mod custom;
 mod dml;
 mod expr;
-pub(crate) use expr::numeric_const;
+pub(crate) use expr::{domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
@@ -415,10 +415,10 @@ pub struct ScopeRel {
     pub sys_col: Option<usize>,
     /// A system catalog's oid (its `tableoid`).
     pub sys_table: Option<u32>,
-    /// RETURNING old / new: the row position of the flag saying the row exists (the whole
-    /// row is NULL when it doesn't).
+    /// RETURNING old / new or a MERGE source: the position of the flag saying the row
+    /// exists (the whole row is NULL when it doesn't).
     pub exists_col: Option<usize>,
-    /// A rule action's OLD / NEW: reachable only qualified, and not part of `*` (in the
+    /// OLD / NEW in a rule action or RETURNING: only qualified, and not part of `*` (in the
     /// relation namespace only).
     pub qualified_only: bool,
     /// The location of the FROM item (a relation name) it was bound from.
@@ -676,8 +676,8 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
-    /// PL/pgSQL variables' collations, by argument index (None: their type's).
-    pub fn_arg_colls: Vec<Option<String>>,
+    /// PL/pgSQL variables' collations and declared domains, by argument index.
+    pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
     /// PL/pgSQL `label.variable` names: (label, variable, argument index).
     pub fn_quals: Vec<(String, String, usize)>,
@@ -732,7 +732,7 @@ impl Level {
             clause: Clause::Other,
             barrier: false,
             fn_args: None,
-            fn_arg_colls: Vec::new(),
+            pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
             fn_aliases: Vec::new(),
@@ -789,14 +789,19 @@ pub(crate) struct CteDef {
     pub values: bool,
 }
 
+/// An untyped parameter can occur before another use determines its type. Parse
+/// analysis checks that each occurrence acquired that same type.
+#[derive(Clone, Default)]
+struct UnknownParam {
+    location: Option<i32>,
+    unresolved: bool,
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
-    /// `$n` parameters of no type yet used where nothing gives them one (an `"any"`
-    /// argument, IS NULL, a ROW() field): Postgres leaves them unknown, which a Parse
-    /// refuses unless something else in the statement types them.
-    pub(crate) untyped_params: Vec<usize>,
+    unknown_params: Vec<UnknownParam>,
     /// `$n` parameters typed by a cast to a domain (`$1::posint`): the domain, which a
     /// ParameterDescription names.
     pub(crate) param_domains: Vec<(usize, u32)>,
@@ -1076,7 +1081,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cat,
             ctx,
             params,
-            untyped_params: Vec::new(),
+            unknown_params: Vec::new(),
             param_domains: Vec::new(),
             levels: vec![Level::new()],
             ctes: Vec::new(),
@@ -1492,18 +1497,38 @@ impl<'b, 'a> Binder<'b, 'a> {
         Ok(a)
     }
 
-    /// exec_parse_message: a parameter still of unknown type has no type to take.
+    /// An IS NULL test, ROW field or "any" argument leaves its parameter untyped.
+    fn leave_untyped(&mut self, i: usize) {
+        if let Some(p) = self.unknown_params.get_mut(i) {
+            p.unresolved = true;
+        }
+    }
+
     fn check_untyped_params(&self) -> Result<()> {
-        let first = (0..self.params.len()).find(|i| {
-            matches!(self.params[*i], DataType::Unknown) && self.untyped_params.contains(i)
-        });
-        match first {
-            Some(i) => Err(Error::new(
+        // check_variable_parameters precedes the final check for undetermined types.
+        let mut first = None;
+        for (i, p) in self.unknown_params.iter().enumerate() {
+            if !p.unresolved {
+                continue;
+            }
+            if !matches!(self.params[i], DataType::Unknown) {
+                return Err(ast::with_pos(
+                    Error::new(
+                        code::AMBIGUOUS_PARAMETER,
+                        format!("could not determine data type of parameter ${}", i + 1),
+                    ),
+                    p.location.unwrap_or(-1),
+                ));
+            }
+            first.get_or_insert(i);
+        }
+        if let Some(i) = first {
+            return Err(Error::new(
                 code::INDETERMINATE_DATATYPE,
                 format!("could not determine data type of parameter ${}", i + 1),
-            )),
-            None => Ok(()),
+            ));
         }
+        Ok(())
     }
 
     /// The statement's command for ExecCheckXactReadOnly (`Perms::command`), from the first
@@ -1729,9 +1754,18 @@ impl<'b, 'a> Binder<'b, 'a> {
         cc: CastContext,
         err: &dyn Fn(&DataType) -> Error,
     ) -> Result<Expr> {
+        // An explicit cast of an already typed expression to unknown needs a
+        // conversion, unlike an unknown literal or an unspecified parameter.
+        if matches!(to, DataType::Unknown) && cc == CastContext::Explicit && e.ty() != DataType::Unknown {
+            let from = e.ty();
+            if cast_context(&from, to).is_none() {
+                return Err(err(&from));
+            }
+            return Ok(Expr::Cast(Box::new(e), from, DataType::Unknown, true));
+        }
         if matches!(to, DataType::Any | DataType::Unknown) || to.is_polymorphic() {
             if let (DataType::Any, Expr::Param(i, DataType::Unknown)) = (to, &e) {
-                self.untyped_params.push(*i);
+                self.leave_untyped(*i);
             }
             return Ok(e);
         }
@@ -1782,6 +1816,18 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Param(i, DataType::Unknown) => {
                 let base = to.without_typmod();
                 if let Some(p) = self.params.get_mut(i) {
+                    // For example, SELECT $1, $1::int resolves the first target to
+                    // text only after the second target has fixed $1 as integer.
+                    if !matches!(p, DataType::Unknown) && p.oid() != base.oid() {
+                        return Err(ast::with_pos(
+                            Error::new(
+                                code::AMBIGUOUS_PARAMETER,
+                                format!("inconsistent types deduced for parameter ${}", i + 1),
+                            )
+                            .detail(format!("{} versus {}", p.display(), base.display())),
+                            self.unknown_params.get(i).and_then(|u| u.location).unwrap_or(-1),
+                        ));
+                    }
                     *p = base.clone();
                 }
                 let p = Expr::Param(i, base.clone());
@@ -1915,6 +1961,15 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(e);
         }
         if matches!(from, DataType::Unknown) {
+            // A cast to unknown uses I/O conversion. Its result can be assigned
+            // to a string, but implicit coercion of a SELECT target fails.
+            if matches!(e, Expr::Cast(_, _, DataType::Unknown, _))
+                && (cc == CastContext::Implicit || !to.is_string())
+            {
+                return Err(crate::error::internal(format!(
+                    "failed to find conversion function from unknown to {}", to.display()
+                )));
+            }
             // An unknown-typed non-constant (e.g. an untyped subquery column): text input.
             return self.fold_cast(e, DataType::Text, to.clone(), cc == CastContext::Explicit);
         }
@@ -2187,6 +2242,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),
+            Expr::Outer(1, i, _) if let Some((_, domain)) = self.levels.get(depth.checked_sub(1)?)?.pl_vars.get(*i) => {
+                return *domain;
+            }
             // A value of the enclosing level, read through this level's parameters (`lift`):
             // what it is declared as there. (Its number is the parameter's, not a column's:
             // read as one, an array of a domain compared with the enclosing query's own
@@ -2599,8 +2657,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                         .checked_sub(1)
                         .and_then(|l| self.levels.get(l))
                         .filter(|l| l.fn_args.is_some())
-                        .and_then(|l| l.fn_arg_colls.get(*i))
-                        .and_then(Option::clone) =>
+                        .and_then(|l| l.pl_vars.get(*i))
+                        .and_then(|(coll, _)| coll.clone()) =>
             {
                 return Ok(Coll::Implicit(c));
             }
@@ -2857,6 +2915,27 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
+    /// `coerce_to_specific_type`: an assignment coercion, or "argument of X must be type …".
+    fn coerce_specific(&mut self, e: Expr, to: &DataType, what: &str, n: &pb::Node) -> Result<Expr> {
+        self.coerce_with(e, to, CastContext::Assignment, &|from| {
+            Error::new(
+                code::DATATYPE_MISMATCH,
+                format!(
+                    "argument of {what} must be type {}, not type {}",
+                    to.display(),
+                    from.display()
+                ),
+            )
+        })
+        .map_err(|e| {
+            if e.code == code::DATATYPE_MISMATCH {
+                ast::with_pos(e, ast::location(n))
+            } else {
+                e
+            }
+        })
+    }
+
     /// Implicit coercion for a function / operator argument.
     pub fn coerce_implicit(&mut self, e: Expr, to: &DataType) -> Result<Expr> {
         let literal = matches!(e, Expr::Const(_, DataType::Unknown));
@@ -3082,7 +3161,16 @@ pub fn unify_types(types: &[DataType], context: &str) -> Result<DataType> {
                 .iter()
                 .all(|t| matches!(t, DataType::Row(_) | DataType::Record)) =>
         {
-            Ok((*first).clone())
+            // The first row's field domains describe the common result
+            // only if all alternatives agree (CASE, ARRAY, UNION).
+            let mut ty = (*first).clone();
+            if let DataType::Row(r) = &mut ty
+                && r.domains.is_some()
+                && known.iter().skip(1).any(|t| !matches!(t, DataType::Row(x) if x.domains == r.domains))
+            {
+                Arc::make_mut(r).domains = None;
+            }
+            Ok(ty)
         }
         _ => common_type(types, context),
     }

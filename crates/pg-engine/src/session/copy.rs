@@ -455,6 +455,8 @@ pub struct CopyInParsed {
     /// And one whose insert copies stored rows (`stored_copy`): a line without escapes is
     /// encoded straight into one (`CopyRow::Stored`).
     stored: bool,
+    /// With a DEFAULT marker, which columns have a column or type default.
+    has_default: Vec<bool>,
     /// Each row's line number and text.
     lines: Vec<(usize, CopyRaw)>,
     /// Rows ON_ERROR ignore skipped.
@@ -463,10 +465,9 @@ pub struct CopyInParsed {
     records: usize,
     /// Physical lines read (a CSV record may span several).
     phys_lines: usize,
-    /// CSV: the end of line the first record ended with ('\r' for CR and CRLF), once it
-    /// did, and the quoted ends of lines since (CopyReadLineText counts those in its line
-    /// number, of that type only, after the first record).
-    csv_eol: Option<char>,
+    /// The first unescaped line ending sets the format across all input chunks.
+    eol: Option<Eol>,
+    /// Embedded line endings in CSV fields, counted by CopyReadLineText.
     csv_quoted_lines: usize,
     /// Bytes taken.
     bytes: usize,
@@ -482,11 +483,52 @@ pub struct CopyInParsed {
     not_null_missing: bool,
 }
 
-/// Where the complete records at the start of COPY data end (0: none yet). A text record
-/// ends at a newline, a CSV one at a newline outside quotes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eol {
+    Lf,
+    Cr,
+    CrLf,
+}
+
+impl Eol {
+    // Once CR has been established, a following LF belongs to the next record.
+    fn read(previous: Option<Self>, ch: char, next_lf: bool) -> Self {
+        match ch {
+            '\n' => Self::Lf,
+            _ if next_lf && previous != Some(Self::Cr) => Self::CrLf,
+            _ => Self::Cr,
+        }
+    }
+
+    fn mismatch(self, csv: bool) -> Error {
+        let (what, escape) = match self {
+            Self::Lf => ("newline", r#""\n""#),
+            _ => ("carriage return", r#""\r""#),
+        };
+        let (kind, how) = if csv { ("unquoted", "quoted CSV field") } else { ("literal", escape) };
+        Error::new(code::BAD_COPY_FILE_FORMAT, format!("{kind} {what} found in data"))
+            .hint(format!("Use {how} to represent {what}."))
+    }
+}
+
+/// Keep a trailing CR for the next chunk in case it's the start of CRLF.
 fn record_boundary(data: &[u8], f: &CopyFormat) -> usize {
     if !f.csv {
-        return data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        // Clients such as pgbench send a complete row in each message.
+        if let [.., prev, b'\n'] = data && *prev != b'\\' {
+            return data.len();
+        }
+        for i in memchr::memrchr2_iter(b'\n', b'\r', data) {
+            // Don't split a marker's CR from a second CR. In CRLF mode the
+            // latter distinguishes a style mismatch from a truncated marker.
+            if matches!(&data[i..], b"\r" | b"\r\r") {
+                continue;
+            }
+            if data[..i].iter().rev().take_while(|&&b| b == b'\\').count().is_multiple_of(2) {
+                return i + 1;
+            }
+        }
+        return 0;
     }
     let (Ok(q), Ok(esc)) = (u8::try_from(f.quote), u8::try_from(f.escape)) else {
         return 0;
@@ -505,7 +547,7 @@ fn record_boundary(data: &[u8], f: &CopyFormat) -> usize {
             }
         } else if b == q {
             in_quotes = true;
-        } else if b == b'\n' {
+        } else if b == b'\n' || (b == b'\r' && i + 1 < data.len()) {
             end = i + 1;
         }
         i += 1;
@@ -1119,7 +1161,10 @@ impl Session {
                 failed: None,
                 batch_bytes: 0,
             };
-            let rules = table_rules(&t, ctx)?;
+            let mut rules = table_rules(&t, ctx)?;
+            if f.default.is_some() {
+                rd.st.has_default = rules.defaults.iter().map(Option::is_some).collect();
+            }
             rd.st.not_null = Some(rd.not_null_columns(&rules, ctx));
             // A plain COPY (no WHERE, DEFAULT markers or domain input checks) parses its
             // records straight into the values that go in.
@@ -1171,8 +1216,26 @@ impl Session {
                 binary: f.binary,
                 feed: Default::default(),
             });
+            let mut route = crate::sql::binder::partition_routing(&t, ctx)?;
+            // NextCopyFrom coerces supplied fields (prepare) and real defaults to
+            // their domains. An omitted column without a default stays NULL without
+            // a coercion. Only generated columns still need a domain check at insert.
+            for (default, check) in rules.defaults.iter_mut().zip(&rules.domain_checks) {
+                if let Some(d) = check
+                    && let Some(expr) = default.take()
+                {
+                    *default = Some(Expr::CoerceToDomain(Box::new(expr), d.clone()));
+                }
+            }
+            let mut insert_rules = rules.clone();
+            retain_generated_domain_checks(&mut insert_rules);
+            if let Some(route) = &mut route {
+                for leaf in &mut Arc::make_mut(route).leaves {
+                    retain_generated_domain_checks(&mut leaf.rules);
+                }
+            }
             let plan = Arc::new(Plan::Insert(Box::new(InsertPlan {
-                rules: rules.clone(),
+                rules: insert_rules,
                 source: Arc::new(Plan::Values {
                     rows: Vec::new(),
                     ncols,
@@ -1186,7 +1249,7 @@ impl Session {
                 overriding_system: true,
                 overriding_user: false,
                 sys: false,
-                route: crate::sql::binder::partition_routing(&t, ctx)?,
+                route,
                 copy: Some(copy.clone()),
                 alias: None,
             })));
@@ -1231,6 +1294,14 @@ impl Session {
             Ok(ctx.processed.get())
         })?;
         Ok(QueryResult::command(format!("COPY {processed}")))
+    }
+}
+
+fn retain_generated_domain_checks(rules: &mut crate::sql::plan::TableRules) {
+    for (check, generated) in rules.domain_checks.iter_mut().zip(&rules.generated) {
+        if generated.is_none() {
+            *check = None;
+        }
     }
 }
 
@@ -1503,15 +1574,19 @@ impl CopyReader<'_> {
                     };
                     if let Err(err) = d.check(v, ctx) {
                         let colname = &t.columns[col].name;
+                        let mut context = format!("COPY {}, line {}, column {colname}", t.name, line.0);
+                        if f.binary {
+                            return Ok((kept, kept_lines, Some(err.context(context))));
+                        }
                         let shown = if v.is_null() {
                             "null input".to_string()
                         } else {
-                            format!("\"{}\"", format_value(v, ty, fmt))
+                            let input = copy_field_text(line.1.as_str(), k, f, fmt.server_encoding)
+                                .unwrap_or_else(|| format_value(v, ty, fmt));
+                            format!("\"{input}\"")
                         };
-                        let context = format!(
-                            "COPY {}, line {}, column {colname}: {shown}",
-                            t.name, line.0
-                        );
+                        context.push_str(": ");
+                        context.push_str(&shown);
                         if !f.on_error_ignore {
                             return Ok((kept, kept_lines, Some(err.context(context))));
                         }
@@ -1541,10 +1616,24 @@ impl CopyReader<'_> {
                 }
             }
             for (e, &col) in row.iter_mut().zip(target) {
-                if let Expr::Default(ty) = e {
-                    *e = rules.defaults[col]
-                        .clone()
-                        .unwrap_or_else(|| Expr::null(ty.clone()));
+                let Expr::Default(ty) = e else { continue };
+                let Some(default) = &rules.defaults[col] else {
+                    return Err(crate::error::internal("unresolved COPY default"));
+                };
+                if rules.domain_checks[col].is_some() && let Some(marker) = &f.default {
+                    // A marker's default is evaluated under the field's context.
+                    match crate::sql::expr::eval(default, &[], ctx) {
+                        Ok(v) => *e = Expr::Const(v, ty.clone()),
+                        Err(e) => {
+                            let context = format!(
+                                "COPY {}, line {}, column {}: \"{marker}\"",
+                                t.name, line.0, t.columns[col].name
+                            );
+                            return Ok((kept, kept_lines, Some(e.context(context))));
+                        }
+                    }
+                } else {
+                    *e = default.clone();
                 }
             }
             if let Some(filter) = &c.filter {
@@ -1568,6 +1657,12 @@ impl CopyReader<'_> {
                                 Some(inner) => format!("{inner}\n{context}").into_boxed_str(),
                                 None => context.clone().into_boxed_str(),
                             });
+                        } else {
+                            e = e.in_frames(&[crate::error::Frame::Copy {
+                                table: t.name.as_str().into(),
+                                line: line.0,
+                                raw: (!f.binary).then(|| line.1.clone()),
+                            }]);
                         }
                         return Ok((kept, kept_lines, Some(e)));
                     }
@@ -1670,7 +1765,8 @@ pub(crate) fn parse_copy_data(
     } else {
         data
     };
-    st.phys_lines += memchr::memchr_iter(b'\n', data).count();
+    let newlines = memchr::memchr_iter(b'\n', data).count();
+    st.phys_lines += newlines;
     let text = std::str::from_utf8(data).map_err(|_| {
         Error::new(
             code::CHARACTER_NOT_IN_REPERTOIRE,
@@ -1678,24 +1774,36 @@ pub(crate) fn parse_copy_data(
         )
     })?;
     let t = c.table.clone();
-    let (records, open_quote, eol) = if f.csv {
-        split_csv(text, f)
+    // Without CR, text escapes or CSV quotes, every LF ends a record and
+    // every delimiter ends a field. Borrow the lines directly from the chunk.
+    let special = if f.csv { f.quote as u8 } else { b'\\' };
+    let simple = matches!(st.eol, None | Some(Eol::Lf)) && memchr::memchr2(b'\r', special, data).is_none();
+    let (records, open_quote) = if simple {
+        if newlines != 0 {
+            st.eol = Some(Eol::Lf);
+        }
+        (Vec::new(), None)
+    } else if f.csv {
+        split_csv(text, f, &mut st.eol)
     } else {
-        let (records, ended) = split_text(text, f, &t.name, st.records)?;
-        st.ended = ended;
-        (records, None, None)
+        (split_text(text, st), None)
+    };
+    let count = if simple {
+        newlines + usize::from(!text.is_empty() && !text.ends_with('\n'))
+    } else {
+        records.len()
     };
     let first = st.records;
-    st.records += records.len();
-    st.rows.reserve(records.len());
-    st.lines.reserve(records.len());
+    st.records += count;
+    st.rows.reserve(count);
+    st.lines.reserve(count);
     let CopyInParsed {
         rows,
         lines,
         skipped,
         plain,
         stored,
-        csv_eol,
+        eol,
         csv_quoted_lines,
         ..
     } = st;
@@ -1716,16 +1824,31 @@ pub(crate) fn parse_copy_data(
     } else {
         Vec::new()
     };
-    'records: for (lineno, (raw, rec)) in records.into_iter().enumerate() {
-        let lineno = first + lineno;
-        match *csv_eol {
-            Some(e) => *csv_quoted_lines += raw.matches(e).count(),
-            // (This, the first record, ended with it.)
-            None => *csv_eol = eol,
-        }
+    let mut records = records.into_iter();
+    let mut ends = memchr::memchr_iter(b'\n', data);
+    let mut start = 0;
+    'records: for lineno in first..st.records {
+        let (raw, rec) = if simple {
+            let end = ends.next().unwrap_or(text.len());
+            let line = &text[start..end];
+            start = end + 1;
+            (Cow::Borrowed(line), Rec::Plain(line))
+        } else {
+            let (raw, rec) = records.next().expect("one entry per parsed record");
+            if f.csv {
+                // Before the first record ends the style is unknown, and PG counts CR.
+                let embedded = if lineno > 0 && *eol == Some(Eol::Lf) { '\n' } else { '\r' };
+                *csv_quoted_lines += raw.matches(embedded).count();
+            }
+            (raw, rec)
+        };
         let line = lineno + 1 + *csv_quoted_lines;
         let rec = match rec {
             Rec::Fields(v) => v,
+            Rec::Invalid(e) => return Err(e.context(format!("COPY {}, line {line}", t.name))),
+            Rec::Escaped(_) if lineno == 0 && f.header && !f.header_match => continue,
+            Rec::Escaped(text) => split_text_escaped(text, f, server)
+                .map_err(|e| e.context(ctx_line(line, &raw)))?,
             Rec::Plain(text) => {
                 if direct && !(lineno == 0 && f.header) {
                     let row = if stored {
@@ -1781,7 +1904,10 @@ pub(crate) fn parse_copy_data(
         // before any of its fields converts, a soft error ON_ERROR ignore skips or not.)
         for (field, &col) in rec.iter().zip(&c.target) {
             let c = &t.columns[col];
-            if field.is_default(f) && c.default.is_none() && c.identity.is_none() && c.domain.is_none() {
+            if field.is_default(f) && !st.has_default.get(col).copied().unwrap_or_else(|| {
+                // file_fdw reads fields without planning an insert.
+                c.default.is_some() || c.identity.is_some() || c.domain.is_some()
+            }) {
                 return Err(Error::new(code::BAD_COPY_FILE_FORMAT, "unexpected default marker in COPY data")
                     .detail(format!("Column \"{}\" has no default value.", c.name))
                     .context(ctx_line(line, &raw)));
@@ -1860,15 +1986,11 @@ pub(crate) fn parse_copy_data(
         rows.push(if plain { CopyRow::Values(vals) } else { CopyRow::Exprs(row) });
         lines.push((line, raw_of(&raw)));
     }
-    // (Its line: the record's number, the lines CopyReadLine read, however many physical
-    // lines its quoted newlines span; its text with them.)
     if let Some(raw) = open_quote {
+        let embedded = if st.eol == Some(Eol::Lf) { '\n' } else { '\r' };
+        let line = st.records + 1 + st.csv_quoted_lines + raw.matches(embedded).count();
         return Err(Error::new(code::BAD_COPY_FILE_FORMAT, "unterminated CSV quoted field")
-            .context(format!(
-                "COPY {}, line {}: \"{raw}\"",
-                t.name,
-                st.records + 1 + st.csv_quoted_lines + st.csv_eol.map_or(0, |e| raw.matches(e).count())
-            )));
+            .context(ctx_line(line, &raw)));
     }
     Ok(take)
 }
@@ -1998,17 +2120,33 @@ impl InField<'_> {
     }
 }
 
-/// Records: each one's text (a text-format line borrowed, a CSV record made), its fields.
+/// Each record has its raw text and its fields. Quoted CSV records own their text.
 type Records<'a> = Vec<(Cow<'a, str>, Rec<'a>)>;
 
-/// A record's fields: split, or (a text-format line without escapes) the line itself, its
-/// fields each its own text (`plain_fields`).
+/// A record can borrow an undecoded line or hold fields parsed from CSV.
 enum Rec<'a> {
     Fields(Vec<InField<'a>>),
     Plain(&'a str),
+    Escaped(&'a str),
+    // A malformed line fails only after earlier records have been processed.
+    Invalid(Box<Error>),
 }
 
-/// A text-format line without escapes, as fields borrowing it.
+/// Only on a domain input error, recover the field before type conversion
+/// (e.g. numeric rounding). Successful rows retain just their shared record.
+fn copy_field_text(raw: &str, k: usize, f: &CopyFormat, server: i32) -> Option<String> {
+    let fields = if f.csv {
+        let (_, Rec::Fields(fields)) = split_csv(raw, f, &mut None).0.pop()? else {
+            return None;
+        };
+        fields
+    } else {
+        split_text_escaped(raw, f, server).ok()?
+    };
+    Some(fields.into_iter().nth(k)?.value.into_owned())
+}
+
+/// An unescaped text or unquoted CSV line, as fields borrowing it.
 fn plain_fields<'a>(line: &'a str, f: &CopyFormat) -> Vec<InField<'a>> {
     line.split(f.delimiter)
         .map(|s| InField {
@@ -2391,129 +2529,143 @@ fn csv_field(s: &str, f: &CopyFormat, force: bool, single: bool) -> String {
     out
 }
 
-/// Split text-format COPY data into records: the raw line and its fields; and whether the
-/// end-of-copy marker came. `first`: the lines before it.
-fn split_text<'a>(data: &'a str, f: &CopyFormat, table: &str, first: usize) -> Result<(Records<'a>, bool)> {
-    let mut out = Vec::new();
-    // (An empty line is a record of one empty field; no data at all is none.)
-    if data.is_empty() {
-        return Ok((out, false));
-    }
-    // (One pass finds the lines' ends and their backslashes; a line after the last newline
-    // only when the data doesn't end with one.)
+/// Find the unescaped record endings. Only lines with backslashes need field decoding.
+fn split_text<'a>(data: &'a str, st: &mut CopyInParsed) -> Records<'a> {
     let bytes = data.as_bytes();
-    let mut hits = memchr::memchr2_iter(b'\n', b'\\', bytes);
-    let (mut start, mut escaped, mut lineno) = (0, false, first);
-    loop {
-        let end = loop {
-            match hits.next() {
-                Some(i) if bytes[i] == b'\\' => escaped = true,
-                Some(i) => break i,
-                None if start < bytes.len() => break bytes.len(),
-                None => return Ok((out, false)),
+    let mut out = Vec::new();
+    let mut hits = memchr::memchr3_iter(b'\n', b'\r', b'\\', bytes).peekable();
+    let mut start = 0;
+    let mut escaped = false;
+    while let Some(i) = hits.next() {
+        if bytes[i] == b'\\' {
+            escaped = true;
+            if bytes.get(i + 1) == Some(&b'.') {
+                let Some(error) = marker_error(st.eol, &bytes[i + 2..], i == start) else {
+                    st.ended = true;
+                    return out;
+                };
+                out.push((Cow::Borrowed(""), Rec::Invalid(Box::new(Error::new(code::BAD_COPY_FILE_FORMAT, error)))));
+                return out;
             }
-        };
-        let line = &data[start..end];
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        start = end + 1;
-        if line == "\\." {
-            return Ok((out, true));
+            if hits.peek() == Some(&(i + 1)) {
+                hits.next();
+            }
+            continue;
         }
-        // A line without escapes: each field is its own text, borrowed.
-        let fields = if !std::mem::take(&mut escaped) {
-            Rec::Plain(line)
-        } else {
-            Rec::Fields(split_text_escaped(line, f, table, lineno)?)
-        };
-        out.push((Cow::Borrowed(line), fields));
-        lineno += 1;
+        let eol = Eol::read(st.eol, bytes[i] as char, bytes.get(i + 1) == Some(&b'\n'));
+        if *st.eol.get_or_insert(eol) != eol {
+            out.push((Cow::Borrowed(""), Rec::Invalid(Box::new(eol.mismatch(false)))));
+            return out;
+        }
+        let line = &data[start..i];
+        let rec = if escaped { Rec::Escaped(line) } else { Rec::Plain(line) };
+        out.push((Cow::Borrowed(line), rec));
+        escaped = false;
+        start = i + 1;
+        if eol == Eol::CrLf {
+            hits.next();
+            start += 1;
+        }
     }
+    if start < data.len() {
+        let line = &data[start..];
+        out.push((Cow::Borrowed(line), if escaped { Rec::Escaped(line) } else { Rec::Plain(line) }));
+    }
+    out
 }
 
-/// A text-format line's fields, its escapes decoded.
-fn split_text_escaped(line: &str, f: &CopyFormat, table: &str, lineno: usize) -> Result<Vec<InField<'static>>> {
-    {
-        let mut fields = Vec::new();
-        let mut raw = String::new();
-        let mut cur = String::new();
-        let mut chars = line.chars().peekable();
-        let push = |cur: &mut String, raw: &mut String, fields: &mut Vec<InField>| {
-            fields.push(InField {
-                value: Cow::Owned(std::mem::take(cur)),
-                raw: Some(Cow::Owned(std::mem::take(raw))),
-            });
-        };
-        while let Some(ch) = chars.next() {
+/// COPY checks the marker's line ending before checking for data on its left.
+fn marker_error(eol: Option<Eol>, tail: &[u8], at_start: bool) -> Option<&'static str> {
+    const ALONE: &str = "end-of-copy marker is not alone on its line";
+    const STYLE: &str = "end-of-copy marker does not match previous newline style";
+    match (eol, tail) {
+        (Some(Eol::CrLf), [b'\r', b'\n', ..]) => {}
+        (Some(Eol::CrLf), [b'\n', ..] | [b'\r', b'\r', ..]) => return Some(STYLE),
+        (Some(Eol::CrLf), _) => return Some(ALONE),
+        (Some(Eol::Lf), [b'\r', ..]) | (Some(Eol::Cr), [b'\n', ..]) => return Some(STYLE),
+        (_, [b'\r' | b'\n', ..]) => {}
+        _ => return Some(ALONE),
+    }
+    (!at_start).then_some(ALONE)
+}
+
+/// COPY escapes represent bytes in the database encoding. Consume all digits before
+/// testing for a delimiter (which may itself be a hex digit). Verify the complete
+/// field only after ruling out NULL and DEFAULT by their raw spelling.
+fn split_text_escaped<'a>(line: &'a str, f: &CopyFormat, server: i32) -> Result<Vec<InField<'a>>> {
+    use crate::types::mbconv;
+    let mut fields = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    let mut out = Vec::new();
+    loop {
+        let start = chars.peek().map_or(line.len(), |&(i, _)| i);
+        let mut segment = start;
+        out.clear();
+        let end = loop {
+            let Some((i, ch)) = chars.next() else { break line.len() };
             if ch == f.delimiter {
-                push(&mut cur, &mut raw, &mut fields);
+                break i;
+            }
+            if ch != '\\' {
                 continue;
             }
-            if ch == '\\' {
-                raw.push('\\');
-                let Some(n) = chars.next() else { break };
-                raw.push(n);
-                match n {
-                    // The end-of-copy marker anywhere but alone on its line.
-                    '.' => {
-                        return Err(Error::new(
-                            code::BAD_COPY_FILE_FORMAT,
-                            "end-of-copy marker is not alone on its line",
-                        )
-                        .context(format!("COPY {table}, line {}", lineno + 1)));
+            out.extend_from_slice(&mbconv::server::encode(server, &line[segment..i])?);
+            segment = i + 1;
+            let Some((_, next)) = chars.next() else { break line.len() };
+            let b = match next {
+                'n' => b'\n',
+                'r' => b'\r',
+                't' => b'\t',
+                'b' => 8,
+                'f' => 12,
+                'v' => 11,
+                'x' if chars.peek().is_some_and(|(_, c)| c.is_ascii_hexdigit()) => {
+                    let mut v = 0;
+                    for _ in 0..2 {
+                        let Some(d) = chars.peek().and_then(|(_, c)| c.to_digit(16)) else { break };
+                        chars.next();
+                        v = v * 16 + d as u8;
                     }
-                    'n' => cur.push('\n'),
-                    'r' => cur.push('\r'),
-                    't' => cur.push('\t'),
-                    'b' => cur.push('\u{8}'),
-                    'f' => cur.push('\u{c}'),
-                    'v' => cur.push('\u{b}'),
-                    'x' if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) => {
-                        let mut v = 0u32;
-                        let mut k = 0;
-                        while k < 2 && chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                            let c = chars.next().unwrap();
-                            raw.push(c);
-                            v = v * 16 + c.to_digit(16).unwrap();
-                            k += 1;
-                        }
-                        cur.push(char::from_u32(v).unwrap_or('?'));
-                    }
-                    '0'..='7' => {
-                        let mut v = n.to_digit(8).unwrap();
-                        let mut k = 1;
-                        while k < 3 && chars.peek().is_some_and(|c| ('0'..='7').contains(c)) {
-                            let c = chars.next().unwrap();
-                            raw.push(c);
-                            v = v * 8 + c.to_digit(8).unwrap();
-                            k += 1;
-                        }
-                        cur.push(char::from_u32(v).unwrap_or('?'));
-                    }
-                    c => cur.push(c),
+                    v
                 }
-                continue;
-            }
-            raw.push(ch);
-            cur.push(ch);
+                '0'..='7' => {
+                    let mut v = next as u8 - b'0';
+                    for _ in 0..2 {
+                        let Some((_, d)) = chars.next_if(|(_, c)| matches!(c, '0'..='7')) else { break };
+                        v = (v << 3) | (d as u8 - b'0');
+                    }
+                    v
+                }
+                // The character after the slash starts the next literal segment.
+                _ => continue,
+            };
+            out.push(b);
+            segment = chars.peek().map_or(line.len(), |&(i, _)| i);
+        };
+        let raw = &line[start..end];
+        let mut field = InField { value: Cow::Borrowed(raw), raw: Some(Cow::Borrowed(raw)) };
+        if segment != start && !field.is_null(f) && !field.is_default(f) {
+            out.extend_from_slice(&mbconv::server::encode(server, &line[segment..end])?);
+            mbconv::verify(server, &out)?;
+            field.value = Cow::Owned(mbconv::server::decode(server, &out)?);
         }
-        push(&mut cur, &mut raw, &mut fields);
-        Ok(fields)
+        fields.push(field);
+        if end == line.len() {
+            return Ok(fields);
+        }
     }
 }
 
 /// Split CSV data (quoted fields may span lines); a quoted field left open at the end: the
 /// records before it and that record's text, whose error comes after they went in
 /// (CopyReadLineText finds it reading that record).
-/// The records of CSV `data`, the text of a last one a quote leaves open, and the end of line
-/// its first record ended with ('\r' for CR and CRLF).
-fn split_csv(data: &str, f: &CopyFormat) -> (Records<'static>, Option<String>, Option<char>) {
+fn split_csv(data: &str, f: &CopyFormat, eol: &mut Option<Eol>) -> (Records<'static>, Option<String>) {
     let mut out = Vec::new();
     let mut fields: Vec<InField> = Vec::new();
     let mut cur = String::new();
     let mut line = String::new();
     let mut quoted = false;
     let mut in_quotes = false;
-    let mut eol = None;
     let mut chars = data.chars().peekable();
     let finish_field = |cur: &mut String, quoted: &mut bool, fields: &mut Vec<InField>| {
         let value = std::mem::take(cur);
@@ -2553,11 +2705,15 @@ fn split_csv(data: &str, f: &CopyFormat) -> (Records<'static>, Option<String>, O
                 line.push(c);
                 finish_field(&mut cur, &mut quoted, &mut fields);
             }
-            '\r' if chars.peek() == Some(&'\n') => {
-                eol.get_or_insert('\r');
-            }
             '\n' | '\r' => {
-                eol.get_or_insert(ch);
+                let ending = Eol::read(*eol, ch, chars.peek() == Some(&'\n'));
+                if *eol.get_or_insert(ending) != ending {
+                    out.push((Cow::Owned(line), Rec::Invalid(Box::new(ending.mismatch(true)))));
+                    return (out, None);
+                }
+                if ending == Eol::CrLf {
+                    chars.next();
+                }
                 finish_field(&mut cur, &mut quoted, &mut fields);
                 out.push((Cow::Owned(std::mem::take(&mut line)), Rec::Fields(std::mem::take(&mut fields))));
             }
@@ -2568,13 +2724,13 @@ fn split_csv(data: &str, f: &CopyFormat) -> (Records<'static>, Option<String>, O
         }
     }
     if in_quotes {
-        return (out, Some(line), eol);
+        return (out, Some(line));
     }
     if !cur.is_empty() || !fields.is_empty() || quoted {
         finish_field(&mut cur, &mut quoted, &mut fields);
         out.push((Cow::Owned(line), Rec::Fields(fields)));
     }
-    (out, None, eol)
+    (out, None)
 }
 
 /// COPY TO in binary format: the signature, flags and extension area, then each row as a

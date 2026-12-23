@@ -3370,8 +3370,13 @@ impl Search<'_, '_, '_> {
                 // (A semi join's clause isn't one of its classes' sources: derived afresh.)
                 let semi = self.kind == JoinKind::Semi
                     || self.clauses[*ci].sj.is_some_and(|i| self.sjs[i].kind == JoinKind::Semi);
-                let mine_first =
-                    if symmetric && (self.clauses[*ci].derived || semi) { index_key } else { mine_first };
+                // create_tidscan_paths also generates equalities for
+                // its own column, with ctid on the left.
+                let mine_first = if symmetric && (self.clauses[*ci].derived || semi) {
+                    index_key || is_ctid(r, col)
+                } else {
+                    mine_first
+                };
                 let q = if mine_first {
                     Expr::Call(def.clone(), vec![colx, param], ty.clone())
                 } else {

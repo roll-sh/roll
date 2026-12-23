@@ -363,7 +363,7 @@ impl VarRef {
         col_stats(cat, rel, col)
     }
 
-    fn ty(&self) -> &DataType {
+    pub(super) fn ty(&self) -> &DataType {
         match &self.expr {
             Some((_, _, t)) => t,
             None => &self.table.columns[self.col].ty,

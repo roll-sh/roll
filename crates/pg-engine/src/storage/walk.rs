@@ -56,18 +56,20 @@ struct Gap {
 
 /// The user key of the first entry of memtable `m` at or after `start` (None: none).
 fn mem_next(m: &Memtable, start: &[u8]) -> Option<Vec<u8>> {
-    m.map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)).next().map(|e| user_key(e.key()).to_vec())
+    let key = super::order::probe(start);
+    let lower = Bound::Included(super::Version::of(&key));
+    m.map.range::<super::Version, _>((lower, Bound::Unbounded)).next().map(|e| user_key(e.key()).to_vec())
 }
 
 /// The user key of the first entry of file `f` at or after `start` (None: none).
 fn file_next(f: &super::sst::SstReader, start: &[u8]) -> Result<Option<Vec<u8>>> {
-    if f.meta.last_key.as_slice() < start {
+    if user_key(&f.meta.last_key) < start {
         return Ok(None);
     }
     let mut pos = BlockPos::default();
-    for i in f.find_block(start)..f.block_count() {
+    for i in f.user_block(start)..f.block_count() {
         let b = f.block(i)?;
-        b.seek(start, &mut pos);
+        b.seek_user(start, &mut pos);
         if pos.index() < b.len() {
             return Ok(Some(user_key(pos.key()).to_vec()));
         }
@@ -96,8 +98,7 @@ impl super::Store {
 impl EntryWalk {
     /// Whether no source above the last level holds a version of a key in [start, end): each
     /// source's first key at or after `start` is at or past `end` (kept as the source's `Gap`
-    /// for the ranges after this one; user keys are prefix-free, so every key of the range
-    /// sorts between the two). A key there, a version the snapshot doesn't see too: false.
+    /// for the ranges after this one). A key there, a version the snapshot doesn't see too: false.
     fn above_clear(&mut self, start: &[u8], end: &[u8]) -> Result<bool> {
         let view = &*self.view;
         for (i, gap) in self.above.iter_mut().enumerate() {
@@ -144,7 +145,7 @@ impl EntryWalk {
         // The first entry at or after `start`: in the block held when `start` falls in it past
         // its first entry (at the first, the block before could hold the range's start).
         let held = match &self.block {
-            Some(b) if b.last_key().is_some_and(|l| l >= start) => {
+            Some(b) if b.last_key().is_some_and(|l| user_key(l) >= start) => {
                 b.seek_on(start, &mut self.pos);
                 self.pos.index() > 0
             }
@@ -152,12 +153,12 @@ impl EntryWalk {
         };
         if !held {
             self.block = None;
-            self.file = l1.partition_point(|s| s.meta.last_key.as_slice() < start);
+            self.file = l1.partition_point(|s| user_key(&s.meta.last_key) < start);
             if let Some(sst) = l1.get(self.file) {
-                self.idx = sst.find_block(start);
+                self.idx = sst.user_block(start);
                 if self.idx < sst.block_count() {
                     let b = sst.block(self.idx)?;
-                    b.seek(start, &mut self.pos);
+                    b.seek_user(start, &mut self.pos);
                     self.block = Some(b);
                 }
             }

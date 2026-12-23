@@ -1661,7 +1661,7 @@ impl Deparser<'_, '_> {
     /// A view's sublink (`get_sublink_expr`).
     pub(super) fn sublink(&mut self, sq: &Subquery) -> Option<()> {
         let level = self.view?;
-        self.buf.push_str(if sq.kind == SubqueryKind::Array {
+        self.buf.push_str(if matches!(sq.kind, SubqueryKind::Array { .. }) {
             "ARRAY("
         } else {
             "("
@@ -1701,7 +1701,7 @@ impl Deparser<'_, '_> {
                 self.buf.push_str(&format!(" {} ALL ", op?));
                 true
             }
-            SubqueryKind::Scalar | SubqueryKind::Array => false,
+            SubqueryKind::Scalar | SubqueryKind::Array { .. } => false,
         };
         if paren {
             self.buf.push('(');
