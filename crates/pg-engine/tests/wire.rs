@@ -519,6 +519,60 @@ fn portals_end_with_their_transaction() {
     s.engine.shutdown();
 }
 
+/// SQL FETCH and MOVE on a bound portal (PortalRunFetch): a statement that returns no rows
+/// isn't run, and a portal that failed can't be read as an empty one.
+#[test]
+fn fetch_from_a_bound_portal() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    c.query("CREATE TABLE t (i int)");
+    c.query("CREATE PROCEDURE out_commit(INOUT x int) LANGUAGE plpgsql AS $$BEGIN COMMIT; END$$");
+    // Not run: the block is aborted, and the INSERT before it is gone.
+    for end in ["COMMIT", "ROLLBACK", "COMMIT AND CHAIN", "PREPARE TRANSACTION 'x'", "ROLLBACK TO a", "INSERT INTO t VALUES (2)"] {
+        for verb in ["FETCH", "MOVE"] {
+            c.query("BEGIN");
+            c.query("INSERT INTO t VALUES (1)");
+            c.query("SAVEPOINT a");
+            c.parse("", end);
+            c.bind("p", "");
+            c.sync();
+            assert_eq!(c.query(&format!("{verb} ALL FROM p")), ["E XX000"], "{verb} {end}");
+            assert_eq!(c.query("COMMIT"), ["C ROLLBACK"], "{verb} {end}");
+        }
+    }
+    assert_eq!(c.query("SELECT count(*) FROM t")[1..], ["D 0", "C SELECT 1"]);
+    // A run that failed, suspended before or not: 55000 once the savepoint is rolled back.
+    for first in [true, false] {
+        c.query("BEGIN");
+        c.parse("", "SELECT 10 / (3 - i) FROM generate_series(1,5) i");
+        c.bind("p", "");
+        if first {
+            c.execute("p", 1);
+        }
+        c.sync();
+        c.query("SAVEPOINT a");
+        assert_eq!(c.query("FETCH 4 FROM p").last().unwrap(), "E 22012");
+        c.query("ROLLBACK TO a");
+        assert_eq!(c.query("FETCH ALL FROM p"), ["E 55000"], "{first}");
+        assert_eq!(c.query("COMMIT"), ["C ROLLBACK"], "{first}");
+    }
+    // One read to its end has no more rows, however often it is asked.
+    c.query("BEGIN");
+    c.parse("", "SELECT i FROM generate_series(1,3) i");
+    c.bind("p", "");
+    c.execute("p", 0);
+    c.sync();
+    assert_eq!(c.query("FETCH ALL FROM p")[1..], ["C FETCH 0"]);
+    assert_eq!(c.query("MOVE ALL FROM p"), ["C MOVE 0"]);
+    // A CALL with rows whose procedure commits: refused inside a FETCH.
+    c.parse("", "CALL out_commit(1)");
+    c.bind("call", "");
+    c.sync();
+    assert_eq!(c.query("FETCH ALL FROM call"), ["E 2D000"]);
+    c.query("ROLLBACK");
+    s.engine.shutdown();
+}
+
 /// pg_export_snapshot() / SET TRANSACTION SNAPSHOT, as `pg_dump -j` uses them: workers
 /// importing the leader's snapshot see its data as of the export, not later commits, until
 /// the exporting transaction ends.

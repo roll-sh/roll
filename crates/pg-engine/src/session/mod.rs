@@ -3777,10 +3777,23 @@ impl Session {
                 QueryResult::rows(cols, rows, tag)
             }));
         }
+        // (PortalRunFetch's MarkPortalActive: a portal done or failed.)
+        if matches!(self.portals[&s.portalname].run, PortalRun::Done) {
+            return Err(Error::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("portal \"{}\" cannot be run", s.portalname),
+            ));
+        }
+        // (PortalRunFetch's default strategy: a statement that returns no rows isn't run.)
+        if self.portals[&s.portalname].cols.is_none() {
+            return Err(Error::new(code::INTERNAL_ERROR, "unsupported portal strategy"));
+        }
         if matches!(self.portals[&s.portalname].run, PortalRun::Ready) {
             // Run it, keeping every row in the portal for this FETCH and what follows.
             let (o, _) = self.execute_portal(&s.portalname, 0)?;
-            let pt = self.portals.get_mut(&s.portalname).unwrap();
+            let Some(pt) = self.portals.get_mut(&s.portalname) else {
+                return Err(crate::error::internal(format!("portal \"{}\" ended while it ran", s.portalname)));
+            };
             if let Outcome::Done(r) = o
                 && matches!(pt.run, PortalRun::Held { .. })
             {

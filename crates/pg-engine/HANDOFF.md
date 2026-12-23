@@ -13964,6 +13964,12 @@ doesn't list bound portals; DECLARE, FETCH or CLOSE of the portal that is runnin
 simple query leaves no portal behind; the "skipping cleanup for portal" warning; CREATE DATABASE and the like in
 a pipeline don't drop the other portals at their Execute. Some sequences (~1 in 1500) crash 18.6 itself.
 
+FETCH and MOVE of a bound portal (cand/a367-47b, the review's finding): a statement without rows isn't run (XX000
+"unsupported portal strategy"; it ran, and a COMMIT among them then panicked with its work committed), and a portal
+that failed is 55000 "cannot be run" (it read as no rows). `wire.rs` `fetch_from_a_bound_portal`, answers from 18.6.
+Also open: PREPARE TRANSACTION outside a block through Execute leaves the portals bound; TRUNCATE, DROP or ALTER of
+a table a suspended portal reads isn't refused (18.6: 55006).
+
 ## Built-in function declarations (cand/a367-45, 2026-12-23)
 
 The five pg_proc fields already matched PostgreSQL 18.6. Registration now
