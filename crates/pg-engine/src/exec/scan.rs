@@ -7568,7 +7568,7 @@ impl ScanNode {
         // are known (else it stays serial). So does any aggregating scan with workers off
         // (`serial`), modelled or not.
         // (A sparse bitmap's few rows by key: threads wouldn't pay.)
-        let picked = self.sparse_keys(ctx);
+        let picked = if computed.any_order { self.sparse_keys(ctx) } else { None };
         let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
         // (Decided over the range's size before the scan begins: one that declines here may
         // never be read.)
@@ -8072,8 +8072,13 @@ impl ScanNode {
         let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
         let aggregate = stages.is_empty();
         let groups = spec.is_some_and(|s| s.bitmap_groups);
+        // (Where `start_parallel` declines (workers off, a heap of a few pages), it is declined
+        // before the bitmap is read: the row path would read it again.)
+        let paged = super::sizing::modelled_blocks(s.table.oid, ctx).is_some_and(|n| n >= INLINE_MIN_PAGES);
         let sums = !aggregate
             && spec.is_some_and(|s| s.total_sums)
+            && paged
+            && parallel_workers(ctx).0 > 0
             && stages.iter().all(|st| matches!(&**st, super::pipe::Stage::Hash(h)
                 if h.kind == crate::sql::plan::JoinKind::Inner && !h.defer && h.cond.is_none()
                     && h.keys.iter().all(|(k, _)| matches!(k, K::Col(_)))));
@@ -8121,7 +8126,7 @@ impl ScanNode {
         }
         // (Rows by key in any order, of a modelled heap whose values are all in its rows.)
         let any_order = (aggregate && !groups) || sums;
-        let sparse = any_order && !super::sizing::tracked(s.table.oid) && super::sizing::modelled_blocks(s.table.oid, ctx).is_some();
+        let sparse = any_order && paged && !super::sizing::tracked(s.table.oid);
         let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, sparse, ctx)? else { return Ok(None) };
         // Keep the pending bitmap and its counts intact until the chunks have
         // started. Both joins and hash groups replay the bitmap in heap
@@ -8325,6 +8330,9 @@ impl ScanNode {
             match piece {
                 Piece::Part(p) => {
                     self.count_read(p.read as i64, ctx);
+                    // (A part is a chunk's rows, joins and all: `check`, which looks once in 256
+                    // calls, would let a scan of a few chunks run to its end uncancelled.)
+                    ctx.check_now()?;
                     return Ok(Some(super::pipe::Item::Part(p)));
                 }
                 Piece::Row(row, lvl, done, read) => {

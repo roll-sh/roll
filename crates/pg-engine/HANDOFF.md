@@ -42070,6 +42070,11 @@ TPC-H q14 at SF 0.05 (same plan as 18.6) fetched and rechecked each row, restore
 and summed a row at a time. `pipeline_bitmap` now takes a global aggregate of exact numeric sums over
 inner hash joins, and `dense_bitmap_scan` bitmaps under 1/32 of the table, their rows read by key
 (`IndexChunk::keyed`), on this thread under 8,192 rows. Modelled heaps only, and max workers over 0.
+- Also plain aggregates without a join (count, min, max, avg, a numeric sum) under 1/32 of the table.
+  Declined before the bitmap is read where the batches would be (workers off, under 32 pages).
+- The review (cand/a365-19b): the batches answer a cancel or statement_timeout after each part (they ran
+  to their end: 5.5 s against 0.4). A Seq Scan under such a join still takes seconds to (18.6: 0.4 s), and
+  a REPEATABLE READ snapshot taken before TRUNCATE or ALTER COLUMN TYPE still sees the old rows (18.6: none).
 - No recheck: entries and rows are versions committed together, read from one store at one timestamp
   (`store_reader`: a transaction that wrote is refused), so an entry's value is its row's. That doesn't
   rest on `heap_unprunable`, which keeps the counters.

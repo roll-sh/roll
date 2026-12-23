@@ -2478,7 +2478,7 @@ fn sparse_bitmap_sums_over_hash_join() {
             s.query("ROLLBACK").unwrap();
             r
         };
-        let mut check = |s: &mut Session, q: &str, batched: Option<bool>, n: i64| {
+        let check = |s: &mut Session, q: &str, batched: Option<bool>, n: i64| {
             let want = row_path(s, q);
             let (got, counts, by_key) = run(s, q);
             assert_eq!(got, want, "{q}");
@@ -2495,6 +2495,20 @@ fn sparse_bitmap_sums_over_hash_join() {
         for e in ["sum(f)", "sum(v), sum(f)", "string_agg(t.id::text, ',')", "sum(v / (sz + 1))", "sum(v::numeric(9,1))"] {
             check(&mut s, &q(e), Some(false), 480);
         }
+        // A condition the index doesn't check is checked on the rows; a join condition beyond the
+        // keys stays on the row path.
+        check(&mut s, &format!("{} AND q < 25", q("sum(v)")), Some(true), 480);
+        assert_ne!(out(&mut s, &format!("{} AND q < 25", q("sum(v)"))), out(&mut s, &q("sum(v)")));
+        check(&mut s, "SELECT sum(v) FROM t JOIN p ON t.pk = p.pk AND t.q > p.sz WHERE d >= 100 AND d < 112", Some(false), 480);
+        // Rows of the transaction's own aren't in the store yet: read by it, not by the batches.
+        let before = out(&mut s, &q("sum(v)"));
+        s.query("BEGIN; INSERT INTO t VALUES (0, 5, 105, 10, 0, 0, 0, '')").unwrap();
+        let n = SPARSE_BITMAPS.load(Relaxed);
+        let own = out(&mut s, &q("sum(v)"));
+        s.query("ROLLBACK").unwrap();
+        assert_ne!(own, before);
+        assert_eq!(SPARSE_BITMAPS.load(Relaxed), n);
+        s.query("VACUUM t").unwrap();
         // An error on a row: only the rows up to it fetched, as PostgreSQL counts them. (A
         // batch's kernel computes the integer product: the sum itself has to be refused.)
         for (e, error) in [("sum(v / (sz - 3))", "ERROR: division by zero"), ("sum((t.id * 60000)::numeric)", "ERROR: integer out of range")] {
@@ -2529,6 +2543,41 @@ fn sparse_bitmap_sums_over_hash_join() {
         s.query("VACUUM (ANALYZE) t").unwrap();
         let (got, _, by_key) = run(&mut s, &sums);
         assert_eq!((got, by_key), (after, true));
+    });
+}
+
+/// The batches of a sparse bitmap's rows look at the deadline (and a cancel) after each part: a
+/// few rows with many matches each would otherwise run to their end.
+#[test]
+fn sparse_bitmap_join_times_out() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::SPARSE_BITMAPS;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i, i % 5, 1.25 FROM generate_series(1, 100000) i; \
+             CREATE INDEX t_d ON t (d); CREATE TABLE f (k int, n numeric(8,2)); INSERT INTO f SELECT i % 5, i FROM generate_series(1, 20) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) f").unwrap();
+        s.query("INSERT INTO f SELECT i % 5, i FROM generate_series(1, 50000) i").unwrap();
+        s.query("SET enable_indexscan = off; SET enable_nestloop = off; SET enable_mergejoin = off; SET work_mem = '256MB'").unwrap();
+        let q = "SELECT sum(v * n) FROM t JOIN f USING (k) WHERE d BETWEEN 1 AND 1500";
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on t") && plan.contains("->  Seq Scan on f"), "{plan}");
+        let start = std::time::Instant::now();
+        out(&mut s, q);
+        let whole = start.elapsed();
+        s.query("SET statement_timeout = '100ms'").unwrap();
+        let n = SPARSE_BITMAPS.load(Relaxed);
+        let start = std::time::Instant::now();
+        let got = out(&mut s, q);
+        // (The error alone would also come from the check at the end of the whole run.)
+        assert!(start.elapsed() < whole / 2, "{:?} of {whole:?}", start.elapsed());
+        assert!(got[0].contains("canceling statement due to statement timeout"), "{got:?}");
+        assert!(SPARSE_BITMAPS.load(Relaxed) > n);
     });
 }
 

@@ -1747,7 +1747,7 @@ impl<'a> ExecCtx<'a> {
     /// `check`'s look at cancellation and the deadline, every 256th call.
     #[cold]
     #[inline(never)]
-    fn check_now(&self) -> Result<()> {
+    pub(super) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
         if let Some(d) = self.deadline
             && Instant::now() > d
