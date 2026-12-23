@@ -47730,6 +47730,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Shorter model writes, INSERT context switches** (a364-45, 2026-12-23).
+B-tree pivots carry their key's first 8 bytes, so a descent fetches a key
+only on ties and truncated pivots. Settling walks slots from the page's end
+and stops at the exact count. No lock, check, WAL or visibility change.
+Skipping the prefix test and counting before filtering each failed a test.
+Plain dist INSERT c8 +2.62% TPS, −7.31% p99, −1.83% instructions, c1 TPS
+−0.35% (split). Indexed UPDATE c8 +1.44% TPS.
+The switch gap to PG 18.6 stays: 3.88 → 3.83 a commit, PG 3.09. Model lock
+waits fell 0.40 → 0.28, partly moving to the commit and sequence locks.
+Yields are 0.68 a commit (PG none): model 0.21, commit lock 0.18, sequence
+0.11, unique key 0.09, group 0.04, transaction end 0.03. No reply or flush
+thread is involved. Next: nextval syncs the WAL under the sequences' mutex
+every 32 values, and a group sync also wakes commits it did not cover.
+
 **Prepared INSERT with unique indexes** (a364-44, 2026-12-23).
 Restart completed simple single-row inserts without rebuilding the node.
 Keep unique checks per row, statement rechecks and the shared AFTER queue.

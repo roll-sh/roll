@@ -36664,6 +36664,78 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Inline B-tree pivot prefixes and tail settling (a364-45, 2026-12-23)
+
+Lane B, plain dist ae3738f452 → f0091e97b7 → f0091e97b7 → ae3738f452.
+Setup, clocks (2.987 to 2.993 GHz), cells and checkpoint accounting as in
+a364-44 below. Per-build means.
+
+| Cell | Build | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs | Peak MiB | Bytes/op | Switches/op |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| INSERT c1 | base | 68915 | 192884 | 67.59 | 12596.0 | 114.0 | 51.70 | 2129 | 1.042 |
+| INSERT c1 | candidate | 68015 | 193306 | 67.76 | 12552.5 | 115.5 | 51.50 | 2129 | 1.043 |
+| INSERT c8 | base | 68591 | 262854 | 90.84 | 35401.5 | 513.0 | 106.70 | 1216 | 3.879 |
+| INSERT c8 | candidate | 67334 | 259617 | 89.95 | 36330.5 | 475.5 | 105.55 | 1214 | 3.830 |
+| UPDATE c8 | base | 80168 | 282546 | 97.44 | 34621.5 | 448.0 | 56.65 | 932 | 3.698 |
+| UPDATE c8 | candidate | 79036 | 280607 | 96.69 | 35119.0 | 430.5 | 56.65 | 931 | 3.672 |
+
+Mean / peak foreign cores were 0.27 / 0.58 for INSERT and 0.36 / 0.58 for
+UPDATE. Both orders improved INSERT c8 and UPDATE c8 on TPS, p99, cycles and
+instructions. INSERT c1 TPS split (+0.58%, −1.25%). Row counts, distinct IDs
+and sums agreed.
+
+## INSERT context switches at eight clients (a364-45, 2026-12-23)
+
+The -44 c8 comparison showed 0.82 more switches per commit than PG.
+The same setup with the perf context-switch event sampled every 131
+switches (24 KiB DWARF stacks) gives the breakdown below. One pass per
+server through CHECKPOINT, PG 18.6 by digest and SELECT version(), then
+plain dist a698135bd4. Lane B at 2.993 GHz, 0.22 foreign cores, peak 0.51.
+Scale sample shares by the server cgroup's total switches per commit.
+Use unprofiled runs for TPS and CPU.
+
+| Switches per commit | PG 18.6 | roll |
+|---|---:|---:|
+| Socket input and output | 0.998 | 0.945 |
+| File writes and syncs | 0.386 | 0.437 |
+| Futex | 1.314 | 1.465 |
+| Scheduler yield | 0 | 0.722 |
+| Preemption | 0.384 | 0.345 |
+| Timer or flush thread | 0.001 | 0.001 |
+| Total | 3.083 | 3.915 |
+| Samples | 2821 | 3584 |
+
+| roll wait site | Futex | Yield |
+|---|---:|---:|
+| Group commit condition variable and mutex | 1.183 | 0.050 |
+| Heap and B-tree model shard | 0.092 | 0.308 |
+| Commit before waiting for sync | 0.056 | 0.150 |
+| Sequence | 0.088 | 0.093 |
+| Unique key | 0.013 | 0.087 |
+| Other | 0.033 | 0.034 |
+
+Only one roll sample was outside a connection thread. PostgreSQL's
+futex stacks ended in musl, so the data cannot apportion the futex gap
+between WAL and other locks. Yields explain most of the net difference.
+The largest yield site is the model shard held during B-tree insertion
+and heap page bookkeeping.
+
+The same sampling on f0091e97b7 (one pass, 0.34 foreign cores, 3640 samples,
+3.975 switches a commit with the profiler attached). Futex and yield summed.
+
+| roll wait site | -44 | -45 | of it yield |
+|---|---:|---:|---:|
+| Group commit condition variable and mutex | 1.233 | 1.210 | 0.040 |
+| Heap and B-tree model shard | 0.400 | 0.280 | 0.213 |
+| Commit lock | 0.205 | 0.232 | 0.181 |
+| Sequence | 0.181 | 0.213 | 0.114 |
+| Unique key | 0.101 | 0.095 | 0.090 |
+| Transaction end | 0.032 | 0.039 | 0.035 |
+| Yields, all sites | 0.722 | | 0.679 |
+
+Sampling error is about ±0.015 on a site of 0.2. Waits left the model shard
+and partly moved to the commit and sequence locks. The total hardly changed.
+
 ## Prepared INSERT with unique indexes (a364-44, 2026-12-23)
 
 Lane B, plain dist 064ac459c2 → a698135bd4 → a698135bd4 → 064ac459c2.
