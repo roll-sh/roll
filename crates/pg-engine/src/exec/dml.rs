@@ -280,7 +280,9 @@ fn check_row_except(
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    check_rls(rls, row, ctx)?;
+    if !rls.is_empty() {
+        check_rls(rls, row, ctx)?;
+    }
     let t = &rules.table;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
@@ -3433,9 +3435,19 @@ pub enum Inserted {
 /// A new row from values for the `target` columns, the others defaulted.
 pub fn new_row(rules: &TableRules, target: &[usize], src: Row, ctx: &ExecCtx) -> Result<Row> {
     let t = &rules.table;
-    // (Every column given, in order: the row as it is.)
-    if src.len() == t.columns.len() && target.len() == src.len() && target.iter().enumerate().all(|(i, c)| i == *c) {
-        return Ok(src);
+    // With only trailing defaults, extend the input in column order
+    // without building a second row and a bitmap of supplied columns.
+    if src.len() <= t.columns.len() && target.len() == src.len() && target.iter().enumerate().all(|(i, c)| i == *c) {
+        let mut row = src;
+        row.reserve_exact(t.columns.len() - row.len());
+        for (i, c) in t.columns.iter().enumerate().skip(row.len()) {
+            row.push(if !c.dropped && c.generated.is_none() && let Some(d) = &rules.defaults[i] {
+                eval(d, &[], ctx)?
+            } else {
+                Value::Null
+            });
+        }
+        return Ok(row);
     }
     let mut row: Row = vec![Value::Null; t.columns.len()];
     let mut provided: smallvec::SmallVec<[bool; 32]> = smallvec::smallvec![false; t.columns.len()];
@@ -5272,9 +5284,14 @@ impl InsertNode {
         };
         let p = Prepared { row, dkey };
         ssi_insert(t, &rules.indexes, &p.dkey, &p.row, ctx)?;
-        let vals = index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?;
+        let entries = if rules.indexes.is_empty() {
+            None
+        } else {
+            Some(index_entries_checked(rules, &p, None, None, prepared.as_deref_mut(), ctx)?)
+        };
         let Prepared { row, dkey } = p;
-        let tid = super::sizing::inserted_with(t, &rules.indexes, &dkey, &row, Some(&vals.vals), ctx)?;
+        let vals = entries.as_ref().map_or(&[][..], |v| v.vals.as_slice());
+        let tid = super::sizing::inserted_with(t, &rules.indexes, &dkey, &row, Some(vals), ctx)?;
         if !t.temporary && (plan.copy.is_some() || rules.checks.is_empty()) {
             plain_counts.set(plain_counts.get() + 1);
         } else {
@@ -5297,7 +5314,9 @@ impl InsertNode {
             kept
         };
         crate::repl::log::insert(t, &row, ctx)?;
-        put_index_entries_with(t, &rules.indexes, &vals.vals, &kept, fresh, prepared, ctx)?;
+        if !vals.is_empty() {
+            put_index_entries_with(t, &rules.indexes, vals, &kept, fresh, prepared, ctx)?;
+        }
         if let Some(buf) = scratch {
             buf.key = std::mem::take(&mut kept);
         }
@@ -5575,6 +5594,21 @@ impl Node for InsertNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
+        // A completed plain VALUES insert without triggers has neither
+        // routing nor conflict state. Only a multi-row source or COPY
+        // can start a bulk load or fresh unique checks. The command id
+        // and BEFORE STATEMENT event still belong to this execution.
+        let rules = &self.plan.rules;
+        if self.plain && rules.triggers.is_empty() && self.plan.copy.is_none() && at_most_one_row(&self.plan.source) {
+            debug_assert!(self.done && self.sink.is_none() && self.fresh.is_none() && self.after.is_empty());
+            ctx.txn.borrow_mut().output_cid();
+            trigger::statement(&[], &rules.table, true, tt::INSERT, &[], ctx)?;
+            self.source.restart(ctx)?;
+            self.done = false;
+            self.queue_mark = None;
+            self.source_done = false;
+            return Ok(());
+        }
         let mut source = std::mem::replace(&mut self.source, Box::new(super::Taken));
         *self = Self::start(self.plan.clone(), ctx, self.shape, |_, ctx| {
             source.restart(ctx)?;
@@ -5590,7 +5624,8 @@ impl Node for InsertNode {
         }
         if self.queue_mark.is_none() {
             self.queue_mark = Some(ctx.after_queue.borrow().len());
-            if self.plain && let Some(si) = StoredInsert::of(&self.plan, ctx) {
+            // One and Values never supply stored rows.
+            if self.plain && !at_most_one_row(&self.plan.source) && let Some(si) = StoredInsert::of(&self.plan, ctx) {
                 self.insert_each_stored(&si, ctx).inspect_err(|_| self.counts_on_error(ctx))?;
             }
         }
@@ -5659,6 +5694,13 @@ impl Node for InsertNode {
                 ctx.txn.borrow_mut().finish_load();
                 check_statement_rechecks(ctx)?;
                 let rules = &self.plan.rules;
+                // Nothing to queue or hoist. Other nodes of the same
+                // statement can still have pending AFTER events.
+                if self.plain && self.plan.copy.is_none() && rules.triggers.is_empty() {
+                    debug_assert!(self.plan.route.is_none() && self.after.is_empty());
+                    trigger::run_queue(ctx)?;
+                    return Ok(None);
+                }
                 // AFTER STATEMENT: UPDATE (ON CONFLICT) before INSERT, as ExecEndPlan fires them.
                 let events: &[u16] = match Self::events(&self.plan) {
                     [_, _] => &[tt::UPDATE, tt::INSERT],

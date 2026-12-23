@@ -508,6 +508,27 @@ fn prepared_statements_restart_their_trees() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM fired"), Some(Value::Int8(37)));
 }
 
+#[test]
+fn restarted_single_insert_assigns_defaults_and_command_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE hist (i int CHECK (i > 0), n serial, x int DEFAULT 7, y text)").unwrap();
+    s.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    let sql = "INSERT INTO hist(i) VALUES ($1)";
+    s.query("BEGIN").unwrap();
+    for i in 1..=12 {
+        assert_eq!(ext(&mut s, "hist", sql, &[Some(&i.to_string())]).unwrap(), "INSERT 0 1");
+        assert_eq!(one(&mut s, "SELECT count(*) FROM hist WHERE i = n AND x = 7 AND y IS NULL"), Some(Value::Int8(i)));
+    }
+    s.query("COMMIT").unwrap();
+    assert!(ext(&mut s, "hist", sql, &[Some("-1")]).unwrap_err().contains("violates check constraint"));
+    assert_eq!(ext(&mut s, "hist", sql, &[Some("14")]).unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT n FROM hist WHERE i = 14"), Some(Value::Int4(14)));
+    s.query("ALTER TABLE hist ALTER x SET DEFAULT 9").unwrap();
+    assert_eq!(ext(&mut s, "hist", sql, &[Some("15")]).unwrap(), "INSERT 0 1");
+    assert_eq!(one(&mut s, "SELECT x FROM hist WHERE i = 15"), Some(Value::Int4(9)));
+}
+
 /// A prepared range read bound again and again as its range widens and narrows: each custom
 /// plan is the scan of the plan before chosen again (`Analyzed::rechosen`, run over the tree
 /// the plan before ran: `Node::adopt`) while the same path wins, and planned afresh when
