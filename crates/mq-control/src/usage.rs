@@ -93,15 +93,15 @@ impl Meter {
         let day = now_s / DAY_S * DAY_S;
         // Storage accrues over the whole interval, which may cover several days when the
         // sampler was parked (quiet broker): each day gets its share.
-        let mut shares = Vec::new();
-        let mut end = now_s as f64;
-        let start = end - dt_s.max(0.0);
-        while end > start {
-            let d = ((end - 1e-9).max(0.0) as u64) / DAY_S * DAY_S;
-            let from = start.max(d as f64);
-            shares.push((d, end - from));
-            end = from;
-        }
+        // Counted in whole days: stepping a float back to the day before never got past midnight
+        // at today's timestamps, and grew `shares` until the process was killed.
+        let end = now_s as f64;
+        let start = (end - dt_s.max(0.0)).max(0.0);
+        let first = start as u64 / DAY_S;
+        let shares: Vec<(u64, f64)> = (first..=now_s / DAY_S)
+            .map(|n| (n * DAY_S, end.min(((n + 1) * DAY_S) as f64) - start.max((n * DAY_S) as f64)))
+            .filter(|&(_, secs)| secs > 0.0)
+            .collect();
         let mut p = self.pending.lock();
         for (vhost, (published, delivered, bytes, conn_s)) in &delta.vhosts {
             let a = p.entry((day, vhost.clone())).or_default();
@@ -304,15 +304,17 @@ mod tests {
         let m = Meter::open(None).unwrap();
         let mut d = Delta::default();
         d.vhosts.insert("/".into(), (5, 0, 1_000, 0.0));
-        // Noon on day 3, after a gap that began at midnight of day 1: 2.5 days.
-        let now = 3 * DAY_S + DAY_S / 2;
+        // Today's dates, not 1970's: a float's precision there hid a loop that never ended.
+        const D: u64 = 20_810;
+        // Noon on day D + 3, after a gap that began at midnight of day D + 1: 2.5 days.
+        let now = (D + 3) * DAY_S + DAY_S / 2;
         m.record(now, 2.5 * DAY_S as f64, &d);
         let p = m.pending.lock();
-        let secs = |day: u64| p.get(&(day * DAY_S, "/".to_string())).map(|a| a.byte_seconds / 1_000.0);
+        let secs = |day: u64| p.get(&((D + day) * DAY_S, "/".to_string())).map(|a| a.byte_seconds / 1_000.0);
         assert_eq!((secs(1), secs(2), secs(3)), (Some(DAY_S as f64), Some(DAY_S as f64), Some(DAY_S as f64 / 2.0)));
         assert_eq!(secs(0), None);
-        assert_eq!(p[&(3 * DAY_S, "/".to_string())].published, 5, "activity goes to the day it was seen");
-        assert_eq!(p[&(DAY_S, "/".to_string())].published, 0);
+        assert_eq!(p[&((D + 3) * DAY_S, "/".to_string())].published, 5, "activity goes to the day it was seen");
+        assert_eq!(p[&((D + 1) * DAY_S, "/".to_string())].published, 0);
     }
 
     #[test]
