@@ -47844,11 +47844,14 @@ end and stays pinned after own DDL. persist_sequences leaves a newer record.
 TRUNCATE of a partition no longer restarts its parent's identity.
 Two ALTER SEQUENCEs merge in lock order (one failed at COMMIT with 40001). Any
 other catalog conflict fails at PREPARE: COMMIT PREPARED could never succeed.
-nextval compares one pointer instead of loading the catalog three times.
+nextval compares a pointer instead of loading the catalog three times, and a
+transaction's new files are one box that is empty in most.
 tests/sequence_model.rs draws from random transactions and catches no lock,
-kept savepoints and shared file ids. Spec roll-ios-modelled-fetches forced its
-flush in the transaction that read the counts: on either server it could miss.
-Left: ALTER TABLE seq SET UNLOGGED fails, pg_sequences doesn't wait.
+kept savepoints and shared file ids.
+Left: ALTER TABLE seq SET UNLOGGED fails, pg_sequences doesn't wait. Spec
+roll-ios-modelled-fetches mostly compares zeros (its forced flush comes after
+the read). Flushed first (~/.cache/a364/patches/v47b-ios-spec.patch), 18.6 has
+idx_tup_read 20012, roll 20040: it counts entries inserted behind the cursor.
 
 **A sequence's new file belongs to its transaction** (a364-47, 2026-12-23).
 18.6 gives a sequence a new file for every ALTER SEQUENCE option but OWNED BY,

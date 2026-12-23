@@ -10,6 +10,7 @@ use crate::exec::ExecCtx;
 use crate::sql::binder::ast::parse_expr;
 use crate::sql::ruleutils::{Stored, bind_stored, column_names, deparse, stored_expr};
 use crate::txn::locks::{LockMode, WaitPolicy};
+use crate::txn::CatalogSeen;
 use crate::types::array::ArrayValue;
 use crate::types::{DataType as T, Value};
 use crate::{bail, err};
@@ -437,7 +438,7 @@ fn seq_arg_in(v: &Value, cat: &crate::catalog::Catalog, c: &FnCtx) -> Result<Arc
 /// sequence as it is once that's held (an ALTER SEQUENCE we waited for changed it).
 fn lock_sequence(
     seq: Arc<crate::catalog::Sequence>,
-    seen: Option<*const Catalog>,
+    seen: CatalogSeen,
     c: &FnCtx,
 ) -> Result<Arc<crate::catalog::Sequence>> {
     let mut txn = c.exec.txn.borrow_mut();
@@ -451,7 +452,7 @@ fn lock_sequence(
     // was looked up in: ALTER SEQUENCE's new increment. Or when `seq` comes from one that
     // doesn't follow those: a catalog scan's, or that of a transaction that did DDL. Every
     // INSERT with a serial column asks: no catalog is read.)
-    if (seen.is_none() || seen != txn.committed_catalog_read() || c.exec.has_catalog_snapshot())
+    if (seen == CatalogSeen::Own || seen != txn.catalog_seen() || c.exec.has_catalog_snapshot())
         && let Some(fresh) = txn.sequence_now(seq.oid)
     {
         return Ok(fresh);
@@ -584,7 +585,7 @@ fn temp_sequence(seq: &crate::catalog::Sequence, c: &FnCtx) -> bool {
 
 fn nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
     use crate::catalog::acl;
-    let seen = c.exec.txn.borrow().committed_catalog_read();
+    let seen = c.exec.txn.borrow().catalog_seen();
     let seq = seq_arg(&a[0], c)?;
     seq_priv(&seq, c, acl::USAGE | acl::UPDATE)?;
     if c.exec.txn.borrow().read_only && !temp_sequence(&seq, c) {
@@ -603,7 +604,7 @@ fn nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
 /// An identity column's next value (NextValueExpr): no privilege on the sequence is
 /// needed.
 fn identity_nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let seen = c.exec.txn.borrow().committed_catalog_read();
+    let seen = c.exec.txn.borrow().catalog_seen();
     let seq = seq_arg(&a[0], c)?;
     if c.exec.txn.borrow().read_only {
         bail!(
@@ -669,7 +670,7 @@ fn lastval(_: &[Value], c: &FnCtx) -> Result<Value> {
     }
 }
 fn setval(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let seen = c.exec.txn.borrow().committed_catalog_read();
+    let seen = c.exec.txn.borrow().catalog_seen();
     let seq = seq_arg(&a[0], c)?;
     seq_priv(&seq, c, crate::catalog::acl::UPDATE)?;
     if c.exec.txn.borrow().read_only && !temp_sequence(&seq, c) {
