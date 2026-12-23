@@ -8659,7 +8659,11 @@ impl NestLoopNode {
     #[cold]
     #[inline(never)]
     fn start_ahead(&mut self, ctx: &ExecCtx) -> Result<()> {
-        if !self.streams(ctx) || self.stage.is_some() || self.inner.is_some() {
+        // Ahead emits joined rows. A semi or anti join uses the
+        // worker lookup only, stopping at its first inner match.
+        if !matches!(self.kind, JoinKind::Inner | JoinKind::Left)
+            || !self.streams(ctx) || self.stage.is_some() || self.inner.is_some()
+        {
             return Ok(());
         }
         let lk = super::lookup::Lookup::new(
@@ -9047,15 +9051,23 @@ impl Node for NestLoopNode {
         self.step(ctx)
     }
 
-    /// (An inner or left join's every outer row is read then, in its order: its outer side
-    /// is read whole too.)
+    /// Semi and anti joins stop early only on the inner side. Like
+    /// inner and left joins they consume every outer row.
     fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
-        if matches!(self.kind, JoinKind::Inner | JoinKind::Left) && self.cur.is_none() && self.unmatched_right.is_none() {
+        let first = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        if (matches!(self.kind, JoinKind::Inner | JoinKind::Left) || (first && agg.is_some()))
+            && self.cur.is_none() && self.unmatched_right.is_none()
+        {
             // (Its outer rows read ahead of its inner scans: only when reading them shows in
             // nothing that the rows between would come between.)
             let (bitmap, outer_safe) = probe_batch(&self.left_plan, ctx);
-            self.bitmap_outer = bitmap;
             let consumer_safe = agg.is_some_and(super::agg::AggNode::accepts_bitmap_batch);
+            if first && (bitmap || !outer_safe || !consumer_safe || self.memo.is_some()
+                || !self.params.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..))))
+            {
+                return;
+            }
+            self.bitmap_outer = bitmap;
             self.batch_safe = outer_safe && consumer_safe;
             self.whole = plan_silent(&self.left_plan) && (!bitmap || self.batch_safe);
             // Pass only the consumer guarantee down. Each nested loop
@@ -9066,7 +9078,9 @@ impl Node for NestLoopNode {
                     self.kind, &self.right_plan, &self.params, self.cond.as_ref(),
                     self.nleft, self.nright, None, true, ctx,
                 ).ok().flatten().is_some_and(|l| l.accepts_bitmap_batch());
-            self.left.read_whole_for(agg.filter(|_| pass), ctx);
+            if !first || pass {
+                self.left.read_whole_for(agg.filter(|_| pass), ctx);
+            }
         }
     }
 

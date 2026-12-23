@@ -1460,6 +1460,41 @@ fn turned_away_as_serial(s: &mut Session, queries: &[&str], scan: &str, turned: 
     each
 }
 
+/// A semi or anti probe reads a unique prefix in index order, not
+/// insertion order, and stops at its first qualifying row.
+#[test]
+fn modelled_prefix_first_match() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE t(k int,b int,v int,PRIMARY KEY(k,b)); \
+             INSERT INTO t SELECT (i+3)/4,i,CASE WHEN i<6 THEN 0 ELSE 1 END FROM generate_series(12000,1,-1) i; \
+             CREATE TABLE probe(i int,k int,v int,pad text); \
+             INSERT INTO probe SELECT i, CASE WHEN i=5 THEN NULL WHEN i=4 THEN 5000 ELSE i END, 0, repeat('x',100) \
+             FROM generate_series(1,12000) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) probe").unwrap();
+        s.query(
+            "SET enable_indexonlyscan=off; SET enable_hashjoin=off; SET enable_mergejoin=off; \
+             SET enable_material=off; SET enable_memoize=off; SET enable_bitmapscan=off; \
+             SET max_parallel_workers_per_gather=2",
+        ).unwrap();
+        for (neg, count) in [("", 2), ("NOT", 3)] {
+            let q = format!("SELECT count(*) FROM probe p WHERE p.i<=5 AND {neg} EXISTS \
+                             (SELECT 1 FROM t WHERE t.k=p.k AND t.v<>p.v)");
+            let before = ios_stats(&mut s);
+            let started = pg_engine::exec::lookup::started();
+            assert_eq!(out(&mut s, &q), [format!("[Int8({count})]")]);
+            // PostgreSQL 18.6 reads 4, 2, 1 and 0 entries. NULL starts no scan.
+            assert_eq!(delta(before, ios_stats(&mut s)), [4, 7, 7, 7]);
+            assert!(pg_engine::exec::lookup::started() > started, "{:?}", out(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")));
+        }
+    });
+}
+
 /// A bitmap probe with displaced inserts, joined on the first column
 /// of a composite primary key. The outer rows keep heap order and each
 /// probe returns its matches in the second column's order.

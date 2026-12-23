@@ -533,7 +533,9 @@ impl Lookup {
             return Ok(None);
         }
         let distinct_prefix = many && b.eq.len() < ix.columns.len();
-        if many && (!whole || !matches!(kind, JoinKind::Inner | JoinKind::Left)
+        // Semi and anti probes stop inside the run. Only a distinct
+        // prefix is already in scan order without collecting the ties.
+        if many && (!whole || (!distinct_prefix && matches!(kind, JoinKind::Semi | JoinKind::Anti))
             || b.skip.is_some() || ix.predicate.is_some()
             || !matches!(s.access, Access::Index { only: false, .. })
             || store.colblocks() || super::sizing::tracked(s.table.oid)
@@ -655,8 +657,9 @@ impl Lookup {
     /// executor's thread, which runs it as the serial join does). `sc`: the worker's counts
     /// and cache.
     pub fn rows(&self, l: &[Value], out: &mut Vec<Value>, sc: &mut LookupScratch) -> bool {
-        // Modelled runs need a bounded batch and, for ties, heap order.
-        if self.tie_index().is_some() {
+        // A semi or anti probe takes one entry at a time through
+        // first_row_scanned, counting only through the first match.
+        if self.tie_index().is_some() && self.batches() {
             return false;
         }
         if self.cols.is_some() {
