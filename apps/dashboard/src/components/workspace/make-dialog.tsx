@@ -1,0 +1,50 @@
+import { useCallback, useRef, type ReactNode } from "react";
+import { DialogSheet } from "../agents/ui/dialog";
+import { useContentGlide } from "../agents/glide";
+import { MakeHead, PickRowsLoading } from "./pick-row";
+
+/**
+ * Making something on the canvas: a popup in the middle of it, as tall as what it asks, easing as
+ * its steps change. The side sheet (`Inspector`) is for looking at what's already there.
+ */
+export function MakeDialog({ open, label, width = 480, onClose, onExited, children }: { open: boolean; label: string; width?: number; onClose: () => void; onExited?: () => void; children: ReactNode }) {
+  // The insides keep their own height (capped to the window); the popup's follows it.
+  const inside = useRef<HTMLDivElement>(null);
+  return (
+    <DialogSheet
+      open={open}
+      onClose={onClose}
+      onExited={onExited}
+      label={label}
+      style={{ width: `min(${width}px, 100%)` }}
+      className="row-start-2 min-w-0 overflow-hidden rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight"
+    >
+      <Inside box={inside}>{children}</Inside>
+    </DialogSheet>
+  );
+}
+
+/** Mounted with the popup, so the glide finds it. */
+function Inside({ box, children }: { box: React.RefObject<HTMLDivElement | null>; children: ReactNode }) {
+  useContentGlide(
+    useCallback(() => box.current?.parentElement ?? null, [box]),
+    [box],
+  );
+  return (
+    <div ref={box} className="relative flex max-h-[min(640px,calc(100dvh-2rem))] flex-col">
+      {children}
+    </div>
+  );
+}
+
+/** A step whose code is still on its way: it says what's opening, and closes. */
+export function MakeLoading({ title, onClose }: { title: string; onClose: () => void }) {
+  return (
+    <>
+      <MakeHead title={title} onClose={onClose} />
+      <div aria-busy="true" className="px-1.5 pb-3">
+        <PickRowsLoading />
+      </div>
+    </>
+  );
+}

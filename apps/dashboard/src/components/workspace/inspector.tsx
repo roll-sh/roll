@@ -3,42 +3,34 @@ import { useNarrow } from "@/lib/use-narrow";
 import { useModal } from "../use-modal";
 import { Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
-import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
-import type { Staged } from "@/lib/workspace-store";
-import type { ResourceKind } from "@/lib/workspace-api";
-import { SkeletonList } from "../loading";
+import { KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
 import { onDemand } from "../on-demand";
 import { KindTile } from "./kind";
 import { copyPlain } from "@/lib/clipboard";
 import { Label, Rows } from "./sheet-rows";
 
 /**
- * The sheet that slides in over the canvas's right side for the selected card: a resource's
- * address, figures and facts, its spend this month, the way to its product's page; a staged
- * resource's settings before Deploy makes it; or (`wide`) the project's secrets, edited there.
+ * The sheet that slides in over the canvas's right side for the selected card, as tall as what it
+ * shows: a resource's
+ * address, figures and facts, its spend this month, the way to its product's page; or (`wide`) the
+ * project's secrets, edited there. What isn't made yet is made in a popup (`make-popup.tsx`).
  */
 export function Inspector({
   open,
   wide = false,
-  roomy = false,
-  hug = false,
   onClose,
   children,
 }: {
   open: boolean;
   /** Room for an editor (the project's secrets), not a summary. */
   wide?: boolean;
-  /** Room for a list to pick from and a short form (New service). */
-  roomy?: boolean;
-  /** A summary (a resource, a staged one): the sheet ends where its content does, not at the canvas's foot. */
-  hug?: boolean;
   onClose: () => void;
   children: ReactNode;
 }) {
   const el = useRef<HTMLElement>(null);
   // While it slides away it keeps the shape it had: what it showed is gone by then.
-  const shape = useRef(hug);
-  if (open) shape.current = hug;
+  const shape = useRef(wide);
+  if (open) shape.current = wide;
   const close = useRef(onClose);
   close.current = onClose;
   // Escape closes it from wherever the keyboard is: the card that opened it keeps the focus, not the panel.
@@ -64,7 +56,7 @@ export function Inspector({
       aria-hidden={!open}
       tabIndex={-1}
       {...(narrow && open ? { role: "dialog", "aria-modal": true } : {})}
-      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden ${shape.current ? "max-h-[calc(100%-1rem)] min-h-24" : "bottom-2"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,width] duration-300 ease-drawer motion-reduce:transition-none ${wide ? "w-[760px]" : roomy ? "w-[460px]" : "w-[340px]"} ${
+      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden max-h-[calc(100%-1rem)] ${shape.current ? "min-h-[min(460px,calc(100%-1rem))] w-[760px]" : "min-h-24 w-[340px]"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,width] duration-300 ease-drawer motion-reduce:transition-none ${
         open ? "translate-x-0" : "pointer-events-none translate-x-[calc(100%+1rem)]"
       }`}
     >
@@ -78,21 +70,6 @@ export function Inspector({
 function ModalKeys({ panel, onClose }: { panel: RefObject<HTMLElement | null>; onClose: () => void }) {
   useModal(panel, onClose);
   return null;
-}
-
-/**
- * A sheet whose code is still on its way (an on-demand sheet's fallback): its own head, so the
- * panel says what's opening and closes, then rows. A slow connection never shows a blank panel.
- */
-export function SheetLoading({ kind, title, sub, onClose }: { kind: ResourceKind; title: string; sub: ReactNode; onClose: () => void }) {
-  return (
-    <>
-      <Head tile={<KindTile kind={kind} size={30} />} title={title} sub={sub} onClose={onClose} />
-      <div aria-busy="true" className="border-t border-line p-3">
-        <SkeletonList rows={4} />
-      </div>
-    </>
-  );
 }
 
 export function Head({ tile, title, sub, actions, onClose }: { tile: ReactNode; title: string; sub: ReactNode; actions?: ReactNode; onClose: () => void }) {
@@ -356,67 +333,5 @@ export function Stat({ label, value, note }: { label: string; value: string; not
       <div className="mt-0.5 font-mono text-[15px] font-semibold tracking-[-0.03em]">{value}</div>
       <div className="font-mono text-[10px] text-subtle">{note}</div>
     </div>
-  );
-}
-
-export function StagedSheet({
-  staged,
-  linked,
-  onClose,
-  onRename,
-  onRemove,
-  onDeploy,
-}: {
-  staged: Staged;
-  /** The service it's linked to once made (it was asked for from that card). */
-  linked?: string;
-  onClose: () => void;
-  onRename: (name: string) => void;
-  onRemove: () => void;
-  onDeploy: () => void;
-}) {
-  const busy = staged.phase === "creating";
-  return (
-    <>
-      <Head
-        tile={<KindTile kind={staged.kind} size={30} />}
-        title={`New ${KIND_LABEL[staged.kind]}`}
-        sub={
-          <>
-            <i className={`size-1.5 rounded-full ${busy ? "pulse-dot bg-accent" : staged.phase === "failed" ? "bg-danger" : "shadow-[inset_0_0_0_1.25px_var(--accent)]"}`} />
-            {busy ? "Creating" : staged.phase === "failed" ? "It wasn't made" : "Not made yet"} · {KIND_BLURB[staged.kind]}
-          </>
-        }
-        onClose={onClose}
-      />
-      <div className="rise min-h-0 flex-1 overflow-y-auto border-t border-line p-3">
-        {staged.error && <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{staged.error}</p>}
-        <Label>Name</Label>
-        <input
-          // Named for them; typing replaces it, Enter makes it.
-          autoFocus
-          onFocus={(e) => e.currentTarget.select()}
-          onKeyDown={(e) => e.key === "Enter" && !busy && staged.name && (e.preventDefault(), onDeploy())}
-          value={staged.name}
-          disabled={busy}
-          onChange={(e) => onRename(e.target.value.toLowerCase())}
-          aria-label="Name"
-          spellCheck={false}
-          className="h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none focus:border-accent/60"
-        />
-        <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
-          Serverless: it scales to zero when idle, and you pay for what it uses.{linked ? ` Linked to ${linked} as soon as it's made.` : ""}
-        </p>
-      </div>
-      <div className="flex items-center gap-2 border-t border-line px-3 py-2">
-        <span className="mr-auto text-[11px] text-subtle max-sm:hidden">↵ creates it</span>
-        <button onClick={onRemove} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
-          Remove
-        </button>
-        <button onClick={onDeploy} disabled={busy || !staged.name} className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50">
-          {busy ? "Creating…" : "Create"}
-        </button>
-      </div>
-    </>
   );
 }

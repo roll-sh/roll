@@ -127,15 +127,10 @@ export class BoardField {
   private tile: { key: string; pattern: CanvasPattern; size: number } | null = null;
   private tileCanvas: HTMLCanvasElement | null = null;
 
-  /**
-   * `canvas` is drawn on; `host` is the board, whose pointer the dots follow. `origin` is how far
-   * right of the canvas's left edge the world's zero is at view 0 (the canvas runs wider than the
-   * board on that side).
-   */
+  /** `canvas` is drawn on; `host` is the board, whose pointer the dots follow. */
   constructor(
     private canvas: HTMLCanvasElement,
     private host: HTMLElement,
-    private origin = 0,
   ) {
     this.ctx = canvas.getContext("2d");
     this.refreshColors();
@@ -247,7 +242,7 @@ export class BoardField {
     const p = this.local(e);
     if (Math.hypot(p.x - from.x, p.y - from.y) >= 4) return;
     const { x, y, k } = this.view;
-    this.ripple({ x: (p.x - this.origin - x) / k, y: (p.y - y) / k });
+    this.ripple({ x: (p.x - x) / k, y: (p.y - y) / k });
   };
 
   // ── loop ──
@@ -255,7 +250,7 @@ export class BoardField {
   private resize() {
     const r = this.canvas.getBoundingClientRect();
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    // The box as laid out (a transform on a parent, sliding the canvas, doesn't resize it).
+    // The box as laid out: a transform on a parent does not resize it.
     this.w = this.canvas.offsetWidth || r.width;
     this.h = this.canvas.offsetHeight || r.height;
     this.canvas.width = Math.round(this.w * this.dpr);
@@ -333,7 +328,7 @@ export class BoardField {
     const ctx = this.ctx;
     if (!ctx || !this.w || !this.h) return;
     const k = Number.isFinite(this.view.k) && this.view.k > 0.01 ? this.view.k : 0.01;
-    const vx = this.view.x + this.origin;
+    const vx = this.view.x;
     const vy = this.view.y;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.w, this.h);

@@ -378,7 +378,8 @@ state, or draw a project's logo inline (only in an `<img>`).
   lead. `ui/dialog.tsx` (T3's Base UI dialog) is the one to use for new ones: centred a third
   of the way down, it grows from the press or the focused control that opened it (scale 0.98 and
   a fade, 200 ms; none with reduced motion), traps focus and gives it back, and closes on Escape,
-  a press outside or its ×. Dialogs, popovers, menus and selects portal to the body, outside
+  a press outside or its ×. On a project's canvas, making something is a dialog and looking at
+  something is the side sheet (docs/workspace.md). Dialogs, popovers, menus and selects portal to the body, outside
   `[data-agents]`; opened from the surface (`AgentsLayer`, `ui/layer.tsx`) their portal element
   carries `data-agents data-layer`, so they take the agents ladder (`--fg`, `--muted`, `--line`,
   `--panel-2`) in both schemes, and the same components elsewhere (the share page, Connect) keep

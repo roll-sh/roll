@@ -112,7 +112,7 @@ describe("connecting a repository from another host", () => {
     api.createHostConnection.mockResolvedValue(connection());
     api.hostRepos.mockResolvedValue({ repos: [hostRepo(), hostRepo({ path: "acme/web", id: "43", connected_repo: "acme/web" })], next: null });
 
-    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
+    await u.click(await screen.findByRole("button", { name: /^From another host/ }));
     await u.click(await screen.findByRole("button", { name: /^GitLab/ }));
     const token = screen.getByLabelText("Access token");
     expect(token).toHaveAttribute("type", "password");
@@ -134,7 +134,7 @@ describe("connecting a repository from another host", () => {
     picker();
     api.createHostConnection.mockRejectedValue(new ApiError("GitLab refused the token", 422, { error: "GitLab refused the token" }));
 
-    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
+    await u.click(await screen.findByRole("button", { name: /^From another host/ }));
     await u.click(await screen.findByRole("button", { name: /^GitLab/ }));
     await u.type(screen.getByLabelText("Access token"), TOKEN);
     await u.click(screen.getByRole("button", { name: "Connect GitLab" }));
@@ -147,9 +147,9 @@ describe("connecting a repository from another host", () => {
   it("takes any git remote by URL, says what it can't do, and sends its login with the new repository", async () => {
     const u = user();
     const onPick = picker();
-    await u.click(await screen.findByRole("button", { name: /^Connect a repository/ }));
+    await u.click(await screen.findByRole("button", { name: /^From another host/ }));
     await u.click(await screen.findByRole("button", { name: /^Any git remote/ }));
-    expect(screen.getByText(/bring merge requests or issues/)).toBeInTheDocument();
+    expect(screen.getByText(/no merge requests or issues/)).toBeInTheDocument();
 
     await u.type(screen.getByLabelText("Remote URL"), "http://git.example.com/acme/tool.git");
     expect(screen.getByText("roll fetches over HTTPS only.")).toBeInTheDocument();
@@ -192,8 +192,8 @@ describe("an owner's connected hosts", () => {
 
     await u.click(await screen.findByRole("button", { name: "Public" }));
     await act(() => vi.advanceTimersByTimeAsync(600));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Connect and import" })).toBeEnabled());
-    await u.click(screen.getByRole("button", { name: "Connect and import" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Import" })).toBeEnabled());
+    await u.click(screen.getByRole("button", { name: "Import" }));
 
     await waitFor(() => expect(onMade).toHaveBeenCalledWith(made));
     expect(api.createRepo).toHaveBeenCalledWith({ owner: "acme", name: "site", visibility: "public", source: { host: { connection: "hc_9", path: "acme/site" } } });

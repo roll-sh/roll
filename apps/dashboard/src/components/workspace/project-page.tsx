@@ -1,4 +1,4 @@
-import { Bot, Eye, KeyRound, Plus, Settings } from "lucide-react";
+import { Eye, KeyRound, Plus, Settings } from "lucide-react";
 import { useTitle } from "@/lib/use-title";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -22,10 +22,12 @@ import { onDemand, useWarm } from "../on-demand";
 import { useMarkBusy } from "../mark-state";
 import { Board, type Card } from "./board";
 import { useNarrow } from "@/lib/use-narrow";
+import { useKept } from "../agents/ui/kept";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
 import { KindTile } from "./kind";
-import { Inspector, ResourceMenu, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
-import { ProjectAgents, threadsOf, useAgents } from "./agents";
+import { Inspector, ResourceMenu, ResourceSheet } from "./inspector";
+import type { Making } from "./make-popup";
+import { MakePopup, NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
 import { AddList } from "./add-list";
 import { ConnectList } from "./connect-list";
 import { Dock } from "./dock";
@@ -38,20 +40,11 @@ import { rememberEnvs } from "@/lib/known-envs";
 import { useOrgs } from "@/lib/org-scope";
 import { LivesIn } from "./shortcuts";
 
-// Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
-// review and the access client, apps' project panels and domains), loaded when asked for.
-// The Add menu's sheets and project settings: New service brings apps' builds and imports (and four
-// products' clients for an import's links), a repository the picker and code hosting, settings
-// apps' domains. They load once the canvas is up and the browser idle, or on first opening (under
-// a `SheetLoading` of their own head), so the canvas's first load is the canvas.
-const NewServiceSheet = onDemand(() => import("../apps/new-service").then((m) => m.NewServiceSheet));
-const NewRepoSheet = onDemand(() => import("./new-repo").then((m) => m.NewRepoSheet));
-const NewMcpServerSheet = onDemand(() => import("./new-mcp-server").then((m) => m.NewMcpServerSheet));
+// Opened from a click, never on the first paint: settings bring apps' project panels and domains.
+// Loaded once the canvas is up and the browser idle, or on first opening, as the popup's sheets
+// are (make-sheets.ts).
 const ProjectSettings = onDemand(() => import("./project-settings").then((m) => m.ProjectSettings));
-const ON_DEMAND = [NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings, ResourceMenu];
-
-const btn =
-  "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
+const ON_DEMAND = [MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings, ResourceMenu];
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
@@ -159,17 +152,13 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     if (settings) setSettingsSeen(true);
   }, [settings]);
   // `?add=service` (a tab with nothing to show yet links here) opens the Add menu; `?add=repo`
-  // (Home, the list of repositories) opens the repository sheet.
+  // (Home, the list of repositories) opens Add a repository.
   const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add });
   useEffect(() => {
     if (askedAdd === "service") setAdding({});
   }, [askedAdd]);
-  /** Where a new service's card goes while its sheet is open; `preset`: what it was asked for with, from a card. */
-  const [newService, setNewService] = useState<(Spot & { preset?: { repo?: string; links?: string[] } }) | null>(null);
-  /** Where a new MCP server's card goes while its sheet is open (only its admins register one). */
-  const [newMcp, setNewMcp] = useState<Spot | null>(null);
-  /** Where a repository's card goes while its sheet is open. */
-  const [newRepo, setNewRepo] = useState<Spot | null>(null);
+  /** What's being made in the popup (a staged card's comes from its selection). */
+  const [asking, setAsking] = useState<Making | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
   const calls = useProjectTraffic(project.id, ws.kinds.has("service") && tab === "canvas");
   const staged = ws.staged[project.id] ?? [];
@@ -178,14 +167,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const changed = stagedChanges(ws, project);
   const [reviewing, setReviewing] = useState(false);
   const pending = staged.length + changed.length;
-  const repos = useMemo(() => new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref)), [project.resources]);
-  // Open while the project has a repository its agents can work in; the toggle decides after that.
-  const [agentsOpen, setAgentsOpen] = useState(repos.size > 0);
-  // Closed until asked for below 1024 px: on a phone it covers the page, and on a tablet beside the
-  // sidebar it left the page about 230 px (a previews row and the members' table were cut).
-  useEffect(() => {
-    if (!window.matchMedia("(min-width: 1024px)").matches) setAgentsOpen(false);
-  }, []);
   const [overlay, setOverlay] = useState(false);
   const canvas = tab === "canvas";
   const narrow = useNarrow();
@@ -290,7 +271,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     return real.flatMap((c) => (c.type === "placed" && others.has(c.key) ? [c.view] : []));
   }, [current, edges, real]);
   useEffect(() => {
-    if (askedAdd === "repo" && ready) setNewRepo(freeSpot(real));
+    if (askedAdd === "repo" && ready) setAsking({ what: "repo", at: freeSpot(real) });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- asked once, not again as cards move
   }, [askedAdd, ready]);
 
@@ -306,21 +287,19 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     const mid = centre.current?.();
     return mid ? spotNear(real, { x: mid.x - CARD_W / 2, y: mid.y - CARD_H / 2 }) : freeSpot(real);
   };
-  /** One sheet at a time: opening one closes the lists and the others. */
+  /** One popup or sheet at a time: opening one closes the lists and the others. */
   const only = () => {
     setAdding(null);
     setConnecting(null);
     setSelected(null);
-    setNewService(null);
-    setNewMcp(null);
-    setNewRepo(null);
+    setAsking(null);
   };
   const stage = (kind: ResourceKind, spot?: Spot) => {
     const at = next(spot);
     if (kind === "service") {
-      // A service needs a source before it can be anything: its own sheet, made at once.
+      // A service needs a source before it can be anything: its own popup, made at once.
       only();
-      setNewService(at);
+      setAsking({ what: "service", at });
       return;
     }
     const taken = new Set([...ws.inventory.values()].map((v) => v.name).concat(staged.map((s) => s.name)));
@@ -360,7 +339,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     const repo = plus.view.kind === "repo";
     const at = beside(plus, repo ? 1 : -1);
     only();
-    setNewService({ ...at, preset: repo ? { repo: plus.view.ref } : { links: [plus.key] } });
+    setAsking({ what: "service", at, preset: repo ? { repo: plus.view.ref } : { links: [plus.key] } });
   };
   // Who arranges the canvas (places, moves, removes; adds): the project's admins and owners, and
   // the operator. A viewer or developer reads it (roll-auth's roles), so nothing here offers a write.
@@ -369,13 +348,18 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     ? () => {
         const at = next();
         only();
-        setNewMcp(at);
+        setAsking({ what: "mcp", at });
       }
     : undefined;
   const addRepo = (spot?: Spot) => {
     const at = next(spot);
     only();
-    setNewRepo(at);
+    setAsking({ what: "repo", at });
+  };
+  const addTemplate = () => {
+    const at = next();
+    only();
+    setAsking({ what: "service", at, preset: { way: "template" } });
   };
   const attach = (v: ResourceView) => {
     const at = next();
@@ -401,11 +385,9 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     if (changed.length) setReviewing(true);
     else create();
   };
-  const closeSheets = () => {
-    setSelected(null);
-    setNewService(null);
-    setNewMcp(null);
-    setNewRepo(null);
+  const closePopup = () => {
+    setAsking(null);
+    if (current?.type === "staged") setSelected(null);
   };
   const secretsOpen = canvas && current?.type === "secrets";
   /**
@@ -418,8 +400,16 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     live.refresh();
     setSelected(resourceKey({ kind: "service", ref: s.id }));
   };
-  const sheetOpen = canvas && (!!current || !!newService || !!newMcp || !!newRepo);
-  const covered = sheetOpen ? (secretsOpen ? 760 : !!newService && !current ? 460 : 340) + 16 : 0;
+  // What exists opens in the side sheet; what's still to be made, in the popup.
+  const sheetOpen = canvas && !!current && current.type !== "staged";
+  const covered = sheetOpen ? (secretsOpen ? 760 : 340) + 16 : 0;
+  const toMake = useMemo<Making | null>(() => {
+    if (!canvas) return null;
+    if (asking || current?.type !== "staged") return asking;
+    const { staged } = current;
+    return { what: "staged", staged, linked: staged.link && ws.inventory.get(`service:${staged.link.service}`)?.name };
+  }, [canvas, asking, current, ws.inventory]);
+  const popup = useKept(toMake);
 
   // `a` opens Add (not while typing, nor over a dialog or a menu).
   useEffect(() => {
@@ -434,9 +424,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [canvas]);
-  // New service picks from a list, then fills a short form: it gets more room than a summary.
-  const roomy = !!newService && !current;
-  /** A sketched card, clicked: the real one is made (or its sheet opens) where the sketch was. */
+  /** A sketched card, clicked: the real one is made (or its popup opens) where the sketch was. */
   const pick = (ghost: Card) => {
     const at = { x: ghost.x, y: ghost.y };
     const what = ghost.key.slice(GHOST.length);
@@ -495,11 +483,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             </button>
           )}
           <ProjectDrift project={project} services={live.services} />
-          <button className={`${btn} ${agentsOpen ? "border-line-3 bg-fg/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
-            <Bot className="size-3.5" />
-            <span className="max-md:hidden">Agents</span>
-            <AgentsWorking repos={repos} />
-          </button>
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>
@@ -508,12 +491,9 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     >
       <div ref={page} className="absolute inset-0 overflow-clip">
         {!canvas && (
-          <div className={`absolute inset-y-0 right-0 left-0 transition-[left] duration-300 ease-drawer motion-reduce:transition-none ${agentsOpen ? "md:left-[272px]" : ""}`}>
-            {children}
-          </div>
+          <div className="absolute inset-0">{children}</div>
         )}
         {canvas && <Board
-          shift={agentsOpen ? 272 : 0}
           cover={covered}
           centre={centre}
           foot={64}
@@ -529,11 +509,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             // Its editor keeps where it is when its card is clicked again.
             if (k === SECRETS) return void (selected !== SECRETS && openSecrets());
             setSelected(k);
-            if (k) {
-              setNewService(null);
-              setNewMcp(null);
-              setNewRepo(null);
-            }
+            if (k) setAsking(null);
             setAdding(null);
             setConnecting(null);
           }}
@@ -545,8 +521,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             else if (c.type === "placed") workspace.place(project.id, c.view.kind, c.view.ref, x, y).catch(fail);
           }}
           onAddAt={!arranges ? undefined : (at, screen) => {
-            closeSheets();
-            setConnecting(null);
+            only();
             setAdding({ at, screen });
           }}
           render={(c, on) =>
@@ -610,7 +585,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             project={project}
             onNew={stage}
             onAttach={attach}
-            onRepo={addRepo}
+            onRepo={() => addRepo()}
+            onTemplate={addTemplate}
             onMcp={addMcp}
             onSecret={addSecret}
             drop={
@@ -628,9 +604,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             }
           />
         )}
-        <ProjectAgents open={agentsOpen} repos={repos} onClose={() => setAgentsOpen(false)} />
         {(() => {
-          const list = <AddList key={adding?.screen ? `${adding.screen.x}:${adding.screen.y}` : "dock"} ws={ws} project={project} open={canvas && !!adding} onNew={stage} onAttach={attach} onRepo={addRepo} onMcp={addMcp} onSecret={addSecret} />;
+          const list = <AddList key={adding?.screen ? `${adding.screen.x}:${adding.screen.y}` : "dock"} ws={ws} project={project} open={canvas && !!adding} onNew={stage} onAttach={attach} onRepo={() => addRepo()} onTemplate={addTemplate} onMcp={addMcp} onSecret={addSecret} />;
           const close = () => {
             // Opened from the canvas, it has no button to hand the keyboard back to.
             if (!adding?.screen) addButton.current?.focus();
@@ -648,7 +623,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               )}
               {canvas && arranges && (
                 <Dock
-                  left={(agentsOpen && !narrow ? 272 : 0) + (narrow ? 12 : 176)}
+                  left={narrow ? 12 : 176}
                   right={narrow ? 12 : Math.max(176, covered)}
                   kinds={QUICK.filter((k) => ws.kinds.has(k))}
                   open={!!adding && !adding.screen}
@@ -690,55 +665,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             {error}
           </button>
         )}
-        <Inspector open={sheetOpen} wide={secretsOpen} roomy={roomy} hug={!!current && !secretsOpen} onClose={closeSheets}>
-          {newRepo && !current ? (
-            <Suspense fallback={<SheetLoading kind="repo" title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={() => setNewRepo(null)} />}>
-            <NewRepoSheet
-              project={project}
-              spot={newRepo}
-              onClose={() => setNewRepo(null)}
-              onAdded={(r) => {
-                // Its card, selected: the clone line and where it opens are the next thing wanted.
-                setNewRepo(null);
-                setSelected(resourceKey({ kind: "repo", ref: r.full_name }));
-              }}
-            />
-            </Suspense>
-          ) : newMcp && !current ? (
-            <Suspense fallback={<SheetLoading kind="mcp_upstream" title="Add an MCP server" sub="Its tools, for this project's agents" onClose={() => setNewMcp(null)} />}>
-            <NewMcpServerSheet
-              key={`mcp:${newMcp.x}:${newMcp.y}`}
-              project={project}
-              onClose={() => setNewMcp(null)}
-              onMade={async (u) => {
-                // rolld put its card on the canvas; move it to the free spot, then on to its review:
-                // nothing is offered to agents before one.
-                workspace.added(project.id, mcpUpstream(u), newMcp.x, newMcp.y);
-                setNewMcp(null);
-                await workspace.place(project.id, "mcp_upstream", u.id, newMcp.x, newMcp.y).catch(fail);
-                void navigate({ href: mcpUpstream(u).href });
-              }}
-            />
-            </Suspense>
-          ) : newService && !current ? (
-            <Suspense fallback={<SheetLoading kind="service" title="New service" sub="Where is the code?" onClose={() => setNewService(null)} />}>
-            <NewServiceSheet
-              key={JSON.stringify(newService.preset ?? null)}
-              project={project}
-              spot={newService}
-              preset={newService.preset}
-              onClose={() => setNewService(null)}
-              onImported={() => {
-                setNewService(null);
-                live.refresh();
-              }}
-              onCreated={(s) => {
-                landed(s, newService);
-                setNewService(null);
-              }}
-            />
-            </Suspense>
-          ) : current?.type === "placed" ? (
+        <Inspector open={sheetOpen} wide={secretsOpen} onClose={() => setSelected(null)}>
+          {current?.type === "placed" ? (
             <ResourceSheet
               key={current.key}
               view={current.view}
@@ -755,19 +683,6 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                   : undefined
               }
             />
-          ) : current?.type === "staged" ? (
-            <StagedSheet
-              key={current.key}
-              staged={current.staged}
-              linked={current.staged.link ? ws.inventory.get(`service:${current.staged.link.service}`)?.name : undefined}
-              onClose={() => setSelected(null)}
-              onRename={(name) => workspace.updateStaged(project.id, current.key, { name })}
-              onRemove={() => {
-                setSelected(null);
-                workspace.unstage(project.id, current.key);
-              }}
-              onDeploy={() => create(current.key)}
-            />
           ) : secretsOpen ? (
             <Suspense fallback={<div aria-busy="true" className="skeleton-in p-4"><SkeletonList rows={5} tile={false} /></div>}>
               <SecretsCanvasPanel key={secretsAt.n} project={project} initial={secretsAt.search} onClose={() => setSelected(null)} onWrite={secrets.reload} />
@@ -775,6 +690,49 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           ) : null}
         </Inspector>
       </div>
+      {popup.value && (
+        <Suspense fallback={null}>
+          <MakePopup
+            key={popup.key}
+            project={project}
+            making={popup.value}
+            open={popup.open}
+            onClose={closePopup}
+            onExited={popup.onExited}
+            onRepo={(r) => {
+              // Its card, selected: the clone line and where it opens are the next thing wanted.
+              setAsking(null);
+              setSelected(resourceKey({ kind: "repo", ref: r.full_name }));
+            }}
+            onMcp={async (u, at) => {
+              // rolld put its card on the canvas; move it to the free spot, then on to its review:
+              // nothing is offered to agents before one.
+              workspace.added(project.id, mcpUpstream(u), at.x, at.y);
+              setAsking(null);
+              await workspace.place(project.id, "mcp_upstream", u.id, at.x, at.y).catch(fail);
+              void navigate({ href: mcpUpstream(u).href });
+            }}
+            onService={(s, at) => {
+              setAsking(null);
+              landed(s, at);
+            }}
+            onImported={() => {
+              setAsking(null);
+              live.refresh();
+            }}
+            onRename={(id, name) => workspace.updateStaged(project.id, id, { name })}
+            onRemove={(id) => {
+              setSelected(null);
+              workspace.unstage(project.id, id);
+            }}
+            onCreate={(id) => {
+              // Its card follows the making from here, and says it if it fails.
+              setSelected(null);
+              create(id);
+            }}
+          />
+        </Suspense>
+      )}
       <DeployChanges ws={ws} project={project} open={reviewing} onClose={() => setReviewing(false)} />
       {/* Loaded once it's first opened (it brings apps' panels and domains), kept after so it closes as it opens. */}
       {settingsSeen && (
@@ -857,6 +815,7 @@ function Empty({
   onNew,
   onAttach,
   onRepo,
+  onTemplate,
   onMcp,
   onSecret,
   drop,
@@ -866,6 +825,7 @@ function Empty({
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
   onRepo: () => void;
+  onTemplate: () => void;
   onMcp?: () => void;
   onSecret?: (how: "secret" | "paste") => void;
   drop?: ReactNode;
@@ -876,7 +836,7 @@ function Empty({
         <h2 className="text-center text-[18px] font-semibold tracking-[-0.045em]">What should {project.name} run?</h2>
         <p className="mt-1 text-center text-[12.5px] text-muted">Everything in a project scales to zero when it&apos;s idle.</p>
         <div className="mt-5 overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-card inset-shadow-highlight">
-          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} onRepo={onRepo} onMcp={onMcp} onSecret={onSecret} />
+          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} onRepo={onRepo} onTemplate={onTemplate} onMcp={onMcp} onSecret={onSecret} />
         </div>
         {drop && <div className="mt-3">{drop}</div>}
       </div>
@@ -884,8 +844,9 @@ function Empty({
   );
 }
 
-const MENU_W = 310;
-const MENU_H = 420;
+const MENU_W = 340;
+/** The Add list at its tallest: its search and 400px of rows. */
+const MENU_H = 464;
 
 /**
  * A menu on the page: where the canvas was asked (`at`, within the page's box, kept whole on it),
@@ -923,11 +884,3 @@ const QUICK: ResourceKind[] = ["service", "postgres", "redis", "bucket"];
 
 /** A card with a "+": a service (a database for it), what a service links (a service for it), a repository (the service that deploys it). */
 const connects = (v: ResourceView) => v.state !== "missing" && (v.kind === "repo" || !!LINKABLE[v.kind]);
-
-/** The Agents button's dot while any of the project's agents works. Its own component: the agents'
- *  state changes with every event they send, and only this dot shows it, not the whole canvas. */
-function AgentsWorking({ repos }: { repos: Set<string> }) {
-  const agents = useAgents();
-  const working = agents ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
-  return working > 0 ? <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} /> : null;
-}

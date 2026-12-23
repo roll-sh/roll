@@ -8,15 +8,15 @@ import { freeSpot, KIND_LABEL, resourceKey, suggestName, type ResourceView } fro
 import { PlaceError, refreshInventory, useWorkspace, workspace } from "@/lib/workspace-store";
 import { ImportPane } from "./import";
 import { LINKABLE } from "@/lib/linkable";
-import { CopyField, Head, Label } from "../workspace/inspector";
+import { CopyField, Label } from "../workspace/inspector";
+import { MakeButton, MakeHead, useStepFocus } from "../workspace/pick-row";
 import { PlanBody } from "./plan-details";
-import { KindTile } from "../workspace/kind";
+import { RepoMark } from "../code/host-mark";
 import { FolderDeploy } from "./folder-deploy";
 import { onDemand } from "../on-demand";
-import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
 import { enterSubmits } from "../ui";
-import { Back, GIT_URL, SourcePicker, StarterPane, type Way } from "./new-service-source";
+import { GIT_URL, SourcePicker, StarterPane, TemplatePane, type Way } from "./new-service-source";
 
 /** The function editor loads with its view: the sheet opens on every page. */
 const NewFunction = onDemand(() => import("./new-function").then((m) => m.NewFunction));
@@ -46,8 +46,18 @@ export function nameFrom(s: string) {
   return last.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
 }
 
+/** What New service was asked for with. */
+export interface ServicePreset {
+  /** From a repository's card: the source step is done. */
+  repo?: string;
+  /** From a resource's card: what it starts linked to (`kind:ref`). */
+  links?: string[];
+  /** One of the other ways to deploy (the Add menu's Template). */
+  way?: Exclude<Way, "image">;
+}
+
 /**
- * New service, in the canvas's sheet, in two steps (Railway's and Vercel's import). First where
+ * New service, in the canvas's popup, in two steps (Railway's and Vercel's import). First where
  * the code is: one searched list of repositories, a pasted Git URL or image, a folder, a starter,
  * a template. Then what roll read from it (the build plan rolld detects, shown before anything is
  * made, so the build is never magic), its name and its databases; everything roll has a default
@@ -64,8 +74,7 @@ export function NewServiceSheet({
 }: {
   project: WorkspaceProject;
   spot: { x: number; y: number };
-  /** Asked for from a card: a repository to deploy (the source step is done), or resources (`kind:ref`) it starts linked to. */
-  preset?: { repo?: string; links?: string[] };
+  preset?: ServicePreset;
   onClose: () => void;
   onCreated: (s: Service) => void;
   /** A file's services made (already on the canvas). */
@@ -73,10 +82,10 @@ export function NewServiceSheet({
 }) {
   // What's typed is kept for the tab's life (closing the sheet by accident loses nothing), per
   // project and per card it was asked from; a made service forgets it. A registry password never.
-  const draftAt = `new-service:${project.id}:${preset?.repo ?? ""}:${(preset?.links ?? []).join(",")}:`;
+  const draftAt = `new-service:${project.id}:${preset?.repo ?? ""}:${(preset?.links ?? []).join(",")}:${preset?.way ?? ""}:`;
   const draft = (k: string) => draftAt + k;
   const errId = useId();
-  const [view, setView] = useDraft<View>(draft("view"), () => preset?.repo ? "set" : "pick");
+  const [view, setView] = useDraft<View>(draft("view"), () => (preset?.repo ? "set" : (preset?.way ?? "pick")));
   const [from, setFrom] = useDraft<From>(draft("from"), () => "repo");
   const install = useInstallLine();
   const [repos, setRepos] = useState<Repo[] | null>(null);
@@ -369,6 +378,8 @@ export function NewServiceSheet({
     }
   };
 
+  const back = () => setView(view === "file" ? "template" : "pick");
+  const box = useStepFocus(view);
   const folders = roots?.key === rootsKey ? roots.list : [];
   const inFolders = pickedRoots.length ? pickedRoots : root ? [root] : [];
   const detectedPort = read?.plan?.port;
@@ -382,18 +393,15 @@ export function NewServiceSheet({
   return (
     // Enter in one of the review's fields deploys, as the button does once everything is filled in.
     <div className="contents" onKeyDown={view === "set" ? enterSubmits(ready, () => void create()) : undefined}>
-      <Head
-        tile={<KindTile kind="service" size={30} />}
-        title="New service"
-        sub={view === "pick" ? (starts ? `Where is the code? It starts linked to ${starts}.` : "Where is the code?") : view === "set" ? "Check it over, then deploy" : "Your code, scales to zero"}
-        onClose={onClose}
-      />
-      <div className="flex min-h-0 flex-1 flex-col border-t border-line">
+      {/* Escape is Back in a step; from the list it closes the popup. */}
+      <div ref={box} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none" onKeyDown={(e) => view !== "pick" && e.key === "Escape" && !e.defaultPrevented && (e.stopPropagation(), back())}>
         {view === "pick" && (
           <SourcePicker
             repos={repos}
             error={reposError}
             inProject={inProject}
+            sub={starts ? `It starts linked to ${starts}` : undefined}
+            onClose={onClose}
             onRepo={(full) => choose({ from: "repo", repo: full })}
             onGit={(url) => choose({ from: "git", git: url })}
             onImage={(ref) => choose({ from: "image", image: ref })}
@@ -403,7 +411,7 @@ export function NewServiceSheet({
         )}
         {view === "starter" && (
           <>
-            <Back title="Start from a starter" onBack={() => setView("pick")} />
+            <MakeHead title="Start from a starter" onBack={back} backLabel="Back to the sources" onClose={onClose} />
             <StarterPane
               onPicked={(full) => {
                 setReload((n) => n + 1);
@@ -414,8 +422,8 @@ export function NewServiceSheet({
         )}
         {view === "folder" && (
           <>
-            <Back title="A folder from this computer" onBack={() => setView("pick")} />
-            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+            <MakeHead title="A folder from this computer" onBack={back} backLabel="Back to the sources" onClose={onClose} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-4 [scrollbar-width:none]">
               <FolderDeploy env="production" make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })} onDeployed={(_, s) => s && (forgetDrafts(draftAt), onCreated(s))} />
               <Label>Or from the app&apos;s directory, in a terminal</Label>
               <CopyField shown={`roll up --project ${shellQuote(project.name)}`} value={`roll up --project ${shellQuote(project.name)}`} />
@@ -429,30 +437,38 @@ export function NewServiceSheet({
         )}
         {view === "function" && (
           <>
-            <Back title="A function" onBack={() => setView("pick")} />
-            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+            <MakeHead title="A function" onBack={back} backLabel="Back to the sources" onClose={onClose} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-4 [scrollbar-width:none]">
               <NewFunction project={project.id} spot={spot} onCreated={(s) => (forgetDrafts(draftAt), onCreated(s))} />
               <Label>Or from a terminal</Label>
               <CopyField shown="roll apps function index.ts" value={`roll apps function index.ts --project ${shellQuote(project.name)}`} />
             </div>
           </>
         )}
+        {view === "template" && (
+          <>
+            <MakeHead title="Deploy a template" onBack={back} backLabel="Back to the sources" onClose={onClose} />
+            <TemplatePane project={project.id} onFile={() => setView("file")} />
+          </>
+        )}
         {view === "file" && (
           <>
-            <Back title="A template or a file" onBack={() => setView("pick")} />
-            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
-              <Label>A template</Label>
-              <TemplateList project={project.id} className="grid grid-cols-2 gap-1.5" />
+            <MakeHead title="From a file" onBack={back} backLabel="Back to the templates" onClose={onClose} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-4 [scrollbar-width:none]">
               <ImportPane project={project} spot={spot} onDone={onImported} />
             </div>
           </>
         )}
         {view === "set" && (
           <>
-            <Back title={from === "repo" ? repo : from === "git" ? git.replace(/^https:\/\//, "").replace(/\.git$/, "") || "A Git URL" : image.trim() || "Docker image"} onBack={() => setView("pick")}>
-              <span className="pr-1.5 text-[10.5px] text-subtle">{from === "repo" ? "repository" : from === "git" ? "Git URL" : "image"}</span>
-            </Back>
-            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+            <MakeHead
+              mark={<RepoMark host={from === "repo" ? (repos?.find((r) => r.full_name === repo)?.source ?? "native") : "git"} />}
+              title={from === "repo" ? repo : from === "git" ? git.replace(/^https:\/\//, "").replace(/\.git$/, "") || "A Git URL" : image.trim() || "Docker image"}
+              onBack={back}
+              backLabel="Back to the sources"
+              onClose={onClose}
+            />
+            <div className="rise min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-4 [scrollbar-width:none]">
               {from === "image" && (
                 <>
                   <Label>Image</Label>
@@ -730,30 +746,22 @@ export function NewServiceSheet({
           </>
         )}
       </div>
-      <div className="flex items-center gap-2 border-t border-line px-3 py-2">
-        <span className="mr-auto min-w-0 text-[11px] leading-snug text-subtle">
-          {view === "pick" ? "Nothing is made until you deploy." : view === "folder" ? "Nothing is made until you drop or run it." : view === "function" ? "Deploys to production when it's made." : view === "file" ? "A project's roll.toml, or a Compose file." : view === "starter" ? "Makes the repository; the service comes next." : "Deploys to production when it's made."}
-          {quote && view === "set" && (
-            <span className="font-mono" title={quote.note}>
-              {" "}
-              {quote.scales_to_zero ? "Free while asleep" : `$${quote.idle_hour.toFixed(3)}/h idle`}, at most ${quote.month.most.toFixed(2)}/mo.
-            </span>
-          )}
-        </span>
-        <button onClick={onClose} className="shrink-0 rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
-          {view === "folder" ? "Done" : "Cancel"}
-        </button>
-        {view === "set" && (
-          <button
-            onClick={create}
-            disabled={!ready}
-            className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
-          >
-            {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
+      {view === "set" && (
+        <div className="flex shrink-0 items-center gap-3 border-t border-line py-2.5 pr-3 pl-4">
+          <span className="mr-auto min-w-0 text-[12px] leading-snug text-muted">
+            {quote ? (
+              <span title={quote.note}>
+                {quote.scales_to_zero ? "Free while asleep" : `$${quote.idle_hour.toFixed(3)}/h idle`}, at most ${quote.month.most.toFixed(2)}/mo
+              </span>
+            ) : (
+              "Deploys to production"
+            )}
+          </span>
+          <MakeButton busy={busy} disabled={!ready} onClick={() => void create()}>
             {busy ? step || "Deploying…" : "Deploy"}
-          </button>
-        )}
-      </div>
+          </MakeButton>
+        </div>
+      )}
     </div>
   );
 }

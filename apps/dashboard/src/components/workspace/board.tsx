@@ -23,8 +23,6 @@ type View = { x: number; y: number; k: number };
 
 const MIN_K = 0.4;
 const MAX_K = 1.5;
-/** How far the field's canvas runs past the board on the left, so the dots still show beside a panel that slid the canvas over. */
-const BLEED = 320;
 /** A button's zoom and a fit ease this long (ms). */
 const GLIDE = 220;
 const clampK = (k: number) => Math.min(MAX_K, Math.max(MIN_K, k));
@@ -47,7 +45,6 @@ export function Board({
   traffic = [],
   busy,
   extent,
-  shift = 0,
   cover = 0,
   foot = 0,
   centre,
@@ -68,8 +65,6 @@ export function Board({
   busy?: ReadonlySet<string>;
   /** More of the canvas a fit keeps in view than the cards themselves (what's drawn around a sketch). */
   extent?: { x0: number; y0: number; x1: number; y1: number };
-  /** Move the canvas right by this much (a panel open on the left), sliding with it. */
-  shift?: number;
   /** How much of the board's right a panel covers: the card that's open comes out from under it. */
   cover?: number;
   /** How much of the board's bottom a bar covers (the dock): an opened card comes out from under it too. */
@@ -100,8 +95,6 @@ export function Board({
   const touched = useRef(false);
   const [zoom, setZoom] = useState(1);
   const [hovered, setHovered] = useState<string | null>(null);
-  const shiftRef = useRef(shift);
-  shiftRef.current = shift;
   const cardsRef = useRef(cards);
   cardsRef.current = cards;
   const extentRef = useRef(extent);
@@ -136,7 +129,7 @@ export function Board({
   // The field lives as long as the canvas does (a phone's list has none).
   useEffect(() => {
     if (narrow || !ground.current || !root.current) return;
-    const f = new BoardField(ground.current, root.current, BLEED);
+    const f = new BoardField(ground.current, root.current);
     field.current = f;
     f.setView(view.current);
     // Follow light/dark switches.
@@ -196,7 +189,7 @@ export function Board({
   /** The board's own box, less what a panel on its left covers. */
   const room = () => {
     const r = root.current?.getBoundingClientRect();
-    return { left: (r?.left ?? 0) + shiftRef.current, top: r?.top ?? 0, w: Math.max(0, (r?.width ?? 0) - shiftRef.current), h: r?.height ?? 0 };
+    return { left: r?.left ?? 0, top: r?.top ?? 0, w: r?.width ?? 0, h: r?.height ?? 0 };
   };
 
   const zoomAt = (k: number, sx: number, sy: number, animate = false) => {
@@ -255,7 +248,7 @@ export function Board({
   const toWorld = (clientX: number, clientY: number) => {
     const r = room();
     const v = view.current;
-    return { at: { x: (clientX - r.left - v.x) / v.k, y: (clientY - r.top - v.y) / v.k }, screen: { x: clientX - r.left + shiftRef.current, y: clientY - r.top } };
+    return { at: { x: (clientX - r.left - v.x) / v.k, y: (clientY - r.top - v.y) / v.k }, screen: { x: clientX - r.left, y: clientY - r.top } };
   };
 
   /** A press on empty canvas: a drag pans, a click clears the selection. */
@@ -356,8 +349,8 @@ export function Board({
       onDoubleClick={addAt}
       onContextMenu={addAt}
     >
-      <div className="absolute inset-0 transition-transform duration-300 ease-drawer motion-reduce:transition-none" style={{ transform: shift ? `translateX(${shift}px)` : undefined }}>
-        <canvas ref={ground} aria-hidden className="pointer-events-none absolute inset-y-0 right-0 h-full" style={{ left: -BLEED, width: `calc(100% + ${BLEED}px)` }} />
+      <div className="absolute inset-0">
+        <canvas ref={ground} aria-hidden className="pointer-events-none absolute inset-0 size-full" />
         <div ref={world} className="absolute top-0 left-0 size-0 origin-top-left will-change-transform">
           {cards.map((c) => (
             <Node
@@ -388,8 +381,7 @@ export function Board({
         </div>
       </div>
       <div
-        className="absolute bottom-3 left-3 z-10 flex items-center gap-0.5 rounded-lg border border-line-2 bg-sheet p-0.5 shadow-card inset-shadow-highlight transition-transform duration-300 ease-drawer motion-reduce:transition-none"
-        style={{ transform: shift ? `translateX(${shift}px)` : undefined }}
+        className="absolute bottom-3 left-3 z-10 flex items-center gap-0.5 rounded-lg border border-line-2 bg-sheet p-0.5 shadow-card inset-shadow-highlight"
         role="group"
         aria-label="Canvas view"
       >

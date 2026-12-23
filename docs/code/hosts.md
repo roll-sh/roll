@@ -362,9 +362,10 @@ go with the repo.
 
 ### In the dashboard
 
-- **Connect a repository.** A project's *Add a repository* (and *New project*) lists GitHub
-  first, then the owner's connections, then every other host this server connects to, then *Any
-  git remote*. Choosing a host asks for exactly what it needs (an address only where it has no
+- **Connect a repository.** A project's *Add a repository* (and *New project*) lists what's
+  on roll, then GitHub's, the last pushed to first. *From another host*, at the list's foot, has
+  the owner's connections, then every other host this server connects to, then *Any git remote*.
+  Choosing a host asks for exactly what it needs (an address only where it has no
   public one, the credential fields it takes) and says which token to create, with which scopes,
   linking to the host's own page for it. The token is a password field, sent once and never shown
   again or kept in the browser. Then the connection's repositories are listed, searchable and a

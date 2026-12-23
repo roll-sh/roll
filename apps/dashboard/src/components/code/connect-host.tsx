@@ -8,13 +8,14 @@
  * echoed back, never kept in browser storage.
  */
 
-import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lucide-react";
+import { ArrowUpRight, LoaderCircle } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
 import { HOSTS, remoteHost, remoteUrlProblem } from "@/lib/hosts";
-import { Connecting, enterSubmits } from "../ui";
+import { enterSubmits } from "../ui";
 import { walkArrows } from "../menu-keys";
-import { HostIcon } from "./host-mark";
+import { PickRow, PickRowsLoading, SearchField } from "../workspace/pick-row";
+import { RepoMark } from "./host-mark";
 
 export const field =
   "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60";
@@ -362,60 +363,29 @@ export function HostRepoList({ owner, connection, onPick, className = "" }: { ow
 
   return (
     <div className={`flex min-h-0 flex-col ${className}`} onKeyDown={walkArrows}>
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2.5 text-subtle">
-        <Search className="size-3.5 shrink-0" />
-        <input
-          ref={input}
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
-            e.preventDefault();
-            if (first) onPick(first);
-          }}
-          placeholder={`Search ${where}…`}
-          aria-label={`Search ${where} repositories`}
-          spellCheck={false}
-          autoComplete="off"
-          className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
-        />
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]" aria-busy={repos === null}>
+      <div className="h-1 shrink-0" />
+      <SearchField ref={input} value={q} onChange={setQ} onEnter={() => first && onPick(first)} placeholder={`Search ${where}`} label={`Search ${where} repositories`} />
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5 [scrollbar-width:none]" aria-busy={repos === null}>
         {repos === null && (
-          <div className="px-2 py-2">
-            <Connecting shape="lines" rows={3} label={`Asking ${where}…`} />
-          </div>
+          <>
+            <span className="sr-only" role="status">{`Asking ${where}…`}</span>
+            <PickRowsLoading />
+          </>
         )}
         {repos?.map((r) => {
           const ok = offered(r);
           return (
-            <button
+            <PickRow
               key={r.id}
-              type="button"
+              mark={<RepoMark host={connection.kind} />}
+              title={<span className="font-medium">{r.path}</span>}
+              tip={r.can_push === false && !r.connected_repo ? "This token can't push to it, so roll couldn't send landings back" : (r.description ?? undefined)}
+              locked={r.private}
+              note={r.connected_repo ? `Connected as ${r.connected_repo}` : r.archived ? "Archived" : r.can_push === false ? "This token can't push" : undefined}
+              action={r.connected_repo ? undefined : "Import"}
               disabled={!ok}
               onClick={() => onPick(r)}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07] disabled:hover:bg-transparent"
-            >
-              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-muted inset-shadow-highlight">
-                <HostIcon kind={connection.kind} />
-              </span>
-              <span className={`min-w-0 flex-1 leading-tight ${ok ? "" : "opacity-60"}`}>
-                <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
-                  <span className="truncate font-mono text-[12px]">{r.path}</span>
-                  {r.private && <Lock className="size-3.5 shrink-0 text-subtle" aria-label="private" />}
-                </span>
-                <span className="block truncate text-[11px] text-subtle">
-                  {r.connected_repo
-                    ? `Connected as ${r.connected_repo}`
-                    : r.archived
-                      ? `Archived on ${where}`
-                      : r.can_push === false
-                        ? "This token can't push to it, so roll couldn't send landings back"
-                        : (r.description ?? r.default_branch ?? "")}
-                </span>
-              </span>
-              {r.connected_repo ? <Check className="size-3.5 shrink-0 text-accent" aria-hidden /> : !ok && <CircleSlash className="size-3.5 shrink-0 text-subtle" aria-hidden />}
-            </button>
+            />
           );
         })}
         {repos?.length === 0 && !error && (
@@ -521,16 +491,11 @@ export function GitRemoteForm({
   );
 }
 
-/** What a plain remote gives and what it can't, in two lines. */
+/** What a plain remote gives and what it can't. */
 export function RemoteTerms({ id }: { id?: string }) {
   return (
-    <div id={id} className="grid gap-1.5 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] leading-relaxed text-muted inset-shadow-highlight sm:grid-cols-2">
-      <p>
-        <span className="font-medium text-fg">Gives</span> its history, imported byte for byte, and every landing pushed back to its default branch.
-      </p>
-      <p>
-        <span className="font-medium text-fg">Can&apos;t</span> bring merge requests or issues, and has no webhook: roll looks every minute.
-      </p>
-    </div>
+    <p id={id} className="text-[12px] leading-relaxed text-pretty text-muted">
+      Its history comes into roll, and what lands is pushed back to its default branch. There are no merge requests or issues, and no webhook: roll looks every minute.
+    </p>
   );
 }

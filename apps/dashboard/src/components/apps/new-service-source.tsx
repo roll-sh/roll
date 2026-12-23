@@ -1,12 +1,16 @@
-import { ArrowLeft, ChevronRight, FileText, FolderUp, GitBranch, Image, LoaderCircle, Search, Sparkles } from "lucide-react";
+import { Database, FileCode2, FileUp, FolderUp, GitBranch, Image, LayoutTemplate, LoaderCircle, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
 import { STARTERS, starterFiles } from "@/lib/starters";
+import { TEMPLATES } from "@/lib/templates";
 import { walkArrows } from "../menu-keys";
-import { Label } from "../workspace/inspector";
+import { RepoMark } from "../code/host-mark";
+import { FootButton, Group, MakeButton, MakeHead, PickFoot, PickRow, PickRowsLoading, SearchField, Tile } from "../workspace/pick-row";
+import { RepoName } from "../workspace/repo-picker";
+import { Label } from "../workspace/sheet-rows";
 
 /** The ways to a service that aren't a repository picked from the list. */
-export type Way = "image" | "folder" | "function" | "starter" | "file";
+export type Way = "image" | "folder" | "function" | "starter" | "template" | "file";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export const GIT_URL = /^https:\/\/[^/@\s]+\/\S+$/;
@@ -14,56 +18,20 @@ export const GIT_URL = /^https:\/\/[^/@\s]+\/\S+$/;
 const IMAGE = /^[a-z0-9][a-z0-9._-]*(:\d+)?(\/[a-z0-9._-]+)*(:[\w.-]+|@sha256:[a-f0-9]+)?$/i;
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle focus:border-accent/60";
 
-const Tile = ({ children }: { children: ReactNode }) => (
-  <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">{children}</span>
-);
-
-/** One thing to pick: what it is, a line about it, and where it leads. */
-function Row({ icon, title, sub, right, busy, onClick }: { icon: ReactNode; title: string; sub?: string; right?: string; busy?: boolean; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={busy}
-      className="group/row flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07] disabled:opacity-60"
-    >
-      <Tile>{icon}</Tile>
-      <span className="min-w-0 flex-1 leading-tight">
-        <span title={title} className="block truncate text-[12.5px] font-medium">{title}</span>
-        {sub && <span title={sub} className="block truncate text-[11px] text-subtle">{sub}</span>}
-      </span>
-      {right && <span className="shrink-0 text-[10.5px] text-subtle">{right}</span>}
-      {busy ? <LoaderCircle className="size-3.5 shrink-0 animate-spin text-accent motion-reduce:animate-none" /> : <ChevronRight className="size-3.5 shrink-0 text-subtle transition-transform duration-150 group-hover/row:translate-x-0.5 motion-reduce:transition-none" />}
-    </button>
-  );
-}
-
-const Group = ({ children }: { children: ReactNode }) => <div className="px-2 pt-3 pb-1 text-[10.5px] font-medium text-subtle first:pt-1">{children}</div>;
-
-/** A sub-step's bar: back to the sources, and what this one is. */
-export function Back({ title, onBack, children }: { title: string; onBack: () => void; children?: ReactNode }) {
-  return (
-    <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-line px-2">
-      <button type="button" onClick={onBack} aria-label="Back to the sources" title="Pick another source" className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
-        <ArrowLeft className="size-3.5" />
-      </button>
-      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{title}</span>
-      {children}
-    </div>
-  );
-}
-
 /**
  * New service's first step: where the code is. One list, searched from one field (Vercel's and
  * Railway's import): roll code's repositories (the project's first), GitHub's that roll's App can
- * see (imported on the way), a Git URL or an image typed or pasted into the search, then the
- * other ways (an image, a folder from this computer, a starter, a template or a file). Nothing
- * is asked here that roll can read from the code afterwards.
+ * see (imported on the way), a Git URL or an image typed or pasted into the search. The other ways
+ * (an image, a folder from this computer, a function, a starter, a template) are the list's foot,
+ * and rows once they're searched for (a file too, which is otherwise in the templates' foot).
+ * Nothing is asked here that roll can read from the code afterwards.
  */
 export function SourcePicker({
   repos,
   error,
   inProject,
+  sub,
+  onClose,
   onRepo,
   onGit,
   onImage,
@@ -75,6 +43,9 @@ export function SourcePicker({
   /** Why there are none to list (roll code didn't answer). */
   error: string | null;
   inProject: Set<string>;
+  /** Under the title (what the service starts linked to). */
+  sub?: string;
+  onClose: () => void;
   onRepo: (fullName: string) => void;
   onGit: (url: string) => void;
   onImage: (image: string) => void;
@@ -101,14 +72,15 @@ export function SourcePicker({
   // GitHub's, less what roll code already mirrors (those are in the list above).
   const have = new Set((repos ?? []).map((r) => r.full_name));
   const theirs = github.repos.filter((g) => !(g.repo.connected_repo && have.has(g.repo.connected_repo)) && match(g.repo.full_name));
-  const ways: { way: Way; icon: ReactNode; title: string; sub: string; words: string }[] = [
-    { way: "image", icon: <Image className="size-3.5" />, title: "Docker image", sub: "From any registry, pinned by digest", words: "docker image container registry" },
-    { way: "folder", icon: <FolderUp className="size-3.5" />, title: "A folder from this computer", sub: "Drop it here, or roll up from a terminal", words: "folder upload drop cli roll up local" },
-    { way: "function", icon: <FileText className="size-3.5" />, title: "A function", sub: "One file, edited here: no repository", words: "function serverless lambda edit code index.ts inline" },
-    { way: "starter", icon: <Sparkles className="size-3.5" />, title: "Start from a starter", sub: `A new repository with ${STARTERS.slice(0, 3).map((s) => s.name).join(", ")}…`, words: `starter new template ${STARTERS.map((s) => s.name).join(" ")}` },
-    { way: "file", icon: <FileText className="size-3.5" />, title: "A template or a file", sub: "n8n, Umami…, or a Compose file or roll.toml", words: "template compose roll.toml file import" },
+  const ways: { way: Way; icon: ReactNode; title: string; short: string; sub: string; words: string }[] = [
+    { way: "image", icon: <Image className="size-3.5" />, title: "Docker image", short: "Image", sub: "From any registry, pinned by digest", words: "docker image container registry" },
+    { way: "folder", icon: <FolderUp className="size-3.5" />, title: "A folder from this computer", short: "Folder", sub: "Drop it here, or roll up from a terminal", words: "folder upload drop cli roll up local" },
+    { way: "function", icon: <FileCode2 className="size-3.5" />, title: "A function", short: "Function", sub: "One file, edited here: no repository", words: "function serverless lambda edit code index.ts inline" },
+    { way: "starter", icon: <Sparkles className="size-3.5" />, title: "Start from a starter", short: "Starter", sub: `A new repository with ${STARTERS.slice(0, 3).map((s) => s.name).join(", ")}…`, words: `starter new template ${STARTERS.map((s) => s.name).join(" ")}` },
+    { way: "template", icon: <LayoutTemplate className="size-3.5" />, title: "A template", short: "Template", sub: "n8n, Umami, Metabase…", words: "template" },
+    { way: "file", icon: <FileUp className="size-3.5" />, title: "A file", short: "File", sub: FILES, words: "compose roll.toml render fly railway heroku file import" },
   ];
-  const shown = ways.filter((w) => !text || (!url && (w.title + w.words).toLowerCase().includes(text.toLowerCase())));
+  const shown = ways.filter((w) => !!text && (!url && (w.title + w.words).toLowerCase().includes(text.toLowerCase())));
   const nothing = !url && !image && !mine.length && !theirs.length && !shown.length;
 
   const bring = async (g: (typeof github.repos)[number]) => {
@@ -142,62 +114,71 @@ export function SourcePicker({
   };
 
   return (
-    <div className="contents" onKeyDown={walkArrows}>
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2.5 text-subtle">
-        <Search className="size-3.5 shrink-0" />
-        <input
-          ref={input}
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), first())}
-          placeholder="Find a repository, or paste a Git URL or an image"
-          aria-label="Find a repository, or paste a Git URL or an image"
-          spellCheck={false}
-          className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none placeholder:text-subtle"
-        />
-      </div>
-      <div className="rise min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]">
-        {url && <Row icon={<GitBranch className="size-3.5" />} title="Deploy this Git URL" sub={url} onClick={() => onGit(url)} />}
-        {(mine.length > 0 || (!text && (repos === null || !!error || repos.length === 0))) && <Group>Repositories</Group>}
+    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={walkArrows}>
+      <MakeHead title="New service" sub={sub} onClose={onClose} />
+      <SearchField ref={input} value={q} onChange={setQ} onEnter={first} placeholder="Find a repository, or paste a Git URL or an image" label="Find a repository, or paste a Git URL or an image" />
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5 [scrollbar-width:none]">
+        {url && <PickRow mark={<RepoMark host="git" />} title={<span className="font-medium">Deploy this Git URL</span>} sub={url} onClick={() => onGit(url)} />}
+        {image && (
+          <PickRow
+            mark={
+              <Tile>
+                <Image className="size-3.5" />
+              </Tile>
+            }
+            title={<span className="font-medium">Deploy this image</span>}
+            sub={image}
+            onClick={() => onImage(image)}
+          />
+        )}
         {repos === null && !error ? (
-          <p className="shimmer px-2 py-1.5 text-[11.5px] text-subtle" role="status">
-            Loading repositories…
-          </p>
+          <div aria-busy="true">
+            <span className="sr-only" role="status">
+              Loading repositories
+            </span>
+            <PickRowsLoading />
+          </div>
         ) : error ? (
           !text && (
-            <p className="px-2 py-1.5 text-[11.5px] leading-relaxed text-muted" title={error}>
+            <p className="px-2 py-2 text-[12.5px] leading-relaxed text-pretty text-muted" title={error}>
               roll code isn&apos;t answering here, so there are no repositories to list. A Git URL, an image or a folder still deploys.
             </p>
           )
         ) : repos?.length === 0 && !text && !theirs.length ? (
-          <p className="px-2 py-1.5 text-[11.5px] leading-relaxed text-muted">No repositories in roll code yet. Paste a Git URL above, or start from a starter below.</p>
+          <p className="px-2 py-2 text-[12.5px] leading-relaxed text-pretty text-muted">No repositories in roll code yet. Paste a Git URL above, or start from a starter below.</p>
         ) : null}
+        {mine.length > 0 && theirs.length > 0 && <Group>On roll</Group>}
         {mine.map((r) => (
-          <Row key={r.id} icon={<GitBranch className="size-3.5" />} title={r.full_name} right={inProject.has(r.full_name) ? "in this project" : undefined} onClick={() => onRepo(r.full_name)} />
+          <PickRow key={r.id} mark={<RepoMark host={r.source ?? null} />} title={<RepoName full={r.full_name} />} locked={r.visibility === "private"} note={inProject.has(r.full_name) ? "In this project" : undefined} action="Deploy" onClick={() => onRepo(r.full_name)} />
         ))}
         {theirs.length > 0 && (
           <>
             <Group>
-              From GitHub
-              {github.owners.length > 1 && (
-                <label className="ml-2 font-normal">
-                  into{" "}
-                  <select value={github.owner} onChange={(e) => github.setOwner(e.target.value)} aria-label="Import into the owner" className="rounded border border-line-2 bg-canvas px-1 py-px font-mono text-[10.5px] text-fg outline-none">
-                    {github.owners.map((o) => (
-                      <option key={o.name} value={o.name}>
-                        {o.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
+              <span className="flex min-h-5 items-center gap-1.5">
+                GitHub
+                {github.owners.length > 1 && (
+                  <label className="ml-auto font-normal">
+                    Imported into{" "}
+                    <select value={github.owner} onChange={(e) => github.setOwner(e.target.value)} aria-label="Import into the owner" className="rounded border border-line-2 bg-canvas px-1 py-px text-[11px] text-fg outline-none">
+                      {github.owners.map((o) => (
+                        <option key={o.name} value={o.name}>
+                          {o.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </span>
             </Group>
             {theirs.map((g) => (
-              <Row
+              <PickRow
                 key={g.repo.full_name}
-                icon={<GitBranch className="size-3.5" />}
-                title={g.repo.full_name}
-                right={g.repo.connected_repo ? `in roll as ${g.repo.connected_repo}` : importing === g.repo.full_name ? "importing" : "imports, then mirrors"}
+                mark={<RepoMark host="github" />}
+                title={<RepoName full={g.repo.full_name} />}
+                locked={g.repo.private}
+                note={g.repo.connected_repo ? `On roll as ${g.repo.connected_repo}` : undefined}
+                action={g.repo.connected_repo ? "Deploy" : "Import and deploy"}
+                tip={g.repo.connected_repo ? undefined : "Imported into roll, which mirrors it from then on"}
                 busy={importing === g.repo.full_name}
                 onClick={() => void bring(g)}
               />
@@ -205,9 +186,9 @@ export function SourcePicker({
           </>
         )}
         {github.missing && !text && (
-          <p className="px-2 pt-1 pb-0.5 text-[11px] leading-relaxed text-subtle">
+          <p className="px-2 pt-1 pb-0.5 text-[12px] leading-relaxed text-pretty text-subtle">
             {github.missing.why === "unset" ? (
-              "GitHub isn't connected to this roll: once an operator sets up its App, GitHub's repositories are listed here."
+              "GitHub isn't set up on this roll. A repository's Git URL still deploys."
             ) : (
               <>
                 roll&apos;s GitHub App can&apos;t see any repositories yet.{" "}
@@ -223,15 +204,51 @@ export function SourcePicker({
             )}
           </p>
         )}
-        {failed && <p className="mx-2 mt-1 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11.5px] text-danger">{failed}</p>}
-        {image && <Row icon={<Image className="size-3.5" />} title="Deploy this image" sub={image} onClick={() => onImage(image)} />}
-        {shown.length > 0 && <Group>Other ways</Group>}
+        {failed && <p className="mx-2 mt-1 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[12px] text-danger">{failed}</p>}
         {shown.map((w) => (
-          <Row key={w.way} icon={w.icon} title={w.title} sub={w.sub} onClick={() => onWay(w.way)} />
+          <PickRow key={w.way} mark={<Tile>{w.icon}</Tile>} title={<span className="font-medium">{w.title}</span>} sub={w.sub} onClick={() => onWay(w.way)} />
         ))}
-        {nothing && <p className="px-2 py-3 text-[12px] text-subtle">Nothing matches. A Git URL starts with https://.</p>}
+        {nothing && <p className="px-2 py-3 text-[12.5px] text-muted">Nothing matches. A Git URL starts with https://.</p>}
       </div>
+      <PickFoot>
+        {ways.filter((w) => w.way !== "file").map((w) => (
+          <FootButton key={w.way} icon={<span className="contents max-sm:hidden">{w.icon}</span>} label={`${w.title}: ${w.sub}`} onClick={() => onWay(w.way)}>
+            {w.short}
+          </FootButton>
+        ))}
+      </PickFoot>
     </div>
+  );
+}
+
+const FILES = "roll.toml, Compose, render.yaml, fly.toml…";
+
+/** The templates, each deployed into the project from its own page, and a file of one's own. */
+export function TemplatePane({ project, onFile }: { project: string; onFile: () => void }) {
+  return (
+    <>
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5 [scrollbar-width:none]" onKeyDown={walkArrows}>
+        {TEMPLATES.map((t) => (
+          <PickRow
+            key={t.id}
+            mark={
+              <Tile>
+                {t.database ? <Database className="size-3.5" /> : <LayoutTemplate className="size-3.5" />}
+              </Tile>
+            }
+            title={<span className="font-medium">{t.name}</span>}
+            sub={t.database ? "Private to the project" : t.blurb}
+            tip={`${t.blurb}, with ${t.with}`}
+            href={`/dashboard/deploy?template=${t.id}&project=${project}`}
+          />
+        ))}
+      </div>
+      <PickFoot>
+        <FootButton icon={<FileUp />} label={`From a file: ${FILES}`} onClick={onFile}>
+          From a file
+        </FootButton>
+      </PickFoot>
+    </>
   );
 }
 
@@ -324,54 +341,54 @@ export function StarterPane({ onPicked }: { onPicked: (fullName: string) => void
   };
 
   return (
-    <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
-      <div role="radiogroup" aria-label="Starter" className="grid grid-cols-2 gap-1.5">
-        {STARTERS.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            role="radio"
-            aria-checked={id === s.id}
-            onClick={() => setId(s.id)}
-            className={`rounded-lg border px-2.5 py-2 text-left transition-colors duration-150 ${id === s.id ? "border-accent/60 bg-accent/[0.06]" : "border-line-2 hover:border-line-3"}`}
-          >
-            <span className="block text-[12.5px] font-medium">{s.name}</span>
-            <span className="block truncate text-[11px] text-subtle" title={s.blurb}>{s.blurb}</span>
-          </button>
-        ))}
+    <>
+      <div className="rise min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-4 [scrollbar-width:none]">
+        <div role="radiogroup" aria-label="Starter" className="grid grid-cols-2 gap-1.5">
+          {STARTERS.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="radio"
+              aria-checked={id === s.id}
+              onClick={() => setId(s.id)}
+              className={`rounded-lg border px-2.5 py-2 text-left transition-colors duration-150 ${id === s.id ? "border-accent/60 bg-accent/[0.06]" : "border-line-2 hover:border-line-3"}`}
+            >
+              <span className="block text-[12.5px] font-medium">{s.name}</span>
+              <span className="block truncate text-[11px] text-subtle" title={s.blurb}>{s.blurb}</span>
+            </button>
+          ))}
+        </div>
+        {owners?.length === 0 ? (
+          <p className="mt-4 text-[11.5px] leading-relaxed text-muted">A starter becomes a new repository in roll code, and this account has no owner there to hold one yet.</p>
+        ) : (
+          <>
+            <Label>
+              Repository name <span className="font-normal">private, in roll code</span>
+            </Label>
+            <div className="flex gap-1.5">
+              {(owners?.length ?? 0) > 1 && (
+                <select value={owner} onChange={(e) => setOwner(e.target.value)} className={`${field} w-28 shrink-0`} aria-label="Repo owner">
+                  {owners!.map((o) => (
+                    <option key={o.name} value={o.name}>
+                      {o.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && owner && !busy && void go()} placeholder={`my-${starter.id}`} className={`${field} min-w-0 flex-1`} spellCheck={false} aria-label="Repo name" />
+            </div>
+          </>
+        )}
+        {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
       </div>
-      {owners?.length === 0 ? (
-        <p className="mt-4 text-[11.5px] leading-relaxed text-muted">A starter becomes a new repository in roll code, and this account has no owner there to hold one yet.</p>
-      ) : (
-        <>
-          <Label>
-            Repository name <span className="font-normal">private, in roll code</span>
-          </Label>
-          <div className="flex gap-1.5">
-            {(owners?.length ?? 0) > 1 && (
-              <select value={owner} onChange={(e) => setOwner(e.target.value)} className={`${field} w-28 shrink-0`} aria-label="Repo owner">
-                {owners!.map((o) => (
-                  <option key={o.name} value={o.name}>
-                    {o.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <input value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && owner && !busy && void go()} placeholder={`my-${starter.id}`} className={`${field} min-w-0 flex-1`} spellCheck={false} aria-label="Repo name" />
-          </div>
-          <button
-            type="button"
-            onClick={() => void go()}
-            disabled={busy || !owner}
-            className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-fg text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
-          >
-            {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
+      {owners?.length !== 0 && (
+        <div className="flex shrink-0 items-center gap-3 border-t border-line py-2.5 pr-3 pl-4">
+          <span className="mr-auto min-w-0 text-[12px] text-muted">Next, check it over and deploy.</span>
+          <MakeButton busy={busy} disabled={!owner} onClick={() => void go()}>
             {busy ? "Creating…" : "Create repository"}
-          </button>
-          <p className="mt-2 text-[11px] leading-relaxed text-subtle">Its first commit is the starter. The next step checks it over and deploys it.</p>
-        </>
+          </MakeButton>
+        </div>
       )}
-      {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
-    </div>
+    </>
   );
 }

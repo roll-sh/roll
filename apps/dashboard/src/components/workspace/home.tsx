@@ -13,7 +13,7 @@ import { useContextBilling } from "@/lib/billing-summary";
 import { AppShell } from "../app-shell";
 import { onDemand } from "../on-demand";
 import { LoadFailed } from "../loading";
-import { threadsOf, useAgentsState } from "./agents";
+import { threadsOf, useAgents } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
 import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton } from "./home-panels";
 import { openNewProject } from "./new-project-open";
@@ -55,7 +55,7 @@ export function Home() {
   const projects = listed.map((r) => r.project);
   const inventory = personal ? ws.inventory : context.inventory;
   const billing = useContextBilling();
-  const { data: agents } = useAgentsState();
+  const agents = useAgents();
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
   const org = personal ? null : (orgs.orgs.find((o) => o.id === orgs.scope)?.name ?? null);
