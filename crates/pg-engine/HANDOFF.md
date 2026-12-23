@@ -41829,6 +41829,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Integer hash groups on exact bitmaps (agent 365, cand/a365-13b, 2026-12-23)
+
+A HashAggregate on one integer column can group exact bitmap chunks in heap order for
+counts and bounded numeric sums. Require visible pages, normal line pointers and an
+exact residual filter. Keep HOT redirects and fallible expressions on the row path.
+Dropped the late one-group-per-entry bound from 13. It read 25k entries before refusing
+100 groups at 4 MB. Check PostgreSQL's hash size estimate first. Follow actual simplehash
+growth and group memory as rows arrive. On unexpected spill, partition the original rows
+using the saved keys. This refetches heap rows but charges the bitmap only once.
+All 11,004 comparisons matched base, including 658 statistics queries. There were 502
+existing differences from 18.6. All 22 SF 0.05 ordered outputs and q15 plans match 18.6.
+Merged PGO saved 53% of q15 wall and 4.18% overall. SF 0.2 and SF1 exceed the 400k model
+limit and keep their old path. SF1 +3.33% wall reversed in a 31-run profile. Watch q20.
+See ~/.cache/a365/round13b/review.md and round13bp/inter.md. Next is q16's hash probe.
+
 ## Batched composite key prefixes (agent 365, cand/a365-12e, 2026-12-22)
 
 Inner and left joins batch probes of a modelled btree prefix with distinct complete keys.
