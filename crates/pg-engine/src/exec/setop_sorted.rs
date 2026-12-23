@@ -1024,12 +1024,18 @@ impl<T> Merge<T> {
         } else if let Some(&arm) = self.heap.first() {
             // ExecMergeAppend advances the last winner on the next call. A LIMIT
             // may stop before that comparison (and its record type error).
+            // With one arm left its head was just taken and its next row
+            // wins unconditionally. Pass it straight to Unique.
+            if self.heap.len() == 1 {
+                let row = pull(arm)?;
+                if row.is_none() {
+                    self.heap.clear();
+                }
+                return Ok(row);
+            }
             self.head[arm] = pull(arm)?;
             if self.head[arm].is_none() {
                 self.heap.swap_remove(0);
-                if self.heap.is_empty() {
-                    return Ok(None);
-                }
             }
             self.sink(0, cmp)?;
         }

@@ -1259,25 +1259,39 @@ impl Merge {
                 return Ok(self.replace_top_packed(t, tk));
             }
         }
-        let n = self.heap.len();
+        // Choose once per replacement. A text key can make two comparisons at
+        // every level of the heap, neither of which needs a record type test.
+        match &self.records {
+            Some(records) => Self::replace_by(&mut self.heap, t, |a, b| records.tagged(a, b, keys, ctx)),
+            None if self.bpchar.is_empty() => Self::replace_by(&mut self.heap, t, |a, b| cmp(a, b, keys, ctx)),
+            None => Self::replace_by(&mut self.heap, t, |a, b| cmp_bpchar(a, b, keys, &self.bpchar, ctx)),
+        }
+    }
+
+    fn replace_by(
+        heap: &mut [(Row, usize, u32)],
+        t: (Row, usize, u32),
+        compare: impl Fn(&Row, &Row) -> Result<Ordering>,
+    ) -> Result<(Row, u32)> {
+        let n = heap.len();
         let mut i = 0;
         loop {
             let mut j = 2 * i + 1;
             if j >= n {
                 break;
             }
-            if j + 1 < n && self.compare(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)? == Ordering::Greater {
+            if j + 1 < n && compare(&heap[j].0, &heap[j + 1].0)? == Ordering::Greater {
                 j += 1;
             }
-            let o = self.compare(&t.0, &self.heap[j].0, keys, ctx)?;
+            let o = compare(&t.0, &heap[j].0)?;
             if o != Ordering::Greater {
                 break;
             }
-            self.heap.swap(i, j);
+            heap.swap(i, j);
             i = j;
         }
         // (The old top sank to `i` through the swaps: `t` takes its place.)
-        let old = std::mem::replace(&mut self.heap[i], t);
+        let old = std::mem::replace(&mut heap[i], t);
         Ok((old.0, old.2))
     }
 
