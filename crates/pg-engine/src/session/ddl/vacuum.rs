@@ -852,26 +852,40 @@ impl Ddl<'_, '_> {
             let start = crate::storage::keys::index_prefix(t.oid, 0);
             let end = crate::storage::keys::prefix_end(&start);
             let snap = self.ctx.txn.borrow().snapshot_ts();
-            // (Read as it goes: a big table's rows aren't held.)
-            let scan = self.ctx.txn.borrow().scan(&start, &end);
+            // Only row headers and values matter here. TxnScan still resolves
+            // external values and merges any writes from this transaction.
+            let mut scan = self.ctx.txn.borrow().scan(&start, &end);
             let none = std::collections::HashSet::new();
             let (mut rows, mut xmins, mut external) = (0usize, (u64::MAX, 0u64), false);
-            for r in scan {
-                let (_, v) = r?;
-                let x = crate::exec::scan::row_xmin(&v)?;
-                rows += 1;
-                xmins = (xmins.0.min(x), xmins.1.max(x));
-                // (Values out of line, or a row big enough that its values could be.)
-                external |= crate::storage::toast::has_external(&v) || v.len() > crate::exec::sizing::TOAST_THRESHOLD;
-                let frozen_page = !frozen_blocks.is_empty()
-                    && crate::exec::scan::stored_tid(&v).is_some_and(|(b, _)| frozen_blocks.contains(&b));
-                if main && x >= old && x < new && !frozen_page {
-                    new = x;
+            let types: Vec<_> = t.columns.iter().map(|c| c.ty.clone()).collect();
+            let nulled: Vec<_> = t.columns.iter().map(|c| c.virtual_gen || c.dropped).collect();
+            let mut batch = crate::storage::batch::RowBatch::default();
+            loop {
+                batch.clear();
+                scan.fill_values(&mut batch, 256)?;
+                if batch.is_empty() {
+                    break;
                 }
-                if toast && x >= old_toast && x < new_toast {
-                    let row = crate::exec::scan::decode_table_row(t, &v)?;
-                    if !crate::exec::sizing::layout(t, &row, self.ctx, &none).1.is_empty() {
-                        new_toast = x;
+                rows += batch.len();
+                for i in 0..batch.len() {
+                    let (v, _) = batch.value_in(i);
+                    let (x, tid, data) = crate::exec::scan::split_header_tid(v)?;
+                    xmins = (xmins.0.min(x), xmins.1.max(x));
+                    // (Values out of line, or a row big enough that its values could be.)
+                    external |= crate::storage::toast::has_external(v) || v.len() > crate::exec::sizing::TOAST_THRESHOLD;
+                    if main && x >= old && x < new && !tid.is_some_and(|(b, _)| frozen_blocks.contains(&b)) {
+                        new = x;
+                    }
+                    // As in layout, a tuple at or below the threshold needs
+                    // no TOAST storage. Decode larger or unsized rows in full.
+                    if toast && x >= old_toast && x < new_toast
+                        && crate::storage::row::stored_tuple_len(data, &types, &nulled)
+                            .is_none_or(|n| n > crate::exec::sizing::TOAST_THRESHOLD)
+                    {
+                        let row = crate::exec::scan::decode_table_row(t, v)?;
+                        if !crate::exec::sizing::layout(t, &row, self.ctx, &none).1.is_empty() {
+                            new_toast = x;
+                        }
                     }
                 }
             }

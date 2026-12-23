@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 /// Split a stored row into its xmin, its heap TID if it has one, and the encoded values
 /// (the row's header bytes: `storage::row`).
-fn split_header_tid(bytes: &[u8]) -> Result<(u64, Option<(u32, u16)>, &[u8])> {
+pub(crate) fn split_header_tid(bytes: &[u8]) -> Result<(u64, Option<(u32, u16)>, &[u8])> {
     let tid = match bytes.first() {
         Some(&(ROW_HEADER | ROW_HEADER_EXT)) => false,
         Some(&(ROW_HEADER_TID | ROW_HEADER_TID_EXT)) => true,

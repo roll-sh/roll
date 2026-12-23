@@ -2585,6 +2585,14 @@ fn vacuum_keeps_xmins_of_unchanged_tables() {
     run(&mut s, "VACUUM vx");
     assert!(n() > base);
     assert_eq!(rows(&mut s, q), third);
+
+    // PG 18.6: a TOAST-only pass must reach the first out-of-line
+    // value even when there are several batches of small rows first.
+    run(&mut s, "INSERT INTO vx SELECT 3001, string_agg(md5(i::text), '') FROM generate_series(1,400) i;\n\
+                 INSERT INTO vx VALUES (3002, 'tail');\n\
+                 VACUUM (PROCESS_MAIN false) vx");
+    let toast = "SELECT c.relfrozenxid = (SELECT xmin FROM vx WHERE id = 3001) FROM pg_class c WHERE c.oid = (SELECT reltoastrelid FROM pg_class WHERE relname = 'vx')";
+    assert_eq!(rows(&mut s, toast), ["[Bool(true)]"]);
 }
 
 /// A modelled table keeps its pages across a restart (`heapsim::restored`: each row back at
