@@ -47730,6 +47730,19 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Prepared INSERT with unique indexes** (a364-44, 2026-12-23).
+Restart completed simple single-row inserts without rebuilding the node.
+Keep unique checks per row, statement rechecks and the shared AFTER queue.
+Clone the sequence name only if the lock needs it. In the B-tree model,
+read shorter prefixes only at truncated pivots, compare the cached leaf's
+first TID only on ties and rule out singleton postings before decoding keys.
+Skipping statement rechecks and ignoring two-TID splits failed the new tests.
+Plain dist INSERT c8 −2.03% instructions, +1.86% TPS, −4.52% p99.
+INSERT c1 +1.53% TPS. Indexed UPDATE c8 −0.42% TPS, cycles split.
+Kept both drafts. Against PG 18.6 at 2.993 GHz c8 still trails 6.12% on
+TPS, +7.54% CPU despite −7.12% user instructions. Next attribute the
+extra 0.82 context switches per commit to lock, sync or socket waits.
+
 **Plain VACUUM xmin scan** (a364-43, 2026-12-23).
 Read up to 256 values at once through TxnScan and split each header once.
 Skip TOAST layout only when the stored tuple fits, counting dropped and

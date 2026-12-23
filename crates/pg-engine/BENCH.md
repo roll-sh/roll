@@ -36664,6 +36664,46 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Prepared INSERT with unique indexes (a364-44, 2026-12-23)
+
+Lane B, plain dist 064ac459c2 → a698135bd4 → a698135bd4 → 064ac459c2.
+Fresh servers at 2.993 GHz, clients at the same clock, 2 GiB cache, fsync
+and synchronous commit on, format 5 off. After loading 100k accounts,
+INSERT ran 40k commits at c1 then 120k at c8. A separate indexed UPDATE
+control ran 80k commits at c8. Totals include a checkpoint after each
+cell. TPS and latency cover the client loop. Per-build means, anonymous
+and shared memory sampled at 50 ms.
+
+| Cell | Build | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs | Peak MiB | Bytes/op |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| INSERT c1 | base | 70235 | 200761 | 70.30 | 12117.5 | 120.5 | 51.25 | 2129 |
+| INSERT c1 | candidate | 69060 | 196955 | 68.96 | 12303.5 | 120.0 | 51.60 | 2129 |
+| INSERT c8 | base | 70012 | 266122 | 92.59 | 34875 | 508.5 | 105.6 | 1217 |
+| INSERT c8 | candidate | 68593 | 262114 | 91.31 | 35522 | 485.5 | 105.9 | 1216 |
+| UPDATE c8 | base | 80157 | 281595 | 97.41 | 34458 | 452.0 | 56.5 | 932 |
+| UPDATE c8 | candidate | 80067 | 282145 | 97.69 | 34313 | 452.5 | 57.1 | 934 |
+
+Mean / peak foreign cores were 0.23 / 0.54 for INSERT and 0.29 / 0.50
+for UPDATE. Both orders improved INSERT instructions, cycles and TPS at
+both client counts. UPDATE cycles split and TPS fell 0.42% on average.
+All clients finished without errors. Row counts, distinct IDs, timestamp
+counts and sums of deltas or balances agreed.
+
+Separate comparison, same INSERT setup without profiling. PostgreSQL
+18.6 by digest and SELECT version(), roll a698135bd4, roll, PG. Mean /
+peak foreign cores were 0.23 / 0.56. All result checks agreed.
+
+| Clients | Server | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs | Peak MiB | Bytes/op |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | PG 18.6 | 71362 | 155500 | 57.50 | 11480 | 131.5 | 109.50 | 17117 |
+| 1 | roll | 69163 | 199274 | 69.79 | 12123 | 122.5 | 50.90 | 2129 |
+| 8 | PG 18.6 | 73888 | 251673 | 86.65 | 37054.5 | 383.5 | 131.75 | 7262 |
+| 8 | roll | 68626 | 267346 | 93.19 | 34785 | 501.0 | 104.95 | 1218 |
+
+Both c8 orders show fewer user instructions but more total cycles for
+roll. Server context switches per commit averaged 3.91 vs PG's 3.09.
+This count includes the checkpoint and does not identify the wait site.
+
 ## Batched xmin scan in plain VACUUM (a364-43, 2026-12-23)
 
 Lane B, fresh plain dist servers, 100k Bulk after idle, one pass
