@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Stacking array inputs (cand/a367-43, 2026-12-23)
+
+array_agg and ARRAY(SELECT ...) now check each subarray's lengths and
+lower bounds in order, and reject a seventh dimension. ARRAY[...] preserves
+inner bounds too. A NULL array differs from a NULL element, and a domain
+over an array is one element. The golden comes from PostgreSQL 18.6.
+
+The verify build matched 2358/2411 wire cases (2356 before), including all
+180 array cases. Remaining differences are 11 JSON and 42 date/time cases.
+Focused array matches rose from 95/233 to 214/233. A buffered window still
+loses earlier rows before an error in 18 cases, and one ordered aggregate
+reports a later argument error first. Of 144 type probes, 132 match. The
+12 misses involve array_agg of int2vector or oidvector. No speed claim.
+
 ## Constant errors after subquery pull-up (cand/a367-42, 2026-12-23)
 
 Check surviving immutable calls and casts whose arguments became constant

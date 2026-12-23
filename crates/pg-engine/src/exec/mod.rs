@@ -2296,20 +2296,20 @@ impl<'a> ExecCtx<'a> {
                 let rows = self.subquery_rows(s, row, Some(1))?;
                 Ok(Value::Bool(!rows.is_empty()))
             }
-            SubqueryKind::Array => {
+            SubqueryKind::Array { nested } => {
                 let rows = self.subquery_rows(s, row, None)?;
                 let elem = s.ty.elem().cloned().unwrap_or(DataType::Text);
-                let items: Vec<Value> = rows
-                    .iter()
-                    .map(|r| r.first().cloned().unwrap_or(Value::Null))
-                    .collect();
-                if items.iter().any(|v| matches!(v, Value::Array(_)))
-                    && !elem.is_array()
-                    && !matches!(elem, DataType::Int2Vector | DataType::OidVector)
-                {
-                    return crate::sql::expr::build_array(elem, items);
-                }
-                Ok(Value::Array(Arc::new(ArrayValue::from_vec(elem, items))))
+                let items = rows.iter().map(|r| r.first().unwrap_or(&Value::Null));
+                let array = if nested {
+                    let mut array = ArrayValue::empty(elem);
+                    for v in items {
+                        array.accumulate_array(v)?;
+                    }
+                    array
+                } else {
+                    ArrayValue::from_vec(elem, items.cloned().collect())
+                };
+                Ok(Value::Array(Arc::new(array)))
             }
             SubqueryKind::Any | SubqueryKind::All | SubqueryKind::RowCompare => {
                 let all = s.kind == SubqueryKind::All;

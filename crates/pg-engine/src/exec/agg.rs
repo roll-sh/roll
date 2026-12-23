@@ -874,65 +874,51 @@ impl Accum for XmlAgg {
     }
 }
 
+fn array_agg(init: &AggInit) -> Result<Box<dyn Accum>> {
+    match first_elem(init) {
+        T::Array(elem) => Ok(Box::new(ArrayStack(Arc::new(ArrayValue::empty(*elem))))),
+        elem => Ok(Box::new(ArrayAgg { items: Vec::new(), elem })),
+    }
+}
+
 struct ArrayAgg {
     items: Vec<Value>,
     elem: T,
-    any: bool,
 }
 impl Accum for ArrayAgg {
     fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
-        self.any = true;
         self.items.push(a[0].clone());
         Ok(())
     }
-    // (accumArrayResult; an array of arrays is built another way, accumArrayResultArr.)
     fn grown(&self) -> Option<Grown<'_>> {
-        if !self.any || self.elem.is_array() {
+        if self.items.is_empty() {
             return None;
         }
         Some(Grown::Elems(self.items.len() as u32, self.items.last().filter(|v| !v.is_null())))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
-        if !self.any {
+        if self.items.is_empty() {
             return Ok(Value::Null);
-        }
-        if self.elem.is_array() || self.items.iter().any(|v| matches!(v, Value::Array(_))) {
-            // array_agg(anyarray): stack into one more dimension.
-            if self.items.iter().any(Value::is_null) {
-                bail!(NULL_VALUE_NOT_ALLOWED, "cannot accumulate null arrays");
-            }
-            let elem = self.elem.elem().cloned().unwrap_or(T::Text);
-            let mut dims: Option<Vec<(usize, i32)>> = None;
-            let mut items = Vec::new();
-            for v in &self.items {
-                let Value::Array(x) = v else { continue };
-                if x.is_empty() {
-                    bail!(ARRAY_SUBSCRIPT_ERROR, "cannot accumulate empty arrays");
-                }
-                match &dims {
-                    None => dims = Some(x.dims.clone()),
-                    Some(d) if d.iter().map(|p| p.0).ne(x.dims.iter().map(|p| p.0)) => {
-                        bail!(
-                            ARRAY_SUBSCRIPT_ERROR,
-                            "cannot accumulate arrays of different dimensionality"
-                        )
-                    }
-                    _ => {}
-                }
-                items.extend(x.items.iter().cloned());
-            }
-            let mut all = vec![(self.items.len(), 1)];
-            all.extend(dims.unwrap_or_default());
-            return Ok(Value::Array(Arc::new(ArrayValue {
-                elem,
-                dims: all,
-                items,
-            })));
         }
         Ok(Value::Array(Arc::new(ArrayValue::from_vec(
             self.elem.clone(),
             self.items.clone(),
         ))))
+    }
+}
+
+/// array_agg(anyarray) checks each input at transition time, in aggregate order.
+struct ArrayStack(Arc<ArrayValue>);
+
+impl Accum for ArrayStack {
+    fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
+        Arc::make_mut(&mut self.0).accumulate_array(&a[0])
+    }
+    fn result(&self, _: &ExecCtx) -> Result<Value> {
+        if self.0.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Array(self.0.clone()))
     }
 }
 
@@ -1775,34 +1761,8 @@ fn register(b: &mut Builder) {
         AggKind::Normal,
     );
     b.norm("xmlagg", vec![Xml], Xml, |_| Ok(Box::new(XmlAgg(None))));
-    b.add(
-        "array_agg",
-        vec![AnyNonArray],
-        Ret::PolyArray,
-        |i| {
-            Ok(Box::new(ArrayAgg {
-                items: Vec::new(),
-                elem: first_elem(i),
-                any: false,
-            }))
-        },
-        false,
-        AggKind::Normal,
-    );
-    b.add(
-        "array_agg",
-        vec![AnyArray],
-        Ret::Fixed(AnyArray),
-        |i| {
-            Ok(Box::new(ArrayAgg {
-                items: Vec::new(),
-                elem: first_elem(i),
-                any: false,
-            }))
-        },
-        false,
-        AggKind::Normal,
-    );
+    b.add("array_agg", vec![AnyNonArray], Ret::PolyArray, array_agg, false, AggKind::Normal);
+    b.add("array_agg", vec![AnyArray], Ret::Fixed(AnyArray), array_agg, false, AggKind::Normal);
     b.add(
         "json_agg",
         vec![AnyElement],

@@ -4373,7 +4373,7 @@ impl Binder<'_, '_> {
                     }
                 })
                 .collect();
-            let v = crate::sql::expr::build_array(elem, vals)?;
+            let v = crate::sql::expr::build_array(elem, vals, multidims)?;
             return Ok(Expr::Const(v, arr_ty));
         }
         Ok(Expr::Array(items, arr_ty))
@@ -4991,22 +4991,22 @@ impl Binder<'_, '_> {
                 } else {
                     cols[0].ty.clone()
                 };
-                let ty = if ct.is_array() {
-                    ct
-                } else {
-                    DataType::array_of(ct)
-                };
-                // (ARRAY() of a domain: its array type; of an array of one: that, as it is.)
-                if let Some(d) = cols[0].domain.and_then(|d| match self.cat.domain_type(d)? {
-                    (x, false) if !x.base.is_array() => Some(x.array_oid).filter(|&a| a != 0),
-                    (_, true) => Some(d),
-                    _ => None,
-                }) {
-                    self.sub_domains.insert(id, d);
+                // A domain over an array is one element. An array of a domain
+                // contributes a subarray and keeps its array type.
+                let mut nested = ct.is_array();
+                if let Some(d) = cols[0].domain
+                    && let Some((domain, array)) = self.cat.domain_type(d)
+                {
+                    nested = array;
+                    let oid = if array { d } else { domain.array_oid };
+                    if oid != 0 {
+                        self.sub_domains.insert(id, oid);
+                    }
                 }
+                let ty = if nested { ct } else { DataType::array_of(ct) };
                 Ok(Expr::Subquery(Box::new(Subquery {
                     id,
-                    kind: SubqueryKind::Array,
+                    kind: SubqueryKind::Array { nested },
                     plan,
                     params,
                     left: vec![],
