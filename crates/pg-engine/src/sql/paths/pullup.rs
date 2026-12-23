@@ -70,6 +70,19 @@ fn const_rel(p: &Plan, ctx: &ExecCtx) -> Option<Vec<Expr>> {
 
 impl Planner<'_, '_> {
     pub(super) fn pull_up_consts(&self, p: &mut Plan) {
+        // A WHERE can discard a literal row below the target list. Keep its values
+        // for substitution: Postgres simplifies the targets before applying the qual.
+        let filtered = if let Plan::Project { input, .. } = p
+            && let Plan::Filter { input, .. } = &**input
+        {
+            match &**input {
+                Plan::Project { input, exprs } if matches!(&**input, Plan::One) && exprs.iter().all(Expr::is_const) => Some(exprs.clone()),
+                Plan::Values { rows, .. } if rows.len() == 1 && rows[0].iter().all(Expr::is_const) => Some(rows[0].clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         match p {
             Plan::With { ctes, body, .. } => {
                 for (_, c) in ctes.iter_mut() {
@@ -158,7 +171,7 @@ impl Planner<'_, '_> {
         // eval_const_expressions folds the pulled-up query's target list.
         if let Plan::Project { input, exprs } = p
             && !matches!(&**input, Plan::One)
-            && let Some(consts) = const_rel(input, self.ctx)
+            && let Some(consts) = filtered.or_else(|| const_rel(input, self.ctx))
         {
             let put: Vec<Expr> = exprs
                 .iter()
@@ -196,10 +209,10 @@ impl Planner<'_, '_> {
                 })
                 .collect();
             if let Some(folded) = folded {
-                *p = Plan::Project {
-                    input: Arc::new(Plan::One),
-                    exprs: folded,
-                };
+                *exprs = folded;
+                if !matches!(&**input, Plan::Filter { .. } | Plan::Empty { .. }) {
+                    *input = Arc::new(Plan::One);
+                }
             }
         }
         // A FROM call folding to a constant read as it is (no projection above): the

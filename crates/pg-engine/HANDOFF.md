@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Constant errors after subquery pull-up (cand/a367-42, 2026-12-23)
+
+Check surviving immutable calls and casts whose arguments became constant
+during planning. Keep a filtered literal row's values for the target list
+and respect short-circuit tests that become constant. Dropped outputs do
+not raise errors. A bad range union fails before RowDescription or at Bind,
+even with LIMIT 0. Row-dependent errors still follow RowDescription.
+
+Against PostgreSQL 18.6 the verify build matched 1389/1389 wire cases
+(up from 1378, closing all 11 range differences), 844/844 earlier cases,
+218/218 folding probes (up from 148) and 144/144 short-circuit probes.
+The fix reuses the planner's expression scan. No wire changes, additional
+writes or performance claim.
+
 ## COPY inputs and domain defaults (cand/a367-41, 2026-12-23)
 
 COPY FROM coerces supplied fields and actual defaults to their domains

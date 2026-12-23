@@ -4408,6 +4408,27 @@ fn custom_plan_stable_casts_fail_at_bind() {
     s.engine.shutdown();
 }
 
+/// PostgreSQL 18.6 folds a one-row subquery's constants into the target list during
+/// planning, before RowDescription in simple query and at Bind in extended query.
+#[test]
+fn pulled_up_constants_fail_during_planning() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    let sql = "select (x+y)::text from (select '[1,3)'::int4range x, '[5,7)'::int4range y) t";
+    assert_eq!(c.query(sql), ["E 22000"]);
+    c.parse("", sql);
+    assert!(c.sync().is_empty());
+    c.bind("", "");
+    assert_eq!(c.sync(), ["E 22000"]);
+    assert_eq!(c.query("select 1/x from (select 0 x) t limit 0"), ["E 22012"]);
+    assert_eq!(c.query("select x::int from (select 'a'::text x) t where false"), ["E 22P02"]);
+    let guarded = "select case when x=0 then (random()*0)::int else 1/x end from (select 0 x) s";
+    assert_eq!(c.query(guarded), ["T case:23/-1", "D 0", "C SELECT 1"]);
+    // A real row-dependent error still follows RowDescription.
+    assert_eq!(c.query("select 1/x from (values(0),(1)) v(x)"), ["T ?column?:23/-1", "E 22012"]);
+    s.engine.shutdown();
+}
+
 /// Virtual transaction ids as PostgreSQL 18.6 numbers them (checked against it): a proc
 /// array slot per backend, taken from the head of a free list its backend returns it to the
 /// tail of, and local ids the slot counts on (the startup transaction 1, then one per
