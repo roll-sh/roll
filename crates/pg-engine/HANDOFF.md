@@ -47546,6 +47546,17 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**TPC-B-like at the same clock** (a364-37, 2026-12-23).
+At scale 1 with eight clients, plain dist e2cceb6f81 averaged 5056 TPS
+against PostgreSQL 18.6's 4584. Both clients and servers measured 2.993 GHz
+on all four passes. roll used 592k elapsed cycles per transaction against
+653k and 444 µs of server CPU against 565 µs. See BENCH for the pair.
+With automatic frequency scaling, a364-31 saw roll at 2.36 GHz and PG at
+3.51 GHz. That older roll build trailed by 17.8% in TPS. The result here
+shows no remaining deficit at equal clocks. It does not predict throughput
+under the default governor or isolate clock effects from intervening changes.
+Left lock handoff and commit order alone. All lane B CPU limits restored.
+
 **Restarting single-row INSERTs** (a364-36, 2026-12-23).
 For completed, plain, trigger-free VALUES inserts, restart the source
 and reset the execution flags. Assign the command ID and register the

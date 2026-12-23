@@ -36388,6 +36388,25 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## TPC-B-like at a fixed clock (a364-37, 2026-12-23)
+
+| Scale 1, eight clients, in run order | TPS | TPS/GHz | Wall kcycles/txn | Mean latency ms | Server CPU µs/txn | Busy kcycles/txn | User instructions/txn | Connection instructions/txn | Peak MiB | Bytes written/txn |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| PostgreSQL 18.6 | 4599.1 | 1536.6 | 650.8 | 1.739 | 560.58 | 1561.2 | 500779 | 479662 | 126.5 | 19716 |
+| roll plain dist | 5038.9 | 1683.5 | 594.0 | 1.588 | 444.98 | 1199.0 | 306904 | 299948 | 67.5 | 2098 |
+| roll plain dist | 5073.9 | 1695.3 | 589.9 | 1.577 | 442.45 | 1190.6 | 306868 | 299956 | 67.7 | 2098 |
+| PostgreSQL 18.6 | 4569.4 | 1526.7 | 655.0 | 1.751 | 568.61 | 1577.9 | 490932 | 469099 | 126.6 | 19724 |
+| PG mean | 4584.2 | 1531.6 | 652.9 | 1.745 | 564.60 | 1569.5 | 495856 | 474380 | 126.5 | 19720 |
+| roll mean | 5056.4 | 1689.4 | 591.9 | 1.583 | 443.71 | 1194.8 | 306886 | 299952 | 67.6 | 2098 |
+
+| Conditions | Details |
+|---|---|
+| Lane B, 0.24 foreign cores, peak 0.64 | Fresh servers, PostgreSQL 18.6 by digest and SELECT version(), roll plain dist `e2cceb6f81` on format 4. Both used 2 GiB cache, fsync and synchronous_commit on. |
+| pgbench 18.6, prepared | Scale 1, 12k c1 warm then 28k c8 j4 per pass, fixed seeds. Zero failures. History counts and sums of aid and delta matched across all four passes. |
+| Xeon W-2295 | Set lane B client and server CPU limits to 3 GHz during the pair and restored them afterwards. Both cgroups measured 2.993 GHz in every pass at 3 × cycles/ref-cycles without multiplexing. Wall kcycles/txn = server GHz × 10⁶ / TPS. |
+| Server totals | CPU, busy cycles summed across threads, instructions and writes through CHECKPOINT. TPS excludes it. Connection instructions from per-thread counters after connect. Peak anonymous memory plus shared memory sampled every 200 ms. |
+| Equal clocks | roll delivered 9.56% and 11.04% more TPS. On average it used 9.34% fewer wall cycles and 21.41% less CPU time per transaction. The earlier variable-clock comparison (a364-31) used a different roll build. |
+
 ## Prepared single-row INSERT (a364-36, 2026-12-23)
 
 | Plain dist, base / candidate | TPS | CPU µs/op | User instructions/op | User cycles/op | GHz | MiB | Charged B/op |
