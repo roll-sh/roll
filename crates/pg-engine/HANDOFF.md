@@ -47514,6 +47514,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Restarting single-row INSERTs** (a364-36, 2026-12-23).
+For completed, plain, trigger-free VALUES inserts, restart the source
+and reset the execution flags. Assign the command ID and register the
+statement event again. Keep COPY, routing, unique checks and multi-row
+sources on the ordinary restart path. Extend an ordered prefix of values
+with trailing defaults. Avoid empty RLS, index and trigger work, still
+draining pending AFTER events. No changes to locks, storage or WAL.
+Prepared history inserts in groups of 16 saved 5.85% user instructions
+and 4.64% user cycles. TPC-B 8 gained 4.9% TPS at a 5% faster clock.
+TPC-B 1 lost 2.45%, then 0.74% in a closer comparison. See BENCH.
+Dropped the memtable directory (89ae41a5b4, ~/.cache/a364/patches/w36-memmap.patch).
+It reduced instructions but hurt INSERT throughput. The branch-row
+handoff and time before WAL write remain open.
+
 **Prepared transaction witnesses** (a364-35, 2026-12-23).
 Each new R2PC v2 PREPARE stores its database, timestamp and GID under a
 second key ending in the full transaction ID. Either finish deletes both

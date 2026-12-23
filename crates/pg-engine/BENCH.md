@@ -36373,6 +36373,50 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Prepared single-row INSERT (a364-36, 2026-12-23)
+
+| Plain dist, base / candidate | TPS | CPU µs/op | User instructions/op | User cycles/op | GHz | MiB | Charged B/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2936 / 2864 | 326.18 / 335.52 | 404325 / 410706 | 582354 / 591021 | 4.08 / 4.09 | 50.3 / 50.2 | 2098 / 2098 |
+| TPC-B 8 | 3705 / 3885 | 564.43 / 536.27 | 310238 / 309472 | 708535 / 703621 | 2.31 / 2.42 | 69.1 / 69.1 | 2097 / 2097 |
+| INSERT 8 | 37112 / 37496 | 82.72 / 80.38 | 80054 / 69843 | 184812 / 175685 | 4.09 / 4.08 | 120.0 / 117.9 | 1248 / 1234 |
+
+| Prepared scale 1, connection user instructions/txn | Base / candidate |
+|---|---:|
+| TPC-B 1 | 391119 / 401624 |
+| TPC-B 8 | 298724 / 300585 |
+
+| Traced c8, mean µs | Base wall | Candidate wall | Base CPU | Candidate CPU |
+|---|---:|---:|---:|---:|
+| Handoff | 21.65 | 20.65 | — | — |
+| Hold | 252.44 | 242.46 | 179.16 | 171.46 |
+| Finish branch UPDATE | 35.91 | 35.29 | 35.49 | 34.92 |
+| Send branch reply | 17.46 | 16.79 | 17.25 | 16.55 |
+| Receive INSERT | 45.98 | 44.41 | 13.21 | 12.70 |
+| History INSERT | 31.71 | 28.58 | 31.59 | 28.49 |
+| Send INSERT reply | 14.94 | 14.28 | 14.73 | 14.07 |
+| Receive END | 37.15 | 36.23 | 12.00 | 11.51 |
+| END to WAL write | 20.92 | 20.39 | 20.69 | 20.19 |
+| WAL write | 39.05 | 37.53 | 24.98 | 24.16 |
+| fdatasync | 3.80 | 3.68 | 3.69 | 3.57 |
+| Sync return to signal | 5.53 | 5.29 | 5.53 | 5.30 |
+| Signal to signal | 274.09 | 263.11 | — | — |
+| All sync completion intervals | 273.40 | 262.18 | — | — |
+
+| Closer alternation, base / candidate | TPS | CPU µs/txn | User instructions/txn | User cycles/txn | Total cycles/txn | GHz |
+|---|---:|---:|---:|---:|---:|---:|
+| TPC-B 1 | 2809 / 2788 | 340.36 / 345.93 | 409034 / 409908 | 587412 / 583718 | 1355969 / 1359147 | 4.05 / 4.00 |
+| 16 history INSERTs per transaction | 4698 / 4938 | 138.88 / 129.98 | 469062 / 441609 | 338266 / 322570 | 445583 / 425129 | 3.36 / 3.44 |
+
+| Conditions | Details |
+|---|---|
+| Plain dist fbe2425f31 / e8577418a3 | Lane B, format 4, 2 GiB cache, synchronous commit and fsync on. Two live servers. Means of passes with fixed work per arm. Server CPU and counters through CHECKPOINT, TPS excludes it. GHz from 3 × cycles/ref-cycles. Peak anonymous plus shmem sampled every 200 ms. |
+| Base, candidate, candidate, base within each cell | 0.04 foreign cores (peak 0.28). Prepared scale 1, 4k warm, then 8k c1 and 12k c8 j4 per pass. After a 100k OLTP load, 80k INSERTs per pass, equal counts and no errors. Second INSERT passes differed in background work, so their instruction gap cannot be credited to this change. |
+| Traced c8 j4 | 0.09 foreign cores (peak 0.42). Syscall tracer as in a364-32. Fresh servers, 6k prepared warm then 39,200 transactions. Linked both ends for 36,607 / 36,264. Higher candidate clocks (2.26 / 2.36 GHz) affect all phases. The untraced c8 TPS gain also tracks clock speed. |
+| Closer alternation | 0.10 foreign cores (peak 0.29). First order then its reverse within each cell. 4k warm, 6k c1 per pass, connection user instructions 395087 / 389577. Then one client, 2500 pipelined transactions per pass, each BEGIN, 16 prepared pgbench history INSERTs and END. Identical counts and sums across 188k rows. |
+| Isolated insert effect | Each of four candidate passes used fewer instructions and user cycles than every base pass. CPU and throughput varied more. The history transaction saved 5.85% user instructions and 4.64% user cycles. No claim of an end-to-end TPC-B win. |
+| Discarded plain dist 89ae41a5b4 | 512 ordered memtable lists. Fresh servers, 0.50 foreign cores (peak 1.56). TPC-B c8 TPS +2.0%, INSERT c8 −1.45%. Closer alternation at 0.42 foreign cores (peak 1.15) gave −2.9% and −6.76% respectively. |
+
 ## Prepared transaction witness (a364-35, 2026-12-23)
 
 The verify build's `prepared_wal_pairs_the_state_and_witness` replayed the two
