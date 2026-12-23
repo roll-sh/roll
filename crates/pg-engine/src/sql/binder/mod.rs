@@ -415,10 +415,10 @@ pub struct ScopeRel {
     pub sys_col: Option<usize>,
     /// A system catalog's oid (its `tableoid`).
     pub sys_table: Option<u32>,
-    /// RETURNING old / new: the row position of the flag saying the row exists (the whole
-    /// row is NULL when it doesn't).
+    /// RETURNING old / new or a MERGE source: the position of the flag saying the row
+    /// exists (the whole row is NULL when it doesn't).
     pub exists_col: Option<usize>,
-    /// A rule action's OLD / NEW: reachable only qualified, and not part of `*` (in the
+    /// OLD / NEW in a rule action or RETURNING: only qualified, and not part of `*` (in the
     /// relation namespace only).
     pub qualified_only: bool,
     /// The location of the FROM item (a relation name) it was bound from.

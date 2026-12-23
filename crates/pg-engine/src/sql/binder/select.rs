@@ -3483,9 +3483,7 @@ impl Binder<'_, '_> {
                 ));
             }
             let mut rowtype_cols = Vec::new();
-            for r in (self.scope().rels.iter())
-                .filter(|r| r.exists_col.is_none() && !r.qualified_only)
-            {
+            for r in self.scope().rels.iter().filter(|r| !r.qualified_only) {
                 for c in r.cols.iter().filter(|c| !c.hidden && !c.merged) {
                     rowtype_cols.push(c.rowtype_col);
                     out.push(Target {
@@ -7271,7 +7269,7 @@ fn visible_names(s: &Scope) -> Vec<String> {
 fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<String>, String)>> {
     let rels: Vec<&ScopeRel> = rels
         .iter()
-        .filter(|r| quals.is_some() || r.exists_col.is_none() && !r.qualified_only)
+        .filter(|r| quals.is_some() || !r.qualified_only)
         .collect();
     let mut out = Vec::new();
     for r in &rels {

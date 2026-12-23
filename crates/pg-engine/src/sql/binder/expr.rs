@@ -603,7 +603,7 @@ impl Binder<'_, '_> {
             // entry: its `*SELECT* n` / `*VALUES*` relations are among the unreachable.)
             if r.anonymous
                 || r.join_rte
-                || r.exists_col.is_some()
+                || (r.qualified_only && r.exists_col.is_some())
                 || (r.alias.is_empty() && r.table.is_none() && r.rel.is_none())
             {
                 continue;
@@ -881,7 +881,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     // RETURNING's old / new, and a rule action's, are only reached by name.
-                    None if r.exists_col.is_some() || r.qualified_only => {}
+                    None if r.qualified_only => {}
                     None => {
                         for c in r.cols.iter().filter(|c| {
                             !c.hidden
@@ -941,7 +941,7 @@ impl Binder<'_, '_> {
                             .iter()
                             .filter(|r| match qual {
                                 Some(q) => Self::rel_matches(r, q),
-                                None => r.exists_col.is_none() && !r.qualified_only,
+                                None => !r.qualified_only,
                             })
                             .find_map(|r| {
                                 vr.iter()
@@ -1019,7 +1019,7 @@ impl Binder<'_, '_> {
                 && crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == col)
                 && scope.rels.iter().any(|r| {
                     r.table.is_some()
-                        && qual.map_or(r.exists_col.is_none() && !r.qualified_only, |q| {
+                        && qual.map_or(!r.qualified_only, |q| {
                             Self::rel_matches(r, q)
                         })
                 })
@@ -1161,7 +1161,7 @@ impl Binder<'_, '_> {
         for r in &scope.rels {
             // (Unqualified, a relation inside a JOIN is reached through the join, which
             // has no system columns.)
-            if qual.map_or(r.exists_col.is_some() || r.qualified_only || r.in_join, |q| {
+            if qual.map_or(r.qualified_only || r.in_join, |q| {
                 !Self::rel_matches(r, q)
             }) {
                 continue;
@@ -1324,7 +1324,7 @@ impl Binder<'_, '_> {
                     ty: ty.clone(),
                 };
             }
-            // RETURNING old / new: NULL when there is no such row.
+            // RETURNING old / new or a MERGE source: NULL when there is no such row.
             if let Some(c) = exists {
                 row = Expr::Case {
                     operand: None,

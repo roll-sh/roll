@@ -13947,6 +13947,18 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## MERGE source rows and column positions (cand/a367-36, 2026-12-23)
+
+Use MERGE's source flag for whole rows in RETURNING. A missing source
+yields NULL while an actual row of NULLs remains a composite. Keep OLD
+and NEW qualified so unqualified source columns and * stay visible.
+Use the attribute number for information_schema.columns.ordinal_position
+and dtd_identifier, preserving gaps after DROP COLUMN.
+All 26 MERGE and eight metadata queries differed on 579ea99a7f and now
+match PostgreSQL 18.6. Four are in the golden, which passed in process
+and over the wire. The other 30 covered joins, subqueries, VALUES, empty
+sources, views and repeated column changes. No performance claim.
+
 ## DISTINCT ON collations and array bounds (cand/a367-34, 2026-12-23)
 
 On d88e6d05c6, 2,801 of 2,808 queries matched PostgreSQL 18.6 (seed
