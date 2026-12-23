@@ -402,15 +402,44 @@ impl Item {
 #[derive(Clone, Debug)]
 struct Pivot {
     key: Option<Key>,
+    /// Leading bytes of the retained key, inline with the downlink.
+    /// Derived again on image load, never part of the stored tuple.
+    prefix: u64,
     natts: usize,
     tid: Option<Tid>,
     size: usize,
 }
 
 impl Pivot {
+    fn prefix(bytes: &[u8]) -> u64 {
+        if let Some(head) = bytes.first_chunk() {
+            return u64::from_be_bytes(*head);
+        }
+        let mut head = [0; 8];
+        head[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(head)
+    }
+
+    fn separator(key: &KeyBytes, keep: usize, nkey: usize, left: Option<Tid>) -> Self {
+        let natts = keep.min(nkey);
+        let mut p = Pivot {
+            key: Some(key.to_key()),
+            prefix: Self::prefix(key.key_bytes(natts)),
+            natts,
+            tid: None,
+            size: key.prefix_size(natts),
+        };
+        if keep > nkey {
+            p.size += PIVOT_TID;
+            p.tid = left;
+        }
+        p
+    }
+
     fn minus_inf() -> Pivot {
         Pivot {
             key: None,
+            prefix: 0,
             natts: 0,
             tid: None,
             size: MINUS_INF,
@@ -918,11 +947,16 @@ impl Btree {
     fn descend_for(&self, root: u32, key: &Key, tid: Tid) -> (u32, Path) {
         let mut stack = Path::new();
         let mut blk = root;
-        // Most pivots keep the whole key. Only read an earlier
-        // attribute's end when a truncated pivot actually needs it.
+        // A full pivot with a different prefix needs no key fetch.
+        // Ties (including zero padding) and truncated pivots still
+        // compare the kept attributes and any separator TID.
         let nkey = self.opts.nkey;
         let kb = key.key_bytes(nkey);
+        let prefix = Pivot::prefix(kb);
         let above = |pv: &Pivot| -> bool {
+            if pv.natts == nkey && prefix != pv.prefix {
+                return prefix > pv.prefix;
+            }
             let Some(pk) = &pv.key else { return true };
             let n = pv.natts.min(nkey);
             let probe = if n == nkey { kb } else { key.key_bytes(n) };
@@ -931,13 +965,16 @@ impl Btree {
                 x => x == Ordering::Greater,
             }
         };
-        debug_assert!(self.pages[root as usize].as_ref().is_none_or(|p| p.inner.iter().all(|(pv, _)| above(pv) == (self.cmp_pivot(key, tid, pv) == Ordering::Greater))));
         loop {
             let p = self.pages[blk as usize].as_ref().expect("btree page");
             if p.leaf {
                 return (blk, stack);
             }
             let i = p.inner.partition_point(|(pv, _)| above(pv)).saturating_sub(1);
+            debug_assert_eq!(
+                i,
+                p.inner.partition_point(|(pv, _)| self.cmp_pivot(key, tid, pv) == Ordering::Greater).saturating_sub(1)
+            );
             stack.push((blk, i));
             blk = p.inner[i].1;
         }
@@ -1423,21 +1460,7 @@ impl Btree {
         let (lastleft, firstright_key) = (key_at(cut - 1), key_at(cut));
         let lastleft_tid = orig(cut - 1).map_or_else(|| new.tids.last().copied(), |i| Some(items.get(i).tids.last()));
         let keepn = lastleft.keep_natts(firstright_key, nkey);
-        let high = if keepn <= nkey {
-            Pivot {
-                key: Some(firstright_key.to_key()),
-                natts: keepn,
-                tid: None,
-                size: firstright_key.prefix_size(keepn),
-            }
-        } else {
-            Pivot {
-                key: Some(firstright_key.to_key()),
-                natts: nkey,
-                tid: lastleft_tid,
-                size: firstright_key.prefix_size(nkey) + PIVOT_TID,
-            }
-        };
+        let high = Pivot::separator(firstright_key, keepn, nkey, lastleft_tid);
         let half = |range: std::ops::Range<usize>| -> (Leaf, usize) {
             // On append each half's old items are contiguous. Equal encoded
             // lengths need not mean equal tuple sizes on the PostgreSQL page.
@@ -2713,21 +2736,7 @@ impl Builder {
                 let lastleft = st.page.items.last().expect("item");
                 let k = lastleft.key.keep_natts(&last.key, nkey);
                 let lastleft_tid = lastleft.tids.last();
-                let high = if k <= nkey {
-                    Pivot {
-                        key: Some(last.key.clone()),
-                        natts: k,
-                        tid: None,
-                        size: last.key.prefix_size(k),
-                    }
-                } else {
-                    Pivot {
-                        key: Some(last.key.clone()),
-                        natts: nkey,
-                        tid: Some(lastleft_tid),
-                        size: last.key.prefix_size(nkey) + PIVOT_TID,
-                    }
-                };
+                let high = Pivot::separator(&last.key, k, nkey, Some(lastleft_tid));
                 newpage.used += last.size();
                 newpage.items.push(&last);
                 high
@@ -2848,7 +2857,8 @@ fn get_pivot(b: &mut &[u8]) -> Option<Pivot> {
         None
     };
     let tid = if flags & 2 != 0 { Some(get_tid(b)?) } else { None };
-    Some(Pivot { key, natts, tid, size })
+    let prefix = key.as_ref().map_or(0, |k| Pivot::prefix(k.key_bytes(natts)));
+    Some(Pivot { key, prefix, natts, tid, size })
 }
 
 impl Btree {
@@ -3186,6 +3196,24 @@ mod tests {
             at = leaf.right;
         }
         assert_eq!(want.next(), None);
+    }
+
+    /// Reopen before probing. Every first attribute occurs on multiple
+    /// leaves, so nearby keys differ only after the inline prefix.
+    #[test]
+    fn descent_after_reopen_matches_full_pivots() {
+        let opts = BtreeOpts { nkey: 2, unique: false, nulls_not_distinct: false, dedup: false, fillfactor: 90 };
+        let key = |n: u32| Key::new(&[vec![(n / 2048) as u8; 7], n.to_be_bytes().to_vec()], &[16, 24]);
+        let tree = Btree::build(opts, (0..8192).map(|i| (key(i), (i, 1))).collect());
+        let mut image = Vec::new();
+        tree.write_image(&mut image);
+        let restored = Btree::read_image(&mut &image[..]).unwrap();
+        let root = restored.root.unwrap();
+        for i in 0..8192 {
+            let (block, _) = restored.descend_for(root, &key(i), (i, 1));
+            let leaf = restored.leaf_view(block).unwrap();
+            assert!(leaf.entries.iter().any(|e| e.tids.first() == (i, 1)), "key {i}");
+        }
     }
 
     /// The cached rightmost leaf must give exactly the same tree as a fresh
