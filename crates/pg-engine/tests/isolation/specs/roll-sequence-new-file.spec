@@ -75,3 +75,6 @@ permutation b2 n2 unlog n2 c2 n1
 permutation b tunlog ser2 c ser2
 permutation k2 b2 ddl2 krestart k2 c2 k2
 permutation b2 ddl2 incr n1 n2 c2 n1
+permutation b2 ddl2 b incr c incr2 n2 c2 n1 n1
+permutation b2 ddl2 b restart n1 c restart2 n2 c2 n1
+permutation b2 ddl2 b incr c n2 restart2 c2 n1 n1

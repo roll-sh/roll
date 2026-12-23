@@ -502,6 +502,14 @@ impl crate::txn::TxnState {
                 }
             }
         }
+        // Its catalog changes go in with others' committed since (`catmerge`), or it fails here:
+        // COMMIT PREPARED must not. (What they change later isn't what this holds locks on.)
+        if let (Some(base), Some(mine)) = (&self.catalog_base_cat, &self.catalog) {
+            let cur = self.db.latest_catalog();
+            if cur.version != base.version {
+                super::catmerge::merge(base, mine, &cur)?;
+            }
+        }
         if !self.est_undo.is_empty() {
             let mut writes = Vec::new();
             crate::exec::sizing::estkeep::take_rewrites(&self.db, &self.catalog(), &self.est_undo, &mut writes);

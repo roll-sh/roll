@@ -2111,7 +2111,14 @@ impl Ddl<'_, '_> {
         let name = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
         self.note_lock(oid, mode)?;
         self.refresh_catalog()?;
-        self.cat.sequences.get(&oid).cloned().ok_or_else(|| crate::catalog::no_such_relation(None, &name))
+        // (A transaction that did DDL keeps the catalog it started from: what others changed of
+        // the sequence since is read from theirs, unless this command changed it.)
+        let own = self.cat.sequences.get(&oid);
+        let q = match (own, self.base.sequences.get(&oid)) {
+            (Some(q), Some(b)) if Arc::ptr_eq(q, b) => self.ctx.txn.borrow().sequence_now(oid),
+            _ => own.cloned(),
+        };
+        q.ok_or_else(|| crate::catalog::no_such_relation(None, &name))
     }
 
     /// Whether these options leave log_cnt (init_params' reset_state: all but START and

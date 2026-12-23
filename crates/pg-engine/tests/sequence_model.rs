@@ -175,7 +175,8 @@ fn run_seed(seed: u64) {
             let at = r.below(m.prepared.len() as u64) as usize;
             let (gid, t) = m.prepared.remove(at);
             let end = ["COMMIT", "ROLLBACK"][r.below(2) as usize];
-            c[N].run(&format!("{end} PREPARED '{gid}'")).unwrap();
+            // (Neither may fail: what can't be committed fails at PREPARE.)
+            c[N].run(&format!("{end} PREPARED '{gid}'")).unwrap_or_else(|e| panic!("{end} PREPARED: {e}\n{}", m.log.join("\n")));
             m.log.push(format!("{end} PREPARED {gid}"));
             m.end(t, end == "COMMIT");
             continue;

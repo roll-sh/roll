@@ -660,6 +660,9 @@ pub fn set_header(c: &mut Catalog, m: &serde_json::Map<String, serde_json::Value
 
 /// The record tag of `class_order` (pg_class's heap order, merged apart).
 pub const CLASS_ORDER_TAG: u8 = 46;
+/// `sequences`' and `filenodes`' (below).
+pub const SEQUENCE_TAG: u8 = 5;
+pub const FILENODE_TAG: u8 = 45;
 
 /// The record tag of `comments` (merged apart, `txn::catmerge`).
 pub const COMMENTS_TAG: u8 = 50;

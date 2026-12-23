@@ -102,7 +102,9 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             continue;
         }
         let j = |c: &Catalog| persist::record_json(c, tag, oid);
-        let v = merge_opt(j(base)?.as_ref(), j(mine)?.as_ref(), j(cur)?.as_ref())?
+        let sequence = tag == persist::SEQUENCE_TAG || tag == persist::FILENODE_TAG && mine.sequences.contains_key(&oid);
+        let merge = if sequence { merge_later } else { merge_opt };
+        let v = merge(j(base)?.as_ref(), j(mine)?.as_ref(), j(cur)?.as_ref())?
             .map(|m| serde_json::to_vec(&m).map(Bytes::from).map_err(internal))
             .transpose()?;
         persist::apply_record(&mut out, tag, oid, v.as_deref()).map_err(|_| conflict())?;
@@ -241,6 +243,25 @@ fn merge_opt(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<
     }
 }
 
+/// `merge_opt` of a sequence's record or file number. Whatever changes one holds its lock to
+/// the end, so what `cur` has was committed before this transaction got it: where both changed
+/// a field, this one did so later.
+fn merge_later(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<Option<Value>> {
+    match (m, c) {
+        (Some(Value::Object(m)), Some(Value::Object(c))) => {
+            let was = |k: &String| b.and_then(|b| b.get(k));
+            let changed = m.iter().filter(|(k, v)| was(k) != Some(v)).map(|(k, v)| (k.clone(), v.clone()));
+            let mut out = c.clone();
+            // (A default is skipped: a field back at it is in `b` alone.)
+            out.retain(|k, _| m.contains_key(k) || was(k).is_none());
+            out.extend(changed);
+            Ok(Some(Value::Object(out)))
+        }
+        (Some(m), Some(_)) => Ok(Some(m.clone())),
+        _ => merge_opt(b, m, c),
+    }
+}
+
 fn merge_value(b: &Value, m: &Value, c: &Value) -> Result<Value> {
     if m == b {
         return Ok(c.clone());
@@ -355,6 +376,20 @@ fn unique_names(c: &Catalog) -> Result<()> {
 mod tests {
     use super::*;
     use crate::catalog::RelStats;
+
+    /// Two ALTER SEQUENCEs, this transaction's catalog from before the other committed: its
+    /// own options are the later ones, the other's stay otherwise.
+    #[test]
+    fn a_later_alter_sequence_keeps_the_earlier_ones_options() {
+        let j = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let base = j(r#"{"increment":1,"cache":1,"max":9,"unlogged":true}"#);
+        let cur = j(r#"{"increment":10,"cache":5,"max":9,"unlogged":true,"cycle":true}"#);
+        let mine = j(r#"{"increment":3,"cache":1,"max":7}"#);
+        let out = merge_later(Some(&base), Some(&mine), Some(&cur)).unwrap().unwrap();
+        assert_eq!(out, j(r#"{"increment":3,"cache":5,"max":7,"cycle":true}"#));
+        let files = [1, 2, 3].map(Value::from);
+        assert_eq!(merge_later(Some(&files[0]), Some(&files[1]), Some(&files[2])).unwrap(), Some(files[1].clone()));
+    }
 
     /// Two VACUUMs' or ANALYZEs' statistics of one relation: the one committed last (`cur`'s)
     /// stays, as PostgreSQL's later per-relation transaction overwrote the earlier; what only
