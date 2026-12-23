@@ -3551,6 +3551,16 @@ impl AggNode {
         let unordered = !seq && !streamed && self.parts_unordered(&aggs, ctx);
         let mut spec = super::partial::Spec::new(keys, trim, aggs, seq, unordered, &key_types);
         spec.whole_stream = streamed && self.whole;
+        spec.total_sums = unordered
+            && self.groups.is_empty()
+            && self.aggs.iter().all(|a| {
+                a.def.sig.name == "sum"
+                    && matches!(a.arg_types.as_slice(), [T::Numeric(_)])
+                    && match &proj {
+                        Some(p) => through_projection(&a.args[0], p).is_some_and(|e| Self::total_sum(&e)),
+                        None => Self::total_sum(&a.args[0]),
+                    }
+            });
         // A direct bitmap can be replayed if a group crosses the real
         // memory limit. Keep fallible expressions on the row path.
         if bitmap {
@@ -3749,6 +3759,25 @@ impl AggNode {
                 args.iter().all(|arg| Self::bounded_numeric(arg, depth - 1))
             }
             _ => false,
+        }
+    }
+
+    /// A summed argument no row can fail: bounded numerics, or a CASE choosing between them
+    /// on conditions that raise nothing (stored compares, LIKE patterns matched by bytes: an
+    /// escape at a pattern's end is an error on the row that reaches it).
+    fn total_sum(e: &crate::sql::expr::Expr) -> bool {
+        use super::kernel::{K, StoredCmps, compile};
+        use crate::sql::expr::Expr;
+        let cond = |c: &Expr| compile(c).is_some_and(|k| match &k {
+            K::Like(x, pat, _) => matches!(**x, K::Col(_)) && pat.by_bytes(),
+            _ => StoredCmps::of(&k).is_some_and(|c| c.exact()),
+        });
+        match e {
+            Expr::Case { operand: None, whens, else_, .. } => {
+                whens.iter().all(|(c, v)| cond(c) && Self::bounded_numeric(v, 3))
+                    && else_.as_deref().is_none_or(|v| Self::bounded_numeric(v, 3))
+            }
+            _ => Self::bounded_numeric(e, 3),
         }
     }
 

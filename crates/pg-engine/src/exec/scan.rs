@@ -840,7 +840,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             // (An error deciding (a bound's, a read's, a cancel) is the scan's at its first read,
             // `FailOnRead`, as the bitmap's index scans would raise it as it begins: not run again.)
             // (Not when a key runs something: its index scans evaluate it as they begin.)
-            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, false, ctx) } {
+            match if bitmap_runs(q) { Ok(None) } else { dense_bitmap_scan(s, q, raw_need, false, false, ctx) } {
                 Ok(Some(node)) => return Ok(node),
                 Ok(None) => {}
                 Err(e) => return Ok(Box::new(FailOnRead(Some(e)))),
@@ -2798,13 +2798,25 @@ thread_local! {
     pub static PAR_INDEX_WORKERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Rows under which a sparse exact bitmap (`dense_bitmap_scan`) stays on the row path: the
+/// batches' setup would cost more than the rows.
+const SPARSE_MIN_KEYS: f64 = 64.0;
+
+/// Rows from which workers read a sparse exact bitmap's rows by key. TPC-H q14 at SF 0.05, a join
+/// and two sums over 4,104 rows: 51.0 M cycles and 10.0 ms in workers, 31 M and 10.4 ms here.
+const SPARSE_WORKERS_KEYS: usize = 8192;
+
+/// Sparse exact bitmaps whose rows were read by key in batches (`ScanNode::sparse_keys`), for tests.
+pub static SPARSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
 pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A bitmap heap scan selecting many rows of a table too big to model, or a single
 /// exact bitmap on a modelled heap (`pipeline_bitmap`), run as a
 /// sequential scan checking the bitmap and the filter. With an exact, unordered
-/// aggregate the keys suffice. Other scans recheck the conditions in heap order.
+/// aggregate the keys suffice (`sparse`: however few of the rows they are, read by key:
+/// `ScanNode::sparse_keys`). Other scans recheck the conditions in heap order.
 /// EXPLAIN ANALYZE and predicate locking need the original bitmap scan. Both
 /// paths report the bitmap's cumulative statistics.
 fn dense_bitmap_scan(
@@ -2812,6 +2824,7 @@ fn dense_bitmap_scan(
     q: &BitmapQual,
     need: Option<&[bool]>,
     exact: bool,
+    sparse: bool,
     ctx: &ExecCtx,
 ) -> Result<Option<Box<ScanNode>>> {
     if ctx.instrumented()
@@ -2972,7 +2985,7 @@ fn dense_bitmap_scan(
     let Some((n, cond)) = entries(&s.table, q, ctx, exact, &mut counted, &mut keys)? else {
         return Ok(None);
     };
-    if n * 32.0 < tuples {
+    if n * 32.0 < tuples && !(exact && sparse && n >= SPARSE_MIN_KEYS) {
         return Ok(None);
     }
     // (Rows the bitmap doesn't select are passed over by their keys before they're decoded,
@@ -7181,6 +7194,8 @@ const INLINE_CHUNKS: usize = 16;
 
 /// The least pages of a table scanned inline: under it, the serial path.
 const INLINE_MIN_PAGES: u32 = 32;
+/// Fewer rows than this are fetched by their keys on the statement's thread.
+const MIN_KEYS: usize = 4096;
 
 /// The pages from which a modelled heap's scan runs in workers rather than inline (8 MB,
 /// min_parallel_table_scan_size's default).
@@ -7552,7 +7567,9 @@ impl ScanNode {
         // serial path's, and threads wouldn't pay; a reordered one too when its displaced rows
         // are known (else it stays serial). So does any aggregating scan with workers off
         // (`serial`), modelled or not.
-        let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES);
+        // (A sparse bitmap's few rows by key: threads wouldn't pay.)
+        let picked = self.sparse_keys(ctx);
+        let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES) || picked.as_ref().is_some_and(|k| k.len() < SPARSE_WORKERS_KEYS);
         // (Decided over the range's size before the scan begins: one that declines here may
         // never be read.)
         let table_rows = index_prefix(self.plan.table.oid, 0);
@@ -7613,7 +7630,18 @@ impl ScanNode {
         // (Chunks read rows as stored: the workers read the out-of-line values of the columns
         // they decode, for the rows they keep. Reordered rows come with their values.)
         let toast = if listed { None } else { txn.scan_snap(&start, &end, &snap).source().cloned() };
-        let scans: Vec<super::parscan::Source> = if listed {
+        let scans: Vec<super::parscan::Source> = if let Some(keys) = picked {
+            // (Any order serves the reader: `pipeline_bitmap`.)
+            let Some(fetch) = txn.store_reader(&snap) else { return Ok(None) };
+            drop(txn);
+            SPARSE_BITMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = if inline { INLINE_CHUNKS } else { ParScan::chunks(workers) };
+            let per = keys.len().div_ceil(n).max(1);
+            (0..keys.len())
+                .step_by(per)
+                .map(|i| super::parscan::fill_source(super::parscan::IndexChunk::keyed(keys.clone(), i..(i + per).min(keys.len()), fetch.clone()), false))
+                .collect()
+        } else if listed {
             let mut rows = Vec::new();
             for r in txn.scan_snap(&start, &end, &snap) {
                 rows.push(r?);
@@ -8018,8 +8046,17 @@ pub fn with_min_parallel_keys<R>(n: usize, f: impl FnOnce() -> R) -> R {
 }
 
 impl ScanNode {
+    /// The keys of an exact bitmap under 1/32 of its table's rows (`dense_bitmap_scan`):
+    /// fetched by key, where a denser one's rows are picked out of a scan of the table.
+    fn sparse_keys(&self, ctx: &ExecCtx) -> Option<Arc<[Vec<u8>]>> {
+        let k = self.keyset.as_ref()?;
+        let tuples = ctx.catalog().relstats.get(&self.plan.table.oid).map_or(-1.0, |r| r.tuples);
+        ((k.len() as f64) * 32.0 < tuples).then(|| k.data_keys().into())
+    }
+
     /// Both a whole prefix join and an exact aggregate can consume
-    /// an exact bitmap in chunks. Only a global aggregate can ignore heap order.
+    /// an exact bitmap in chunks. Only a global aggregate can ignore heap order,
+    /// right above or over inner hash joins none of whose probes can fail.
     fn pipeline_bitmap(
         &mut self,
         spec: Option<&Arc<super::partial::Spec>>,
@@ -8035,6 +8072,11 @@ impl ScanNode {
         let BitmapQual::Index { index, bounds, .. } = &**q else { return Ok(None) };
         let aggregate = stages.is_empty();
         let groups = spec.is_some_and(|s| s.bitmap_groups);
+        let sums = !aggregate
+            && spec.is_some_and(|s| s.total_sums)
+            && stages.iter().all(|st| matches!(&**st, super::pipe::Stage::Hash(h)
+                if h.kind == crate::sql::plan::JoinKind::Inner && !h.defer && h.cond.is_none()
+                    && h.keys.iter().all(|(k, _)| matches!(k, K::Col(_)))));
         if aggregate {
             let Some(spec) = spec else { return Ok(None) };
             if groups {
@@ -8050,8 +8092,9 @@ impl ScanNode {
             } else if !spec.keys.is_empty() || !spec.unordered {
                 return Ok(None);
             }
-        } else if !stages.iter().any(|st| matches!(&**st, super::pipe::Stage::Lookup(l) if l.distinct_prefix))
-            || !super::sizing::bitmap_in_heap_order(s.table.oid, &ctx.sess.db)
+        } else if !sums
+            && (!stages.iter().any(|st| matches!(&**st, super::pipe::Stage::Lookup(l) if l.distinct_prefix))
+                || !super::sizing::bitmap_in_heap_order(s.table.oid, &ctx.sess.db))
         {
             return Ok(None);
         }
@@ -8076,12 +8119,15 @@ impl ScanNode {
             }) {
             return Ok(None);
         }
-        let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, ctx)? else { return Ok(None) };
+        // (Rows by key in any order, of a modelled heap whose values are all in its rows.)
+        let any_order = (aggregate && !groups) || sums;
+        let sparse = any_order && !super::sizing::tracked(s.table.oid) && super::sizing::modelled_blocks(s.table.oid, ctx).is_some();
+        let Some(mut dense) = dense_bitmap_scan(s, q, b.above.as_deref(), true, sparse, ctx)? else { return Ok(None) };
         // Keep the pending bitmap and its counts intact until the chunks have
         // started. Both joins and hash groups replay the bitmap in heap
         // order, including inserts displaced into earlier pages.
         let counts = std::mem::replace(&mut dense.stat, StatTarget::Off);
-        let computed = super::Computed { any_order: aggregate && !groups, ..Default::default() };
+        let computed = super::Computed { any_order, ..Default::default() };
         let Some(par) = dense.start_parallel(spec.cloned(), stages.to_vec(), computed, ctx)? else {
             return Ok(None);
         };
@@ -8107,8 +8153,6 @@ impl ScanNode {
         ctx: &ExecCtx,
     ) -> Result<Option<super::parscan::ParScan>> {
         use super::parscan::{Decode, IndexChunk, ParScan};
-        /// Fewer rows than this are fetched on this thread.
-        const MIN_KEYS: usize = 4096;
         let min_keys = match MIN_KEYS_HERE.with(|c| c.get()) {
             0 => MIN_KEYS,
             n => n,

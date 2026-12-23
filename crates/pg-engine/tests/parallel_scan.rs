@@ -2436,6 +2436,102 @@ fn serial_hash_build_in_chunks() {
     });
 }
 
+/// A sparse exact bitmap under inner hash joins and exact numeric sums (TPC-H q14): its rows'
+/// keys come from the index entries, unchecked on the rows, which are read by key in batches.
+/// An entry and its row are versions of one snapshot, so the sums and the scans' counts are
+/// the row path's whatever happened to the entries' column. What could fail on a row, reads
+/// the rows' order, or runs in a transaction that wrote stays on the row path.
+#[test]
+fn sparse_bitmap_sums_over_hash_join() {
+    on_session_thread(|| {
+        use pg_engine::exec::scan::SPARSE_BITMAPS;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t (id int, pk int, d int, v numeric(15,2), x numeric(15,2), f float8, q int, pad text); \
+             INSERT INTO t SELECT i, i * 7919 % 2003, i * 7919 % 1000, i % 997 * 1.37, i % 11 * 0.01, i * 0.1, i % 50, repeat('x', i % 60) FROM generate_series(1, 40000) i; \
+             CREATE INDEX t_pkey ON t (d); CREATE TABLE p (pk int, ty text, sz int); \
+             INSERT INTO p SELECT i, CASE i % 5 WHEN 0 THEN 'PROMO ' || i WHEN 1 THEN NULL ELSE 'STD ' || i END, i % 7 FROM generate_series(0, 2002) i",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("VACUUM (ANALYZE) p").unwrap();
+        // (A serial plan, the table being small; with no workers allowed joins aren't batched.)
+        let sets = "SET enable_indexscan = off; SET enable_nestloop = off; SET enable_mergejoin = off";
+        s.query(sets).unwrap();
+        let q = |e: &str| format!("SELECT {e} FROM t JOIN p ON t.pk = p.pk WHERE d >= 100 AND d < 112");
+        let sums = q("sum(CASE WHEN ty LIKE 'PROMO%' THEN v * (1 - x) ELSE 0 END), sum(v * (1 - x))");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {sums}")).join("\n");
+        assert!(plan.contains("->  Bitmap Heap Scan on t") && plan.contains("Hash Join") && !plan.contains("Gather"), "{plan}");
+        // The rows, the scans' counts, and whether they were read by key in batches.
+        let run = |s: &mut Session, q: &str| {
+            out(s, "SELECT pg_stat_force_next_flush()");
+            let (a, n) = (ios_stats(s), SPARSE_BITMAPS.load(Relaxed));
+            let rows = out(s, q);
+            (rows, delta(a, ios_stats(s)), SPARSE_BITMAPS.load(Relaxed) > n)
+        };
+        // The row path: a transaction that has written.
+        let row_path = |s: &mut Session, q: &str| {
+            s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+            let r = out(s, q);
+            s.query("ROLLBACK").unwrap();
+            r
+        };
+        let mut check = |s: &mut Session, q: &str, batched: Option<bool>, n: i64| {
+            let want = row_path(s, q);
+            let (got, counts, by_key) = run(s, q);
+            assert_eq!(got, want, "{q}");
+            assert_eq!(counts, [1, n, 0, n], "{q}");
+            if let Some(b) = batched {
+                assert_eq!(by_key, b, "{q}");
+            }
+        };
+        check(&mut s, &sums, Some(true), 480);
+        s.query("SET work_mem = '64kB'").unwrap();
+        check(&mut s, &sums, None, 480);
+        s.query("RESET work_mem").unwrap();
+        // The order of the rows seen, or an argument that could fail on one of them.
+        for e in ["sum(f)", "sum(v), sum(f)", "string_agg(t.id::text, ',')", "sum(v / (sz + 1))", "sum(v::numeric(9,1))"] {
+            check(&mut s, &q(e), Some(false), 480);
+        }
+        // An error on a row: only the rows up to it fetched, as PostgreSQL counts them. (A
+        // batch's kernel computes the integer product: the sum itself has to be refused.)
+        for (e, error) in [("sum(v / (sz - 3))", "ERROR: division by zero"), ("sum((t.id * 60000)::numeric)", "ERROR: integer out of range")] {
+            let (got, counts, by_key) = run(&mut s, &q(e));
+            assert!(got[0].starts_with(error) && !by_key, "{got:?}");
+            assert!(counts[3] < 480, "{counts:?}");
+        }
+
+        // The indexed column updated: before a snapshot, after one, by the reader, by an
+        // aborted transaction, with the old entries still there and gone.
+        let base = out(&mut s, &sums);
+        let mut r = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        r.query(sets).unwrap();
+        r.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+        assert_eq!(out(&mut r, &sums), base);
+        s.query("BEGIN; UPDATE t SET d = 500 WHERE d = 105").unwrap();
+        let own = out(&mut s, &sums);
+        assert_ne!(own, base);
+        s.query("ROLLBACK").unwrap();
+        check(&mut s, &sums, None, 480);
+        s.query("UPDATE t SET d = 500 WHERE d = 105").unwrap();
+        s.query("UPDATE t SET d = 106 WHERE d = 700 AND id % 3 = 0").unwrap();
+        let after = row_path(&mut s, &sums);
+        assert_ne!(after, own);
+        assert_eq!(out(&mut s, &sums), after);
+        assert_eq!(out(&mut r, &sums), base);
+        s.query("VACUUM t").unwrap();
+        assert_eq!(out(&mut s, &sums), after);
+        assert_eq!(out(&mut r, &sums), base);
+        r.query("COMMIT").unwrap();
+        assert_eq!(out(&mut r, &sums), after);
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        let (got, _, by_key) = run(&mut s, &sums);
+        assert_eq!((got, by_key), (after, true));
+    });
+}
+
 /// The bitmap visits rows in heap order even when inserts fill earlier
 /// pages. Compare the hash groups in output order with a serial run.
 #[test]

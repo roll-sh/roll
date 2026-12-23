@@ -1426,7 +1426,8 @@ impl Heap {
             }
             if !p.new {
                 let lower = PAGE_HEADER + ITEM_ID * p.lps.len();
-                s.4 += (BLCKSZ - p.used).saturating_sub(lower) as u64;
+                // (More than a page's worth: as `free_space`.)
+                s.4 += BLCKSZ.saturating_sub(p.used).saturating_sub(lower) as u64;
             }
         }
         s
