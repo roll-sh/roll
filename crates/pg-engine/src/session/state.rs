@@ -361,7 +361,7 @@ pub struct SessionState {
     /// The sequence lastval() reports (0: none).
     pub lastval_seq: Cell<u32>,
     /// Values of CACHE > 1 sequences this session took and hasn't handed out yet.
-    pub seq_cache: RefCell<HashMap<u32, std::collections::VecDeque<i64>>>,
+    pub seq_cache: RefCell<HashMap<u32, crate::sql::func::system::SeqCache>>,
     pub currval: RefCell<HashMap<u32, i64>>,
     /// The plan cache of SQL functions' statements that run when called (functions.c's
     /// cached plans): by function and statement, how they were planned so far.

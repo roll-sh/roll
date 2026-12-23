@@ -543,30 +543,30 @@ fn oidvectortypes(a: &[Value], c: &FnCtx) -> Result<Value> {
     Ok(text(out.join(", ")))
 }
 
+/// Values a session took ahead (CACHE n), and the newest sequence record not durable
+/// then (`TxnState::seq_logged`).
+pub struct SeqCache {
+    vals: std::collections::VecDeque<i64>,
+    logged: u64,
+}
+
 /// The sequence's next value for this session: from the values it cached (CACHE n),
 /// else from the sequence.
 pub(crate) fn next_value(seq: &crate::catalog::Sequence, c: &FnCtx) -> Result<i64> {
-    next_value_in(seq, c.exec.sess)
-}
-
-pub(crate) fn next_value_in(
-    seq: &crate::catalog::Sequence,
-    sess: &crate::session::state::SessionState,
-) -> Result<i64> {
+    let (sess, txn) = (c.exec.sess, c.exec.txn.borrow());
     if seq.cache <= 1 {
-        return sess.db.nextval(seq);
+        return sess.db.nextval_logged(seq, &txn.seq_logged);
     }
-    if let Some(v) = sess
-        .seq_cache
-        .borrow_mut()
-        .get_mut(&seq.oid)
-        .and_then(|q| q.pop_front())
+    if let Some(c) = sess.seq_cache.borrow_mut().get_mut(&seq.oid)
+        && let Some(v) = c.vals.pop_front()
     {
+        // (The transaction that took them may have rolled back, waiting for nothing.)
+        sess.db.seq_drawn(c.logged, &txn.seq_logged);
         return Ok(v);
     }
-    let mut vals: std::collections::VecDeque<i64> = sess.db.nextval_batch(seq, seq.cache)?.into();
+    let mut vals: std::collections::VecDeque<i64> = sess.db.nextval_batch(seq, seq.cache, &txn.seq_logged)?.into();
     let v = vals.pop_front().unwrap_or_default();
-    sess.seq_cache.borrow_mut().insert(seq.oid, vals);
+    sess.seq_cache.borrow_mut().insert(seq.oid, SeqCache { vals, logged: txn.seq_logged.get() });
     Ok(v)
 }
 

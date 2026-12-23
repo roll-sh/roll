@@ -1839,3 +1839,57 @@ fn power_cut_after_prepare_and_finish() {
         e.shutdown();
     }
 }
+
+/// No value a committed transaction drew comes again after a power cut, whichever session
+/// logged it: the record of values logged ahead goes to the WAL without an fsync, and the
+/// commit waits for it. PostgreSQL 18.6 promises that only of values the transaction logged
+/// itself or wrote (killed the same way, `under` and `cached` return their value again).
+/// The child is killed with session `a` between its record and its commit, or after them.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_keeps_drawn_sequence_values() {
+    // (Name, setup, session a's statements, session b's. The last value either acknowledges
+    // from a committed transaction, and the rows t then holds.)
+    let cases: &[(&str, &str, &[&str], &[&str], i64, &str)] = &[
+        ("own", "CREATE SEQUENCE s", &["SELECT nextval('s')"], &[], 1, ""),
+        ("under", "CREATE SEQUENCE s", &["BEGIN", "SELECT nextval('s')"], &["SELECT nextval('s')"], 2, ""),
+        ("insert under", "CREATE SEQUENCE s", &["BEGIN", "INSERT INTO t VALUES (nextval('s'))"], &["INSERT INTO t VALUES (nextval('s'))"], 2, "2"),
+        ("aborted", "CREATE SEQUENCE s", &["BEGIN", "INSERT INTO t VALUES (nextval('s'))", "ROLLBACK"], &["INSERT INTO t VALUES (nextval('s'))"], 2, "2"),
+        ("open", "CREATE SEQUENCE s", &["BEGIN", "INSERT INTO t VALUES (nextval('s'))"], &[], 0, ""),
+        ("cached", "CREATE SEQUENCE s CACHE 5", &["BEGIN", "SELECT nextval('s')", "ROLLBACK", "SELECT nextval('s')"], &[], 2, ""),
+        ("setval", "CREATE SEQUENCE s", &["SELECT setval('s', 500)", "SELECT nextval('s')"], &[], 501, ""),
+        ("altered", "CREATE SEQUENCE s", &["SELECT nextval('s')", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')"], &[], 900, ""),
+        ("identity", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int)", &["BEGIN", "INSERT INTO t (w) VALUES (0)"], &["INSERT INTO t (w) VALUES (0)"], 2, "2"),
+    ];
+    if let Ok(dir) = std::env::var("POWER_SEQ_CHILD") {
+        let (_, setup, a, b, ..) = cases[std::env::var("CASE").unwrap().parse::<usize>().unwrap()];
+        let eng = open(Path::new(&dir));
+        let connect = |n| eng.connect(n, "postgres", "postgres", "t").unwrap();
+        let (mut sa, mut sb) = (connect(1), connect(2));
+        sa.query(&format!("CREATE TABLE t (v bigint); {setup}")).unwrap();
+        a.iter().for_each(|q| drop(sa.query(q).unwrap()));
+        b.iter().for_each(|q| drop(sb.query(q).unwrap()));
+        sigkill();
+    }
+    std::thread::scope(|scope| {
+        for (i, &(name, _, _, _, drawn, rows)) in cases.iter().enumerate() {
+            scope.spawn(move || {
+                let tmp = tempfile::tempdir().unwrap();
+                let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "power_cut_keeps_drawn_sequence_values", "--nocapture"])
+                    .env("POWER_SEQ_CHILD", &data)
+                    .env("CASE", i.to_string())
+                    .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()))
+                    .output()
+                    .unwrap();
+                assert!(out.status.code().is_none(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+                pg_engine::storage::powerloss::power_cut(&data, &shadow, None).unwrap();
+                let eng = open(&data);
+                let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                assert_eq!(one(&mut s, "SELECT coalesce(string_agg(v::text, ',' ORDER BY v), '') FROM t"), rows, "{name}: rows");
+                assert_eq!(one(&mut s, &format!("SELECT nextval('s') > {drawn}")), "Bool(true)", "{name}: a value came again");
+            });
+        }
+    });
+}

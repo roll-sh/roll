@@ -2242,6 +2242,10 @@ impl Store {
         self.fenced.load(Ordering::Acquire)
     }
 
+    pub(crate) fn check_fence(&self) -> Result<()> {
+        if self.fenced() { Err(self.closed_error()) } else { Ok(()) }
+    }
+
     fn closed_error(&self) -> crate::error::Error {
         if self.fenced() { crate::error::Error::crash_shutdown() } else { internal("database is closed") }
     }
@@ -2300,6 +2304,10 @@ impl Store {
                 continue;
             };
             if self.durable.load(Ordering::Acquire) >= ts {
+                // A later commit may have seen the lock taken and gone to sleep.
+                // No sync of ours ends to wake it.
+                drop(_g);
+                self.wake_durable();
                 break;
             }
             // XLogFlush: only the leader delays. Leave the commit lock free
@@ -2543,6 +2551,47 @@ impl Store {
         // Once visible, an async commit cannot be aborted. A later sync
         // failure still fences subsequent writes and durability waits.
         Ok(ts)
+    }
+
+    /// XLogInsert without XLogFlush, for a value logged ahead that nothing has used yet.
+    /// It is durable and visible once a sync covers it: that of any commit after it, or the
+    /// WAL writer's. Returns its timestamp, for a transaction that must wait for it.
+    pub fn log_unwaited(self: &Arc<Self>, key: Vec<u8>, value: Bytes) -> Result<u64> {
+        let writes = [(key, Some(value))];
+        if !self.opts.sync {
+            return self.commit(writes.into(), |_| Ok(()));
+        }
+        let (ts, rotate);
+        {
+            let mut c = self.commit.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(self.closed_error());
+            }
+            ts = self.assigned.load(Ordering::Acquire) + 1;
+            c.wal.append_reserved(ts, &writes)?;
+            // (Not `sync_assigned`: no one was promised it, so an asynchronous commit
+            // after it may become visible first.)
+            self.assigned.store(ts, Ordering::Release);
+            let view = self.view.load();
+            self.apply_hot(ts, &writes, &view, None);
+            self.note_untouched(&writes);
+            let mem = view.mem.clone();
+            for (k, v) in writes {
+                mem.insert(&k, v, ts);
+            }
+            rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
+        }
+        self.wal_writer();
+        if let Some(m) = &rotate {
+            self.rotate_full(m);
+            self.schedule_background();
+        }
+        Ok(ts)
+    }
+
+    /// Wait for the record `log_unwaited` put at `ts`.
+    pub fn flush_logged(&self, ts: u64) -> Result<()> {
+        if self.opts.sync { self.wait_durable(ts) } else { Ok(()) }
     }
 
     /// Make sure the WAL writer runs: a thread that fsyncs the WAL every

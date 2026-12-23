@@ -96,6 +96,8 @@ struct SeqState {
     logged_to: i64,
     /// The sequence tuple's log_cnt as Postgres keeps it (values logged ahead, 32 a time).
     log_cnt: i64,
+    /// The store timestamp of the record that logged `logged_to` (0: waited for).
+    logged_ts: u64,
 }
 
 /// (Aligned: the `Arc`'s counts, which sessions write as they take and drop references,
@@ -624,6 +626,7 @@ impl Database {
             lo_descs: Vec::new(),
             publish: false,
             async_commit: None,
+            seq_logged: Default::default(),
             commit_delay: Default::default(),
             new_storage: HashMap::new(),
             est_undo: Vec::new(),
@@ -666,9 +669,9 @@ impl Database {
     }
 
     fn load_seq(&self, seq: &Sequence) -> Result<SeqState> {
-        let ts = self.store.visible_ts();
-        Ok(match self.store.get(&Self::seq_key(seq.oid), ts)? {
-            Some(b) if b.len() >= 9 => {
+        // (The newest record: one logged ahead may not be visible yet.)
+        Ok(match self.store.get_version(&Self::seq_key(seq.oid), LATEST)? {
+            Some((logged_ts, Some(b))) if b.len() >= 9 => {
                 let v = i64::from_le_bytes(b[0..8].try_into().unwrap());
                 let called = b[8] != 0;
                 // Everything up to v may have been handed out before a crash.
@@ -677,6 +680,7 @@ impl Database {
                     is_called: called,
                     logged_to: v,
                     log_cnt: 0,
+                    logged_ts,
                 }
             }
             _ => SeqState {
@@ -684,20 +688,46 @@ impl Database {
                 is_called: false,
                 logged_to: seq.start - seq.increment,
                 log_cnt: 0,
+                logged_ts: 0,
             },
         })
     }
 
-    fn log_seq(&self, oid: u32, value: i64, called: bool) -> Result<()> {
+    fn seq_value(value: i64, called: bool) -> Bytes {
         let mut b = value.to_le_bytes().to_vec();
         b.push(called as u8);
-        self.store
-            .commit(vec![(Self::seq_key(oid), Some(Bytes::from(b)))], |_| Ok(()))?;
+        Bytes::from(b)
+    }
+
+    fn log_seq(&self, oid: u32, value: i64, called: bool) -> Result<()> {
+        self.store.commit(vec![(Self::seq_key(oid), Some(Self::seq_value(value, called)))], |_| Ok(()))?;
         Ok(())
     }
 
     /// nextval(): not transactional, like Postgres.
     pub fn nextval(&self, seq: &Sequence) -> Result<i64> {
+        self.nextval_in(seq, None)
+    }
+
+    /// `nextval` for a transaction that flushes the value's record when it commits
+    /// (`TxnState::seq_logged`), so no session waits for a sync under the sequences' lock.
+    /// A commit using a value comes after its record in the WAL and is never durable
+    /// without it. A value an aborted transaction drew may come again after a crash.
+    pub(crate) fn nextval_logged(&self, seq: &Sequence, logged: &std::cell::Cell<u64>) -> Result<i64> {
+        self.nextval_in(seq, Some(logged))
+    }
+
+    /// The transaction drew a value under the sequence record at `ts`: its commit flushes a
+    /// record not durable yet, also another session's. (PostgreSQL's flushes only its own,
+    /// so a value `SELECT nextval()` returned under another's can come again after a crash.)
+    pub(crate) fn seq_drawn(&self, ts: u64, logged: &std::cell::Cell<u64>) {
+        if ts > logged.get() && ts > self.store.durable_ts() {
+            logged.set(ts);
+        }
+    }
+
+    fn nextval_in(&self, seq: &Sequence, logged: Option<&std::cell::Cell<u64>>) -> Result<i64> {
+        self.store.check_fence()?;
         let mut seqs = self.seqs.lock();
         if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
             e.insert(self.load_seq(seq)?);
@@ -739,7 +769,13 @@ impl Database {
             let chunk = seq.increment.saturating_mul(32.max(seq.cache));
             let mut to = next.saturating_add(chunk - seq.increment);
             to = to.clamp(seq.min, seq.max);
-            self.log_seq(seq.oid, to, true)?;
+            st.logged_ts = match logged {
+                Some(_) => self.store.log_unwaited(Self::seq_key(seq.oid), Self::seq_value(to, true))?,
+                None => {
+                    self.log_seq(seq.oid, to, true)?;
+                    0
+                }
+            };
             st.logged_to = to;
         }
         // nextval_internal: a fresh sequence, or one whose logged values ran out, logs
@@ -752,6 +788,9 @@ impl Database {
         };
         st.last = next;
         st.is_called = true;
+        if let Some(l) = logged {
+            self.seq_drawn(st.logged_ts, l);
+        }
         Ok(next)
     }
 
@@ -810,7 +849,7 @@ impl Database {
 
     /// nextval() of a sequence with CACHE n: up to n values taken at once (fewer where
     /// it reaches its limit), the session handing out the rest.
-    pub fn nextval_batch(&self, seq: &Sequence, n: i64) -> Result<Vec<i64>> {
+    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64, logged: &std::cell::Cell<u64>) -> Result<Vec<i64>> {
         let (log_before, called_before) = {
             let mut seqs = self.seqs.lock();
             if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
@@ -819,9 +858,9 @@ impl Database {
             let st = &seqs[&seq.oid];
             (st.log_cnt, st.is_called)
         };
-        let mut out = vec![self.nextval(seq)?];
+        let mut out = vec![self.nextval_logged(seq, logged)?];
         while (out.len() as i64) < n {
-            match self.nextval(seq) {
+            match self.nextval_logged(seq, logged) {
                 Ok(v) => out.push(v),
                 Err(_) => break,
             }
@@ -855,6 +894,7 @@ impl Database {
                 is_called,
                 logged_to: value,
                 log_cnt: 0,
+                logged_ts: 0,
             },
         );
         Ok(())
@@ -898,6 +938,7 @@ impl Database {
                 is_called,
                 logged_to,
                 log_cnt,
+                logged_ts: 0,
             },
         );
     }
@@ -930,12 +971,12 @@ impl Database {
                         is_called: false,
                         logged_to: v,
                         log_cnt: 0,
+                        logged_ts: 0,
                     },
                 );
             }
             None => {
-                let ts = self.store.visible_ts();
-                if self.store.get(&Self::seq_key(oid), ts)?.is_some() {
+                if self.store.get(&Self::seq_key(oid), LATEST)?.is_some() {
                     self.store
                         .commit(vec![(Self::seq_key(oid), None)], |_| Ok(()))?;
                 }
@@ -1316,6 +1357,11 @@ pub struct TxnState {
     /// Commit without waiting for the WAL fsync (`synchronous_commit = off`), the WAL
     /// writer's delay in ms (wal_writer_delay): `Store::commit_async`. None: synchronous.
     pub async_commit: Option<u64>,
+    /// The newest sequence record not durable when it drew a value under it
+    /// (`Database::seq_drawn`; 0: none). A synchronous commit flushes it even if the
+    /// transaction wrote nothing, as the XID nextval_internal assigns makes
+    /// RecordTransactionCommit do.
+    pub(crate) seq_logged: std::cell::Cell<u64>,
     pub(crate) commit_delay: crate::storage::CommitDelay,
     /// Storage replacements (TRUNCATE, rewrite) by relation.
     new_storage: HashMap<u32, StorageChanges>,
@@ -5213,6 +5259,7 @@ impl TxnState {
             && !self.prepared
             && self.loads.is_empty()
             && self.moved_out.is_empty()
+            && self.seq_logged.get() == 0
         {
             let ts = self.db.store.visible_ts();
             self.finish_xid(true);
@@ -5459,6 +5506,13 @@ impl TxnState {
             self.db.store.commit_async(writes, check, STATE_ONLY_DELAY_MS)
         } else {
             self.db.store.commit_in_group(&self.commit_delay, writes, check, |_| {}, |_| {})
+        };
+        // (Its own writes' sync covered this already, if it wrote any.)
+        let result = match self.seq_logged.get() {
+            seq if seq != 0 && (self.async_commit.is_none() || self.prepared || decoded) => {
+                result.and_then(|ts| self.db.store.flush_logged(seq).map(|()| ts))
+            }
+            _ => result,
         };
         // (Other commits move the WAL position by what the statistics count them writing:
         // `exec::pgstat`.)
@@ -6360,6 +6414,63 @@ fn active_clock() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// Every 32nd value is logged ahead under the lock all sessions' nextval takes: the call
+    /// must not wait for the sync, and a commit must, even with nothing else to write.
+    #[test]
+    fn nextval_logs_ahead_and_the_commit_flushes_it() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), crate::storage::StoreOptions { sync: true, background: false, ..Default::default() }).unwrap();
+        let db = Database::open("test", 1, s.clone(), "postgres").unwrap();
+        // (The WAL writer started with a delay past the test's end: only commits sync.)
+        s.commit_async(vec![(b"k".to_vec(), None)], |_, _| Ok(()), 60_000).unwrap();
+        let seq = Sequence {
+            oid: 20_000, schema: 0, name: "s".into(), owner: 10, ty: crate::types::DataType::Int8, start: 1, increment: 1,
+            min: 1, max: i64::MAX, cache: 1, cycle: false, owned_by: None, unlogged: None,
+        };
+        let begin = || db.begin(Isolation::ReadCommitted, false, Default::default());
+        let draw = |txn: &Txn, n: i64| (0..n).map(|_| db.nextval_logged(&seq, &txn.seq_logged).unwrap()).last().unwrap();
+
+        let txn = begin();
+        assert_eq!(draw(&txn, 1), 1);
+        let logged = txn.seq_logged.get();
+        assert!(s.durable_ts() < logged);
+        txn.commit().unwrap();
+        assert!(s.durable_ts() >= logged);
+
+        // Under what is logged already nothing is written or waited for, and an abort waits
+        // for nothing. The next commit in the WAL takes the record with it.
+        let txn = begin();
+        assert_eq!(draw(&txn, 31), 32);
+        assert_eq!(txn.seq_logged.get(), 0);
+        assert_eq!(draw(&txn, 1), 33);
+        let logged = txn.seq_logged.get();
+        txn.rollback();
+        assert!(s.durable_ts() < logged);
+        db.seqs.lock().clear();
+        assert_eq!(draw(&begin(), 1), 65, "the newest record counts before it is visible");
+        s.commit(vec![(b"row".to_vec(), None)], |_| Ok(())).unwrap();
+        assert!(s.durable_ts() > logged);
+
+        // A value under another session's record that no commit has flushed: this one does.
+        let other = begin();
+        draw(&other, 32);
+        let logged = other.seq_logged.get();
+        assert!(s.durable_ts() < logged);
+        let txn = begin();
+        draw(&txn, 1);
+        assert_eq!(txn.seq_logged.get(), logged);
+        txn.commit().unwrap();
+        assert!(s.durable_ts() >= logged);
+
+        let txn = begin();
+        draw(&txn, 32);
+        s.fail_next_wal_sync();
+        assert_eq!(txn.commit().unwrap_err().severity, crate::error::Severity::Fatal);
+        // (Also a value logged ahead already.)
+        assert!(db.nextval_logged(&seq, &other.seq_logged).is_err());
+    }
+
     #[test]
     fn rollback_to_restores_the_deferred_events_set_constraints_fired() {
         use super::DeferredMark;
