@@ -1522,6 +1522,11 @@ fn recheck_row(t: &Table, bix: &BoundIndex, dkey: &[u8], ctx: &ExecCtx) -> Resul
 
 /// Run the rechecks of deferrable constraints that are due when a statement ends.
 pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
+    // WithNode holds the statement's AFTER events until all modifying CTEs
+    // have finished. Any of them can still remove a conflict.
+    if ctx.after_running.get() {
+        return Ok(());
+    }
     // A nested command must leave its caller's partially updated rows alone.
     let txn = ctx.txn.borrow();
     let cid = txn.write_cid();

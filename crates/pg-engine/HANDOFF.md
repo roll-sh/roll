@@ -13947,6 +13947,19 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Immediate rechecks after CTEs and referential actions (cand/a367-38b, 2026-12-23)
+
+WithNode already holds AFTER events while the main query and modifying
+CTEs finish. Hold their immediate rechecks too. A later CTE can resolve
+a temporary duplicate, so the review case now returns UPDATE 1. When
+the AFTER queue drains, check again for rows changed by referential
+actions. An ON DELETE SET DEFAULT duplicate now raises 23505 at DELETE
+and the PL/pgSQL exception handler can catch it. Explicit deferral still
+waits for SET CONSTRAINTS or transaction end.
+All 891 goldens and four extra files matched in process and over the wire,
+including PostgreSQL 18.6 cases for SET NULL, ON UPDATE CASCADE and
+a two-level cascade. No performance claim. Column origins are next.
+
 ## Prepared parameter types and sequence bounds (cand/a367-39, 2026-12-23)
 
 Remember where an unknown parameter first appeared. An untyped use before

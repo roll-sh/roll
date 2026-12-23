@@ -11302,11 +11302,12 @@ impl Node for WithNode {
         if self.queues && !matches!(r, Ok(Some(_))) {
             self.queues = false;
             ctx.after_running.set(false);
-            if r.is_err() {
+            if let Err(e) = r.and_then(|_| super::dml::check_statement_rechecks(ctx)) {
                 ctx.after_queue.borrow_mut().clear();
-                return r;
+                return Err(e);
             }
             super::trigger::run_queue(ctx)?;
+            return Ok(None);
         }
         r
     }

@@ -776,7 +776,9 @@ pub fn run_queue(ctx: &ExecCtx) -> Result<()> {
     if r.is_err() {
         ctx.after_queue.borrow_mut().clear();
     }
-    r
+    // Referential actions can queue new unique or exclusion rechecks after
+    // the writing node has finished, including on DELETE.
+    r.and_then(|()| super::dml::check_statement_rechecks(ctx))
 }
 
 fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
