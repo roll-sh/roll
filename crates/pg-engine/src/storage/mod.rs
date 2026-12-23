@@ -661,7 +661,7 @@ static TRIM_SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 #[cfg(test)]
 thread_local! {
     /// Interval requested by this thread's last WAL sync, independent of scheduler latency.
-    static LAST_DELAY_US: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    pub(crate) static LAST_DELAY_US: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     /// For tests: this thread's commits prune hot-chain trims at once, searching (as before
     /// `Store::trim_after`).
     static PLAIN_TRIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2589,9 +2589,20 @@ impl Store {
         Ok(ts)
     }
 
-    /// Wait for the record `log_unwaited` put at `ts`.
-    pub fn flush_logged(&self, ts: u64) -> Result<()> {
-        if self.opts.sync { self.wait_durable(ts) } else { Ok(()) }
+    /// Wait for the record `log_unwaited` put at `ts`: a commit's flush (`delay`).
+    pub(crate) fn flush_logged(&self, ts: u64, delay: &CommitDelay) -> Result<()> {
+        if self.opts.sync { self.wait_group(ts, delay) } else { Ok(()) }
+    }
+
+    /// Wait until everything up to `ts` is visible. The last of it may be a record no one
+    /// waits for (`log_unwaited`): this syncs it, not the WAL writer some time later.
+    pub fn wait_visible(&self, ts: u64) -> Result<()> {
+        self.flush_logged(ts, &CommitDelay::Off)?;
+        while self.visible.load(Ordering::Acquire) < ts {
+            // (Its leader is between the two: `wait_group`.)
+            std::thread::yield_now();
+        }
+        Ok(())
     }
 
     /// Make sure the WAL writer runs: a thread that fsyncs the WAL every
@@ -8144,6 +8155,39 @@ mod tests {
         s.close().unwrap();
         assert_eq!(s.durable_ts(), prefix);
         assert_eq!(s.visible_ts(), prefix);
+    }
+
+    /// An aborted transaction's nextval leaves a record no one waits for. What waits for all
+    /// so far to be visible (a slot's consistent point) syncs it, not leaving it to the WAL
+    /// writer: none runs here.
+    #[test]
+    fn a_slot_does_not_wait_for_the_wal_writer() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(EngineOptions {
+            data_dir: dir.path().into(),
+            settings: vec![("wal_level".into(), "logical".into())],
+            ..Default::default()
+        }).unwrap();
+        let mut a = e.connect(1, "postgres", "postgres", "a").unwrap();
+        a.query("CREATE SEQUENCE s").unwrap();
+        let store = a.state.db.store.clone();
+        // (One started by now ends once nothing waits. The flag then keeps others from it.)
+        while store.wal_writer.swap(true, Ordering::AcqRel) {
+            store.wait_durable(store.assigned_ts()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        a.query("BEGIN; SELECT nextval('s'); ROLLBACK").unwrap();
+        let logged = store.assigned_ts();
+        assert!(store.visible_ts() < logged);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = e.connect(2, "postgres", "postgres", "b").unwrap();
+            let made = b.query("SELECT pg_create_logical_replication_slot('x', 'test_decoding')").map(|_| ());
+            let _ = tx.send(made);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the slot waits for the WAL writer").unwrap();
+        assert!(store.visible_ts() >= logged);
     }
 
     #[test]

@@ -47752,6 +47752,8 @@ a synchronous commit, whoever logged it, also for values cached by CACHE n.
 again). The first value after RESTART or setval(…, false) is now logged: a
 committed one came again after a crash. nextval fails on a fenced store. A thread that takes the sync lock and
 is durable already now wakes the waiters that saw it taken (50 ms before).
+Creating a logical slot or a search structure syncs such a record itself: after
+a rolled back nextval it waited for the WAL writer (up to wal_writer_delay).
 Tried by a235, a243 and a256, lost or unclear at c32 on loaded hosts. Quiet,
 plain dist: INSERT c8 +3.77% TPS, switches 3.90 → 3.55 a commit, p99 −7.2%.
 c32 +3.12% TPS, switches 4.79 → 4.12, but p99 +5.1%. c1 and TPC-B c8 flat.

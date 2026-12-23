@@ -62,12 +62,10 @@ fn wait_running(db: &Database, own: Option<u64>, cancel: &dyn Fn() -> Result<()>
 
 /// The consistent point: under the commit lock, the WAL position every later commit of the
 /// database comes after, and the store state holding exactly the earlier ones.
-fn consistent_point(db: &Database, r: &Repl) -> Created {
+fn consistent_point(db: &Database, r: &Repl) -> Result<Created> {
     let (lsn, ts) = db.store.with_commit_lock(|ts| (r.wal.current(), ts));
-    while db.store.visible_ts() < ts {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Created { lsn, snapshot_ts: ts }
+    db.store.wait_visible(ts)?;
+    Ok(Created { lsn, snapshot_ts: ts })
 }
 
 /// output_plugin_libraries allows `plugin` (StartupDecodingContext).
@@ -121,7 +119,7 @@ pub fn create_logical(
         super::plugin::load(plugin)?.startup(&[], true, &mut st)?;
         db.log.capture.store(true, Ordering::SeqCst);
         wait_running(db, xid, cancel)?;
-        Ok(consistent_point(db, r))
+        consistent_point(db, r)
     })();
     let made = match made {
         Ok(m) => m,

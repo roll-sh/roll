@@ -1302,10 +1302,11 @@ impl Worker<'_> {
     fn positions(&mut self) -> (u64, u64, u64) {
         let applied = self.progress();
         let store = &self.sess.state.db.store;
-        // (store_flush_position: a commit that moved the origin is at or before the last
-        // timestamp handed out once it has returned.)
+        // (store_flush_position: a commit that moved the origin is visible once it has
+        // returned. Not the last timestamp handed out: that may be a record logged ahead,
+        // `Store::log_unwaited`, which only the WAL writer syncs.)
         if applied > self.unflushed.back().map_or(self.flushed, |e| e.0) {
-            self.unflushed.push_back((applied, store.assigned_ts()));
+            self.unflushed.push_back((applied, store.visible_ts()));
         }
         let durable = store.durable_ts();
         while let Some(&(end, ts)) = self.unflushed.front()

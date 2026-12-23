@@ -1126,13 +1126,9 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
         db.watch.register(t.oid, crate::txn::watch::slot(bix.index.oid, false), st.clone());
         last
     });
-    let waited = std::time::Instant::now();
-    while db.store.visible_ts() < last {
-        if waited.elapsed() > std::time::Duration::from_secs(5) {
-            db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
-            return Ok(None);
-        }
-        std::thread::sleep(std::time::Duration::from_micros(50));
+    if let Err(e) = db.store.wait_visible(last) {
+        db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
+        return Err(e);
     }
     let pin = db.store.pin_visible();
     let mut p = P::make(sh.clone(), fp, pin.ts);

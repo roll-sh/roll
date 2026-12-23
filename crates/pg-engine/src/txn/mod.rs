@@ -5512,7 +5512,7 @@ impl TxnState {
         // (Its own writes' sync covered this already, if it wrote any.)
         let result = match self.seq_logged.get() {
             seq if seq != 0 && (self.async_commit.is_none() || self.prepared || decoded) => {
-                result.and_then(|ts| self.db.store.flush_logged(seq).map(|()| ts))
+                result.and_then(|ts| self.db.store.flush_logged(seq, &self.commit_delay).map(|()| ts))
             }
             _ => result,
         };
@@ -6433,12 +6433,15 @@ mod tests {
         let begin = || db.begin(Isolation::ReadCommitted, false, Default::default());
         let draw = |txn: &Txn, n: i64| (0..n).map(|_| db.nextval_logged(&seq, &txn.seq_logged).unwrap()).last().unwrap();
 
-        let txn = begin();
+        let mut txn = begin();
+        txn.commit_delay = crate::storage::CommitDelay::Session(Box::new(|| 123));
         assert_eq!(draw(&txn, 1), 1);
         let logged = txn.seq_logged.get();
         assert!(s.durable_ts() < logged);
+        crate::storage::LAST_DELAY_US.set(0);
         txn.commit().unwrap();
         assert!(s.durable_ts() >= logged);
+        assert_eq!(crate::storage::LAST_DELAY_US.get(), 123, "this flush delays as any commit's");
 
         // Under what is logged already nothing is written or waited for, and an abort waits
         // for nothing. The next commit in the WAL takes the record with it.
