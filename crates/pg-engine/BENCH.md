@@ -36846,6 +36846,46 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## INSERT against PostgreSQL 18.6 and the cost of transactional sequences (a364-47b, 2026-12-23)
+
+Lane B at 2.993 GHz, one B/N/N/B hold each, setup as in a364-46 below. Change
+of the second server, then of each pair.
+
+12b7e075d7 (a364-46b) against PG 18.6. Foreign load 0.23 cores, peak 0.66. Two
+type-checks on other CPUs overlapped this hold, which can move all but the
+instructions.
+
+| INSERT | | PG 18.6 | roll | Change, pairs |
+|---|---|---:|---:|---|
+| c1 | TPS | 11161 | 12052 | +7.98% (+11.44, +4.72) |
+| c1 | CPU µs/op | 59.4 | 71.2 | +19.79% (+16.71, +23.02) |
+| c1 | p99 µs | 147 | 127 | -13.61% (-22.42, -2.33) |
+| c1 | switches/op | 2.00 | 1.02 | -49.23% (-49.16, -49.30) |
+| c1 | user ins/op | 71363 | 68210 | -4.42% (-4.32, -4.52) |
+| c8 | TPS | 36786 | 35754 | -2.81% (-3.57, -2.06) |
+| c8 | CPU µs/op | 88.0 | 91.8 | +4.36% (+5.18, +3.53) |
+| c8 | p99 µs | 384 | 480 | +24.97% (+24.30, +25.67) |
+| c8 | switches/op | 3.08 | 3.61 | +17.17% (+17.92, +16.41) |
+| c8 | user ins/op | 73879 | 67191 | -9.05% (-9.07, -9.03) |
+| c32 | TPS | 43306 | 41182 | -4.90% (-8.04, -1.69) |
+| c32 | CPU µs/op | 86.7 | 91.4 | +5.41% (+5.73, +5.08) |
+| c32 | p99 µs | 1762 | 2898 | +64.52% (+73.62, +55.49) |
+| c32 | switches/op | 2.82 | 4.19 | +48.42% (+43.31, +53.73) |
+| c32 | user ins/op | 75072 | 68273 | -9.06% (-9.04, -9.07) |
+
+User instructions against 12b7e075d7, plain dist. The second set of the last
+column ran with the arms swapped (shown as the change of a364-47b).
+
+| Cell | a364-47 | a364-47b as first written | a364-47b |
+|---|---|---|---|
+| SELECT nextval c8 | +1.00% (+1.00, +1.00) | +0.61% (+0.65, +0.57) | +0.01% (+0.00, +0.01) |
+| INSERT c1 | +0.61% (+0.31, +0.91) | +0.08% (-0.50, +0.66) | +0.09% (-0.06, +0.24); swapped -0.02% |
+| INSERT c8 | +0.23% (+0.07, +0.39) | +0.56% (+0.59, +0.52) | +0.10% (+0.07, +0.13); swapped +0.05% |
+| INSERT c32 | +0.19% (+0.26, +0.12) | +0.46% (+0.45, +0.47) | +0.44% (+0.35, +0.52); swapped +0.45% |
+
+The first version looked the sequence up again for every row of a reused INSERT.
+c32 TPS of a364-47b was +1.29% and, swapped, +2.10%.
+
 ## nextval without a sync under the sequences' lock (a364-46, 2026-12-23)
 
 Lane B, plain dist f0091e97b7 → 2c4fe9ae95 → 2c4fe9ae95 → f0091e97b7, at
