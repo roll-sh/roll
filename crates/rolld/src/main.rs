@@ -1783,6 +1783,8 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster:
         if !clustered {
             return;
         }
+        // The edge's delay came out of the same time: the task is killed at a fixed one.
+        let timeout = timeout.saturating_sub(started.elapsed()).max(std::time::Duration::from_secs(30));
         match code {
             // roll code stops its own duties too.
             Some(c) if c.code.cluster().is_some() => {

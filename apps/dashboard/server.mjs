@@ -36,9 +36,12 @@ const listen = inherited
   : { hostname: values.hostname ?? process.env.HOST, port: Number(values.port ?? process.env.PORT ?? 3000) };
 
 const held = process.env.ROLL_SWAP_HOLD === "1";
+const supervised = Boolean(process.env.ROLL_SERVING_FILE);
 const server = serve({
   ...listen,
   manual: true,
+  // srvx's own SIGTERM handler closes the server at once; the one below decides under a supervisor.
+  gracefulShutdown: !supervised,
   middleware: [
     async (request, next) => {
       const { pathname } = new URL(request.url);
@@ -76,6 +79,13 @@ process.on("SIGUSR2", () => {
   });
   net.Server.prototype.close.call(http, () => process.exit(0));
 });
+// The node is stopping (its task goes: SIGTERM comes to rolld and to this server at once). rolld
+// keeps taking visitors until the load balancer has let go (ROLL_EDGE_DRAIN_DELAY, 40 s), and their
+// pages come from here, so this goes on serving past that; the container's StopTimeout ends it if
+// that's sooner. Without a supervisor there is no edge to wait for: srvx's handler stops it.
+if (supervised) {
+  process.on("SIGTERM", () => (serving ? setTimeout(() => process.exit(0), 50_000) : process.exit(0)));
+}
 const say = (variable, what) => process.env[variable] && writeFileSync(process.env[variable], what);
 // A signal handler alone doesn't keep Node's loop alive: held, a timer does (else Node ends the
 // process at the unsettled await, code 13).
