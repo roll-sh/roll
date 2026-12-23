@@ -1036,8 +1036,8 @@ impl Session {
                 !t.borrow().deferred.is_empty() || !t.borrow().deferred_triggers.is_empty()
             })
             && let Err(e) = self.with_ctx(&[], |ctx| {
-                crate::exec::trigger::fire_deferred(ctx, None)?;
-                crate::exec::dml::check_deferred(ctx, None)
+                crate::exec::trigger::fire_deferred(ctx, None, false)?;
+                crate::exec::dml::check_deferred(ctx, None, false)
             })
         {
             let _ = self.finish_txn(false);
@@ -4181,8 +4181,8 @@ impl Session {
                 }
             }
             if !deferred {
-                crate::exec::trigger::fire_deferred(ctx, (!names.is_empty()).then_some(&oids))?;
-                crate::exec::dml::check_deferred(ctx, (!names.is_empty()).then_some(&oids))?;
+                crate::exec::trigger::fire_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
+                crate::exec::dml::check_deferred(ctx, (!names.is_empty()).then_some(&oids), true)?;
             }
             Ok(())
         })?;
@@ -4615,8 +4615,8 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
     if commit
         && (!ctx.txn.borrow().deferred.is_empty() || !ctx.txn.borrow().deferred_triggers.is_empty())
     {
-        crate::exec::trigger::fire_deferred(ctx, None)?;
-        crate::exec::dml::check_deferred(ctx, None)?;
+        crate::exec::trigger::fire_deferred(ctx, None, false)?;
+        crate::exec::dml::check_deferred(ctx, None, false)?;
     }
     // A loop's cursor (and, committing, a holdable one) outlives the transaction: its query
     // runs to the end in it.

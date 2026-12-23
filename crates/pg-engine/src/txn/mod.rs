@@ -991,8 +991,8 @@ struct Savepoint {
     lock_id: u64,
     /// Lock ids of subtransactions released into this one.
     lock_ids: Vec<u64>,
-    deferred_len: usize,
-    deferred_triggers_len: usize,
+    deferred: DeferredMark<DeferredFk>,
+    deferred_triggers: DeferredMark<DeferredTrigger>,
     notifies_len: usize,
     modes: (HashMap<u32, bool>, Option<bool>),
     /// The subtransaction's own transaction id, given when it first writes (0: none yet).
@@ -1004,6 +1004,63 @@ struct Savepoint {
     seq_drops_len: usize,
     /// The change stream's next record number when it was made (`repl::log::rolled_back_to`).
     log_seq: u32,
+}
+
+/// A savepoint's view of a deferred event queue: its length then, and, once SET CONSTRAINTS
+/// has fired (removed) an event queued before the savepoint, a copy of the queue as it was,
+/// so ROLLBACK TO can put the fired events back (AfterTriggerEndSubXact un-marks the events
+/// fired since the subtransaction began). Until then the queue's first `len` events are the
+/// savepoint's, and rolling back only truncates.
+struct DeferredMark<T> {
+    len: usize,
+    saved: Option<Arc<[T]>>,
+}
+
+impl<T: Clone> DeferredMark<T> {
+    fn new(queue: &[T]) -> Self {
+        Self { len: queue.len(), saved: None }
+    }
+
+    /// ROLLBACK TO: the queue as it was at the savepoint.
+    fn restore(&mut self, queue: &mut Vec<T>) {
+        match self.saved.take() {
+            Some(saved) => {
+                queue.clear();
+                queue.extend_from_slice(&saved[..self.len]);
+            }
+            None => queue.truncate(self.len),
+        }
+    }
+
+    /// Remove the `due` events from `queue`, first saving it for the open savepoints
+    /// (`marks`, newest first) whose events are among them, when `undoable`.
+    fn take_due<'a>(
+        queue: &mut Vec<T>,
+        marks: impl Iterator<Item = &'a mut Self>,
+        due: impl Fn(&T) -> bool,
+        undoable: bool,
+    ) -> Vec<T>
+    where
+        T: 'a,
+    {
+        // A mark not yet saved still has its events at the head of the queue, and an older
+        // one's are a prefix of a newer one's: one copy, as long as the newest one's, serves
+        // every mark with a due event in its prefix (a released savepoint's parent among
+        // them). Events queued after a mark aren't its.
+        let mut marks = marks.filter(|m| m.saved.is_none()).peekable();
+        if undoable
+            && let Some(newest) = marks.peek()
+            && let Some(first) = queue[..newest.len].iter().position(&due)
+        {
+            let saved = Arc::<[T]>::from(&queue[..newest.len]);
+            for mark in marks.take_while(|m| m.len > first) {
+                mark.saved = Some(saved.clone());
+            }
+        }
+        let (now, keep) = std::mem::take(queue).into_iter().partition(due);
+        *queue = keep;
+        now
+    }
 }
 
 /// A deferred constraint trigger event, fired at COMMIT or SET CONSTRAINTS ... IMMEDIATE.
@@ -4851,8 +4908,8 @@ impl TxnState {
             lock_journal_len: self.lock_journal.len(),
             lock_id: self.db.next_txn.fetch_add(1, Ordering::Relaxed),
             lock_ids: Vec::new(),
-            deferred_len: self.deferred.len(),
-            deferred_triggers_len: self.deferred_triggers.len(),
+            deferred: DeferredMark::new(&self.deferred),
+            deferred_triggers: DeferredMark::new(&self.deferred_triggers),
             notifies_len: self.notifies.len(),
             modes: (self.constraint_modes.clone(), self.all_deferred),
             xid: 0,
@@ -4912,11 +4969,11 @@ impl TxnState {
             self.journal_base = target;
             self.buf_bytes = 0;
         }
-        let sp = &self.savepoints[i];
+        let sp = &mut self.savepoints[i];
         let catalog = sp.catalog.clone();
         let journal_len = sp.lock_journal_len;
-        self.deferred.truncate(sp.deferred_len);
-        self.deferred_triggers.truncate(sp.deferred_triggers_len);
+        sp.deferred.restore(&mut self.deferred);
+        sp.deferred_triggers.restore(&mut self.deferred_triggers);
         self.notifies.truncate(sp.notifies_len);
         (self.constraint_modes, self.all_deferred) = sp.modes.clone();
         self.seq_drops.truncate(sp.seq_drops_len);
@@ -5089,6 +5146,20 @@ impl TxnState {
     /// The newest committed version's timestamp of `key` (ignoring our own writes).
     pub fn latest_commit_ts(&self, key: &[u8]) -> Result<Option<u64>> {
         self.db.store.latest_version_ts(key)
+    }
+
+    /// Remove the `due` deferred constraint checks to run them. `undoable`: a ROLLBACK TO an
+    /// open savepoint may follow and must find them pending again (SET CONSTRAINTS); not at
+    /// COMMIT or PREPARE, where an error ends the transaction.
+    pub(crate) fn take_deferred_checks(&mut self, due: impl Fn(&DeferredFk) -> bool, undoable: bool) -> Vec<DeferredFk> {
+        let marks = self.savepoints.iter_mut().rev().map(|sp| &mut sp.deferred);
+        DeferredMark::take_due(&mut self.deferred, marks, due, undoable)
+    }
+
+    /// `take_deferred_checks`, for the deferred constraint trigger events.
+    pub(crate) fn take_deferred_triggers(&mut self, due: impl Fn(&DeferredTrigger) -> bool, undoable: bool) -> Vec<DeferredTrigger> {
+        let marks = self.savepoints.iter_mut().rev().map(|sp| &mut sp.deferred_triggers);
+        DeferredMark::take_due(&mut self.deferred_triggers, marks, due, undoable)
     }
 
     /// Is a constraint with this (DEFERRABLE, INITIALLY DEFERRED) currently deferred?
@@ -6278,6 +6349,47 @@ fn active_clock() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rollback_to_restores_the_deferred_events_set_constraints_fired() {
+        use super::DeferredMark;
+        fn take(q: &mut Vec<u32>, sps: &mut [DeferredMark<u32>], due: impl Fn(&u32) -> bool) -> Vec<u32> {
+            DeferredMark::take_due(q, sps.iter_mut().rev(), due, true)
+        }
+        // Nested: the inner savepoint gets back what it saw, then the outer one.
+        let mut q = vec![1, 2];
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(3);
+        sps.push(DeferredMark::new(&q));
+        q.push(4);
+        assert_eq!(take(&mut q, &mut sps, |e| e % 2 == 1), [1, 3]);
+        assert_eq!(q, [2, 4]);
+        sps[1].restore(&mut q);
+        assert_eq!(q, [1, 2, 3]);
+        assert_eq!(take(&mut q, &mut sps, |_| true), [1, 2, 3]);
+        sps[1].restore(&mut q);
+        assert_eq!(q, [1, 2, 3]);
+        sps.pop();
+        sps[0].restore(&mut q);
+        assert_eq!(q, [1, 2]);
+        // Released: the events the child saw fired are the parent's to restore.
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(5);
+        sps.push(DeferredMark::new(&q));
+        assert_eq!(take(&mut q, &mut sps, |&e| e == 1), [1]);
+        sps.pop();
+        q.push(6);
+        sps[0].restore(&mut q);
+        assert_eq!(q, [1, 2]);
+        // Only what a savepoint saw is copied: none of its events fired, no copy.
+        let mut sps = vec![DeferredMark::new(&q)];
+        q.push(7);
+        assert_eq!(take(&mut q, &mut sps, |&e| e == 7), [7]);
+        assert!(sps[0].saved.is_none());
+        // At COMMIT nothing is saved.
+        assert_eq!(DeferredMark::take_due(&mut q, sps.iter_mut().rev(), |_| true, false), [1, 2]);
+        assert!(sps[0].saved.is_none());
+    }
+
     #[test]
     fn sort_by_key_after_sorts_as_the_keys() {
         // Keys sharing a 3-byte prefix, then tails short, long, equal for 8 bytes, padded.

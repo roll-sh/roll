@@ -29,8 +29,8 @@ impl Session {
         if self.txn.as_ref().is_some_and(|t| {
             !t.borrow().deferred.is_empty() || !t.borrow().deferred_triggers.is_empty()
         }) && let Err(e) = self.with_ctx(&[], |ctx| {
-            crate::exec::trigger::fire_deferred(ctx, None)?;
-            crate::exec::dml::check_deferred(ctx, None)
+            crate::exec::trigger::fire_deferred(ctx, None, false)?;
+            crate::exec::dml::check_deferred(ctx, None, false)
         }) {
             let _ = self.finish_txn(false);
             return Err(e);

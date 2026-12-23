@@ -1524,7 +1524,7 @@ pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
     if !ctx.txn.borrow().deferred.iter().any(|d| d.stmt) {
         return Ok(());
     }
-    run_deferred(ctx, &|d| d.stmt)
+    run_deferred(ctx, &|d| d.stmt, true)
 }
 
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
@@ -2319,20 +2319,13 @@ fn parent_violation(
 }
 
 /// Run the deferred constraint rechecks (all, or those of `only`), removing them from the
-/// queue.
-pub fn check_deferred(ctx: &ExecCtx, only: Option<&HashSet<u32>>) -> Result<()> {
-    run_deferred(ctx, &|d| only.is_none_or(|o| o.contains(&d.constraint)))
+/// queue (`undoable`: `TxnState::take_deferred_checks`).
+pub fn check_deferred(ctx: &ExecCtx, only: Option<&HashSet<u32>>, undoable: bool) -> Result<()> {
+    run_deferred(ctx, &|d| only.is_none_or(|o| o.contains(&d.constraint)), undoable)
 }
 
-fn run_deferred(ctx: &ExecCtx, due: &dyn Fn(&DeferredFk) -> bool) -> Result<()> {
-    let pending: Vec<DeferredFk> = {
-        let mut txn = ctx.txn.borrow_mut();
-        let (now, keep) = std::mem::take(&mut txn.deferred)
-            .into_iter()
-            .partition(|d| due(d));
-        txn.deferred = keep;
-        now
-    };
+fn run_deferred(ctx: &ExecCtx, due: &dyn Fn(&DeferredFk) -> bool, undoable: bool) -> Result<()> {
+    let pending = ctx.txn.borrow_mut().take_deferred_checks(due, undoable);
     let cat = ctx.catalog();
     let mut seen = HashSet::new();
     let mut bound: std::collections::HashMap<u32, Option<BoundIndex>> =
