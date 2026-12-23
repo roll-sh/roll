@@ -36576,6 +36576,36 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## VACUUM FULL in storage order (a364-39, 2026-12-23)
+
+Lane B, same 2.993 GHz and maintenance setup as the equal-clock scoreboard.
+Plain dist cd8b57e45e (only docs changed through 503b02ed70) and 26f10e5ea8,
+base → new → new → base. Each arm started from a copy of the same stopped
+server after deleting 10% of 1M rows with two btrees. PostgreSQL 18.6
+reference from that scoreboard. Server CPU and writes include settling.
+Peak is sampled anonymous plus shared memory.
+
+| Statement | Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| VACUUM FULL | base | 15.213 | 7.942 | 2654 | 2647 | 292.6 | 95.6 |
+| VACUUM FULL | new | 5.414 | 2.544 | 851 | 833 | 153.8 | 32.5 |
+| VACUUM FULL | PG 18.6 | 7.052 | 5.744 | 1930 | 1199 | 247.8 | 289.4 |
+| ALTER TYPE | base | 6.868 | 3.491 | 1167 | 1110 | 386.8 | 41.0 |
+| ALTER TYPE | new | 6.906 | 3.456 | 1155 | 1103 | 377.6 | 41.0 |
+| VACUUM | base | 2.100 | 0.768 | 257 | 244 | 73.0 | 2.6 |
+| VACUUM | new | 2.115 | 0.786 | 263 | 250 | 73.1 | 2.6 |
+| VACUUM repeat | base | 2.100 | 0.766 | 256 | 244 | 73.2 | 2.6 |
+| VACUUM repeat | new | 2.115 | 0.774 | 259 | 246 | 72.9 | 2.6 |
+
+| Check | Result |
+|---|---|
+| VACUUM FULL wall ms by order | 2660 → 836 and 2633 → 830 |
+| Same on both builds | Row counts and sums, sampled ctids and xmins, heap and index relpages and reltuples |
+| Separate profile, 4,000,003 cycles per sample, none lost | roll 2709 ms connection CPU in 2729 ms elapsed, PG 1141 ms leader CPU and ~649 ms across four index workers in 1245 ms elapsed |
+| CPU saved | `file_get` and `Block::seek` alone took 9.2% of samples. One scan avoids the point reads, transaction map, second scan and merging those writes at commit. |
+| Ordinary VACUUM | Extra checks in the shared scan cost 0.73% instructions in both pairs, 2.4% and 1.1% wall. The PG reference was 372 ms. |
+| Lane B foreign cores, mean / 5 s peak | FULL 0.34 / 0.61, ALTER 0.33 / 0.55, VACUUM 0.39 / 0.58 and 0.35 / 0.54, profile 0.49 / 0.81 |
+
 ## TPC-B-like at a fixed clock (a364-37, 2026-12-23)
 
 | Scale 1, eight clients, in run order | TPS | TPS/GHz | Wall kcycles/txn | Mean latency ms | Server CPU µs/txn | Busy kcycles/txn | User instructions/txn | Connection instructions/txn | Peak MiB | Bytes written/txn |

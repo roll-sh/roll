@@ -47573,6 +47573,19 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**VACUUM FULL in storage order** (a364-39, 2026-12-23).
+For an estimated heap in key order with ordinary column btrees, the scan
+that measures pages also places rows at the heap fillfactor. It streams
+only changed TIDs to sorted transaction runs, preserving xmin and TOAST
+pointers. No range deletion. The AccessExclusive lock excludes writers.
+Transaction snapshots, prior writes, displaced rows and indexes with expressions
+still use the separate pass. The test compares ctids and stats to a partial
+index forcing that pass, including after reopen. Ignoring fillfactor failed.
+Plain dist FULL 2647 → 833 ms, peak 293 → 154 MiB (18.6 1199 ms and
+248 MiB). Ordinary VACUUM pays 0.73% more instructions for the extra
+checks. If that matters, specialize the measurement loop. CLUSTER still
+changes keys, so it needs a separate improvement to its fresh writes.
+
 **Equal-clock scoreboard against 18.6** (a364-38, 2026-12-23).
 See BENCH for plain dist cd8b57e45e at 2.993 GHz on both sides. All loads,
 the ten analytic queries and the TPC-H totals were faster. Slower in both
