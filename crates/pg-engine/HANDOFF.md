@@ -13959,6 +13959,24 @@ match PostgreSQL 18.6. Four are in the golden, which passed in process
 and over the wire. The other 30 covered joins, subqueries, VALUES, empty
 sources, views and repeated column changes. No performance claim.
 
+## Deferred checks across ROLLBACK TO (cand/a367-35, 2026-12-23)
+
+On 579ea99a7f a savepoint kept only the deferred queues' lengths. SET
+CONSTRAINTS ... IMMEDIATE removes the events it fires from inside the
+queue, so ROLLBACK TO a savepoint taken after a violation but before
+its repair lost the check. COMMIT then kept an orphan FK row or a
+deferrable UNIQUE duplicate (18.6: 23503, 23505). Now the first removal
+from a savepoint's part of a queue copies that part once (shared by
+every affected savepoint, including a released child's parent), and
+ROLLBACK TO puts it back, like AfterTriggerEndSubXact. SAVEPOINT still
+only records lengths. COMMIT and PREPARE fire without copying. Golden
+a367_deferred_savepoints, recorded on 18.6, covers both directions of
+FK, UNIQUE, RELEASE, nesting, named and toggled modes, a failing
+SET CONSTRAINTS and user constraint trigger order. Base missed 6 COMMIT
+errors and fired the triggers in the wrong order. Open: SET CONSTRAINTS
+inside PL/pgSQL (also via EXECUTE) is 0A000 here, so exception blocks
+can't exercise this.
+
 ## DISTINCT ON collations and array bounds (cand/a367-34, 2026-12-23)
 
 On d88e6d05c6, 2,801 of 2,808 queries matched PostgreSQL 18.6 (seed
