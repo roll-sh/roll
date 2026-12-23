@@ -759,12 +759,14 @@ impl Database {
         } else {
             next
         };
-        // Log ahead in chunks so most calls don't write.
-        let past_logged = if seq.increment > 0 {
-            next > st.logged_to
-        } else {
-            next < st.logged_to
-        };
+        // Log ahead in chunks so most calls don't write. The first value after a restart or
+        // setval(…, false) always does: their record names it as the next one still.
+        let past_logged = !st.is_called
+            || if seq.increment > 0 {
+                next > st.logged_to
+            } else {
+                next < st.logged_to
+            };
         if past_logged {
             let chunk = seq.increment.saturating_mul(32.max(seq.cache));
             let mut to = next.saturating_add(chunk - seq.increment);

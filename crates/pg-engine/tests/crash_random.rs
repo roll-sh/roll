@@ -1858,6 +1858,7 @@ fn power_cut_keeps_drawn_sequence_values() {
         ("open", "CREATE SEQUENCE s", &["BEGIN", "INSERT INTO t VALUES (nextval('s'))"], &[], 0, ""),
         ("cached", "CREATE SEQUENCE s CACHE 5", &["BEGIN", "SELECT nextval('s')", "ROLLBACK", "SELECT nextval('s')"], &[], 2, ""),
         ("setval", "CREATE SEQUENCE s", &["SELECT setval('s', 500)", "SELECT nextval('s')"], &[], 501, ""),
+        ("setval uncalled", "CREATE SEQUENCE s", &["SELECT setval('s', 500, false)", "SELECT nextval('s')"], &[], 500, ""),
         ("altered", "CREATE SEQUENCE s", &["SELECT nextval('s')", "ALTER SEQUENCE s RESTART 900", "SELECT nextval('s')"], &[], 900, ""),
         ("identity", "DROP TABLE t; CREATE TABLE t (v int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s), w int)", &["BEGIN", "INSERT INTO t (w) VALUES (0)"], &["INSERT INTO t (w) VALUES (0)"], 2, "2"),
     ];
