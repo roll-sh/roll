@@ -13947,6 +13947,20 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Strict JSONPath recursive descent (cand/a367-33, 2026-12-23)
+
+On 508a5afb0f, 430/432 deterministic queries matched 18.6 (seed 36733,
+30 rows, 72 each on joins, aggregates, windows, JSON, date/time and text).
+Both misses were `strict $.**.b`. The silent existence test returned NULL
+for all 30 documents and query_array lost two nested matches.
+Skip structural mismatches throughout the suffix of `.**`, including
+parenthesized chains. Keep strict array rules (lax mode duplicates a
+match under an array). A silenced error at the starting container still
+allows descent into its children. The sweep now matches, as do 19 golden
+SELECTs (17 differed), 160 extra JSONPath probes (88 differed) and 15
+checks with both GIN classes and sequential scans. No other failures
+in this sample. No performance claim.
+
 ## Nested set operations and domains in anonymous rows (cand/a367-32, 2026-12-23)
 
 Follow the first arm for the SQL column types used to choose hashing or
