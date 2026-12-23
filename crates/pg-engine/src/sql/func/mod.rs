@@ -111,7 +111,22 @@ pub struct FuncDef {
     pub coll: Option<Arc<crate::types::collation::Collation>>,
 }
 
+fn builtin_signature(oid: u32) -> Option<&'static crate::catalog::system::ProcSig> {
+    let sigs = crate::catalog::system::builtin_proc_sigs();
+    sigs.binary_search_by_key(&oid, |s| s.oid).ok().map(|i| &sigs[i])
+}
+
 impl FuncDef {
+    /// Once the overload is known, use the same flags as pg_proc for both the
+    /// named function and its operators. Only synthetic built-ins keep defaults.
+    fn assign_builtin_oid(&mut self, oid: u32) {
+        self.oid = oid;
+        if let Some(sig) = builtin_signature(oid) {
+            self.volatility = sig.volatility;
+            self.strict = sig.strict;
+        }
+    }
+
     /// This variadic function taking its variadic arguments as one array, as a call with
     /// `VARIADIC` passes them. A `VARIADIC "any"` parameter takes any array.
     pub fn spread(&self) -> FuncDef {
@@ -209,7 +224,7 @@ pub(crate) fn pg_proc_oids(sigs: &[(&'static str, Vec<u32>, u32)], next: &mut u3
     }
     let mut out: Vec<Option<u32>> = vec![None; sigs.len()];
     let mut taken: HashSet<u32> = HashSet::new();
-    // Already real (range constructors), then exact matches, then the only one of the name.
+    // Explicit OIDs first, then exact matches, then the only one of the name.
     for (i, (_, _, cur)) in sigs.iter().enumerate() {
         if *cur < 16384 && *cur != 0 && taken.insert(*cur) {
             out[i] = Some(*cur);
@@ -262,7 +277,7 @@ impl Registry {
         for ((n, i, _), oid) in funcs.iter().zip(oids) {
             Arc::get_mut(&mut self.funcs.get_mut(n).unwrap()[*i])
                 .unwrap()
-                .oid = oid;
+                .assign_builtin_oid(oid);
         }
         // Operators: the implementing function's oid, and the pg_operator row.
         let pg: HashMap<(&str, u32, u32), &pg_oids::Oper> = pg_oids::OPERS
@@ -316,7 +331,7 @@ impl Registry {
                 }
             };
             let d = Arc::get_mut(&mut list[i]).unwrap();
-            d.oid = code;
+            d.assign_builtin_oid(code);
             let def = d.clone();
             self.opers.insert(key, row);
             if let Some((fname, fargs)) = names.get(&code)
@@ -398,10 +413,7 @@ impl Registry {
     /// Register built-in function `oid` with the signature pg_proc gives it: `imp` for a
     /// scalar, or `srf` for one returning rows (a set, or a record of OUT columns).
     pub fn from_pg(&mut self, oid: u32, imp: Option<FnImpl>, srf: Option<SrfImpl>) -> &mut FuncDef {
-        let sig = crate::catalog::system::builtin_proc_sigs()
-            .iter()
-            .find(|s| s.oid == oid)
-            .unwrap_or_else(|| panic!("no built-in function {oid}"));
+        let sig = builtin_signature(oid).unwrap_or_else(|| panic!("no built-in function {oid}"));
         let ty = |o: u32| DataType::from_oid(o).unwrap_or(DataType::Unknown);
         let ret = if sig.ret == crate::types::oid::RECORD && !sig.out.is_empty() {
             DataType::Record
@@ -422,8 +434,9 @@ impl Registry {
                 .map(|(n, t)| (&*Box::leak(n.clone().into_boxed_str()), ty(*t)))
                 .collect();
         }
-        d.strict = sig.strict;
-        d.volatility = sig.volatility;
+        // Keep explicit OIDs, including information_schema functions outside
+        // pg_oids::PROCS. Parallel safety is looked up by this OID.
+        d.oid = oid;
         d.min_args = sig.args.len() - sig.nargdefaults;
         self.add_func(d)
     }
@@ -1157,8 +1170,21 @@ pub fn select_candidate(
                 })
         });
     }
-    let finish = |(def, concrete, poly): (Arc<FuncDef>, Vec<DataType>, Poly)| {
+    let finish = |(mut def, concrete, poly): (Arc<FuncDef>, Vec<DataType>, Poly)| {
         let ret = ret_type(&def, &concrete, &poly, inputs);
+        // Postgres inlines textanycat and anytextcat as textcat with a cast
+        // to text. The resolved call is immutable if the output function is.
+        let cast = match (def.oid, concrete.as_slice()) {
+            (2003, [_, t]) | (2004, [t, _]) => Some(t),
+            _ => None,
+        };
+        let types = crate::catalog::type_procs::TYPE_PROCS;
+        if let Some(t) = cast
+            && let Ok(i) = types.binary_search_by_key(&t.oid(), |(oid, _)| *oid)
+            && builtin_signature(types[i].1[2]).is_some_and(|s| s.volatility == 'i')
+        {
+            Arc::make_mut(&mut def).volatility = 'i';
+        }
         Resolved {
             def,
             arg_types: concrete,

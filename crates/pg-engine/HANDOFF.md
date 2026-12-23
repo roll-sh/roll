@@ -13947,6 +13947,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Built-in function declarations (cand/a367-45, 2026-12-23)
+
+The five pg_proc fields already matched PostgreSQL 18.6. Registration now
+takes volatility and strictness from pg_proc for functions and operators.
+This corrected 67 distinct volatility flags and eight strictness flags.
+Keeping information_schema OIDs fixes _pg_index_position's parallel safety
+and schema lookup. All 3413 rendered signatures match (3402 before).
+For textanycat and anytextcat, the resolved call follows the output cast.
+
+Verify matched 247/249 focused probes (126 before). Fixes include seven
+stale prepared results, 79 index outcomes, a Gather, NULL JSON recordsets
+and error timing. Both remaining probes call pg_relation_is_publishable(0),
+which returns false instead of NULL. Its body is unchanged. Another 329/329
+schema and concatenation checks match. No performance claim.
+
 ## JSON nulls and date/time evaluation (cand/a367-44, 2026-12-23)
 
 JSON_OBJECT now checks keys in PostgreSQL order under ABSENT ON NULL.

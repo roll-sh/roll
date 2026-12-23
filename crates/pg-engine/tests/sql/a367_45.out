@@ -1,0 +1,159 @@
+> SELECT p.oid::regprocedure, provolatile, proparallel, proisstrict, prorettype::regtype, proretset
+> FROM pg_proc p
+> WHERE proname IN ('lower', 'date_trunc', 'age', 'timezone', 'now', 'random', 'nextval',
+>                   'jsonb_build_object', 'jsonb_to_recordset', 'unnest', 'array_append', 'generate_series',
+>                   'timestamptz_pl_interval', 'date_eq_timestamptz', 'ts_match_tt', '_pg_index_position')
+> ORDER BY 1
+oid:2202 | provolatile:char | proparallel:char | proisstrict:bool | prorettype:regtype | proretset:bool
+array_append(anycompatiblearray,anycompatible) | i | s | f | anycompatiblearray | f
+lower(text) | i | s | t | text | f
+generate_series(timestamp without time zone,timestamp without time zone,interval) | i | s | t | timestamp without time zone | t
+generate_series(timestamp with time zone,timestamp with time zone,interval) | s | s | t | timestamp with time zone | t
+timezone(interval,timestamp with time zone) | i | s | t | timestamp without time zone | f
+generate_series(integer,integer,integer) | i | s | t | integer | t
+generate_series(integer,integer) | i | s | t | integer | t
+generate_series(bigint,bigint,bigint) | i | s | t | bigint | t
+generate_series(bigint,bigint) | i | s | t | bigint | t
+timezone(text,timestamp with time zone) | i | s | t | timestamp without time zone | f
+age(xid) | s | r | t | integer | f
+timestamptz_pl_interval(timestamp with time zone,interval) | s | s | t | timestamp with time zone | f
+age(timestamp with time zone,timestamp with time zone) | i | s | t | interval | f
+date_trunc(text,timestamp with time zone) | s | s | t | timestamp with time zone | f
+date_trunc(text,interval) | i | s | t | interval | f
+date_trunc(text,timestamp with time zone,text) | i | s | t | timestamp with time zone | f
+unnest(anymultirange) | i | s | t | anyrange | t
+now() | s | s | t | timestamp with time zone | f
+age(timestamp with time zone) | s | s | t | interval | f
+nextval(regclass) | v | u | t | bigint | f
+random() | v | r | t | double precision | f
+date_trunc(text,timestamp without time zone) | i | s | t | timestamp without time zone | f
+timezone(text,time with time zone) | s | s | t | time with time zone | f
+timezone(interval,time with time zone) | i | s | t | time with time zone | f
+age(timestamp without time zone,timestamp without time zone) | i | s | t | interval | f
+age(timestamp without time zone) | s | s | t | interval | f
+timezone(text,timestamp without time zone) | i | s | t | timestamp with time zone | f
+timezone(interval,timestamp without time zone) | i | s | t | timestamp with time zone | f
+unnest(anyarray) | i | s | t | anyelement | t
+date_eq_timestamptz(date,timestamp with time zone) | s | s | t | boolean | f
+generate_series(numeric,numeric,numeric) | i | s | t | numeric | t
+generate_series(numeric,numeric) | i | s | t | numeric | t
+jsonb_build_object("any") | s | s | f | jsonb | f
+jsonb_build_object() | s | s | f | jsonb | f
+unnest(tsvector) | i | s | t | record | t
+jsonb_to_recordset(jsonb) | s | s | f | record | t
+ts_match_tt(text,text) | s | s | t | boolean | f
+lower(anyrange) | i | s | t | anyelement | f
+lower(anymultirange) | i | s | t | anyelement | f
+generate_series(timestamp with time zone,timestamp with time zone,interval,text) | i | s | t | timestamp with time zone | t
+timezone(timestamp with time zone) | s | s | t | timestamp without time zone | f
+timezone(timestamp without time zone) | s | s | t | timestamp with time zone | f
+timezone(time with time zone) | s | s | t | time with time zone | f
+random(integer,integer) | v | r | t | integer | f
+random(bigint,bigint) | v | r | t | bigint | f
+random(numeric,numeric) | v | r | t | numeric | f
+information_schema._pg_index_position(oid,smallint) | s | u | t | integer | f
+-- SELECT 47
+
+> SET search_path = information_schema, public
+-- SET
+
+> SELECT oid::regproc, oid::regprocedure FROM pg_proc WHERE proname = '_pg_index_position'
+oid:regproc | oid:2202
+_pg_index_position | _pg_index_position(oid,smallint)
+-- SELECT 1
+
+> RESET search_path
+-- RESET
+
+> CREATE TEMP TABLE f45 (d date, ts timestamp, z timestamptz, i interval, t text)
+-- CREATE TABLE
+
+> CREATE INDEX f45_age ON f45 ((age(z, z)))
+-- CREATE INDEX
+
+> CREATE INDEX f45_sum ON f45 ((z + i))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX f45_date ON f45 ((d = z))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX f45_cmp ON f45 ((timestamp_cmp_timestamptz(ts, z)))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX f45_match ON f45 ((t @@ t))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX f45_json ON f45 ((jsonb_build_object()))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX f45_txt_int ON f45 ((t || 1))
+-- CREATE INDEX
+
+> CREATE INDEX f45_txt_zone ON f45 ((t || z))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> DROP TABLE f45
+-- DROP TABLE
+
+> SET debug_parallel_query = on
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT information_schema._pg_index_position(123::oid, 1::smallint)
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> RESET debug_parallel_query
+-- RESET
+
+> SET TIME ZONE 'UTC'
+-- SET
+
+> PREPARE t45 AS SELECT date '2024-01-01' = timestamptz '2024-01-01 00:00+00' AS same_time,
+>     (timestamptz '2024-03-10 01:00+00' + interval '1 day') AT TIME ZONE 'UTC' AS next_day
+-- PREPARE
+
+> EXECUTE t45
+same_time:bool | next_day:timestamp
+t | 2024-03-11 01:00:00
+-- SELECT 1
+
+> SET TIME ZONE 'America/New_York'
+-- SET
+
+> EXECUTE t45
+same_time:bool | next_day:timestamp
+f | 2024-03-11 00:00:00
+-- SELECT 1
+
+> DEALLOCATE t45
+-- DEALLOCATE
+
+> RESET TIME ZONE
+-- RESET
+
+> SELECT age(timestamptz 'infinity', timestamptz 'infinity') LIMIT 0
+ERROR 22008: interval out of range
+
+> SELECT pg_event_trigger_table_rewrite_oid() LIMIT 0
+pg_event_trigger_table_rewrite_oid:oid
+-- SELECT 0
+
+> SELECT jsonb_to_recordset(NULL::jsonb)
+ERROR 0A000: could not determine row type for result of jsonb_to_recordset
+HINT: Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+
+> SELECT * FROM jsonb_to_recordset(NULL::jsonb) AS f(i int)
+i:int4
+-- SELECT 0
+
+> SELECT unnest(NULL::int[])
+unnest:int4
+-- SELECT 0
+
+> SELECT * FROM unnest(NULL::int[], ARRAY[1, 2])
+unnest:int4 | unnest:int4
+NULL | 1
+NULL | 2
+-- SELECT 2
+
