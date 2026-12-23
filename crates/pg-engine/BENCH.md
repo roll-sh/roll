@@ -14081,6 +14081,50 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## TPC-H SF 0.05 on a clean restart (agent 365, 2026-12-23)
+
+| Diagnostic profiles | Settings |
+|---|---|
+| Plain dist 6589887e09 and PostgreSQL 18.6 | Lane C at 2.993 GHz, 2 GiB caches, two workers per Gather, eight maximum |
+| One first and one second execution per query | New server per query, private data copy, warm OS cache, zero cgroup read bytes |
+| Fresh connections, matching result hashes and counts | Server totals include connect, SET and background threads. Wire times exclude connect and SET. |
+
+| Query | Engine | M user instructions 1 → 2 | Extra M | M cycles 1 → 2 | CPU ms 1 → 2 | Wire ms 1 → 2 | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|
+| q21 | PG | 555.6 → 460.3 | 95.3 | 652.1 → 432.7 | 220.2 → 142.3 | 68.9 → 52.1 | 0.32 |
+| q21 | roll | 2444.4 → 287.6 | 2156.9 | 1594.0 → 227.9 | 538.5 → 79.0 | 282.0 → 30.5 | 0.00 |
+| q09 | PG | 652.8 → 528.3 | 124.4 | 582.8 → 451.1 | 193.2 → 147.4 | 166.3 → 141.9 | 0.63 |
+| q09 | roll | 2700.8 → 477.1 | 2223.7 | 1508.6 → 342.8 | 507.8 → 115.4 | 438.3 → 114.4 | 0.07 |
+| q14 | PG | 89.4 → 47.4 | 42.0 | 171.8 → 57.2 | 62.2 → 15.6 | 20.3 → 12.7 | 0.35 |
+| q14 | roll | 1771.3 → 117.0 | 1654.3 | 880.8 → 76.2 | 296.4 → 25.7 | 228.2 → 24.6 | 0.00 |
+
+| Extra instruction samples on 6589887e09 and PostgreSQL 18.6 | First minus second |
+|---|---|
+| `perf record -e instructions:upp -c 4000003`, LBR stacks | Approximate weights. Samples may miss frames. |
+| Models | Includes the builder and foreground restore. The four columns after Models are subsets. |
+| SST | ZSTD decompression under SstReader outside model restoration |
+
+| Query | roll extra | Models | Builder | Btree::read_image | KeptRows::restored | Heap::read_shape | SST | PG extra | pg_checksum_page |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q21 | 493 | 288 | 92 | 102 | 107 | 22 | 163 | 24 | 15 |
+| q09 | 497 | 285 | 81 | 92 | 105 | 21 | 194 | 31 | 14 |
+| q14 | 355 | 285 | 80 | 93 | 106 | 23 | 59 | 9 | 3 |
+
+| Alternating plain dist comparison | 6589887e09 → 3315a6f946 |
+|---|---|
+| Lane C at 2.993 GHz, same settings, counters without sampling | Base, candidate, candidate, base. Fresh copy of the same saved models per start. |
+| Mean of two starts per build | First execution, then five warm calls on a second connection. Warm counters per call and median wire time. |
+| Checks | Costed plans match across roll builds. Plan shapes, row counts and result hashes match PostgreSQL 18.6. Cost estimates differ. |
+
+| Query | Window | M user instructions | Δ | M cycles | Δ | Wire ms | Δ | Foreign cores |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| q21 | First | 2444.74 → 2046.33 | -16.30% | 1451.37 → 1331.28 | -8.27% | 257.00 → 227.60 | -11.44% | 0.13/0.13 |
+| q21 | Warm | 286.86 → 286.97 | +0.04% | 226.54 → 228.90 | +1.04% | 29.95 → 30.25 | +1.00% | 0.13/0.13 |
+| q09 | First | 2700.72 → 2302.53 | -14.74% | 1520.24 → 1398.34 | -8.02% | 439.10 → 411.95 | -6.18% | 0.16/0.15 |
+| q09 | Warm | 494.15 → 494.20 | +0.01% | 379.85 → 385.75 | +1.55% | 125.95 → 127.45 | +1.19% | 0.16/0.15 |
+| q14 | First | 1771.89 → 1373.43 | -22.49% | 892.18 → 765.03 | -14.25% | 230.45 → 200.55 | -12.97% | 0.14/0.09 |
+| q14 | Warm | 117.66 → 117.66 | +0.00% | 77.05 → 75.68 | -1.78% | 25.20 → 25.00 | -0.79% | 0.14/0.09 |
+
 ## TPC-H first-match lookups on composite keys (agent 365, 2026-12-23)
 
 | Build and commits, warm wire, mean of two medians | SF | Query | M instructions | Δ | M cycles | Δ | Wall ms | Δ |

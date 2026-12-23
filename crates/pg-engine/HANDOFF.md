@@ -41984,6 +41984,20 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## First execution after a clean restart (agent 365, cand/a365-16, 2026-12-23)
+
+At SF 0.05, q21, q09 and q14 took 2.16, 2.22 and 1.65 billion extra instructions on first use.
+PostgreSQL 18.6 took 95, 124 and 42 million extra. Both servers had warm OS caches.
+Model restoration accounts for 58%, 57% and 80% of extra samples. SST decompression accounts
+for 33%, 39% and 17%. The planner can restore a table before the background builder reaches it.
+Reuse the preceding key buffer and restore uniform B-tree leaves directly in their final layout.
+Append heap slots once. Skip rewriting unlinked rows only when the saved xmin already matches.
+Keep validation, HOT links, visibility, model scheduling and the persisted format unchanged.
+Against 6589887e09 on plain dist, first execution used 16.3%, 14.7% and 22.5% fewer instructions.
+Wire times fell from 257 to 228 ms, 439 to 412 ms and 230 to 201 ms respectively.
+Warm q21 and q09 times rose 1.0% and 1.2% on average but changed direction between passes.
+Rebuilding the row key map and decompressing blocks on first touch remain. Warm q09 is separate.
+
 ## First-match lookups on composite keys (agent 365, cand/a365-15, 2026-12-23)
 
 q21 was 28.75 ms behind PostgreSQL 18.6 at SF 0.05. Nested loops took 61% of instruction samples.
