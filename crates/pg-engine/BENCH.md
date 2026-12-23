@@ -36671,6 +36671,56 @@ The bulk CPU improvement includes a slow base VACUUM (93 vs 70 ms on
 the other pass). Hints add 128 bytes per map and may retain up to 16
 removed entries. The reason for the sampled bulk peak difference is uncertain.
 
+### Follow-up controls (a364-42b)
+
+Same plain dist builds and settings. Random indexed UPDATE on 100k
+accounts, 80k commits at c8 then 160k at c32, base/hints/hints/base.
+The account count, distinct IDs and balance sum agreed. Mean / peak
+foreign load was 0.30 / 0.64 cores.
+
+| Clients | Build | User ins/op | Cycles/op | CPU µs/op | TPS | p99 µs |
+|---|---|---:|---:|---:|---:|---:|
+| 8 | base | 79592 | 296670 | 102.38 | 32399.5 | 497.5 |
+| 8 | hints | 79652 | 294469 | 101.75 | 32538.5 | 485 |
+| 32 | base | 94693 | 346755 | 118.59 | 29747 | 3446 |
+| 32 | hints | 94128 | 342743 | 117.33 | 30002 | 3428 |
+
+The c8 instruction cost repeated (+0.08%). Cycles fell in both orders
+at both client counts. The earlier c8 TPS and p99 losses did not repeat.
+
+The same 100k Bulk script after idle, base/hints/hints/base then
+base/hints. Mean / peak foreign cores were 0.39 / 0.82 and 0.86 / 0.90.
+Excluded two holds with means of 1.28 and 1.05. All peaks are in MiB.
+
+| Build | 50 ms samples | Mean | ~5 ms samples | Mean | Mean process VmHWM |
+|---|---|---:|---|---:|---:|
+| base | 87.4, 84.4, 80.9 | 84.23 | 87.37, 87.23, 83.51 | 86.04 | 124.97 |
+| hints | 85.6, 86.2, 82.8 | 84.87 | 87.84, 86.16, 82.78 | 85.59 | 124.48 |
+
+The earlier +5.4 MiB was within run and sampling variation. Changing
+only the sampling interval on the same runs reverses the mean delta.
+VmHWM includes file-backed pages. Mean instructions were 6.350 → 6.318 G,
+cycles 3.059 → 3.042 G, CPU 1024 → 1016 ms, wall 1094 → 1057 ms and
+writes 32.21 MiB on both builds.
+
+In a separate diagnostic build, the same binary ran each pair in
+both orders. Both samplers measured anonymous plus shared memory
+in MiB. The second slept 5 ms between reads.
+
+| Mode | 50 ms | 5 ms | Mean / peak foreign cores |
+|---|---:|---:|---:|
+| Normal hints | 82.40 | 83.60 | 0.92 / 1.93 |
+| Clear at rotation | 86.85 | 86.84 | 0.92 / 1.93 |
+| 16 active slots | 85.20 | 86.08 | 0.62 / 1.44 |
+| 1 active slot, same allocation | 83.10 | 86.31 | 0.62 / 1.44 |
+
+The 50k-entry memtable held one hint to 72 key and value bytes at
+rotation in all eight runs. At rotation, flush and drop no hint held a
+removed node or the last reference. Clearing at rotation left zero
+hints at flush and drop. The slots cost 128 bytes per live memtable on
+this host. Each can retain one removed node and its key and value
+backing allocations. No hint owns a memtable or adds per-session state.
+
 ## Bulk and single-row INSERT CPU profiles (a364-42, 2026-12-23)
 
 Lane B, PostgreSQL 18.6 and plain dist cb27d7bf68 (the measured -41

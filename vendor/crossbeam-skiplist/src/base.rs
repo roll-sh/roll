@@ -994,9 +994,11 @@ where
                 let mut pred = self.head.as_tower();
 
                 // roll: the epoch pin keeps the loaded node alive even if the
-                // slot is replaced. Verify a strict predecessor and, to bound
-                // the walk for random keys, require its top link to reach
-                // at least the key. As below, never follow a marked link.
+                // slot is replaced. Require a strict predecessor. The tag
+                // and successor lookahead just save a restart or a long
+                // walk for random keys. The loop below handles both.
+                // Check the tag before dereferencing here: an unlinked
+                // hint can outlive the successor on its marked link.
                 if let Some(slot) = hint.take() {
                     if let Some(h) = NodeRef::from_shared(slot.0.load(Ordering::Acquire, guard)) {
                         if h.key.borrow() < key {

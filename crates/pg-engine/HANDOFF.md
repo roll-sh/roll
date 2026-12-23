@@ -47678,9 +47678,11 @@ start from a verified predecessor. Tall towers, stale positions and retries
 search from the head. No WAL, order, trim, format or polling policy change.
 Dropping the strict inequality failed the mixed insertion test.
 Plain dist INSERT c1/c8 instructions −2.27/−2.07%, c8 TPS +1.6%, p99 −5.2%.
-UPDATE c8 TPS −0.86%, p99 +3%. Bulk wall level, sampled peak +5.4 MiB.
+Follow-up (-42b) indexed UPDATE c8/c32 cycles −0.74/−1.16%, TPS +0.43/+0.86%.
+Bulk peak (three runs per build) +0.63 MiB at 50 ms, −0.44 MiB at ~5 ms.
+No removed nodes held at rotation, flush or drop. Algorithm unchanged.
 Dropped blocking recv (v42-off.patch), c1 CPU −13.8% but TPS −5.8%.
-Next try batched xmin and TOAST checks on plain VACUUM (v43-vacuum.patch).
+Next try batched xmin and TOAST checks on plain VACUUM (v43-header.patch).
 CLUSTER follow-ups from -40 review remain open. After updating indexed
 values, ties use entry keys over heap TIDs. PREPARE can hold recently dead
 tuples missing here (PG 2703 pages / 500000 tuples, roll 2317 / 428572).
