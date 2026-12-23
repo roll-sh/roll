@@ -38078,3 +38078,14 @@ L0_MERGE_RATIO 2 against 1 (measuring dist `d09570fee8`, split.sh 480,000 TPC-B-
 B/N/N/B, lane A): 304,391 / 306,214 against 317,053 / 305,211 user instructions a transaction; ratio 1's background
 work +4.6k a transaction. Dropped.
 
+## Comparing expressions by identity (cand/a367-50, 2026-12-23)
+
+Plain dist, `9e1743e2a8` against the candidate, lane A, B/N/N/B, foreign load 0.09 and 0.03 cores. EXPLAIN of the 22
+TPC-H queries (SF 0.05, 20 times each, plans byte-identical), and point_select at 8 clients:
+
+| per | base | new | change |
+|---|---|---|---|
+| plan, k instructions | 10,957.9 / 10,957.4 | 10,891.3 / 10,891.8 | -0.60% |
+| plan, k cycles | 7,746.7 / 8,791.6 | 7,772.7 / 8,832.2 | +0.40% |
+| point select, instructions | 32,598 / 32,182 | 32,184 / 32,189 | -0.63% |
+| point select, cycles | 65,812 / 69,488 | 64,433 / 71,136 | +0.20% |

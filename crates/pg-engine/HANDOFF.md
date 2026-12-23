@@ -13947,6 +13947,26 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Expressions are compared by what they name (cand/a367-50, 2026-12-23)
+
+`same_as` compared printed text without oids, so two functions, operators, domains, enums or aggregates of one
+name in two schemas were one expression: in GROUP BY, DISTINCT, ORDER BY, windows, aggregates' shared states,
+and in matching an index's, a partial index's or a partition key's expression. So were VARIADIC and plain calls,
+JSON_VALUE's RETURNING varchar(1) and (2), and XML options. It is structural now (`same` in sql/expr.rs names
+every kind and field, so a new one doesn't compile until it is placed). `impl Debug` writes the same identity out
+for the keys made of text; no deparser reads it. A debug assertion holds the two together on every comparison:
+all goldens and lib tests agree in the checked build.
+
+4,091 queries over pairs of one name against 18.6 (verify): wrong rows 176 -> 46, invalid queries accepted
+141 -> 43. The rest is two things: collations are kept by unqualified name, in the catalog too, so s1.co and
+s2.co are one everywhere (42 of the 46; needs a catalog change); and keys are compared after constants and SQL
+functions are folded (18.6 compares before). BENCH has planning's cost.
+
+Open, on the base: a user's aggregate named with its schema fails with OVER (42883), and so does
+OPERATOR(schema.op) ANY (array). A simple Query between an Execute and its Sync ends the implicit block (18.6
+goes on to the Sync): only a client writing raw messages gets there, as libpq refuses PQexec in pipeline mode and
+pgjdbc, npgsql, asyncpg, pgx, node-postgres and tokio-postgres send a Sync before a simple query.
+
 ## Portals go with their transaction (cand/a367-47, 2026-12-23)
 
 A bound portal outlived a simple-protocol ROLLBACK, ROLLBACK TO, PREPARE TRANSACTION and the Execute of its own
