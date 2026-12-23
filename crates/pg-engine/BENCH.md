@@ -14081,6 +14081,41 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Correlated aggregates looked up, sub-selects estimated once, TPC-H SF 0.05 (agent 365, cand/a365-21, 2026-12-24)
+
+Plain dist, -19 as handed in (badb6ef3dc) → 9418b7a9e1 on baa1bb0e37, lane C at 2.993 GHz, format 4,
+workers 2/8. 11 alternating executions per query and build on fresh connections, two passes with the
+builds swapped, 0.05/0.05 foreign cores. Instructions of the queries not shown are within 0.05%.
+
+| Query | M ins | Δ | M cycles | Δ | ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q02 | 107.13 → 101.93 | -4.85% | 76.19 → 72.46 | -4.89% | 26.60 → 25.75 | -3.20% |
+| q08 | 136.81 → 136.87 | +0.05% | 104.97 → 105.99 | +0.97% | 35.85 → 35.85 | +0.00% |
+| q16 | 131.61 → 127.63 | -3.02% | 96.45 → 93.97 | -2.57% | 16.70 → 15.80 | -5.39% |
+| q17 | 143.28 → 142.36 | -0.64% | 110.30 → 109.07 | -1.12% | 14.90 → 14.45 | -3.02% |
+| q20 | 55.24 → 34.66 | -37.26% | 52.02 → 35.92 | -30.95% | 17.25 → 11.85 | -31.30% |
+| All | 4328.88 → 4298.93 | -0.69% | 3146.55 → 3109.22 | -1.19% | 649.50 → 637.80 | -1.80% |
+
+| One warm connection, 4 × 21 executions | M ins | M cycles | ms |
+|---|---:|---:|---:|
+| q20 PostgreSQL 18.6 | 24.03 | 17.42 | 6.12 |
+| q20 before → after | 54.56 → 33.86 | 47.79 → 30.79 | 15.97 → 10.40 |
+| q17 PostgreSQL 18.6 | 194.30 | 101.05 | 33.92 |
+| q17 before → after | 142.92 → 141.99 | 105.65 → 104.38 | 14.22 → 13.87 |
+
+## Merged PGO of cand/a365-19 and -20, TPC-H SF 0.05 (agent 365, 2026-12-23)
+
+12b7e075d7 → badb6ef3dc (without the cancel check that landed with it), one merged profile, layout 0 of
+300. The 22, two passes, 0.02/0.03 foreign: 4,077.16 → 4,015.35 M instructions (-1.52%), 2,887.66 →
+2,845.47 M cycles (-1.46%), 587.00 → 571.40 ms (-2.66%).
+
+| q14 | M ins | M cycles | ms |
+|---|---:|---:|---:|
+| Warm: PostgreSQL 18.6 | 36.95 | 19.27 | 6.90 |
+| Warm: before → after | 92.68 → 44.28 | 48.05 → 25.24 | 16.03 → 8.40 |
+| Fresh connections: PostgreSQL 18.6 | 47.37 | 33.46 | 12.95 |
+| Fresh connections: after | 45.78 | 32.79 | 10.85 |
+
 ## Sparse bitmaps read by key under hash joins, TPC-H SF 0.05 (agent 365, cand/a365-19, 2026-12-23)
 
 Plain dist, cand/a365-20's code (37353e6401 on f0f8026280) → e173145f37 (on 1873dfec15; measured as badb6ef3dc), lane C at

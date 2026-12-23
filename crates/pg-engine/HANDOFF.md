@@ -42084,6 +42084,23 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Correlated aggregates and sub-select estimates (agent 365, cand/a365-21, 2026-12-24)
+
+TPC-H q20 at SF 0.05 has 18.6's plan. Two parts of its 47.8 M cycles (18.6 17.4 M):
+- 13%: `quals_cost` estimated the sub-select's whole plan again for every path of its relation.
+  `explain::estimate_subquery` now makes it once a statement, by plan address (a `Weak`, so a plan
+  changed in place moves) and settings generation; not while only preparing nor after a failed call.
+  Checked builds make each kept estimate again and compare. Also q02 -4.9% and q16 -3.0% instructions.
+- 53%: 432 runs of the correlated sum. `WholeScan`'s lookup refused a modelled table's key of several
+  rows, never told that every row is read. `AggNode::reads_every_row` tells it: no groups, no FILTER,
+  counts, sums, averages, min and max that no value is an error for (not of floats). A run whose scan
+  filter a kernel can't decide goes back to the scan, uncounted. A cancel is looked at after each run.
+q20 17.25 -> 11.85 ms, the 22 -1.8%. 13,466 statements at 0 and 2 workers: none changed from base.
+Left in q20 on a warm connection: 30.8 M cycles against 17.4, not profiled again. q14's leftovers (row
+fetches, part's hash) have no counterpart in q20, q19 or q11. Next: q19 rechecks its bitmap's rows on
+each of 26 rescans (25% of it); `tree_total_gathers` plans again for q19 and q11 (5-6%).
+Base differs from 18.6: an EXISTS over a grouped sub-select is hashed, its index scans not counted.
+
 ## Sparse bitmaps read by key under hash joins and exact sums (agent 365, cand/a365-19, 2026-12-23)
 
 TPC-H q14 at SF 0.05 (same plan as 18.6) fetched and rechecked each row, restored heap order, joined
