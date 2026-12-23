@@ -437,7 +437,7 @@ fn seq_arg_in(v: &Value, cat: &crate::catalog::Catalog, c: &FnCtx) -> Result<Arc
 /// sequence as it is once that's held (an ALTER SEQUENCE we waited for changed it).
 fn lock_sequence(
     seq: Arc<crate::catalog::Sequence>,
-    seen: u64,
+    seen: Option<*const Catalog>,
     c: &FnCtx,
 ) -> Result<Arc<crate::catalog::Sequence>> {
     let mut txn = c.exec.txn.borrow_mut();
@@ -447,12 +447,12 @@ fn lock_sequence(
         WaitPolicy::Block,
         &|| seq.name.clone(),
     )?;
-    // (Looked up again only when a catalog change came in since `seen`, the version `seq`
-    // was looked up in: ALTER SEQUENCE's new increment, whose lock this waited for.)
-    let version = txn.catalog_version();
-    drop(txn);
-    if (version != seen || version != c.exec.catalog_version())
-        && let Ok(fresh) = c.exec.txn.borrow().with_catalog(|cat| seq_by_oid(cat, seq.oid))
+    // (Looked up again only when the lock let another catalog in than `seen`, the one `seq`
+    // was looked up in: ALTER SEQUENCE's new increment. Or when `seq` comes from one that
+    // doesn't follow those: a catalog scan's, or that of a transaction that did DDL. Every
+    // INSERT with a serial column asks: no catalog is read.)
+    if (seen.is_none() || seen != txn.committed_catalog_read() || c.exec.has_catalog_snapshot())
+        && let Some(fresh) = txn.sequence_now(seq.oid)
     {
         return Ok(fresh);
     }
@@ -548,8 +548,8 @@ fn oidvectortypes(a: &[Value], c: &FnCtx) -> Result<Value> {
 /// Values a session took ahead (CACHE n), and the newest sequence record not durable
 /// then (`TxnState::seq_logged`).
 pub struct SeqCache {
-    /// The file they are of: a new one leaves them unused (init_sequence).
-    file: Option<u32>,
+    /// The file they are of (`SeqState::file`): another leaves them unused (init_sequence).
+    file: u64,
     vals: std::collections::VecDeque<i64>,
     logged: u64,
 }
@@ -561,16 +561,17 @@ pub(crate) fn next_value(seq: &crate::catalog::Sequence, c: &FnCtx) -> Result<i6
     if seq.cache <= 1 {
         return txn.nextval(seq);
     }
-    let file = txn.with_catalog(|cat| cat.relfilenode(seq.oid));
     if let Some(c) = sess.seq_cache.borrow_mut().get_mut(&seq.oid)
-        && c.file == file
+        && !c.vals.is_empty()
+        && c.file == txn.seq_file(seq)?
         && let Some(v) = c.vals.pop_front()
     {
         // (The transaction that took them may have rolled back, waiting for nothing.)
         sess.db.seq_drawn(c.logged, &txn.seq_logged);
         return Ok(v);
     }
-    let mut vals: std::collections::VecDeque<i64> = txn.nextval_batch(seq, seq.cache)?.into();
+    let (file, vals) = txn.nextval_batch(seq, seq.cache)?;
+    let mut vals: std::collections::VecDeque<i64> = vals.into();
     let v = vals.pop_front().unwrap_or_default();
     sess.seq_cache.borrow_mut().insert(seq.oid, SeqCache { file, vals, logged: txn.seq_logged.get() });
     Ok(v)
@@ -583,7 +584,7 @@ fn temp_sequence(seq: &crate::catalog::Sequence, c: &FnCtx) -> bool {
 
 fn nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
     use crate::catalog::acl;
-    let seen = c.exec.txn.borrow().catalog_version();
+    let seen = c.exec.txn.borrow().committed_catalog_read();
     let seq = seq_arg(&a[0], c)?;
     seq_priv(&seq, c, acl::USAGE | acl::UPDATE)?;
     if c.exec.txn.borrow().read_only && !temp_sequence(&seq, c) {
@@ -602,7 +603,7 @@ fn nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
 /// An identity column's next value (NextValueExpr): no privilege on the sequence is
 /// needed.
 fn identity_nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let seen = c.exec.txn.borrow().catalog_version();
+    let seen = c.exec.txn.borrow().committed_catalog_read();
     let seq = seq_arg(&a[0], c)?;
     if c.exec.txn.borrow().read_only {
         bail!(
@@ -668,7 +669,7 @@ fn lastval(_: &[Value], c: &FnCtx) -> Result<Value> {
     }
 }
 fn setval(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let seen = c.exec.txn.borrow().catalog_version();
+    let seen = c.exec.txn.borrow().committed_catalog_read();
     let seq = seq_arg(&a[0], c)?;
     seq_priv(&seq, c, crate::catalog::acl::UPDATE)?;
     if c.exec.txn.borrow().read_only && !temp_sequence(&seq, c) {

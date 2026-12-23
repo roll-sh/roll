@@ -1567,6 +1567,11 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
+    /// Whether `catalog` is a snapshot kept for the statement, not the transaction's.
+    pub fn has_catalog_snapshot(&self) -> bool {
+        self.catalog_snapshot.is_some()
+    }
+
     /// `catalog().version`, without a reference to the catalog (`Txn::with_catalog`).
     pub fn catalog_version(&self) -> u64 {
         match &self.catalog_snapshot {

@@ -6292,6 +6292,7 @@ impl Ddl<'_, '_> {
                         }
                     }
                     self.rewrite_later(t.oid, 1);
+                    self.owned_seqs_follow(t.oid)?;
                 }
                 t.unlogged = false;
             }
@@ -6327,6 +6328,7 @@ impl Ddl<'_, '_> {
                         .constraint(conname));
                     }
                     self.rewrite_later(t.oid, 1);
+                    self.owned_seqs_follow(t.oid)?;
                 }
                 t.unlogged = true;
             }
@@ -8575,32 +8577,12 @@ impl Ddl<'_, '_> {
         // Then the sequences, each with a new file too.
         if s.restart_seqs {
             // The sequences their columns own: serial and identity ones, and any made theirs
-            // with ALTER SEQUENCE ... OWNED BY.
-            let mut seqs: Vec<u32> = Vec::new();
-            for t in &tables {
-                for c in &t.columns {
-                    if let Some(o) = c.seq
-                        && !seqs.contains(&o)
-                    {
-                        seqs.push(o);
-                    }
-                }
-                let mut owned: Vec<u32> = self
-                    .cat
-                    .sequences
-                    .values()
-                    .filter(|q| q.owned_by.is_some_and(|(rel, _)| rel == t.oid))
-                    .map(|q| q.oid)
-                    .filter(|o| !seqs.contains(o))
-                    .collect();
-                owned.sort_unstable();
-                seqs.extend(owned);
-            }
+            // with ALTER SEQUENCE ... OWNED BY. (Not the one a partition's identity column
+            // draws from: that is its parent's.)
+            let seqs: Vec<u32> = tables.iter().flat_map(|t| self.owned_seqs(t.oid)).collect();
             for oid in seqs {
-                if self.cat.sequences.contains_key(&oid) {
-                    let sq = self.lock_sequence(oid, lockmode::ACCESS_EXCLUSIVE)?;
-                    self.new_seq_file(&sq, Some(sq.start), false)?;
-                }
+                let sq = self.lock_sequence(oid, lockmode::ACCESS_EXCLUSIVE)?;
+                self.new_seq_file(&sq, Some(sq.start), false)?;
             }
         }
         for (t, b) in tables.iter().zip(&trigs) {

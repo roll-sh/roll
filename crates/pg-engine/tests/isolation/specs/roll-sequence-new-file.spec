@@ -9,12 +9,14 @@ setup
   CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, w int);
   INSERT INTO t (w) VALUES (1), (2);
   SELECT nextval('s');
+  CREATE TABLE ser (id serial, w int);
 }
 
 teardown
 {
   DROP SEQUENCE s, k;
-  DROP TABLE t;
+  DROP TABLE t, ser;
+  DROP TABLE IF EXISTS other;
 }
 
 session s1
@@ -29,6 +31,8 @@ step rbsp	{ ROLLBACK TO x; }
 step n1		{ SELECT nextval('s'); }
 step set1	{ SELECT setval('s', 30); }
 step krestart	{ ALTER SEQUENCE k RESTART 800; }
+step unlog	{ ALTER SEQUENCE s SET UNLOGGED; }
+step tunlog	{ ALTER TABLE ser SET UNLOGGED; }
 step c		{ COMMIT; }
 step r		{ ROLLBACK; }
 
@@ -39,6 +43,10 @@ step read2	{ SELECT last_value, is_called FROM s; }
 step restart2	{ ALTER SEQUENCE s RESTART 5; }
 step incr2	{ ALTER SEQUENCE s INCREMENT 3; }
 step i2		{ SELECT nextval('t_id_seq'); }
+step b2		{ BEGIN; }
+step ddl2	{ CREATE TABLE other (i int); }
+step c2		{ COMMIT; }
+step ser2	{ SELECT nextval('ser_id_seq'); }
 step k2		{ SELECT nextval('k'); }
 
 permutation b restart n1 read2 n2 r
@@ -61,3 +69,9 @@ permutation k2 b krestart r k2
 permutation b incr restart2 c n2 n2
 permutation b restart incr2 c n2 n2
 permutation b restart n1 incr2 r n2 n2
+permutation b unlog n2 c n2 n1
+permutation b unlog set2 c n1
+permutation b2 n2 unlog n2 c2 n1
+permutation b tunlog ser2 c ser2
+permutation k2 b2 ddl2 krestart k2 c2 k2
+permutation b2 ddl2 incr n1 n2 c2 n1

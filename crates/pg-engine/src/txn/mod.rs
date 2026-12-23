@@ -98,8 +98,17 @@ pub struct SeqState {
     logged_to: i64,
     /// The sequence tuple's log_cnt as Postgres keeps it (values logged ahead, 32 a time).
     log_cnt: i64,
-    /// The store timestamp of the record that logged `logged_to` (0: waited for).
+    /// The store timestamp of the record that logged `logged_to` (0: none yet).
     logged_ts: u64,
+    /// Which file this is the state of (`new_file_id`): values a session cached of another
+    /// are not its. The catalog's file number can't tell: a transaction's own catalog has it
+    /// only once the statement ends, and another's not while it is pinned.
+    file: u64,
+}
+
+fn new_file_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl SeqState {
@@ -176,8 +185,8 @@ impl SeqState {
         Ok(out)
     }
 
-    /// setval's state.
-    fn set(seq: &Sequence, value: i64, is_called: bool) -> Result<SeqState> {
+    /// setval's state, in the same file. The caller logs it.
+    fn set(&self, seq: &Sequence, value: i64, is_called: bool) -> Result<SeqState> {
         if value < seq.min || value > seq.max {
             bail!(
                 NUMERIC_VALUE_OUT_OF_RANGE,
@@ -187,7 +196,7 @@ impl SeqState {
                 seq.max
             );
         }
-        Ok(SeqState { last: value, is_called, logged_to: value, log_cnt: 0, logged_ts: 0 })
+        Ok(SeqState { last: value, is_called, logged_to: value, log_cnt: 0, logged_ts: 0, file: self.file })
     }
 
     /// The record that makes it current: its exact position, nothing logged ahead.
@@ -779,6 +788,7 @@ impl Database {
                     logged_to: v,
                     log_cnt: 0,
                     logged_ts,
+                    file: new_file_id(),
                 }
             }
             _ => SeqState {
@@ -787,6 +797,7 @@ impl Database {
                 logged_to: seq.start - seq.increment,
                 log_cnt: 0,
                 logged_ts: 0,
+                file: new_file_id(),
             },
         })
     }
@@ -797,9 +808,8 @@ impl Database {
         Bytes::from(b)
     }
 
-    fn log_seq(&self, oid: u32, value: i64, called: bool) -> Result<()> {
-        self.store.commit(vec![(Self::seq_key(oid), Some(Self::seq_value(value, called)))], |_| Ok(()))?;
-        Ok(())
+    fn log_seq(&self, oid: u32, value: i64, called: bool) -> Result<u64> {
+        self.store.commit(vec![(Self::seq_key(oid), Some(Self::seq_value(value, called)))], |_| Ok(()))
     }
 
     /// nextval(): not transactional, like Postgres.
@@ -843,7 +853,7 @@ impl Database {
         let st = seqs.get_mut(&seq.oid).unwrap();
         let r = f(st, &mut |to| match logged {
             Some(_) => self.store.log_unwaited(Self::seq_key(seq.oid), Self::seq_value(to, true)),
-            None => self.log_seq(seq.oid, to, true).map(|()| 0),
+            None => self.log_seq(seq.oid, to, true),
         })?;
         if let Some(l) = logged {
             self.seq_drawn(st.logged_ts, l);
@@ -906,15 +916,19 @@ impl Database {
 
     /// nextval() of a sequence with CACHE n: up to n values taken at once (fewer where
     /// it reaches its limit), the session handing out the rest.
-    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64, logged: &std::cell::Cell<u64>) -> Result<Vec<i64>> {
-        self.with_seq(seq, Some(logged), |st, log| st.advance_batch(seq, n, log))
+    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64, logged: &std::cell::Cell<u64>) -> Result<(u64, Vec<i64>)> {
+        self.with_seq(seq, Some(logged), |st, log| Ok((st.file, st.advance_batch(seq, n, log)?)))
     }
 
     pub fn setval(&self, seq: &Sequence, value: i64, is_called: bool) -> Result<()> {
-        let st = SeqState::set(seq, value, is_called)?;
         let mut seqs = self.seqs.lock();
-        self.log_seq(seq.oid, value, is_called)?;
-        seqs.insert(seq.oid, st);
+        if let std::collections::hash_map::Entry::Vacant(e) = seqs.entry(seq.oid) {
+            e.insert(self.load_seq(seq)?);
+        }
+        let st = seqs.get_mut(&seq.oid).unwrap();
+        let mut set = st.set(seq, value, is_called)?;
+        set.logged_ts = self.log_seq(seq.oid, value, is_called)?;
+        *st = set;
         Ok(())
     }
 
@@ -945,9 +959,24 @@ impl Database {
         let mut seqs = self.seqs.lock();
         for (oid, st) in seqs.iter_mut() {
             if st.logged_to != st.last && cat.sequences.contains_key(oid) {
-                self.log_seq(*oid, st.last, st.is_called)?;
+                // (Not over a newer record: a commit's new file, which it is about to put
+                // here, `finish_xid`.)
+                let superseded = std::cell::Cell::new(false);
+                let ts = self.store.commit_with(
+                    vec![(Self::seq_key(*oid), Some(Self::seq_value(st.last, st.is_called)))],
+                    |s, writes| {
+                        if s.latest_version_ts(&Self::seq_key(*oid))?.unwrap_or(0) != st.logged_ts {
+                            superseded.set(true);
+                            writes.clear();
+                        }
+                        Ok(())
+                    },
+                    |_| {},
+                )?;
                 // (A session still running draws from here: its next value logs again.)
-                (st.logged_to, st.logged_ts) = (st.last, 0);
+                if !superseded.get() {
+                    (st.logged_to, st.logged_ts) = (st.last, ts);
+                }
             }
         }
         Ok(())
@@ -2300,6 +2329,15 @@ impl TxnState {
         self.catalog_base_cat.clone()
     }
 
+    /// Which committed catalog the statement reads: another once a lock it took let a change
+    /// in (`accept_catalog`). None: its own DDL's, which follows none.
+    pub fn committed_catalog_read(&self) -> Option<*const Catalog> {
+        match &self.catalog {
+            Some(_) => None,
+            None => self.read_catalog.as_ref().map(Arc::as_ptr),
+        }
+    }
+
     /// The catalog this transaction's DDL produced (None: it has none).
     pub fn changed_catalog(&self) -> Option<Arc<Catalog>> {
         self.catalog.clone()
@@ -2745,8 +2783,12 @@ impl TxnState {
 
     /// Give sequence `seq` a new file (RelationSetNewRelfilenumber): its state goes on in it
     /// from where it is, or from `restart`, its log_cnt too if `log_cnt` says so. The caller
-    /// holds its lock.
+    /// holds its lock: the commit puts this copy of the state in the place of the committed
+    /// one, so a value others drew or set meanwhile would come again.
     pub(crate) fn new_seq_file(&mut self, seq: &Sequence, restart: Option<i64>, log_cnt: bool) -> Result<()> {
+        if !self.holds_seq_lock(seq.oid, LockMode::ShareRowExclusive) {
+            return Err(crate::error::internal(format!("sequence \"{}\" gets a new file without its lock", seq.name)));
+        }
         let before = self.seq_files.get_mut().get(&seq.oid).cloned();
         let mut st = match &before {
             Some(st) => st.clone(),
@@ -2758,9 +2800,37 @@ impl TxnState {
         if let Some(value) = restart {
             (st.last, st.is_called) = (value, false);
         }
+        st.file = new_file_id();
         self.seq_undo.push((seq.oid, before));
         self.seq_files.get_mut().insert(seq.oid, st);
         Ok(())
+    }
+
+    /// Whether it holds sequence `oid`'s lock in `least` or a stronger mode.
+    fn holds_seq_lock(&self, oid: u32, least: LockMode) -> bool {
+        use LockMode::*;
+        let key = locks::relation_key_bytes(self.db.oid, oid);
+        [RowExclusive, ShareRowExclusive, Exclusive, AccessExclusive].iter().any(|&m| m >= least && self.holds_lock_mode(&key, m))
+    }
+
+    /// Its sequence `oid` as it is now, the lock held: its own if it changed the sequence,
+    /// else the committed one, which a transaction whose DDL pinned its catalog lacks.
+    pub(crate) fn sequence_now(&self, oid: u32) -> Option<Arc<Sequence>> {
+        let own = self.with_catalog(|c| c.sequences.get(&oid).cloned());
+        match (&self.catalog, &self.catalog_base_cat, &own) {
+            (Some(_), Some(base), Some(q)) if base.sequences.get(&oid).is_some_and(|b| Arc::ptr_eq(b, q)) => {
+                self.db.catalog().sequences.get(&oid).cloned()
+            }
+            _ => own,
+        }
+    }
+
+    /// The file `nextval` would draw from (`SeqState::file`).
+    pub(crate) fn seq_file(&self, seq: &Sequence) -> Result<u64> {
+        if let Some(st) = self.seq_files.borrow().get(&seq.oid) {
+            return Ok(st.file);
+        }
+        self.db.with_seq(seq, None, |st, _| Ok(st.file))
     }
 
     /// The records of its sequences' new files, but of those it dropped.
@@ -2771,23 +2841,30 @@ impl TxnState {
 
     /// nextval(): of the file it gave the sequence, or the committed one.
     pub(crate) fn nextval(&self, seq: &Sequence) -> Result<i64> {
-        if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
+        debug_assert!(self.holds_seq_lock(seq.oid, LockMode::RowExclusive));
+        let mut files = self.seq_files.borrow_mut();
+        if !files.is_empty()
+            && let Some(st) = files.get_mut(&seq.oid)
+        {
             return st.advance(seq, &mut |_| Ok(0));
         }
         self.db.nextval_logged(seq, &self.seq_logged)
     }
 
     /// `nextval` for CACHE n (`Database::nextval_batch`).
-    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64) -> Result<Vec<i64>> {
+    /// The file they are of, too.
+    pub(crate) fn nextval_batch(&self, seq: &Sequence, n: i64) -> Result<(u64, Vec<i64>)> {
+        debug_assert!(self.holds_seq_lock(seq.oid, LockMode::RowExclusive));
         if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
-            return st.advance_batch(seq, n, &mut |_| Ok(0));
+            return Ok((st.file, st.advance_batch(seq, n, &mut |_| Ok(0))?));
         }
         self.db.nextval_batch(seq, n, &self.seq_logged)
     }
 
     pub(crate) fn setval(&self, seq: &Sequence, value: i64, is_called: bool) -> Result<()> {
+        debug_assert!(self.holds_seq_lock(seq.oid, LockMode::RowExclusive));
         if let Some(st) = self.seq_files.borrow_mut().get_mut(&seq.oid) {
-            *st = SeqState::set(seq, value, is_called)?;
+            *st = st.set(seq, value, is_called)?;
             return Ok(());
         }
         self.db.setval(seq, value, is_called)
@@ -2829,12 +2906,16 @@ impl TxnState {
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
             if !files.is_empty() {
-                // (Their lock is still held. An asynchronous commit's record may not be
-                // durable yet: whoever draws a value under it waits, `seq_drawn`.)
-                let logged_ts = self.db.store.last_assigned_ts();
+                // (Their lock is still held, so the newest record is this commit's. An
+                // asynchronous one's may not be durable yet: whoever draws a value under it
+                // waits, `seq_drawn`.)
                 let mut seqs = self.db.seqs.lock();
                 for (oid, st) in files {
-                    seqs.insert(oid, SeqState { logged_to: st.last, logged_ts, ..st });
+                    match self.db.store.latest_version_ts(&Database::seq_key(oid)) {
+                        Ok(Some(logged_ts)) => drop(seqs.insert(oid, SeqState { logged_to: st.last, logged_ts, ..st })),
+                        // (Read again from the store with its next use.)
+                        _ => drop(seqs.remove(&oid)),
+                    }
                 }
             }
             for oid in dropped {
@@ -6550,6 +6631,62 @@ mod tests {
         let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
         let r = s.query("SELECT nextval('s') > max(v) FROM t").unwrap();
         assert!(matches!(r.last().unwrap().rows[0][0], crate::types::Value::Bool(true)));
+    }
+
+    /// The positions a shutdown saves never go over the record of a commit whose new file is
+    /// about to take the committed one's place.
+    #[test]
+    fn persist_sequences_beside_a_commit_keeps_its_new_file() {
+        use super::*;
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(EngineOptions { data_dir: dir.path().into(), max_prepared_transactions: 5, ..Default::default() }).unwrap();
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE SEQUENCE s").unwrap();
+        let db = s.state.db.clone();
+        let mut draw = |sql: &str| s.query(sql).unwrap().last().and_then(|r| r.rows.last()?.first()?.as_i64());
+        for i in 0..80u64 {
+            let prepared = i % 2 == 1;
+            draw("SELECT nextval('s')");
+            let v = draw("BEGIN; ALTER SEQUENCE s INCREMENT 1; SELECT nextval('s') FROM generate_series(1, 3)").unwrap();
+            if prepared {
+                draw("PREPARE TRANSACTION 'p'");
+            }
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    gate.wait();
+                    std::thread::sleep(Duration::from_micros(10 * i));
+                    db.persist_sequences().unwrap();
+                });
+                gate.wait();
+                draw(if prepared { "COMMIT PREPARED 'p'" } else { "COMMIT" });
+            });
+            // (What an open after the shutdown reads.)
+            db.seqs.lock().clear();
+            let next = draw("SELECT nextval('s')").unwrap();
+            assert!(next > v, "round {i}: {next} after {v} was committed");
+        }
+    }
+
+    /// Whoever gives a sequence a new file holds its lock, or others' draws are lost.
+    #[test]
+    fn a_new_sequence_file_needs_the_lock() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), Default::default()).unwrap();
+        let db = Database::open("test", 1, s, "postgres").unwrap();
+        let seq = Sequence {
+            oid: 20_000, schema: 0, name: "s".into(), owner: 10, ty: crate::types::DataType::Int8, start: 1, increment: 1,
+            min: 1, max: i64::MAX, cache: 1, cycle: false, owned_by: None, unlogged: None,
+        };
+        let mut txn = db.begin(Isolation::ReadCommitted, false, Default::default());
+        for (mode, ok) in [(None, false), (Some(LockMode::RowExclusive), false), (Some(LockMode::ShareRowExclusive), true)] {
+            if let Some(m) = mode {
+                txn.lock_relation(seq.oid, m, WaitPolicy::Block, &|| "s".into()).unwrap();
+            }
+            assert_eq!(txn.new_seq_file(&seq, None, false).is_ok(), ok, "{mode:?}");
+        }
     }
 
     #[test]

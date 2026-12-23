@@ -1999,6 +1999,8 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(q.owner, "sequence", &q.name)?;
+        // AlterTableGetLockLevel: SET LOGGED / UNLOGGED and OWNER TO take ACCESS EXCLUSIVE.
+        let q = self.lock_sequence(q.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         let mut nq = (*q).clone();
         for c in &s.cmds {
             let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
@@ -2024,8 +2026,7 @@ impl Ddl<'_, '_> {
             } else if cmd.subtype == pb::AlterTableType::AtSetLogged as i32
                 || cmd.subtype == pb::AlterTableType::AtSetUnLogged as i32
             {
-                // SequenceChangePersistence: a new file.
-                self.new_seq_file(&q, None, true)?;
+                self.change_seq_persistence(&q)?;
                 nq.unlogged = Some(cmd.subtype == pb::AlterTableType::AtSetUnLogged as i32);
             }
         }
@@ -2097,8 +2098,7 @@ impl Ddl<'_, '_> {
         if def_elems(&s.options).any(|d| d.defname != "owned_by") {
             self.new_seq_file(&old, restart, Self::keeps_log_cnt(&s.options))?;
         }
-        // This session's cached values go (ResetSequenceCaches-like for the altering
-        // session).
+        // This session's cached values go, with OWNED BY too (AlterSequence).
         self.ctx.sess.seq_cache.borrow_mut().remove(&sq.oid);
         self.cat.put_sequence(sq);
         self.save()?;
@@ -2121,9 +2121,39 @@ impl Ddl<'_, '_> {
     }
 
     /// Sequence `old` goes on in a new file, from `restart` if given: its options as they
-    /// were, its lock held.
+    /// were, its lock held. This session's cached values go, for good (AlterSequence and
+    /// ResetSequence).
     pub(super) fn new_seq_file(&mut self, old: &Sequence, restart: Option<i64>, log_cnt: bool) -> Result<()> {
         self.ctx.txn.borrow_mut().new_seq_file(old, restart, log_cnt)?;
+        self.ctx.sess.seq_cache.borrow_mut().remove(&old.oid);
+        self.cat.new_filenode(old.oid);
+        Ok(())
+    }
+
+    /// getOwnedSequences: those owned by a column of table `rel`.
+    pub(super) fn owned_seqs(&self, rel: u32) -> Vec<u32> {
+        let owned = |q: &&Arc<Sequence>| q.owned_by.is_some_and(|(t, _)| t == rel);
+        let mut v: Vec<u32> = self.cat.sequences.values().filter(owned).map(|q| q.oid).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// ALTER TABLE ... SET LOGGED / UNLOGGED changes the table's sequences with it.
+    pub(super) fn owned_seqs_follow(&mut self, rel: u32) -> Result<()> {
+        for oid in self.owned_seqs(rel) {
+            let q = self.lock_sequence(oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            self.change_seq_persistence(&q)?;
+            if q.unlogged.is_some() {
+                self.cat.put_sequence(Sequence { unlogged: None, ..(*q).clone() });
+            }
+        }
+        Ok(())
+    }
+
+    /// SequenceChangePersistence: a new file with the same state. Cached values come back
+    /// with the old file.
+    pub(super) fn change_seq_persistence(&mut self, old: &Sequence) -> Result<()> {
+        self.ctx.txn.borrow_mut().new_seq_file(old, None, true)?;
         self.cat.new_filenode(old.oid);
         Ok(())
     }
