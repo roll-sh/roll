@@ -47672,6 +47672,21 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**Memtable insertion hints** (a364-42, 2026-12-23).
+One skip list keeps 16 recent predecessor references. Only short inserts
+start from a verified predecessor. Tall towers, stale positions and retries
+search from the head. No WAL, order, trim, format or polling policy change.
+Dropping the strict inequality failed the mixed insertion test.
+Plain dist INSERT c1/c8 instructions −2.27/−2.07%, c8 TPS +1.6%, p99 −5.2%.
+UPDATE c8 TPS −0.86%, p99 +3%. Bulk wall level, sampled peak +5.4 MiB.
+Dropped blocking recv (v42-off.patch), c1 CPU −13.8% but TPS −5.8%.
+Next try batched xmin and TOAST checks on plain VACUUM (v43-vacuum.patch).
+CLUSTER follow-ups from -40 review remain open. After updating indexed
+values, ties use entry keys over heap TIDs. PREPARE can hold recently dead
+tuples missing here (PG 2703 pages / 500000 tuples, roll 2317 / 428572).
+VACUUM FULL heap and NULL-heavy CLUSTER index pages differed by one.
+The stale TID mutant failed big_tables:1413 in plain verify on reopened rows.
+
 **Modeled B-tree writes** (a364-41, 2026-12-23).
 A unique probe also finds the insertion position on the starting leaf.
 Bottom-up deletion sorts compact TIDs, selects six heap blocks with the

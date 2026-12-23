@@ -36635,6 +36635,79 @@ the later arms; the counts are the server cgroup's user instructions, and the n1
 | Lane B foreign cores | 2.25 / 2.58, instruction comparison only |
 | Earlier PostgreSQL 18.6 reference | ALTER TYPE 11.6 G (`maint.sh`, CTAS setup) |
 
+## Memtable insertion hints (a364-42, 2026-12-23)
+
+Lane B, plain dist e7fdf8841b → 1a33b029db → 1a33b029db → e7fdf8841b.
+Fresh servers at 2.993 GHz with the client at the same clock, 2 GiB cache,
+fsync and synchronous commit on, format 5 off. Per-build means. The
+workloads below start with 100k accounts. INSERT runs 40k commits at
+one client then 120k at eight. The separate random indexed UPDATE
+control runs 80k at eight. Signatures agree. Server counters include the
+checkpoint after each cell. TPS and latency cover the client loop.
+
+| Cell | Build | User ins/op | Cycles/op | CPU µs/op | TPS | Peak MiB | Bytes/op | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| INSERT c1 | base | 72052 | 203380 | 71.05 | 12056.5 | 51.3 | 2129 | 121 |
+| INSERT c1 | hints | 70416 | 199645 | 70.00 | 12241 | 51.5 | 2129 | 118 |
+| INSERT c8 | base | 71466 | 268602 | 93.38 | 34422 | 106.0 | 1219 | 534 |
+| INSERT c8 | hints | 69988 | 265509 | 92.47 | 34972.5 | 107.4 | 1218 | 506 |
+| UPDATE c8 | base | 80209 | 280333 | 96.56 | 34947 | 57.0 | 931 | 446.5 |
+| UPDATE c8 | hints | 80276 | 279952 | 96.69 | 34645 | 56.8 | 932 | 460 |
+| Separate INSERT c1 | base | 72126 | 205958 | 71.93 | 11929 | 51.6 | 2129 | 126 |
+| Separate INSERT c1 | blocking only (ba88f4836c, dropped) | 62425 | 170248 | 61.99 | 11232.5 | 51.0 | 2129 | 131.5 |
+
+Bulk ran once per fresh server after idle (100k rows, including final
+checkpoint). Peak is server anonymous and shared memory sampled at 50 ms.
+
+| Build | G user instructions | G cycles | CPU ms | Wall ms | Peak MiB | Written MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 6.347 | 2.933 | 981.5 | 1019.9 | 80.2 | 32.2 |
+| hints | 6.317 | 2.846 | 952.6 | 1018.5 | 85.6 | 32.2 |
+
+Mean / peak foreign cores were 0.32 / 0.56 for INSERT, 0.42 / 0.72
+for UPDATE, 0.31 / 0.49 for blocking only and 0.43 / 0.63 for bulk.
+Both orders cut INSERT c8 instructions and p99. UPDATE cycles split.
+The bulk CPU improvement includes a slow base VACUUM (93 vs 70 ms on
+the other pass). Hints add 128 bytes per map and may retain up to 16
+removed entries. The reason for the sampled bulk peak difference is uncertain.
+
+## Bulk and single-row INSERT CPU profiles (a364-42, 2026-12-23)
+
+Lane B, PostgreSQL 18.6 and plain dist cb27d7bf68 (the measured -41
+build). Server and client 2.993 GHz, 2 GiB cache, synchronous commit
+and fsync on. One 100k bulk run after idle, or 100k accounts followed
+by 40k INSERTs at one client and 120k at eight. Each column includes
+checkpoint. Mean / peak foreign cores were 0.45 / 0.80 for bulk and
+0.19 / 0.51 for INSERT. Row counts, distinct IDs, timestamp counts
+and sums of deltas agreed.
+
+| CPU estimate | Bulk PG ms | Bulk roll ms | c1 PG µs/op | c1 roll µs/op | c8 PG µs/op | c8 roll µs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| Parse and bind | 0 | 0 | 3.56 | 3.24 | 6.33 | 4.59 |
+| Executor insert and COPY in | 93.16 | 161.83 | 2.38 | 8.31 | 4.32 | 14.54 |
+| Index build, maintenance and conflict checks | 394.24 | 322.31 | 5.83 | 6.74 | 8.03 | 11.58 |
+| WAL record build | 44.55 | 5.39 | 1.06 | 0.29 | 2.09 | 0.45 |
+| Memtable insert | — | 16.18 | — | 3.49 | — | 5.37 |
+| Socket spin polling | — | 0 | — | 16.25 | — | 0.02 |
+| Other socket input | 1.35 | 0 | 5.11 | 0.18 | 5.97 | 5.98 |
+| Socket output | 2.70 | 6.74 | 11.92 | 11.16 | 13.13 | 14.60 |
+| Commit including WAL writes and sync | 14.85 | 25.62 | 13.70 | 15.86 | 12.77 | 26.67 |
+| Background roll-flush | — | 115.98 | — | 0 | — | 3.21 |
+| UPDATE and DELETE | 55.36 | 242.74 | — | — | — | — |
+| VACUUM and ANALYZE | 67.51 | 161.83 | — | — | — | — |
+| Other storage | 4.05 | 10.79 | 0.15 | 0.14 | 0.05 | 0.15 |
+| Locks without caller | 0 | 0 | 0 | 0 | 10.93 | 0 |
+| Other and unresolved | 251.13 | 62.03 | 18.51 | 9.30 | 26.34 | 12.38 |
+| Server CPU with profiler | 928.90 | 1131.44 | 62.22 | 74.96 | 89.96 | 99.56 |
+| Cycle samples | 688 | 839 | 1644 | 2103 | 7644 | 8354 |
+
+Approximate split by first matching call stack category, perf cycles
+period 4,000,003, DWARF 24 KiB. Zero means no samples. Polling uses
+the nonblocking recv call site in IdleRead (456 and 2 samples).
+Incomplete PostgreSQL stacks, inlining and different background work
+limit direct phase comparisons. In particular the 10.93 µs without a
+caller at c8 could include commit waits. Use unprofiled pairs for speed.
+
 ## Modeled B-tree writes (a364-41, 2026-12-23)
 
 Lane B, plain dist 8589bb1b7c → cb27d7bf68 → cb27d7bf68 → 8589bb1b7c,
