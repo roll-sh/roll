@@ -6117,7 +6117,7 @@ impl DistinctKey for OnKeys {
 }
 
 /// A hashed DISTINCT's or UNION's rows, given out a batch at a time.
-trait HashedRows {
+pub(super) trait HashedRows {
     fn next_row(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
 }
 
@@ -6732,6 +6732,7 @@ struct SortedSetOpNode {
     first: Option<Arc<Plan>>,
     second: Option<Arc<Plan>>,
     swapped: bool,
+    records: Option<super::setop_sorted::RecordKeys>,
     keys: Vec<SortKey>,
     types: Vec<crate::types::DataType>,
     left: Option<BoxNode>,
@@ -6765,9 +6766,14 @@ impl SortedSetOpNode {
         // compare as the columns' types and collations do, `sort_keys`, and a group's row is
         // the first input's first in its Sort's order.)
         let types = row_types(left);
-        if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || t.holds_composite()) {
+        if types.is_empty() || types.contains(&crate::types::DataType::Unknown) {
             return None;
         }
+        let records = if types.iter().any(|t| t.holds_composite()) {
+            Some(super::setop_sorted::RecordKeys::new(&types, [left.as_ref(), right.as_ref()].into_iter())?)
+        } else {
+            None
+        };
         // (Whether EXPLAIN shows it sorted, and which input it reads first, are found as the
         // in-memory operation finds them, when they are needed: a SetOp that fits costs what
         // `SetOpNode`'s does.)
@@ -6777,6 +6783,7 @@ impl SortedSetOpNode {
             first: Some(left.clone()),
             second: Some(right.clone()),
             swapped: false,
+            records,
             keys: Vec::new(),
             types,
             left: None,
@@ -6860,7 +6867,8 @@ impl SortedSetOpNode {
         }
         let (types, plan) = (&self.types, self.set.plan.as_ref().expect("a planned SetOp"));
         // (EXPLAIN ANALYZE of a sorted one: both inputs sorted, for the Sorts' own figures.)
-        let analyzed = match ctx.instr.borrow().is_some() {
+        // Hashing an input by its values alone skips cross-input record comparisons.
+        let analyzed = match self.records.is_some() || ctx.instr.borrow().is_some() {
             true => Self::sort_keys(plan, types, ctx),
             false => None,
         };
@@ -7000,7 +7008,14 @@ impl SortedSetOpNode {
                     self.rg = self.right_group(ctx)?;
                 }
                 let Some((x, n)) = &self.rg else { break 0 };
-                match Self::cmp(&self.keys, &row, x, ctx)? {
+                let cmp = match &self.records {
+                    Some(records) => {
+                        let (i, j) = if self.swapped { (1, 0) } else { (0, 1) };
+                        records.compare(self.keys.iter(), (i, &row), (j, x), true, ctx)?
+                    }
+                    None => Self::cmp(&self.keys, &row, x, ctx)?,
+                };
+                match cmp {
                     Ordering::Less => break 0,
                     Ordering::Equal => {
                         let n = *n;
@@ -7245,7 +7260,7 @@ impl SetOpNode {
             let counted = ctx
                 .instrumented()
                 .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect(), presorted: o.presorted.clone() });
-            return Ok(Box::new(super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx)?));
+            return super::setop_sorted::union(&list, o.merged, order, self.key_norms(ctx), counted.as_ref(), ctx);
         }
         let mut table = self.hashed_union(plan, ctx)?;
         Ok(Box::new(super::setop_sorted::sorted(

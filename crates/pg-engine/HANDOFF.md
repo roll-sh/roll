@@ -13947,6 +13947,21 @@ BENCH compares plain dist 5f25933ce5 with 18.6 before these fixes.
 Remaining excess instructions were 0.218 G OLTP, 0.205 G pgbench init
 and 0.065 G analytic. Only analytic won on wall time in both orders.
 
+## Comparing anonymous records in set operations (cand/a367-31, 2026-12-23)
+
+UNION, INTERSECT and EXCEPT used values alone and could return rows
+where PostgreSQL 18.6 raises 42804 or 42P22. For inputs with different
+fixed ROW descriptors, compare the declared field types and collations
+only as each comparison reaches them. INTERSECT and EXCEPT merge sorted
+groups even in memory. A single UNION sort carries the input number
+through temporary runs. Merge Append knows the input and waits for the
+next request before advancing it, so LIMIT 1 can avoid a LIMIT 2 error.
+Always merging gave the wrong error order for a Sort over Append.
+The original so1 UNION returned four rows instead of 42804. The new
+golden matches on 29 SELECTs and 63 more probe statements match too.
+Open separately for ORDER BY and DISTINCT over mixed records, record
+shapes chosen at runtime, and 42883 for matching untyped literal fields.
+
 ## Sorted INTERSECT and EXCEPT over grouped inputs (cand/a367-30, 2026-12-23)
 
 PostgreSQL 18.6 drops a hash path when a sorted SetOp ties it within 1%
