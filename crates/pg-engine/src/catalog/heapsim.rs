@@ -1637,6 +1637,14 @@ impl Heap {
     /// The rows a scan of the stored data finds (inserted by a committed transaction, not
     /// deleted by one): (TID, key, tuple length), in TID order.
     pub fn committed_rows(&self, v: &Vis) -> Vec<(Tid, &[u8], u32)> {
+        let mut out = self.committed_unsorted(v);
+        out.sort_unstable_by_key(|x| x.0);
+        out
+    }
+
+    /// As above in the key map's iteration order. A packed directory
+    /// needs key order only, and often already has it.
+    pub(crate) fn committed_unsorted(&self, v: &Vis) -> Vec<(Tid, &[u8], u32)> {
         let mut out = Vec::with_capacity(self.keys.len());
         for (k, _, latest) in self.keys.iter() {
             // (`locate` from the latest version: past versions aborted to the one they replaced.)
@@ -1654,7 +1662,6 @@ impl Heap {
                 out.push((tid, k, t.len as u32));
             }
         }
-        out.sort_unstable_by_key(|x| x.0);
         out
     }
 

@@ -1,9 +1,9 @@
 //! Heap and btree models kept across a clean close of their database, so a table's first
 //! statement after a restart doesn't read and decode every row to lay its models out again.
 //!
-//! What is kept is what `ensure` would compute from the stored rows: each live row's key,
-//! tuple length, TID and out-of-line values, and each btree index's key per row. Loading it
-//! runs the same layout (`heapsim::restored`, `Btree::build`) as reading the rows does.
+//! Keep the heap shape, each live row's key, length, TID and out-of-line values, and the
+//! index pages. Check v3 records before using even their planner sizes. A bad record is
+//! a cache miss, so `ensure` can lay the table out from the stored rows.
 //!
 //! - Written when the database closes cleanly (`persist`), from the models it has then,
 //!   one record per table under `[0; 7] ++ [0x23] ++ oid`, then a marker (`[0; 7] ++ [0x24]`).
@@ -436,23 +436,44 @@ fn encode<const V3: bool>(rf: &RelFiles, cat: &Catalog, t: &Table, h: &Heap, nod
     if h.unstamped {
         return None;
     }
-    let mut rows = h.committed_rows(v);
-    if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-        return None;
-    }
+    let mut rows = h.committed_unsorted(v);
     let mut out = vec![if V3 { VERSION } else { 2 }];
     out.extend_from_slice(&node.to_le_bytes());
     out.extend_from_slice(&token(cat, t).to_le_bytes());
     put(&mut out, heap_fillfactor(t) as u64);
     put(&mut out, rows.len() as u64);
-    // The shape needs TID order before we sort the directory by key.
     let mut shape = Vec::new();
-    h.write_shape(&mut shape, &|tid| rows.binary_search_by_key(&tid, |r| r.0).is_ok());
     let toast = rf.toast.get(&t.oid);
     let width = rows.first().map_or(0, |r| r.1.len());
     if V3 && width != 0 && toast.is_none_or(|x| x.rows.is_empty()) && rows.iter().all(|r| r.1.len() == width) {
         put(&mut out, width as u64);
-        rows.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        // Check for duplicate TIDs and mark live slots for the shape in
+        // one pass, without sorting by TID and searching once per tuple.
+        let mut live = vec![[0u64; heapsim::MAX_HEAP_TUPLES.div_ceil(64)]; h.nblocks() as usize];
+        let slot = |(b, off): Tid| (b as usize, (off - 1) as usize / 64, 1u64 << ((off - 1) % 64));
+        for &(tid, _, _) in &rows {
+            let (page, word, bit) = slot(tid);
+            let bits = &mut live[page][word];
+            if *bits & bit != 0 {
+                return None;
+            }
+            *bits |= bit;
+        }
+        h.write_shape(&mut shape, &|tid| {
+            let (page, word, bit) = slot(tid);
+            live[page][word] & bit != 0
+        });
+        // Skip up to eight common table/index bytes for the radix key.
+        let start = width.saturating_sub(16).min(8);
+        let prefix = &rows[0].1[..start];
+        if width >= 16 && rows.iter().all(|r| r.1.starts_with(prefix)) {
+            crate::sort::radix_sort_by(&mut rows, |r| {
+                let bytes = &r.1[start..];
+                [u64::from_be_bytes(bytes[..8].try_into().unwrap()), u64::from_be_bytes(bytes[8..16].try_into().unwrap())]
+            }, |a, b| a.1.cmp(b.1));
+        } else {
+            rows.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        }
         for &(_, k, _) in &rows {
             out.extend_from_slice(k);
         }
@@ -463,6 +484,11 @@ fn encode<const V3: bool>(rf: &RelFiles, cat: &Catalog, t: &Table, h: &Heap, nod
         }
     } else {
         // Variable widths and out-of-line values keep version 2's row encoding.
+        rows.sort_unstable_by_key(|r| r.0);
+        if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        h.write_shape(&mut shape, &|tid| rows.binary_search_by_key(&tid, |r| r.0).is_ok());
         if V3 {
             put(&mut out, 0);
         }
