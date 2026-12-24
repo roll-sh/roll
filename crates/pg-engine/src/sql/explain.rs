@@ -21529,6 +21529,7 @@ pub struct SubqueryEstimate {
 
 /// A plan's estimates as EXPLAIN makes them (the planner sizes FROM items it can't plan
 /// itself this way).
+#[derive(Clone)]
 pub struct PlanEstimate {
     pub rows: f64,
     pub startup: f64,
@@ -21556,6 +21557,19 @@ pub struct PlanEstimate {
     pub has_alt: bool,
     /// A Unique on top: the columns its input comes sorted on (`ExNode::unique_keys`).
     pub unique_keys: Option<Vec<usize>>,
+}
+
+#[cfg(debug_assertions)]
+impl PlanEstimate {
+    /// Every number and name of it, to compare and to show (`alt`: whether its node has other
+    /// paths too).
+    fn all(&self, alt: bool) -> String {
+        let cols: Vec<_> = self.cols.iter().map(|(w, v, d)| (w, v.as_ref().map(|v| (v.table.oid, v.col, v.tuples, v.rows, v.inh, v.sub, v.expr.is_some())), d)).collect();
+        format!(
+            "{} rows {:?} cost {:?}..{:?} width {} input {} {} sort {:?} presorted {} {} disabled {} alt {:?} unique {:?} cols {cols:?}",
+            self.node_type, self.rows, self.startup, self.total, self.width, self.input_type, self.input_width, self.group_sort, self.presorted, self.input_presorted, self.disabled, alt.then_some(self.has_alt), self.unique_keys
+        )
+    }
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
@@ -22760,6 +22774,13 @@ pub fn estimate(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
     estimate_in(plan, ctx, false, true)
 }
 
+/// `estimate` for the run of a plan opening its nodes: of the plan itself, read off the tree
+/// made as it was planned (`KeptLevel`). `has_alt` isn't to be read of it: a serial tree
+/// (`tree_total_gathers`' first) has no partial paths beside a node.
+pub fn run_estimate(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
+    kept_level(plan, ctx, |k| k.top.clone()).unwrap_or_else(|| estimate(plan, ctx))
+}
+
 /// Each Gather and Gather Merge of `plan`, as EXPLAIN places them: the plan node under it
 /// (the top of the part its workers run; None: none of the executor's) and the workers it
 /// plans (pg_stat_statements' parallel_workers_to_launch; the engine runs them all, so they
@@ -22833,6 +22854,7 @@ fn tree_total_gathers(
         if let Some(s) = shown {
             parallel::shown_keys(&n, s);
         }
+        // (Not kept: an estimate considers partial paths.)
         return (n.total_cost, Vec::new());
     }
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
@@ -22865,17 +22887,44 @@ fn tree_total_gathers(
             if let Some(s) = shown.as_deref_mut() {
                 parallel::shown_keys(&n, s);
             }
+            keep_level(plan, &n, #[cfg(debug_assertions)] (false, cat0, reads), ctx);
             return (n.total_cost, Vec::new());
         }
         b = estimate_builder(plan, ctx, &o);
     }
+    #[cfg(debug_assertions)]
+    let (cat0, (n, reads)) = (ctx.catalog(), crate::sql::literals::observing(|| b.level(plan)));
+    #[cfg(not(debug_assertions))]
     let n = b.level(plan);
+    keep_level(plan, &n, #[cfg(debug_assertions)] (true, cat0, reads), ctx);
     if let Some(s) = shown {
         parallel::shown_keys(&n, s);
     }
     let mut out = Vec::new();
     gather_nodes(&n, crate::sql::paths::parallel::ParCfg::read(ctx).leader, &mut out);
     (n.total_cost, out)
+}
+
+/// `n`, the tree of `plan`, kept for its run (`KeptLevel`).
+fn keep_level(
+    plan: &Arc<Plan>,
+    n: &ExNode,
+    #[cfg(debug_assertions)] (partial, cat, reads): (bool, Arc<crate::catalog::Catalog>, Vec<crate::sql::literals::SizeRead>),
+    ctx: &ExecCtx,
+) {
+    if !ctx.estimates_settled() {
+        return;
+    }
+    *ctx.kept_level.borrow_mut() = Some(KeptLevel {
+        plan: Arc::downgrade(plan),
+        settings: ctx.sess.settings.borrow().generation(),
+        top: plan_estimate(n, super::binder::plan_width(plan)),
+        grouping: top_grouping(n),
+        #[cfg(debug_assertions)]
+        partial,
+        #[cfg(debug_assertions)]
+        from: (cat, reads),
+    });
 }
 
 /// About the least a plan costs by the costs its scans were chosen with: the dearest scan, or a
@@ -23009,7 +23058,7 @@ fn estimate_in(plan: &Arc<Plan>, ctx: &ExecCtx, sublevel: bool, parallel: bool) 
         b.outer_depth = vec![usize::MAX; 16];
     }
     let n = b.level(plan);
-    plan_estimate(n, super::binder::plan_width(plan))
+    plan_estimate(&n, super::binder::plan_width(plan))
 }
 
 /// The grouping or DISTINCT right under the LIMIT `limit` (a plan node; through projections
@@ -23026,7 +23075,7 @@ pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEsti
     let child = n.children.swap_remove(0);
     matches!(child.node_type, "Aggregate" | "Group" | "Unique").then(|| {
         let w = child.cols.len();
-        plan_estimate(child, w)
+        plan_estimate(&child, w)
     })
 }
 
@@ -23040,27 +23089,96 @@ pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEsti
 /// parallel plan's Finalize node too), so this build stands in for that one. None: no
 /// grouping of the chain shown there.
 pub fn grouping_below(top: &Arc<Plan>, chain: &[usize], ctx: &ExecCtx) -> Option<PlanEstimate> {
+    // (A form the builder took from the grouping's other paths carries the key of the node it
+    // was taken at, one of the chain's.)
+    let of_chain = |g: Option<(Option<usize>, PlanEstimate)>| g.filter(|(k, _)| k.is_some_and(|k| chain.contains(&k))).map(|g| g.1);
+    if let Some(g) = kept_level(top, ctx, |k| k.grouping.clone()) {
+        return of_chain(g);
+    }
     let o = estimate_options();
     let mut b = estimate_builder(top, ctx, &o);
-    let mut n = b.level(top);
+    of_chain(top_grouping(&b.level(top)))
+}
+
+/// The topmost grouping of a level's tree, nothing but one node over another above it: its
+/// key and its estimate.
+fn top_grouping(mut n: &ExNode) -> Option<(Option<usize>, PlanEstimate)> {
     loop {
         if matches!(n.node_type, "Aggregate" | "Group") {
-            // (A form the builder took from the grouping's other paths carries the key of
-            // the node it was taken at, one of the chain's.)
-            return n.key.is_some_and(|k| chain.contains(&k)).then(|| {
-                let w = n.cols.len();
-                plan_estimate(n, w)
-            });
+            return Some((n.key, plan_estimate(n, n.cols.len())));
         }
-        if n.children.len() != 1 {
-            return None;
-        }
-        n = n.children.swap_remove(0);
+        let [only] = &n.children[..] else { return None };
+        n = only;
     }
 }
 
+/// What the run a plan's tree was made for (`tree_total_gathers`) asks of that tree again as
+/// it opens its nodes: `run_estimate` of the plan and `grouping_below` it. The tree costs as much
+/// as planning a small join, and was made for each of them.
+#[derive(Clone)]
+pub struct KeptLevel {
+    plan: std::sync::Weak<Plan>,
+    /// The settings' generation it was made under.
+    settings: u64,
+    top: PlanEstimate,
+    grouping: Option<(Option<usize>, PlanEstimate)>,
+    /// (Debug builds: whether partial paths were considered, the catalog and the sizes it was
+    /// made from.)
+    #[cfg(debug_assertions)]
+    partial: bool,
+    #[cfg(debug_assertions)]
+    from: (Arc<crate::catalog::Catalog>, Vec<crate::sql::literals::SizeRead>),
+}
+
+/// A bound plan's `KeptLevel` until its first run takes it (`BoundQuery::found`): a later run
+/// of a plan kept for many is estimated as it is run.
+#[derive(Clone, Default)]
+pub struct KeptSlot(Arc<parking_lot::Mutex<Option<KeptLevel>>>);
+
+impl std::fmt::Debug for KeptSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptSlot")
+    }
+}
+
+impl KeptSlot {
+    /// Of the plan bound in `ctx`: what its tree left there.
+    pub fn of(ctx: &ExecCtx) -> KeptSlot {
+        KeptSlot(Arc::new(parking_lot::Mutex::new(ctx.kept_level.take())))
+    }
+
+    /// Into the context of its first run.
+    pub fn hand_over(&self, ctx: &ExecCtx) {
+        if let Some(k) = self.0.lock().take() {
+            *ctx.kept_level.borrow_mut() = Some(k);
+        }
+    }
+}
+
+/// Questions answered from a kept tree (`KeptLevel`), for tests.
+pub static LEVELS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `get` of the tree kept for `plan` in this statement, if one is.
+fn kept_level<T>(plan: &Arc<Plan>, ctx: &ExecCtx, get: impl Fn(&KeptLevel) -> T) -> Option<T> {
+    let kept = ctx.kept_level.borrow();
+    let k = kept.as_ref().filter(|k| std::ptr::eq(k.plan.as_ptr(), Arc::as_ptr(plan)))?;
+    if k.settings != ctx.sess.settings.borrow().generation() || !ctx.estimates_settled() {
+        return None;
+    }
+    #[cfg(debug_assertions)]
+    {
+        let n = estimate_builder(plan, ctx, &estimate_options()).level(plan);
+        let g = top_grouping(&n);
+        let show = |t: &PlanEstimate, g: &Option<(Option<usize>, PlanEstimate)>| (t.all(k.partial), g.as_ref().map(|(key, e)| (*key, e.all(k.partial))));
+        let (was, now) = (show(&k.top, &k.grouping), show(&plan_estimate(&n, super::binder::plan_width(plan)), &g));
+        assert!(was == now || !crate::sql::literals::unchanged_since(ctx, &k.from.0, &k.from.1), "the tree kept is another now:\n{was:?}\n{now:?}");
+    }
+    LEVELS_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(get(k))
+}
+
 /// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
-fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
+fn plan_estimate(n: &ExNode, width_of: usize) -> PlanEstimate {
     let cols = if n.cols.len() == width_of {
         n.cols
             .iter()

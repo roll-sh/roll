@@ -80,7 +80,8 @@ pub struct BoundQuery {
     pub cost: std::sync::OnceLock<(Arc<Plan>, f64)>,
     /// The Gathers of its EXPLAIN tree where that tree was built as it was bound
     /// (`Analyzed::run_plan`), with the plan: `gathers` is made of them the first time it runs.
-    pub found: std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>)>,
+    /// And what that run asks of the tree besides.
+    pub found: std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>, crate::sql::explain::KeptSlot)>,
     /// What planning ran or left of its immutable PL/pgSQL calls over constants
     /// (evaluate_function).
     pub procs: Procs,
@@ -93,7 +94,7 @@ impl BoundQuery {
     /// `Session::plan_cost`).
     fn keep_found(&self, found: Option<(f64, Vec<crate::sql::explain::GatherAt>)>, ctx: &ExecCtx) {
         let Some((total, gathers)) = found else { return };
-        let _ = self.found.set((self.plan.clone(), gathers.into()));
+        let _ = self.found.set((self.plan.clone(), gathers.into(), crate::sql::explain::KeptSlot::of(ctx)));
         // (A lone scan's cost is its access path's, `paths::planned_total`: not the tree's.)
         if crate::sql::paths::planned_total(&self.plan, ctx, false).is_none() {
             let _ = self.cost.set((self.plan.clone(), total));

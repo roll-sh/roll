@@ -384,16 +384,19 @@ pub fn start<'a>(
     alone: bool,
     counted: &mut i64,
     found: &std::sync::OnceLock<(Arc<Plan>, Arc<[Gather]>)>,
-    explained: &std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>)>,
+    explained: &std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>, crate::sql::explain::KeptSlot)>,
 ) -> Option<Launched<'a>> {
     // (Found once per plan: `BoundQuery::gathers`; from the EXPLAIN tree built as the plan was
     // bound, where one was, `BoundQuery::found`: none for a plan no Gather can be part of,
     // as `gathers` has it.)
     let first = || match explained.get() {
-        Some((p, at)) if Arc::ptr_eq(p, plan) => match crate::sql::paths::parallel::may_gather(plan, rels, ctx) {
-            true => of_explain(plan, at.to_vec(), ctx),
-            false => Vec::new(),
-        },
+        Some((p, at, kept)) if Arc::ptr_eq(p, plan) => {
+            kept.hand_over(ctx);
+            match crate::sql::paths::parallel::may_gather(plan, rels, ctx) {
+                true => of_explain(plan, at.to_vec(), ctx),
+                false => Vec::new(),
+            }
+        }
         _ => gathers(plan, rels, ctx),
     };
     let own;

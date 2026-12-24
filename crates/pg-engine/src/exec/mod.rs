@@ -676,6 +676,9 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// The tree made for the plan this statement runs, for what its nodes ask of it
+    /// (`explain::KeptLevel`).
+    pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
     /// Sub-selects' plans estimated so far (`explain::estimate_subquery`): the planner costs
     /// the filter they are in once per path of its relation. By address: a plan changed in
     /// place moves (`Arc::make_mut` under a `Weak`), and one's address isn't used again
@@ -1315,6 +1318,7 @@ impl<'a> ExecCtx<'a> {
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             subquery_estimates: Default::default(),
+            kept_level: Default::default(),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
@@ -1455,6 +1459,7 @@ impl<'a> ExecCtx<'a> {
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             subquery_estimates: Default::default(),
+            kept_level: Default::default(),
             est_defer: std::cell::Cell::new((false, false)),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),

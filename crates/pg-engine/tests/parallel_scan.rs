@@ -2776,6 +2776,49 @@ fn modelled_inner_bitmap_looked_up() {
     });
 }
 
+/// The tree a plan's Gathers are read off as it is planned answers what its nodes ask as they
+/// open (`explain::KeptLevel`): for the run it was made for, not a prepared plan's later runs,
+/// nor under other settings. The rows are the same either way.
+#[test]
+fn planned_tree_answers_its_run() {
+    on_session_thread(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let kept = || pg_engine::sql::explain::LEVELS_KEPT.load(Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE a (k int PRIMARY KEY, g int); INSERT INTO a SELECT i, i % 50 FROM generate_series(1, 5000) i; \
+             CREATE TABLE b (k int, v numeric(10,2)); INSERT INTO b SELECT i % 5000 + 1, i FROM generate_series(1, 20000) i; ANALYZE; SET min_parallel_table_scan_size = 0",
+        ).unwrap();
+        // (The second's join is kept with its sorted tree beside it: its tree is made as it is
+        // bound, and its answers go to the run with the plan.)
+        for (q, groups) in [("SELECT g, sum(v) FROM a JOIN b USING (k) GROUP BY g ORDER BY g", 50), ("SELECT k, sum(v) FROM a JOIN b USING (k) GROUP BY k ORDER BY k", 5000)] {
+            let n = kept();
+            let rows = out(&mut s, q);
+            assert_eq!(rows.len(), groups);
+            assert!(kept() > n, "{q}: the run asked for no estimate of the planned tree");
+            s.query(&format!("SET plan_cache_mode = force_generic_plan; PREPARE p AS {q}")).unwrap();
+            assert_eq!(out(&mut s, "EXECUTE p"), rows);
+            let n = kept();
+            assert_eq!(out(&mut s, "EXECUTE p"), rows);
+            assert_eq!(kept(), n, "{q}: a later run took the first one's estimates");
+            s.query(&format!("DEALLOCATE p; PREPARE p AS {q}; SET enable_hashagg = off")).unwrap();
+            assert_eq!(out(&mut s, "EXECUTE p"), rows);
+            assert_eq!(out(&mut s, q), rows);
+            s.query("DEALLOCATE p; RESET enable_hashagg; RESET plan_cache_mode").unwrap();
+        }
+        // Another node's question isn't the plan's: the Sort in the sub-select is one of its own.
+        let top = "SELECT g, sum(v) s FROM a JOIN b USING (k) GROUP BY g ORDER BY s DESC LIMIT 3";
+        let three = out(&mut s, &format!("SELECT s FROM ({top}) x"));
+        let n = kept();
+        let sum = out(&mut s, &format!("SELECT sum(s), count(*), min(s) FROM ({top}) x"));
+        assert_eq!(kept(), n, "a node of the sub-select took the whole plan's estimate");
+        assert_eq!(three.len(), 3);
+        assert_eq!(sum, out(&mut s, &format!("WITH y AS MATERIALIZED (SELECT g, sum(v) s FROM a JOIN b USING (k) GROUP BY g), z AS MATERIALIZED (SELECT s, rank() OVER (ORDER BY s DESC) r FROM y) SELECT sum(s), count(*), min(s) FROM z WHERE r <= 3")));
+    });
+}
+
 /// The planner estimates a sub-select's plan once a statement (`explain::estimate_subquery`):
 /// each of a statement's sub-selects its own, whichever is met first.
 #[test]

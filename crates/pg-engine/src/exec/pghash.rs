@@ -762,7 +762,7 @@ pub fn agg_estimate(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::
     if let Some(e) = estimate_above(plan, false, ctx) {
         return e;
     }
-    let e = crate::sql::explain::estimate(plan, ctx);
+    let e = crate::sql::explain::run_estimate(plan, ctx);
     let made = std::rc::Rc::new(agg_estimate_of(e, plan, ctx));
     ctx.agg_estimates.borrow_mut().insert(key, made.clone());
     made
@@ -1105,7 +1105,7 @@ pub fn presorted_keys(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super
     if let Some(r) = PRESORTED.with_borrow(|m| m.get(&key).map(|e| e.1)) {
         return r;
     }
-    let r = crate::sql::explain::estimate(plan, ctx).presorted;
+    let r = crate::sql::explain::run_estimate(plan, ctx).presorted;
     PRESORTED.with_borrow_mut(|m| {
         if m.len() >= PRESORTED_MAX {
             m.retain(|_, (w, _)| w.strong_count() > 0);
@@ -1142,7 +1142,7 @@ pub fn sort_elided(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::E
     if let Some(r) = ELIDED.with_borrow(|m| m.get(&key).map(|e| e.1)) {
         return r;
     }
-    let r = !matches!(crate::sql::explain::estimate(plan, ctx).node_type, "Sort" | "Incremental Sort");
+    let r = !matches!(crate::sql::explain::run_estimate(plan, ctx).node_type, "Sort" | "Incremental Sort");
     ELIDED.with_borrow_mut(|m| {
         if m.len() >= PRESORTED_MAX {
             m.retain(|_, (w, _)| w.strong_count() > 0);
