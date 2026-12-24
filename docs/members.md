@@ -291,8 +291,10 @@ On a request with a non-admin person's full session, on a member product's route
 4. Routes of products that aren't member products yet answer 403 `operator_only`, as now.
 
 A person's own token (`rlt_`, `rlo_`) is evaluated as now, and then also against the session grant
-built at that moment. So it reaches what both allow (`Within`, generalised). Remove someone, and
-every token of theirs stops reaching the project on its next request, without a revocation.
+built at that moment. So it reaches what both allow (`Within`, generalised), in what it's answered
+too: a list holds the items both reach, and a credential shows only where both `reveal` it. Remove
+someone, and every token of theirs stops reaching the project on its next request, without a
+revocation.
 
 **A canvas proves nothing here either.** For a person's grant (session or token), a `{project: P}`
 selector matches a resource only when the resource is on P's canvas **and**

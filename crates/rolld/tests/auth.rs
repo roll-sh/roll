@@ -1868,12 +1868,42 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
     let (s, listed) = does(dee, M::GET, "/v1/redis/databases".into(), None, None).await;
     assert!(s == 200 && !listed.to_string().contains(&id), "{listed}");
     assert_eq!(does(bob, M::POST, "/v1/redis/databases".into(), Some(serde_json::json!({ "name": "mine" })), None).await.0, 403);
+    // Nor with a token of their own whose rules say everything: a list holds what its person
+    // reaches, and a credential shows only where their role shows it, in the list and on its own.
+    let secret = db["redis_url"].as_str().and_then(|u| u.split_once("://")?.1.split_once('@')).and_then(|(login, _)| login.split_once(':')).map(|(_, p)| p.to_string()).expect("a password in the url");
+    let everything = serde_json::json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow", "deploy": "allow", "delete": "allow", "reveal": "allow" } }]);
+    let mut tokens = Vec::new();
+    for who in [ada, bob, cy, dee] {
+        let (s, t) = does(who, M::POST, "/v1/access/tokens".into(), Some(serde_json::json!({ "name": "everything", "rules": everything })), None).await;
+        assert_eq!(s, 201, "{t}");
+        tokens.push(t["token"].as_str().unwrap().to_string());
+    }
+    let by_token = |who: usize, path: String| {
+        let req = http.get(format!("{api}{path}")).bearer_auth(&tokens[who]);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.headers().contains_key("x-roll-next-after"), r.text().await.unwrap())
+        }
+    };
+    for (who, sees, reveals) in [(ada, true, true), (bob, true, false), (cy, true, false), (dee, false, false)] {
+        let (s, _, list) = by_token(who, "/v1/redis/databases".into()).await;
+        assert_eq!((s, list.contains(&id), list.contains(&secret)), (200, sees, reveals), "person {who}'s list: {list}");
+        let (s, _, one) = by_token(who, path.clone()).await;
+        assert_eq!((s, one.contains(&secret)), (if sees { 200 } else { 404 }, reveals), "person {who}: {one}");
+    }
     // A service: a developer adds an environment, not production; a viewer neither; a stranger
     // doesn't see it; only an admin deletes.
     let (s, svc) = does(ada, M::POST, format!("/v1/apps/projects/{project}/services"), Some(serde_json::json!({ "name": "web", "source": { "kind": "upload" } })), None).await;
     assert_eq!(s, 201, "{svc}");
     let svc = format!("/v1/apps/services/{}", svc["id"].as_str().unwrap());
     assert_eq!(does(bob, M::GET, svc.clone(), None, None).await.0, 200);
+    // Every other list a person's token may read: the stranger's holds nothing of the project's,
+    // and a page of it doesn't say there's more.
+    for path in ["/v1/apps/services", "/v1/apps/services?limit=1", "/v1/workspace/projects", "/v1/orgs", "/v1/previews", "/v1/previews/events", "/v1/mcp/upstreams", "/v1/workspace/feed"] {
+        let (s, more, list) = by_token(dee, path.into()).await;
+        assert!(s == 200 && !more && !list.contains(&project) && !list.contains("svc_"), "{path}: {s} {list}");
+    }
+    assert!(by_token(ada, "/v1/apps/services?limit=1".into()).await.2.contains("svc_"), "its owner's token still lists it");
     let (s, v) = does(bob, M::PUT, format!("{svc}/environments/staging"), Some(serde_json::json!({})), None).await;
     assert!(s < 300, "a developer adds staging: {s} {v}");
     assert_eq!(does(bob, M::PUT, format!("{svc}/environments/production"), Some(serde_json::json!({})), None).await.0, 403);
@@ -2107,6 +2137,21 @@ async fn a_member_reaches_the_projects_postgres_as_their_role_allows() {
     let (s, b) = does(ada, M::POST, format!("/v1/projects/{id}/branches"), Some(serde_json::json!({ "name": "dev" })), None).await;
     assert_eq!(s, 201, "{b}");
     assert!(!b.to_string().contains("://roll:"), "{b}");
+    // A viewer's own token whose rules say everything lists the database without its logins, and
+    // once they're out of the project it isn't there.
+    let rules = serde_json::json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]);
+    let (s, t) = does(cy, M::POST, "/v1/access/tokens".into(), Some(serde_json::json!({ "name": "everything", "rules": rules })), None).await;
+    assert_eq!(s, 201, "{t}");
+    let list = || async { http.get(format!("{api}/v1/projects")).bearer_auth(t["token"].as_str().unwrap()).send().await.unwrap().text().await.unwrap() };
+    let (s, owned) = does(ada, M::GET, "/v1/projects".into(), None, None).await;
+    assert_eq!(s, 200, "{owned}");
+    let secret = owned[0]["branches"][0]["app_connection_uri"].as_str().and_then(|u| u.split_once("://")?.1.split_once('@')).and_then(|(login, _)| login.split_once(':')).map(|(_, p)| p.to_string()).unwrap_or_else(|| panic!("its owner sees the login: {owned}"));
+    let l = list().await;
+    assert!(secret != "redacted" && l.contains(&id) && l.contains(":redacted@") && !l.contains(&secret), "{l}");
+    let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &people[cy].0).send().await.unwrap().json().await.unwrap();
+    let left = does(ada, M::DELETE, format!("/v1/workspace/projects/{project}/members/{}", session["user"]["id"].as_str().unwrap()), None, None).await;
+    assert!(left.0 < 300, "{left:?}");
+    assert_eq!(list().await, "[]");
     assert_eq!(does(ada, M::DELETE, format!("/v1/projects/{id}"), None, None).await.0, 204);
 }
 

@@ -1014,7 +1014,9 @@ Routes that aren't about one resource:
 - **Lists** (`GET /v1/projects`) need the action on the product. Unless a rule allows the action
   outright on every resource, the answer is filtered to the items allowed outright: a token for
   one project sees only that project's databases, and items that would only `ask` are left out
-  (a list is never held for a person).
+  (a list is never held for a person). A person's token on a member product (docs/members.md)
+  always has its lists filtered, whatever its rules say: an item stays when its rules and its
+  person's session both allow it.
 - **Creates** (`POST /v1/projects`) need the action on the product with `"*"` or a `{project}`
   selector. With a `{project}` selector the request must name the project (`X-Roll-Project:
   prj_…`); the new resource is put in it, in the same request, before the answer returns. A token
@@ -1048,6 +1050,10 @@ joins only the invited person signed in, a value request's token only puts a val
 line under `docs/` that names an `rl?_…` credential for a `/v1/` route fails the test until the
 route is listed. A person's own session isn't redacted here (code, agents and apps aren't member
 products), so the dashboard still shows each once.
+
+A person's token on a member product shows a credential only where its rules and its person's
+session both `reveal` it: a viewer's own token never shows what their role doesn't, in a list or on
+its own.
 
 A list is judged item by item: a token with `reveal` on one database and `read` on every one lists
 them all, and sees only that one's credentials (the others' are replaced). A preview's links

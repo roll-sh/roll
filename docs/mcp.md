@@ -196,8 +196,9 @@ would ask. GitHub's toolsets keep real tool names for the same reason. Which run
 is decided from its annotations and its catalogue actions (`_meta["roll/actions"]`; an
 upstream's tools carry hints only). roll code's tools, which rolld fronts, carry the actions of
 every route they call (`code_control::mcp::ROUTES`, each route's catalogue row; a route whose body
-decides its action, an agent command or a land, counts as any action, since the call's body isn't
-known until it's made), and `destructiveHint` when one of those is `delete` or `deploy`. Decided
+decides its action, a land, counts as any action, since the call's body isn't known until it's
+made), and `destructiveHint` when one of those is `delete` or `deploy`, or `admin` on agents (a
+command for a machine needs `admin`). Decided
 2026-12-12: with hints only, roll code's admin tools (`code_set_bot_access`, `code_make_bot`…) and
 `code_enqueue_change` (a `deploy`) ran with `roll_run`, which a person may have set to always
 allow. rolld's `fronted_code_tools_carry_their_routes_actions` holds every fronted tool to its

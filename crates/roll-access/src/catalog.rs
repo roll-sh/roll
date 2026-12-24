@@ -1370,11 +1370,6 @@ fn cql_action(b: &Value) -> Action {
     if any { out } else { Action::Write }
 }
 
-/// Agents' machine commands, by what they can do on the machine (`policy::agent_may`'s tiers):
-/// reading a thread's diff or files is `read`; working threads is `write`; publishing with `land`
-/// ships (`deploy`); deleting a thread `delete`; and a shell, writing files, rolling back, raising a
-/// thread's runtime or interaction mode, answering an agent's approval (it would approve itself),
-/// endpoints, the gateway, projects and the machine's settings are `admin`. Unknown types too.
 /// An Elasticsearch bulk (NDJSON): `delete` when an action line deletes or an update runs a script
 /// (`ctx.op = 'delete'` deletes), or when a line isn't JSON (it fails closed); else `write`.
 fn bulk_action(b: &[u8]) -> Action {
@@ -1740,23 +1735,6 @@ fn stream_settings_action(b: &Value) -> Action {
 fn topic_change_action(b: &Value) -> Action {
     let drops = b["configs"].as_object().is_some_and(|c| c.keys().any(|k| k.starts_with("retention.") || k == "cleanup.policy" || k == "delete.retention.ms"));
     if drops { Action::Delete } else { Action::Write }
-}
-
-fn agent_command_action(b: &Value) -> Action {
-    let kind = b.get("type").and_then(Value::as_str).unwrap_or("");
-    let raises = b.get("runtime_mode").is_some_and(|m| !m.is_null()) || b.get("interaction_mode").is_some_and(|m| !m.is_null());
-    match kind {
-        "diff.get" | "git.status" | "fs.read" | "terminal.scrollback" => Action::Read,
-        "fs.list" if b.get("project").is_some_and(|p| !p.is_null()) => Action::Read,
-        "thread.publish" if b.get("land").and_then(Value::as_bool) == Some(true) => Action::Deploy,
-        "thread.delete" => Action::Delete,
-        "thread.create" if b.get("runtime_mode").and_then(Value::as_str) == Some("full_access") => Action::Admin,
-        "thread.configure" if raises => Action::Admin,
-        "thread.create" | "thread.configure" | "thread.fork" | "thread.archive" | "thread.unarchive" | "thread.settle" | "thread.unsettle" | "thread.snooze"
-        | "thread.unsnooze" | "thread.visit" | "thread.auto_settle" | "thread.publish" | "message.send" | "message.unqueue" | "message.edit" | "message.reorder"
-        | "message.promote" | "run.interrupt" => Action::Write,
-        _ => Action::Admin,
-    }
 }
 
 /// Storage's IAM JSON API: reads and simulations are `read`, everything else `admin`.
@@ -3451,7 +3429,7 @@ static ROWS: &[Row] = &[
     row("POST", "/git/{owner}/{repo}/git-receive-pack", "code", Act::GitPush, one(REPO, "git-repo")),
     // ── agents (roll code agents, under /v1/code/agents/{owner}) ──
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", ADMIN, one(&["owner"], "owner")),
     // A new roll code repo cloned onto the machine as a project: the prefix's write, and the flow
     // guard's when the repo is public.
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
@@ -3918,10 +3896,6 @@ mod tests {
         assert_eq!(redis_action(&serde_json::json!({ "command": ["EVAL", "return redis.call('FLUSHALL')", "0"] })), Action::Delete);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "CREATE ROLE x LOGIN SUPERUSER PASSWORD 'p'" })), Action::Admin);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "insert into grants_log values (1)" })), Action::Write);
-        assert_eq!(agent_command_action(&serde_json::json!({ "type": "terminal.open" })), Action::Admin);
-        assert_eq!(agent_command_action(&serde_json::json!({ "type": "thread.configure", "runtime_mode": "full_access" })), Action::Admin);
-        assert_eq!(agent_command_action(&serde_json::json!({ "type": "message.send" })), Action::Write);
-        assert_eq!(agent_command_action(&serde_json::json!({ "type": "something.new" })), Action::Admin);
         // A push is read from its commands: the default branch ships, a deleted ref deletes.
         let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
         let (z, a) = ("0".repeat(40), "a".repeat(40));
