@@ -42102,6 +42102,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## A run reads its planned tree (agent 365, cand/a365-23, 2026-12-24)
+
+15 of the 22 TPC-H queries made EXPLAIN's tree at planning (`tree_total_gathers`) and the same tree again
+as the run opened its nodes, six of them twice: `sort_elided` / `presorted_keys` ask the plan's estimate,
+`agg_estimate` that of its topmost grouping (`grouping_below`). Both are kept with the tree (`KeptLevel`)
+and read by the run it was made for: in its context, or with the bound plan (`BoundQuery::found`, taken by
+the first run; a later run estimates as before). By plan address and settings generation. The planner's
+own `estimate` never reads it. Checked builds make the tree again at each use and compare every field but
+`has_alt` of a serial tree, which has no partial paths (`run_estimate` callers don't read it).
+The 22 -3.18%, q05 -12.5%, q07 -8.3%, q08 -7.8%, q11 -7.6%. EXPLAIN (VERBOSE, costs, ANALYZE) and rows of the
+22 at 0 and 2 workers byte-identical. Planning is 2.3 to 3.0 times 18.6's (BENCH), not the 5 to 14 the -22
+section gives. Next: the path search, 1.7-2.1 M cycles (18.6 0.3-0.6 M); trees made for other nodes of a run
+(`explain::estimate_serial`, a grouping under a sub-select's Sort), about half of what this removed.
+Comparing scripts over minutes: turn autovacuum off on both sides, a vacuum halfway changes costs.
+
 ## Inner bitmap scans looked up (agent 365, cand/a365-22, 2026-12-24)
 
 TPC-H q19 rescans a bitmap over lineitem for each of 26 parts, 42% of its cycles. The recheck was only
