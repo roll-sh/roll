@@ -441,6 +441,10 @@ impl Host {
                 key_ref: None,
                 disabled: false,
                 provider: Some(p),
+                cloak: None,
+                priority: None,
+                weight: None,
+                disable_cooling: None,
             });
             added.push(p);
         }

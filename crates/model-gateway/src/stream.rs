@@ -15,6 +15,7 @@ use crate::wire::sse::Event;
 use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use serde_json::Value;
+use std::time::Duration;
 
 /// The largest SSE event (or Bedrock chunk) read from an upstream.
 pub const MAX_EVENT: usize = 8 << 20;
@@ -187,8 +188,15 @@ pub enum Early {
     Fine,
     /// The provider says it's overloaded or failed: another upstream may take over.
     Failed(String),
-    /// The provider says to slow down: cool it down.
-    RateLimited(String),
+    /// The provider says to slow down: cool it down, for as long as it says (if it does).
+    RateLimited(String, Option<Duration>),
+}
+
+/// When a spent plan's limit resets, as Codex says it in the error itself: `resets_at` (unix
+/// seconds), else `resets_in_seconds`.
+pub fn resets_in(error: &Value) -> Option<Duration> {
+    let at = error.get("resets_at").and_then(Value::as_u64).and_then(|t| t.checked_sub(crate::now_ms() / 1000)).filter(|s| *s > 0);
+    at.or_else(|| error.get("resets_in_seconds").and_then(Value::as_u64).filter(|s| *s > 0)).map(Duration::from_secs)
 }
 
 /// Reads an event for [`Early`]: Messages' `error` event, Chat's `{"error":…}` chunk,
@@ -205,7 +213,7 @@ pub fn early(event: &Event) -> Early {
     let kind = err.get("type").or(err.get("code")).and_then(Value::as_str).unwrap_or_default();
     let message = err.get("message").and_then(Value::as_str).unwrap_or(kind).chars().take(300).collect::<String>();
     match kind {
-        "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "too_many_requests" => Early::RateLimited(message),
+        "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "too_many_requests" | "usage_limit_reached" => Early::RateLimited(message, resets_in(err)),
         "overloaded_error" | "api_error" | "server_error" | "internal_error" | "service_unavailable" => Early::Failed(message),
         // Something about the request itself: the client hears it.
         _ => Early::Fine,
@@ -245,7 +253,9 @@ mod tests {
     fn early_errors() {
         assert_eq!(early(&Event::named("message_start", r#"{"type":"message_start"}"#)), Early::Fine);
         assert!(matches!(early(&Event::named("error", r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#)), Early::Failed(m) if m == "busy"));
-        assert!(matches!(early(&Event::data(r#"{"error":{"type":"rate_limit_exceeded","message":"slow"}}"#)), Early::RateLimited(_)));
+        assert!(matches!(early(&Event::data(r#"{"error":{"type":"rate_limit_exceeded","message":"slow"}}"#)), Early::RateLimited(_, None)));
+        let spent = r#"{"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"spent","resets_in_seconds":7200}}}"#;
+        assert_eq!(early(&Event::data(spent)), Early::RateLimited("spent".into(), Some(Duration::from_secs(7200))));
         assert_eq!(early(&Event::named("error", r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#)), Early::Fine);
     }
 }

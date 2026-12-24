@@ -13,10 +13,13 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 # Vertex AI: a service account's JWT (RS256) for its access token.
 rand.workspace = true
+regex.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream", "json"] }
 rusqlite.workspace = true
 serde.workspace = true
@@ -26,6 +29,7 @@ tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 roll-net.workspace = true
 roll-auth.workspace = true
 zeroize = { workspace = true, features = ["serde"] }

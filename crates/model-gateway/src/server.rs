@@ -44,6 +44,10 @@
 //! upstream as for a key. Only when every account is cooling does the upstream itself cool down.
 //! Codex's backend only streams: a client that didn't ask for a stream gets its last response.
 //!
+//! **Cloaking.** Non-native clients on a subscription are presented as the provider's own client
+//! by default (Claude Code for Claude, Codex for Codex; [`crate::cloak`]), configured per upstream
+//! by `UpstreamSpec::cloak`. A request's client identity is read from its own headers only.
+//!
 //! **Pass-through.** When the upstream speaks the client's API the body goes up with only
 //! `model` changed (and reasoning another provider signed dropped: `drop_foreign_reasoning`),
 //! and the answer comes back byte for byte (a stream event by event, as the upstream framed
@@ -60,7 +64,7 @@
 use crate::route::{self, Target, Unavailable};
 use crate::store::{BODY_CAP, keep_body};
 use crate::stream::{self, BedrockFrames, Early, RawEvent, SseFrames};
-use crate::subscription::{Account, REFRESH_LEAD, providers};
+use crate::subscription::{Account, Limit, REFRESH_LEAD, providers};
 use crate::upstream::{Ctx, FORWARDED, Forward, Framing, Upstream};
 use crate::wire::{self, StreamTranslator, UsageTap};
 use crate::budget::{self, Reserved};
@@ -253,15 +257,22 @@ impl Gateway {
         stop
     }
 
-    /// Asks upstreams for their model lists when they're stale: those without model patterns
-    /// (routing needs them), or every enabled one (`all`, for `GET /v1/models`).
-    pub(crate) async fn ensure_lists(&self, live: &Live, all: bool) {
+    /// Asks upstreams for their model lists when they're stale.
+    pub(crate) async fn ensure_lists(&self, live: &Live, which: Lists) {
         let stale = |now: u64| -> Vec<Arc<Upstream>> {
             let models = self.inner.models.lock().unwrap();
             live.settings
                 .upstreams
                 .iter()
-                .filter(|u| !u.disabled && (all || u.models.is_empty()))
+                .filter(|u| {
+                    let subscription = u.kind == UpstreamKind::Subscription;
+                    !u.disabled
+                        && match which {
+                            Lists::Routing => u.models.is_empty() && !subscription,
+                            Lists::Subscriptions => subscription,
+                            Lists::All => true,
+                        }
+                })
                 .filter(|u| models.get(&u.id).is_none_or(|l| now.saturating_sub(l.at) > if l.models.is_some() { LIST_TTL } else { LIST_RETRY }))
                 .filter_map(|u| live.upstreams.get(&u.id).cloned())
                 .collect()
@@ -276,6 +287,10 @@ impl Gateway {
             let net = &self.inner.net;
             let token_uri = token_uri.as_deref();
             async move {
+                if let Some(p) = up.spec.provider.filter(|_| up.spec.kind == UpstreamKind::Subscription) {
+                    let models = self.inner.accounts.list_models(p, net, &self.hosts()).await;
+                    return (up.spec.id.clone(), models);
+                }
                 let ctx = Ctx { net, now_ms: now_ms(), vertex_token_uri: token_uri };
                 let listed = tokio::time::timeout(LIST_TIMEOUT, up.list(&ctx)).await;
                 let models = match listed {
@@ -294,8 +309,19 @@ impl Gateway {
         let now = now_ms();
         let mut models = self.inner.models.lock().unwrap();
         for (id, listed) in done {
-            models.insert(id, Listing { at: now, models: listed });
+            // Nobody signed in yet: asked again as soon as someone is.
+            let waiting = listed.is_none() && live.upstreams.get(&id).and_then(|u| u.spec.provider).is_some_and(|p| !self.signed_in(p));
+            if !waiting {
+                models.insert(id, Listing { at: now, models: listed });
+            }
         }
+    }
+
+    /// The targets for `model` by the settings and the model lists routing needs.
+    async fn targets(&self, live: &Live, model: &str) -> Vec<Target> {
+        self.ensure_lists(live, Lists::Routing).await;
+        let subscribed = |u: &str| live.settings.upstream(u).is_some_and(|u| u.kind == UpstreamKind::Subscription);
+        route::targets(&live.settings, model, |u, m| if subscribed(u) { None } else { self.lists(u, m) })
     }
 
     /// Whether `upstream` lists `model` (`None`: not known).
@@ -323,14 +349,32 @@ impl Gateway {
             for m in u.models.iter().filter(|m| !m.ends_with('*')) {
                 push(m);
             }
-            if let Some(listed) = models.get(&u.id).and_then(|l| l.models.as_ref()) {
-                for m in listed.iter().filter(|m| u.models.is_empty() || u.serves(m)) {
-                    push(m);
-                }
+            let serves = |m: &str| u.models.is_empty() || u.serves(m);
+            // A subscription nobody is signed into serves nothing.
+            let subscription = u.provider.filter(|_| u.kind == UpstreamKind::Subscription);
+            if subscription.is_some_and(|p| !self.signed_in(p)) {
+                continue;
+            }
+            match (models.get(&u.id).and_then(|l| l.models.as_ref()), subscription) {
+                (Some(listed), _) => listed.iter().filter(|m| serves(m)).for_each(|m| push(m)),
+                (None, Some(p)) => providers::known_models(p).iter().filter(|m| serves(m)).for_each(|m| push(m)),
+                (None, None) => {}
             }
         }
         out
     }
+}
+
+/// Which upstreams' model lists to have ([`Gateway::ensure_lists`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lists {
+    /// Those routing needs: no model patterns. Never a subscription's, which is asked for
+    /// whatever its patterns take: a provider serves names it doesn't list (aliases, a model out
+    /// today).
+    Routing,
+    Subscriptions,
+    /// Every enabled one (`GET /v1/models`).
+    All,
 }
 
 fn router(gw: Gateway) -> Router {
@@ -505,6 +549,10 @@ fn forward(headers: &HeaderMap) -> Forward {
         anthropic_version: clean("anthropic-version", 64),
         anthropic_beta: clean("anthropic-beta", 2048),
         client: FORWARDED.iter().filter_map(|n| clean(n, 256).map(|v| (n.to_string(), v))).collect(),
+        client_user_agent: clean("user-agent", 200),
+        claude_code: crate::cloak::is_claude_code(headers),
+        codex_client: crate::cloak::is_codex_client(headers),
+        claude_session_id: clean("x-claude-code-session-id", 256),
     }
 }
 
@@ -648,8 +696,7 @@ async fn generate(gw: Gateway, format: WireFormat, headers: HeaderMap, body: Bod
 async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     let gw = req.gw.clone();
     let live = req.live.clone();
-    gw.ensure_lists(&live, false).await;
-    let targets = route::targets(&live.settings, &req.model, |u, m| gw.lists(u, m));
+    let targets = gw.targets(&live, &req.model).await;
     if targets.is_empty() {
         return req.fail(404, &format!("no upstream of this gateway serves {}", req.model));
     }
@@ -659,22 +706,25 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     if targets.is_empty() {
         return not_allowed(req.format, &req.model);
     }
-    let order = match gw.inner.health.order(targets, req.session.as_deref(), now_ms()) {
+    let strategy = live.settings.routing_strategy.unwrap_or_default();
+    let weight = |id: &str| live.settings.upstream(id).and_then(|u| u.weight).unwrap_or(1);
+    let order = match gw.inner.health.order_with(targets, req.session.as_deref(), now_ms(), strategy, weight) {
         Ok(o) => o,
         Err(Unavailable::Cooling { until }) => {
             let secs = until.saturating_sub(now_ms()).div_ceil(1000).max(1);
-            let mut r = req.fail(429, &format!("every upstream for {} asked to wait (rate limited); try again in {secs} s", req.model));
+            let mut r = req.fail(429, &format!("every upstream for {} asked to wait (rate limited); try again in {}", req.model, wait_words(secs)));
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
             return r;
         }
         Err(Unavailable::Open) => return req.fail(503, &format!("every upstream for {} is failing; the gateway tries them again shortly", req.model)),
     };
     let mut permit = Some(permit);
-    // A provider that answered 429 (now, or still cooling from before) is barred whole: never
-    // another key of it while it asks to wait.
+    // An upstream that answered 429 (now, or still cooling from before) is skipped until it's
+    // free; another credential of the same provider (an API key or another account) may serve,
+    // as CLIProxyAPI pools them.
     let now = now_ms();
     let mut barred: Vec<(UpstreamSpec, u64)> =
-        live.upstreams.values().filter_map(|u| gw.inner.health.cooling_until(&u.spec.id, now).map(|until| (u.spec.clone(), until))).collect();
+        live.upstreams.values().filter_map(|u| cooling_until(&gw, &u.spec, &req.model, now).map(|until| (u.spec.clone(), until))).collect();
     let mut waited: Option<u64> = None;
     let mut last: Option<Failure> = None;
     // An upstream whose key was refused bars its provider whole: no other key of it instead.
@@ -689,7 +739,7 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
             last = Some(Failure { account: false, status: 0, error, rate_limited: false, retry_after: None, body: None });
             continue;
         }
-        if let Some(until) = barred.iter().filter(|(b, _)| route::same_provider(b, &up.spec)).map(|(_, u)| *u).min() {
+        if let Some(until) = barred.iter().filter(|(b, _)| b.id == up.spec.id).map(|(_, u)| *u).min() {
             waited = Some(waited.map_or(until, |w| w.min(until)));
             continue;
         }
@@ -701,7 +751,7 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
             Step::Done(r) => return r,
             Step::Next(f) => {
                 if f.rate_limited {
-                    let until = gw.inner.health.cooling_until(&t.upstream, now_ms()).unwrap_or_else(now_ms);
+                    let until = cooling_until(&gw, &up.spec, &t.model, now_ms()).unwrap_or_else(now_ms);
                     barred.push((up.spec.clone(), until));
                 }
                 last = Some(f);
@@ -711,7 +761,7 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     let Some(f) = last else {
         if let Some(until) = waited {
             let secs = until.saturating_sub(now_ms()).div_ceil(1000).max(1);
-            let mut r = req.fail(429, &format!("the provider for {} asked to wait (rate limited); try again in {secs} s", req.model));
+            let mut r = req.fail(429, &format!("the provider for {} asked to wait (rate limited); try again in {}", req.model, wait_words(secs)));
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
             return r;
         }
@@ -739,6 +789,30 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     r
 }
 
+/// Whether a 429 cools a credential down at all.
+fn cooling_disabled(settings: &GatewaySettings, spec: &UpstreamSpec) -> bool {
+    spec.disable_cooling.unwrap_or(settings.disable_cooling)
+}
+
+/// Until when `spec` takes nothing for `model` after a 429: its own cool-down, or (a
+/// subscription) until the first of its accounts is free.
+fn cooling_until(gw: &Gateway, spec: &UpstreamSpec, model: &str, now: u64) -> Option<u64> {
+    match spec.provider.filter(|_| spec.kind == UpstreamKind::Subscription) {
+        Some(p) => gw.inner.accounts.cooling(p, Some(model), now),
+        None => gw.inner.health.cooling_until(&spec.id, now),
+    }
+}
+
+/// A wait for a person: `50 s`, `12 min`, `3 h`, `2 days`.
+fn wait_words(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs} s"),
+        120..7200 => format!("{} min", secs.div_ceil(60)),
+        7200..172_800 => format!("{} h", secs.div_ceil(3600)),
+        _ => format!("{} days", secs.div_ceil(86_400)),
+    }
+}
+
 /// The targets whose model the key may use.
 fn allowed_targets(client: &ClientRef, targets: Vec<Target>) -> Vec<Target> {
     targets.into_iter().filter(|t| client.limits.allows(&t.model)).collect()
@@ -758,6 +832,30 @@ fn retry_delay(body: &[u8]) -> Option<Duration> {
     let delay = details.iter().find_map(|d| d.get("retryDelay").and_then(Value::as_str))?;
     let secs: f64 = delay.trim().strip_suffix('s')?.parse().ok()?;
     (secs.is_finite() && secs >= 0.0).then(|| Duration::from_millis((secs * 1000.0) as u64))
+}
+
+/// A subscription's 429: how long to wait, when the provider says, and whose limit it is.
+fn limit_of(p: Option<agent_proto::SubscriptionProvider>, headers: &reqwest::header::HeaderMap, body: &[u8]) -> (Option<Duration>, Limit) {
+    let error = serde_json::from_slice::<Value>(body).ok().and_then(|v| v.get("error").cloned()).unwrap_or(Value::Null);
+    let wait = retry_after(headers).or_else(|| retry_delay(body)).or_else(|| stream::resets_in(&error));
+    if p != Some(agent_proto::SubscriptionProvider::Claude) {
+        return (wait, Limit::Account);
+    }
+    // A plan's limits come with Anthropic's `unified` headers: the 5-hour or weekly window
+    // rejected is the account's; anything else they reject is that model's (its own weekly
+    // allowance). A 429 that names neither a window nor a wait isn't a spent plan.
+    let get = |n: &str| headers.get(format!("anthropic-ratelimit-unified-{n}")).and_then(|v| v.to_str().ok()).map(str::trim);
+    let wait = wait.or_else(|| get("reset")?.parse::<u64>().ok()?.checked_sub(now_ms() / 1000).filter(|s| *s > 0).map(Duration::from_secs));
+    let limit = if get("5h-status") == Some("rejected") || get("7d-status") == Some("rejected") {
+        Limit::Account
+    } else if get("status") == Some("rejected") {
+        Limit::Model
+    } else if wait.is_some() {
+        Limit::Account
+    } else {
+        Limit::Request
+    };
+    (wait, limit)
 }
 
 /// The message of an error body in any of the three shapes.
@@ -803,7 +901,7 @@ async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mu
         return Step::Next(Failure { account: false, status: 0, error: format!("{}: no provider is set", up.spec.name), rate_limited: false, retry_after: None, body: None });
     };
     let accounts = gw.inner.accounts.clone();
-    let picked = accounts.pick(p, req.session.as_deref(), now_ms());
+    let picked = accounts.pick(p, &t.model, req.session.as_deref(), now_ms());
     let mut last: Option<Failure> = None;
     for a in &picked {
         match attempt(req, up, t, permit, Some(a)).await {
@@ -819,10 +917,10 @@ async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mu
         }
     }
     let now = now_ms();
-    if let Some(until) = accounts.soonest(p, now).filter(|_| !accounts.any_available(p, now)) {
-        // Every account is cooling: so is the upstream, and (as for a key) its provider.
+    if let Some(until) = accounts.cooling(p, Some(&t.model), now) {
+        // Every account is cooling: so is the upstream, and (as for a key) its provider
+        // ([`cooling_until`], read from the accounts so a new or resumed one serves at once).
         let wait = Duration::from_millis(until.saturating_sub(now).max(1000));
-        gw.inner.health.rate_limited(&t.upstream, Some(wait), now);
         let error = match &last {
             Some(f) => f.error.clone(),
             None => format!("{}: every {} account is resting or rate limited", up.spec.name, p.label()),
@@ -836,35 +934,42 @@ async fn subscription(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mu
     })
 }
 
+/// Why an answer couldn't be had whole.
+enum Unread {
+    Failed(String),
+    /// With the provider's wait, if it named one.
+    RateLimited(String, Option<Duration>),
+}
+
 /// A whole answer from a stream the client didn't ask for (Codex's backend only streams): its
-/// last `response`. Err((rate limited, why)).
-async fn collect_response(resp: reqwest::Response, idle: Duration) -> Result<Vec<u8>, (bool, String)> {
+/// last `response`.
+async fn collect_response(resp: reqwest::Response, idle: Duration) -> Result<Vec<u8>, Unread> {
     let mut reader = Reader::new(resp, Framing::Http, idle, "");
     let mut read = 0usize;
-    while let Some(ev) = reader.next().await.map_err(|e| (false, e))? {
+    while let Some(ev) = reader.next().await.map_err(Unread::Failed)? {
         read += ev.raw.len();
         if read > MAX_RESPONSE {
-            return Err((false, format!("the answer is over {MAX_RESPONSE} bytes")));
+            return Err(Unread::Failed(format!("the answer is over {MAX_RESPONSE} bytes")));
         }
         let Some(e) = &ev.event else { continue };
         match stream::early(e) {
             Early::Fine => {}
-            Early::Failed(m) => return Err((false, m)),
-            Early::RateLimited(m) => return Err((true, m)),
+            Early::Failed(m) => return Err(Unread::Failed(m)),
+            Early::RateLimited(m, wait) => return Err(Unread::RateLimited(m, wait)),
         }
         let Ok(v) = serde_json::from_str::<Value>(&e.data) else { continue };
         match v.get("type").and_then(Value::as_str) {
             Some("response.completed" | "response.incomplete") => {
-                return serde_json::to_vec(&v["response"]).map_err(|e| (false, e.to_string()));
+                return serde_json::to_vec(&v["response"]).map_err(|e| Unread::Failed(e.to_string()));
             }
             Some("response.failed") => {
                 let m = v.pointer("/response/error/message").and_then(Value::as_str).unwrap_or("the response failed");
-                return Err((false, m.chars().take(300).collect()));
+                return Err(Unread::Failed(m.chars().take(300).collect()));
             }
             _ => {}
         }
     }
-    Err((false, "the stream ended before its response".into()))
+    Err(Unread::Failed("the stream ended before its response".into()))
 }
 
 /// One upstream tried (on `account`, for a subscription).
@@ -932,7 +1037,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
                     return Step::Next(Failure { account: true, status: 0, error, rate_limited: false, retry_after: None, body: None });
                 }
             };
-            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
+            providers::request(&hosts, p, &up.spec, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
                 collect = c;
                 let framing = out.framing;
                 crate::upstream::send_on(net, out, hosts.allow_private()).map(|r| (r, framing))
@@ -962,21 +1067,28 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
     let status = resp.status().as_u16();
     let headers_ms = started.elapsed().as_millis() as u32;
     if !resp.status().is_success() {
-        let wait = retry_after(resp.headers());
+        let headers = resp.headers().clone();
         let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
-        let wait = wait.or_else(|| retry_delay(&body));
+        let (wait, limit) = limit_of(up.spec.provider, &headers, &body);
         let why = format!("{}: {status}: {}", up.spec.name, message_of(&body));
         // Gemini's and Devin's errors aren't in the shape of the API their answers are read as.
         let body = (!matches!(framing, Framing::Gemini | Framing::Devin)).then_some((upfmt, body));
         let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body };
         if status == 429 {
+            let cooling = !cooling_disabled(&req.live.settings, &up.spec);
             match account {
                 // The account cools; the next one may serve.
                 Some(a) => {
-                    gw.inner.accounts.rate_limited(a, wait, now_ms());
+                    if cooling {
+                        gw.inner.accounts.rate_limited(a, &t.model, limit, wait, now_ms());
+                    }
                     failure.account = true;
                 }
-                None => gw.inner.health.rate_limited(&t.upstream, wait, now_ms()),
+                None => {
+                    if cooling {
+                        gw.inner.health.rate_limited(&t.upstream, wait, now_ms());
+                    }
+                }
             }
             gw.note_attempt(&t.upstream, at, None);
             tried(req, status, Some(why.clone()));
@@ -1021,16 +1133,16 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         return Step::Done(r);
     }
     if !req.stream {
-        let read = if collect { collect_response(resp, idle).await } else { read_capped_idle(resp, MAX_RESPONSE, idle).await.map_err(|e| (false, e)) };
+        let read = if collect { collect_response(resp, idle).await } else { read_capped_idle(resp, MAX_RESPONSE, idle).await.map_err(Unread::Failed) };
         let body = match read {
             Ok(b) => b,
-            Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
-            Err((false, e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
+            Err(Unread::RateLimited(m, wait)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, wait, format!("{}: {m}", up.spec.name)),
+            Err(Unread::Failed(e)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {e}", up.spec.name)),
         };
         let body = if framing == Framing::Devin {
             match wire::devin_to_messages(&body, &req.model) {
                 Ok(v) => serde_json::to_vec(&v).unwrap_or_default(),
-                Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
+                Err((true, m)) => return rate_limited_early(req, &gw, t, at, &mut tried, account, None, format!("{}: {m}", up.spec.name)),
                 Err((false, m)) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {m}", up.spec.name)),
             }
         } else if framing == Framing::Gemini {
@@ -1078,7 +1190,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             match stream::early(e) {
                 Early::Fine => {}
                 Early::Failed(m) => return failed(req, &gw, t, at, &mut tried, 0, format!("{}: {m}", up.spec.name)),
-                Early::RateLimited(m) => return rate_limited_early(req, &gw, t, at, &mut tried, account, format!("{}: {m}", up.spec.name)),
+                Early::RateLimited(m, wait) => return rate_limited_early(req, &gw, t, at, &mut tried, account, wait, format!("{}: {m}", up.spec.name)),
             }
         }
         match mode.push(&ev) {
@@ -1116,14 +1228,28 @@ fn failed(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnM
 }
 
 /// A rate limit said in a stream's first event (or a collected one's): as a 429.
-fn rate_limited_early(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnMut(&mut Req, u16, Option<String>), account: Option<&Arc<Account>>, error: String) -> Step {
+#[allow(clippy::too_many_arguments)]
+fn rate_limited_early(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnMut(&mut Req, u16, Option<String>), account: Option<&Arc<Account>>, wait: Option<Duration>, error: String) -> Step {
+    let cooling = !req
+        .live
+        .settings
+        .upstream(&t.upstream)
+        .is_some_and(|spec| cooling_disabled(&req.live.settings, spec));
     match account {
-        Some(a) => gw.inner.accounts.rate_limited(a, None, now_ms()),
-        None => gw.inner.health.rate_limited(&t.upstream, None, now_ms()),
+        Some(a) => {
+            if cooling {
+                gw.inner.accounts.rate_limited(a, &t.model, Limit::Account, wait, now_ms());
+            }
+        }
+        None => {
+            if cooling {
+                gw.inner.health.rate_limited(&t.upstream, wait, now_ms());
+            }
+        }
     }
     gw.note_attempt(&t.upstream, at, None);
     tried(req, 429, Some(error.clone()));
-    Step::Next(Failure { account: account.is_some(), status: 429, error, rate_limited: true, retry_after: None, body: None })
+    Step::Next(Failure { account: account.is_some(), status: 429, error, rate_limited: true, retry_after: wait, body: None })
 }
 
 /// A request served: the session goes back to this upstream (and account) next time.
@@ -1401,8 +1527,7 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
         return not_allowed(format, &model);
     }
     let live = gw.live();
-    gw.ensure_lists(&live, false).await;
-    let targets = route::targets(&live.settings, &model, |u, m| gw.lists(u, m));
+    let targets = gw.targets(&live, &model).await;
     let any = !targets.is_empty();
     let targets = allowed_targets(&client, targets);
     if any && targets.is_empty() {
@@ -1410,7 +1535,9 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
     }
     let fwd = forward(&headers);
     let token_uri = gw.inner.vertex_token_uri.lock().unwrap().clone();
-    for t in gw.inner.health.order(targets, None, now_ms()).unwrap_or_default() {
+    let strategy = live.settings.routing_strategy.unwrap_or_default();
+    let weight = |id: &str| live.settings.upstream(id).and_then(|u| u.weight).unwrap_or(1);
+    for t in gw.inner.health.order_with(targets, None, now_ms(), strategy, weight).unwrap_or_default() {
         let Some(up) = live.upstreams.get(&t.upstream).filter(|u| u.counts_tokens()) else { continue };
         let mut b = body.clone();
         b["model"] = Value::from(t.model.as_str());
@@ -1434,7 +1561,7 @@ async fn models(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
         Err(r) => return *r,
     };
     let live = gw.live();
-    gw.ensure_lists(&live, true).await;
+    gw.ensure_lists(&live, Lists::All).await;
     let data: Vec<Value> = gw
         .offered(&live)
         .into_iter()

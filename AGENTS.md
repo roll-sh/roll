@@ -672,14 +672,18 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       box to `gateway.import` in memory without opening, storing or logging it, and the old host
       forgets them once the new one took them in. Both commands come from the relay only (the
       commands route refuses them): never seal a host's sign-ins to a key a caller chose.
-    - **Never** a client presented as another: no spoofed headers, user agents, device profiles or
-      system prompts. A client's own identifying headers pass only when it sent them. The one
-      exception (the owner's request) is Antigravity and Devin, which work only as their own
-      clients: those two subscriptions go out as the Antigravity IDE and as `devin-cli`, every
-      faked value in `model-gateway/src/subscription/disguise.rs`. Nowhere else, no other provider.
-    - **Never** another API key of the same provider after a 429. A subscription's own accounts,
-      and an org's pool moving a request to another of its accounts, are routing the owner
-      chose.
+    - **Cloaking, CLIProxyAPI-style (the owner's request)**: subscriptions present non-native
+      clients as the provider's own client by default (Claude Code for Claude, Codex for Codex;
+      Antigravity and Devin as their own clients in `subscription/disguise.rs`), configured per
+      upstream by `UpstreamSpec.cloak` (`model-gateway/src/cloak.rs`): mode `auto|always|never|
+      uncloak`, entrypoint, strict mode, system prompt prefix, caller system prompt placement,
+      cache TTL, fingerprint profile, sensitive replacements, user agent/originator, timezone and
+      diagnostics. API-key upstreams stay caller-owned unless configured. The owner accepted the
+      provider-terms/account risk (their saved note notwithstanding) to match CLIProxyAPI.
+    - **Credential pools**: a 429 cools only the credential (upstream or subscription account)
+      that answered it; the next credential in the owner's order — including another API key of
+      the same provider, or the subscription — may take over, as CLIProxyAPI pools them. A
+      refused `roll://` key still bars its provider whole.
     - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
       "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
       (a daily budget per person, on the host), never limits they chose; a public key works only

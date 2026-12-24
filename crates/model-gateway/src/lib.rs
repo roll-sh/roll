@@ -15,12 +15,12 @@
 //! them is the owner's call: a subscription upstream's accounts take turns, and one that answered
 //! 429 cools down while the request moves to the next.
 //!
-//! **What it never does** (docs/code/gateway.md, "Limits"): present one client as another
-//! (requests go out as the gateway, `roll-gateway/<version>` with the client's own user agent
-//! after it; no spoofed headers, user agents, device profiles or system prompts; the one
-//! exception, at the owner's request, is Antigravity and Devin, `subscription::disguise`), or move
-//! between API keys of one provider to get around its rate limits (a 429 cools that upstream down
-//! and only an upstream of another provider may take over).
+//! **Cloaking and credential pools** (docs/code/gateway.md, "Limits" and "Cloaking", the owner's
+//! request to match CLIProxyAPI): subscriptions present non-native clients as the provider's own
+//! client by default (Claude Code for Claude, Codex for Codex, Antigravity and Devin as their own
+//! clients), configurable per upstream by `UpstreamSpec::cloak` ([`cloak`]); API keys stay
+//! caller-owned unless configured. A 429 cools only the credential that answered it and the next
+//! credential in the owner's order (including another key of the same provider) may take over.
 //!
 //! Layout:
 //! - [`wire`]: the three APIs, the translation between them (requests, responses and streams)
@@ -41,6 +41,7 @@
 //! - [`config`]: the standalone config file and its hot reload.
 
 pub mod budget;
+pub mod cloak;
 pub mod config;
 pub mod moving;
 pub mod net;
@@ -244,6 +245,7 @@ impl Gateway {
         }
         let ids: Vec<&str> = settings.upstreams.iter().map(|u| u.id.as_str()).collect();
         self.inner.health.retain(&ids);
+        self.inner.health.set_affinity_ttl(Duration::from_secs(u64::from(settings.affinity_ttl_minutes.unwrap_or(60)) * 60));
         self.inner.stats.lock().unwrap().retain(|k, _| ids.contains(&k.as_str()));
         self.inner.retention.store(settings.retention_days, Ordering::Relaxed);
         let want = if settings.enabled { server::addresses(&settings) } else { Vec::new() };
@@ -320,6 +322,11 @@ impl Gateway {
             .map(|u| {
                 let mut h = self.inner.health.health(&u.id, now);
                 (h.requests_hour, h.p50_ms) = self.stats_of(&u.id, now);
+                // A subscription waits when all of its accounts do.
+                if let Some(until) = u.provider.and_then(|p| self.inner.accounts.cooling(p, None, now)) {
+                    h.cooling_until = Some(until);
+                    h.last_error.get_or_insert_with(|| "every account is resting or rate limited".into());
+                }
                 if let Some(why) = self.inner.refused.lock().unwrap().get(&u.id) {
                     h.last_error = Some(format!("its key can't be used: {why}"));
                 }

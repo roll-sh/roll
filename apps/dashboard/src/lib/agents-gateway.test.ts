@@ -38,6 +38,94 @@ describe("settings, checked as the daemon checks them", () => {
     expect(err({ retention_days: 0 })).toMatch(/1 to 3650/);
   });
 
+  it("checks cloak settings and keeps them", () => {
+    const cloak = {
+      mode: "auto" as const,
+      strict_mode: true,
+      entrypoint: " sdk-cli ",
+      system_prompt_prefix: " extra ",
+      caller_system_as_reminder: true,
+      cache_ttl: "1h",
+      fingerprint_profile: "claude-code-cli",
+      sensitive_words: [" secret ", ""],
+      sensitive_words_replace: [["from", " to "]] as [string, string][],
+      sensitive_patterns_replace: [{ pattern: " x+ ", replacement: "y" }],
+      user_agent: " claude-cli/2.1.354 (external, cli) ",
+      originator: " codex-tui ",
+      timezone: " Asia/Singapore ",
+      inject_diagnostics: false,
+    };
+    const r = checkSettings({ enabled: true, port: 8790, upstreams: [{ id: "c", name: "Claude", kind: "subscription", provider: "claude", cloak }] });
+    expect(r).toEqual({
+      settings: {
+        enabled: true,
+        port: 8790,
+        upstreams: [
+          {
+            id: "c",
+            name: "Claude",
+            kind: "subscription",
+            provider: "claude",
+            cloak: {
+              mode: "auto",
+              strict_mode: true,
+              entrypoint: "sdk-cli",
+              system_prompt_prefix: " extra ",
+              caller_system_as_reminder: true,
+              cache_ttl: "1h",
+              fingerprint_profile: "claude-code-cli",
+              sensitive_words: ["secret"],
+              sensitive_words_replace: [["from", "to"]],
+              sensitive_patterns_replace: [{ pattern: "x+", replacement: "y" }],
+              user_agent: "claude-cli/2.1.354 (external, cli)",
+              originator: "codex-tui",
+              timezone: "Asia/Singapore",
+              inject_diagnostics: false,
+            },
+          },
+        ],
+      },
+    });
+    const err = (c: Partial<NonNullable<Parameters<typeof checkSettings>[0]["upstreams"]>[number]["cloak"]>) => {
+      const res = checkSettings({ enabled: true, port: 8790, upstreams: [{ id: "c", name: "C", kind: "anthropic", cloak: { mode: "auto" as const, ...c } }] });
+      return "error" in res ? res.error : "";
+    };
+    expect(err({ mode: "bad" as never })).toMatch(/cloak mode/);
+    expect(err({ entrypoint: "wat" })).toMatch(/cli or sdk-cli/);
+    expect(err({ cache_ttl: "2h" })).toMatch(/5m or 1h/);
+    expect(err({ fingerprint_profile: "other" })).toMatch(/claude-code-cli/);
+    expect(err({ sensitive_patterns_replace: [{ pattern: "[", replacement: "" }] })).toMatch(/regular expression/);
+  });
+
+  it("checks priority, weight and routing settings", () => {
+    const r = checkSettings({
+      enabled: true,
+      port: 8790,
+      routing_strategy: "weighted_round_robin",
+      affinity_ttl_minutes: 30,
+      disable_cooling: true,
+      upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 10, weight: 0, disable_cooling: false }],
+    });
+    expect(r).toEqual({
+      settings: {
+        enabled: true,
+        port: 8790,
+        routing_strategy: "weighted_round_robin",
+        affinity_ttl_minutes: 30,
+        disable_cooling: true,
+        upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 10, weight: 0, disable_cooling: false }],
+      },
+    });
+    const err = (s: Partial<GatewaySettings>) => {
+      const res = checkSettings({ ...base, ...s });
+      return "error" in res ? res.error : "";
+    };
+    expect(err({ upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 1001 }] })).toMatch(/priority/);
+    expect(err({ upstreams: [{ id: "a", name: "A", kind: "anthropic", weight: -1 }] })).toMatch(/weight/);
+    expect(err({ routing_strategy: "bad" as never })).toMatch(/routing strategy/);
+    expect(err({ affinity_ttl_minutes: 0 })).toMatch(/affinity TTL/);
+  });
+
   it("knows IP literals", () => {
     expect(isIPv6("fd7a:115c:a1e0::1")).toBe(true);
     expect(isIPv6("::1")).toBe(true);

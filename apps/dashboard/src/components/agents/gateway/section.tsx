@@ -3,14 +3,14 @@
  * of the owner's computers. Without a plan, a way into setup (`GatewaySetup`). With one: the
  * computer and whether it serves; upstreams with health, priority, on/off and keys; routes and
  * aliases; the machines that use it, under THE NOTICE; usage and cost; the live request log; and
- * its settings (port, addresses, bodies, affinity, retention, new sandboxes, fallback, remove).
+ * its settings (port, addresses, bodies, affinity, routing strategy, retention, new sandboxes, fallback, remove).
  * Every change to the gateway is `gateway.configure` with the settings whole, checked here as the
  * daemon checks them; the host's `hello` (`MachineConfig.gateway`) is the truth shown.
  */
 
 import { ArrowRightLeft, ChevronRight, Network, Plus, RefreshCw, RotateCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GATEWAY_PORT, GATEWAY_RETENTION, reachable, type GatewaySettings, type GatewayStatus, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
+import { GATEWAY_PORT, GATEWAY_RETENTION, reachable, type GatewaySettings, type GatewayStatus, type RoutingStrategy, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
 import { checkSettings, gatewayOn, isIPv4, isIPv6, type GatewayCommands } from "@/lib/agents-gateway";
 import { setAgentsView } from "@/lib/agents-surface";
 import { MachineIcon } from "../identity";
@@ -52,7 +52,7 @@ export const GATEWAY_SETTINGS = {
   members: { id: "gateway.members", title: "Machines using it", section: "Gateway", description: "Each has a key of its own; stopping one revokes it.", terms: ["machine", "member", "client", "key", "revoke", "sandbox"] },
   usage: { id: "gateway.usage", title: "Usage and cost", section: "Gateway", description: "By day, from list prices or yours: an estimate, not a bill.", terms: ["usage", "cost", "tokens", "spend", "chart", "billing"] },
   log: { id: "gateway.log", title: "Request log", section: "Gateway", description: "Every request, live, with failovers and errors.", terms: ["log", "requests", "errors", "failover", "tail", "bodies"] },
-  options: { id: "gateway.options", title: "Gateway settings", section: "Gateway", description: "Port, addresses, bodies, affinity, retention.", terms: ["port", "listen", "address", "tailscale", "lan", "docker", "bodies", "affinity", "retention", "remove", "fallback", "new sandboxes"] },
+  options: { id: "gateway.options", title: "Gateway settings", section: "Gateway", description: "Port, addresses, bodies, affinity, routing strategy, cooling, retention.", terms: ["port", "listen", "address", "tailscale", "lan", "docker", "bodies", "affinity", "routing", "priority", "round robin", "weight", "cooling", "retention", "remove", "fallback", "new sandboxes"] },
 } satisfies Record<string, Setting>;
 
 export const GATEWAY_SETTING_IDS = Object.values(GATEWAY_SETTINGS).map((s) => s.id);
@@ -373,6 +373,35 @@ export function GatewayRows({ g, onSetup, parts }: { g: ReturnType<typeof useGat
             <div className="grid gap-2.5 text-[12.5px]">
               <Toggle label="Keep request and response bodies in the log (a day, 64 KiB each)" checked={!!settings?.log_bodies} disabled={!live} onChange={(on) => void run(() => apply((s) => ({ ...s, log_bodies: on })))} />
               <Toggle label="Keep a session on the upstream it started on (prompt cache hits)" checked={settings?.affinity !== false} disabled={!live} onChange={(on) => void run(() => apply((s) => ({ ...s, affinity: on })))} />
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-muted">Routing</span>
+                <Select
+                  label="Routing strategy"
+                  className="w-56"
+                  disabled={!live}
+                  value={settings?.routing_strategy ?? "priority"}
+                  onChange={(v) => void run(() => apply((s) => ({ ...s, routing_strategy: v === "priority" ? undefined : (v as RoutingStrategy) })))}
+                  options={[
+                    { value: "priority", label: "Priority (highest first)" },
+                    { value: "round_robin", label: "Round robin" },
+                    { value: "weighted_round_robin", label: "Weighted round robin" },
+                  ]}
+                />
+                <span className="text-muted">Affinity TTL</span>
+                <TextField
+                  label="Session affinity TTL (minutes)"
+                  mono
+                  className="w-20"
+                  value={String(settings?.affinity_ttl_minutes ?? 60)}
+                  disabled={!live}
+                  onSave={(v) => {
+                    const n = Number(v);
+                    void run(() => apply((s) => ({ ...s, affinity_ttl_minutes: n === 60 ? undefined : n })));
+                  }}
+                />
+                <span className="text-[11.5px] text-subtle">minutes</span>
+              </div>
+              <Toggle label="Don't cool credentials down after a 429 (try them again at once)" checked={!!settings?.disable_cooling} disabled={!live} onChange={(on) => void run(() => apply((s) => ({ ...s, disable_cooling: on || undefined })))} />
               <Toggle label="New sandboxes use it" checked={!!plan.new_sandboxes} onChange={(on) => void savePlan({ new_sandboxes: on || undefined })} />
               <Toggle label={`When ${host?.name ?? "it"} is offline, agents use their own logins or keys`} checked={!!plan.fallback} onChange={(on) => void savePlan({ fallback: on || undefined })} />
               <div className="flex flex-wrap items-center gap-3">

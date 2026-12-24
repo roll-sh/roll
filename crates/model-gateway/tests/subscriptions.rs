@@ -32,6 +32,10 @@ fn sub(p: P) -> UpstreamSpec {
         key_ref: None,
         disabled: false,
         provider: Some(p),
+        cloak: None,
+        priority: None,
+        weight: None,
+        disable_cooling: None,
     }
 }
 
@@ -109,7 +113,7 @@ async fn claude_signs_in_by_browser_and_is_renewed() {
     let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
     assert_eq!(bearer(&sent), "at-1");
     assert!(sent.header("anthropic-beta").unwrap().contains("oauth-2025-04-20"));
-    assert!(sent.header("user-agent").unwrap().starts_with("roll-gateway/"), "honest about who it is");
+    assert!(sent.header("user-agent").is_some_and(|ua| ua.starts_with("claude-cli/")), "cloaked like Claude Code");
     assert!(sent.header("x-api-key").is_none());
 
     // The sweep renews a token close to expiring; the next request uses the new one.
@@ -175,7 +179,8 @@ async fn codex_signs_in_by_device_and_a_messages_client_gets_its_collected_answe
     assert_eq!((bearer(&sent).as_str(), sent.header("chatgpt-account-id")), ("cx-1", Some("acct-1")));
     let body = sent.json();
     assert_eq!((body["stream"].clone(), body["store"].clone()), (json!(true), json!(false)));
-    assert!(sent.header("originator").is_none(), "no client identity the client didn't send");
+    assert_eq!(sent.header("originator"), Some("codex-tui"), "cloaked like Codex");
+    assert!(sent.header("user-agent").is_some_and(|ua| ua.starts_with("codex-tui/")));
     let log = g.logged(1).await;
     assert_eq!((log[0].input_tokens, log[0].output_tokens), (5, 2), "usage counted like a key's");
 }
@@ -556,6 +561,111 @@ async fn a_429_moves_the_request_to_the_next_account() {
     assert!(g.gw.accounts().iter().all(|a| a.state == AccountState::Cooling));
 }
 
+async fn offered(g: &Gw) -> Vec<String> {
+    let v: Value = g.http.get(g.url("/v1/models")).bearer_auth(&g.key).send().await.unwrap().json().await.unwrap();
+    v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// `GET /v1/models` answers what the subscription's provider lists for the account (a model out
+/// today too), nothing before anyone signs in, and the known models when the provider won't say.
+/// Codex's hidden models stay hidden, and OpenAI's plain-string `input` is made the list its
+/// backend takes. A spent plan waits as long as Codex's error says.
+#[tokio::test]
+async fn a_subscription_lists_its_models_and_codex_takes_openais_requests() {
+    let lists = Arc::new(AtomicBool::new(true));
+    let spent = Arc::new(AtomicBool::new(false));
+    let (l, sp) = (lists.clone(), spent.clone());
+    let mock = Mock::start(move |s| match path(s) {
+        "/api/accounts/deviceauth/usercode" => json(200, json!({ "user_code": "ABCD-EFGH", "device_auth_id": "dev-1", "interval": 1 })),
+        "/api/accounts/deviceauth/token" => json(200, json!({ "authorization_code": "ac-1", "code_verifier": "cv-1" })),
+        "/oauth/token" => json(200, json!({ "access_token": "cx-1", "refresh_token": "cr-1", "expires_in": 3600 })),
+        "/backend-api/codex/models" if l.load(Ordering::SeqCst) => {
+            assert!(s.uri.contains("client_version=") && bearer(s) == "cx-1");
+            json(200, json!({ "models": [{ "slug": "gpt-99-new", "visibility": "list" }, { "slug": "gpt-reserve", "visibility": "hide" }] }))
+        }
+        "/backend-api/codex/responses" if sp.load(Ordering::SeqCst) => {
+            json(429, json!({ "error": { "type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 10_800 } }))
+        }
+        "/backend-api/codex/responses" => {
+            sse(&[format!("event: response.completed\ndata: {}\n\n", json!({ "type": "response.completed", "response": { "id": "resp_1", "object": "response", "status": "completed", "output": [] } }))])
+        }
+        _ => status(404),
+    })
+    .await;
+    for listed in [true, false] {
+        lists.store(listed, Ordering::SeqCst);
+        let g = gateway(P::Codex, &mock).await;
+        assert!(offered(&g).await.is_empty(), "nobody is signed in");
+        let started = g.gw.signin_start(P::Codex, None, None).await.unwrap();
+        assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
+        let models = offered(&g).await;
+        if listed {
+            assert_eq!(models, ["gpt-99-new"]);
+            continue;
+        }
+        assert!(models.contains(&"gpt-6.3-astra".to_string()), "{models:?}");
+
+        let r = g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": "hi", "user": "u", "max_tokens": 9 })).await;
+        assert_eq!(r.status(), 200, "a model it doesn't list is still served");
+        let sent = mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap().json();
+        assert_eq!(sent["input"], json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]));
+        assert!(sent.get("user").is_none() && sent.get("max_tokens").is_none(), "{sent}");
+        let items = json!([{ "role": "system", "content": "be brief" }, { "type": "function_call", "call_id": "c", "name": "f", "arguments": "" }]);
+        assert_eq!(g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": items })).await.status(), 200);
+        let sent = mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap().json();
+        assert_eq!((sent["input"][0]["role"].as_str(), sent["input"][1]["arguments"].as_str()), (Some("developer"), Some("{}")));
+
+        spent.store(true, Ordering::SeqCst);
+        for again in [false, true] {
+            let before = mock.count();
+            let r = g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": "hi" })).await;
+            let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+            assert!(r.status() == 429 && (10_700..=10_800).contains(&wait), "{wait}");
+            assert_eq!(mock.count() - before, usize::from(!again), "not asked again before it resets");
+        }
+    }
+}
+
+/// Whose limit a Claude 429 is: one that names no limit rests nobody (one person's request never
+/// stops everyone's), a model's own allowance rests that model only, and the plan's window rests
+/// the account until it resets.
+#[tokio::test]
+async fn a_claude_429_rests_only_what_it_limits() {
+    let mock = Mock::start(|s| {
+        if path(s) != "/v1/messages" {
+            return claude_accounts(Arc::default())(s);
+        }
+        let limited = |headers: &[(&str, &str)]| {
+            let mut r = json(429, json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "Error" } }));
+            for (k, v) in headers {
+                r.headers_mut().insert(axum::http::HeaderName::try_from(*k).unwrap(), v.parse().unwrap());
+            }
+            r
+        };
+        match s.json()["model"].as_str().unwrap() {
+            "claude-refused" => limited(&[]),
+            "claude-opus-5-5" => limited(&[("retry-after", "7200"), ("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-5h-status", "allowed")]),
+            "claude-spent" => limited(&[("retry-after", "7200"), ("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-5h-status", "rejected")]),
+            m => json(200, messages_answer(m, 1, 1)),
+        }
+    })
+    .await;
+    let g = gateway(P::Claude, &mock).await;
+    sign_claude(&g.gw, "3").await;
+    let ask = async |m: &str| g.post("/v1/messages", &messages(m, false)).await.status().as_u16();
+
+    assert_eq!((ask("claude-refused").await, ask("claude-haiku-5-5").await), (429, 200));
+    assert_eq!((ask("claude-opus-5-5").await, ask("claude-haiku-5-5").await), (429, 200));
+    let before = mock.count();
+    assert_eq!((ask("claude-opus-5-5").await, mock.count()), (429, before), "that model waits");
+    assert_eq!(g.gw.accounts()[0].state, AccountState::Ready);
+
+    assert_eq!((ask("claude-spent").await, ask("claude-haiku-5-5").await), (429, 429));
+    assert_eq!(g.gw.accounts()[0].state, AccountState::Cooling);
+    let status = g.gw.status().await;
+    assert!(status.upstreams[0].cooling_until.is_some(), "{:?}", status.upstreams);
+}
+
 /// A paused account (its person's, "Your model access") takes no request and stays signed in;
 /// resumed, it's in the turn again.
 #[tokio::test]
@@ -576,6 +686,231 @@ async fn a_paused_account_takes_no_requests() {
     assert!(g.gw.pause_account(&paused, false).await.unwrap());
     assert_eq!(state(&g.gw), AccountState::Ready);
     assert!(!g.gw.pause_account("gwa_nope", true).await.unwrap());
+}
+
+/// Claude subscriptions cloak non-native clients like Claude Code by default (CLIProxyAPI's
+/// cloaking): the CLI headers, betas, billing and identity system blocks and a fake user id; a
+/// native Claude Code request passes through with its own user agent and body. With an Anthropic
+/// key next in the order, a plan 429 moves to the key (same provider, as CLIProxyAPI pools its
+/// credentials).
+#[tokio::test]
+async fn claude_subscription_cloaks_non_native_clients_and_falls_back_to_a_key_on_429() {
+    let limited = Arc::new(AtomicBool::new(false));
+    let l2 = limited.clone();
+    let plan_mock = Mock::start(move |s| match path(s) {
+        "/v1/oauth/token" => json(200, json!({ "access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "account": { "uuid": "u-1" } })),
+        "/v1/messages" if l2.load(Ordering::SeqCst) => {
+            Response::builder().status(429).header("retry-after", "120").header("content-type", "application/json").body(r#"{"type":"error","error":{"type":"rate_limit_error","message":"plan limit"}}"#.into()).unwrap()
+        }
+        "/v1/messages" => json(200, messages_answer("claude-sonnet-4-5", 1, 1)),
+        _ => status(404),
+    })
+    .await;
+    let key_mock = Mock::start(|s| match path(s) {
+        "/v1/messages" => {
+            assert_eq!(s.header("x-api-key"), Some("sk-ant-test"));
+            assert!(s.header("authorization").is_none());
+            json(200, messages_answer("claude-sonnet-4-5", 2, 2))
+        }
+        _ => status(404),
+    })
+    .await;
+    let plan = sub(P::Claude);
+    let plan_id = plan.id.clone();
+    let g = Gw::start(vec![plan, upstream("anthropic-key", UpstreamKind::Anthropic, &key_mock.url(""))], vec![], &[("anthropic-key", "sk-ant-test")]).await;
+    g.gw.set_provider_base_for_tests(Some(plan_mock.url("")));
+    sign_claude(&g.gw, "1").await;
+    let plan_asks = || plan_mock.seen().iter().filter(|s| path(s) == "/v1/messages").count();
+    let body_with_system = || {
+        let mut b = messages("claude-sonnet-5-5", false);
+        b["system"] = json!("be brief");
+        b
+    };
+
+    // A non-native client is presented as Claude Code.
+    let r = g.post("/v1/messages", &body_with_system()).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (1, 0));
+    let sent = plan_mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
+    assert_eq!((bearer(&sent).as_str(), sent.header("x-api-key")), ("at-1", None));
+    assert_eq!(sent.header("user-agent"), Some("claude-cli/2.1.354 (external, cli)"));
+    assert_eq!(sent.header("x-app"), Some("cli"));
+    let betas = sent.header("anthropic-beta").unwrap();
+    assert!(betas.contains("claude-code-20250219") && betas.contains("oauth-2025-04-20") && betas.contains("interleaved-thinking-2025-05-14"), "{betas}");
+    let body = sent.json();
+    let system = body["system"].as_array().unwrap();
+    assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header: cc_version=2.1.354."), "{system:?}");
+    assert_eq!(system[1]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+    assert!(!system.iter().any(|b| b["text"] == "be brief"), "caller system moved out of the top-level slot: {system:?}");
+    let messages_arr = body["messages"].as_array().unwrap();
+    assert!(messages_arr[1]["content"].as_array().unwrap().iter().any(|p| p["text"] == "be brief"), "{messages_arr:?}");
+    let user_id: Value = serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+    assert!(user_id["device_id"].as_str().is_some_and(|d| d.len() == 64), "{user_id}");
+
+    // Native Claude Code keeps its own user agent and body shape.
+    let native = g
+        .http
+        .post(g.url("/v1/messages"))
+        .bearer_auth(&g.key)
+        .header("user-agent", "claude-cli/2.2.0 (external, cli)")
+        .header("x-app", "cli")
+        .header("anthropic-beta", "claude-code-20250219")
+        .json(&body_with_system())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(native.status(), 200);
+    let sent = plan_mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
+    assert_eq!(sent.header("user-agent"), Some("claude-cli/2.2.0 (external, cli)"));
+    let body = sent.json();
+    assert_eq!(body["system"], "be brief", "native passthrough");
+    assert!(body.get("metadata").is_none(), "{body}");
+    assert_eq!(plan_asks(), 2);
+
+    // A plan 429 moves to the Anthropic key next in the order and reports both attempts.
+    limited.store(true, Ordering::SeqCst);
+    let r = g.post("/v1/messages", &body_with_system()).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(key_mock.count(), 1);
+    let log = g.logged(3).await;
+    let attempts: Vec<(&str, u16)> = log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect();
+    assert_eq!(attempts, vec![(plan_id.as_str(), 429), ("anthropic-key", 200)], "{:?}", log[0].attempts);
+
+    // While the plan cools, requests go straight to the key.
+    let before = plan_asks();
+    assert_eq!(g.post("/v1/messages", &body_with_system()).await.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 2));
+}
+
+/// Per-upstream cloak settings (agent-proto `CloakSpec`) customize the client baseline, the
+/// sdk-cli entrypoint, strict mode, the system prefix and text replacements, and `never` turns
+/// cloaking off.
+#[tokio::test]
+async fn cloak_settings_change_the_identity_and_rewrites() {
+    let mock = Mock::start(|s| match path(s) {
+        "/v1/oauth/token" => json(200, json!({ "access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "account": { "uuid": "u-1" } })),
+        "/v1/messages" => json(200, messages_answer("claude-sonnet-4-5", 1, 1)),
+        _ => status(404),
+    })
+    .await;
+    let mut plan = sub(P::Claude);
+    plan.cloak = Some(agent_proto::CloakSpec {
+        mode: agent_proto::CloakMode::Always,
+        strict_mode: true,
+        entrypoint: Some("sdk-cli".into()),
+        system_prompt_prefix: Some("extra prefix".into()),
+        user_agent: Some("claude-cli/9.9.9 (external, cli)".into()),
+        sensitive_words_replace: vec![("secret".into(), "hidden".into())],
+        ..Default::default()
+    });
+    let g = Gw::start(vec![plan.clone()], vec![], &[]).await;
+    g.gw.set_provider_base_for_tests(Some(mock.url("")));
+    sign_claude(&g.gw, "1").await;
+    let mut b = messages("claude-sonnet-4-5", false);
+    b["system"] = json!("caller secret prompt");
+    b["messages"][0]["content"] = json!("say secret");
+    assert_eq!(g.post("/v1/messages", &b).await.status(), 200);
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
+    assert_eq!(sent.header("user-agent"), Some("claude-cli/9.9.9 (external, sdk-cli)"));
+    let betas = sent.header("anthropic-beta").unwrap();
+    assert!(betas.contains("claude-code-20250219") && !betas.contains("redact-thinking-2026-02-12"), "{betas}");
+    let body = sent.json();
+    let system = body["system"].as_array().unwrap();
+    assert_eq!(system[1]["text"], "You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+    assert_eq!(system[2]["text"], "extra prefix");
+    assert!(!system.iter().any(|b| b["text"].as_str().is_some_and(|t| t.contains("caller"))), "strict mode drops the caller system");
+    assert_eq!(body["tools"], json!([]), "sdk-cli has an empty tools list");
+    let user = &body["messages"][0]["content"];
+    assert!(user.as_array().unwrap().iter().any(|p| p["text"] == "say hidden"), "{user}");
+
+    // `never` passes the caller's own shape through.
+    plan.cloak = Some(agent_proto::CloakSpec { mode: agent_proto::CloakMode::Never, ..Default::default() });
+    g.gw.apply(settings(g.port, vec![plan], vec![]), keys(&[])).await;
+    let r = g.http.post(g.url("/v1/messages")).bearer_auth(&g.key).header("user-agent", "opencode/1.0").json(&b).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let sent = mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
+    assert!(sent.header("user-agent").is_some_and(|ua| ua.starts_with("roll-gateway/")));
+    let body = sent.json();
+    assert_eq!(body["system"], "caller secret prompt");
+    assert!(body.get("metadata").is_none());
+}
+
+/// Codex subscriptions cloak non-native clients as the Codex CLI by default; the cloak identity
+/// is configurable, and a plan 429 moves to the OpenAI key next in the order.
+#[tokio::test]
+async fn codex_subscription_cloaks_non_native_clients_and_falls_back_to_a_key_on_429() {
+    let limited = Arc::new(AtomicBool::new(false));
+    let l2 = limited.clone();
+    let plan_mock = Mock::start(move |s| match path(s) {
+        "/api/accounts/deviceauth/usercode" => json(200, json!({ "user_code": "ABCD-EFGH", "device_auth_id": "dev-1", "interval": 1 })),
+        "/api/accounts/deviceauth/token" => json(200, json!({ "authorization_code": "ac-1", "code_verifier": "cv-1" })),
+        "/oauth/token" => json(200, json!({ "access_token": "cx-1", "refresh_token": "cr-1", "expires_in": 3600 })),
+        "/backend-api/codex/responses" if l2.load(Ordering::SeqCst) => {
+            json(429, json!({ "error": { "type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 600 } }))
+        }
+        "/backend-api/codex/responses" => {
+            let completed = json!({ "type": "response.completed", "response": {
+                "id": "resp_1", "object": "response", "status": "completed", "model": "gpt-5.5",
+                "output": [{ "type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{ "type": "output_text", "text": "hello", "annotations": [] }] }],
+                "usage": { "input_tokens": 5, "output_tokens": 2, "total_tokens": 7 }
+            }});
+            sse(&[format!("event: response.completed\ndata: {completed}\n\n")])
+        }
+        _ => status(404),
+    })
+    .await;
+    let key_mock = Mock::start(|s| match path(s) {
+        "/v1/responses" => {
+            assert_eq!(s.header("authorization"), Some("Bearer sk-oai-test"));
+            json(200, json!({ "id": "resp_k", "object": "response", "status": "completed", "model": "gpt-5.5", "output": [], "usage": { "input_tokens": 2, "output_tokens": 1, "total_tokens": 3 } }))
+        }
+        _ => status(404),
+    })
+    .await;
+    let mut plan = sub(P::Codex);
+    plan.cloak = Some(agent_proto::CloakSpec {
+        mode: agent_proto::CloakMode::Auto,
+        user_agent: Some("codex_cli_rs/9.9.9".into()),
+        originator: Some("codex_cli_rs".into()),
+        ..Default::default()
+    });
+    let plan_id = plan.id.clone();
+    let g = Gw::start(vec![plan, upstream("openai-key", UpstreamKind::Openai, &key_mock.url("/v1"))], vec![], &[("openai-key", "sk-oai-test")]).await;
+    g.gw.set_provider_base_for_tests(Some(plan_mock.url("")));
+    let started = g.gw.signin_start(P::Codex, None, None).await.unwrap();
+    assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
+    let plan_asks = || plan_mock.seen().iter().filter(|s| path(s) == "/backend-api/codex/responses").count();
+    let ask = |ua: &str, originator: Option<&str>| {
+        let r = g.http.post(g.url("/v1/responses")).bearer_auth(&g.key).json(&json!({ "model": "gpt-5.5", "input": "hi" }));
+        let r = if ua.is_empty() { r } else { r.header("user-agent", ua) };
+        match originator {
+            Some(o) => r.header("originator", o),
+            None => r,
+        }
+    };
+
+    // A generic client is presented as the configured Codex identity.
+    let r = ask("opencode/0.10.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (1, 0));
+    let sent = plan_mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap();
+    assert_eq!((bearer(&sent).as_str(), sent.header("x-api-key")), ("cx-1", None));
+    assert_eq!(sent.header("user-agent"), Some("codex_cli_rs/9.9.9"));
+    assert_eq!(sent.header("originator"), Some("codex_cli_rs"));
+
+    // A plan 429 moves to the OpenAI key next in the order and reports both attempts.
+    limited.store(true, Ordering::SeqCst);
+    let r = ask("opencode/0.10.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(key_mock.count(), 1);
+    let log = g.logged(2).await;
+    let attempts: Vec<(&str, u16)> = log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect();
+    assert_eq!(attempts, vec![(plan_id.as_str(), 429), ("openai-key", 200)], "{:?}", log[0].attempts);
+
+    // While the plan cools, requests go straight to the key.
+    let before = plan_asks();
+    assert_eq!(ask("opencode/0.10.0", None).send().await.unwrap().status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 2));
 }
 
 /// A renewal the provider refuses signs the account out (kept across a restart), and the

@@ -11,9 +11,9 @@
  *   upstream kinds' presets, the URLs a member may use, **the notice's words** (one place: every
  *   `GatewayNotice` says them), and the sums the usage charts draw.
  *
- * Limits that aren't settings: upstreams take API keys and cloud credentials only (never a
- * Claude.ai or ChatGPT sign-in), requests go out as the gateway (never dressed as another
- * client), and a 429 cools that upstream down rather than trying another key of the provider.
+ * Upstreams take API keys and cloud credentials, or subscription sign-ins; subscriptions cloak
+ * non-native clients like CLIProxyAPI by default and each upstream can customize that; a 429
+ * cools only the credential that answered it and the next one in the order takes over.
  */
 
 import {
@@ -30,6 +30,11 @@ import {
   type MachineId,
   type ProviderId,
   type Reply,
+  type CloakPatternReplace,
+  type CloakSpec,
+  CLOAK_MODES,
+  ROUTING_STRATEGIES,
+  type RoutingStrategy,
   type RouteSpec,
   type SubscriptionProvider,
   type UpstreamKind,
@@ -286,6 +291,75 @@ export function listenError(a: string): string | null {
   return `${JSON.stringify(a)} isn't an IP address (the gateway listens on addresses, not names)`;
 }
 
+/** A cloak setting trimmed as the daemon keeps it, or why it can't be kept. */
+export function checkCloak(c: CloakSpec): { cloak: CloakSpec } | { error: string } {
+  if (!CLOAK_MODES.includes(c.mode)) return { error: "cloak mode is auto, always, never or uncloak" };
+  const one = (v: string, what: string, max: number) => {
+    const t = v.trim();
+    if (!t) return undefined;
+    if (bytes(t) > max || CONTROL.test(t)) return { error: `${what} is one line of at most ${max} bytes` };
+    return t;
+  };
+  const out: CloakSpec = { mode: c.mode };
+  if (c.strict_mode) out.strict_mode = true;
+  if (c.entrypoint !== undefined) {
+    const e = one(c.entrypoint, "cloak entrypoint", 64);
+    if (typeof e === "object") return e;
+    if (e && e !== "cli" && e !== "sdk-cli") return { error: "cloak entrypoint is cli or sdk-cli" };
+    if (e) out.entrypoint = e;
+  }
+  if (c.system_prompt_prefix !== undefined && c.system_prompt_prefix.trim()) {
+    if (bytes(c.system_prompt_prefix) > 64 * 1024 || c.system_prompt_prefix.includes("\0")) return { error: "cloak system_prompt_prefix is at most 64 KiB of text" };
+    out.system_prompt_prefix = c.system_prompt_prefix;
+  }
+  if (c.caller_system_as_reminder) out.caller_system_as_reminder = true;
+  if (c.cache_ttl !== undefined) {
+    const t = one(c.cache_ttl, "cloak cache_ttl", 8);
+    if (typeof t === "object") return t;
+    if (t && t !== "5m" && t !== "1h") return { error: "cloak cache_ttl is 5m or 1h" };
+    if (t) out.cache_ttl = t;
+  }
+  if (c.fingerprint_profile !== undefined) {
+    const f = one(c.fingerprint_profile, "cloak fingerprint_profile", 64);
+    if (typeof f === "object") return f;
+    if (f && f !== "claude-code-cli" && f !== "oauth-cli") return { error: "cloak fingerprint_profile is claude-code-cli" };
+    if (f) out.fingerprint_profile = f;
+  }
+  const words = (c.sensitive_words ?? []).map((w) => w.trim()).filter(Boolean);
+  if (words.length > 64 || words.some((w) => bytes(w) > 256 || CONTROL.test(w))) return { error: "cloak sensitive words: at most 64 lines of 256 bytes" };
+  if (words.length) out.sensitive_words = words;
+  const replace = (c.sensitive_words_replace ?? []).map(([a, b]) => [a.trim(), b.trim()] as [string, string]).filter(([a]) => a);
+  if (replace.length > 64 || replace.some(([a, b]) => bytes(a) > 256 || bytes(b) > 256 || CONTROL.test(a) || CONTROL.test(b))) return { error: "cloak literal replacements: at most 64 pairs on one line each" };
+  if (replace.length) out.sensitive_words_replace = replace;
+  const patterns: CloakPatternReplace[] = [];
+  for (const r of c.sensitive_patterns_replace ?? []) {
+    const pattern = r.pattern.trim();
+    const replacement = r.replacement ?? "";
+    if (!pattern) return { error: "a cloak replacement pattern is 1 to 512 bytes on one line" };
+    if (bytes(pattern) > 512 || CONTROL.test(pattern)) return { error: "a cloak replacement pattern is 1 to 512 bytes on one line" };
+    if (bytes(replacement) > 1024 || CONTROL.test(replacement)) return { error: "a cloak replacement is one line of at most 1024 bytes" };
+    try {
+      new RegExp(pattern);
+    } catch {
+      return { error: `${JSON.stringify(pattern)} isn't a valid regular expression` };
+    }
+    patterns.push({ pattern, replacement });
+  }
+  if (patterns.length > 64) return { error: "at most 64 cloak replacement patterns" };
+  if (patterns.length) out.sensitive_patterns_replace = patterns;
+  const ua = c.user_agent === undefined ? undefined : one(c.user_agent, "cloak user_agent", 256);
+  if (ua && typeof ua === "object") return ua;
+  if (ua) out.user_agent = ua;
+  const orig = c.originator === undefined ? undefined : one(c.originator, "cloak originator", 256);
+  if (orig && typeof orig === "object") return orig;
+  if (orig) out.originator = orig;
+  const tz = c.timezone === undefined ? undefined : one(c.timezone, "cloak timezone", 256);
+  if (tz && typeof tz === "object") return tz;
+  if (tz) out.timezone = tz;
+  if (c.inject_diagnostics !== undefined) out.inject_diagnostics = c.inject_diagnostics;
+  return { cloak: out };
+}
+
 /** An upstream trimmed as the daemon keeps it, or why it can't be kept. */
 export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { error: string } {
   const p = KIND_PRESETS[u.kind];
@@ -326,6 +400,16 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (key_ref && (!(key_ref.startsWith("op://") || key_ref.startsWith("roll://")) || key_ref.length > 512 || /\s/.test(key_ref))) {
     return { error: "a key reference is a 1Password one (op://vault/item/field) or roll secrets' (roll://ENV/KEY)" };
   }
+  let cloak: CloakSpec | undefined;
+  if (u.cloak) {
+    const cc = checkCloak(u.cloak);
+    if ("error" in cc) return cc;
+    cloak = cc.cloak;
+  }
+  const priority = u.priority;
+  if (priority !== undefined && (!Number.isInteger(priority) || priority < -1000 || priority > 1000)) return { error: "a priority is -1000 to 1000" };
+  const weight = u.weight;
+  if (weight !== undefined && (!Number.isInteger(weight) || weight < 0 || weight > 1_000_000)) return { error: "a weight is 0 to 1,000,000" };
   const out: UpstreamSpec = { id: u.id, name, kind: u.kind };
   if (base_url) out.base_url = base_url;
   if (region) out.region = region;
@@ -337,6 +421,10 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (key_ref) out.key_ref = key_ref;
   if (u.disabled) out.disabled = true;
   if (u.provider) out.provider = u.provider;
+  if (cloak) out.cloak = cloak;
+  if (priority !== undefined) out.priority = priority;
+  if (weight !== undefined) out.weight = weight;
+  if (u.disable_cooling !== undefined) out.disable_cooling = u.disable_cooling;
   return { upstream: out };
 }
 
@@ -391,6 +479,10 @@ export function checkSettings(s: GatewaySettings): { settings: GatewaySettings }
   }
   const retention = s.retention_days ?? GATEWAY_RETENTION;
   if (!Number.isInteger(retention) || retention < 1 || retention > 3650) return { error: "usage is kept 1 to 3650 days" };
+  if (s.routing_strategy !== undefined && !ROUTING_STRATEGIES.includes(s.routing_strategy)) return { error: "routing strategy is priority, round_robin or weighted_round_robin" };
+  if (s.affinity_ttl_minutes !== undefined && (!Number.isInteger(s.affinity_ttl_minutes) || s.affinity_ttl_minutes < 1 || s.affinity_ttl_minutes > 10_080)) {
+    return { error: "session affinity TTL is 1 to 10080 minutes" };
+  }
   const out: GatewaySettings = { enabled: s.enabled, port: s.port };
   if (listen.length) out.listen = listen;
   if (upstreams.length) out.upstreams = upstreams;
@@ -399,6 +491,9 @@ export function checkSettings(s: GatewaySettings): { settings: GatewaySettings }
   if (s.log_bodies) out.log_bodies = true;
   if (s.affinity === false) out.affinity = false;
   if (retention !== GATEWAY_RETENTION) out.retention_days = retention;
+  if (s.routing_strategy) out.routing_strategy = s.routing_strategy;
+  if (s.affinity_ttl_minutes !== undefined) out.affinity_ttl_minutes = s.affinity_ttl_minutes;
+  if (s.disable_cooling) out.disable_cooling = true;
   return { settings: out };
 }
 

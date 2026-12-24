@@ -221,47 +221,63 @@ async fn nothing_fails_over_after_the_first_event() {
     assert!(log[0].error.as_deref().unwrap().contains("broke"), "{:?}", log[0].error);
 }
 
+/// A 429 cools only the credential (upstream) that answered it; the next credential in the
+/// order — even another key of the same provider, as CLIProxyAPI pools them — takes over. When no
+/// other credential can, the client hears the 429 and its wait.
 #[tokio::test]
-async fn a_429_cools_its_provider_down_and_only_another_provider_takes_over() {
+async fn a_429_cools_only_that_credential_and_the_next_takes_over() {
     let limited = Mock::start(|_| {
         let mut r = status(429);
         r.headers_mut().insert("retry-after", "120".parse().unwrap());
         r
     })
     .await;
-    let same_provider = Mock::start(|_| json(200, messages_answer("claude-x", 1, 1))).await;
+    let second = Mock::start(|_| json(200, messages_answer("claude-x", 1, 1))).await;
     let other_provider = Mock::start(|_| json(200, messages_answer("claude-x", 1, 1))).await;
     let ups = vec![
-        // Two Anthropic keys are one provider, wherever they point.
+        // Two Anthropic keys are one provider: the next credential takes over on a 429.
         upstream("anthropic-1", UpstreamKind::Anthropic, &limited.url("")),
-        upstream("anthropic-2", UpstreamKind::Anthropic, &same_provider.url("")),
-        // A compatible server at another host is another provider.
+        upstream("anthropic-2", UpstreamKind::Anthropic, &second.url("")),
+        // A compatible server at another host is another provider, lower in the order.
         upstream("elsewhere", UpstreamKind::AnthropicCompatible, &other_provider.url_by_name("")),
     ];
     let g = Gw::start(ups, vec![], &[("anthropic-1", "k1"), ("anthropic-2", "k2")]).await;
     let r = g.post("/v1/messages", &messages("claude-x", false)).await;
     assert_eq!(r.status(), 200);
-    assert_eq!(same_provider.count(), 0, "a 429 moved to another key of the same provider");
-    assert_eq!(other_provider.count(), 1);
+    assert_eq!((limited.count(), second.count(), other_provider.count()), (1, 1, 0));
     let log = g.logged(1).await;
-    assert_eq!(log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect::<Vec<_>>(), vec![("anthropic-1", 429), ("elsewhere", 200)]);
+    assert_eq!(log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect::<Vec<_>>(), vec![("anthropic-1", 429), ("anthropic-2", 200)]);
     let status = g.gw.status().await;
     let health = status.upstreams.iter().find(|h| h.upstream == "anthropic-1").unwrap();
     assert!(health.cooling_until.is_some());
 
-    // While it cools down, nothing goes to it or to its provider's other keys.
+    // While it cools down, only the cooling credential is skipped.
     assert_eq!(g.post("/v1/messages", &messages("claude-x", false)).await.status(), 200);
-    assert_eq!((limited.count(), same_provider.count(), other_provider.count()), (1, 0, 2));
+    assert_eq!((limited.count(), second.count(), other_provider.count()), (1, 2, 0));
 
-    // With no other provider, the client hears the 429 and when to come back.
-    let ups = vec![upstream("anthropic-1", UpstreamKind::Anthropic, &limited.url("")), upstream("anthropic-2", UpstreamKind::Anthropic, &same_provider.url(""))];
-    g.gw.apply(settings(g.port, ups, vec![]), keys(&[("anthropic-1", "k1"), ("anthropic-2", "k2")])).await;
+    // With no other credential, the client hears the 429 and when to come back.
+    let ups = vec![upstream("anthropic-only", UpstreamKind::Anthropic, &limited.url(""))];
+    g.gw.apply(settings(g.port, ups, vec![]), keys(&[("anthropic-only", "k1")])).await;
     let r = g.post("/v1/messages", &messages("claude-x", false)).await;
     assert_eq!(r.status(), 429);
     let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!((100..=120).contains(&wait), "{wait}");
-    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["error"]["type"], "rate_limit_error");
-    assert_eq!((limited.count(), same_provider.count()), (1, 0));
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["type"], "error");
+    assert_eq!((limited.count(), second.count(), other_provider.count()), (2, 2, 0));
+}
+
+/// A 429 normally rests an upstream; `disable_cooling` (global or per upstream) keeps trying it.
+#[tokio::test]
+async fn disabled_cooling_tries_a_429_upstream_again() {
+    let limited = Mock::start(|_| status(429)).await;
+    let mut up = upstream("a", UpstreamKind::Anthropic, &limited.url(""));
+    up.disable_cooling = Some(true);
+    let g = Gw::start(vec![up], vec![], &[("a", "k")]).await;
+    assert_eq!(g.post("/v1/messages", &messages("claude-x", false)).await.status(), 429);
+    assert_eq!(g.post("/v1/messages", &messages("claude-x", false)).await.status(), 429);
+    assert_eq!(limited.count(), 2, "cooling was disabled so it was asked again");
+    let h = g.gw.status().await.upstreams.into_iter().find(|h| h.upstream == "a").unwrap();
+    assert!(h.cooling_until.is_none());
 }
 
 #[tokio::test]

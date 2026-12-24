@@ -3,13 +3,24 @@
  * needs, its key) and, in the Gateway section, each upstream with its health (circuit, cooling,
  * last error, p50, requests per hour), priority, on/off and key. A key typed here is sealed to the
  * gateway's computer in this browser (`gateway.key`, `roll-gateway-upstream:<id>`) and emptied once
- * sent; a set key only shows as "Key set (never shown)". API keys and cloud credentials only:
- * never a Claude.ai or ChatGPT login.
+ * sent; a set key only shows as "Key set (never shown)". Subscription accounts are signed in from
+ * Model access; this editor also customizes per-upstream request cloaking.
  */
 
 import { ArrowDown, ArrowUp, Check, KeyRound, Pencil, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { UPSTREAM_KINDS, type KeyState, type UpstreamCheck, type UpstreamHealth, type UpstreamKind, type UpstreamSpec } from "@/lib/agents-api";
+import {
+  CLOAK_MODES,
+  UPSTREAM_KINDS,
+  type CloakMode,
+  type CloakPatternReplace,
+  type CloakSpec,
+  type KeyState,
+  type UpstreamCheck,
+  type UpstreamHealth,
+  type UpstreamKind,
+  type UpstreamSpec,
+} from "@/lib/agents-api";
 import { checkUpstream, KIND_PRESETS, upstreamId, upstreamUrl } from "@/lib/agents-gateway";
 import { useEscapeLayer } from "../escape-layers";
 import { field, Note } from "../settings-ui";
@@ -67,6 +78,26 @@ export function UpstreamEditor({
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [cloakMode, setCloakMode] = useState<CloakMode | "default">(initial?.cloak?.mode ?? "default");
+  const [cloakEntrypoint, setCloakEntrypoint] = useState(initial?.cloak?.entrypoint ?? "");
+  const [cloakStrict, setCloakStrict] = useState(!!initial?.cloak?.strict_mode);
+  const [cloakReminder, setCloakReminder] = useState(!!initial?.cloak?.caller_system_as_reminder);
+  const [cloakPrefix, setCloakPrefix] = useState(initial?.cloak?.system_prompt_prefix ?? "");
+  const [cloakCache, setCloakCache] = useState(initial?.cloak?.cache_ttl ?? "");
+  const [cloakFingerprint, setCloakFingerprint] = useState(initial?.cloak?.fingerprint_profile ?? "");
+  const [cloakUa, setCloakUa] = useState(initial?.cloak?.user_agent ?? "");
+  const [cloakOriginator, setCloakOriginator] = useState(initial?.cloak?.originator ?? "");
+  const [cloakTimezone, setCloakTimezone] = useState(initial?.cloak?.timezone ?? "");
+  const [cloakDiagnostics, setCloakDiagnostics] = useState<"default" | "on" | "off">(
+    initial?.cloak?.inject_diagnostics === undefined ? "default" : initial.cloak.inject_diagnostics ? "on" : "off",
+  );
+  const [cloakWords, setCloakWords] = useState((initial?.cloak?.sensitive_words ?? []).join(", "));
+  const [cloakReplace, setCloakReplace] = useState((initial?.cloak?.sensitive_words_replace ?? []).map(([a, b]) => `${a} => ${b}`).join("\n"));
+  const [cloakPatterns, setCloakPatterns] = useState((initial?.cloak?.sensitive_patterns_replace ?? []).map((r) => `${r.pattern} => ${r.replacement}`).join("\n"));
+  const [priority, setPriority] = useState(initial?.priority === undefined ? "" : String(initial.priority));
+  const [weight, setWeight] = useState(initial?.weight === undefined ? "" : String(initial.weight));
+  const [disableCooling, setDisableCooling] = useState(initial?.disable_cooling === true);
+  const cloakShown = kind === "anthropic" || (kind === "subscription" && (initial?.provider === "claude" || initial?.provider === "codex")) || initial?.cloak !== undefined;
   // Nothing to authenticate with, for a kind that needs it: said before it's saved.
   const keyless = !preset.key.optional && !fromOp && !(sealed && !clearKey) && !key.trim();
   const box = useRef<HTMLFormElement>(null);
@@ -82,6 +113,42 @@ export function UpstreamEditor({
       if (at <= 0) return setProblem(`${JSON.stringify(line)}: write a header as name: value`);
       parsedHeaders.push([line.slice(0, at).trim(), line.slice(at + 1).trim()]);
     }
+    const replacements = (text: string): [string, string][] | string => {
+      const out: [string, string][] = [];
+      for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+        const at = line.indexOf("=>");
+        if (at <= 0) return `${JSON.stringify(line)}: write a replacement as from => to`;
+        out.push([line.slice(0, at).trim(), line.slice(at + 2).trim()]);
+      }
+      return out;
+    };
+    const literal = replacements(cloakReplace);
+    if (typeof literal === "string") return setProblem(literal);
+    const patterns: CloakPatternReplace[] = [];
+    for (const line of cloakPatterns.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const at = line.indexOf("=>");
+      if (at <= 0) return setProblem(`${JSON.stringify(line)}: write a regex replacement as pattern => replacement`);
+      patterns.push({ pattern: line.slice(0, at).trim(), replacement: line.slice(at + 2).trim() });
+    }
+    let cloak: CloakSpec | undefined;
+    if (cloakMode !== "default") {
+      cloak = {
+        mode: cloakMode,
+        ...(cloakStrict ? { strict_mode: true } : {}),
+        ...(cloakEntrypoint ? { entrypoint: cloakEntrypoint } : {}),
+        ...(cloakPrefix.trim() ? { system_prompt_prefix: cloakPrefix } : {}),
+        ...(cloakReminder ? { caller_system_as_reminder: true } : {}),
+        ...(cloakCache ? { cache_ttl: cloakCache } : {}),
+        ...(cloakFingerprint ? { fingerprint_profile: cloakFingerprint } : {}),
+        ...(cloakUa.trim() ? { user_agent: cloakUa.trim() } : {}),
+        ...(cloakOriginator.trim() ? { originator: cloakOriginator.trim() } : {}),
+        ...(cloakTimezone.trim() ? { timezone: cloakTimezone.trim() } : {}),
+        ...(cloakDiagnostics === "default" ? {} : { inject_diagnostics: cloakDiagnostics === "on" }),
+        ...(cloakWords.trim() ? { sensitive_words: cloakWords.split(",").map((w) => w.trim()).filter(Boolean) } : {}),
+        ...(literal.length ? { sensitive_words_replace: literal } : {}),
+        ...(patterns.length ? { sensitive_patterns_replace: patterns } : {}),
+      };
+    }
     const spec: UpstreamSpec = {
       id: initial?.id ?? upstreamId(name || preset.label, taken),
       name: name.trim() || preset.label,
@@ -95,6 +162,11 @@ export function UpstreamEditor({
       ...(parsedHeaders.length ? { headers: parsedHeaders } : {}),
       ...(fromOp ? { key_ref: ref } : {}),
       ...(initial?.disabled ? { disabled: true } : {}),
+      ...(initial?.provider ? { provider: initial.provider } : {}),
+      ...(cloak ? { cloak } : {}),
+      ...(priority.trim() !== "" ? { priority: Number(priority) } : {}),
+      ...(weight.trim() !== "" ? { weight: Number(weight) } : {}),
+      ...(disableCooling ? { disable_cooling: true } : {}),
     };
     if (fromOp && !ref.trim()) return setProblem("Enter the op:// or roll:// reference, or turn off From a reference.");
     const checked = checkUpstream(spec);
@@ -198,6 +270,108 @@ export function UpstreamEditor({
           On my network
         </label>
       </div>
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        <Labeled label="Priority" hint="Higher is preferred; ties follow the list order.">
+          <input aria-label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)} placeholder="0" inputMode="numeric" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+        </Labeled>
+        <Labeled label="Weight" hint="Share under weighted round robin; 0 excludes this upstream there.">
+          <input aria-label="Weight" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder="1" inputMode="numeric" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+        </Labeled>
+        <label className="flex items-end gap-2 pb-2 text-[12px] text-muted">
+          <Switch size="sm" checked={disableCooling} onCheckedChange={setDisableCooling} aria-label="Don't cool this upstream down after a 429" />
+          No 429 cool-down
+        </label>
+      </div>
+      {cloakShown && (
+        <div className="space-y-3 rounded-lg border border-line-2 bg-raised/40 px-3 py-3">
+          <Labeled
+            label="Request cloaking"
+            hint="Present non-native clients as the provider's own client (CLIProxyAPI's cloaking). Default: Claude subscriptions cloak as Claude Code, Codex as Codex; Anthropic API keys stay caller-owned. This can affect provider terms and account risk."
+          >
+            <select
+              aria-label="Cloak mode"
+              value={cloakMode}
+              onChange={(e) => setCloakMode(e.target.value as CloakMode | "default")}
+              className={cn(field, "w-full")}
+            >
+              <option value="default">Default (provider's usual behavior)</option>
+              {CLOAK_MODES.map((m) => (
+                <option key={m} value={m}>
+                  {m === "auto" ? "Auto (non-native clients)" : m === "always" ? "Always" : m === "never" ? "Never" : "Uncloak (strip Claude Code identity)"}
+                </option>
+              ))}
+            </select>
+          </Labeled>
+          {cloakMode !== "default" && (
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Labeled label="Entrypoint" hint="Claude Code's entrypoint (CLI or SDK CLI).">
+                  <select aria-label="Cloak entrypoint" value={cloakEntrypoint} onChange={(e) => setCloakEntrypoint(e.target.value)} className={cn(field, "w-full")}>
+                    <option value="">Default (cli)</option>
+                    <option value="cli">cli</option>
+                    <option value="sdk-cli">sdk-cli</option>
+                  </select>
+                </Labeled>
+                <Labeled label="Cache TTL" hint="Prompt cache TTL on cloaked requests.">
+                  <select aria-label="Cloak cache TTL" value={cloakCache} onChange={(e) => setCloakCache(e.target.value)} className={cn(field, "w-full")}>
+                    <option value="">Default</option>
+                    <option value="5m">5m</option>
+                    <option value="1h">1h</option>
+                  </select>
+                </Labeled>
+                <Labeled label="Fingerprint profile" hint="Claude: give an API key the Claude Code CLI fingerprint.">
+                  <select aria-label="Cloak fingerprint profile" value={cloakFingerprint} onChange={(e) => setCloakFingerprint(e.target.value)} className={cn(field, "w-full")}>
+                    <option value="">Default (caller-owned)</option>
+                    <option value="claude-code-cli">claude-code-cli</option>
+                  </select>
+                </Labeled>
+                <Labeled label="Inject diagnostics" hint="Claude: add the CLI's diagnostics field and cache-diagnosis beta.">
+                  <select aria-label="Cloak diagnostics" value={cloakDiagnostics} onChange={(e) => setCloakDiagnostics(e.target.value as "default" | "on" | "off")} className={cn(field, "w-full")}>
+                    <option value="default">Default</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </Labeled>
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-2 text-[12px] text-muted">
+                <label className="flex items-center gap-2">
+                  <Switch size="sm" checked={cloakStrict} onCheckedChange={setCloakStrict} aria-label="Cloak strict mode" />
+                  Strict mode (drop caller system prompt)
+                </label>
+                <label className="flex items-center gap-2">
+                  <Switch size="sm" checked={cloakReminder} onCheckedChange={setCloakReminder} aria-label="Caller system as reminder" />
+                  Caller system as reminder
+                </label>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Labeled label="User agent" hint="The client identity presented upstream.">
+                  <input aria-label="Cloak user agent" value={cloakUa} onChange={(e) => setCloakUa(e.target.value)} placeholder="Provider default" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+                </Labeled>
+                <Labeled label="Originator (Codex)" hint="Codex's originator header when cloaked.">
+                  <input aria-label="Cloak originator" value={cloakOriginator} onChange={(e) => setCloakOriginator(e.target.value)} placeholder="codex-tui" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+                </Labeled>
+                <Labeled label="Timezone" hint="Claude's currentDate timezone on cloaked requests.">
+                  <input aria-label="Cloak timezone" value={cloakTimezone} onChange={(e) => setCloakTimezone(e.target.value)} placeholder="Asia/Singapore" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+                </Labeled>
+              </div>
+              <Labeled label="System prompt prefix" hint="Extra system text inserted after the provider's identity blocks.">
+                <textarea aria-label="Cloak system prompt prefix" value={cloakPrefix} onChange={(e) => setCloakPrefix(e.target.value)} rows={2} placeholder="Optional" spellCheck={false} className={cn(field, "h-auto w-full resize-y py-1.5 font-mono text-[12px]")} />
+              </Labeled>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Labeled label="Sensitive words" hint="Comma-separated words to obfuscate in system and message text.">
+                  <input aria-label="Cloak sensitive words" value={cloakWords} onChange={(e) => setCloakWords(e.target.value)} placeholder="proxy, gateway" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+                </Labeled>
+                <Labeled label="Literal replacements" hint="One per line: from => to.">
+                  <textarea aria-label="Cloak literal replacements" value={cloakReplace} onChange={(e) => setCloakReplace(e.target.value)} rows={2} placeholder="from => to" spellCheck={false} className={cn(field, "h-auto w-full resize-y py-1.5 font-mono text-[12px]")} />
+                </Labeled>
+              </div>
+              <Labeled label="Regex replacements" hint="One per line: pattern => replacement (RE2-compatible).">
+                <textarea aria-label="Cloak regex replacements" value={cloakPatterns} onChange={(e) => setCloakPatterns(e.target.value)} rows={2} placeholder="pattern => replacement" spellCheck={false} className={cn(field, "h-auto w-full resize-y py-1.5 font-mono text-[12px]")} />
+              </Labeled>
+            </div>
+          )}
+        </div>
+      )}
       <Labeled label="Headers (optional)" hint="One per line, name: value. Sent with every request to it; never a key.">
         <textarea aria-label="Headers" value={headers} onChange={(e) => setHeaders(e.target.value)} rows={1} placeholder="openai-organization: org-…" spellCheck={false} className={cn(field, "h-auto w-full resize-y py-1.5 font-mono text-[12px]")} />
       </Labeled>
