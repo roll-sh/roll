@@ -350,7 +350,7 @@ pub(crate) struct Ddl<'c, 'a> {
     pub creating_foreign: Option<crate::catalog::ForeignTableDef>,
     /// CREATE TABLE: generated columns whose expressions are checked once every column
     /// exists (column name, expression as written).
-    pub defer_generated: Option<Vec<(String, Option<pb::Node>)>>,
+    pub defer_generated: Option<Vec<(String, pb::Node)>>,
     /// CREATE TABLE: column defaults, cooked once the relation exists (cookDefault in
     /// AddRelationNewConstraints): (column, expression as written, its type).
     pub defer_defaults: Option<Vec<(String, pb::Node, crate::types::DataType)>>,
@@ -361,6 +361,9 @@ pub(crate) struct Ddl<'c, 'a> {
     /// statement found it, which every USING reads, and the conversions (column, over that
     /// row) made in its one rewrite at the end (ATRewriteTable).
     pub combined_types: Option<(Arc<crate::catalog::Table>, Vec<(usize, crate::sql::expr::Expr)>)>,
+    /// ALTER COLUMN TYPE: the definitions that use the columns, as they printed under the old
+    /// types, stored anew once the new ones are all in place (`Ddl::store_reprints`).
+    pub(super) reprints: Vec<(stored::Reprint, String)>,
     /// ATTACH PARTITION matching the partition's indexes to its parent's
     /// (AttachPartitionEnsureIndexes): an invalid one isn't taken. (CREATE INDEX on the
     /// parent takes it, and is invalid itself then.)
@@ -402,6 +405,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             defer_defaults: None,
             merge_notices: Vec::new(),
             combined_types: None,
+            reprints: Vec::new(),
             attaching: false,
             lock_nowait: false,
             measured_xmin: Default::default(),
@@ -1095,7 +1099,6 @@ impl<'c, 'a> Ddl<'c, 'a> {
     fn prepare_save(&mut self) {
         extension::prune_members(&mut self.cat);
         let before = self.edited_from();
-        self.qualify_new_exprs(&before);
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
         self.prune_acls(&before);

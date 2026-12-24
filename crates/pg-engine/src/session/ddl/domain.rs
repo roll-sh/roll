@@ -174,7 +174,7 @@ impl Ddl<'_, '_> {
                     let mut b = self.binder();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &d.base, &d.name)?;
-                    nd.default = Some(ast::deparse_expr(e)?);
+                    nd.default = Some(self.store_default(e, &d.base, &d.name)?);
                 }
                 None => nd.default = None,
             },
@@ -226,7 +226,7 @@ impl Ddl<'_, '_> {
                         self.binder()
                             .bind_domain_check(e, &d.base)
                             .map_err(|e| e.without_position())?;
-                        let sql = ast::deparse_expr(e)?;
+                        let sql = self.store_domain_check(e, &d.base)?;
                         let name = if c.conname.is_empty() {
                             let base = format!("{}_check", d.name);
                             let mut n = base.clone();

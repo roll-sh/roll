@@ -8,7 +8,7 @@ use crate::catalog::{Catalog, ConstraintKind, IndexKey, Relation, quote_ident};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::binder::ast::parse_expr;
-use crate::sql::ruleutils::{Stored, bind_stored, column_names, deparse, stored_expr};
+use crate::sql::ruleutils::{Stored, bind_stored, column_names, deparse, printed_expr, stored_expr};
 use crate::txn::locks::{LockMode, WaitPolicy};
 use crate::txn::CatalogSeen;
 use crate::types::array::ArrayValue;
@@ -2049,11 +2049,11 @@ fn pg_get_expr(a: &[Value], c: &FnCtx) -> Result<Value> {
             }
         }
     }
-    let shown = rel.and_then(|rel| stored_expr(c.exec, rel, t, Stored::Plain, pretty));
+    let shown = rel.and_then(|rel| printed_expr(c.exec, rel, t, pretty));
     Ok(text(shown.unwrap_or_else(|| t.to_string())))
 }
-/// What a catalog column showing node tree `tree` (`sql::nodetree`) holds it for, as the
-/// text the column holds beyond what the trees model: one of relation `rel`'s expressions
+/// What a catalog column showing node tree `tree` (`sql::nodetree`) holds it for, as it prints:
+/// one of relation `rel`'s expressions
 /// (policies, CHECK constraints, index keys and predicates, triggers' WHEN), or with no
 /// relation a domain's default or a function's parameter defaults.
 fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Table>>, tree: &str) -> Option<String> {
@@ -2084,7 +2084,7 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
             let typed: Vec<(&str, &T)> =
                 f.args.iter().zip(&f.defaults).filter_map(|((_, ty), d)| Some((d.as_deref()?, ty))).collect();
             if default_exprs_tree(ctx, &typed, true).as_deref() == Some(tree) {
-                return Some(typed.iter().map(|(d, _)| *d).collect::<Vec<_>>().join(", "));
+                return Some(typed.iter().map(|(d, ty)| shown_arg_default(ctx, d, ty)).collect::<Vec<_>>().join(", "));
             }
         }
         return None;
@@ -2092,7 +2092,7 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
     for p in cat.policies.values().filter(|p| p.table == rel.oid) {
         for q in p.qual.iter().chain(p.with_check.iter()) {
             if policy_expr_tree(ctx, rel, q).as_deref() == Some(tree) {
-                return Some(q.clone());
+                return Some(stored_expr(ctx, rel, q, Stored::Plain, false).unwrap_or_else(|| q.clone()));
             }
         }
     }
@@ -2204,12 +2204,8 @@ fn builtin_arguments(d: &super::FuncDef) -> String {
 
 /// `print_function_arguments`: modes, names, types and (optionally) defaults; TABLE
 /// columns are part of the result instead.
-fn function_arguments(
-    cat: &Catalog,
-    f: &crate::catalog::Function,
-    defaults: bool,
-    search_path: &[String],
-) -> String {
+fn function_arguments(ctx: &ExecCtx, cat: &Catalog, f: &crate::catalog::Function, defaults: bool) -> String {
+    let search_path = &ctx.search_path;
     // An ordered-set aggregate's aggregated arguments follow ORDER BY (a merged VARIADIC
     // one is printed on both sides).
     let order_by = f
@@ -2262,13 +2258,18 @@ fn function_arguments(
         };
         if mode != 'o' {
             if defaults && let Some(Some(d)) = f.defaults.get(input) {
-                s.push_str(&format!(" DEFAULT {d}"));
+                s.push_str(&format!(" DEFAULT {}", shown_arg_default(ctx, d, &f.args[input].1)));
             }
             input += 1;
         }
         parts.push(s);
     }
     parts.join(", ")
+}
+
+/// Parameter default `d` (as stored) as it prints.
+fn shown_arg_default(ctx: &ExecCtx, d: &str, ty: &T) -> String {
+    crate::sql::ruleutils::domain_default(ctx, ty, d).unwrap_or_else(|| d.to_string())
 }
 
 /// `print_function_rettype`.
@@ -2395,7 +2396,7 @@ fn pg_get_function_arguments(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Ok(text(args));
     }
     if let Some(f) = cat.functions.get(&oid) {
-        return Ok(text(function_arguments(&cat, f, true, &c.exec.search_path)));
+        return Ok(text(function_arguments(c.exec, &cat, f, true)));
     }
     if let Some(v) = builtin_proc_text(oid, 0) {
         return Ok(v);
@@ -2412,12 +2413,7 @@ fn pg_get_function_identity_arguments(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Ok(text(args));
     }
     if let Some(f) = cat.functions.get(&oid) {
-        return Ok(text(function_arguments(
-            &cat,
-            f,
-            false,
-            &c.exec.search_path,
-        )));
+        return Ok(text(function_arguments(c.exec, &cat, f, false)));
     }
     if let Some(v) = builtin_proc_text(oid, 1) {
         return Ok(v);
@@ -2695,7 +2691,7 @@ fn pg_get_functiondef(a: &[Value], c: &FnCtx) -> Result<Value> {
         if f.procedure { "PROCEDURE" } else { "FUNCTION" },
         quote_ident(cat.schema_name(f.schema)),
         quote_ident(&f.name),
-        function_arguments(&cat, f, true, &c.exec.search_path),
+        function_arguments(c.exec, &cat, f, true),
     );
     if !f.procedure {
         s.push_str(&format!(

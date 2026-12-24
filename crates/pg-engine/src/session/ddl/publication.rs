@@ -423,7 +423,7 @@ impl Ddl<'_, '_> {
             };
             b.coerce_bool_at(e, "PUBLICATION WHERE", &w)?;
             self.check_rowfilter(t, &w)?;
-            r.qual = Some(crate::sql::binder::ast::deparse_expr(&w)?);
+            r.qual = Some(self.store_over(t, &w, Clause::Where)?);
         }
         Ok(())
     }

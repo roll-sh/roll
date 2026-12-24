@@ -800,6 +800,20 @@ impl Plugin for PgOutput {
     }
 }
 
+/// A publication's row filter over a row (pgoutput_row_filter_exec_expr): the stored expression,
+/// which names what it uses whatever the session's search path finds. NULL is false.
+pub(super) fn row_passes(ctx: &crate::exec::ExecCtx, rel: &RelDesc, qual: &str, row: &[Value]) -> Result<bool> {
+    let cols: Vec<crate::sql::plan::OutCol> = (rel.cols.iter().enumerate())
+        .map(|(i, c)| {
+            let name = if c.dropped { format!("........pg.dropped.{}........", i + 1) } else { c.name.clone() };
+            crate::sql::plan::OutCol::new(name, c.ty.clone())
+        })
+        .collect();
+    let row: Vec<Value> = (0..cols.len()).map(|i| row.get(i).cloned().unwrap_or(Value::Null)).collect();
+    let e = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_row_filter(&rel.name, &cols, qual)?;
+    Ok(crate::sql::expr::eval(&e, &row, ctx)? == Value::Bool(true))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -223,6 +223,42 @@ impl Deparser<'_, '_> {
     }
 }
 
+/// generate_function_name: function `oid`, of `schema`, called with `inputs`: its bare name when
+/// that finds it along the path, else qualified.
+pub(crate) fn shown_function(cat: &crate::catalog::Catalog, search_path: &[String], oid: u32, schema: u32, name: &str, inputs: &[DataType]) -> String {
+    use crate::sql::func::{FuncDef, candidate_def, registry, select_candidate};
+    use std::sync::Arc;
+    let builtin = schema == crate::catalog::PG_CATALOG_OID;
+    if cat.functions_named(name).len() <= usize::from(!builtin) && (builtin || !registry().funcs.contains_key(name) && !crate::exec::agg::is_aggregate(name)) {
+        return quote_ident(name);
+    }
+    let path = cat.routine_path(search_path);
+    let at = |s: u32| path.iter().position(|p| *p == s);
+    let mut cands: Vec<(usize, Arc<FuncDef>)> = Vec::new();
+    if let Some(i) = at(crate::catalog::PG_CATALOG_OID) {
+        let aggs = crate::exec::agg::agg_registry().sigs(name);
+        cands.extend(registry().funcs.get(name).into_iter().flatten().cloned().chain(aggs).map(|d| (i, d)));
+    }
+    for f in cat.functions_named(name) {
+        if let Some(i) = at(f.schema) {
+            let mut d = (*candidate_def(f.oid, f.args.iter().map(|a| a.1.clone()).collect(), f.ret.clone())).clone();
+            d.variadic = f.is_variadic();
+            cands.push((i, Arc::new(d)));
+        }
+    }
+    let seen = |i: usize, d: &FuncDef| !cands.iter().any(|(j, e)| *j < i && e.args == d.args && e.variadic == d.variadic);
+    let visible: Vec<Arc<FuncDef>> = cands.iter().filter(|(i, d)| seen(*i, d)).map(|(_, d)| d.clone()).collect();
+    match select_candidate(&visible, inputs, false) {
+        // (What this resolution doesn't cover, a call with defaults, say: by its visibility.)
+        Ok(Some(r)) if r.def.oid != oid => {}
+        _ if at(schema).is_none() => {}
+        _ => return quote_ident(name),
+    }
+    let schema = cat.schema_name(schema);
+    let schema = if schema.starts_with("pg_temp_") { "pg_temp" } else { schema };
+    format!("{}.{}", quote_ident(schema), quote_ident(name))
+}
+
 fn is_operator(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || name.starts_with("OPERATOR(")
 }
@@ -1204,9 +1240,13 @@ impl Deparser<'_, '_> {
                         let i = r.fn_oids.iter().take(5).position(|o| *o == def.oid)?;
                         Some(if i < 2 { r.schema } else { self.cat.multirange_schema(r) })
                     });
+                let inputs = || args.iter().map(Expr::ty).collect::<Vec<_>>();
                 let name = match self.cat.functions.get(&def.oid) {
                     Some(f) if f.name == def.name => {
-                        self.cat.function_name(f, &self.ctx.search_path)
+                        match self.cat.function_name(f, &self.ctx.search_path) {
+                            n if n == quote_ident(&f.name) => shown_function(self.cat, &self.ctx.search_path, f.oid, f.schema, &f.name, &inputs()),
+                            n => n,
+                        }
                     }
                     None if let Some(schema) = ctor => {
                         self.cat.qualified_name(schema, def.name, &self.ctx.search_path)
@@ -1218,7 +1258,13 @@ impl Deparser<'_, '_> {
                     {
                         format!("information_schema.{}", quote_ident(def.name))
                     }
-                    _ => quote_ident(def.name),
+                    // (A user's function in language internal, planned as the built-in it runs but
+                    // under its own name: `Binder::user_call`.)
+                    _ if !super::binder::pin::builtin_function(def.name) => {
+                        let user = self.cat.functions_named(def.name).find(|f| f.args.iter().map(|a| &a.1).eq(def.args.iter()));
+                        user.map_or_else(|| quote_ident(def.name), |f| self.cat.function_name(f, &self.ctx.search_path))
+                    }
+                    _ => shown_function(self.cat, &self.ctx.search_path, def.oid, crate::catalog::PG_CATALOG_OID, def.name, &inputs()),
                 };
                 self.buf.push_str(&name);
                 self.buf.push('(');
@@ -1892,7 +1938,9 @@ impl Deparser<'_, '_> {
             // Quoted (and qualified) when bound.
             self.buf.push_str(a.def.sig.name);
         } else {
-            self.buf.push_str(&quote_ident(a.def.sig.name));
+            let inputs: Vec<DataType> = a.args.iter().map(Expr::ty).collect();
+            let sig = &a.def.sig;
+            self.buf.push_str(&shown_function(self.cat, &self.ctx.search_path, sig.oid, crate::catalog::PG_CATALOG_OID, sig.name, &inputs));
         }
         self.buf.push('(');
         if a.distinct {
@@ -2186,6 +2234,22 @@ pub fn stored_expr(
     kind: Stored,
     pretty: bool,
 ) -> Option<String> {
+    print_exprs(ctx, table, super::binder::ast::parse_exprs(sql).ok()?, kind, pretty)
+}
+
+/// `stored_expr` of an expression already printed under the session's search path (what
+/// pg_attrdef.adbin shows), printed again.
+pub fn printed_expr(ctx: &ExecCtx, table: &std::sync::Arc<crate::catalog::Table>, shown: &str, pretty: bool) -> Option<String> {
+    print_exprs(ctx, table, super::binder::ast::parse_written_exprs(shown).ok()?, Stored::Plain, pretty)
+}
+
+fn print_exprs(
+    ctx: &ExecCtx,
+    table: &std::sync::Arc<crate::catalog::Table>,
+    exprs: Vec<pg_query::protobuf::Node>,
+    kind: Stored,
+    pretty: bool,
+) -> Option<String> {
     // (System columns, `tableoid`, follow the table's: `bind_over_table`.)
     let mut cols = column_names(table);
     cols.extend(crate::exec::scan::SYS_COLS.iter().map(|(n, _)| n.to_string()));
@@ -2193,7 +2257,7 @@ pub fn stored_expr(
     // (Its whole-row reference shows as `table.*`.)
     let prev = STORED_TABLE.replace(Some((table.rowtype, table.name.clone())));
     let _restore = Restore(prev);
-    for node in super::binder::ast::parse_exprs(sql).ok()? {
+    for node in exprs {
         let plain = bind_stored(ctx, table, &node, kind).and_then(|e| deparse(&e, &cols, ctx, pretty));
         // With a subquery (a policy's), printed as the view printer prints one.
         out.push(match plain {

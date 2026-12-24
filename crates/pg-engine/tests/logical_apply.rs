@@ -322,20 +322,38 @@ fn run_as_owner_and_privileges() {
 }
 
 /// Publication row filters and column lists end to end: the initial copy takes only the rows
-/// the filters pass (through COPY (SELECT ...)) and the listed columns, the stream likewise.
+/// the filters pass (through COPY (SELECT ...)) and the listed columns, the stream likewise. A
+/// search path that finds somebody's own `=` and `%` first changes neither.
 #[test]
 fn row_filters_and_column_lists() {
     let mut x = pair();
     x.both("CREATE TABLE f (id int PRIMARY KEY, v text, secret text, n int)");
     rows(&mut x.p, "INSERT INTO f SELECT g, 'v' || g, 's' || g, g FROM generate_series(1, 100) g");
     rows(&mut x.p, "CREATE PUBLICATION pf FOR TABLE f (id, v, n) WHERE (id % 2 = 0)");
+    for sql in [
+        "CREATE SCHEMA evil",
+        "CREATE FUNCTION evil.yes(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'",
+        "CREATE FUNCTION evil.zero(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 0'",
+        "CREATE OPERATOR evil.= (FUNCTION = evil.yes, LEFTARG = int, RIGHTARG = int)",
+        "CREATE OPERATOR evil.% (FUNCTION = evil.zero, LEFTARG = int, RIGHTARG = int)",
+        "ALTER ROLE postgres SET search_path = evil, pg_catalog, public",
+    ] {
+        rows(&mut x.p, sql);
+    }
+    rows(&mut x.p, "SELECT 'init' FROM pg_create_logical_replication_slot('sql', 'pgoutput')");
     x.subscribe("s", "pf", "copy_data = true");
     wait_for(&mut x.s, "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'", &rows(&mut x.p, "SELECT 0::bigint"));
     rows(&mut x.p, "INSERT INTO f VALUES (101, 'odd', 'x', 101), (102, 'even', 'x', 102)");
     rows(&mut x.p, "UPDATE f SET v = v || '!', n = n + 1 WHERE id IN (3, 4)");
     rows(&mut x.p, "DELETE FROM f WHERE id IN (6, 7)");
     x.same("SELECT id, v, NULL::text, n FROM f WHERE id % 2 = 0 ORDER BY id");
-    assert_eq!(rows(&mut x.s, "SELECT count(*) FROM f WHERE secret IS NOT NULL"), vec!["[Int8(0)]".to_string()]);
+    assert_eq!(rows(&mut x.s, "SELECT count(*) FROM f WHERE id % 2 = 1 OR secret IS NOT NULL"), vec!["[Int8(0)]".to_string()]);
+    // (The SQL functions decode in the session, whose path this is: a transaction with the insert
+    // of 102, one with the update of 4, one with the delete of 6.)
+    rows(&mut x.p, "SET search_path = evil, pg_catalog, public");
+    let kinds = "SELECT string_agg(chr(get_byte(data, 0)), '' ORDER BY n) FROM pg_logical_slot_peek_binary_changes('sql', NULL, NULL, \
+                 'proto_version', '1', 'publication_names', 'pf') WITH ORDINALITY AS c(lsn, xid, data, n)";
+    assert_eq!(rows(&mut x.p, kinds), vec!["[Text(\"BRICBUCBDC\")]".to_string()]);
 }
 
 /// streaming = parallel: streamed transactions go to a parallel apply worker (its

@@ -3,6 +3,7 @@
 //! check_new_partition_bound do), and ATTACH / DETACH PARTITION.
 
 use super::Ddl;
+use super::table::{CheckExpr, UNSTORED};
 use crate::catalog::partition::{Datum, const_text, fits};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum,
@@ -227,7 +228,7 @@ impl Ddl<'_, '_> {
                         }
                         PartKeyCol {
                             col: None,
-                            expr: Some(ast::deparse_expr(node)?),
+                            expr: Some(self.store_over(&ta, node, Clause::IndexExpr)?),
                             ty: e.ty(),
                             collation,
                             opclass,
@@ -1452,11 +1453,16 @@ impl Ddl<'_, '_> {
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     let ty = t.columns[idx].ty.clone();
-                    match &mut self.defer_defaults {
-                        Some(v) => v.push((cd.colname.clone(), e.clone(), ty)),
-                        None => self.check_default(e, &ty, &cd.colname)?,
-                    }
-                    t.columns[idx].default = Some(ast::deparse_expr(e)?);
+                    t.columns[idx].default = Some(match &mut self.defer_defaults {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone(), ty));
+                            UNSTORED.into()
+                        }
+                        None => {
+                            self.check_default(e, &ty, &cd.colname)?;
+                            self.store_default(e, &ty, &cd.colname)?
+                        }
+                    });
                     t.columns[idx].def_oid = 0;
                 }
                 C::ConstrNotnull => {
@@ -1471,8 +1477,7 @@ impl Ddl<'_, '_> {
                 }
                 C::ConstrCheck => pending.push(Pending::Check {
                     name: conname,
-                    expr: ast::deparse_expr(c.raw_expr.as_deref().unwrap())?,
-                    raw: c.raw_expr.clone(),
+                    expr: CheckExpr::written(c),
                     col: Some(idx),
                     not_valid: c.skip_validation || !c.is_enforced,
                     no_inherit: c.is_no_inherit,
@@ -1520,8 +1525,14 @@ impl Ddl<'_, '_> {
                         .detail(super::inherit::kind_detail(&t.columns[idx], &local)));
                     }
                     // The partition computes it its own way.
-                    t.columns[idx].generated =
-                        Some(ast::deparse_expr(c.raw_expr.as_deref().unwrap())?);
+                    let e = c.raw_expr.as_deref().unwrap();
+                    t.columns[idx].generated = Some(match &mut self.defer_generated {
+                        Some(v) => {
+                            v.push((cd.colname.clone(), e.clone()));
+                            UNSTORED.into()
+                        }
+                        None => self.store_generated(&Arc::new(t.clone()), idx, e)?,
+                    });
                 }
                 C::ConstrIdentity => {
                     return Err(Error::new(

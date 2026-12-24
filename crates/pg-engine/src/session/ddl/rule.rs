@@ -118,9 +118,8 @@ impl Ddl<'_, '_> {
         if s.actions.is_empty() && !s.instead {
             return Ok("CREATE RULE".into());
         }
-        let qual = s.where_clause.as_deref().map(ast::deparse_expr).transpose()?;
         // The rule names its objects for good (its tree holds their oids).
-        let (qual, actions) = self.qualified_rule(&table, event, s.instead, qual, actions);
+        let (qual, actions) = self.store_rule(&table, event, s.instead, s.where_clause.as_deref(), actions)?;
         let existing = self
             .cat
             .rules
@@ -253,7 +252,8 @@ impl Ddl<'_, '_> {
             )));
         }
         let mut nv = (*v).clone();
-        nv.query = ast::deparse_stmt(&s.actions[0])?;
+        let names: Vec<String> = nv.columns.iter().map(|c| c.0.clone()).collect();
+        nv.query = self.store_view_query(&s.actions[0], &cols, &names)?;
         self.cat.put_view(nv);
         self.save()?;
         Ok("CREATE RULE".into())

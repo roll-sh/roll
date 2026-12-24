@@ -4,6 +4,7 @@
 //! transaction's data, so DDL is transactional.
 
 pub mod acl;
+pub mod bare_names;
 pub mod btsim;
 pub mod comments;
 pub mod depend;
@@ -2048,6 +2049,10 @@ pub struct Catalog {
     /// values). Opening a database of an older one re-keys those tables' rows.
     #[serde(default)]
     pub storage_format: u32,
+    /// How stored definitions name users' objects (`bare_names::NAMES_FORMAT`; 0: some by their
+    /// bare name). Opening a database of an older one gives them their schemas.
+    #[serde(default)]
+    pub names_format: u32,
     /// The format the catalog was stored in (`persist::CATALOG_FORMAT`; 0: one JSON value),
     /// as loaded: the header record writes its own.
     #[serde(default, skip_serializing)]
@@ -2437,6 +2442,12 @@ pub const PREDEFINED_ROLES: &[(u32, &str)] = &[
     (6392, "pg_signal_autovacuum_worker"),
 ];
 
+/// Whether pg_catalog has a function (or aggregate) `name` whose arguments `is` takes.
+fn builtin_function_args(name: &str, is: impl Fn(&[DataType]) -> bool) -> bool {
+    let funcs = crate::sql::func::registry().funcs.get(name).into_iter().flatten().any(|d| is(&d.args));
+    funcs || crate::exec::agg::agg_registry().sigs(name).iter().any(|d| is(&d.args))
+}
+
 impl Catalog {
     /// A fresh database: pg_catalog, information_schema, public, and the bootstrap role.
     pub fn bootstrap(owner_name: &str) -> Catalog {
@@ -2444,6 +2455,7 @@ impl Catalog {
             next_oid: FIRST_USER_OID,
             index_key_format: crate::storage::keys::INDEX_KEY_FORMAT,
             storage_format: crate::storage::keys::STORAGE_FORMAT,
+            names_format: bare_names::NAMES_FORMAT,
             catalog_format: persist::CATALOG_FORMAT,
             ..Default::default()
         };
@@ -3093,6 +3105,16 @@ impl Catalog {
         out
     }
 
+    /// The schema of user-defined type `oid`.
+    pub fn type_schema(&self, oid: u32) -> Option<u32> {
+        let range = || self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| r.schema);
+        (self.base_types.get(&oid).map(|b| b.ty.schema))
+            .or_else(|| self.enums.get(&oid).map(|e| e.schema))
+            .or_else(|| self.domains.get(&oid).map(|d| d.schema))
+            .or_else(|| self.composites.get(&oid).map(|c| c.schema))
+            .or_else(range)
+    }
+
     /// The path functions and operators are looked up in: the temporary schema never is
     /// (unless named explicitly).
     pub fn routine_path(&self, search_path: &[String]) -> Vec<u32> {
@@ -3150,6 +3172,11 @@ impl Catalog {
 
     /// An operator's name as `regoper` shows it: qualified unless its schema is searched.
     pub fn operator_name(&self, o: &Operator, search_path: &[String]) -> String {
+        let builtin = |o: &Operator| {
+            let r = crate::sql::func::registry();
+            let ops = if o.left.is_some() { r.binops.get(o.name.as_str()) } else { r.prefix.get(o.name.as_str()) };
+            ops.into_iter().flatten().any(|d| d.args.iter().eq(o.left.iter().chain([&o.right])))
+        };
         let visible = self
             .effective_path(search_path)
             .iter()
@@ -3160,7 +3187,7 @@ impl Catalog {
                         && x.left.is_some() == o.left.is_some()
                         && x.right.same_base(&o.right)
                         && x.left.as_ref().map(|t| t.oid()) == o.left.as_ref().map(|t| t.oid())
-                })
+                }) || **sc == PG_CATALOG_OID && builtin(o)
             })
             .copied();
         if visible == Some(o.schema) {
@@ -4801,7 +4828,10 @@ impl Catalog {
             .effective_path(search_path)
             .into_iter()
             .filter(|s| !self.schema_name(*s).starts_with("pg_temp"))
-            .find(|s| self.functions_named(&f.name).any(|g| g.schema == *s && same(g)));
+            .find(|s| {
+                self.functions_named(&f.name).any(|g| g.schema == *s && same(g))
+                    || *s == PG_CATALOG_OID && builtin_function_args(&f.name, |a| a.iter().eq(f.args.iter().map(|a| &a.1)))
+            });
         if first == Some(f.schema) {
             quote_ident(&f.name)
         } else {

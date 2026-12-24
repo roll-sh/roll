@@ -1,6 +1,7 @@
 //! CREATE INDEX / VIEW / SEQUENCE / SCHEMA / TYPE / DOMAIN / FUNCTION / EXTENSION / ROLE,
 //! COMMENT, and DROP with dependency checks.
 
+use super::stored::Written;
 use super::table::{rowid_sequence, type_max};
 use super::{Ddl, def_elems, dotted, object_type_word};
 use crate::catalog::system;
@@ -765,7 +766,7 @@ impl Ddl<'_, '_> {
                     // (index_create's CheckAttributeType, under that name.)
                     check_column_type(&colname, &bx.ty())?;
                     name_parts.push(colname);
-                    (IndexKey::Expr(ast::deparse_expr(x)?), bx.ty())
+                    (IndexKey::Expr(self.store_over(&ta, x, Clause::IndexExpr)?), bx.ty())
                 }
             };
             let collation = names(&e.collation).last().cloned().or(top_coll);
@@ -918,7 +919,7 @@ impl Ddl<'_, '_> {
                         "functions in index predicate must be marked IMMUTABLE",
                     ));
                 }
-                Some(ast::deparse_expr(w)?)
+                Some(self.store_over(&ta, w, Clause::Check)?)
             }
             None => None,
         };
@@ -1278,10 +1279,7 @@ impl Ddl<'_, '_> {
         };
         let deps = self.view_deps(q);
         let names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
-        let query = match self.normalized_view_query(q, &bq.cols, &names) {
-            Some(text) => text,
-            None => ast::deparse_stmt(q)?,
-        };
+        let query = self.store_view_query(q, &bq.cols, &names)?;
         let view = ViewDef {
             oid,
             schema,
@@ -1494,7 +1492,7 @@ impl Ddl<'_, '_> {
                                     let mut b = self.binder();
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
                                     b.coerce_default(e, &ty, &cmd.name)?;
-                                    Some(ast::deparse_expr(d)?)
+                                    Some(self.store_default(d, &ty, &cmd.name)?)
                                 }
                                 None => None,
                             };
@@ -3237,7 +3235,7 @@ impl Ddl<'_, '_> {
                     let e = c.raw_expr.as_deref().unwrap();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &base, &name)?;
-                    d.default = Some(ast::deparse_expr(e)?);
+                    d.default = Some(self.store_default(e, &base, &name)?);
                 }
                 C::ConstrCheck => {
                     if c.is_no_inherit {
@@ -3299,7 +3297,7 @@ impl Ddl<'_, '_> {
         for (cname, e) in pending_checks {
             // (Parsed without the statement's text: errors carry no position.)
             b.bind_domain_check(&e, &base).map_err(|e| e.without_position())?;
-            d.checks.push((cname, ast::deparse_expr(&e)?));
+            d.checks.push((cname, self.store_domain_check(&e, &base)?));
         }
         // Postgres makes the array type first, then the domain, then its constraints.
         d.array_oid = self.cat.alloc_oid();
@@ -3551,10 +3549,8 @@ impl Ddl<'_, '_> {
                                 .and_then(|e| b.coerce_assign(e, &ty, &fp.name))
                                 .ok()
                                 .and_then(|e| crate::sql::ruleutils::deparse(&e, &[], self.ctx, false));
-                            defaults.push(Some(match shown {
-                                Some(t) => t,
-                                None => ast::deparse_expr(d)?,
-                            }));
+                            let shown = shown.map_or(Written::Tree(d), Written::Printed);
+                            defaults.push(Some(self.store_default(shown, &ty, &fp.name)?));
                         }
                         None if defaults.iter().any(Option::is_some) => {
                             return Err(with_pos(
@@ -4064,28 +4060,26 @@ impl Ddl<'_, '_> {
         // A BEGIN ATOMIC body is analyzed as it is parsed; a string body by the language's
         // validator, once the function is in place (ProcedureCreate), so it may call itself.
         let atomic = s.sql_body.is_some();
-        if atomic {
-            self.validate_function(&f, true, shape)?;
-        }
-        // A SQL-standard body names its objects for good (prosqlbody holds their oids).
-        let f = self.qualified_body(f);
+        // (It names its objects for good: prosqlbody holds their oids.)
+        let f = if atomic {
+            self.check_sql_function(&f)?;
+            self.store_body(f)?
+        } else {
+            f
+        };
         self.store_function(s, f, tag, (!atomic).then_some(shape))
     }
 
     /// The language validator's checks of a new function's body (with check_function_bodies),
     /// run with the function's SET clauses in effect as Postgres has them (ProcedureCreate):
     /// its search_path resolves names in the body, and `SET check_function_bodies = off`
-    /// skips the checks. A BEGIN ATOMIC body is analyzed with the settings as they are,
-    /// always.
+    /// skips the checks. (A BEGIN ATOMIC body is analyzed with the settings as they are,
+    /// always: `check_sql_function`.)
     fn validate_function(
         &self,
         f: &Function,
-        atomic: bool,
         shape: Option<crate::plpgsql::parse::Shape>,
     ) -> Result<()> {
-        if atomic {
-            return self.check_sql_function(f);
-        }
         let off = |d: &Ddl| {
             matches!(
                 d.ctx
@@ -4120,13 +4114,14 @@ impl Ddl<'_, '_> {
 
     /// `fmgr_sql_validator`: a new SQL function's statements parsed and analyzed (with
     /// polymorphic arguments, only parsed), and its final statement checked against what it
-    /// returns (`check_sql_fn_retval`).
+    /// returns (`check_sql_fn_retval`). A SQL-standard body is as written here, not yet stored.
     fn check_sql_function(&self, f: &Function) -> Result<()> {
         use crate::sql::binder::ast::returning;
         let frame = crate::sql::binder::sql_fn_frame(f, crate::error::SqlFnAt::Checked);
         let at = |e: Error, off: usize| self.transpose_body(e, &f.body, off);
         self.ctx.sess.framed(frame, |_| {
-            let stmts = crate::sql::parse::parse_body(f);
+            let written = f.sql_body.is_some();
+            let stmts = if written { crate::sql::parse::parse(&f.body) } else { crate::sql::parse::parse_body(f) };
             for w in crate::sql::scs::take_warnings() {
                 self.ctx.notice(at(w, 0));
             }
@@ -4183,6 +4178,7 @@ impl Ddl<'_, '_> {
                     let text = crate::sql::parse::stmt_text(&f.body, raw)
                         .trim_end_matches(';')
                         .to_string();
+                    let own = if written { Some(ast::parse_written_stmt(&text)?) } else { None };
                     let one = Function {
                         body: text,
                         config: Vec::new(),
@@ -4196,7 +4192,10 @@ impl Ddl<'_, '_> {
                     // As parse analysis sees it: nothing folded, no function inlined.
                     let mut b = crate::sql::binder::Binder::new(self.ctx, Vec::new());
                     b.deparse = true;
-                    let (_, c) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &args))
+                    let (_, c) = crate::sql::scs::quietly(|| match &own {
+                        Some(n) => b.bind_written_body(&one, n, &args),
+                        None => b.bind_user_body(&one, &args),
+                    })
                         .map_err(|e| at(e, crate::sql::parse::stmt_offset(&f.body, raw)))?;
                     cols = Some(c);
                 }
@@ -4367,7 +4366,7 @@ impl Ddl<'_, '_> {
         self.cat.functions.insert(func.oid, func.clone());
         self.save()?;
         if let Some(shape) = validate {
-            self.validate_function(&func, false, shape)?;
+            self.validate_function(&func, shape)?;
         }
         Ok(tag.into())
     }

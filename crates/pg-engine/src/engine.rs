@@ -1345,7 +1345,8 @@ impl Engine {
                 .ensure_synced(&db)
                 .and_then(|_| self.upgrade_index_keys(&db))
                 .and_then(|_| self.upgrade_storage(&db))
-                .and_then(|_| self.repair_tids(&db));
+                .and_then(|_| self.repair_tids(&db))
+                .and_then(|_| self.upgrade_names(&db));
             let open = self.open.lock();
             if !open.dbs.get(&entry.oid).is_some_and(|d| Arc::ptr_eq(d, &db)) {
                 continue;
@@ -1729,6 +1730,37 @@ impl Engine {
             info!(database = %db.name, tables = keyed.len(), rows, "re-keyed primary-keyed tables for the current storage format");
         }
         Self::set_storage_format(db, crate::storage::keys::STORAGE_FORMAT)
+    }
+
+    /// A database from before the current names format: the users' objects its definitions name
+    /// bare get their schemas (`catalog::bare_names`), once, before its first session.
+    fn upgrade_names(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::catalog::bare_names::{NAMES_FORMAT, resolve};
+        if db.catalog().names_format >= NAMES_FORMAT {
+            return Ok(());
+        }
+        let _g = self.index_upgrade.lock();
+        if db.catalog().names_format >= NAMES_FORMAT {
+            return Ok(());
+        }
+        for _ in 0..20 {
+            let mut c: Catalog = (*db.catalog()).clone();
+            let unclear = resolve(&mut c);
+            c.names_format = NAMES_FORMAT;
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            txn.set_catalog(c)?;
+            match txn.commit() {
+                Ok(_) => {
+                    for (what, names) in unclear {
+                        warn!(database = %db.name, object = %what, names = ?names, "a definition names objects without a schema and several have the name (a built-in one is taken); create it again if it means another");
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(internal(format!("could not record the names format of database \"{}\"", db.name)))
     }
 
     /// Rows that builds before 9a6faba8 stored with a TID another row of their table holds

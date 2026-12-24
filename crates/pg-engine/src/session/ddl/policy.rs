@@ -4,7 +4,7 @@ use super::Ddl;
 use crate::catalog::{Policy, Table};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::Clause;
-use crate::sql::binder::ast::{self, inner};
+use crate::sql::binder::ast::inner;
 use crate::types::DataType;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -89,7 +89,7 @@ impl Ddl<'_, '_> {
         if e.ty() != DataType::Bool {
             b.coerce_bool(e, "POLICY").map_err(unpos)?;
         }
-        ast::deparse_expr(n)
+        self.store_over(t, n, Clause::Where)
     }
 
     pub(super) fn create_policy(&mut self, s: &pb::CreatePolicyStmt) -> Result<String> {

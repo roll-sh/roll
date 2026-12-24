@@ -211,7 +211,10 @@ impl Ddl<'_, '_> {
                 for (_, sql) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
                     let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
-                    let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
+                    let node = match &cooked {
+                        Some(c) => crate::sql::binder::ast::parse_written_expr(c)?,
+                        None => crate::sql::binder::ast::parse_expr(sql)?,
+                    };
                     self.binder()
                         .bind_domain_check(&node, &new_base)
                         .map_err(|e| e.without_position())?;

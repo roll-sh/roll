@@ -2040,12 +2040,18 @@ impl Binder<'_, '_> {
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
                 let parts = names(&a.name);
                 let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].clone());
-                self.binop_in(schema.as_deref(), &opname, l, r, loc)
+                self.binop_in(schema.as_deref(), &opname, l, r, loc).map_err(|mut e| {
+                    // (Named without a schema where it was written.)
+                    if super::pin::is_pinned(&a.name) {
+                        e.message = e.message.replacen(&format!("pg_catalog.{opname}"), &opname, 1);
+                    }
+                    e
+                })
             }
             pb::AExprKind::AexprOpAny | pb::AExprKind::AexprOpAll => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.array_op(&opname, l, r, kind == pb::AExprKind::AexprOpAll, loc)
+                self.in_ops(Self::scope_of(&a.name, false), |b| b.array_op(&opname, l, r, kind == pb::AExprKind::AexprOpAll, loc))
             }
             pb::AExprKind::AexprDistinct | pb::AExprKind::AexprNotDistinct => {
                 // (A ROW constructor as written, under casts too: `ROW(1, 2)::t` is a RowExpr
@@ -2060,18 +2066,19 @@ impl Binder<'_, '_> {
                 let rows = row_written(a.lexpr.as_deref().unwrap()) && row_written(a.rexpr.as_deref().unwrap());
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.distinct_as(l, r, kind == pb::AExprKind::AexprNotDistinct, !rows, loc)
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.distinct_as(l, r, kind == pb::AExprKind::AexprNotDistinct, !rows, loc))
             }
             pb::AExprKind::AexprNullif => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
                 // (A user routine's `=`: ExecEvalNullIf's steps written out. Neither NULL and
                 // the operator true: NULL; else the first value.)
-                if let Some(eq) = self.routine_eq(&l, &r, true, loc)? {
+                let scope = Self::scope_of(&a.name, true);
+                if let Some(eq) = self.in_ops(scope.clone(), |b| b.routine_eq(&l, &r, true, loc))? {
                     let (ln, rn) = (Self::datum_is_null(&l), Self::datum_is_null(&r));
                     return Ok(Expr::routine_nullif(l, ln, rn, eq));
                 }
-                let (def, types) = self.equality_op(&l, &r, loc)?;
+                let (def, types) = self.in_ops(scope, |b| b.equality_op(&l, &r, loc))?;
                 let l = self.coerce_implicit(l, &types[0])?;
                 let r = self.coerce_implicit(r, &types[1])?;
                 let ty = l.ty();
@@ -2097,12 +2104,12 @@ impl Binder<'_, '_> {
                     .iter()
                     .map(|i| self.bind_expr(i))
                     .collect::<Result<Vec<_>>>()?;
-                self.in_list(l, items, opname == "<>", loc)
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.in_list(l, items, opname == "<>", loc))
             }
             pb::AExprKind::AexprLike | pb::AExprKind::AexprIlike | pb::AExprKind::AexprSimilar => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.binop(&opname, l, r, loc)
+                self.in_ops(Self::scope_of(&a.name, true), |b| b.binop(&opname, l, r, loc))
             }
             pb::AExprKind::AexprBetween
             | pb::AExprKind::AexprNotBetween
@@ -2131,16 +2138,17 @@ impl Binder<'_, '_> {
                 };
                 // (transformAExprBetween: `x >= lo AND x <= hi`, transformed in that order,
                 // so a parameter `lo` reads is typed before `hi` is bound.)
+                let scope = Self::scope_of(&a.name, true);
                 let (op_lo, op_hi) = if not { ("<", ">") } else { (">=", "<=") };
                 let lo = self.bind_expr(&list.items[0])?;
-                let c_lo = self.binop(op_lo, x.clone(), lo.clone(), loc)?;
+                let c_lo = self.in_ops(scope.clone(), |b| b.binop(op_lo, x.clone(), lo.clone(), loc))?;
                 let hi = self.bind_expr(&list.items[1])?;
-                let c_hi = self.binop(op_hi, x.clone(), hi.clone(), loc)?;
+                let c_hi = self.in_ops(scope.clone(), |b| b.binop(op_hi, x.clone(), hi.clone(), loc))?;
                 let e1 = self.simplify_bool(!not, vec![c_lo, c_hi]);
                 if !sym {
                     return Ok(e1);
                 }
-                let e2 = between(self, hi, lo)?;
+                let e2 = self.in_ops(scope, |b| between(b, hi, lo))?;
                 Ok(self.simplify_bool(not, vec![e1, e2]))
             }
             _ => Err(crate::error::unsupported("this operator form")),
@@ -2258,7 +2266,12 @@ impl Binder<'_, '_> {
                 let def = func::display_op(op, vec![l.ty(), r.ty()], DataType::Bool);
                 return Ok(Expr::Call(def, vec![l, r], DataType::Bool));
             }
-            return self.row_compare(op, ls.clone(), rs.clone(), loc);
+            let scope = match schema {
+                Some("pg_catalog") => super::OpScope::Implied,
+                Some(s) => super::OpScope::Schema(Arc::from(s)),
+                None => self.op_scope.clone(),
+            };
+            return self.in_ops(scope, |b| b.row_compare(op, ls.clone(), rs.clone(), loc));
         }
         // (The operands are copied only when a user operator may take them: a copy at every
         // level of a deep expression was quadratic.)
@@ -2306,6 +2319,64 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `f`, the operators it resolves without a schema looked for in `scope`.
+    pub(crate) fn in_ops<T>(&mut self, scope: super::OpScope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = std::mem::replace(&mut self.op_scope, scope);
+        let r = f(self);
+        self.op_scope = saved;
+        r
+    }
+
+    /// `OPERATOR(schema.op)` that no user's operator there answers isn't a built-in one.
+    fn check_op_schema(&mut self, op: &str, l: &Expr, r: &DataType, loc: i32) -> Result<()> {
+        let probe = |t: DataType| Expr::Const(Value::Null, t);
+        if self.op_scope == super::OpScope::Path || self.user_operator(None, op, Some(probe(l.ty())), probe(r.clone()), loc)?.is_some() {
+            return Ok(());
+        }
+        match &self.op_scope {
+            super::OpScope::Schema(s) if &**s != "pg_catalog" => Err(with_pos(
+                Error::new(
+                    code::UNDEFINED_FUNCTION,
+                    format!("operator does not exist: {} {s}.{op} {}", l.ty().without_typmod().display(), r.without_typmod().display()),
+                )
+                .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
+                loc,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where a construct written with the operator names `op` (`IN`, `op ANY`) looks for it.
+    fn scope_of(op: &[Node], implied: bool) -> super::OpScope {
+        match names(op).as_slice() {
+            [_, _] if implied => super::OpScope::Implied,
+            [s, _] => super::OpScope::Schema(Arc::from(s.as_str())),
+            _ => super::OpScope::Path,
+        }
+    }
+
+    /// The schemas an operator written without one is looked for in (`OpScope`).
+    fn op_path(&self, l: Option<&Expr>, r: &Expr) -> Vec<u32> {
+        match &self.op_scope {
+            super::OpScope::Path => self.cat.routine_path(&self.ctx.search_path),
+            super::OpScope::Schema(s) => self.cat.schema_by_name(s).map(|x| vec![x.oid]).unwrap_or_default(),
+            super::OpScope::Implied => {
+                let mut path: Vec<u32> = Vec::new();
+                for e in l.into_iter().chain([r]) {
+                    let ty = e.ty();
+                    let ty = ty.elem().unwrap_or(&ty);
+                    if let Some(s) = self.cat.type_schema(crate::catalog::system::type_oid(&self.cat, ty))
+                        && !path.contains(&s)
+                    {
+                        path.push(s);
+                    }
+                }
+                path.push(crate::catalog::PG_CATALOG_OID);
+                path
+            }
+        }
+    }
+
     fn user_operator(
         &mut self,
         schema: Option<&str>,
@@ -2323,7 +2394,7 @@ impl Binder<'_, '_> {
                 .schema_by_name(s)
                 .map(|x| vec![x.oid])
                 .unwrap_or_default(),
-            None => self.cat.routine_path(&self.ctx.search_path),
+            None => self.op_path(l.as_ref(), &r),
         };
         // The first of each signature along the path.
         let mut ops: Vec<Arc<crate::catalog::Operator>> = Vec::new();
@@ -2347,7 +2418,7 @@ impl Binder<'_, '_> {
         }
         // OpernameGetCandidates: the built-ins are pg_catalog's, at its place in the path; an
         // operator of the same argument types in a schema searched earlier hides a later one.
-        let builtin: Vec<Arc<FuncDef>> = if schema.is_none_or(|s| s == "pg_catalog") {
+        let builtin: Vec<Arc<FuncDef>> = if path.contains(&crate::catalog::PG_CATALOG_OID) {
             let reg = func::registry();
             let b = if l.is_some() {
                 reg.binops.get(op)
@@ -2473,7 +2544,7 @@ impl Binder<'_, '_> {
         {
             deps.push((2617, o.oid));
         }
-        if schema.is_none() {
+        if schema.is_none() && self.op_scope == super::OpScope::Path {
             self.note_oper_ref(loc, o.oid);
         }
         let mut args = Vec::new();
@@ -2485,12 +2556,8 @@ impl Binder<'_, '_> {
             t if t.is_polymorphic() => res.ret.clone(),
             t => t,
         };
-        // Shown as written: qualified when its schema isn't searched.
-        let visible = self
-            .cat
-            .effective_path(&self.ctx.search_path)
-            .contains(&o.schema);
-        let display = if visible {
+        // (generate_operator_name: qualified unless the name finds it along the path.)
+        let display = if self.cat.operator_name(&o, &self.ctx.search_path) == o.name {
             func::intern(&o.name)
         } else {
             func::intern(&format!(
@@ -3516,6 +3583,7 @@ impl Binder<'_, '_> {
                 all,
             });
         }
+        self.check_op_schema(op, &l, &elem, loc)?;
         // An operator whose function is a user routine (bound as its body: no function to
         // call per element) over an array whose elements are known: each element compared,
         // ORed (ALL: ANDed), which is what ScalarArrayOpExpr gives too, NULLs included.
@@ -4116,7 +4184,8 @@ impl Binder<'_, '_> {
                     // (The CaseTestExpr has the operand's type, a domain included.)
                     let dom = self.declared_domain(op);
                     let _g = crate::scoped::set(&CASE_TEST_DOMAIN, dom, "expr::CASE_TEST_DOMAIN");
-                    self.binop("=", test, v, w.location)?
+                    let scope = if c.casecollid == super::pin::STORED { super::OpScope::Implied } else { super::OpScope::Path };
+                    self.in_ops(scope, |b| b.binop("=", test, v, w.location))?
                 }
                 None => {
                     let e = self.bind_expr(w.expr.as_deref().unwrap())?;
@@ -4667,6 +4736,13 @@ impl Binder<'_, '_> {
         let mut ops = Vec::new();
         let mut casts = Vec::new();
         for (l, c) in left.into_iter().zip(cols) {
+            // (Printed: a user's operator by its name. Run, `bind_sublink_in` has taken it.)
+            if self.deparse && let Some((def, types)) = self.user_op_def(op, &l.ty(), &c.ty, loc)? {
+                lefts.push(self.coerce_implicit(l, &types[0])?);
+                casts.push(types[1].clone());
+                ops.push(def);
+                continue;
+            }
             let res = resolve_binop(op, &l.ty(), &c.ty).map_err(|e| with_pos(e, loc))?;
             lefts.push(self.coerce_implicit(l, &res.arg_types[0])?);
             casts.push(res.arg_types[1].clone());
@@ -5027,6 +5103,7 @@ impl Binder<'_, '_> {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| "=".to_string());
+                let scope = Self::scope_of(&s.oper_name, s.sub_link_id == super::pin::STORED as i32);
                 let test = s.testexpr.as_deref().unwrap();
                 let left: Vec<Expr> = match inner(test) {
                     Some(NodeEnum::RowExpr(r)) => r
@@ -5055,7 +5132,7 @@ impl Binder<'_, '_> {
                         b.level().params = seeded;
                         let depth = b.levels.len() - 2;
                         let lo = b.lift(depth, l);
-                        b.user_operator(None, &op, Some(lo), Expr::Col(0, cty), loc)
+                        b.in_ops(scope.clone(), |b| b.user_operator(None, &op, Some(lo), Expr::Col(0, cty), loc))
                     })?;
                     if let Some(test) = test {
                         let eq = resolve_binop("=", &DataType::Bool, &DataType::Bool)
@@ -5087,7 +5164,7 @@ impl Binder<'_, '_> {
                 }
                 let planned = plan.clone();
                 let (lefts, ops, plan) =
-                    self.sublink_comparisons(&op, left, &cols, plan, params.is_empty(), all, loc)?;
+                    self.in_ops(scope, |b| b.sublink_comparisons(&op, left, &cols, plan, params.is_empty(), all, loc))?;
                 // (The same casts over the plan as bound.)
                 if let Some(u) = unplanned
                     && !all
@@ -5215,7 +5292,15 @@ impl Binder<'_, '_> {
     fn bind_func_call(&mut self, f: &pb::FuncCall) -> Result<Expr> {
         // (A function whose body calls it again recurses here, inlined.)
         self.perms.call_marks.push(self.perms.funcs.len());
-        let r = crate::stack::guard(|| self.bind_func_call_inner(f));
+        let stored = std::mem::replace(&mut self.stored_call, f.funcformat == super::pin::STORED_CALL);
+        let r = crate::stack::guard(|| self.bind_func_call_inner(f)).map_err(|mut e| {
+            // (Named without a schema where it was written.)
+            if super::pin::is_pinned(&f.funcname) {
+                e.message = e.message.replacen("function pg_catalog.", "function ", 1);
+            }
+            e
+        });
+        self.stored_call = stored;
         self.perms.call_marks.pop();
         // pg_typeof reports the type its argument is declared as, a domain too.
         let r = match r {
@@ -5229,7 +5314,7 @@ impl Binder<'_, '_> {
         // ParseFuncOrColumn: `col(x)` on a composite x with no such function is x.col.
         if let Err(e) = &r
             && e.code == code::UNDEFINED_FUNCTION
-            && f.funcname.len() == 1
+            && (f.funcname.len() == 1 || f.funcformat == super::pin::STORED_CALL && names(&f.funcname)[0] == "pg_catalog")
             && f.args.len() == 1
             && !f.agg_star
             && !f.agg_distinct
@@ -5283,7 +5368,7 @@ impl Binder<'_, '_> {
             ));
         }
         if f.over.is_some() {
-            return self.bind_window_call(name, f);
+            return self.bind_window_call(schema, name, f);
         }
         // rank() and friends without arguments are the window functions, not the hypothetical-set
         // aggregates.
@@ -6249,6 +6334,9 @@ impl Binder<'_, '_> {
             .iter()
             .position(|d| Arc::ptr_eq(d, &res.def))
             .map(|i| users[i].clone());
+        if let (Some(u), None) = (&user, schema) {
+            self.note_func_ref(loc, u.oid);
+        }
         let def = match &user {
             Some(u) => Arc::new(crate::exec::agg::AggDef {
                 // aggvariadic: a VARIADIC aggregate's arguments go as one array, built here
@@ -7025,7 +7113,7 @@ impl Binder<'_, '_> {
 
     // ── window functions ──
 
-    fn bind_window_call(&mut self, name: &str, f: &pb::FuncCall) -> Result<Expr> {
+    fn bind_window_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<Expr> {
         let clause = self.clause();
         let loc = f.location;
         if self.levels.last().unwrap().st.in_window {
@@ -7073,7 +7161,7 @@ impl Binder<'_, '_> {
             ));
         }
         self.level().st.in_window = true;
-        let r = self.window_call(name, f);
+        let r = self.window_call(schema, name, f);
         self.level().st.in_window = false;
         let mut call = r?;
         // (A window function's result has no typmod, exprTypmod of a WindowFunc: lag(v) over
@@ -7092,9 +7180,10 @@ impl Binder<'_, '_> {
         Ok(Expr::Window(st.windows.len() - 1, ty))
     }
 
-    fn window_call(&mut self, name: &str, f: &pb::FuncCall) -> Result<WindowCall> {
+    fn window_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<WindowCall> {
         let loc = f.location;
         let builtin = match name {
+            _ if schema.is_some_and(|s| s != "pg_catalog") => None,
             "row_number" => Some(WinKind::RowNumber),
             "rank" => Some(WinKind::Rank),
             "dense_rank" => Some(WinKind::DenseRank),
@@ -7194,7 +7283,7 @@ impl Binder<'_, '_> {
                 u.language == "internal" && u.body.starts_with("window_")
             }) =>
             {
-                let Some((fdef, args)) = self.resolve_user_function(None, name, f)? else {
+                let Some((fdef, args)) = self.resolve_user_function(schema, name, f)? else {
                     let types: Vec<DataType> = f.args.iter().map(|_| DataType::Unknown).collect();
                     return Err(with_pos(func::no_function(name, &types), loc));
                 };
@@ -7220,9 +7309,8 @@ impl Binder<'_, '_> {
                 (WinFunc::Builtin(k), args, fdef.ret.clone())
             }
             None => {
-                if !agg_registry().by_name.contains_key(name)
-                    && self.user_aggs(None, name).is_empty()
-                {
+                let builtin = schema.is_none_or(|s| s == "pg_catalog") && agg_registry().by_name.contains_key(name);
+                if !builtin && self.user_aggs(schema, name).is_empty() {
                     if func::function_exists(name) {
                         return Err(with_pos(
                             Error::new(
@@ -7246,7 +7334,7 @@ impl Binder<'_, '_> {
                         loc,
                     ));
                 }
-                let call = self.agg_call(None, name, f)?;
+                let call = self.agg_call(schema, name, f)?;
                 let ty = call.ty.clone();
                 let args = call.args.clone();
                 (WinFunc::Agg(call), args, ty)
@@ -8182,10 +8270,44 @@ impl Binder<'_, '_> {
         fdef: &crate::catalog::Function,
         args: &[Expr],
     ) -> Result<(Plan, Vec<OutCol>)> {
+        self.bind_body(fdef, None, args)
+    }
+
+    /// `bind_user_body` of one statement of a body being created, as written.
+    pub(crate) fn bind_written_body(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        body: &Node,
+        args: &[Expr],
+    ) -> Result<(Plan, Vec<OutCol>)> {
+        self.bind_body(fdef, Some(body), args)
+    }
+
+    fn bind_body(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        written: Option<&Node>,
+        args: &[Expr],
+    ) -> Result<(Plan, Vec<OutCol>)> {
         // PL/pgSQL, and SQL bodies of several statements, run when called.
         // So do functions with SET clauses, which hold while they run.
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
+        // (A body written as a string is read under the caller's path, whatever calls it.)
+        let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
+        let r = self.bind_user_body_in(fdef, written, args, by_statement, inline);
+        (self.op_scope, self.stored_call) = stored;
+        r
+    }
+
+    fn bind_user_body_in(
+        &mut self,
+        fdef: &crate::catalog::Function,
+        written: Option<&Node>,
+        args: &[Expr],
+        by_statement: bool,
+        inline: bool,
+    ) -> Result<(Plan, Vec<OutCol>)> {
         if fdef.language == "plpgsql"
             || !fdef.config.is_empty()
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
@@ -8224,11 +8346,17 @@ impl Binder<'_, '_> {
             };
             return Ok((plan, cols));
         }
-        let parsed = crate::sql::parse::parse_body(fdef);
-        for w in crate::sql::scs::take_warnings() {
-            self.ctx.notice(w);
-        }
-        let Some(body) = parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| *b) else {
+        let body = match written {
+            Some(n) => Some(n.clone()),
+            None => {
+                let parsed = crate::sql::parse::parse_body(fdef);
+                for w in crate::sql::scs::take_warnings() {
+                    self.ctx.notice(w);
+                }
+                parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| *b)
+            }
+        };
+        let Some(body) = body else {
             // An empty body isn't inlined; starting it finds no final statement.
             let mut e = check_sql_retval(&self.cat, &self.ctx.search_path, fdef, None)
                 .err()
@@ -10058,6 +10186,11 @@ fn _unused(_: CastContext, _: Option<&str>) {
 }
 
 /// The built-in window functions' signatures, to tell a call missing OVER from a wrong call.
+/// Whether `name` is a built-in window function.
+pub(super) fn is_window_function(name: &str) -> bool {
+    window_sigs().funcs.contains_key(name)
+}
+
 fn window_sigs() -> &'static func::Registry {
     static R: std::sync::OnceLock<func::Registry> = std::sync::OnceLock::new();
     R.get_or_init(|| {

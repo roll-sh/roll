@@ -1472,6 +1472,12 @@ impl Binder<'_, '_> {
         Ok(source)
     }
 
+    /// A publication's row filter (as stored) over the row of a relation `name` with these columns.
+    pub(crate) fn bind_row_filter(&mut self, name: &str, cols: &[OutCol], sql: &str) -> Result<Expr> {
+        let n = ast::parse_expr(sql)?;
+        self.bind_over_rels(vec![super::derived_rel(name, cols, 0)], &n)
+    }
+
     /// A boolean condition over the given scope, in a level of its own.
     fn bind_over_rels(&mut self, rels: Vec<ScopeRel>, n: &Node) -> Result<Expr> {
         let mut lvl = Level::new();

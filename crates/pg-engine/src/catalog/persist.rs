@@ -524,6 +524,7 @@ stored_fields! {
     header: [
         index_key_format,
         storage_format,
+        names_format,
         version,
         next_oid,
         comment_tick,

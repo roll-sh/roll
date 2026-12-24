@@ -40,7 +40,17 @@ pub fn connect(conninfo: &str, appname: &str, env: &Env) -> Result<Conn, String>
     // libpqrcv_connect: values come in the formats the apply worker reads them in.
     info.set("options", "-c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3");
     info.set("client_encoding", "UTF8");
-    conn::connect(&info, env)
+    let mut c = conn::connect(&info, env)?;
+    // (ALWAYS_SECURE_SEARCH_PATH_SQL: what is run there, a row filter's operators say, is found
+    // whatever search path the role or the database there sets.)
+    let r = c
+        .exec("SELECT pg_catalog.set_config('search_path', '', false);", &|| Ok(()))
+        .map_err(|e| format!("could not clear search path: {}", e.message))?;
+    if r.status != Status::TuplesOk {
+        let msg = r.error.map_or_else(|| c.error_text(), |e| e.text().trim_end_matches('\n').to_string());
+        return Err(format!("could not clear search path: {msg}"));
+    }
+    Ok(c)
 }
 
 /// libpqrcv_connect's must_use_password (password_required, an owner who isn't superuser):

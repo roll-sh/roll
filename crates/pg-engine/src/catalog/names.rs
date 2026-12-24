@@ -545,6 +545,22 @@ impl NameResolver for CatalogNames {
         {
             return Some(format!("information_schema.{sig}"));
         }
+        // (FunctionIsVisible: a user's function with its arguments may come first.)
+        if !self.catalog.functions.contains_key(&oid)
+            && let Some((name, args)) = sig.split_once('(')
+            && !name.contains('.')
+        {
+            let path = self.catalog.routine_path(&self.search_path);
+            let first = path.iter().find(|s| {
+                **s == super::PG_CATALOG_OID
+                    || self.catalog.functions_named(name).any(|f| {
+                        f.schema == **s && self.catalog.param_type_names(f, &self.search_path).join(",") == args.trim_end_matches(')')
+                    })
+            });
+            if first.is_some_and(|s| *s != super::PG_CATALOG_OID) {
+                return Some(format!("pg_catalog.{sig}"));
+            }
+        }
         Some(sig)
     }
 

@@ -3,7 +3,7 @@
 use super::Ddl;
 use crate::catalog::{Relation, Table, Trigger, trigger_type as tt};
 use crate::error::{Error, Result, code};
-use crate::sql::binder::ast::{self, inner, names};
+use crate::sql::binder::ast::{inner, names};
 use crate::types::DataType;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
@@ -214,10 +214,9 @@ impl Ddl<'_, '_> {
         }
         let when = match s.when_clause.as_deref() {
             Some(w) => {
-                let sql = ast::deparse_expr(w)?;
                 self.binder().bind_trigger_when_node(&t, w)?;
                 self.check_when_refs(&t, w, s.row, s.timing, events)?;
-                Some(sql)
+                Some(self.store_expr(w, |b, n| b.bind_trigger_when_node(&t, n).map(|_| ()))?)
             }
             None => None,
         };

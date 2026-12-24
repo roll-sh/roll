@@ -60,8 +60,8 @@ pub struct Ctx<'a> {
     pub twophase: bool,
     /// The aborted subtransaction the change being output belongs to (0: none).
     pub sub_xid: u64,
-    /// Evaluates a publication's row filter over a row (the walsender's session; none:
-    /// every row passes).
+    /// Evaluates a publication's row filter over a row (none, for a plugin's start: every row
+    /// passes).
     pub filter: Option<&'a mut RowFilterFn<'a>>,
 }
 

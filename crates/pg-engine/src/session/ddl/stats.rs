@@ -165,7 +165,7 @@ impl Ddl<'_, '_> {
                             "statistics creation on system columns is not supported",
                         ));
                     }
-                    exprs.push(ast::deparse_expr(x)?);
+                    exprs.push(self.store_over(&ta, x, Clause::IndexExpr)?);
                     parts.push("expr".into());
                 }
             }

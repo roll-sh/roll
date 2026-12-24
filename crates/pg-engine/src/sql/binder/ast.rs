@@ -17,6 +17,8 @@ pub fn inner_box(n: &Option<Box<Node>>) -> Option<&NodeEnum> {
 pub fn sval(n: &Node) -> Option<&str> {
     match inner(n)? {
         NodeEnum::String(s) => Some(&s.sval),
+        // (`pg_catalog`, as `pin` adds it.)
+        NodeEnum::BitString(b) => Some(&b.bsval),
         _ => None,
     }
 }
@@ -210,6 +212,7 @@ pub(crate) fn parse_version() -> i32 {
 /// Deparse an expression node back to SQL (stored defaults, checks, index expressions):
 /// `crate::sql::deparse`, with libpg_query's deparser for what it doesn't cover.
 pub fn deparse_expr(n: &Node) -> Result<String> {
+    let n = &*super::pin::unpinned(n);
     let new = match crate::sql::deparse::expression(n) {
         Ok(sql) => Ok(fix_xmlparse(n, sql)),
         Err(_) => deparse_expr_libpg(n),
@@ -220,6 +223,7 @@ pub fn deparse_expr(n: &Node) -> Result<String> {
 
 /// Deparse a whole statement node.
 pub fn deparse_stmt(n: &Node) -> Result<String> {
+    let n = &*super::pin::unpinned(n);
     let new = match crate::sql::deparse::statement(n) {
         Ok(sql) => Ok(fix_xmlparse(n, sql)),
         Err(_) => deparse_stmt_libpg(n),
@@ -406,7 +410,8 @@ fn fix_xmlparse(tree: &Node, sql: String) -> String {
 const STORED_EXPR: i32 = -1;
 const STORED_STMT: i32 = -2;
 
-/// Parse one SQL expression (stored defaults / checks).
+/// Parse one stored SQL expression (a default, a CHECK, ...): the built-in objects it names
+/// are named in pg_catalog (`pin`).
 pub fn parse_expr(sql: &str) -> Result<Node> {
     parse_exprs(sql)?
         .into_iter()
@@ -414,10 +419,35 @@ pub fn parse_expr(sql: &str) -> Result<Node> {
         .ok_or_else(|| crate::error::internal("empty expression"))
 }
 
-/// Parse a comma-separated list of SQL expressions.
+/// Parse a comma-separated list of stored SQL expressions.
 pub fn parse_exprs(sql: &str) -> Result<Vec<Node>> {
     let text = format!("SELECT {sql}");
-    let stmts = crate::sql::parse::cached_parse(STORED_EXPR, &text, || stored_parse(&text, "stored expression"))?;
+    exprs_of(crate::sql::parse::cached_parse(STORED_EXPR, &text, || stored_parse(&text, "stored expression"))?)
+}
+
+/// Parse an expression as the running statement wrote it, or as it prints under the session's
+/// search path: its names are found by that path. For `ddl::stored`'s `Ddl::store_*`, which make
+/// the stored text of it, and for what is bound at once and never kept: anything read from the
+/// catalog is a stored text (`parse_expr`).
+pub(crate) fn parse_written_expr(sql: &str) -> Result<Node> {
+    parse_written_exprs(sql)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| crate::error::internal("empty expression"))
+}
+
+/// `parse_written_expr` of a comma-separated list.
+pub(crate) fn parse_written_exprs(sql: &str) -> Result<Vec<Node>> {
+    exprs_of(plain_parse(&format!("SELECT {sql}"), "expression")?)
+}
+
+/// `parse_written_expr` of a statement.
+pub(crate) fn parse_written_stmt(sql: &str) -> Result<Node> {
+    stmt_of(plain_parse(sql, "query")?)
+}
+
+/// The expressions of `SELECT <exprs>`.
+fn exprs_of(stmts: Vec<pb::RawStmt>) -> Result<Vec<Node>> {
     let stmt = stmts
         .into_iter()
         .next()
@@ -443,7 +473,14 @@ pub fn parse_exprs(sql: &str) -> Result<Vec<Node>> {
 /// limit the thread's last parse left, so a deep view read back only while its tree stayed in
 /// the parse cache: f39d3f79's cache bound stopped caching it.) Depth errors are Postgres's;
 /// any other is internal, `what: message`.
-fn stored_parse(sql: &str, what: &str) -> Result<Vec<pg_query::protobuf::RawStmt>> {
+fn stored_parse(sql: &str, what: &str) -> Result<Vec<pb::RawStmt>> {
+    let mut stmts = plain_parse(sql, what)?;
+    crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || super::pin::pin(&mut stmts));
+    Ok(stmts)
+}
+
+/// `stored_parse`, the names left as they are.
+fn plain_parse(sql: &str, what: &str) -> Result<Vec<pb::RawStmt>> {
     crate::sql::parse::parse_uncached(sql, 0).map_err(|e| {
         if e.code == crate::error::code::STATEMENT_TOO_COMPLEX {
             e
@@ -453,9 +490,12 @@ fn stored_parse(sql: &str, what: &str) -> Result<Vec<pg_query::protobuf::RawStmt
     })
 }
 
-/// Parse a statement (view bodies).
+/// Parse a stored statement (a view's body, a rule's action), as `parse_expr` does.
 pub fn parse_stmt(sql: &str) -> Result<Node> {
-    let stmts = crate::sql::parse::cached_parse(STORED_STMT, sql, || stored_parse(sql, "stored query"))?;
+    stmt_of(crate::sql::parse::cached_parse(STORED_STMT, sql, || stored_parse(sql, "stored query"))?)
+}
+
+fn stmt_of(stmts: Vec<pb::RawStmt>) -> Result<Node> {
     stmts
         .into_iter()
         .next()

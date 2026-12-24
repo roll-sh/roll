@@ -6688,14 +6688,15 @@ impl Binder<'_, '_> {
                     // that. With the left side's only, two columns of one such type had no
                     // `=`: `da1_d[] = character varying[]`. An error of this `=` has no position,
                     // as PostgreSQL's: the columns aren't written beside an operator.)
+                    let scope = if j.rtindex == super::pin::STORED as i32 { super::OpScope::Implied } else { super::OpScope::Path };
                     let eq = if matches!(lc.ty(), DataType::Array(_) | DataType::Range(_) | DataType::Multirange(_)) {
                         let both = Scope { rels: lscope.rels.iter().chain(&rscope.rels).cloned().collect() };
                         let saved = std::mem::replace(&mut self.level().scope, both);
-                        let eq = self.binop("=", lc.clone(), rc.clone(), -1);
+                        let eq = self.in_ops(scope, |b| b.binop("=", lc.clone(), rc.clone(), -1));
                         self.level().scope = saved;
                         eq?
                     } else {
-                        self.binop("=", lc.clone(), rc.clone(), -1)?
+                        self.in_ops(scope, |b| b.binop("=", lc.clone(), rc.clone(), -1))?
                     };
                     // The sides' implicit collations conflicting, `=` has none: it fails
                     // when it compares (or the join hashes).

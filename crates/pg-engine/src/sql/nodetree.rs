@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 /// prosqlbody of `f`, when its statements are all ones this models.
 pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
     let kind = f.sql_body?;
-    let stmts = crate::sql::parse::parse(&f.body).ok()?;
+    let stmts = crate::sql::parse::parse_body(f).ok()?;
     let mut b = Binder::new(ctx, vec![]);
     b.deparse = true;
     b.level().barrier = true;
@@ -82,11 +82,8 @@ pub fn view_rule_tree(
     query: &str,
     colnames: &[String],
 ) -> Option<String> {
-    let stmts = crate::sql::parse::parse(query).ok()?;
-    let [stmt] = stmts.as_slice() else {
-        return None;
-    };
-    let NodeEnum::SelectStmt(s) = stmt.stmt.as_deref()?.node.as_ref()? else {
+    let node = ast::parse_stmt(query).ok()?;
+    let NodeEnum::SelectStmt(s) = node.node.as_ref()? else {
         return None;
     };
     let mut b = Binder::new(ctx, vec![]);

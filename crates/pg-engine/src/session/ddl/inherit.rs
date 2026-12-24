@@ -218,9 +218,8 @@ impl Ddl<'_, '_> {
                         expr,
                         no_inherit: false,
                     } => {
-                        let tc = Arc::new(t.clone());
                         let same = t.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
-                            matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                            matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e == expr)
                         });
                         if let Some(c) = t.constraints.iter_mut().find(|c| c.name == pc.name) {
                             match &c.kind {
@@ -1010,9 +1009,8 @@ impl Ddl<'_, '_> {
                 // it has).
                 for pc in new_cons.iter().filter(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
                     let ConstraintKind::Check { expr, .. } = &pc.kind else { continue };
-                    let tc = Arc::new(child.clone());
                     let same = child.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
-                        matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                        matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e == expr)
                     });
                     if let Some(c) = child.constraints.iter_mut().find(|c| c.name == pc.name) {
                         if same {
@@ -1162,9 +1160,8 @@ impl Ddl<'_, '_> {
             return Ok(());
         };
         for mut child in self.child_tables(parent) {
-            let tc = Arc::new(child.clone());
             let same = child.constraints.iter().find(|c| c.name == con.name).is_some_and(|c| {
-                matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
+                matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if e == expr)
             });
             if let Some(c) = child.constraints.iter_mut().find(|c| c.name == con.name) {
                 match &c.kind {

@@ -19,6 +19,7 @@ pub(crate) mod optimize;
 pub(crate) mod partition;
 pub(crate) mod partprune;
 pub mod perms;
+pub(crate) mod pin;
 pub(crate) mod refute;
 mod recursion;
 pub(crate) mod refs;
@@ -804,6 +805,19 @@ struct UnknownParam {
     unresolved: bool,
 }
 
+/// Where an operator is looked for.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum OpScope {
+    /// The search path.
+    #[default]
+    Path,
+    /// One a construct of a stored text implies (`pin`): the schemas of the operands' own
+    /// types, then pg_catalog.
+    Implied,
+    /// `OPERATOR(schema.op)`.
+    Schema(Arc<str>),
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
     pub cat: Arc<Catalog>,
@@ -1054,6 +1068,11 @@ pub struct Binder<'b, 'a> {
     pub(crate) cur_rtindex: u32,
     /// The flattened range table length of the last query level bound (`Level::rt_flat`).
     pub(crate) last_rt_flat: u32,
+    /// Where an operator written without a schema is looked for (`pin`).
+    pub(crate) op_scope: OpScope,
+    /// Binding a stored text's call: a literal read as a reg* type that names a built-in
+    /// object is that object (`pin::STORED_CALL`).
+    pub(crate) stored_call: bool,
 }
 
 /// Make what the binder reads of the catalog through thread-locals (made casts, built-in
@@ -1145,6 +1164,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             insert_locs: Vec::new(),
             fmgr_call: false,
             param_consts: false,
+            op_scope: OpScope::Path,
+            stored_call: false,
             kept_casts: false,
             keep_site: false,
             as_planned: false,
@@ -1862,7 +1883,19 @@ impl<'b, 'a> Binder<'b, 'a> {
                             }
                             _ => to.without_typmod(),
                         };
-                        let v = parse_value_ex(&s, &base, self.ctx.fmt(), explicit)
+                        // (In a stored text, a built-in object's bare name is that object.)
+                        let builtin = match &base {
+                            _ if !self.stored_call => None,
+                            DataType::Regclass
+                            | DataType::Regproc
+                            | DataType::Regprocedure
+                            | DataType::Regoper
+                            | DataType::Regoperator
+                            | DataType::Regconfig
+                            | DataType::Regdictionary => pin::builtin_reg(&base.display(), &s),
+                            _ => None,
+                        };
+                        let v = parse_value_ex(builtin.as_deref().unwrap_or(&s), &base, self.ctx.fmt(), explicit)
                             .map_err(|e| ast::with_pos(e, loc))?;
                         // A range over a domain: its bounds went through the domain's input.
                         if let (DataType::Range(rt), Value::Range(r)) = (&base, &v)
@@ -1882,6 +1915,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                                     Some(crate::catalog::depend::PROC)
                                 }
                                 DataType::Regtype => Some(crate::catalog::depend::TYPE),
+                                DataType::Regconfig => Some(crate::catalog::depend::TSCONFIG),
+                                DataType::Regdictionary => Some(crate::catalog::depend::TSDICT),
                                 _ => None,
                             }
                             && let Some(log) = self.ref_log()
