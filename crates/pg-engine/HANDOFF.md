@@ -48707,10 +48707,9 @@ it. `txn/catmerge.rs` now merges a list by what it is (`list_of`): columns by po
 every merge `check_tables` looks at the tables both sides touched: names, positions, the columns
 their indexes, constraints, triggers and statistics are of; rows rewritten beside a new column or
 index; columns renamed or retyped beside something that names them; a partition made beside a change
-of its parent. What fails is 40001 at the commit or PREPARE. A transaction that ran DDL also can't
-write (ROW EXCLUSIVE) a table others altered since: its UPDATE had put back a new column's default
-over committed values, its INSERT missed new indexes. (It goes on with the new table once a364-51c
-lands.) Also gone: a REVOKE from PUBLIC undone by another's GRANT on the same object, a function
+of its parent. What fails is 40001 at the commit or PREPARE. A transaction that ran DDL
+wrote a table others altered since as it had been: its UPDATE put back a new column's default over
+committed values, its INSERT missed new indexes (refused until a364-51c, below). Also gone: a REVOKE from PUBLIC undone by another's GRANT on the same object, a function
 replaced beside ALTER FUNCTION ... SET keeping it. `tests/ddl_merge.rs` compares pairs and random
 runs with the same statements one after the other; `DDL_MERGE_ALL=1` runs all 3,400 (4 minutes).
 `tools/damaged-tables.sql` finds tables that are damaged already.
@@ -48729,3 +48728,20 @@ its own, `DbOptions::change`); datminmxid (never backwards); CREATE / RENAME DAT
 under the registry's lock). Slots, origins, postgresql.auto.conf, size models and statistics hold their
 lock from read to write. `roll-engine --find-lost-tables` lists what a stopped server's directory
 stores without a catalog entry.
+
+**A transaction that ran DDL goes on with what others commit** (a364-51c, 2026-12-24). It kept the
+catalog of its first DDL to its end: it wrote to the table that used to have a name, didn't find new
+ones, called replaced functions, and DDL behind a wait was refused. Its own catalog now moves on where
+18.6 accepts invalidations: at each new lock, and at each statement's start (`TxnState::follow`; 18.6
+has only the locks there, so a statement that locks nothing may see a function's old version longer).
+`catmerge::advance(base, own, cur)` puts the others' changes since `base` into it (the cost follows
+theirs, not its own), then `cur` is its base: the commit's merge is unchanged. What can't go together
+is 40001 at once, and both catalogs stay (objects without locks yet: a364-51b). A savepoint keeps the
+catalog and its base; ROLLBACK TO restores both and moves on. `Ddl::synced` is what the command's
+edits are against, `Ddl::base` where it began; both move at a lock (`refresh_catalog`). Under
+REPEATABLE READ the catalog is newer than the snapshot, as in 18.6. Tests: ddl_scenarios/moved.txt and
+the "pinned" ones of names.txt, `moving_on_as_others_commit_ends_as_one_merge`, tests/ddl_merge.rs
+(now strict: what commits is what the statements give one after the other).
+OPEN: a snapshot older than another's TRUNCATE or rewrite still reads the rows (18.6: none); pg_attribute
+is read as of the catalog, not the snapshot; an INSERT with too many values for the old table fails
+before it waits for the lock.
