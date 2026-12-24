@@ -18,6 +18,7 @@
 
 mod attachments;
 mod cleanup;
+mod disk;
 mod endpoints;
 mod forwards;
 mod gateway;
@@ -69,6 +70,8 @@ pub struct Host {
     /// What `hello` says now; commands that need a provider's probe wait on it (`probes.rs`).
     info: tokio::sync::watch::Sender<MachineInfo>,
     probes: probes::Probes,
+    /// Held while folders are cleared (`disk.clear`): one at a time.
+    clearing: Arc<tokio::sync::Mutex<()>>,
     /// One `publish_info` at a time.
     publishing: AsyncMutex<()>,
     threads: std::sync::Mutex<HashMap<ThreadId, Arc<AsyncMutex<Rt>>>>,
@@ -405,6 +408,7 @@ impl Host {
                 features: crate::user::features(),
             }),
             probes,
+            clearing: Arc::default(),
             publishing: AsyncMutex::new(()),
             threads: std::sync::Mutex::new(HashMap::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
@@ -841,6 +845,8 @@ impl Host {
                 self.probed(None).await;
                 Ok(Reply::Ok)
             }
+            Command::DiskLook {} => self.disk_look().await,
+            Command::DiskClear { paths } => self.disk_clear(paths).await,
             Command::MachineConfigure { settings } => self.machine_configure(*settings).await,
             Command::EndpointSet { endpoint, key } => self.endpoint_set(endpoint, key).await,
             Command::EndpointRemove { endpoint } => self.endpoint_remove(&endpoint).await,

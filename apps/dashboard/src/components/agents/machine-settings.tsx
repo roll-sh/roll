@@ -37,6 +37,7 @@ import { ModelPicker } from "./model-picker";
 import { CustomModelEditor } from "./custom-model-editor";
 import { ProviderLogo } from "./provider-logo";
 import { UsageLimitBars } from "./usage-limits";
+import { MachineUsage } from "./machine-usage";
 import { SandboxPanel } from "./sandbox";
 import { field, Note, SaveState, SettingRow, SettingsPage, SettingsSection, TextField, useSearching, useShown, type Setting, type SettingsElsewhere } from "./settings-ui";
 import { SignInPanel, startSignIn, useSignIn } from "./sign-in";
@@ -292,6 +293,9 @@ export function MachineSettingsPanel({ machine, onClose, elsewhere }: { machine:
           <SettingRow s={S.sandbox}>
             <div className="mt-2.5">
               <SandboxPanel machine={machine} controls />
+              <div className="mt-2.5 space-y-2 px-2.5 empty:hidden">
+                <MachineUsage machine={machine} />
+              </div>
             </div>
           </SettingRow>
         </SettingsSection>

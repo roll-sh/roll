@@ -107,6 +107,36 @@
     "path": "docs/plans/fix-the-queue.md"
   },
   {
+    "type": "disk_found",
+    "items": [
+      {
+        "path": "/home/roll/app/target",
+        "kind": "build",
+        "bytes": 12884901888,
+        "in_use": true
+      },
+      {
+        "path": "/home/roll/app/node_modules",
+        "kind": "packages",
+        "bytes": 734003200
+      },
+      {
+        "path": "/home/roll/.npm/_cacache",
+        "kind": "downloads",
+        "bytes": 419430400
+      }
+    ],
+    "partial": true
+  },
+  {
+    "type": "disk_cleared",
+    "freed": 419430400,
+    "kept": [
+      "/home/roll/app/target"
+    ],
+    "more": true
+  },
+  {
     "type": "cleaned",
     "removed": [
       "thr_a1b2c3d4e5f60718"

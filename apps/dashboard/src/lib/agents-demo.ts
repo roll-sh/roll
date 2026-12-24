@@ -19,6 +19,7 @@ import type {
   Landing,
   Checkpoint,
   CleanupReport,
+  DiskItem,
   Command,
   ContextUsage,
   DiffStat,
@@ -53,7 +54,7 @@ import type {
   ThreadId,
   Todo,
 } from "./agents-api";
-import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable, USAGE_FEATURE } from "./agents-api";
+import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable, DISK_FEATURE, USAGE_FEATURE } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { promptWithNames } from "./agents-compose";
 import { DemoAutomations } from "./automations-demo";
@@ -1407,7 +1408,7 @@ export class DemoOwner implements AgentsTransport {
   /** A demo machine's providers and settings (none set yet), keeping the full list for `machine.configure`. */
   private catalog(mid: MachineId, home: string, all: ProviderInfo[], fileEnv?: Record<string, string[]>) {
     this.allProviders.set(mid, all);
-    return { ...demoConfig(home, all, {}, fileEnv), file_attachments: true, features: [USAGE_FEATURE] };
+    return { ...demoConfig(home, all, {}, fileEnv), file_attachments: true, features: [USAGE_FEATURE, DISK_FEATURE] };
   }
 
   // ── seed ──
@@ -1769,6 +1770,23 @@ export class DemoOwner implements AgentsTransport {
     this.after(2000, () => this.begin("thr_demo_ci", "Move our CI from GitHub Actions to roll checks", ciScript));
   }
 
+  /** Bytes "Free up space" cleared on each machine. */
+  private freed = new Map<MachineId, number>();
+
+  /** What `disk.look` finds on a demo machine that wasn't cleared. */
+  private diskItems(machine: MachineId): DiskItem[] {
+    if (this.freed.has(machine)) return [];
+    const home = this.machines.get(machine)?.info?.home ?? "/home/roll";
+    const gb = (n: number) => Math.round(n * 1024 ** 3);
+    return [
+      { path: `${home}/roll/target`, kind: "build", bytes: gb(14.2) },
+      { path: `${home}/web/target`, kind: "build", bytes: gb(6.1), in_use: true },
+      { path: `${home}/web/node_modules`, kind: "packages", bytes: gb(1.8) },
+      { path: `${home}/.cargo/registry`, kind: "downloads", bytes: gb(1.1) },
+      { path: `${home}/.npm/_cacache`, kind: "downloads", bytes: gb(0.6) },
+    ];
+  }
+
   /** What each machine that's up is using, every few seconds: busier while agents run on it. */
   private measure(round = 0) {
     [...this.machines.values()].forEach((m, i) => {
@@ -1778,7 +1796,7 @@ export class DemoOwner implements AgentsTransport {
       const total = ([...this.sandboxes.values()].find((s) => s.machine === m.id)?.size.memory_gb ?? 32) * 1024 ** 3;
       const cpu = Math.min(100, Math.round(running ? 35 + running * 12 + wave(0) * 40 : wave(0) * 6));
       const used = total * Math.min(0.96, (running ? 0.35 : 0.12) + Math.abs(Math.sin(i * 3.7)) * 0.55);
-      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.round((6 + (i % 9) * 3.6) * 1024 ** 3), total: 40 * 1024 ** 3 } } });
+      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.max(0, Math.round((6 + (i % 9) * 3.6) * 1024 ** 3) - (this.freed.get(m.id) ?? 0)), total: 40 * 1024 ** 3 } } });
     });
     if (!this.still || round < 2) this.after(3000, () => this.measure(round + 1));
   }
@@ -2641,6 +2659,14 @@ export class DemoOwner implements AgentsTransport {
       case "terminal.scrollback":
         if (c.terminal.startsWith("trm_fleet_")) return { type: "scrollback", data: b64("roll@sandbox:~$ cargo test --workspace\r\n   Compiling api v0.1.0 (/home/roll/api)\r\n    Finished `test` profile in 41.20s\r\n     Running unittests src/lib.rs\r\n\r\ntest billing::rounds_up ... FAILED\r\ntest queue::lands_in_order ... ok\r\n\r\ntest result: FAILED. 41 passed; 1 failed\r\n") };
         return { type: "scrollback", data: "" };
+      case "disk.look":
+        return { type: "disk_found", items: this.diskItems(machine) };
+      case "disk.clear": {
+        const gone = this.diskItems(machine).filter((i) => !i.in_use && c.paths.includes(i.path));
+        const freed = gone.reduce((n, i) => n + i.bytes, 0);
+        this.freed.set(machine, (this.freed.get(machine) ?? 0) + freed);
+        return { type: "disk_cleared", freed };
+      }
       case "provider.refresh":
         this.logIn(machine, () => true);
         return { type: "ok" };

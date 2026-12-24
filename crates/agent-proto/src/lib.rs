@@ -1316,6 +1316,9 @@ pub mod feature {
     pub const AGENT_CEILING: &str = "thread.agent_ceiling";
     /// It says what the machine is using (`DaemonFrame::Usage`).
     pub const USAGE: &str = "machine.usage";
+    /// Not a field: it finds and clears what its tools can make again (`disk.look`,
+    /// `disk.clear`). Only a daemon on Linux names it, so it isn't in [`ALL`].
+    pub const DISK: &str = "machine.disk";
     /// Every feature this build's daemon has.
     pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, USAGE];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
@@ -2584,6 +2587,15 @@ pub enum Command {
     /// Check providers again (after a login) and re-send `hello` info.
     #[serde(rename = "provider.refresh")]
     ProviderRefresh {},
+    /// What takes room on the disk and can be made again: build output, installed packages,
+    /// downloads (docs/code/agents.md, "Room on the disk"). Answers `disk_found`.
+    #[serde(rename = "disk.look")]
+    DiskLook {},
+    /// Clear folders `disk.look` found, by their `path`. The daemon looks again: anything it
+    /// doesn't find itself, or that's in use, stays. Answers `disk_cleared`, once it's done or
+    /// after about 20 s, going on by itself.
+    #[serde(rename = "disk.clear")]
+    DiskClear { paths: Vec<String> },
     /// Replace the machine's settings whole ([`MachineSettings`]); replies once the daemon has
     /// stored and applied them and sent `hello` again with them.
     #[serde(rename = "machine.configure")]
@@ -2908,6 +2920,7 @@ impl Command {
                 | Command::GatewaySigninStatus { .. }
                 | Command::PoolSigninStatus { .. }
                 | Command::RegistryList {}
+                | Command::DiskLook {}
         )
     }
 }
@@ -2947,6 +2960,21 @@ pub enum Reply {
     Written { path: String },
     /// What `project.cleanup` did.
     Cleaned(CleanupReport),
+    /// What `disk.look` found, the largest first. `partial`: time ran out, there may be more.
+    DiskFound {
+        items: Vec<DiskItem>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+    },
+    /// What `disk.clear` did: the bytes freed so far, and the paths it left. `more`: it's still
+    /// at it, and the machine's usage shows the rest.
+    DiskCleared {
+        freed: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
     Scrollback {
         /// Base64.
         data: String,
@@ -3136,6 +3164,30 @@ pub struct MachineUsage {
     /// The disk its home is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<Gauge>,
+}
+
+/// A folder that takes room and can be made again (`disk.look`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskItem {
+    /// Absolute.
+    pub path: String,
+    pub kind: DiskKind,
+    pub bytes: u64,
+    /// Something runs in it, or it changed in the last minutes: it can't be cleared now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_use: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskKind {
+    /// What a build wrote: the next one makes it again, and takes longer.
+    Build,
+    /// Packages installed for a project (`node_modules`, a Python environment): it doesn't run
+    /// until they're installed again.
+    Packages,
+    /// Package managers' downloads, fetched again when they're needed.
+    Downloads,
 }
 
 /// Bytes used, of how many.

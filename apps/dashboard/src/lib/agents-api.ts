@@ -1877,6 +1877,10 @@ export type Command =
   | { type: "terminal.resize"; terminal: TerminalId; cols: number; rows: number }
   | { type: "terminal.close"; terminal: TerminalId }
   | { type: "provider.refresh" }
+  /** What takes room on the disk and can be made again (answers `disk_found`). */
+  | { type: "disk.look" }
+  /** Clear folders `disk.look` found; what's in use stays (answers `disk_cleared`). */
+  | { type: "disk.clear"; paths: string[] }
   /** Replace the machine's settings whole; the reply comes after its `hello` with them. */
   | { type: "machine.configure"; settings: MachineSettings }
   /** Add or replace an endpoint and change its key (sealed to the daemon; `agents-seal.ts`). */
@@ -1971,7 +1975,7 @@ export interface BotMcp {
 }
 
 /** Queries only answer; they never change state. */
-export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "gateway.signin.status", "pool.signin.status"];
+export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "disk.look", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "gateway.signin.status", "pool.signin.status"];
 
 export interface CommandRequest {
   /** The idempotency key: retrying with the same id never runs the command twice. */
@@ -2036,6 +2040,10 @@ export type Reply =
   | ({ type: "pulled" } & PullResult)
   | { type: "written"; path: string }
   | ({ type: "cleaned" } & CleanupReport)
+  /** `partial`: time ran out, there may be more. */
+  | { type: "disk_found"; items: DiskItem[]; partial?: boolean }
+  /** `more`: it's still clearing, and the machine's usage shows the rest. */
+  | { type: "disk_cleared"; freed: number; kept?: string[]; more?: boolean }
   | { type: "scrollback"; data: string }
   | ({ type: "endpoint_checked" } & EndpointCheck)
   | ({ type: "gateway_client" } & IssuedClient)
@@ -2077,6 +2085,21 @@ export interface Gauge {
   used: number;
   total: number;
 }
+
+/** What a build wrote; packages installed for a project; package managers' downloads. */
+export type DiskKind = "build" | "packages" | "downloads";
+
+/** A folder that takes room and can be made again. */
+export interface DiskItem {
+  path: string;
+  kind: DiskKind;
+  bytes: number;
+  /** Something runs in it, or it changed in the last minutes: it can't be cleared now. */
+  in_use?: boolean;
+}
+
+/** In `MachineInfo.features`: its daemon finds and clears what can be made again (`disk.look`). */
+export const DISK_FEATURE = "machine.disk";
 
 /** In `MachineInfo.features`: its daemon says what the machine is using. */
 export const USAGE_FEATURE = "machine.usage";
@@ -3189,6 +3212,8 @@ export const commandD: Decoder<Command> = tagged("type", {
   "terminal.resize": cmd<"terminal.resize">(obj({ terminal: str, cols: int, rows: int })),
   "terminal.close": cmd<"terminal.close">(obj({ terminal: str })),
   "provider.refresh": cmd<"provider.refresh">(obj({})),
+  "disk.look": cmd<"disk.look">(obj({})),
+  "disk.clear": cmd<"disk.clear">(obj({ paths: array(str) })),
   "machine.configure": cmd<"machine.configure">(obj({ settings: machineSettingsD })),
   "endpoint.set": cmd<"endpoint.set">(obj({ endpoint: endpointSpecD, key: optional(keyChangeD) })),
   "endpoint.remove": cmd<"endpoint.remove">(obj({ endpoint: str })),
@@ -3285,6 +3310,11 @@ export const replyD: Decoder<Reply> = tagged("type", {
   forward: obj<ForwardInfo>({ forward: str, target: literal("pool", "gateway"), port: int, endpoint: optional(str) }),
   registry: registryListD,
   pulled: pullResultD,
+  disk_found: obj<{ items: DiskItem[]; partial?: boolean }>({
+    items: array(obj<DiskItem>({ path: str, kind: literal("build", "packages", "downloads"), bytes: int, in_use: optional(bool) })),
+    partial: optional(bool),
+  }),
+  disk_cleared: obj<{ freed: number; kept?: string[]; more?: boolean }>({ freed: int, kept: optional(array(str)), more: optional(bool) }),
   cleaned: obj<CleanupReport>({ removed: array(str), kept: array(obj<{ thread: string; reason: KeptReason }>({ thread: str, reason: keptReasonD })) }),
   error: obj<{ code: ErrorCode; message: string }>({
     code: literal("not_found", "invalid", "conflict", "provider", "machine_offline", "timeout", "internal", "key_gone"),
