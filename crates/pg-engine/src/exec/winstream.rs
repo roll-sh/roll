@@ -19,7 +19,7 @@ use super::spill::{RowReader, TempAcct, TempCleanup, TempFile, put_row};
 use super::window::{Moving, MovingState, offset_value, range_stop};
 use super::workmem::{BLCKSZ, MINIMAL_TUPLE_DATA_OFFSET, StoreMem, minimal_tuple_len_cols};
 use super::{ExecCtx, Row, eval_all};
-use crate::error::{Error, Result, code};
+use crate::error::Result;
 use crate::sql::expr::eval;
 use crate::sql::plan::{FrameBound, FrameExclude, FrameUnit, SortKey, WinFunc, WinKind, WindowCall};
 use crate::types::{DataType, Value};
@@ -323,6 +323,8 @@ pub(super) struct Part {
     gkeys: Vec<Value>,
     next_keys: Option<Vec<Value>>,
     dense: i64,
+    /// ntile's first row and buckets (by call).
+    ntile: Vec<Option<(usize, usize)>>,
     /// The frame's head and tail pointers (RANGE / GROUPS offsets).
     head: Ptr,
     tail: Ptr,
@@ -372,6 +374,7 @@ impl Part {
             gkeys: Vec::new(),
             next_keys: None,
             dense: 0,
+            ntile: vec![None; n],
             head: Ptr::default(),
             tail: Ptr::default(),
             states: (0..n).map(|_| None).collect(),
@@ -772,19 +775,10 @@ impl Part {
                 }
                 Func::CumeDist => Value::Float8(if spec.ordered { self.ge } else { size() } as f64 / size() as f64),
                 Func::Ntile => {
-                    let k = eval(&c.args[0], self.at(CUR, r)?, ctx)?;
-                    if k.is_null() {
-                        Value::Null
-                    } else {
-                        let k = k.as_i64().unwrap_or(0);
-                        if k <= 0 {
-                            return Err(Error::new(code::INVALID_ARGUMENT_FOR_NTILE, "argument of ntile must be greater than zero"));
-                        }
-                        let (m, k) = (size(), k as usize);
-                        let (base, extra) = (m / k, m % k);
-                        let bucket = if r < extra * (base + 1) { r / (base + 1) } else { extra + (r - extra * (base + 1)) / base.max(1) };
-                        Value::Int8(bucket as i64 + 1)
-                    }
+                    let mut state = self.ntile[ci];
+                    let v = super::window::ntile_value(&mut state, c, self.at(CUR, r)?, size(), r, ctx)?;
+                    self.ntile[ci] = state;
+                    v
                 }
                 Func::Offset(d) => {
                     let t = (r as i64).saturating_add(d);

@@ -1827,6 +1827,33 @@ fn compute_partition(
     partition_with(call, rows, part, peers, frame, out, ctx)
 }
 
+/// ntile reads its argument once a partition (window_ntile), at its first row that has one, from
+/// which on the rows are dealt out. `state`: that row and the number of buckets.
+pub(super) fn ntile_value(
+    state: &mut Option<(usize, usize)>,
+    call: &WindowCall,
+    row: &Row,
+    size: usize,
+    i: usize,
+    ctx: &ExecCtx,
+) -> Result<Value> {
+    if state.is_none() {
+        let Some(k) = eval(&call.args[0], row, ctx)?.as_i64() else {
+            return Ok(Value::Null);
+        };
+        if k <= 0 {
+            return Err(Error::new(code::INVALID_ARGUMENT_FOR_NTILE, "argument of ntile must be greater than zero"));
+        }
+        *state = Some((i, k as usize));
+    }
+    let (first, k) = state.unwrap();
+    let i = i - first;
+    let (base, extra) = (size / k, size % k);
+    // The first `extra` buckets have base + 1 rows.
+    let bucket = if i < extra * (base + 1) { i / (base + 1) } else { extra + (i - extra * (base + 1)) / base.max(1) };
+    Ok(Value::Int8(bucket as i64 + 1))
+}
+
 /// `compute_partition` for a RANGE or GROUPS frame with an offset bound: each row's frame from
 /// a `FrameSearch` (`frame_of` looks for those bounds from the partition's start each row:
 /// quadratic in the partition).
@@ -1861,6 +1888,7 @@ fn partition_with(
     let m = part.len();
     match &call.func {
         WinFunc::Builtin(kind) => {
+            let mut ntile = None;
             let mut dense = 0i64;
             let mut last_group = usize::MAX;
             for i in 0..m {
@@ -1879,30 +1907,7 @@ fn partition_with(
                         peers[i].0 as f64 / (m - 1) as f64
                     }),
                     WinKind::CumeDist => Value::Float8(peers[i].1 as f64 / m as f64),
-                    WinKind::Ntile => {
-                        let k = eval(&call.args[0], r, ctx)?;
-                        if k.is_null() {
-                            Value::Null
-                        } else {
-                            let k = k.as_i64().unwrap_or(0);
-                            if k <= 0 {
-                                return Err(Error::new(
-                                    code::INVALID_ARGUMENT_FOR_NTILE,
-                                    "argument of ntile must be greater than zero",
-                                ));
-                            }
-                            let k = k as usize;
-                            let base = m / k;
-                            let extra = m % k;
-                            // The first `extra` buckets have base+1 rows.
-                            let bucket = if i < extra * (base + 1) {
-                                i / (base + 1)
-                            } else {
-                                extra + (i - extra * (base + 1)) / base.max(1)
-                            };
-                            Value::Int8(bucket as i64 + 1)
-                        }
-                    }
+                    WinKind::Ntile => ntile_value(&mut ntile, call, r, m, i, ctx)?,
                     WinKind::Lag | WinKind::Lead => {
                         let off = match call.args.get(1) {
                             Some(e) => match eval(e, r, ctx)? {
