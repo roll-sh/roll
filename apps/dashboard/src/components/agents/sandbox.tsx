@@ -239,7 +239,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
       </div>
       {used && used.running_hours >= 0.1 && (
         // This month's use (once there's some to say): a detail (compact density hides it; the size's tooltip keeps it).
-        <p data-detail data-line className="text-[11.5px] text-subtle">
+        <p data-detail data-spare={!controls || undefined} data-line className="text-[11.5px] text-subtle">
           <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month
           {!(free && used.price_usd === 0) && (
             <>
@@ -254,7 +254,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
-      {asleep && !botHome && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : freeAsleep ? `it's ${freeAsleep}` : "it isn't billed"}.</p>}
+      {asleep && !botHome && <p data-spare={!controls || undefined} data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : freeAsleep ? `it's ${freeAsleep}` : "it isn't billed"}.</p>}
       {updateStatus && status !== "deleting" && (
         <div className="text-[11.5px] text-muted">
           <div className="flex items-center justify-between gap-2">

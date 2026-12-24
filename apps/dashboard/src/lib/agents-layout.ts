@@ -98,6 +98,12 @@ export interface CanvasShape {
    * machine keeps to the first one (the idle ones too), so their lines to it cross no card.
    */
   access?: { cards: readonly string[]; near: (card: string) => readonly string[]; under?: boolean };
+  /**
+   * More machines than one column shows (`FLEET`): they wrap whatever lines run to the access cards
+   * (the canvas draws those only on request then), and the ones with no projects are tiles,
+   * filling columns as wide as `Wraps.tiles`.
+   */
+  fleet?: boolean;
   /** Additional machine → project edges. Each project still occupies just one lane. */
   shared?: readonly { from: string; to: string }[];
 }
@@ -133,7 +139,14 @@ export interface Wraps {
   flow?: number;
   /** A machine with one project (or the one drilled into) sits beside it as a band over its grid or sections. */
   band?: boolean;
+  /** How wide a fleet's tiles may run (world px; 0 or absent: one column). */
+  tiles?: number;
 }
+
+/** More machines than this are a fleet (`CanvasShape.fleet`). */
+export const FLEET = 5;
+/** A fleet's tile is at most this wide (a machine's card, a phone's). */
+const TILE_W = 320;
 
 /** A plain column of threads under each project, one stack of machines. */
 export const NO_WRAPS: Wraps = { lines: 0, lanes: 0, roots: 0 };
@@ -554,13 +567,18 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   const out: Placement = { positions: new Map(), routes: new Map(), widths, across };
   const blocks: Block[] = [];
   const idle: Block[] = [];
+  const tiles: Block[] = [];
+  // A machine working on another's project keeps to the blocks: its line there needs the clear channel.
+  const linked = new Set(shape.shared?.map((x) => x.from));
   for (const r of tree.roots) {
     if (!claim(r)) continue;
     const b = lane(r);
-    (b.at.length > 1 ? blocks : idle).push(b);
+    // One with a terminal opened to full size under it isn't a tile: every column would be that wide.
+    if (shape.fleet && !linked.has(r) && !shape.level(r) && b.w <= TILE_W) tiles.push(b);
+    else (b.at.length > 1 ? blocks : idle).push(b);
   }
   const per = wraps.roots > 0 ? wraps.roots : Infinity;
-  across.set(ROOTS, per < blocks.length + (idle.length ? 1 : 0) ? "grid" : !horizontal);
+  across.set(ROOTS, tiles.length || per < blocks.length + (idle.length ? 1 : 0) ? "grid" : !horizontal);
   const all = { at: [] as [string, Point][], routes: [] as [string, Point[]][] };
   // What's taken so far (world px).
   const placed: Rect[] = [];
@@ -584,7 +602,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   // Each idle machine goes where the canvas grows least: the room under a machine beside its
   // projects, an empty corner, else after the rest. With an access column (or a project shared
   // between machines) only the first column does, so no line crosses a card.
-  const first = (shape.access?.cards.length && !shape.access.under) || !!shape.shared?.length;
+  const first = (shape.access?.cards.length && !shape.access.under && !shape.fleet) || !!shape.shared?.length;
   const gapX = horizontal ? g.depth : g.root;
   const gapY = g.root / 2;
   const widest = wraps.flow ? wraps.flow + Math.max(0, ...tree.roots.map((r) => size(r).w)) + g.depth : Infinity;
@@ -603,6 +621,21 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       if (!best || cost < best.cost - 0.5 || (Math.abs(cost - best.cost) <= 0.5 && (p.y < best.p.y || (p.y === best.p.y && p.x < best.p.x)))) best = { p, cost };
     }
     if (best) put(b, best.p.x, best.p.y);
+  }
+  // A fleet's tiles: columns as wide as the widest, each tile on the shortest (the leftmost of
+  // equals), so alike ones read in rows. A column starts under whatever is already in its way.
+  if (tiles.length) {
+    const w = Math.max(...tiles.map((b) => b.w));
+    const step = w + g.cellX;
+    const n = Math.max(1, Math.min(tiles.length, Math.floor(((wraps.tiles ?? 0) + g.cellX) / step)));
+    const ends = Array.from({ length: n }, (_, c) => Math.max(0, ...placed.filter((r) => r.x < c * step + w + g.cellX && r.x + r.w + g.cellX > c * step).map((r) => r.y + r.h + g.root)));
+    // Columns that would start a few px apart start together, on the lowest of them.
+    for (let c = 0; c < n; c++) ends[c] = Math.max(...ends.filter((y) => y >= ends[c] && y - ends[c] < g.root));
+    for (const b of tiles) {
+      const c = ends.indexOf(Math.min(...ends));
+      add(all, b, c * step, ends[c]);
+      ends[c] += b.h + g.cellY;
+    }
   }
   for (const [k, p] of all.at) out.positions.set(k, p);
   for (const [k, pts] of all.routes) out.routes.set(k, pts);
@@ -819,7 +852,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     // A phone's: two columns of titles (one was a long strip of bars down the middle), a machine
     // beside its one project if that leaves no empty corner.
     if (room.w < 640 && !shared) {
-      const two = { ...first, lines: Math.max(2, first.lines) };
+      const two = { ...first, lines: Math.max(2, first.lines), ...(shape.fleet && { tiles: 2 * Math.max(...tree.roots.map((r) => size(r).w)) + 24 }) };
       const band = { ...two, band: true };
       const q = (w: Wraps) => judge(tree, shape, layoutCanvas(tree, size, shape, w).positions, size, room, important);
       const [a, b] = [q(two), q(band)];
@@ -833,7 +866,9 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   for (const [k, n] of tree.nodes) if (shape.level(k) === "items") most = Math.max(most, n.children.length);
   const phone = room.w < 640;
   const machines = new Set(tree.roots).size;
-  const any = machines < 2 ? [0] : [0, 1, 2, 3].filter((r) => r < machines);
+  // What a fleet lays out as blocks: machines with projects, or with a terminal open to full size.
+  const busy = tree.roots.filter((r) => shape.level(r) || tree.nodes.get(r)?.children.some((c) => size(c).w > TILE_W)).length;
+  const any = machines < 2 ? [0] : shape.fleet ? [0, 1, 2, 3, 4, 6, 9, 14, 20].filter((r) => r < Math.max(1, busy)) : [0, 1, 2, 3].filter((r) => r < machines);
   // Keep the projects beside the machines on a wide canvas even before a project's first thread.
   // A stacked layout would put an empty project below its machine.
   const beside = shared || (room.w >= 900 && tree.roots.some((r) => shape.level(r) === "lanes" && tree.nodes.get(r)?.children.some((k) => empty(tree, shape.level, k))));
@@ -854,7 +889,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     const down = turn || shape.direction === "vertical";
     // Lines to the access column leave every machine leftward: machines in one column (growing
     // right) or one to a row (growing down), never beside another's projects.
-    const roots = ((shape.access?.cards.length && !shape.access.under) || shared) && machines > 1 ? [down ? 1 : 0] : any;
+    const roots = ((shape.access?.cards.length && !shape.access.under && !shape.fleet) || shared) && machines > 1 ? [down ? 1 : 0] : any;
     // Simplest first (a plain column), so a wrap that doesn't earn its keep loses the tie.
     const lines = [...new Set([0, ...LINES.filter((c, i) => c <= most || LINES[i - 1] < most)])].sort((a, b) => a - b);
     // Growing down, projects all side by side, listed, or 2–6 to a row (no more than a machine has).
@@ -876,6 +911,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
           // A grid wider than any screen Fit frames is cut off whatever else it does.
           if (c > 1 && room.stretch !== 0 && c * 296 * ACROSS_FLOOR > room.w) continue;
           const wraps: Wraps = { lines: c, lanes: l, roots: r, flow: f || undefined, turn: turn || undefined, stack: st || undefined, band: bd || undefined };
+          if (shape.fleet && !phone) wraps.tiles = Math.max(f ? f + side : 0, Math.floor((room.w - room.pad * 2) / (f ? READABLE : ACROSS_FLOOR) - column));
           const p = layoutCanvas(tree, size, shape, wraps);
           const q = judge(tree, shape, p.positions, size, room, important);
           let score = q.score;

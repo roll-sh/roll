@@ -270,6 +270,40 @@ describe("agents layout", () => {
     expect(new Set(many.map((k) => small.p.get(k)!.y)).size).toBeLessThan(many.length);
   });
 
+  it("wraps many machines into columns beside the access cards, so they read on one screen instead of one tall column", () => {
+    const nodes = new Map<string, { children: string[] }>();
+    const sizes = new Map<string, Size>();
+    const add = (k: string, w: number, h: number, kids: string[] = []) => (nodes.set(k, { children: kids }), sizes.set(k, { w, h }));
+    const sz = (k: string) => sizes.get(k)!;
+    // One machine with work, 24 sandboxes with nothing on them, every third with a folded terminal; the last one's is open.
+    add("m0", 272, 150, ["p0"]);
+    add("p0", 272, 180, ["t0", "t1"]);
+    for (const t of ["t0", "t1"]) add(t, 296, 128);
+    const idle = Array.from({ length: 24 }, (_, i) => `s${i}`);
+    idle.forEach((k, i) => {
+      add(k, 272, 118, i % 3 ? [] : [`x${i}`]);
+      if (i % 3 === 0) add(`x${i}`, i === 21 ? 620 : 272, i === 21 ? 380 : 56);
+    });
+    add("a:gateway", 240, 300);
+    const roots = ["m0", ...idle];
+    const lv = (k: string): Level | null => (k === "m0" ? "lanes" : k === "p0" ? "items" : null);
+    for (const direction of ["horizontal", "vertical"] as const)
+      for (const [w, h] of [[1184, 704], [1728, 832], [760, 800], [390, 640]]) {
+        const shape = { direction, level: lv, fleet: true, access: { cards: ["a:gateway"], near: () => idle, under: w < 640 } };
+        const room = roomFor(w, h);
+        const { positions: p } = layoutCanvas({ roots, nodes }, sz, shape, planWraps({ roots, nodes }, sz, shape, room));
+        const at = [...p].map(([k, q]) => ({ k, ...q, ...sz(k) }));
+        expect(at).toHaveLength(nodes.size);
+        for (const a of at) for (const b of at) if (a.k < b.k) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, `${direction} ${w}: ${a.k} and ${b.k} overlap`).toBe(true);
+        if (w < 640) continue;
+        const { k } = fitPlan(p, sz, room);
+        const box = bounds(p, sz)!;
+        expect(box.w * k, `${direction} ${w}: cut at the right`).toBeLessThanOrEqual(w);
+        if (w > 1000) expect(new Set(idle.map((s) => p.get(s)!.x)).size, `${direction} ${w}: columns`).toBeGreaterThanOrEqual(4);
+        if (w > 1700) expect(fitPlan(p, sz, room).all, `${direction}: all of it on one screen`).toBe(true);
+      }
+  }, 20_000);
+
   it("moves between cards with the arrows along the tree, either way it grows", () => {
     // m → p1 (t1 → r1, t2), p2 (t3)
     const t = {

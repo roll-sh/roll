@@ -2415,6 +2415,17 @@ The surface has three views:
     accent. The dot field keeps still behind the work (and 56 px around it): no pointer swell,
     ripple or busy sweep there, the sweep fading out over 220 px as it nears it, and none over the
     canvas's controls.
+  - **A fleet.** With more than five machines (`FLEET`; an agent rents sandboxes to build and test
+    on) one column of them is a strip nobody can read, so they wrap (`CanvasShape.fleet`). Machines
+    with projects are laid out as ever, in more than one column if that shows more. The rest are
+    tiles in columns, in the room beside and under them (`Wraps.tiles`): name, state, size and
+    price, with anything that needs doing (a sign-in, an error); what's `data-spare` is left to
+    machine settings. A terminal is a short card under its machine, what it runs, how it ended (a
+    failed one is red) and its last line, which follows the output; a click opens it to type in, and
+    "Fold the terminal" puts it back. Only a machine that's up is asked for its output. The lines to
+    the access cards show for the card last pointed at, and always while one is joining or failed: all
+    of them at once covered the machines. A fleet's pan and zoom are remembered apart.
+    `?demo=fleet` shows one.
   - **Sections.** In a project's space each status group is a section: its header row (dot, name
     at a title's size, count, a hairline as wide as its cards) with its cards in a grid under it,
     flush left; no edge from the header to each card, and an edge into it meets its label, never

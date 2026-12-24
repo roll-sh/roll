@@ -53,7 +53,7 @@ import { Conversation, IconButton } from "./session";
 import { closeTopLayer } from "./escape-layers";
 import { openSettings } from "./provider-setup";
 import { useFocusRescue } from "./focus-rescue";
-import { CloseTerminal, TerminalNode } from "./terminal";
+import { CloseTerminal, FoldTerminal, showTerminal, TerminalNode } from "./terminal";
 import { threadDone } from "./thread-status";
 import { SidebarToggle, ThreadsSidebar, useSidebarOpen } from "./threads-sidebar";
 import { AgentsContext, useAgents, useAgentsSnapshot, useHold, useMarkDriver, type AgentsCtx } from "./use-agents";
@@ -347,6 +347,7 @@ export function AgentsSurface({
   const focus = useCallback(
     (key: string) => {
       if (key.startsWith("t:")) return openThread(key.slice(2));
+      if (key.startsWith("x:")) showTerminal(key.slice(2));
       pendingFocus.current = key;
       setAgentsView({ kind: "canvas" });
       // Again once the canvas has the node (and has measured it).
@@ -1005,7 +1006,7 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
       const t = data.terminals.get(n.id)?.value;
       if (!t) return null;
       return (
-        <PinTools view={view} onToggle={toggle} items={[{ kind: "terminal", id: n.id, label: "the terminal" }]} extra={<CloseTerminal terminal={t} machine={machine} />}>
+        <PinTools view={view} onToggle={toggle} items={[{ kind: "terminal", id: n.id, label: "the terminal" }]} extra={<><FoldTerminal terminal={t} /><CloseTerminal terminal={t} machine={machine} /></>}>
           <TerminalNode terminal={t} machine={machine} />
         </PinTools>
       );

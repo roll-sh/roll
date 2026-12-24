@@ -1717,6 +1717,12 @@ body {
   display: none;
 }
 
+/* Many machines on one canvas: one with nothing on it keeps its name, state, size and price (and
+   anything that needs doing), so all of them read on one screen. */
+[data-fleet] [data-card] [data-spare] {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fade-in,
   .chrome-in {

@@ -325,9 +325,11 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
 /** What a line carries, whole words only: "claude and codex", "claude, codex and 3 more". */
 function carries(providers: readonly ProviderId[]): string {
   const names = providers.map((p) => p.replace(/^acp:/, ""));
-  if (!names.length) return "Every provider";
-  return names.length <= 3 ? listNames(names) : `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
+  return names.length ? shortNames(names) : "Every provider";
 }
+
+/** Three names, or two and how many more. */
+const shortNames = (names: readonly string[]) => (names.length <= 3 ? listNames(names) : `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`);
 
 const KIND_ICON: Record<AccessCard["kind"], LucideIcon> = { cliproxy: ArrowLeftRight, endpoint: Link2, gateway: Network, pool: UsersRound };
 
@@ -406,8 +408,8 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
             </a>
           </p>
         ) : (
-          <p data-line className="text-[11.5px] text-subtle">
-            {users.length ? `Used by ${listNames(users.map((u) => name(u.machine)))}` : a.editable ? "No machine uses it: drag a machine's dot here." : "No machine uses it."}
+          <p data-line className="text-[11.5px] text-subtle" title={users.length > 3 ? listNames(users.map((u) => name(u.machine))) : undefined}>
+            {users.length ? `Used by ${shortNames(users.map((u) => name(u.machine)))}` : a.editable ? "No machine uses it: drag a machine's dot here." : "No machine uses it."}
           </p>
         )}
         {c.kind === "gateway" && <OneClickLine className="[&_span]:text-[11.5px]" />}
