@@ -80,6 +80,9 @@ step show3	{
 step locks3	{
   SELECT relation::regclass, mode, granted FROM pg_locks
   WHERE locktype = 'relation' AND relation IN ('drl'::regclass, 'drl_u'::regclass) ORDER BY 1, 2, 3; }
+step old3	{
+  SELECT relation::regclass, mode, granted FROM pg_locks
+  WHERE locktype = 'relation' AND relation IN ('drl'::regclass, 'drl_old'::regclass) ORDER BY 1, 2, 3; }
 
 # Another table has the name.
 permutation b1 swap1 pol2 c1 show3
@@ -96,6 +99,9 @@ permutation b1 swap1 grant2 c1 show3
 permutation b1 again1 pol2 c1 show3
 permutation b1 again1 dtrig2 c1 show3
 permutation b1 vswap1 vrep2 c1 show3
+# The lock on the one that had it is let go.
+permutation b1 swap1 b2 pol2 c1 old3 c2
+permutation b1 swap1 b2 sp2 trig2 c1 rb2 old3 c2
 # None has.
 permutation b1 drop1 pol2 c1 show3
 permutation b1 drop1 dtab2 c1 show3
