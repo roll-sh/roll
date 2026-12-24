@@ -1,7 +1,7 @@
 //! Databases of builds before names format 1 (`tests/data/bare_names.tar.gz`, made with
 //! `bare_names.sql`), which stored some definitions with users' names bare: opened by this build,
-//! each name only one object has gets its schema, and nobody's search path decides what a
-//! definition means any more. (`catalog::bare_names`)
+//! each name gets the schema of the one object its owner can have meant, never another role's, and
+//! nobody's search path decides what it means any more. (`catalog::bare_names`)
 
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;
@@ -59,17 +59,21 @@ fn an_older_database_names_its_objects_with_their_schemas() {
         let engine = open(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         // How they print, to somebody who doesn't search `app`: `two` is left as it was (app and oth
-        // have one), `abs` is the built-in one from now on.
-        let args = "select string_agg(proname || '(' || pg_get_function_arguments(oid) || ')', ' ' order by proname) from pg_proc where proname in ('f1', 'f2', 'f3', 'f4')";
+        // have one), `abs` is the built-in one from now on, `one` is ali's although mal has one too, and
+        // `three`, which only mal has, and `four`, which mal has beside ali's, aren't made theirs.
+        let args = "select string_agg(proname || '(' || pg_get_function_arguments(oid) || ')', ' ' order by proname) from pg_proc where proname in ('f1', 'f2', 'f3', 'f4', 'f5', 'f6')";
         assert_eq!(
             ask(&mut s, args),
             "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT two(1)) f3(x integer DEFAULT abs(1)) \
-             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text)))"
+             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT three(1)) f6(x integer DEFAULT four(1))"
         );
         assert_eq!(
             ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'"),
             "CREATE RULE r AS\n    ON INSERT TO app.log\n   WHERE (new.n OPERATOR(app.===) 11) DO INSTEAD NOTHING;"
         );
+        // (Bare, a name is found by the caller's path only: not by this one.)
+        assert_eq!(ask(&mut s, "insert into app.log2 values (1)"), "operator does not exist: integer ==== integer");
+        assert_eq!(ask(&mut s, "select app.f5()"), "function three(integer) does not exist");
         ask(&mut s, "set role mal; set search_path = mal");
         assert_eq!(ask(&mut s, "select app.f1(), app.f3(), app.f4()"), "101 ok|1|6");
         assert_eq!(ask(&mut s, "select app.f2()"), "function two(integer) does not exist");

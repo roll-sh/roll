@@ -1752,7 +1752,7 @@ impl Engine {
             match txn.commit() {
                 Ok(_) => {
                     for (what, names) in unclear {
-                        warn!(database = %db.name, object = %what, names = ?names, "a definition names objects without a schema and several have the name (a built-in one is taken); create it again if it means another");
+                        warn!(database = %db.name, object = %what, names = ?names, "a definition names these objects without a schema, and which it means isn't certain: several have the name, only another role's has, or a built-in one has too (which it means now); create the definition again to settle it");
                     }
                     return Ok(());
                 }

@@ -14025,11 +14025,17 @@ Existing databases heal when opened by this version (pg_depend is made from the 
   whose definitions use a name that a function or operator outside pg_catalog also has; to repair, REINDEX them
   (REFRESH the materialized view, rewrite the column). Nothing does it by itself.
 - Every build until this one stored users' names bare in routines' argument defaults, domains' and views' column defaults
-  and operators in rule conditions. Opening such a database once gives each the schema of the only object with its name
-  (names format 1: `catalog/bare_names.rs`, a catalog change in one transaction). STILL OPEN, and logged as a warning per
-  object: a name several schemas have, still looked for along the caller's path, and a user's name that is a built-in's
-  too, which now means the built-in. Create those again. Also open: a view whose query came from CREATE RULE "_RETURN",
+  and operators in rule conditions. Opening such a database once gives each the schema of the object with its name
+  that the definition's owner or a superuser owns, when that is one (names format 1: `catalog/bare_names.rs`, a catalog
+  change in one transaction). Another role's never counts: it would be in someone else's rule for good. STILL OPEN, and
+  logged as a warning per object: a name several schemas have, or only another role's object, still looked for along the
+  caller's path, and a user's name that is a built-in's too, which now means the built-in. Create those again. Also open: a view whose query came from CREATE RULE "_RETURN",
   and any definition of the builds from 2026-10-20 to 10-24 (before 590cb17106).
+
+OPEN, the same class: a user's function or operator is stored by schema and name, not by identity. A role with CREATE on that
+schema can add an overload that matches better (`norm(varchar)` beside the policy's `norm(text)`) and is called instead;
+18.6 keeps the one the definition was made with. Until that is fixed, helpers of policies, CHECKs and security-barrier views
+belong in a schema only their owner can create in.
 
 A dump of a database with such defaults didn't restore before; it does now, and dumps again the same. Open: a view with
 `ORDER BY x USING <` is printed as stored; EXPLAIN and messages show a user's type named like a built-in one bare.
