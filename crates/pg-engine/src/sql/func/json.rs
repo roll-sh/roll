@@ -1929,6 +1929,19 @@ fn json_populate_record(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
 fn jsonb_populate_record(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
     Ok(one_row(record_worker(a, c, "jsonb_populate_record", true)?, c))
 }
+fn populate_record_value(a: &[Value], c: &FnCtx, func: &str) -> Result<Value> {
+    Ok(record_worker(a, c, func, true)?.map_or(Value::Null, |r| Value::Record(Arc::new(r))))
+}
+/// json[b]_populate_record called for its value: it returns one composite, not a set (the
+/// registry's definition is the FROM function's, one row of the columns).
+pub(crate) fn scalar_populate(def: &super::FuncDef) -> Option<super::FuncDef> {
+    let imp: super::FnImpl = match def.name {
+        "json_populate_record" => |a, c| populate_record_value(a, c, "json_populate_record"),
+        "jsonb_populate_record" => |a, c| populate_record_value(a, c, "jsonb_populate_record"),
+        _ => return None,
+    };
+    Some(super::FuncDef { imp, srf: None, ..def.clone() })
+}
 /// jsonb_populate_record_valid: whether jsonb_populate_record would succeed (its errors
 /// are soft ones).
 fn jsonb_populate_record_valid(a: &[Value], c: &FnCtx) -> Result<Value> {

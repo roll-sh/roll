@@ -64,7 +64,7 @@ impl Session {
     /// command tag while it runs (only kept while the log is written).
     pub fn set_ps(&self, p: &Prepared) {
         if crate::log::active() {
-            *self.log_tag.borrow_mut() = p.stmt.shape().and_then(inner).map_or(std::borrow::Cow::Borrowed("???"), ps_tag);
+            *self.log_tag.borrow_mut() = p.stmt.shape().and_then(inner).map_or(std::borrow::Cow::Borrowed("???"), super::cmdtag::command_tag);
             // (log_lock_waits, nested auto_explain: lines from inside the statement.)
             if self.state.settings.borrow().logs_inside() {
                 let st = self.state.settings.borrow();
@@ -311,54 +311,4 @@ fn random_unit() -> f64 {
     let mut b = [0u8; 8];
     let _ = getrandom::fill(&mut b);
     (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// CreateCommandTag's tag of `n`, as the process title shows it while the statement runs.
-fn ps_tag(n: &NodeEnum) -> std::borrow::Cow<'static, str> {
-    use NodeEnum as N;
-    use pg_query::protobuf::TransactionStmtKind as K;
-    let t = match n {
-        N::SelectStmt(_) => "SELECT",
-        N::InsertStmt(_) => "INSERT",
-        N::UpdateStmt(_) => "UPDATE",
-        N::DeleteStmt(_) => "DELETE",
-        N::MergeStmt(_) => "MERGE",
-        N::DoStmt(_) => "DO",
-        N::CallStmt(_) => "CALL",
-        N::ExplainStmt(_) => "EXPLAIN",
-        N::CopyStmt(_) => "COPY",
-        N::VariableSetStmt(s) if s.kind == pg_query::protobuf::VariableSetKind::VarReset as i32 => "RESET",
-        N::VariableSetStmt(_) => "SET",
-        N::VariableShowStmt(_) => "SHOW",
-        N::PrepareStmt(_) => "PREPARE",
-        N::ExecuteStmt(_) => "EXECUTE",
-        N::DeallocateStmt(_) => "DEALLOCATE",
-        N::DeclareCursorStmt(_) => "DECLARE CURSOR",
-        N::FetchStmt(f) if f.ismove => "MOVE",
-        N::FetchStmt(_) => "FETCH",
-        N::ClosePortalStmt(_) => "CLOSE CURSOR",
-        N::LockStmt(_) => "LOCK TABLE",
-        N::TruncateStmt(_) => "TRUNCATE TABLE",
-        N::VacuumStmt(v) if !v.is_vacuumcmd => "ANALYZE",
-        N::VacuumStmt(_) => "VACUUM",
-        N::CheckPointStmt(_) => "CHECKPOINT",
-        N::ListenStmt(_) => "LISTEN",
-        N::UnlistenStmt(_) => "UNLISTEN",
-        N::NotifyStmt(_) => "NOTIFY",
-        N::LoadStmt(_) => "LOAD",
-        N::DiscardStmt(_) => "DISCARD ALL",
-        N::TransactionStmt(s) => match K::try_from(s.kind).unwrap_or(K::TransStmtBegin) {
-            K::TransStmtBegin | K::TransStmtStart => "BEGIN",
-            K::TransStmtCommit => "COMMIT",
-            K::TransStmtRollback | K::TransStmtRollbackTo => "ROLLBACK",
-            K::TransStmtSavepoint => "SAVEPOINT",
-            K::TransStmtRelease => "RELEASE",
-            K::TransStmtPrepare => "PREPARE TRANSACTION",
-            K::TransStmtCommitPrepared => "COMMIT PREPARED",
-            K::TransStmtRollbackPrepared => "ROLLBACK PREPARED",
-            _ => "???",
-        },
-        n => return crate::session::ddl::event_trigger::event_tag(n).map_or(std::borrow::Cow::Borrowed("???"), std::borrow::Cow::Owned),
-    };
-    t.into()
 }

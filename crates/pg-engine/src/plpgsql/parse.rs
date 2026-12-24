@@ -1955,8 +1955,6 @@ impl<'s> Parser<'s> {
             .get(first)
             .map(|t| t.start)
             .unwrap_or(self.src.len());
-        let skip_first_into = matches!(self.peek(), Some(Tok::Word(w)) if w == "insert" || w == "merge" || w == "import");
-        let mut seen_into = false;
         let mut depth = 0i32;
         let mut into: Option<(usize, usize, IntoClause)> = None;
         // Inside CREATE [OR REPLACE] FUNCTION / PROCEDURE, BEGIN (or CASE) ... END nest and
@@ -1971,6 +1969,7 @@ impl<'s> Parser<'s> {
                     && word(first + 2) == "replace"
                     && matches!(word(first + 3), "function" | "procedure"));
         let mut begins = 0;
+        let import = word(first) == "import";
         loop {
             let Some(t) = self.toks.get(self.pos).cloned() else {
                 return Err(self.eof());
@@ -1987,9 +1986,13 @@ impl<'s> Parser<'s> {
                 Tok::Punct('(') | Tok::Punct('[') => depth += 1,
                 Tok::Punct(')') | Tok::Punct(']') => depth -= 1,
                 Tok::Word(w) if depth == 0 && w == "into" => {
-                    if skip_first_into && !seen_into {
-                        seen_into = true;
-                    } else if into.is_none() {
+                    // (INSERT INTO, MERGE INTO and IMPORT FOREIGN SCHEMA ... INTO name no target.)
+                    let before = self.pos.checked_sub(1).filter(|&i| i >= first).map(|i| &self.toks[i].tok);
+                    if import || matches!(before, Some(Tok::Word(w)) if w == "insert" || w == "merge") {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if into.is_none() {
                         self.pos += 1;
                         let strict = self.eat_kw("strict");
                         let targets = self.targets()?;

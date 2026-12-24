@@ -5469,16 +5469,14 @@ impl Binder<'_, '_> {
             }
         };
         self.note_builtin_call_first(def.oid);
+        let def = func::json::scalar_populate(&def).map_or(def, Arc::new);
         if def.is_srf() {
             self.check_srf_placement(f.location)?;
             let ncols = if def.out_cols.len() > 1 {
                 def.out_cols.len()
             } else if matches!(
                 def.name,
-                "json_populate_record"
-                    | "jsonb_populate_record"
-                    | "json_populate_recordset"
-                    | "jsonb_populate_recordset"
+                "json_populate_recordset" | "jsonb_populate_recordset"
             ) && let DataType::Row(r) = &ret
             {
                 // A composite result: one record value per row (the row's fields).

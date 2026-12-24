@@ -527,6 +527,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                         None => None,
                     };
                     if let Some(p) = perms {
+                        if !volatile && let Some(tag) = p.not_read_only() {
+                            return Err(crate::session::cmdtag::not_allowed(tag));
+                        }
                         crate::sql::binder::perms::check(p, ctx)?;
                         crate::sql::binder::perms::check_row_security(p, ctx)?;
                     }

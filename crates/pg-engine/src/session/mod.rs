@@ -2,6 +2,7 @@
 //! cursors. The wire server drives it message by message; tests drive it directly.
 
 mod badparams;
+pub(crate) mod cmdtag;
 pub mod copy;
 mod createdb;
 pub mod current;
@@ -1855,18 +1856,11 @@ impl Session {
         // ExecCheckXactReadOnly: row locks are UPDATE permission, refused on a non-temporary
         // relation (CreateCommandTag names the first row mark's strength).
         if let NodeEnum::SelectStmt(s) = node
-            && let Some(NodeEnum::LockingClause(l)) = s.locking_clause.first().and_then(|n| n.node.as_ref())
+            && let Some(cmd) = crate::sql::binder::lock_tag(&s.locking_clause)
             && !s.from_clause.is_empty()
         {
             self.ensure_txn();
             if self.txn.as_ref().is_some_and(|t| t.borrow().read_only) && !self.locks_temp_only(s) {
-                use pg_query::protobuf::LockClauseStrength as S;
-                let cmd = match S::try_from(l.strength).unwrap_or(S::LcsForupdate) {
-                    S::LcsForkeyshare => "SELECT FOR KEY SHARE",
-                    S::LcsForshare => "SELECT FOR SHARE",
-                    S::LcsFornokeyupdate => "SELECT FOR NO KEY UPDATE",
-                    _ => "SELECT FOR UPDATE",
-                };
                 return Err(Error::new(
                     code::READ_ONLY_SQL_TRANSACTION,
                     format!("cannot execute {cmd} in a read-only transaction"),

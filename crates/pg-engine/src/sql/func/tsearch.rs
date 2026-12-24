@@ -521,13 +521,19 @@ fn tsquery_rewrite(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(query(queryops::rewrite(tsq(&a[0]), tsq(&a[1]), tsq(&a[2]))))
 }
 
+/// The rows of a query string, read only, in SPI's frame.
+fn spi_rows(sql: &str, c: &FnCtx) -> Result<(Vec<crate::exec::Row>, Vec<crate::sql::plan::OutCol>)> {
+    let frame = crate::error::Frame::Query { kind: "SQL statement", text: sql.to_string(), shift: 0 };
+    c.exec.sess.framed(frame, |_| crate::plpgsql::spi_query(c.exec, sql, true))
+}
+
 /// `tsquery_rewrite_query`: (target, substitute) rows of a query.
 fn tsquery_rewrite_query(a: &[Value], c: &FnCtx) -> Result<Value> {
     let q = tsq(&a[0]);
     if q.items.is_empty() {
         return Ok(a[0].clone());
     }
-    let (rows, cols) = crate::plpgsql::spi_query(c.exec, text_arg(&a[1]))?;
+    let (rows, cols) = spi_rows(text_arg(&a[1]), c)?;
     if cols.len() != 2 || cols.iter().any(|c| c.ty != T::TsQuery) {
         bail!(
             INVALID_PARAMETER_VALUE,
@@ -888,7 +894,7 @@ fn ts_debug_cur(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
 
 /// `ts_stat`: lexeme statistics over a query's tsvector column.
 fn ts_stat(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
-    let (rows, cols) = crate::plpgsql::spi_query(c.exec, text_arg(&a[0]))?;
+    let (rows, cols) = spi_rows(text_arg(&a[0]), c)?;
     if cols.len() != 1 || cols[0].ty != T::TsVector {
         bail!(
             INVALID_PARAMETER_VALUE,

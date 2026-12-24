@@ -138,7 +138,7 @@ fn lookup_prop(name: &str) -> Prop {
 
 /// One row of a catalog query, or none.
 fn query_row(c: &FnCtx, sql: &str) -> Result<Option<Vec<Value>>> {
-    Ok(crate::plpgsql::spi_query(c.exec, sql)?.0.into_iter().next().map(|r| r.to_vec()))
+    Ok(crate::plpgsql::spi_query(c.exec, sql, false)?.0.into_iter().next().map(|r| r.to_vec()))
 }
 
 fn oid_of(v: &Value) -> u32 {

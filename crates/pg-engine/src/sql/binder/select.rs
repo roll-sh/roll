@@ -373,6 +373,7 @@ impl Binder<'_, '_> {
                 c.location,
             ));
         }
+        self.perms.modifying_cte |= all.iter().any(|c| is_dml(c));
         // checkWellFormedRecursion: a recursive item must be a SELECT.
         if w.recursive
             && let Some(c) = all
@@ -1924,6 +1925,14 @@ impl Binder<'_, '_> {
             }
         }
         let locking = self.locking_spec(&s.locking_clause)?;
+        if let Some(tag) = super::lock_tag(&s.locking_clause)
+            && self.lockable_from(&s.from_clause)
+            && self.perms.row_mark.is_none_or(|(l, _)| l > self.levels.len())
+        {
+            // (A subquery that stays one has a mark of no strength: its own level locks.)
+            let tag = if self.marks_table(&s.from_clause) { tag } else { "SELECT" };
+            self.perms.row_mark = Some((self.levels.len(), tag));
+        }
         // FROM
         let saved_from = self.set_from_stmt(Some(s));
         let from = self.bind_from(&s.from_clause, locking.as_ref());
@@ -4007,6 +4016,31 @@ impl Binder<'_, '_> {
                 let side = |x: &Option<Box<pb::Node>>| x.as_deref().is_some_and(|n| self.lockable_from(std::slice::from_ref(n)));
                 side(&j.larg) || side(&j.rarg)
             }
+            _ => false,
+        })
+    }
+
+    /// Whether a FROM list locked by its query's clause has a table of its own once its simple
+    /// subqueries are pulled up (`is_simple_subquery`).
+    fn marks_table(&self, from: &[pb::Node]) -> bool {
+        from.iter().any(|n| match inner(n) {
+            Some(NodeEnum::RangeVar(_)) => self.lockable_from(std::slice::from_ref(n)),
+            Some(NodeEnum::RangeSubselect(q)) => match q.subquery.as_deref().and_then(inner) {
+                Some(NodeEnum::SelectStmt(s)) => {
+                    s.with_clause.is_none()
+                        && s.larg.is_none()
+                        && s.limit_count.is_none()
+                        && s.limit_offset.is_none()
+                        && s.sort_clause.is_empty()
+                        && s.distinct_clause.is_empty()
+                        && s.group_clause.is_empty()
+                        && s.having_clause.is_none()
+                        && s.locking_clause.is_empty()
+                        && self.marks_table(&s.from_clause)
+                }
+                _ => false,
+            },
+            Some(NodeEnum::JoinExpr(j)) => [&j.larg, &j.rarg].into_iter().any(|x| x.as_deref().is_some_and(|n| self.marks_table(std::slice::from_ref(n)))),
             _ => false,
         })
     }

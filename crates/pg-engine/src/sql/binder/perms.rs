@@ -42,11 +42,25 @@ pub struct Perms {
     /// The statement's command (CreateCommandName: a SELECT with a data-modifying WITH is a
     /// SELECT), for ExecCheckXactReadOnly; None for what isn't a planned query.
     pub command: Option<&'static str>,
+    /// The strength of its first row mark and the query level that has it, outermost first
+    /// (the planner's finalrowmarks).
+    pub row_mark: Option<(usize, &'static str)>,
+    /// A data-modifying WITH query (`hasModifyingCTE`).
+    pub modifying_cte: bool,
 }
 
 impl Perms {
     pub fn is_empty(&self) -> bool {
         self.rels.is_empty() && self.funcs.is_empty() && self.locks.is_empty()
+    }
+
+    /// The command's tag when it isn't read only (`CommandIsReadOnly`), which a non-volatile
+    /// function can't run.
+    pub fn not_read_only(&self) -> Option<&'static str> {
+        match self.command {
+            Some(c @ ("INSERT" | "UPDATE" | "DELETE" | "MERGE")) => Some(c),
+            _ => self.row_mark.map(|m| m.1).or(self.modifying_cte.then_some("SELECT")),
+        }
     }
 
     /// Note relation `oid` is locked in `mode` (the stronger, when it already is).

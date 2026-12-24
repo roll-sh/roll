@@ -264,7 +264,8 @@ pub fn body_runs_by_statement(f: &crate::catalog::Function) -> bool {
                 .and_then(|r| r.stmt.as_deref())
                 .and_then(|n| n.node.as_ref())
                 .is_some_and(|n| {
-                    !matches!(
+                    matches!(n, N::SelectStmt(s) if crate::sql::binder::ast::select_into(s).is_some())
+                        || !matches!(
                         n,
                         N::SelectStmt(_)
                             | N::InsertStmt(_)

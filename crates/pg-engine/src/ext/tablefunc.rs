@@ -64,7 +64,7 @@ struct Spi {
 }
 
 fn spi(sql: &str, c: &FnCtx) -> Result<Spi> {
-    let (rows, cols) = crate::plpgsql::spi_query(c.exec, sql)?;
+    let (rows, cols) = crate::plpgsql::spi_query(c.exec, sql, true)?;
     let types: Vec<DataType> = cols.iter().map(|col| col.ty.clone()).collect();
     let rows = rows
         .into_iter()

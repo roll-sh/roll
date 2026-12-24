@@ -707,7 +707,7 @@ fn build_sql(a: &[Value], c: &FnCtx, kind: char) -> Result<Value> {
         t.columns.iter().map(|col| if col.dropped { "NULL".to_string() } else { q(&col.name) }).collect::<Vec<_>>().join(", "),
         cond(&src)
     );
-    let (rows, cols) = crate::plpgsql::spi_query(c.exec, &select)?;
+    let (rows, cols) = crate::plpgsql::spi_query(c.exec, &select, false)?;
     if rows.len() > 1 {
         return Err(Error::new(code::CARDINALITY_VIOLATION, "source criteria matched more than one record"));
     }

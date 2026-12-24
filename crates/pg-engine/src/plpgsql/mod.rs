@@ -1023,7 +1023,8 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         let r = ctx.sess.framed(sql_fn_frame(f, at), |_| {
             let r = (|| -> Result<Option<Vec<Row>>> {
                 let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
-                match node.node.as_ref() {
+                let ctas = crate::sql::binder::ast::select_into_as_ctas(node);
+                match ctas.as_ref().unwrap_or(node).node.as_ref() {
                     Some(
                         NodeEnum::SelectStmt(_)
                         | NodeEnum::InsertStmt(_)
@@ -1047,7 +1048,6 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             Ok((b, plan, cols, rtes))
                         };
                         let (b, plan, cols) = sql_fn_planned(ctx, f, i, &args, bind)?;
-                        crate::sql::binder::perms::check(&b.perms, ctx)?;
                         // check_sql_fn_retval, as the function's statements are planned.
                         if final_stmt {
                             crate::sql::binder::check_sql_retval(
@@ -1057,6 +1057,10 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 Some(&cols),
                             )?;
                         }
+                        if f.volatility != 'v' && let Some(tag) = b.perms.not_read_only() {
+                            return Err(crate::session::cmdtag::not_allowed(tag));
+                        }
+                        crate::sql::binder::perms::check(&b.perms, ctx)?;
                         let run = || {
                             ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
                         };
@@ -1101,6 +1105,11 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             format!("{tag} is not allowed in an SQL function"),
                         ));
                     }
+                    // (init_execution_state, once the statement is planned.)
+                    Some(n) if f.volatility != 'v' && !client_copy(n) => {
+                        return Err(crate::session::cmdtag::not_allowed(&crate::session::cmdtag::command_tag(n)));
+                    }
+                    Some(NodeEnum::DoStmt(d)) => run_do(ctx, &do_body(d)?, true)?,
                     Some(NodeEnum::CallStmt(c)) => sql_fn_call(ctx, f, c, &consts, &args)?,
                     // DECLARE: its query reads the arguments as parameters.
                     Some(n @ NodeEnum::DeclareCursorStmt(_)) => {
@@ -1457,6 +1466,7 @@ fn run_routine(
     it.frame = frame;
     it.fn_oid = f.oid;
     it.atomic = atomic;
+    it.read_only = f.volatility != 'v';
     it.labels.push((f.name.clone(), 0, 0));
     // Parameters of a domain type keep checking what is assigned to them.
     let domain = |d: Option<u32>| -> Result<_> {
@@ -1736,6 +1746,7 @@ fn run_trigger(
     let mut it = Interp::new(ctx, &f.body, &f.name, DataType::Trigger, false);
     it.frame = frame;
     it.fn_oid = f.oid;
+    it.read_only = f.volatility != 'v';
     it.labels.push((f.name.clone(), 0, 0));
     // (The table's own row type, as Postgres gives NEW and OLD, when its columns are the
     // row's.)
@@ -1827,6 +1838,7 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
                 let mut it = Interp::new(ctx, &f.body, &f.name, f.ret.clone(), false);
                 it.frame = frame;
                 it.fn_oid = f.oid;
+                it.read_only = f.volatility != 'v';
                 it.labels.push((f.name.clone(), 0, 0));
                 it.push_var("tg_event", DataType::Text, text(event));
                 it.push_var("tg_tag", DataType::Text, text(tag));
@@ -2010,6 +2022,8 @@ struct Interp<'c, 'a> {
     /// Transaction control (COMMIT / ROLLBACK) isn't allowed: a function, or a CALL / DO
     /// inside a transaction block.
     atomic: bool,
+    /// A non-volatile function (`readonly_func`): its statements must be read only.
+    read_only: bool,
     /// Bound cursor variables (by slot): query, parameters, [NO] SCROLL.
     cursor_defs: HashMap<usize, (PlExpr, Vec<(String, TypeSpec)>, Option<bool>)>,
     /// How a name that is both a variable and a column resolves in SQL statements.
@@ -2163,6 +2177,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
+            read_only: false,
             cursor_defs: HashMap::new(),
             conflict,
         }
@@ -2682,6 +2697,23 @@ impl<'c, 'a> Interp<'c, 'a> {
         self.run_plan(c, None)
     }
 
+    /// _SPI_execute_plan's and SPI_cursor_open's check of a non-volatile function's command,
+    /// right before it runs.
+    fn check_read_only(&self, c: &Compiled) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let tag = match c {
+            Compiled::Query { perms, .. } => perms.not_read_only().map(std::borrow::Cow::Borrowed),
+            Compiled::Utility(n) => n
+                .node
+                .as_ref()
+                .filter(|n| !matches!(n, NodeEnum::TransactionStmt(_)) && !client_copy(n))
+                .map(crate::session::cmdtag::command_tag),
+        };
+        tag.map_or(Ok(()), |t| Err(crate::session::cmdtag::not_allowed(&t)))
+    }
+
     /// Run `c`, or `plan` in its place (a variant of its plan).
     fn run_plan(&mut self, c: &Compiled, plan: Option<&Arc<Plan>>) -> Result<(Vec<Row>, u64)> {
         let Compiled::Query {
@@ -2702,6 +2734,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         } else {
             &None
         };
+        self.check_read_only(c)?;
         crate::sql::binder::perms::check(perms, &self.cx())?;
         let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
@@ -3575,6 +3608,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     QuerySrc::Static(q) => {
                         let c =
                             self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
+                        cursor_plan(&self.cx(), &c)?;
+                        if self.read_only {
+                            self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
+                        }
                         // (EXPLAIN returns its plan's lines like a query.)
                         let cols = match &*c {
                             Compiled::Query { cols, .. } => Some(cols.clone()),
@@ -3611,7 +3648,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                     QuerySrc::Dynamic(q, using) => {
                         self.next_portal();
-                        let (rows, cols, _) = self.execute(q, using, false)?;
+                        let (rows, cols, _) = self.execute(q, using, Dynamic::Cursor)?;
                         (rows, cols)
                     }
                 };
@@ -3886,17 +3923,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
                 let (rows, cols, text) = match q {
                     QuerySrc::Static(q) => {
-                        // (SPI's must_return_tuples: SELECT INTO makes a table instead.)
-                        if select_into(&q.text) {
-                            return self.spi("SQL statement", &q.text, 0, |_| {
-                                Err(Error::new(
-                                    code::SYNTAX_ERROR,
-                                    "SELECT INTO query does not return tuples",
-                                ))
-                            });
-                        }
                         let c =
                             self.spi("SQL statement", &q.text, 0, |me| me.compile(q, true, None))?;
+                        self.spi("SQL statement", &q.text, 0, |me| {
+                            must_return_tuples(&me.cx(), &c)?;
+                            me.check_read_only(&c)
+                        })?;
                         let Compiled::Query { cols, .. } = &*c else {
                             return Err(Error::new(
                                 code::SYNTAX_ERROR,
@@ -3911,17 +3943,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         )
                     }
                     QuerySrc::Dynamic(q, using) => {
-                        let (rows, cols, _) = self.execute(q, using, true).map_err(|e| {
-                            // (The string turned out a SELECT INTO.)
-                            if self.last_sql.as_deref().is_some_and(select_into) {
-                                let mut e = e;
-                                e.code = code::SYNTAX_ERROR;
-                                e.message = "SELECT INTO query does not return tuples".into();
-                                e
-                            } else {
-                                e
-                            }
-                        })?;
+                        let (rows, cols, _) = self.execute(q, using, Dynamic::Tuples)?;
                         (rows, cols, self.last_sql.take().unwrap_or_default())
                     }
                 };
@@ -4020,7 +4042,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             StmtKind::Sql { sql, into, shown } => self.sql(sql, into.as_ref(), shown)?,
             StmtKind::Execute { query, into, using } => {
-                let (rows, cols, processed) = self.execute(query, using, true)?;
+                let (rows, cols, processed) = self.execute(query, using, Dynamic::Command)?;
                 if let Some(into) = into {
                     if cols.is_empty() {
                         return Err(Error::new(
@@ -4272,8 +4294,15 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
             }
             Compiled::Utility(node) => {
+                // (SPI returns a code for it, which exec_stmt_execsql reports.)
+                if matches!(node.node, Some(NodeEnum::TransactionStmt(_))) {
+                    return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL"));
+                }
+                if self.read_only {
+                    self.spi("SQL statement", shown, 0, |me| me.check_read_only(&c))?;
+                }
                 // SHOW returns a row, which a plain statement has nowhere to put.
-                if into.is_none() && matches!(node.node, Some(NodeEnum::VariableShowStmt(_))) {
+                if into.is_none() && matches!(node.node, Some(NodeEnum::VariableShowStmt(_) | NodeEnum::ExplainStmt(_))) {
                     return Err(Error::new(
                         code::SYNTAX_ERROR,
                         "query has no destination for result data",
@@ -4445,7 +4474,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         match n {
             NodeEnum::TransactionStmt(_) => {
-                return Err(Error::new("2D000", "invalid transaction termination"));
+                return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL"));
             }
             NodeEnum::DoStmt(d) => {
                 let body = do_body(d)?;
@@ -4474,21 +4503,20 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         let cx = self.cx();
         let child = cx.child(params);
-        let r = crate::session::ddl::execute(&child, n, "");
+        let r = spi_utility(&child, n);
         self.cx()
             .notices
             .borrow_mut()
             .extend(child.notices.borrow_mut().drain(..));
-        r.map(|_| ())
+        r
     }
 
     /// EXECUTE: dynamic SQL, without access to variables. Returns rows, columns and the row count.
-    /// `framed_run`: running it is a query's frame too (not for a cursor's later fetches).
     fn execute(
         &mut self,
         q: &PlExpr,
         using: &[PlExpr],
-        framed_run: bool,
+        how: Dynamic,
     ) -> Result<(Vec<Row>, Vec<OutCol>, u64)> {
         let Some(sql) = self.eval_text(q)? else {
             return Err(Error::new(
@@ -4532,7 +4560,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             let text = crate::sql::parse::stmt_text(&sql, &raw).to_string();
             let Some(node) = raw.stmt else { continue };
             let started = std::time::Instant::now();
-            let r = self.execute_node(*node, &sql, vals.clone(), types.clone(), framed_run)?;
+            let r = self.execute_node(*node, &sql, vals.clone(), types.clone(), how)?;
             crate::ext::pg_stat_statements::nested(self.cx().sess, &text, &[], r.2, started.elapsed());
             last = r;
         }
@@ -4547,7 +4575,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         sql: &str,
         vals: Vec<Value>,
         types: Vec<DataType>,
-        framed_run: bool,
+        how: Dynamic,
     ) -> Result<(Vec<Row>, Vec<OutCol>, u64)> {
         let sess = self.cx().sess;
         let sql = sql.to_string();
@@ -4564,6 +4592,28 @@ impl<'c, 'a> Interp<'c, 'a> {
             // A one-shot plan: always custom, over the USING values (choose_custom_plan).
             b.param_consts = !vals.is_empty();
             let compiled = sess.framed(frame(), |_| bind_node(&mut b, *node, None))?;
+            if matches!(how, Dynamic::Cursor) {
+                cursor_plan(&child, &compiled)?;
+            }
+            // (What exec_stmt_dynexecute makes of SPI's codes.)
+            if let (Dynamic::Command, Compiled::Utility(n)) = (how, &compiled)
+                && matches!(n.node, Some(NodeEnum::TransactionStmt(_)))
+            {
+                return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "EXECUTE of transaction commands is not implemented"));
+            }
+            if self.read_only || matches!(how, Dynamic::Tuples) {
+                sess.framed(frame(), |_| {
+                    if matches!(how, Dynamic::Tuples) {
+                        must_return_tuples(&child, &compiled)?;
+                    }
+                    self.check_read_only(&compiled)
+                })?;
+            }
+            // (PostgreSQL's ran, and is undone.)
+            if matches!(&compiled, Compiled::Utility(n) if matches!(n.node, Some(NodeEnum::SelectStmt(_)))) {
+                return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "EXECUTE of SELECT ... INTO is not implemented")
+                    .hint("You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead."));
+            }
             let run = || -> Result<(Vec<Row>, Vec<OutCol>, u64)> {
                 match compiled {
                     Compiled::Query {
@@ -4592,8 +4642,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                     Compiled::Utility(node) => {
                         match node.node.as_ref() {
-                            Some(NodeEnum::TransactionStmt(_)) => {
-                                return Err(Error::new("2D000", "invalid transaction termination"));
+                            Some(NodeEnum::VariableShowStmt(v)) if !v.name.eq_ignore_ascii_case("all") => {
+                                let shown = child.sess.settings.borrow().show(&v.name)?;
+                                let cols = vec![OutCol::new(v.name.to_ascii_lowercase(), DataType::Text)];
+                                return Ok((vec![vec![text(&shown)]], cols, 1));
                             }
                             // EXPLAIN returns its plan's lines.
                             Some(NodeEnum::ExplainStmt(e)) => {
@@ -4611,16 +4663,15 @@ impl<'c, 'a> Interp<'c, 'a> {
                                     .collect::<Result<Vec<_>>>()?;
                                 call_procedure(&child, &f, values, self.atomic)?;
                             }
-                            Some(n) => {
-                                crate::session::ddl::execute(&child, n, "")?;
-                            }
+                            Some(n) => spi_utility(&child, n)?,
                             None => {}
                         }
                         Ok((Vec::new(), Vec::new(), 0))
                     }
                 }
             };
-            if framed_run {
+            // (A cursor's rows are fetched outside SPI.)
+            if !matches!(how, Dynamic::Cursor) {
                 sess.framed(frame(), |_| child.temp_cleanup.statement(run))
             } else {
                 child.temp_cleanup.statement(run)
@@ -4671,7 +4722,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)
             .map_err(internal_pos)?
             .expect("CALL resolves or fails");
-        crate::sql::binder::perms::check(&b.perms, &self.cx())?;
         // Where each output parameter's value goes.
         let params = f.all_params();
         let mut targets = Vec::new();
@@ -4707,6 +4757,10 @@ impl<'c, 'a> Interp<'c, 'a> {
             };
             targets.push(t);
         }
+        if self.read_only {
+            return self.spi("SQL statement", &e.text, 0, |_| Err(crate::session::cmdtag::not_allowed("CALL")));
+        }
+        crate::sql::binder::perms::check(&b.perms, &self.cx())?;
         let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
@@ -4934,6 +4988,10 @@ impl<'c, 'a> Interp<'c, 'a> {
             // (A plan made for this run: custom over the USING values, choose_custom_plan.)
             b.param_consts = !vals.is_empty();
             let compiled = sess.framed(frame(), |_| bind_node(&mut b, *node, None))?;
+            cursor_plan(&child, &compiled)?;
+            if self.read_only {
+                sess.framed(frame(), |_| self.check_read_only(&compiled))?;
+            }
             let Compiled::Query {
                 plan,
                 cols,
@@ -4991,6 +5049,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         bool,
     )> {
         let c = self.compile(q, true, None)?;
+        cursor_plan(&self.cx(), &c)?;
+        if self.read_only {
+            self.spi("SQL statement", &q.text, 0, |me| me.check_read_only(&c))?;
+        }
         let Compiled::Query {
             plan,
             cols,
@@ -5392,7 +5454,8 @@ type Signature = (
 
 /// A query string run the way a C function runs one through an SPI cursor (ts_stat,
 /// ts_rewrite): its rows and columns. Only a query that returns rows can be opened.
-pub fn spi_query(ctx: &ExecCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)> {
+/// `read_only`: SPI's, under which the query may not lock rows or write in its WITH.
+pub fn spi_query(ctx: &ExecCtx, sql: &str, read_only: bool) -> Result<(Vec<Row>, Vec<OutCol>)> {
     let stmts = parse_spi(ctx, sql)?;
     if stmts.len() > 1 {
         return Err(Error::new(
@@ -5410,8 +5473,7 @@ pub fn spi_query(ctx: &ExecCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)> {
         let tag = node
             .node
             .as_ref()
-            .and_then(crate::session::ddl::write_command)
-            .unwrap_or_else(|| "utility".into());
+            .map_or("???".into(), crate::session::cmdtag::command_tag);
         return Err(Error::new(
             code::INVALID_CURSOR_DEFINITION,
             format!("cannot open {tag} query as cursor"),
@@ -5421,6 +5483,9 @@ pub fn spi_query(ctx: &ExecCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)> {
     let r = (|| {
         let mut b = Binder::new(&child, Vec::new());
         let bq = b.bind_statement(&node)?;
+        if read_only && let Some(tag) = bq.perms.not_read_only() {
+            return Err(crate::session::cmdtag::not_allowed(tag));
+        }
         crate::sql::binder::perms::check(&bq.perms, &child)?;
         Ok((collect(&bq.plan, &child, None)?, bq.cols.to_vec()))
     })();
@@ -5640,12 +5705,70 @@ fn quoted_param(v: &Value, ty: &DataType, ctx: &ExecCtx) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Whether SQL text is a SELECT ... INTO (CREATE TABLE AS), which returns no rows.
-fn select_into(sql: &str) -> bool {
-    crate::sql::parse::parse(sql).is_ok_and(|stmts| {
-        matches!(
-            stmts.first().and_then(|s| s.stmt.as_ref()).and_then(|n| n.node.as_ref()),
-            Some(pg_query::NodeEnum::SelectStmt(s)) if s.into_clause.is_some()
-        )
+/// How a dynamic query string is run.
+#[derive(Clone, Copy)]
+enum Dynamic {
+    /// EXECUTE.
+    Command,
+    /// FOR ... IN EXECUTE, through a portal.
+    Cursor,
+    /// RETURN QUERY EXECUTE (`must_return_tuples`).
+    Tuples,
+}
+
+/// Whether a statement has a result (`plansource->resultDesc`).
+fn returns_tuples(ctx: &ExecCtx, c: &Compiled) -> bool {
+    let n = match c {
+        Compiled::Query { cols, select, .. } => return *select || !cols.is_empty(),
+        Compiled::Utility(n) => n.node.as_ref(),
+    };
+    match n {
+        Some(NodeEnum::VariableShowStmt(_) | NodeEnum::ExplainStmt(_) | NodeEnum::ExecuteStmt(_)) => true,
+        Some(NodeEnum::FetchStmt(f)) => !f.ismove && ctx.sess.cursors.borrow().contains_key(&f.portalname),
+        Some(NodeEnum::CallStmt(s)) => s.funccall.as_deref().is_some_and(|f| {
+            let name = crate::sql::binder::ast::names(&f.funcname).pop();
+            ctx.with_catalog(|cat| cat.functions.values().any(|p| p.procedure && !p.out_cols.is_empty() && Some(&p.name) == name.as_ref()))
+        }),
+        _ => false,
+    }
+}
+
+/// Run a utility statement through SPI: nested in what is running (PROCESS_UTILITY_QUERY).
+fn spi_utility(ctx: &ExecCtx, n: &NodeEnum) -> Result<()> {
+    crate::session::ddl::run_nested(|| {
+        // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
+        if matches!(n, NodeEnum::VacuumStmt(v) if v.is_vacuumcmd) {
+            crate::session::ddl::prevent_in_block("VACUUM")?;
+        }
+        crate::session::ddl::execute(ctx, n, "").map(|_| ())
     })
+}
+
+/// The command a statement is named by in SPI's errors.
+fn compiled_tag(c: &Compiled) -> std::borrow::Cow<'static, str> {
+    match c {
+        Compiled::Query { perms, .. } => perms.command.unwrap_or("SELECT").into(),
+        Compiled::Utility(n) => n.node.as_ref().map_or("???".into(), crate::session::cmdtag::command_tag),
+    }
+}
+
+/// SPI_cursor_open_internal: only a statement returning rows makes a portal.
+fn cursor_plan(ctx: &ExecCtx, c: &Compiled) -> Result<()> {
+    if returns_tuples(ctx, c) {
+        return Ok(());
+    }
+    Err(Error::new(code::INVALID_CURSOR_DEFINITION, format!("cannot open {} query as cursor", compiled_tag(c))))
+}
+
+/// SPI's `must_return_tuples`.
+fn must_return_tuples(ctx: &ExecCtx, c: &Compiled) -> Result<()> {
+    if returns_tuples(ctx, c) {
+        return Ok(());
+    }
+    Err(Error::new(code::SYNTAX_ERROR, format!("{} query does not return tuples", compiled_tag(c))))
+}
+
+/// COPY from or to the client, which SPI refuses before anything else.
+fn client_copy(n: &NodeEnum) -> bool {
+    matches!(n, NodeEnum::CopyStmt(c) if c.filename.is_empty())
 }

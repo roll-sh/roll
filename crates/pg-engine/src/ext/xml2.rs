@@ -208,7 +208,7 @@ fn xpath_table(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
         }
     }
     let sql = format!("SELECT {}, {} FROM {} WHERE {}", text(&a[0]), text(&a[1]), text(&a[2]), text(&a[4]));
-    let (rows, cols) = crate::plpgsql::spi_query(c.exec, &sql).map_err(|e| match e.position {
+    let (rows, cols) = crate::plpgsql::spi_query(c.exec, &sql, false).map_err(|e| match e.position {
         Some(p) => e.internal_query(p, &sql),
         None => e,
     })?;

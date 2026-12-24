@@ -706,12 +706,9 @@ impl Session {
                     insert_cols: target.iter().map(|c| *c as i16 + 1).collect(),
                     ..Default::default()
                 }],
-                funcs: Vec::new(),
-                gen_funcs: Vec::new(),
-                call_marks: Vec::new(),
                 locks: vec![(t.oid, crate::txn::locks::LockMode::RowExclusive)],
                 named_locks: 1,
-                command: None,
+                ..Default::default()
             };
             let filter = self.with_ctx(params, |ctx| {
                 crate::sql::binder::perms::check(&perms, ctx)?;
@@ -917,12 +914,9 @@ impl Session {
                         select_cols: target.iter().map(|c| *c as i16 + 1).collect(),
                         ..Default::default()
                     }],
-                    funcs: Vec::new(),
-                    gen_funcs: Vec::new(),
-                    call_marks: Vec::new(),
                     locks: vec![(t.oid, crate::txn::locks::LockMode::AccessShare)],
                     named_locks: 1,
-                    command: None,
+                    ..Default::default()
                 };
                 rel_perms = Some(perms);
                 let rel = if rv.schemaname.is_empty() {

@@ -1539,18 +1539,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
         self.perms.command = match ast::inner(n) {
             // (CreateCommandName names a statement's first row mark's strength.)
-            Some(pg_query::NodeEnum::SelectStmt(s)) => Some(match s.locking_clause.first().and_then(ast::inner) {
-                Some(pg_query::NodeEnum::LockingClause(l)) => {
-                    use pg_query::protobuf::LockClauseStrength as S;
-                    match S::try_from(l.strength).unwrap_or(S::LcsForupdate) {
-                        S::LcsForkeyshare => "SELECT FOR KEY SHARE",
-                        S::LcsForshare => "SELECT FOR SHARE",
-                        S::LcsFornokeyupdate => "SELECT FOR NO KEY UPDATE",
-                        _ => "SELECT FOR UPDATE",
-                    }
-                }
-                _ => "SELECT",
-            }),
+            Some(pg_query::NodeEnum::SelectStmt(s)) => Some(lock_tag(&s.locking_clause).unwrap_or("SELECT")),
             Some(pg_query::NodeEnum::InsertStmt(_)) => Some("INSERT"),
             Some(pg_query::NodeEnum::UpdateStmt(_)) => Some("UPDATE"),
             Some(pg_query::NodeEnum::DeleteStmt(_)) => Some("DELETE"),
@@ -3378,4 +3367,18 @@ fn settled(plan: &Plan) -> std::borrow::Cow<'_, Plan> {
     let all = vec![true; plan_width(plan)];
     crate::sql::paths::analyzejoins::settle_kept_cols(&mut p, &all);
     std::borrow::Cow::Owned(p)
+}
+
+/// CreateCommandName of a SELECT with locking clauses: by the first one's strength.
+pub(crate) fn lock_tag(clauses: &[pb::Node]) -> Option<&'static str> {
+    use pg_query::protobuf::LockClauseStrength as S;
+    let Some(pg_query::NodeEnum::LockingClause(l)) = clauses.first().and_then(ast::inner) else {
+        return None;
+    };
+    Some(match S::try_from(l.strength).unwrap_or(S::LcsForupdate) {
+        S::LcsForkeyshare => "SELECT FOR KEY SHARE",
+        S::LcsForshare => "SELECT FOR SHARE",
+        S::LcsFornokeyupdate => "SELECT FOR NO KEY UPDATE",
+        _ => "SELECT FOR UPDATE",
+    })
 }

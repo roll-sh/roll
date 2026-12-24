@@ -26,7 +26,7 @@ fn lit(s: &str) -> String {
 
 /// A catalog query's rows.
 fn catalog(c: &FnCtx, sql: &str) -> Result<Vec<Row>> {
-    Ok(crate::plpgsql::spi_query(c.exec, sql)?.0)
+    Ok(crate::plpgsql::spi_query(c.exec, sql, true)?.0)
 }
 
 fn oid_of(v: &Value) -> u32 {
@@ -485,55 +485,13 @@ fn row_to_xmlelement(
     Ok(())
 }
 
-/// `CreateCommandName` of a statement a read-only SPI_execute refuses, or None for a plain
-/// SELECT.
-fn not_read_only(node: &NodeEnum) -> Option<String> {
-    use NodeEnum as N;
-    if let Some(tag) = crate::session::ddl::write_command(node) {
-        return Some(tag);
+/// `CreateCommandName` of a statement a read-only SPI_execute refuses before planning it;
+/// None for a SELECT, whose row marks and WITH queries `spi_query` checks.
+fn not_read_only(node: &NodeEnum) -> Option<std::borrow::Cow<'static, str>> {
+    if matches!(node, NodeEnum::SelectStmt(s) if crate::sql::binder::ast::select_into(s).is_none()) {
+        return None;
     }
-    match node {
-        N::SelectStmt(s) => {
-            if let Some(N::LockingClause(l)) =
-                s.locking_clause.first().and_then(|n| n.node.as_ref())
-                && !s.from_clause.is_empty()
-            {
-                let strength = pb::LockClauseStrength::try_from(l.strength)
-                    .unwrap_or(pb::LockClauseStrength::LcsForupdate);
-                return Some(
-                    match strength {
-                        pb::LockClauseStrength::LcsForkeyshare => "SELECT FOR KEY SHARE",
-                        pb::LockClauseStrength::LcsForshare => "SELECT FOR SHARE",
-                        pb::LockClauseStrength::LcsFornokeyupdate => "SELECT FOR NO KEY UPDATE",
-                        _ => "SELECT FOR UPDATE",
-                    }
-                    .into(),
-                );
-            }
-            let modifying = s.with_clause.as_ref().is_some_and(|w| {
-                w.ctes.iter().any(|c| matches!(c.node.as_ref(), Some(N::CommonTableExpr(c)) if !matches!(c.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(N::SelectStmt(_)))))
-            });
-            modifying.then(|| "SELECT".into())
-        }
-        N::VariableShowStmt(_) => Some("SHOW".into()),
-        N::ExplainStmt(_) => Some("EXPLAIN".into()),
-        N::VariableSetStmt(s)
-            if s.kind == pb::VariableSetKind::VarReset as i32
-                || s.kind == pb::VariableSetKind::VarResetAll as i32 =>
-        {
-            Some("RESET".into())
-        }
-        N::VariableSetStmt(_) => Some("SET".into()),
-        N::TransactionStmt(_) => Some("BEGIN".into()),
-        N::CheckPointStmt(_) => Some("CHECKPOINT".into()),
-        N::DeclareCursorStmt(_) => Some("DECLARE CURSOR".into()),
-        N::FetchStmt(f) => Some((if f.ismove { "MOVE" } else { "FETCH" }).into()),
-        N::ClosePortalStmt(_) => Some("CLOSE CURSOR".into()),
-        N::ListenStmt(_) => Some("LISTEN".into()),
-        N::NotifyStmt(_) => Some("NOTIFY".into()),
-        N::VacuumStmt(v) => Some((if v.is_vacuumcmd { "VACUUM" } else { "ANALYZE" }).into()),
-        _ => Some("???".into()),
-    }
+    Some(crate::session::cmdtag::command_tag(node))
 }
 
 /// `SPI_execute(query, true, 0)`: the last statement's rows, which must come from a SELECT.
@@ -552,10 +510,7 @@ fn execute_read_only(c: &FnCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)> {
         };
         if let Some(tag) = not_read_only(node) {
             return sess.framed(frame(), |_| {
-                Err(Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    format!("{tag} is not allowed in a non-volatile function"),
-                ))
+                Err(crate::session::cmdtag::not_allowed(&tag))
             });
         }
         let text = if stmts.len() == 1 {
@@ -569,7 +524,7 @@ fn execute_read_only(c: &FnCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)> {
             };
             sql.get(start..end).unwrap_or(sql)
         };
-        let r = sess.framed(frame(), |_| crate::plpgsql::spi_query(c.exec, text))?;
+        let r = sess.framed(frame(), |_| crate::plpgsql::spi_query(c.exec, text, true))?;
         if i + 1 == stmts.len() {
             last = Some(r);
         }
@@ -595,14 +550,11 @@ fn query_columns(c: &FnCtx, sql: &str) -> Result<Vec<OutCol>> {
     {
         let tag = not_read_only(node).unwrap_or_default();
         return sess.framed(frame(), |_| {
-            Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                format!("{tag} is not allowed in a non-volatile function"),
-            ))
+            Err(crate::session::cmdtag::not_allowed(&tag))
         });
     }
     Ok(sess
-        .framed(frame(), |_| crate::plpgsql::spi_query(c.exec, sql))?
+        .framed(frame(), |_| crate::plpgsql::spi_query(c.exec, sql, true))?
         .1)
 }
 
