@@ -13990,6 +13990,24 @@ that failed is 55000 "cannot be run" (it read as no rows). `wire.rs` `fetch_from
 Also open: PREPARE TRANSACTION outside a block through Execute leaves the portals bound; TRUNCATE, DROP or ALTER of
 a table a suspended portal reads isn't refused (18.6: 55006).
 
+## What a non-volatile function may run (cand/a367-49, 2026-12-24)
+
+A STABLE or IMMUTABLE function refuses a command that isn't read only (CommandIsReadOnly): anything but a SELECT
+without row marks or a writing WITH, "INSERT is not allowed in a non-volatile function" (0A000), whatever
+it would change. It is checked as the statement runs, after planning and before its privileges, where SPI and
+fmgr_sql do: `Interp::check_read_only` (PL/pgSQL), `call_sql`, `Plan::Context` (a SQL function's one statement) and
+`spi_query` (query_to_xml, ts_stat, ts_rewrite, tablefunc). `Perms::not_read_only` names the command from what the
+binder noted, so row marks in sub-selects and views count, and a function's own body doesn't, unless it is
+inlined. Volatile functions called from one may write; triggers go by their own function's volatility.
+`session/cmdtag.rs` is CreateCommandTag, used by every such message. With it, PL/pgSQL's cursor and RETURN QUERY
+refusals, EXECUTE of SHOW, SELECT INTO and DO in SQL functions, VACUUM in a function (25001), INSERT's INTO after
+EXPLAIN. json[b]_populate_record is a scalar function outside FROM (a window's arguments, WHERE, CASE).
+
+Against 18.6: 2324 of 2370 statement, language and volatility cases (778 before), all the non-volatile ones.
+Open: in volatile functions these are still unsupported (0A000): CHECKPOINT, SET CONSTRAINTS, SET ROLE, SET
+TRANSACTION, COPY with a file, DEALLOCATE, DISCARD, LOAD, PREPARE, and EXPLAIN in a SQL function; OPEN of an INSERT ...
+RETURNING, SHOW or EXPLAIN is refused as no cursor (42P11).
+
 ## Built-in function declarations (cand/a367-45, 2026-12-23)
 
 The five pg_proc fields already matched PostgreSQL 18.6. Registration now

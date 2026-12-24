@@ -38164,3 +38164,16 @@ TPC-H queries (SF 0.05, 20 times each, plans byte-identical), and point_select a
 | plan, k cycles | 7,746.7 / 8,791.6 | 7,772.7 / 8,832.2 | +0.40% |
 | point select, instructions | 32,598 / 32,182 | 32,184 / 32,189 | -0.63% |
 | point select, cycles | 65,812 / 69,488 | 64,433 / 71,136 | +0.20% |
+
+## Read-only commands in non-volatile functions (cand/a367-49, 2026-12-24)
+
+Plain dist, `45da5aa56f` against the candidate, lane A, B/N/N/B, foreign load 0.17 and 0.09 cores. The first cell is
+60,000 iterations of a DO loop (a PERFORM and an assignment from a query), 60,000 calls of a STABLE PL/pgSQL
+function with one query and 60,000 of a STABLE SQL function run by statement; the second point_select at 8 clients:
+
+| per | base | new | change |
+|---|---|---|---|
+| statement in a function, instructions | 91,542 / 91,844 | 91,758 / 91,717 | +0.05% |
+| statement in a function, cycles | 84,856 / 83,685 | 84,023 / 84,537 | +0.01% |
+| point select, instructions | 32,134 / 32,132 | 32,142 / 32,151 | +0.04% |
+| point select, cycles | 69,323 / 68,562 | 69,167 / 71,588 | +2.09% |
