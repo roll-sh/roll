@@ -8,10 +8,11 @@ import { usePendingCount } from "./use-access";
 
 export { usePoll } from "./use-access";
 
-export type AccessTab = "overview" | "approvals" | "audit" | "new";
+export type AccessTab = "overview" | "site" | "approvals" | "audit" | "new";
 
 const TABS: { id: AccessTab; label: string; href: string }[] = [
   { id: "overview", label: "Connect & tokens", href: "/dashboard/access" },
+  { id: "site", label: "Connect a site", href: "/dashboard/access/site" },
   { id: "approvals", label: "Approvals", href: "/dashboard/access/approvals" },
   { id: "audit", label: "Audit log", href: "/dashboard/access/audit" },
 ];
@@ -41,13 +42,13 @@ export function AccessShell({ tab, children }: { tab: AccessTab; children: React
   return (
     <AppShell crumb={crumb} actions={actions}>
       {tab !== "new" && (
-        <nav className="mb-6 flex gap-1 border-b border-line" aria-label="MCP and access">
+        <nav className="mb-6 flex gap-1 overflow-x-auto [scrollbar-width:none] shadow-[inset_0_-1px_0_var(--line)]" aria-label="MCP and access">
           {TABS.map((t) => (
             <Link
               key={t.id}
               href={t.href}
               aria-current={t.id === tab ? "page" : undefined}
-              className={`-mb-px flex items-center gap-1.5 border-b px-3 py-2 text-[13px] transition-colors duration-150 ${
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b px-3 py-2 text-[13px] transition-colors duration-150 ${
                 t.id === tab ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"
               }`}
             >

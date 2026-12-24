@@ -51,7 +51,8 @@ impl Accounts {
     }
 
     /// How `user` can confirm it's them: their authenticator app (or a recovery code), a
-    /// passkey, an email code.
+    /// passkey, an email code, or a provider they sign in with (`github`, `google`, `sso`: its
+    /// start with `intent: confirm`), so whoever could sign in can confirm.
     pub(crate) fn reauth_methods(&self, user: &str) -> Result<Vec<&'static str>> {
         let totp = self.db.read(|c| c.query_row("SELECT 1 FROM totp WHERE user_id = ? AND enabled = 1", [user], |_| Ok(())).optional())?.is_some();
         let passkey = self.webauthn_site().is_ok() && !self.passkeys(user)?.is_empty();
@@ -64,6 +65,17 @@ impl Accounts {
         }
         if self.mail_on() {
             m.push("email");
+        }
+        let u = self.user(user)?;
+        for p in [crate::oauth::Provider::Github, crate::oauth::Provider::Google] {
+            if self.config.provider(p).is_some() && u.identities.iter().any(|i| i.provider == p.as_str()) {
+                m.push(p.as_str());
+            }
+        }
+        if let Some(c) = self.sso_for(&u.email)?
+            && u.identities.iter().any(|i| i.provider == format!("sso:{}", c.id))
+        {
+            m.push("sso");
         }
         Ok(m)
     }

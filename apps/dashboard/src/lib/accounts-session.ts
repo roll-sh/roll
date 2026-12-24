@@ -27,7 +27,7 @@ export class AccountsError extends Error {
 
 /** A call, asking the person to confirm it's them when sudo mode wants it (`lib/reauth.ts`). */
 export function accountsCall<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return withReauth(() => callOnce<T>(method, path, body));
+  return withReauth(() => callOnce<T>(method, path, body), `${method} /v1/accounts${path}`);
 }
 
 // With the operator's token kept (no person signed in), it's the caller here as on every product:

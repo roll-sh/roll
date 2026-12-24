@@ -601,6 +601,40 @@ async fn github_and_google_sign_in() {
     assert_eq!(location(&a), "https://roll.test/signin?error=state");
 }
 
+/// Sudo mode for someone who signs in with GitHub and has no passkey, app or mail: GitHub vouches
+/// for them again, their own session is fresh (no new one is made), and another person's GitHub
+/// proves nothing.
+#[tokio::test]
+async fn the_provider_someone_signs_in_with_confirms_its_them() {
+    let env = Env::new().await;
+    env.accounts.set_sudo_window(1500);
+    let invite = env.invite("ada@example.com").await;
+    let mut ada = Browser::default();
+    env.oauth(&mut ada, "github", json!({ "invite": invite })).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    env.call(&mut ada, Method::GET, "/v1/accounts/session", None).await;
+    let info = env.call(&mut ada, Method::GET, "/v1/accounts/me/reauth", None).await.json;
+    assert!(info["methods"].as_array().unwrap().contains(&json!("github")) && !info["methods"].as_array().unwrap().contains(&json!("google")), "{info}");
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp", None).await.json["code"], "reauth_required");
+    let session = env.call(&mut ada, Method::GET, "/v1/accounts/me/sessions", None).await.json;
+    let a = env.oauth(&mut ada, "github", json!({ "intent": "confirm" })).await;
+    assert_eq!(location(&a), "https://roll.test/signin?step=confirmed");
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp", None).await.status, StatusCode::OK);
+    let after = env.call(&mut ada, Method::GET, "/v1/accounts/me/sessions", None).await.json;
+    assert_eq!(session.to_string().matches("ses_").count(), after.to_string().matches("ses_").count(), "no new session: {after}");
+
+    // Bob, signed in here, sent through ada's GitHub: refused, and he's as stale as he was.
+    let invite = env.invite("bob@example.com").await;
+    let mut bob = Browser::default();
+    env.email_sign_in(&mut bob, "bob@example.com", Some(&invite)).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let a = env.oauth(&mut bob, "github", json!({ "intent": "confirm" })).await;
+    assert_eq!(location(&a), "https://roll.test/signin?step=confirmed&error=other_account");
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/totp", None).await.json["code"], "reauth_required");
+    // Nobody signed in has nothing to confirm.
+    assert_eq!(env.call(&mut Browser::default(), Method::POST, "/v1/accounts/oauth/github/start", Some(json!({ "intent": "confirm" }))).await.status, StatusCode::UNAUTHORIZED);
+}
+
 /// A visitor's sign-in (roll apps' `access.sso`): straight to the provider (GitHub asking for
 /// organisations when told), back through the callback to the product's gate with the verified
 /// email and organisations, and on to where the gate says, with no account or session of roll's;

@@ -2273,6 +2273,12 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
     let mut out = json!(c);
     // roll's own CLI: the consent screen offers it the `developer` preset, and nobody else.
     out["first_party"] = json!(crate::store::first_party(&c));
+    // A site answers for itself: it's sent back to on its own address, by `site::redirect_ok`.
+    out["site"] = json!(crate::site::origin(&c.id).is_some());
+    let id = c.id.clone();
+    if let Some(logo) = blocking(a.clone(), move |a| a.store.client_logo(&id)).await? {
+        out["logo"] = json!(logo);
+    }
     // The consent screen says so before a person fills it in.
     if !a.policy_now().allows_client(&c) {
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);

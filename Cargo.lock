@@ -8389,6 +8389,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "hex",
+ "html5ever",
  "http-body-util",
  "ipnet",
  "percent-encoding",

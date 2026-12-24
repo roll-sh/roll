@@ -9,6 +9,8 @@
 //!   issuer, audience, expiry and nonce are.
 //! - An identity no account has never joins an account by email: linking needs the person
 //!   signed in (`intent: link`).
+//! - A signed-in person confirms it's them with an identity already theirs (`intent: confirm`,
+//!   sudo mode): it proves their session, and signs nobody in and links nothing.
 
 use crate::{Accounts, Error, MINUTE, NewUser, Result, Secret, normalize_email, random, sha256_hex};
 use base64::Engine as _;
@@ -86,6 +88,9 @@ pub(crate) enum Finished {
     SignIn { user: String, return_to: String, new: Option<&'static str>, sid: Option<String>, grant: Option<crate::ema::SsoGrant> },
     /// The identity is now linked to the signed-in user.
     Linked { return_to: String },
+    /// The provider vouched for `user` again (sudo mode): their session is proved by the callback,
+    /// which knows it.
+    Confirmed { user: String, return_to: String },
     /// A visitor's sign-in ([`VisitGate`]): no account, no session of roll's; the browser goes
     /// on to `to`.
     Visit { to: String },
@@ -152,6 +157,39 @@ struct Verified {
     hosted_domain: Option<String>,
 }
 
+/// What a signed-in person starts a provider's flow for: linking it to their account, or confirming
+/// it's them with one already linked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum For {
+    Link,
+    Confirm,
+}
+
+impl For {
+    pub(crate) fn intent(self) -> &'static str {
+        match self {
+            For::Link => "link",
+            For::Confirm => "confirm",
+        }
+    }
+
+    /// Where it lands when the caller names nowhere: `/signin?step=confirmed` closes its window.
+    pub(crate) fn lands(self) -> &'static str {
+        match self {
+            For::Link => "/dashboard/account",
+            For::Confirm => "/signin?step=confirmed",
+        }
+    }
+}
+
+/// A confirmation's end: `holder` (whose identity the provider vouched for) is the person who asked.
+pub(crate) fn confirmed(holder: Option<String>, st: State) -> Result<Finished> {
+    match (holder, st.user_id) {
+        (Some(h), Some(u)) if h == u => Ok(Finished::Confirmed { user: u, return_to: st.return_to }),
+        _ => Err(Error::BadRequest("that isn't the account you're signed in with".into(), Some("other_account"))),
+    }
+}
+
 /// `return_to` if it's a path on the dashboard (`/…`, not `//…` or `/\…`), else `default`.
 pub(crate) fn safe_return(return_to: Option<&str>, default: &str) -> String {
     match return_to.map(str::trim) {
@@ -165,23 +203,23 @@ pub(crate) fn b64url(b: &[u8]) -> String {
 }
 
 impl Accounts {
-    /// Start a sign-in (`link_user: None`) or a link to the signed-in `link_user`.
-    pub(crate) fn oauth_start(&self, p: Provider, link_user: Option<&str>, invite: Option<&str>, return_to: Option<&str>) -> Result<Started> {
+    /// Start a sign-in (`person: None`), or what the signed-in person does with the provider.
+    pub(crate) fn oauth_start(&self, p: Provider, person: Option<(&str, For)>, invite: Option<&str>, return_to: Option<&str>) -> Result<Started> {
         let cfg = self.config.provider(p).ok_or_else(|| Error::NotFound(format!("sign-in with {} isn't configured", p.as_str())))?;
         let invite_id = match invite.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => Some(self.valid_invite(t)?.ok_or_else(|| Error::BadRequest("the invite is used, revoked or expired".into(), Some("invite_invalid")))?.0),
             None => None,
         };
         let (state, verifier, nonce, browser) = (hex::encode(random::<32>()), b64url(&random::<32>()), hex::encode(random::<16>()), hex::encode(random::<32>()));
-        let intent = if link_user.is_some() { "link" } else { "signin" };
-        let return_to = safe_return(return_to, if link_user.is_some() { "/dashboard/account" } else { "/dashboard" });
+        let intent = person.map_or("signin", |(_, what)| what.intent());
+        let return_to = safe_return(return_to, person.map_or("/dashboard", |(_, what)| what.lands()));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Old, unused states go with each new one: the table stays small without a sweeper.
             c.execute("DELETE FROM oauth_states WHERE expires_at <= ?", [now])?;
             c.execute(
                 "INSERT INTO oauth_states (state_hash, provider, intent, user_id, invite_id, verifier, nonce, browser_hash, return_to, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![sha256_hex(&state), p.as_str(), intent, link_user, invite_id, verifier, nonce, sha256_hex(&browser), return_to, now, now + STATE_TTL_MS],
+                params![sha256_hex(&state), p.as_str(), intent, person.map(|(u, _)| u), invite_id, verifier, nonce, sha256_hex(&browser), return_to, now, now + STATE_TTL_MS],
             )
         })?;
         let mut url = url::Url::parse(&cfg.authorize_url).map_err(|e| Error::Internal(format!("{} authorize URL: {e}", p.as_str())))?;
@@ -288,7 +326,7 @@ impl Accounts {
             Err(e) => return (Err(Error::Internal(e.to_string())), fallback),
         };
         let visit = st.intent.starts_with("visit");
-        let back = if st.intent == "link" { st.return_to.clone() } else if visit { VISIT_BACK.to_string() } else { fallback };
+        let back = if matches!(st.intent.as_str(), "link" | "confirm") { st.return_to.clone() } else if visit { VISIT_BACK.to_string() } else { fallback };
         let verified = match self.verified_identity(p, &code_owned, &st).await {
             Ok(v) => v,
             Err(e) => {
@@ -313,6 +351,9 @@ impl Accounts {
     fn finish(&self, p: Provider, st: State, v: Verified) -> Result<Finished> {
         let provider = p.as_str();
         let linked_to = self.db.read(|c| c.query_row("SELECT user_id FROM identities WHERE provider = ? AND subject = ?", [provider, v.subject.as_str()], |r| r.get::<_, String>(0)).optional())?;
+        if st.intent == "confirm" {
+            return confirmed(linked_to, st);
+        }
         if st.intent == "link" {
             let user = st.user_id.ok_or_else(|| Error::BadRequest("sign in first".into(), Some("state")))?;
             let elsewhere = || Error::BadRequest("this identity belongs to another account".into(), Some("linked_elsewhere"));

@@ -43,19 +43,22 @@ describe("the builder", () => {
   it("narrows a product to the resources ticked by name", async () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} />);
-    const rows = screen.getAllByRole("button", { name: /all/ });
-    await userEvent.click(rows[0]);
+    await userEvent.click(screen.getByRole("button", { name: "all" }));
     await userEvent.click(await screen.findByRole("checkbox", { name: /billing/ }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "postgres", resources: [{ id: "prj_billing" }], actions: { read: "allow" } }]));
     expect(screen.getByText(/Postgres · read · billing/)).toBeTruthy();
     expect(screen.getByText("Anything else is refused.")).toBeTruthy();
+    // A product without rules of its own is a pick away.
+    expect(screen.queryByRole("button", { name: "Redis read: off" })).toBeNull();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Set one product apart" }), "redis");
+    await userEvent.click(screen.getByRole("button", { name: "Redis read: off" }));
+    await waitFor(() => expect(seen.at(-1)).toContainEqual({ product: "redis", resources: "*", actions: { read: "allow" } }));
   });
 
   it("narrows search to some indices of a cluster, ticked by name", async () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} start={[{ product: "search", resources: "*", actions: { read: "allow" } }]} />);
-    // Products in the catalogue's order: search is the one before secrets.
-    await userEvent.click(screen.getAllByRole("button", { name: "all" }).at(-2)!);
+    await userEvent.click(screen.getByRole("button", { name: "all" }));
     await userEvent.click(await screen.findByRole("button", { name: /Only some indices of events/ }));
     expect(screen.queryByText(".internal")).toBeNull();
     await userEvent.click(await screen.findByRole("checkbox", { name: "events index logs-2025" }));
@@ -66,7 +69,7 @@ describe("the builder", () => {
   it("narrows secrets to one encryption key of a project, so signing needn't be write on the project", async () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} start={[{ product: "secrets", resources: "*", actions: { write: "allow" } }]} />);
-    await userEvent.click(screen.getAllByRole("button", { name: "all" }).at(-1)!);
+    await userEvent.click(screen.getByRole("button", { name: "all" }));
     await userEvent.click(await screen.findByRole("button", { name: /Only some encryption keys of shop/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: "shop key webhooks" }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "secrets", resources: [{ id: "prj_shop", index: "webhooks" }], actions: { write: "allow" } }]));
@@ -75,8 +78,7 @@ describe("the builder", () => {
   it("narrows an MCP server to some of its pinned tools", async () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} start={[{ product: "mcp", resources: "*", actions: { read: "allow" } }]} />);
-    // The products in the catalogue's order: MCP servers second.
-    await userEvent.click(screen.getAllByRole("button", { name: "all" }).at(1)!);
+    await userEvent.click(screen.getByRole("button", { name: "all" }));
     await userEvent.click(await screen.findByRole("button", { name: /Only some tools of tracker/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: "tracker tool search" }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "mcp", resources: [{ id: "mcpu_1", index: "search" }], actions: { read: "allow" } }]));

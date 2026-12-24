@@ -582,11 +582,12 @@ impl Accounts {
         Ok(jwks)
     }
 
-    /// Start a sign-in through the connection that answers for `email` (`link_user`: link the
-    /// signed-in person's account instead, through the connection for their own email).
-    pub(crate) async fn sso_start(self: &Arc<Self>, email: &str, invite: Option<&str>, return_to: Option<&str>, link_user: Option<String>) -> Result<crate::oauth::Started> {
+    /// Start a sign-in through the connection that answers for `email` (`person`: what a signed-in
+    /// person does with it instead, through the connection for their own email).
+    pub(crate) async fn sso_start(self: &Arc<Self>, email: &str, invite: Option<&str>, return_to: Option<&str>, person: Option<(String, crate::oauth::For)>) -> Result<crate::oauth::Started> {
+        let (link_user, what) = person.unzip();
         let (email, invite) = (email.to_string(), invite.map(str::to_string));
-        let return_to = crate::oauth::safe_return(return_to, if link_user.is_some() { "/dashboard/account" } else { "/dashboard" });
+        let return_to = crate::oauth::safe_return(return_to, what.map_or("/dashboard", crate::oauth::For::lands));
         let (conn, invite_id, email) = blocking(self, move |a| {
             let email = match &link_user {
                 Some(u) => a.user(u)?.email,
@@ -605,7 +606,7 @@ impl Accounts {
         })
         .await?;
         let (email, link_user) = email;
-        let intent = if link_user.is_some() { "link" } else { "signin" };
+        let intent = what.map_or("signin", crate::oauth::For::intent);
         self.sso_authorize(conn, &email, intent, link_user, invite_id, return_to).await
     }
 
@@ -771,6 +772,7 @@ impl Accounts {
         enum Next {
             SignIn(String, Option<&'static str>),
             Linked,
+            Confirm(Option<String>),
             Create { provision: bool },
         }
         // One write: the connection as it is now (removed, its domains or provisioning changed
@@ -785,6 +787,9 @@ impl Accounts {
                 return Err(Error::BadRequest("that email's domain isn't one this SSO connection answers for".into(), Some("domain")));
             }
             let holder = c.query_row("SELECT user_id FROM identities WHERE provider = ? AND subject = ?", [provider.as_str(), subject], |r| r.get::<_, String>(0)).optional()?;
+            if st.intent == "confirm" {
+                return Ok(Next::Confirm(holder));
+            }
             if st.intent == "link" {
                 let user = st.user_id.clone().ok_or_else(|| Error::BadRequest("sign in first".into(), Some("state")))?;
                 let mine = c.query_row("SELECT email FROM users WHERE id = ? AND disabled = 0", [user.as_str()], |r| r.get::<_, String>(0)).optional()?;
@@ -825,6 +830,7 @@ impl Accounts {
                 tracing::info!(user = %user, connection = %id, "accounts: SSO sign-in");
                 Ok(Finished::SignIn { user, return_to: st.return_to, new, sid: None, grant: None })
             }
+            Next::Confirm(holder) => crate::oauth::confirmed(holder, st),
             Next::Linked => Ok(Finished::Linked { return_to: st.return_to }),
             Next::Create { provision } => {
                 let (user, new) = match &st.invite_id {

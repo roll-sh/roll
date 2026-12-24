@@ -369,12 +369,17 @@ export interface SsoConnection {
   ema?: boolean;
 }
 
+/** A way to confirm it's still you: a proof made here, or signing in again where you sign in. */
+export type ReauthMethod = "totp" | "passkey" | "email" | "github" | "google" | "sso";
+
 export const accountsApi = {
   info: () => call<{ providers: Providers; beta?: boolean }>("GET", ""),
   /** Sign in through the SSO connection for the email's domain (`no_sso` when none answers). */
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */
   ssoLink: () => call<{ url: string }>("POST", "/sso/start", { intent: "link", return_to: "/dashboard/account" }),
+  /** Confirm it's still you (sudo mode) through your company's sign-in. */
+  ssoConfirm: (return_to?: string) => call<{ url: string }>("POST", "/sso/start", { intent: "confirm", ...(return_to ? { return_to } : {}) }),
   ...sessionApi,
   peekInvite: (token: string) => call<{ email: string; expires_at: number }>("POST", "/invites/peek", { token }),
   /** Mail a sign-in link and a code to `email` (if it may sign in); `return_to` is where the link lands. */
@@ -382,7 +387,7 @@ export const accountsApi = {
   /** Open a sign-in mail's link; `confirm` after asking, in a browser that didn't ask for the mail. */
   emailLink: (link: string, confirm = false) => call<LinkAnswer>("POST", "/email/link", { link, confirm }),
   emailVerify: (challenge: string, code: string) => call<SignInAnswer>("POST", "/email/verify", { challenge, code }),
-  oauthStart: (provider: Provider, opts: { intent?: "signin" | "link"; invite?: string; return_to?: string } = {}) =>
+  oauthStart: (provider: Provider, opts: { intent?: "signin" | "link" | "confirm"; invite?: string; return_to?: string } = {}) =>
     call<{ url: string }>("POST", `/oauth/${provider}/start`, opts),
   totpSignin: (code: string) => call<SignInAnswer>("POST", "/signin/totp", { code }),
   recoverySignin: (code: string) => call<SignInAnswer>("POST", "/signin/recovery", { code }),
@@ -435,7 +440,7 @@ export const accountsApi = {
   requestReset: (reason: string) => call<{ id: string; state: string }>("POST", "/signin/reset-request", { reason }),
   resetRequests: () => call<ResetRequest[]>("GET", "/reset-requests"),
   decideReset: (id: string, approve: boolean) => call<ResetRequest>("POST", `/reset-requests/${encodeURIComponent(id)}/${approve ? "approve" : "deny"}`),
-  reauthInfo: () => call<{ fresh_until: number; methods: ("totp" | "passkey" | "email")[] }>("GET", "/me/reauth"),
+  reauthInfo: () => call<{ fresh_until: number; methods: ReauthMethod[] }>("GET", "/me/reauth"),
   reauthEmail: () => call<{ challenge: string }>("POST", "/me/reauth/email"),
   reauthPasskeyOptions: () => call<PasskeyOptions<{ challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[] }>>("POST", "/me/reauth/passkey/options"),
   reauth: (proof: { code: string } | { challenge: string; code: string } | { id: string; credential: unknown }) => call<{ fresh_until: number }>("POST", "/me/reauth", proof),

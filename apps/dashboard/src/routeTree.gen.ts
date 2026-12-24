@@ -51,6 +51,7 @@ import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/acc
 import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
 import { Route as DashboardAccessAuditRouteImport } from './routes/dashboard/access/audit'
 import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/access/new'
+import { Route as DashboardAccessSiteRouteImport } from './routes/dashboard/access/site'
 import { Route as DashboardAgentsSplatRouteImport } from './routes/dashboard/agents/$'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
 import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
@@ -332,6 +333,11 @@ const DashboardAccessAuditRoute = DashboardAccessAuditRouteImport.update({
 const DashboardAccessNewRoute = DashboardAccessNewRouteImport.update({
   id: '/dashboard/access/new',
   path: '/dashboard/access/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardAccessSiteRoute = DashboardAccessSiteRouteImport.update({
+  id: '/dashboard/access/site',
+  path: '/dashboard/access/site',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAgentsSplatRoute = DashboardAgentsSplatRouteImport.update({
@@ -743,6 +749,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
@@ -856,6 +863,7 @@ export interface FileRoutesByTo {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
@@ -971,6 +979,7 @@ export interface FileRoutesById {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
@@ -1087,6 +1096,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
@@ -1200,6 +1210,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
@@ -1314,6 +1325,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
@@ -1421,6 +1433,7 @@ export interface RootRouteChildren {
   DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
   DashboardAccessAuditRoute: typeof DashboardAccessAuditRoute
   DashboardAccessNewRoute: typeof DashboardAccessNewRoute
+  DashboardAccessSiteRoute: typeof DashboardAccessSiteRoute
   DashboardAgentsSplatRoute: typeof DashboardAgentsSplatRoute
   DashboardAgentsConnectRoute: typeof DashboardAgentsConnectRoute
   DashboardAgentsSharesRoute: typeof DashboardAgentsSharesRoute
@@ -1767,6 +1780,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/access/new'
       fullPath: '/dashboard/access/new'
       preLoaderRoute: typeof DashboardAccessNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/access/site': {
+      id: '/dashboard/access/site'
+      path: '/dashboard/access/site'
+      fullPath: '/dashboard/access/site'
+      preLoaderRoute: typeof DashboardAccessSiteRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/agents/$': {
@@ -2398,6 +2418,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,
   DashboardAccessAuditRoute: DashboardAccessAuditRoute,
   DashboardAccessNewRoute: DashboardAccessNewRoute,
+  DashboardAccessSiteRoute: DashboardAccessSiteRoute,
   DashboardAgentsSplatRoute: DashboardAgentsSplatRoute,
   DashboardAgentsConnectRoute: DashboardAgentsConnectRoute,
   DashboardAgentsSharesRoute: DashboardAgentsSharesRoute,

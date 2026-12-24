@@ -551,6 +551,56 @@ body {
 .arrive {
   animation: arrive 0.2s cubic-bezier(0.23, 1, 0.32, 1) backwards;
 }
+/* "Confirm it's you" (proof-mark.tsx): the dots between the person and what vouches for them. */
+.proof-mark i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--line-3);
+  transition: opacity 0.2s ease-out;
+}
+.proof-mark[data-state="waiting"] i {
+  animation: proof-run 1.3s ease-in-out infinite;
+}
+.proof-mark[data-state="done"] i {
+  background: var(--fg);
+}
+.proof-mark[data-state="done"] i:nth-child(n + 2):nth-child(-n + 4) {
+  opacity: 0;
+}
+.proof-mark b {
+  opacity: 0;
+  scale: 0.8;
+  transition:
+    opacity 0.2s ease-out,
+    scale 0.2s var(--ease-out-soft);
+}
+.proof-mark[data-state="done"] b {
+  opacity: 1;
+  scale: 1;
+}
+@keyframes proof-run {
+  0%,
+  60%,
+  100% {
+    background: var(--line-3);
+    scale: 1;
+  }
+  25% {
+    background: var(--accent);
+    scale: 1.5;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .proof-mark[data-state="waiting"] i {
+    animation: none;
+    background: var(--accent);
+  }
+  .proof-mark i,
+  .proof-mark b {
+    transition: none;
+  }
+}
 /* A navigation that takes a while: a short accent run along the header's bottom border. */
 .nav-progress {
   opacity: 0;

@@ -1,17 +1,19 @@
 import { HorizonMark } from "@roll/brand";
-import { useEffect, useRef, useState } from "react";
-import { accessApi, catalogFor, waitsForAdmin, type Me, expiriesUnder, ipProblems, parseRate, presetRules, type Catalog, type Grant, type Policy, type Rule } from "@/lib/access-api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { accessApi, catalogFor, waitsForAdmin, type Me, expiriesUnder, ipProblems, parseRate, type Catalog, type Grant, type Policy } from "@/lib/access-api";
+import { tabsFor } from "@/lib/consent";
+import { Collapse } from "../agents/animated-height";
 import { Link } from "../link";
-import { btn, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
-import { Builder } from "./builder";
+import { btn, Connecting, CopyButton, ErrorNote, input, primary, useCopy } from "../ui";
+import { Fold, HowMuch, Pick, rulesOfChoice, type Choice } from "./how-much";
 import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
 
-/** `/dashboard/access/new`: the permission builder, then the token, shown once. */
+/** `/dashboard/access/new`: a name, how much it can do and until when, then the token, shown once.
+ *  The whole builder and the rarer limits open in place. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  // The name takes focus without the page jumping to it: the heading and "What it may do" stay in
-  // view (an `autoFocus` here opened the page scrolled halfway down).
+  // The name takes focus without the page jumping to it.
   const nameField = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (catalog) nameField.current?.focus({ preventScroll: true });
@@ -19,7 +21,9 @@ export function NewToken() {
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [rules, setRules] = useState<Rule[]>([]);
+  const [choice, setChoice] = useState<Choice>({ tab: null, project: "", custom: [] });
+  const [exact, setExact] = useState(false);
+  const [limits, setLimits] = useState(false);
   // The lifetime picked; one the token policy doesn't allow falls to its longest.
   const [expiryMs, setExpiryMs] = useState<number | null>(30 * 86_400_000);
   // The token policy (the operator's to read): its caps apply here before the API refuses.
@@ -44,12 +48,14 @@ export function NewToken() {
         setMe(me);
         c = catalogFor(c, me);
         setCatalog(c);
-        const start = c.presets.find((p) => p.id === "read-only") ?? c.presets[0];
-        if (start) setRules(presetRules(start));
+        // The least first.
+        setChoice({ tab: c.presets.find((p) => p.id === "read-only") ?? c.presets[0] ?? null, project: "", custom: [] });
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, []);
 
+  const rules = rulesOfChoice(choice);
+  const tabs = tabsFor("full", catalog?.presets ?? []);
   const ipList = ips.split(/[\s,]+/).filter(Boolean);
   const rate = parseRate(rateText);
   const rateCap = policy?.max_rate_per_minute ?? null;
@@ -80,102 +86,116 @@ export function NewToken() {
   };
 
   if (made) return <Made made={made} />;
+  const extras = [starts && "starts later", ipList.length && "some networks only", rate.rate && `${rate.rate} a minute`, askOtherwise && "asks for the rest", decoy && "a decoy"].filter(Boolean);
   return (
     <AccessShell tab="new">
-      <div className="space-y-6">
-        <div>
+      {!catalog ? (
+        error ? <ErrorNote error={error} /> : <Connecting />
+      ) : (
+        <div className={`mx-auto transition-[max-width] duration-200 ease-out motion-reduce:transition-none ${exact ? "max-w-[54rem]" : "max-w-[32rem]"}`}>
           <h1 className="text-2xl font-semibold tracking-[-0.04em]">New token</h1>
-          <p className="mt-1 max-w-2xl text-[13px] text-muted">
-            A token can do exactly what you choose here, on the API, from the CLI and over MCP. Give it the least it needs: you can
-            always make another.
-          </p>
-        </div>
-        {!catalog ? (
-          error ? <ErrorNote error={error} /> : <Connecting />
-        ) : (
-          <>
-            <Panel title="What it may do">
-              <div className="p-5">
-                <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} askOtherwise={askOtherwise} />
-                <label className="mt-4 flex items-start gap-2 text-[13px]">
-                  <input type="checkbox" checked={askOtherwise} onChange={(e) => setAskOtherwise(e.target.checked)} className="mt-0.5" />
-                  <span>
-                    Ask me for anything else
-                    <span className="block text-[12px] text-muted">
-                      What these rules don't allow waits for your approval instead of being refused. Approve once, for a while, or always,
-                      and the token grows as you go.
-                    </span>
-                  </span>
-                </label>
-                <label className="mt-3 flex items-start gap-2 text-[13px]">
-                  <input type="checkbox" checked={decoy} onChange={(e) => setDecoy(e.target.checked)} className="mt-0.5" />
-                  <span>
-                    A decoy
-                    <span className="block text-[12px] text-muted">
-                      It never works. Plant it where only an intruder would look (an old repo, a wiki page, a config): any use tells you and
-                      your admins where it came from, and the caller is told it isn&apos;t a valid token.
-                    </span>
-                  </span>
-                </label>
-              </div>
-            </Panel>
-            {/* Enter in a field creates the token, as the button does (it's disabled while something's wrong).
-                The rules builder stays outside: its buttons aren't the form's. */}
-            <form
-              className="space-y-6"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!busy && problems.length === 0) void create();
-              }}
-            >
-              <Panel title="Name, lifetime and network">
-                <div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">Name</span>
-                    <input ref={nameField} value={name} onChange={(e) => setName(e.target.value)} placeholder="ci, cursor on my laptop" maxLength={64} className={`${input} w-full`} />
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">Expires after</span>
-                    <select value={expiry} onChange={(e) => setExpiryMs(expiries[Number(e.target.value)].ms)} className={`${input} w-full`}>
-                      {expiries.map((x, i) => (
-                        <option key={x.label} value={i}>
-                          {x.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">Starts (optional: it works only from then on)</span>
-                    <input type="datetime-local" value={starts} onChange={(e) => setStarts(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">Only from (optional)</span>
-                    <input value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="block text-[12px] text-subtle">{rateCap !== null ? `Requests a minute (at most ${rateCap}: the token policy)` : "Requests a minute (optional)"}</span>
-                    <input value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder={rateCap !== null ? String(rateCap) : "No limit"} className={`${input} w-full font-mono text-[12px]`} />
-                  </label>
+          <p className="mt-1 text-[13px] text-muted">For the API, the CLI and MCP. It can do exactly what you pick here.</p>
+          {/* The rules builder has forms of its own, so this one's fields name it (`form`) and nothing is inside it. */}
+          <form
+            id="new-token"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!busy && problems.length === 0) void create();
+            }}
+          />
+          <div className="mt-5 rounded-xl border border-line bg-panel p-5">
+            <input
+              ref={nameField}
+              form="new-token"
+              aria-label="Name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Name it, like ci or my laptop"
+              maxLength={64}
+              className={`${input} mb-3 h-10 w-full text-[14px]`}
+            />
+            <HowMuch
+              label="What it can do"
+              tabs={tabs}
+              catalog={catalog}
+              value={choice}
+              onChange={setChoice}
+              exact={exact}
+              onExact={setExact}
+              askOtherwise={askOtherwise}
+              when={
+                <Pick label="When it ends" value={String(expiry)} onChange={(v) => setExpiryMs(expiries[Number(v)].ms)}>
+                  {expiries.map((x, i) => (
+                    <option key={x.label} value={i}>
+                      {x.ms === null ? "Until I remove it" : `For ${x.label}`}
+                    </option>
+                  ))}
+                </Pick>
+              }
+            />
+            <Fold open={limits} onToggle={() => setLimits(!limits)}>
+              More limits{!limits && extras.length > 0 && <span className="text-accent">{extras.join(", ")}</span>}
+            </Fold>
+            <Collapse open={limits}>
+              <div className="grid gap-x-4 gap-y-3.5 pt-3 sm:grid-cols-2">
+                <Field label="Only from these networks">
+                  <input form="new-token" value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
+                </Field>
+                <Field label={rateCap !== null ? `Requests a minute (at most ${rateCap}: the token policy)` : "Requests a minute"}>
+                  <input form="new-token" value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder={rateCap !== null ? String(rateCap) : "No limit"} className={`${input} w-full font-mono text-[12px]`} />
+                </Field>
+                <Field label="Works only from">
+                  <input form="new-token" type="datetime-local" value={starts} onChange={(e) => setStarts(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />
+                </Field>
+                <div className="space-y-3 sm:col-span-2">
+                  <Check on={askOtherwise} onChange={setAskOtherwise} title="Ask me for anything else">
+                    What it isn&apos;t allowed waits for your yes instead of being refused.
+                  </Check>
+                  <Check on={decoy} onChange={setDecoy} title="Make it a decoy">
+                    It never works. Leave it where only an intruder would look, and any use of it tells you and your admins where it came from.
+                  </Check>
                 </div>
-              </Panel>
+              </div>
+            </Collapse>
+            <div className="mt-4 border-t border-line pt-4">
+              {rules.some((r) => r.actions.reveal === "allow") && <p className="mb-3 text-[12.5px] leading-relaxed text-danger">It can read passwords and secrets without asking you.</p>}
+              {waitsForAdmin(me, rules, askOtherwise) && <p className="mb-3 text-[12.5px] leading-relaxed text-accent">An admin has to approve this first. It works once they do (we&apos;ll email them).</p>}
               <ErrorNote error={error} />
-              <div className="flex items-center gap-3">
-                <button type="submit" disabled={busy || problems.length > 0} className={primary}>
-                  {busy ? <span className="shimmer">Creating…</span> : "Create token"}
-                </button>
+              <div className="flex items-center justify-end gap-2.5">
+                {problems.length > 0 && <span className="mr-auto min-w-0 text-[12px] text-subtle">{problems[0]}</span>}
                 <Link href="/dashboard/access" className={btn}>
                   Cancel
                 </Link>
-                {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
-                {problems.length === 0 && waitsForAdmin(me, rules, askOtherwise) && (
-                  <span className="text-[12px] text-accent">It reaches what an admin approves first: it works once one does (they're mailed).</span>
-                )}
+                <button type="submit" form="new-token" disabled={busy || problems.length > 0} className={primary}>
+                  {busy ? <span className="shimmer">Creating…</span> : "Create token"}
+                </button>
               </div>
-            </form>
-          </>
-        )}
-      </div>
+            </div>
+          </div>
+        </div>
+      )}
     </AccessShell>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block space-y-1.5">
+      <span className="block text-[12px] text-subtle">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Check({ on, onChange, title, children }: { on: boolean; onChange: (on: boolean) => void; title: string; children: ReactNode }) {
+  return (
+    <label className="flex items-start gap-2 text-[13px]">
+      <input type="checkbox" checked={on} onChange={(e) => onChange(e.target.checked)} className="mt-0.5" />
+      <span>
+        {title}
+        <span className="block text-[12px] leading-snug text-muted">{children}</span>
+      </span>
+    </label>
   );
 }
 

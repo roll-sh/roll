@@ -468,6 +468,7 @@ new gets on it and nobody let in can join until it's on again.
 | `owner_held`, `owner_changed` | the invite claims a roll code owner an account holds now, or one that changed ("Claiming an owner") |
 | `link_required` | an account has this email: sign in another way, then link the provider in settings |
 | `linked_elsewhere` | (linking) this identity belongs to another account |
+| `other_account` | (confirming) this identity isn't the signed-in person's |
 | `disabled` | the account is disabled |
 
 A sign-in with an identity no account has never joins an existing account by email: linking
@@ -953,11 +954,16 @@ or make someone an admin.
   Discord user acts as the account from then on. The account is mailed, and `chat.link` and
   `chat.unlink` are in its security log.
 - Without a recent proof: 403 `{code: "reauth_required"}`. `GET /v1/accounts/me/reauth` says
-  until when the session is fresh and how its person can confirm (`totp`, `passkey`, `email`),
+  until when the session is fresh and how its person can confirm (`totp`, `passkey`, `email`,
+  and the providers they sign in with: `github`, `google`, `sso`),
   and `POST /v1/accounts/me/reauth` takes `{code}` (TOTP or a recovery code), `{challenge, code}`
   (an email code from `POST /me/reauth/email`, sent to their own address; anyone else's code
   proves nothing) or `{id, credential}` (a passkey, from `POST /me/reauth/passkey/options`, only
-  their own). It's fresh for another two hours (`sessions.verified_at`).
+  their own). A provider confirms through its own start (`POST …/oauth/{provider}/start` or
+  `…/sso/start` with `intent: "confirm"`): the callback proves the session this browser holds when
+  the identity is that person's own (`other_account` otherwise), and makes no new one. So whoever
+  can sign in can confirm, with no mail and no passkey too. It's fresh for another two hours
+  (`sessions.verified_at`).
 - The dashboard asks in place: the change's call answers `reauth_required`, a "Confirm it's you"
   dialog (mounted by the app shell) takes the proof, and the call runs once more (`withReauth` in
   `lib/reauth.ts`, used by the accounts client, every product's `call` in `roll-api.ts` and roll
@@ -1107,11 +1113,11 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `POST /v1/accounts/email/start` | `{email, invite?, return_to?}` | 202 `{challenge}` and `Set-Cookie` (the browser binding); 400 bad email; 403 `{code: "domain_not_allowed"}` outside the allowed domains, `{code: "sso_required"}` for a domain whose SSO connection enforces it; 503 `{code: "email_off"}` when mail isn't configured |
 | `POST /v1/accounts/email/link` | `{link, confirm?}` | 200 `SignedIn & {return_to}` or `MfaRequired`, with `Set-Cookie`; 200 `{status: "confirm", email}` in a browser that didn't ask for the mail, until `confirm: true`; 400 `{code: "bad_link"}`; 403 `{code: "disabled"}` or `beta_requested` |
 | `POST /v1/accounts/email/verify` | `{challenge, code}` | 200 `SignedIn` or `MfaRequired`, with `Set-Cookie`; 400 `{code: "bad_code"}` (wrong, used, expired or too many tries: one answer); 400 `{code: "invite_invalid"}`; 403 `{code: "disabled"}` or `beta_requested` (on the list, "The beta"); 409 `{code: "owner_held"}` or `owner_changed` (an invite that claims an owner, "Claiming an owner") |
-| `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` needs a session (401) |
+| `POST /v1/accounts/oauth/{provider}/start` | `{intent?: "signin" \| "link" \| "confirm", invite?, return_to?}` | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "invite_invalid"}`; 404 provider not configured; `link` and `confirm` need a session (401) |
 | `GET /v1/accounts/oauth/{provider}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard, see above |
 | `GET /v1/accounts/oauth/{provider}/visit` | query `r` (a product's request), `orgs=1`? | 303 to the provider, with the browser-binding cookie; see "Visitors" |
 | `GET /v1/accounts/sso/visit` | query `r` (a product's request), `email`? | without `email` (or one no connection answers for): 200, a page asking for it; else 303 to the connection's provider, with the browser-binding cookie; see "Visitors" |
-| `POST /v1/accounts/sso/start` | `{email, invite?, return_to?}`, or `{intent: "link"}` with a session (csrf) | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "no_sso"}` when no connection answers for the email's (verified) domain, `throttled`, `provider` |
+| `POST /v1/accounts/sso/start` | `{email, invite?, return_to?}`, or `{intent: "link"}` or `{intent: "confirm", return_to?}` with a session (csrf) | `{url}` and `Set-Cookie` (the browser cookie); 400 `{code: "no_sso"}` when no connection answers for the email's (verified) domain, `throttled`, `provider` |
 | `GET /v1/accounts/sso/{id}/callback` | query `code`, `state` (or `error`) | 303 to the dashboard; `?error=` `unverified_email`, `domain`, `not_invited`, `link_required`, `linked_elsewhere`, `link_email`, `state` or `provider` |
 | `POST /v1/accounts/signin/passkey/options` | | `{id, publicKey}` for `navigator.credentials.get`: with a session owing a second factor, that person's passkeys; without, any (throttled per address); 503 `{code: "passkeys_off"}` |
 | `POST /v1/accounts/signin/passkey` | `{id, credential}` | 200 `SignedIn`, with `Set-Cookie`; 400 `{code: "passkey"}` (unknown, wrong site, unverified, copied, a used or another sign-in's challenge); 403 `{code: "sso_required"}` |
@@ -1144,7 +1150,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `DELETE /v1/accounts/me/totp` | `{code}` (TOTP or recovery) | 204; 400 `{code: "bad_code"}` |
 | `POST /v1/accounts/me/recovery-codes` | `{code}` (TOTP) | `{recovery_codes}`, replacing the old ones |
 | `POST /v1/accounts/me/export` | | your data as one JSON file (an attachment; sudo mode) |
-| `GET /v1/accounts/me/reauth` | | `{fresh_until, methods: ("totp" \| "passkey" \| "email")[]}` (sudo mode) |
+| `GET /v1/accounts/me/reauth` | | `{fresh_until, methods: ("totp" \| "passkey" \| "email" \| "github" \| "google" \| "sso")[]}` (sudo mode) |
 | `POST /v1/accounts/me/reauth` | `{code}`, `{challenge, code}` or `{id, credential}` | `{fresh_until}`; 400 `{code: "bad_code"}` or `{code: "passkey"}` |
 | `POST /v1/accounts/me/reauth/email` | | 202 `{challenge}`: a code to the person's own address |
 | `POST /v1/accounts/me/reauth/passkey/options` | | `{id, publicKey}`: the person's own passkeys |

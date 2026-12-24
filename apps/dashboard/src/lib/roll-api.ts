@@ -152,7 +152,7 @@ export class ApiError extends Error {
  * a route started early (`prefetch`) is taken instead of asked again; any write drops those.
  */
 export function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-  const fresh = () => withReauth(() => callOnce<T>(method, path, body, headers));
+  const fresh = () => withReauth(() => callOnce<T>(method, path, body, headers), `${method} ${path}`);
   // A GET with headers of its own isn't the one a route started.
   return headers && method === "GET" ? fresh() : viaEarly(method, `${ROLL_API}${path}`, fresh);
 }

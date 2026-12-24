@@ -12,10 +12,15 @@
 /** Why a proof is asked for: a change to the account (or a token), or an environment's step-up. */
 export type ReauthReason = "reauth_required" | "step_up_required";
 
-let confirmIdentity: ((why: ReauthReason) => Promise<void>) | null = null;
+/** `asked` is the call that was refused (`POST /v1/access/tokens`), for the dialog to say what it's for. */
+type Confirm = (why: ReauthReason, asked?: string) => Promise<void>;
+let confirmIdentity: Confirm | null = null;
+/** The proof being asked for now: calls refused together wait for the same one. */
+let asking: Promise<void> | null = null;
 
-export function onReauthRequired(f: ((why: ReauthReason) => Promise<void>) | null) {
+export function onReauthRequired(f: Confirm | null) {
   confirmIdentity = f;
+  asking = null;
 }
 
 /** The refusal's reason when `e` asks for a recent proof (an error carrying the API's `code`). */
@@ -30,13 +35,19 @@ export function needsReauth(e: unknown): boolean {
 }
 
 /** Run `once`; when it asks for a recent proof, ask the person to confirm, then run it once more. */
-export async function withReauth<T>(once: () => Promise<T>): Promise<T> {
+export async function withReauth<T>(once: () => Promise<T>, asked?: string): Promise<T> {
   try {
     return await once();
   } catch (e) {
     const why = reauthReason(e);
     if (!why || !confirmIdentity) throw e;
-    await confirmIdentity(why);
+    if (!asking) {
+      const mine = confirmIdentity(why, asked).finally(() => {
+        if (asking === mine) asking = null;
+      });
+      asking = mine;
+    }
+    await asking;
     return once();
   }
 }
