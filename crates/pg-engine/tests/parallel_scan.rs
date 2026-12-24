@@ -2687,6 +2687,95 @@ fn modelled_correlated_aggregate_looked_up() {
     });
 }
 
+/// A nested loop's inner bitmap scan of a modelled table by equality (TPC-H q19) is read by a
+/// lookup under an aggregate nothing it computes can stop: the joined rows and the counts the
+/// scan's own, an outer row of a NULL key and one of no match among them, whatever became of the
+/// rows since a snapshot. Any other reader, and a filter that fails on a row, keep the scan.
+#[test]
+fn modelled_inner_bitmap_looked_up() {
+    on_session_thread(|| {
+        use pg_engine::exec::lookup::serial_started;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE marker (i int); CREATE TABLE t (id int, pk int, sk int, q numeric(15,2), f float8, m char(10)); \
+             INSERT INTO t SELECT i, CASE WHEN i % 97 <> 0 THEN i * 7919 % 1500 END, i * 31 % 40, i % 50, i * 0.1, (ARRAY['AIR','SHIP'])[i % 2 + 1] FROM generate_series(1, 30000) i; \
+             CREATE INDEX t_pkey ON t (pk, sk); CREATE TABLE o (pk int, br int); \
+             INSERT INTO o SELECT i * 11, i % 3 FROM generate_series(0, 99) i; INSERT INTO o VALUES (NULL, 1), (99999, 2)",
+        ).unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        s.query("ANALYZE o").unwrap();
+        let sets = "SET enable_indexscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_memoize = off; SET enable_material = off; SET enable_seqscan = off";
+        s.query(sets).unwrap();
+        let q = |a: &str, f: &str| format!("SELECT {a} FROM o JOIN t ON t.pk = o.pk{f}");
+        let sum = q("sum(q)", "");
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) {sum}")).join("\n");
+        assert!(plan.contains("Nested Loop") && plan.contains("Bitmap Index Scan on t_pkey"), "{plan}");
+        let run = |s: &mut Session, q: &str| {
+            out(s, "SELECT pg_stat_force_next_flush()");
+            let (a, n) = (ios_stats(s), serial_started());
+            let rows = out(s, q);
+            (rows, delta(a, ios_stats(s)), serial_started() > n)
+        };
+        let scanned = |s: &mut Session, q: &str| {
+            s.query("BEGIN; INSERT INTO marker VALUES (1)").unwrap();
+            let r = out(s, q);
+            s.query("ROLLBACK").unwrap();
+            r
+        };
+        let matches = |s: &mut Session| -> i64 {
+            let r = out(s, "SELECT count(*) FROM o, t WHERE t.pk + 0 = o.pk + 0");
+            r[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse().unwrap()
+        };
+        let n = matches(&mut s);
+        assert!(n > 1500, "{n}");
+        for (a, f, looked) in [
+            ("sum(q)", "", true),
+            ("sum(q * (1 - q))", " AND m IN ('AIR', 'RAIL') AND ((br = 1 AND q > 10) OR (br = 2 AND q < 30) OR (br = 0 AND q > 20))", true),
+            ("sum(q), count(id)", " AND q > 1000", true),
+            ("sum(f)", "", false),
+            ("array_agg(t.id)", "", true),
+            ("string_agg(m, ',')", "", false),
+            ("sum(q / (sk + 1))", "", false),
+        ] {
+            let q = q(a, f);
+            let want = scanned(&mut s, &q);
+            assert_eq!(run(&mut s, &q), (want, [101, n, 0, n], looked), "{q}");
+        }
+        let left = "SELECT count(*), sum(q) FROM o LEFT JOIN t ON t.pk = o.pk AND q > 48";
+        let want = scanned(&mut s, left);
+        assert_eq!(run(&mut s, left), (want, [101, n, 0, n], true));
+        for bad in [q("sum(q)", " AND 10 / (t.id - 15950) < 5"), q("sum(q / (t.id - 15950))", "")] {
+            let (got, counts, _) = run(&mut s, &bad);
+            if out(&mut s, "SELECT count(*) FROM o JOIN t ON t.pk = o.pk WHERE t.id = 15950") == ["[Int8(1)]"] {
+                assert!(got[0].starts_with("ERROR: division by zero"), "{got:?}");
+                assert!(counts[0] < 101 && counts[3] < counts[1], "{counts:?}");
+            } else {
+                panic!("no failing row: {counts:?}");
+            }
+        }
+
+        let base = out(&mut s, &sum);
+        let mut r = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        r.query(sets).unwrap();
+        r.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+        assert_eq!(out(&mut r, &sum), base);
+        s.query("UPDATE t SET pk = 7 WHERE pk = 11; UPDATE t SET q = q + 3 WHERE pk = 22").unwrap();
+        let after = scanned(&mut s, &sum);
+        assert_ne!(after, base);
+        assert_eq!(out(&mut s, &sum), after);
+        assert_eq!(out(&mut r, &sum), base);
+        s.query("VACUUM t").unwrap();
+        assert_eq!(out(&mut s, &sum), after);
+        assert_eq!(out(&mut r, &sum), base);
+        r.query("COMMIT").unwrap();
+        s.query("VACUUM (ANALYZE) t").unwrap();
+        let n = matches(&mut s);
+        assert_eq!(run(&mut s, &sum), (after, [101, n, 0, n], true));
+    });
+}
+
 /// The planner estimates a sub-select's plan once a statement (`explain::estimate_subquery`):
 /// each of a statement's sub-selects its own, whichever is met first.
 #[test]

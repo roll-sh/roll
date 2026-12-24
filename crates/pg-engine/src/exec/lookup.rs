@@ -403,6 +403,8 @@ pub struct Lookup {
     /// The inner scan is index-only: its entries past the model are no heap fetches while
     /// the table's visibility map since a VACUUM has every page (`flush`).
     index_only: bool,
+    /// A bitmap heap scan's runs (`scanned_index`), in TID order.
+    bitmap: bool,
     /// Equal keys of a modelled, nonunique btree need the heap's TID order.
     order: Option<Arc<crate::txn::Database>>,
     /// A prefix lookup on a modelled index with distinct entries.
@@ -483,7 +485,8 @@ impl Lookup {
         {
             return Ok(None);
         }
-        let Some((ix, b)) = &s.index else { return Ok(None) };
+        let Some((ix, b)) = scanned_index(s) else { return Ok(None) };
+        let bitmap = matches!(s.access, Access::Bitmap(..));
         let mut keys = Vec::with_capacity(b.eq.len());
         for (i, e) in b.eq.iter().enumerate() {
             let Some(k) = bind(e, params, nleft, false).as_ref().and_then(compile) else {
@@ -530,16 +533,20 @@ impl Lookup {
         // every complete key is distinct, the remaining columns already put
         // the matches in index order. Otherwise only a full equality is one
         // run of ties that can be put in TID order.
-        let many = modelled && !(ix.unique && b.eq.len() == ix.columns.len());
+        // A bitmap's rows are one run in TID order, whatever its key.
+        let many = modelled && (bitmap || !(ix.unique && b.eq.len() == ix.columns.len()));
+        if bitmap && (!many || !matches!(kind, JoinKind::Inner | JoinKind::Left)) {
+            return Ok(None);
+        }
         if !super::sizing::fetches_change_nothing(s.table.oid, &ctx.sess.db, many) {
             return Ok(None);
         }
-        let distinct_prefix = many && b.eq.len() < ix.columns.len();
+        let distinct_prefix = many && !bitmap && b.eq.len() < ix.columns.len();
         // Semi and anti probes stop inside the run. Only a distinct
         // prefix is already in scan order without collecting the ties.
         if many && (!whole || (!distinct_prefix && matches!(kind, JoinKind::Semi | JoinKind::Anti))
             || b.skip.is_some() || ix.predicate.is_some()
-            || !matches!(s.access, Access::Index { only: false, .. })
+            || !matches!(s.access, Access::Index { only: false, .. } | Access::Bitmap(..))
             || store.colblocks() || super::sizing::tracked(s.table.oid)
             || !super::sizing::heap_unprunable(&s.table, ctx)
             || (distinct_prefix && (!super::scan::distinct_entries(s)
@@ -633,6 +640,7 @@ impl Lookup {
             index: ix.oid,
             table: s.table.oid,
             index_only: matches!(s.access, Access::Index { only: true, .. }),
+            bitmap,
             order: (many && !distinct_prefix).then(|| ctx.sess.db.clone()),
             distinct_prefix,
             cache: modelled && !many,
@@ -643,9 +651,15 @@ impl Lookup {
     /// A bitmap batch may charge its outer fetches before this lookup
     /// runs. Leave fallible keys and quals to the demand-driven scan.
     pub(super) fn accepts_bitmap_batch(&self) -> bool {
-        self.keys.iter().all(|(k, ..)| matches!(k, K::Col(_) | K::Const(_)))
+        !self.bitmap && self.keys.iter().all(|(k, ..)| matches!(k, K::Col(_) | K::Const(_)))
             && self.cond.is_none()
             && (self.filter.is_none() || self.stored.as_ref().is_some_and(|(c, all)| *all && c.exact()))
+    }
+
+    /// A bitmap heap scan's: its runs are counted as they are read (`flush`), so for a reader
+    /// of every row, an outer row at a time.
+    pub(super) fn bitmap(&self) -> bool {
+        self.bitmap
     }
 
     /// A modelled scan that can return many matches for one probe. Its serial
@@ -2078,6 +2092,15 @@ impl Lookup {
         for _ in 0..loops {
             super::pgstat::count_index_scan(ctx, self.index);
         }
+        if self.bitmap {
+            // (The index's entries as the bitmap is made, the heap's rows as the table's.)
+            super::pgstat::count_blocks(ctx, self.index, loops as i64);
+            if fetched > 0 {
+                super::pgstat::count_returned(ctx, self.index, fetched);
+                super::pgstat::count_fetched(ctx, self.table, fetched);
+            }
+            return;
+        }
         if fetched > 0 {
             super::pgstat::count_returned(ctx, self.index, fetched);
             // (An index-only scan of a table past the model: none, as the serial scan's
@@ -2292,12 +2315,30 @@ fn row_found(store: &Store, ts: u64, d: &[u8], reader: &mut Option<crate::storag
     store.get_found_with(r, d).ok()
 }
 
+/// The index scan `s` reads by and its bounds: an index scan's, or a bitmap heap scan's of one
+/// whole index whose conditions are the bounds' equalities and no others.
+fn scanned_index(s: &ScanPlan) -> Option<(&crate::catalog::Index, &crate::sql::plan::IndexBounds)> {
+    use crate::sql::plan::BitmapQual;
+    match (&s.access, &s.index) {
+        (Access::Bitmap(q, _), _) => match &**q {
+            BitmapQual::Index { index, quals, pred, bounds }
+                if pred.is_empty() && index.predicate.is_none() && quals.len() == bounds.eq.len() && !bounds.colls.iter().any(Option::is_some) =>
+            {
+                Some((index, bounds))
+            }
+            _ => None,
+        },
+        (_, Some((ix, b))) => Some((ix, b)),
+        _ => None,
+    }
+}
+
 /// A plain btree index scan by equality that does nothing per row on the executor's
 /// thread (`Lookup`'s conditions).
 fn plain_index_scan(s: &ScanPlan, ctx: &super::ExecCtx) -> bool {
-    let Some((ix, b)) = &s.index else { return false };
+    let Some((ix, b)) = scanned_index(s) else { return false };
     // (An index-only scan's rows are its entries' values, the heap rows' at the snapshot.)
-    matches!(s.access, Access::Index { .. })
+    matches!(s.access, Access::Index { .. } | Access::Bitmap(..))
         && ix.method == "btree"
         && super::scan::reads_entries(ix)
         && b.any.is_none()

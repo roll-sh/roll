@@ -7966,6 +7966,8 @@ struct NestLoopNode {
     whole: bool,
     /// Neither the outer plan nor the consumer can fail between probes.
     batch_safe: bool,
+    /// Its reader takes every row, and nothing it computes of them can fail.
+    takes_all: bool,
     bitmap_outer: bool,
     ahead: Option<Box<Ahead>>,
 }
@@ -8373,6 +8375,7 @@ impl NestLoopNode {
             pick: None,
             whole: false,
             batch_safe: false,
+            takes_all: false,
             bitmap_outer: false,
             ahead: None,
         }
@@ -8696,14 +8699,14 @@ impl NestLoopNode {
         )?;
         // (The inner rows a batch's values hold: the scan's own columns.)
         let table_wide = matches!(&*self.right_plan, Plan::Scan(s) if s.table.columns.len() == self.nright);
-        if let Some(lk) = lk.filter(|l| table_wide && (!self.bitmap_outer || l.accepts_bitmap_batch())) {
+        if let Some(lk) = lk.filter(|l| table_wide && (!self.bitmap_outer || l.accepts_bitmap_batch()) && (!l.bitmap() || self.takes_all)) {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 rowwise: !lk.batches(),
                 single_probe: (lk.unique || lk.tie_index().is_some()) && !(self.batch_safe && lk.accepts_bitmap_batch()),
-                tie_index: lk.tie_index().filter(|_| super::pgstat::scan_counts(ctx)),
+                tie_index: lk.tie_index().filter(|_| !lk.bitmap() && super::pgstat::scan_counts(ctx)),
                 lk: Box::new(lk),
                 sc,
                 ls: Vec::new(),
@@ -8808,6 +8811,10 @@ impl NestLoopNode {
                 });
             } else {
                 a.lk.batch(&a.ls, &mut a.got, &mut a.rows, &mut a.sc, None);
+            }
+            // (A run whose filter leaves no row comes back here with no look at a cancel.)
+            if a.lk.bitmap() {
+                ctx.check_now()?;
             }
             // For a NULL key or a filtered tie the output alone cannot tell
             // us how far the scan got before an error. Let the scan count it.
@@ -9086,6 +9093,7 @@ impl Node for NestLoopNode {
             }
             self.bitmap_outer = bitmap;
             self.batch_safe = outer_safe && consumer_safe;
+            self.takes_all = consumer_safe;
             self.whole = plan_silent(&self.left_plan) && (!bitmap || self.batch_safe);
             // Pass only the consumer guarantee down. Each nested loop
             // checks its own outer plan before batching its probes.
