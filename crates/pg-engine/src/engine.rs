@@ -2906,9 +2906,9 @@ impl Cluster for Engine {
         Some(dir_size(&self.db_dir(e.oid)) as i64)
     }
 
-    fn commit(&self, mut txn: Txn) -> Result<u64> {
+    fn commit_in(&self, txn: &mut Txn) -> Result<u64> {
         let Some(cat) = txn.changed_catalog().filter(|_| !txn.publish) else {
-            return txn.commit();
+            return txn.commit_in();
         };
         // A transaction whose copy of the shared catalogs is current and unchanged commits
         // without the shared lock: racing DDL commits of databases' own objects
@@ -2923,7 +2923,7 @@ impl Cluster for Engine {
             if !has_shared
                 || (cat.shared_stamp.0 == version && SharedCatalog::extract(&cat, &dbs).hash() == cat.shared_stamp.1)
             {
-                return txn.commit();
+                return txn.commit_in();
             }
         }
         let _g = self.shared_lock.lock();
@@ -2937,7 +2937,7 @@ impl Cluster for Engine {
             )
         };
         let Some(shared) = shared else {
-            return txn.commit();
+            return txn.commit_in();
         };
         let mut mine = SharedCatalog::extract(&cat, &dbs);
         let changed = mine.hash() != cat.shared_stamp.1;
@@ -2954,14 +2954,14 @@ impl Cluster for Engine {
                     .map(|h| h.1.clone());
                 let Some(merged) = base.and_then(|b| SharedCatalog::merge(&b, &mine, &shared))
                 else {
-                    txn.rollback();
+                    txn.refused();
                     return Err(Error::new(
                         code::SERIALIZATION_FAILURE,
                         "could not serialize access due to concurrent update",
                     ));
                 };
                 if let Some(dup) = duplicate_role(&merged) {
-                    txn.rollback();
+                    txn.refused();
                     return Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_authid_rolname_index\"")
                         .detail(format!("Key (rolname)=({dup}) already exists.")));
                 }
@@ -2970,16 +2970,16 @@ impl Cluster for Engine {
                 let mut c: Catalog = (*cat).clone();
                 shared.apply(&mut c, &dbs, version);
                 txn.replace_catalog(c, true)?;
-                return txn.commit();
+                return txn.commit_in();
             }
         } else if !changed {
-            return txn.commit();
+            return txn.commit_in();
         }
         let mut c: Catalog = (*cat).clone();
         mine.apply(&mut c, &dbs, version + 1);
         txn.replace_catalog(c, stale)?;
         let db = txn.db.oid;
-        let ts = txn.commit()?;
+        let ts = txn.commit_in()?;
         {
             let mut r = self.registry.lock();
             // Databases record their owner by name.

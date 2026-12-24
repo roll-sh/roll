@@ -124,7 +124,7 @@ pub enum Rec {
 }
 
 /// A transaction's logging state (in `Txn`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TxnLog {
     /// The next change record's number.
     pub seq: u32,

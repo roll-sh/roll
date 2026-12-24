@@ -86,8 +86,13 @@ pub trait Cluster: Send + Sync {
     }
     /// Commit `txn`; the engine also takes changes to the cluster-wide catalogs (roles,
     /// memberships, …) to every other database.
-    fn commit(&self, txn: crate::txn::Txn) -> Result<u64> {
-        txn.commit()
+    fn commit(&self, mut txn: crate::txn::Txn) -> Result<u64> {
+        self.commit_in(&mut txn)
+    }
+    /// `commit` of a transaction the caller keeps: a prepared one that is refused before its
+    /// record is in the WAL hasn't ended (`Session::finish_prepared`).
+    fn commit_in(&self, txn: &mut crate::txn::Txn) -> Result<u64> {
+        txn.commit_in()
     }
     /// The other databases, opened, for what refers to roles there: (oid, name, database).
     fn other_databases(&self, _current: u32) -> Vec<(u32, String, Arc<Database>)> {

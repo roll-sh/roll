@@ -5451,14 +5451,12 @@ impl TxnState {
                     || match runs.get(CATALOG_KEY, LATEST) {
                         Ok(w) => w.is_some(),
                         Err(e) => {
-                            self.finish_xid(false);
-                            self.release_locks();
+                            self.refused();
                             return Err(e);
                         }
                     };
                 if let Err(e) = self.link_fresh_buffer(&mut runs) {
-                    self.finish_xid(false);
-                    self.release_locks();
+                    self.refused();
                     return Err(e);
                 }
                 let writes = &self.writes;
@@ -5513,8 +5511,7 @@ impl TxnState {
             match self.catalog_writes(c) {
                 Ok(w) => writes.extend(w),
                 Err(e) => {
-                    self.finish_xid(false);
-                    self.release_locks();
+                    self.refused();
                     return Err(e);
                 }
             }
@@ -5690,6 +5687,12 @@ impl TxnState {
             let mut seqs = self.db.seqs.lock();
             new.prepared.iter().for_each(|oid| drop(seqs.remove(oid)));
         }
+        // (A prepared transaction whose commit is known not to be in the WAL stays as it was, its
+        // ids running and its locks held: `Session::finish_prepared` gives it back what this
+        // took.)
+        if let Err(e) = &result && self.prepared && e.uncertain_ts == 0 {
+            return result;
+        }
         self.finish_xid(result.is_ok());
         // (Every session takes the committed DDL's relcache invalidations; this one alone those
         // of DDL that didn't commit.)
@@ -5728,6 +5731,13 @@ impl TxnState {
             Err(_) => self.ssi_finish(false, 0),
         }
         result
+    }
+
+    /// A commit refused before it wrote anything: the transaction ends, but a prepared one.
+    pub(crate) fn refused(&mut self) {
+        if !self.prepared {
+            self.rollback_in();
+        }
     }
 
     /// The table whose range a range deletion's marker deletes (`storage::rdel`: the range

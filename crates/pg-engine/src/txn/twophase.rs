@@ -154,6 +154,15 @@ impl TwoPhase {
         self.list.lock().iter().filter_map(|g| g.txn.as_ref().map(|t| (t.id, t.vxid))).collect()
     }
 
+    /// `gid`, claimed by `lock`, can't be made whole again: it stays claimed, its transaction's
+    /// locks held, until a restart reads its state record.
+    pub fn stuck(&self, gid: &str, txn: Txn) {
+        let mut l = self.list.lock();
+        if let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) {
+            g.txn = Some(txn);
+        }
+    }
+
     /// RemoveGXact: the entry goes, the last one taking its place.
     pub fn remove(&self, gid: &str) {
         let mut l = self.list.lock();
@@ -658,6 +667,60 @@ impl crate::txn::TxnState {
         {
             self.ddl_reads = Some(Box::new(super::DdlReads { fresh: d.fresh, ..Default::default() }));
         }
+    }
+}
+
+/// What a commit takes from a prepared transaction and its state record doesn't have as it
+/// was (`TxnState::kept_prepared`).
+pub struct Kept {
+    catalog: Option<Arc<crate::catalog::Catalog>>,
+    base: Option<u64>,
+    base_cat: Option<Arc<crate::catalog::Catalog>>,
+    fresh: Vec<(u32, usize)>,
+    log: Option<Box<crate::repl::log::TxnLog>>,
+}
+
+impl TxnState {
+    /// Before COMMIT PREPARED: what `restore_prepared` needs should it be refused.
+    pub fn kept_prepared(&self) -> Kept {
+        Kept {
+            catalog: self.catalog.clone(),
+            base: self.catalog_base,
+            base_cat: self.catalog_base_cat.clone(),
+            fresh: self.ddl_reads.as_ref().map_or_else(Vec::new, |d| d.fresh.clone()),
+            log: self.log.clone(),
+        }
+    }
+
+    /// After a commit of this prepared transaction that is known not to be in the WAL: what
+    /// the commit took is put back, the writes read from its state record `b`. Its ids are
+    /// still running and its locks held.
+    pub fn restore_prepared(&mut self, kept: Kept, b: &[u8]) -> Result<()> {
+        let mut d = Dec::new(b);
+        header(&mut d)?;
+        d.str()?;
+        d.u8()?;
+        for _ in 0..d.u64()? {
+            d.u64()?;
+        }
+        self.runs = None;
+        self.writes = Default::default();
+        self.journal = Default::default();
+        self.buf_bytes = 0;
+        for _ in 0..d.u64()? {
+            let k = d.bytes()?.to_vec();
+            self.record(k, d.opt_bytes()?.map(Bytes::copy_from_slice), false);
+            self.maybe_spill()?;
+        }
+        if kept.catalog.is_some() {
+            self.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+        }
+        (self.catalog, self.catalog_base, self.catalog_base_cat) = (kept.catalog, kept.base, kept.base_cat);
+        if !kept.fresh.is_empty() {
+            self.ddl_reads = Some(Box::new(super::DdlReads { fresh: kept.fresh, ..Default::default() }));
+        }
+        self.log = kept.log;
+        Ok(())
     }
 }
 

@@ -136,11 +136,21 @@ impl Session {
         super::commit_settings(&self.state, &mut t);
         let stats = std::mem::take(&mut t.pgstat);
         let r = if commit {
+            let kept = t.kept_prepared();
             t.remove_state_record(&info);
             // (A session origin's position goes with the commit, as with any other.)
             let origin = crate::repl::origin::before_commit(&self.state, &mut t);
             let stamp = crate::repl::commit_ts::before_commit(&self.state, &mut t);
-            let r = self.state.cluster.commit(t).map(|_| ());
+            let r = self.state.cluster.commit_in(&mut t).map(|_| ());
+            if let Err(e) = r {
+                if e.uncertain_ts == 0 {
+                    t.pgstat = stats;
+                    return Err(self.still_prepared(&info, t, Some(kept), e));
+                }
+                // (In the WAL or not, only recovery knows. The store has stopped.)
+                tp.remove(gid);
+                return Err(e);
+            }
             if let (Ok(()), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);
             }
@@ -149,12 +159,6 @@ impl Session {
             }
             r
         } else {
-            for (name, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
-                let _ = self.state.cluster.set_database_owner(&name, &owner);
-            }
-            for (name, o) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
-                let _ = self.state.cluster.set_database_options(&name, o);
-            }
             let mut writes: Vec<_> = info.removals().collect();
             // (And with the rollback record: a session origin's position.)
             let origin = crate::repl::origin::rollback_progress(&self.state);
@@ -162,6 +166,18 @@ impl Session {
                 writes.push((crate::repl::origin::progress_key(id), Some(bytes::Bytes::copy_from_slice(&lsn.to_be_bytes()))));
             }
             let r = crate::repl::log::rollback_prepared(&self.state.db, &t, writes);
+            if let Err(e) = &r
+                && e.uncertain_ts == 0
+            {
+                t.pgstat = stats;
+                return Err(self.still_prepared(&info, t, None, r.unwrap_err()));
+            }
+            for (name, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
+                let _ = self.state.cluster.set_database_owner(&name, &owner);
+            }
+            for (name, o) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
+                let _ = self.state.cluster.set_database_options(&name, o);
+            }
             t.rollback();
             if let (Ok(_), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);
@@ -171,5 +187,30 @@ impl Session {
         tp.remove(gid);
         crate::exec::pgstat::end_prepared(&self.state, stats, commit && r.is_ok(), &self.state.db.catalog());
         r
+    }
+
+    /// Prepared transaction `t` was refused with `e` before its commit or rollback record was in
+    /// the WAL: it goes back as it was (what a commit took of it from `kept` and its state
+    /// record), for another try or the other answer. The error to report.
+    fn still_prepared(&self, info: &Info, mut t: crate::txn::Txn, kept: Option<crate::txn::twophase::Kept>, e: Error) -> Error {
+        let tp = self.state.db.twophase();
+        let store = &self.state.db.store;
+        let whole = kept.map_or(Ok(()), |kept| {
+            let b = store.get(&crate::txn::twophase::record_key(&info.gid), store.visible_ts())?;
+            t.restore_prepared(kept, &b.ok_or_else(|| crate::error::internal("prepared transaction without its state record"))?)
+        });
+        match whole {
+            Ok(()) => {
+                tp.prepared(&info.gid, t);
+                let again = format!("Transaction \"{}\" is still prepared: finish it with COMMIT PREPARED or ROLLBACK PREPARED.", info.gid);
+                let hint = e.hint.as_deref().map_or_else(|| again.clone(), |h| format!("{h}\n{again}"));
+                e.hint(hint)
+            }
+            Err(read) => {
+                tracing::warn!(gid = %info.gid, error = %read, "a refused prepared transaction stays locked until a restart");
+                tp.stuck(&info.gid, t);
+                e.hint(format!("Transaction \"{}\" is still prepared, but its state could not be read: restart the server to finish it.", info.gid))
+            }
+        }
     }
 }
