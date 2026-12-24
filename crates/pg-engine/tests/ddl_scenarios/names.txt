@@ -4069,3 +4069,690 @@ s2@rvo: CREATE FUNCTION ft(t) RETURNS int LANGUAGE sql AS 'SELECT 1'
 s1: COMMIT
 LK
 s2@rvo: COMMIT
+== recreate | pinned | ALTER TABLE t ALTER a SET NOT NULL
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ALTER a SET NOT NULL
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER TABLE t DROP CONSTRAINT ck
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t DROP CONSTRAINT ck
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER TABLE t ENABLE ROW LEVEL SECURITY
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ENABLE ROW LEVEL SECURITY
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER TABLE t RENAME TO tt
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t RENAME TO tt
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER TABLE ch INHERIT t
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE ch INHERIT t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER INDEX i RENAME TO ii
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER INDEX i RENAME TO ii
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | CREATE INDEX n1 ON t(a)
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE INDEX n1 ON t(a)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | CREATE TRIGGER g2 BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TRIGGER g2 BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | DROP RULE ru ON t
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP RULE ru ON t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER POLICY po ON t RENAME TO pz
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | GRANT SELECT (a) ON t TO rvp
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: GRANT SELECT (a) ON t TO rvp
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TABLE fk(x int REFERENCES t)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== recreate | pinned | ALTER SEQUENCE q OWNED BY t.a
+s1: BEGIN
+s1: DROP TABLE t
+s1: CREATE TABLE t(d int, b text, a int, id int PRIMARY KEY, CONSTRAINT ck CHECK (a > 0))
+s1: CREATE INDEX i ON t(a)
+s1: CREATE POLICY po ON t USING (true)
+s1: CREATE RULE ru AS ON DELETE TO t DO ALSO NOTHING
+s1: CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: ALTER TABLE t OWNER TO rvo
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER SEQUENCE q OWNED BY t.a
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | ALTER TABLE t ALTER a SET DEFAULT 5
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ALTER a SET DEFAULT 5
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | ALTER TABLE t RENAME CONSTRAINT ck TO ck9
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t RENAME CONSTRAINT ck TO ck9
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: COMMENT ON COLUMN t.a IS 'c'
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | CREATE VIEW nv2 AS SELECT * FROM t
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE VIEW nv2 AS SELECT * FROM t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TABLE tc() INHERITS (t)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== dropcol | pinned | CREATE PUBLICATION pb FOR TABLE t (id, a)
+s1: BEGIN
+s1: ALTER TABLE t DROP COLUMN a CASCADE
+s1: ALTER TABLE t ADD COLUMN a bigint
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE PUBLICATION pb FOR TABLE t (id, a)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t ADD c int
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ADD c int
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t ALTER a SET STATISTICS 7
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ALTER a SET STATISTICS 7
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t ADD UNIQUE (a)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ADD UNIQUE (a)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t CLUSTER ON i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t CLUSTER ON i
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | DROP TABLE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP TABLE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER INDEX i SET (fillfactor=60)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER INDEX i SET (fillfactor=60)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CLUSTER t USING i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CLUSTER t USING i
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TRIGGER tg ON t RENAME TO tz
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER RULE ru ON t RENAME TO rz
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | DROP POLICY po ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP POLICY po ON t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | COMMENT ON INDEX i IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: COMMENT ON INDEX i IS 'c'
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CREATE MATERIALIZED VIEW nm AS SELECT a FROM t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE MATERIALIZED VIEW nm AS SELECT a FROM t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | ALTER TABLE t SET SCHEMA pg_catalog
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t SET SCHEMA pg_catalog
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | CREATE TABLE cta AS SELECT * FROM t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TABLE cta AS SELECT * FROM t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | CREATE SEQUENCE q2 OWNED BY t.a
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE SEQUENCE q2 OWNED BY t.a
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== addcol | pinned | ALTER TABLE t DROP a CASCADE
+s1: BEGIN
+s1: ALTER TABLE t ADD COLUMN c1 int DEFAULT 9
+s1: ALTER TABLE t ADD CONSTRAINT nk CHECK (d > 0)
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t DROP a CASCADE
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== addcol | pinned | ALTER TABLE t ALTER a TYPE bigint USING 1
+s1: BEGIN
+s1: ALTER TABLE t ADD COLUMN c1 int DEFAULT 9
+s1: ALTER TABLE t ADD CONSTRAINT nk CHECK (d > 0)
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ALTER a TYPE bigint USING 1
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== addcol | pinned | ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+s1: ALTER TABLE t ADD COLUMN c1 int DEFAULT 9
+s1: ALTER TABLE t ADD CONSTRAINT nk CHECK (d > 0)
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t RENAME a TO aa
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== addcol | pinned | DROP TABLE IF EXISTS t
+s1: BEGIN
+s1: ALTER TABLE t ADD COLUMN c1 int DEFAULT 9
+s1: ALTER TABLE t ADD CONSTRAINT nk CHECK (d > 0)
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP TABLE IF EXISTS t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== addcol | pinned | CREATE TABLE lk (LIKE t INCLUDING ALL)
+s1: BEGIN
+s1: ALTER TABLE t ADD COLUMN c1 int DEFAULT 9
+s1: ALTER TABLE t ADD CONSTRAINT nk CHECK (d > 0)
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TABLE lk (LIKE t INCLUDING ALL)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES pk NOT VALID
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES pk NOT VALID
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE IF EXISTS t RENAME TO tt
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE IF EXISTS t RENAME TO tt
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | REINDEX INDEX i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: REINDEX INDEX i
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | TRUNCATE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: TRUNCATE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | DROP TRIGGER tg ON t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP TRIGGER tg ON t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CREATE POLICY p2 ON t USING (a > 0)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE POLICY p2 ON t USING (a > 0)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: COMMENT ON TABLE t IS 'c'
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE STATISTICS st ON a, b FROM t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | CREATE PUBLICATION pb FOR TABLE t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE PUBLICATION pb FOR TABLE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | UPDATE t SET a = 77
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: UPDATE t SET a = 77
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | ANALYZE t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ANALYZE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t ADD CHECK (a < 100)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t ADD CHECK (a < 100)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t SET (fillfactor=50)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t SET (fillfactor=50)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER TABLE t INHERIT k
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER TABLE t INHERIT k
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | DROP INDEX i
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: DROP INDEX i
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | REINDEX TABLE t
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: REINDEX TABLE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== owner | pinned | ALTER POLICY po ON t USING (a > 1)
+s1: BEGIN
+s1: ALTER TABLE t OWNER TO rvp
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: ALTER POLICY po ON t USING (a > 1)
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | GRANT SELECT ON t TO rvp
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: GRANT SELECT ON t TO rvp
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== gone | pinned | CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER INDEX i RENAME TO i_old
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: CREATE VIEW nv AS SELECT a FROM t
+s1: COMMIT
+LK
+s2@rvo: COMMIT
+== swap | pinned | LOCK TABLE t
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old
+s1: ALTER TABLE u RENAME TO t
+s1: ALTER INDEX i RENAME TO i_old
+s1: ALTER INDEX j RENAME TO i
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s2@rvo: LOCK TABLE t
+s1: COMMIT
+LK
+s2@rvo: COMMIT

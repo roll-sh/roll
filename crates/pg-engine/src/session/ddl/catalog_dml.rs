@@ -1145,8 +1145,7 @@ pub(crate) fn merge_pg_class(
                 )?;
             }
         }
-        let unchanged = ctx.txn.borrow().changed_catalog().is_none();
-        if !unchanged || ctx.catalog().version == before {
+        if ctx.catalog().version == before {
             break;
         }
         (cols, rows) = query()?;
