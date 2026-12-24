@@ -162,6 +162,11 @@ struct Registry {
     shared: Option<Arc<SharedCatalog>>,
     #[serde(default)]
     shared_version: u64,
+    /// The commit that is making the cluster-wide catalogs' next version: written before it, gone
+    /// with the version it made. Found at a start, its database's copy says whether it committed
+    /// (`Engine::settle_shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changing: Option<Changing>,
     /// Transaction ids below this may have been handed out.
     #[serde(default)]
     next_xid: u64,
@@ -194,6 +199,19 @@ struct Registry {
     /// since 2000-01-01; 0: not kept, a registry from before it was).
     #[serde(default)]
     time: i64,
+}
+
+/// `Registry::changing`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Changing {
+    /// The database that commits it (its oid).
+    db: u32,
+    /// The version it makes, and those catalogs' hash (`SharedCatalog::hash`).
+    version: u64,
+    hash: u64,
+    /// How many starts in a row have been opening the database when they ended.
+    #[serde(default)]
+    tries: u32,
 }
 
 /// What the startup process reports of the last server's end (StartupXLOG's lines).
@@ -733,6 +751,7 @@ impl Engine {
                 autovacuum: Arc::new(crate::autovacuum::Launcher::new(me.clone())),
             }
         });
+        engine.settle_change();
         engine.init_shared()?;
         if let Some(s) = &saved_stats {
             crate::sql::func::pubsub::restore_subscription_stats(&engine.oids, &s.subscriptions);
@@ -940,31 +959,150 @@ impl Engine {
         }
         let _opening = Opening { engine: self, oid: entry.oid };
         let db = self.open_closed(entry)?;
-        self.drop_unregistered(&db)?;
+        self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
         self.open.lock().dbs.insert(entry.oid, db.clone());
         Ok(db)
     }
 
-    /// A role change killed between its database's commit and the registry's write is in that
-    /// database alone, stamped with the version the next change, made in another database, then
-    /// takes too. By the number alone this copy then passed for up to date: it never took that
-    /// change in, and its own next role change wrote it away everywhere. A database just opened
-    /// has no commit under way, so a copy ahead of the registry's, or another of its version, is
-    /// such a one: brought back to the registry's. (Under `shared_lock`, with the database still
-    /// `opening`: nothing that holds that lock opens a database.)
-    fn drop_unregistered(&self, db: &Arc<Database>) -> Result<()> {
-        let stamp = db.catalog().shared_stamp;
-        {
-            let r = self.registry.lock();
-            let Some(shared) = r.shared.as_ref() else { return Ok(()) };
-            if stamp.0 < r.shared_version || stamp == (r.shared_version, shared.hash()) {
-                return Ok(());
+    /// The role change the last server was committing when it ended (`Registry::changing`) is
+    /// settled before anything uses the registry's roles: its database is opened (`settle_shared`).
+    /// One that can't be opened doesn't keep the others from their work: the server starts, and
+    /// roles stay as they are until that database opens or is dropped. Nor does one whose opening
+    /// ends the server: after two such starts the next leaves it closed.
+    fn settle_change(&self) {
+        let entry = {
+            let mut r = self.registry.lock();
+            let Some(c) = r.changing.as_mut() else { return };
+            let (oid, tries) = (c.db, c.tries);
+            c.tries += 1;
+            let entry = r.databases.iter().find(|d| d.oid == oid).cloned();
+            let Some(entry) = entry else {
+                // (Dropped since: its change went with it.)
+                r.changing = None;
+                return;
+            };
+            if tries >= 2 {
+                warn!(database = %entry.name, "not opened: the last {tries} starts ended while opening it, to settle the role change it was committing. No role can be changed until it is opened, or dropped");
+                return;
+            }
+            if let Err(e) = self.save(&r) {
+                warn!(error = %e, "saving the registry failed");
+            }
+            entry
+        };
+        if let Err(e) = self.open_db(&entry) {
+            warn!(database = %entry.name, error = %e, "a role change was being committed in a database that doesn't open: no role can be changed until it does, or is dropped");
+            let mut r = self.registry.lock();
+            if let Some(c) = r.changing.as_mut() {
+                c.tries = 0;
+            }
+            if let Err(e) = self.save(&r) {
+                warn!(error = %e, "saving the registry failed");
             }
         }
+    }
+
+    /// A database just opened, which has no commit under way, with a copy of the cluster-wide
+    /// catalogs ahead of the registry's, or another of the same version. It has a role change whose
+    /// server ended before the registry had it.
+    /// - The one the registry says was being made: the registry takes it, and the databases open
+    ///   beside it do (a server that runs, whose noted database was repaired, or closed by a failed
+    ///   sync). What else the transaction made, a table of the role it created, is in the database.
+    ///   Only the very catalogs that were noted, by their hash: a damaged database's, taken for
+    ///   their number, were every database's then, without a role to log in with. (Said of a
+    ///   database that hasn't it: it wasn't committed.)
+    /// - Another (of a build that didn't say): the copy is brought back to the registry's. The next
+    ///   change, made in another database, took the version this one has. By the number alone this copy
+    ///   then passed for up to date: it never took that change in, and its own next role change wrote
+    ///   it away everywhere.
+    ///
+    /// (Under `shared_lock`, with the database still `opening`: nothing that holds that lock opens a
+    /// database.)
+    fn settle_shared(&self, db: &Arc<Database>) -> Result<()> {
+        let cat = db.catalog();
+        let stamp = cat.shared_stamp;
+        let noted = {
+            let r = self.registry.lock();
+            let Some(shared) = r.shared.as_ref() else { return Ok(()) };
+            let noted = r.changing.is_some_and(|c| c.db == db.oid);
+            // (As it is nearly always: without the lock, which another database's role change holds
+            // for its whole commit.)
+            if !noted && (stamp.0 < r.shared_version || stamp == (r.shared_version, shared.hash())) {
+                return Ok(());
+            }
+            noted
+        };
         let _g = self.shared_lock.lock();
+        if noted {
+            let mut r = self.registry.lock();
+            let (Some(Changing { version, hash, .. }), Some(shared)) = (r.changing.take(), r.shared.clone()) else { return Ok(()) };
+            let new = SharedCatalog::extract(&cat, &r.databases.iter().map(|d| d.oid).collect());
+            if version == r.shared_version + 1 && stamp == (version, hash) && new.hash() == hash {
+                self.register(&mut r, &shared, new);
+                self.save_settled(&r);
+                drop(r);
+                self.sync_open(Some(db.oid));
+                self.shared_acked.fetch_max(version, Ordering::AcqRel);
+                info!(database = %db.name, "took over the role change it had committed");
+                return Ok(());
+            }
+            if stamp.0 >= version {
+                warn!(database = %db.name, "its roles are not those of the change it was committing: the cluster's stay as they were");
+            }
+            self.save_settled(&r);
+        }
         self.sync_locked(db)
+    }
+
+    /// The registry with a change settled, saved; if that fails, the next save has it, or the next
+    /// start settles it again: the database opens all the same.
+    fn save_settled(&self, r: &Registry) {
+        if let Err(e) = self.save(r) {
+            warn!(error = %e, "saving shared catalogs failed");
+        }
+    }
+
+    /// The registry's cluster-wide catalogs, `was`, are now `new`, their next version: the one
+    /// `changing` told of.
+    fn register(&self, r: &mut Registry, was: &SharedCatalog, new: SharedCatalog) {
+        // Databases record their owner by name.
+        for (oid, role) in &new.roles {
+            if let Some(old) = was.roles.get(oid).filter(|o| o.name != role.name) {
+                for d in r.databases.iter_mut().filter(|d| d.owner == old.name) {
+                    d.owner = role.name.clone();
+                }
+            }
+        }
+        let new = Arc::new(new);
+        r.shared = Some(new.clone());
+        r.shared_version += 1;
+        r.changing = None;
+        self.remember(r.shared_version, new);
+    }
+
+    /// `may_change`, once the change being committed now, if any, is through; a note about database
+    /// `but` aside. (The lock is let go before the caller does anything: DROP DATABASE ends sessions,
+    /// and one may be committing a role change.)
+    fn changeable(&self, but: Option<u32>) -> Result<()> {
+        let _g = self.shared_lock.lock();
+        let r = self.registry.lock();
+        match r.changing {
+            Some(c) if Some(c.db) == but => Ok(()),
+            _ => Self::may_change(&r),
+        }
+    }
+
+    /// Whether the cluster-wide catalogs can change (`shared_lock` held: without it a note is a
+    /// commit's under way): not while it isn't known if the last change is in its database's WAL (a
+    /// commit whose sync failed, or a database that doesn't open).
+    fn may_change(r: &Registry) -> Result<()> {
+        let Some(c) = r.changing else { return Ok(()) };
+        let name = r.databases.iter().find(|d| d.oid == c.db).map_or("", |d| &d.name);
+        Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "roles, their settings and databases cannot be changed now")
+            .detail(format!("It is not known whether the last change, made in database \"{name}\", was committed."))
+            .hint(format!("Connect to database \"{name}\" to settle it. If it cannot be opened, restore it or drop it.")))
     }
 
     /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
@@ -1134,6 +1272,10 @@ impl Engine {
         };
         let superuser = self.opts.superuser.clone();
         let pw = pw.clone();
+        if let Err(e) = Self::may_change(&self.registry.lock()) {
+            warn!(error = %e, "--password isn't set");
+            return Ok(());
+        }
         self.publish(|s| {
             if let Some(r) = s
                 .roles
@@ -1166,6 +1308,7 @@ impl Engine {
             if !f(&mut s) {
                 return Ok(());
             }
+            Self::may_change(&r)?;
             let s = Arc::new(s);
             r.shared = Some(s.clone());
             r.shared_version += 1;
@@ -2894,6 +3037,19 @@ impl Cluster for Engine {
                 format!("database \"{name}\" does not exist"),
             ));
         };
+        // dropDatabaseDependencies, DeleteSharedComments: what refers to it goes from the
+        // cluster-wide catalogs too, last.
+        let forget = |s: &mut SharedCatalog| {
+            let n = s.comments.len() + s.acls.len() + s.role_settings.len();
+            s.comments.retain(|c| c.0 != entry.oid);
+            s.acls.retain(|a| !(a.class == 1262 && a.oid == entry.oid));
+            s.role_settings.retain(|x| x.database.as_deref() != Some(name));
+            n != s.comments.len() + s.acls.len() + s.role_settings.len()
+        };
+        let shared = self.registry.lock().shared.as_deref().cloned();
+        if shared.is_some_and(|mut s| forget(&mut s)) {
+            self.changeable(Some(entry.oid))?;
+        }
         // (dropdb: a template is dropped only once it is no longer marked one.)
         if entry.options().is_template {
             return Err(Error::new(
@@ -2930,24 +3086,18 @@ impl Cluster for Engine {
         {
             let mut r = self.registry.lock();
             r.databases.retain(|d| d.oid != entry.oid);
+            r.changing = r.changing.filter(|c| c.db != entry.oid);
             self.save(&r)?;
         }
         self.open.lock().kept.remove(&entry.oid);
         let _ = crate::storage::durable::remove_dir_all(&self.db_dir(entry.oid));
         drop(closed);
-        // dropDatabaseDependencies, DeleteSharedComments: what refers to it goes too.
-        self.publish(|s| {
-            let n = s.comments.len() + s.acls.len() + s.role_settings.len();
-            s.comments.retain(|c| c.0 != entry.oid);
-            s.acls.retain(|a| !(a.class == 1262 && a.oid == entry.oid));
-            s.role_settings
-                .retain(|x| x.database.as_deref() != Some(name));
-            n != s.comments.len() + s.acls.len() + s.role_settings.len()
-        })?;
+        self.publish(forget)?;
         Ok(true)
     }
 
     fn rename_database(&self, from: &str, to: &str) -> Result<()> {
+        self.changeable(None)?;
         let entry = self.entry(from).ok_or_else(|| {
             Error::new(
                 code::INVALID_CATALOG_NAME,
@@ -3076,23 +3226,32 @@ impl Cluster for Engine {
         let mut c: Catalog = (*cat).clone();
         mine.apply(&mut c, &dbs, version + 1);
         txn.replace_catalog(c, stale)?;
-        let db = txn.db.oid;
-        let ts = txn.commit_in()?;
+        let (db, hash) = (txn.db.oid, mine.hash());
+        // The registry says what is coming before the database commits it: killed in between, the
+        // next start asks the database. (A role was lost there, and a table made with it was
+        // left to an owner that isn't one.)
+        let noted = {
+            let mut r = self.registry.lock();
+            Self::may_change(&r).and_then(|()| {
+                r.changing = Some(Changing { db, version: version + 1, hash, tries: 0 });
+                self.save(&r).inspect_err(|_| r.changing = None)
+            })
+        };
+        if let Err(e) = noted {
+            txn.refused();
+            return Err(e);
+        }
+        hold_at(|| "role change its database hasn't committed".into());
+        let ts = txn.commit_in().inspect_err(|e| {
+            if e.uncertain_ts == 0 {
+                self.registry.lock().changing = None;
+            }
+        })?;
         hold_at(|| "role change before the registry has it".into());
         {
             let mut r = self.registry.lock();
-            // Databases record their owner by name.
-            for (oid, role) in &mine.roles {
-                if let Some(old) = shared.roles.get(oid).filter(|o| o.name != role.name) {
-                    for d in r.databases.iter_mut().filter(|d| d.owner == old.name) {
-                        d.owner = role.name.clone();
-                    }
-                }
-            }
-            let mine = Arc::new(mine);
-            r.shared = Some(mine.clone());
-            r.shared_version = version + 1;
-            self.remember(version + 1, mine);
+            self.register(&mut r, &shared, mine);
+            // (Not written, the next start finds it as it was noted.)
             if let Err(e) = self.save(&r) {
                 warn!(error = %e, "saving shared catalogs failed");
             }

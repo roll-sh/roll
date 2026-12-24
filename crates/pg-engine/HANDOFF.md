@@ -48805,9 +48805,23 @@ stores without a catalog entry.
 - A role change killed between its database's commit and the registry's write kept the version the next
   one, of another database, took: the number alone passed for up to date, and that acknowledged change
   was gone everywhere (26 of 51 kills). The stamp is compared whole, and a database that opens ahead of
-  the registry, or beside it, takes the registry's (`Engine::drop_unregistered`). OPEN (a364-59): what the
-  same transaction made for a role it created is then without its owner.
+  the registry, or beside it, takes the registry's (`Engine::drop_unregistered`). (Such a change is kept
+  since a364-59, below.)
 - A second roll-engine on a live data directory (another server, `--find-lost-tables`) recovered it and
   took its WAL files: 403,200 of 484,100 rows left. The binary holds `roll-engine.lock` (flock: goes with
   the process, holds between containers on one machine; a file system without locks gets a warning).
   Engine::open itself takes none: tests open one directory twice.
+
+**A role change and what its transaction made for it are durable together** (a364-59, 2026-12-24). The
+role was in the registry only after its database's commit: a kill between the two left a table whose
+owner is no role (6 of 54 kills; now 0 of 55), and a registry that couldn't be written lost an
+acknowledged change at the next kill. The registry now notes the commit before it is made
+(`Registry::changing`: database, version, hash of the new catalogs; one more durable write a role change).
+At a start `Engine::settle_change` opens that database first, and `settle_shared` takes its roles if they
+are the very ones noted, else drops the note. (By the version alone a damaged database's copy became the
+cluster's: nobody could log in.) While the outcome isn't known (a commit whose sync failed, a noted
+database that doesn't open, or whose opening ended two starts in a row and is skipped) the server runs, but
+what changes the cluster-wide catalogs fails as 55000 with the database's name; connecting to it settles
+it, for the databases open beside it too, and so does dropping it. An older build ignores the note.
+`SstReader::open` takes lengths and places from a file's footer and index, which have no checksum, only if
+the file has them: a flipped bit asked for 2^49 bytes, which ended the server.

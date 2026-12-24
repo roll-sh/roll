@@ -5686,11 +5686,22 @@ impl SstReader {
         };
         // (index offset, length, bloom offset, length: the first four of format 2's seven.)
         let f = |i: usize| back(if v2 { 6 - i } else { 5 - i });
+        // (The footer and the index have no checksum: what they say is taken from the file only if it
+        // is there. A flipped bit made a length of 2^49 bytes, and allocating those ended the server.)
+        let damaged = |what: &str| crate::error::Error::new(crate::error::code::DATA_CORRUPTED, format!("sst {} is damaged: {what}", path.display()));
+        let inside = |off: u64, n: u64| off.checked_add(n).is_some_and(|end| end <= len);
+        let part = |off: u64, n: u64, what: &str| -> Result<Vec<u8>> {
+            if !inside(off, n) {
+                return Err(damaged(what));
+            }
+            let mut b = vec![0u8; n as usize];
+            file.read_exact_at(&mut b, off)?;
+            Ok(b)
+        };
         let ddict = match dict {
             None => None,
             Some((off, n)) => {
-                let mut d = vec![0u8; n as usize];
-                file.read_exact_at(&mut d, off)?;
+                let d = part(off, n, "its dictionary isn't in it")?;
                 let Some(c) = d.len().checked_sub(4) else { return Err(internal(format!("sst {} has a bad footer", path.display()))) };
                 if crc32fast::hash(&d[..c]).to_le_bytes() != d[c..] {
                     return Err(crate::error::Error::new(
@@ -5701,12 +5712,14 @@ impl SstReader {
                 Some(zstd::dict::DecoderDictionary::copy(&d[..c]))
             }
         };
-        let mut index_buf = vec![0u8; f(1) as usize];
-        file.read_exact_at(&mut index_buf, f(0))?;
-        let mut bloom = vec![0u8; f(3) as usize];
-        file.read_exact_at(&mut bloom, f(2))?;
+        let index_buf = part(f(0), f(1), "its index isn't in it")?;
+        let bloom = part(f(2), f(3), "its filter isn't in it")?;
         let mut pos = 0;
         let n = get_varint(&index_buf, &mut pos)? as usize;
+        // (Three bytes a block at least.)
+        if n > index_buf.len() / 3 {
+            return Err(damaged("its index counts more blocks than it lists"));
+        }
         let mut index = BlockIndex {
             keys: Vec::with_capacity(index_buf.len()),
             ends: Vec::with_capacity(n),
@@ -5715,7 +5728,8 @@ impl SstReader {
         };
         for _ in 0..n {
             let kl = get_varint(&index_buf, &mut pos)? as usize;
-            let k = index_buf.get(pos..pos + kl).ok_or_else(|| internal("bad sst index"))?;
+            let k = pos.checked_add(kl).and_then(|end| index_buf.get(pos..end));
+            let k = k.ok_or_else(|| damaged("a key of its index isn't one"))?;
             let start = index.keys.len();
             index.keys.extend_from_slice(k);
             if let Some(ts) = meta.commit_ts {
@@ -5723,10 +5737,17 @@ impl SstReader {
             }
             pos += kl;
             let off = get_varint(&index_buf, &mut pos)?;
-            let l = get_varint(&index_buf, &mut pos)? as u32;
+            let l = get_varint(&index_buf, &mut pos)?;
+            if !inside(off, l) || l > u32::MAX as u64 {
+                return Err(damaged("a block of its index isn't in it"));
+            }
+            let l = l as u32;
             let n = if v2 { get_varint(&index_buf, &mut pos)? as u32 } else { 0 };
             index.ends.push(index.keys.len() as u32);
             index.at.push((off, l, n));
+        }
+        if pos != index_buf.len() {
+            return Err(damaged("its index lists more blocks than it counts"));
         }
         index.keys.shrink_to_fit();
         index.index_words();
@@ -7573,6 +7594,42 @@ mod tests {
         std::fs::write(&path, &b).unwrap();
         let e = SstReader::open(dir.path(), meta, cache).err().unwrap();
         assert!(e.message.contains("bad footer"), "{}", e.message);
+    }
+
+    /// Bits of the file after its blocks (the dictionary, the index, the filter, the footer) flipped,
+    /// one at a time: the file is refused, or read without a panic, an endless read or an
+    /// allocation it hasn't the bytes for.
+    #[test]
+    fn a_flipped_bit_past_the_blocks_ends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, codec, v2, n) in [(1, Codec::Zstd, true, 3000u32), (2, Codec::Zstd, false, 1500)] {
+            let mut w = SstWriter::create_with(dir.path(), id, codec, v2).unwrap();
+            for i in 0..n {
+                w.add(&mvcc(&i.to_be_bytes(), 5), Some(format!("value {i} of a few that are alike").as_bytes())).unwrap();
+            }
+            let meta = w.finish().unwrap();
+            let path = sst_path(dir.path(), id);
+            let good = std::fs::read(&path).unwrap();
+            let r = SstReader::open(dir.path(), meta.clone(), BlockCache::new(1 << 20)).unwrap();
+            let from = r.index.at.last().map(|(o, l, _)| *o as usize + *l as usize).unwrap();
+            let blocks = r.block_count();
+            drop(r);
+            let mut refused = 0;
+            // (All of the footer's and the index's first, every eleventh of the rest.)
+            for bit in (from * 8..good.len() * 8).filter(|b| *b < (from + 32) * 8 || *b >= (good.len() - FOOTER4_LEN) * 8 || b % 11 == 0) {
+                let mut b = good.clone();
+                b[bit / 8] ^= 1 << (bit % 8);
+                std::fs::write(&path, &b).unwrap();
+                match SstReader::open(dir.path(), meta.clone(), BlockCache::new(1 << 20)) {
+                    Err(_) => refused += 1,
+                    Ok(r) => {
+                        assert_eq!(r.block_count(), blocks, "bit {bit}");
+                        (0..blocks).for_each(|i| drop(r.block(i)));
+                    }
+                }
+            }
+            assert!(refused > 64, "{refused} refused");
+        }
     }
 
     /// A format 2 block whose bytes changed is refused by its checksum (XX001, as format 1's),

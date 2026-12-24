@@ -7242,14 +7242,12 @@ impl RevCursor {
                     } else {
                         sst.user_block(end).min(n.saturating_sub(1))
                     };
-                    if n == 0 {
-                        *file -= 1;
-                        *started = false;
-                        continue;
+                    // (A file of no blocks: on to the one before it.)
+                    if n > 0 {
+                        let b = sst.block(*block_idx)?.expand();
+                        *pos = if end.is_empty() { b.len() } else { b.seek_user(end) };
+                        *block = Some(b);
                     }
-                    let b = sst.block(*block_idx)?.expand();
-                    *pos = if end.is_empty() { b.len() } else { b.seek_user(end) };
-                    *block = Some(b);
                 }
                 if *file == 0 {
                     return Ok(());
