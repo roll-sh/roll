@@ -652,6 +652,14 @@ pub fn has_notice_sink() -> bool {
     NOTICE_SINK.with(|s| s.try_borrow().is_ok_and(|s| s.is_some()))
 }
 
+/// What planning a statement only being prepared left for its execution
+/// (`ExecCtx::defer_estimates`): a function called for an estimate, a column's end read.
+#[derive(Clone, Copy, Default)]
+pub struct EstWaits {
+    pub call: bool,
+    pub end: bool,
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -671,8 +679,9 @@ pub struct ExecCtx<'a> {
     /// the value its conditions are checked with on each row until it binds again.
     bound_calls: RefCell<HashMap<usize, (Vec<Value>, Rc<Vec<Row>>)>>,
     /// A statement only being prepared (PostgreSQL analyzes it, plans nothing): the planner's
-    /// calls for its estimates aren't run (`defer_estimates`), and whether one was asked for.
-    est_defer: std::cell::Cell<(bool, bool)>,
+    /// calls for its estimates aren't run (`defer_estimates`), and whether one was asked for,
+    /// or a column's end read.
+    est_defer: std::cell::Cell<(bool, EstWaits)>,
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
@@ -1319,7 +1328,7 @@ impl<'a> ExecCtx<'a> {
             est_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
-            est_defer: std::cell::Cell::new((false, false)),
+            est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
@@ -1460,7 +1469,7 @@ impl<'a> ExecCtx<'a> {
             est_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
-            est_defer: std::cell::Cell::new((false, false)),
+            est_defer: Default::default(),
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
@@ -2020,7 +2029,7 @@ impl<'a> ExecCtx<'a> {
             return v.clone();
         }
         if self.est_defer.get().0 {
-            self.est_defer.set((true, true));
+            self.est_defer.set((true, EstWaits { call: true, ..self.est_defer.get().1 }));
             return None;
         }
         let v = match self.run_with_params(s, &[], Some(2)) {
@@ -2039,20 +2048,19 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// While a statement is only prepared, the planner's calls for its estimates wait
-    /// (`on`); turned off, whether one was asked for meanwhile: the binding is then one to
-    /// make again when the statement is planned for an execution (`Procs::deferred`).
-    pub fn defer_estimates(&self, on: bool) -> bool {
-        self.est_defer.replace((on, false)).1
+    /// (`on`); turned off, what was asked for meanwhile: the binding is then one to make again
+    /// when the statement is planned for an execution (`Procs::deferred`, `Procs::ends`).
+    pub fn defer_estimates(&self, on: bool) -> EstWaits {
+        self.est_defer.replace((on, EstWaits::default())).1
     }
 
     /// Whether the statement is only being prepared (`defer_estimates`): a planning
     /// PostgreSQL doesn't do (it only analyzes), whose end probes count nothing. Asked while
-    /// it is, the binding is one to make again at its first execution (as `estimate_call`'s
-    /// wait), where PostgreSQL plans it and probes.
+    /// it is, the binding is `Procs::ends`: PostgreSQL plans it, and probes, for an execution.
     pub fn estimates_deferred(&self) -> bool {
-        let (on, _) = self.est_defer.get();
+        let (on, waits) = self.est_defer.get();
         if on {
-            self.est_defer.set((true, true));
+            self.est_defer.set((true, EstWaits { end: true, ..waits }));
         }
         on
     }

@@ -5,6 +5,7 @@
 mod common;
 
 use common::{engine_session, open_store};
+use pg_engine::session::Session;
 use pg_engine::types::Value;
 
 fn one(s: &mut pg_engine::session::Session, sql: &str) -> Option<Value> {
@@ -164,7 +165,7 @@ fn kept_plans_serve_literals_of_any_length() {
 
 #[test]
 fn kept_plans_follow_size_changes_across_sessions() {
-    use pg_engine::session::{Session, state::SessionState};
+    use pg_engine::session::state::SessionState;
 
     let dir = tempfile::tempdir().unwrap();
     let mut a = engine_session(open_store(dir.path()), "shared");
@@ -196,6 +197,192 @@ fn kept_plans_follow_size_changes_across_sessions() {
     assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(14)));
     b.query("DROP TABLE t").unwrap();
     assert_eq!(one(&mut b, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(14)));
+}
+
+/// Key joins that differ only in the key run a kept plan too, while the ends of the columns
+/// merge joins are estimated from read the same; pg_stat counts those reads as 18.6 does.
+#[test]
+fn kept_plans_serve_key_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "joins");
+    for q in [
+        "SET max_parallel_workers_per_gather = 0",
+        "CREATE TABLE n (id int PRIMARY KEY, name text)",
+        "CREATE TABLE c (id int PRIMARY KEY, nid int, name text)",
+        "CREATE TABLE o (id int PRIMARY KEY, cid int, d date)",
+        "INSERT INTO n SELECT g, 'n'||g FROM generate_series(1, 25) g",
+        "INSERT INTO c SELECT g, 1 + g % 25, 'c'||g FROM generate_series(1, 5000) g",
+        "INSERT INTO o SELECT g, 1 + (g * 7) % 5000, date '2020-01-01' + g % 1000 FROM generate_series(1, 20000) g",
+        "VACUUM ANALYZE n",
+        "VACUUM ANALYZE c",
+        "VACUUM ANALYZE o",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    fn scans(s: &mut Session, ix: &str) -> i64 {
+        s.query("SELECT pg_stat_force_next_flush()").unwrap();
+        match one(s, &format!("SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = '{ix}'")) {
+            Some(Value::Int8(n)) => n,
+            v => panic!("{ix}: {v:?}"),
+        }
+    }
+    let two = |i: i32| format!("SELECT n.name FROM c JOIN n ON c.nid = n.id WHERE c.id = {i}");
+    let three = |i: i32| format!("SELECT n.name FROM o JOIN c ON o.cid = c.id LEFT JOIN n ON n.id = c.id WHERE o.id = {i}");
+    let text = |s: String| Some(Value::Text(s.into()));
+    let used = s.kept_plan_uses();
+    for i in 5..=9 {
+        assert_eq!(one(&mut s, &two(i)), text(format!("n{}", 1 + i % 25)));
+    }
+    assert_eq!(s.kept_plan_uses() - used, 3);
+    // (18.6's: a scan of c_pkey and two reads of n_pkey's ends a query.)
+    assert_eq!((scans(&mut s, "c_pkey"), scans(&mut s, "n_pkey")), (5, 10));
+    // Another greatest id: read as each query is planned, and the plan made again.
+    s.query("INSERT INTO n VALUES (100000, 'far')").unwrap();
+    s.query("UPDATE c SET nid = 100000 WHERE id = 11").unwrap();
+    for i in 11..=13 {
+        assert_eq!(one(&mut s, &two(i)), text(if i == 11 { "far".into() } else { format!("n{}", 1 + i % 25) }));
+    }
+    assert_eq!(scans(&mut s, "n_pkey"), 16);
+    assert_eq!(s.kept_plan_uses() - used, 6);
+    let before = s.kept_plan_uses();
+    for i in 1..=5 {
+        let c = 1 + (i * 7) % 5000;
+        let want = if c <= 25 { text(format!("n{c}")) } else { Some(Value::Null) };
+        assert_eq!(one(&mut s, &three(i)), want, "{i}");
+        assert_eq!(one(&mut s, &format!("{} ORDER BY o.d LIMIT 1", three(i))), want, "{i}");
+    }
+    assert_eq!(s.kept_plan_uses() - before, 6);
+    // (A USING's column, unqualified: every relation's of the name.)
+    let before = s.kept_plan_uses();
+    for i in 20..=30 {
+        let want = if i <= 25 { text(format!("n{i}")) } else { Some(Value::Null) };
+        assert_eq!(one(&mut s, &format!("SELECT n.name FROM c LEFT JOIN n USING (id) WHERE id = {i}")), want, "{i}");
+    }
+    assert_eq!(s.kept_plan_uses() - before, 9);
+    // The extended protocol: a Parse's binding, kept, is each Bind's custom plan, its ends
+    // read (and counted) by each execution. A named statement's too.
+    s.query("SET plan_cache_mode = force_custom_plan").unwrap();
+    let sql = "SELECT n.name FROM c JOIN n ON c.nid = n.id WHERE c.id = $1";
+    let got = |i: i32| format!("{:?}", Value::Text(format!("n{}", 1 + i % 25).into()));
+    for name in ["", "q"] {
+        let (used, c, n) = (s.generic_custom_uses(), scans(&mut s, "c_pkey"), scans(&mut s, "n_pkey"));
+        for i in 40..=47 {
+            assert_eq!(ext(&mut s, name, sql, &[Some(&i.to_string())]).unwrap(), got(i));
+        }
+        assert!(s.generic_custom_uses() - used >= 7, "{name:?}: {}", s.generic_custom_uses() - used);
+        assert_eq!((scans(&mut s, "c_pkey") - c, scans(&mut s, "n_pkey") - n), (8, 16), "{name:?}");
+    }
+    // An end that moved: planned again, once.
+    s.query("DELETE FROM n WHERE id > 25").unwrap();
+    s.query("INSERT INTO n VALUES (200000, 'farther')").unwrap();
+    s.query("UPDATE c SET nid = 200000 WHERE id = 50").unwrap();
+    for name in ["", "q"] {
+        let n = scans(&mut s, "n_pkey");
+        assert_eq!(ext(&mut s, name, sql, &[Some("50")]).unwrap(), format!("{:?}", Value::Text("farther".into())));
+        assert_eq!(ext(&mut s, name, sql, &[Some("51")]).unwrap(), got(51));
+        assert_eq!(scans(&mut s, "n_pkey") - n, 4, "{name:?}");
+    }
+}
+
+/// A kept plan whose choice hangs on the end of a column is another plan once that moved: a
+/// merge join reads its inner index only as far as the outer's greatest key, estimated from the
+/// inner's histogram with its first bound the least value there is now.
+#[test]
+fn kept_plans_follow_the_ends_they_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "ends");
+    for q in [
+        "SET enable_hashjoin = off",
+        "SET enable_nestloop = off",
+        "SET effective_cache_size = '1MB'",
+        "SET max_parallel_workers_per_gather = 0",
+        "CREATE TABLE few (id int PRIMARY KEY, g int)",
+        "ALTER TABLE few ALTER g SET STATISTICS 0",
+        "CREATE TABLE many (id int PRIMARY KEY, x int)",
+        "ALTER TABLE many ALTER id SET STATISTICS 2",
+        "INSERT INTO few SELECT g, g % 100 FROM generate_series(1, 500) g",
+        "INSERT INTO many SELECT (g * 7919::bigint) % 100000, g FROM generate_series(0, 99999) g",
+        "VACUUM ANALYZE few",
+        "VACUUM ANALYZE many",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let sql = |v: &str| format!("SELECT count(many.x) FROM few JOIN many ON many.id = few.id WHERE few.g = {v}");
+    fn sorts(s: &mut Session, q: &str) -> usize {
+        let r = s.query(&format!("EXPLAIN (COSTS OFF) {q}")).unwrap();
+        r.last().unwrap().rows.iter().filter(|r| format!("{:?}", r[0]).contains("Sort Key: many.id")).count()
+    }
+    let five = Some(Value::Int8(5));
+    let force = |s: &mut Session| s.query("SET plan_cache_mode = force_custom_plan").map(|_| ()).unwrap();
+    force(&mut s);
+    assert_eq!(sorts(&mut s, &sql("3")), 0);
+    let (used, custom) = (s.kept_plan_uses(), s.generic_custom_uses());
+    for v in 1..=4 {
+        assert_eq!(one(&mut s, &sql(&v.to_string())), five);
+        assert_eq!(ext(&mut s, "", &sql("$1"), &[Some(&v.to_string())]).unwrap(), format!("{:?}", Value::Int8(5)));
+    }
+    assert!(s.kept_plan_uses() > used && s.generic_custom_uses() > custom, "{} {}", s.kept_plan_uses(), s.generic_custom_uses());
+    // (Debug builds compare each use with the query's own plan.)
+    s.query("INSERT INTO many VALUES (-5000000, 0)").unwrap();
+    assert_eq!(sorts(&mut s, &sql("3")), 1);
+    let (used, custom) = (s.kept_plan_uses(), s.generic_custom_uses());
+    for v in 1..=4 {
+        assert_eq!(one(&mut s, &sql(&v.to_string())), five);
+        assert_eq!(ext(&mut s, "", &sql("$1"), &[Some(&v.to_string())]).unwrap(), format!("{:?}", Value::Int8(5)));
+    }
+    assert_eq!((s.kept_plan_uses() - used, s.generic_custom_uses() - custom), (4, 4));
+}
+
+/// No plan is kept for a value that estimates or access paths depend on: compared with a
+/// column, or one the conditions make equal to it, that has common values; one that a partial
+/// index's predicate reads; or one of two an equivalence class would have.
+#[test]
+fn no_plan_is_kept_where_the_value_matters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "matters");
+    for q in [
+        "CREATE TABLE a (id int PRIMARY KEY, b int)",
+        "CREATE TABLE d (aid int, x int)",
+        "CREATE TABLE p (id int PRIMARY KEY, x int)",
+        "INSERT INTO a SELECT g, g FROM generate_series(1, 3000) g",
+        // (30 rows of 3,029 have 1: every other value's estimate is one row, and so is a value's
+        // that isn't known.)
+        "INSERT INTO d SELECT greatest(g - 29, 1), g FROM generate_series(1, 3029) g",
+        "CREATE TABLE u (id int, x int)",
+        "INSERT INTO u SELECT * FROM d",
+        "CREATE INDEX u_id ON u (id)",
+        "INSERT INTO p SELECT g, g FROM generate_series(1, 60000) g",
+        "CREATE TABLE k (id int PRIMARY KEY, x int, CHECK (id < 7000))",
+        "INSERT INTO k SELECT g, g FROM generate_series(1, 6000) g",
+        "SET constraint_exclusion = on",
+        "CREATE INDEX d_aid ON d (aid)",
+        "CREATE INDEX p_part ON p (id) WHERE id > 55000",
+        "VACUUM ANALYZE a",
+        "VACUUM ANALYZE d",
+        "VACUUM ANALYZE u",
+        "VACUUM ANALYZE p",
+        "VACUUM ANALYZE k",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let used = s.kept_plan_uses();
+    for (q, vals) in [
+        ("SELECT x FROM k WHERE id = $", [5, 6, 8000, 8001]),
+        ("SELECT count(*) FROM a JOIN d ON d.aid = a.id WHERE a.id = $", [7, 9, 1, 1]),
+        ("SELECT count(*) FROM a JOIN d ON d.aid = a.b WHERE a.id = a.b AND a.id = $", [7, 9, 1, 1]),
+        ("SELECT count(*) FROM a JOIN u USING (id) WHERE a.id = $", [7, 9, 1, 1]),
+        ("SELECT count(*) FROM a, a a2 WHERE a.id = a2.id AND a.id = $ AND a2.id = 7", [7, 7, 9, 7]),
+        ("SELECT count(*) FROM a AS u (b, id) JOIN p ON p.x = u.b WHERE u.id = $", [7, 9, 1, 1]),
+        ("SELECT x FROM p WHERE id = $", [5, 6, 56000, 56001]),
+    ] {
+        for v in vals {
+            s.query(&q.replace('$', &v.to_string())).unwrap_or_else(|e| panic!("{q} {v}: {e:?}"));
+        }
+        assert_eq!(s.kept_plan_uses(), used, "{q}");
+    }
+    s.query("SELECT pg_stat_force_next_flush()").unwrap();
+    // (18.6's: the partial index for the keys it holds.)
+    assert_eq!(one(&mut s, "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'p_part'"), Some(Value::Int8(2)));
 }
 
 /// Bind makes the custom plan (GetCachedPlan) before it checks the result formats

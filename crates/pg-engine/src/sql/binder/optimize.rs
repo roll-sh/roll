@@ -626,7 +626,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // (A FROM subquery's planned join kept as bound: the clauses go to the tree as
             // bound too, `JoinMeta::bound_pushed`.)
             let (old_bound, mut bound_pushed) = (meta.bound, meta.bound_pushed);
-            let pushed_in = if old_bound != 0 { parts.clone() } else { Vec::new() };
+            let pushed_in = if old_bound != Default::default() { parts.clone() } else { Vec::new() };
             let places = if kind == JoinKind::Inner { ec_const_order(&mut parts, nleft) } else { Vec::new() };
             // (A left join's: the WHERE's conjuncts in their order, for the classes above it.)
             let all_parts = if kind == JoinKind::Left { parts.clone() } else { Vec::new() };
@@ -786,7 +786,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 (meta.explicit, meta.from_top) = old_explicit;
                 (meta.phv_eval, meta.phv_join) = old_phv;
                 (meta.lateral_sub, meta.lateral_held, meta.lateral_flat) = old_lat;
-                if old_bound != 0 && !rewritten {
+                if old_bound != Default::default() && !rewritten {
                     bound_pushed.extend(pushed_in.into_iter().filter(|q| !above.iter().any(|a| a.same_as(q))));
                     meta.bound = old_bound;
                     meta.bound_pushed = bound_pushed;
@@ -1044,7 +1044,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // (A FROM subquery's planned join kept as bound: the clauses go to the tree as
             // bound too, `JoinMeta::bound_pushed`, over its row, the left side's. The
             // constants derived for the right side are implied by them and its clause.)
-            if meta.bound != 0 {
+            if meta.bound != Default::default() {
                 meta.bound_pushed.extend(push.iter().cloned());
             }
             let mut left = left;
@@ -2441,7 +2441,7 @@ fn replace_restriction(cat: &Catalog, p: &mut Plan, old: &Expr, new: &Expr) -> b
             ..
         } => {
             // (A planned join kept as bound: the tree as bound doesn't have the new one.)
-            meta.bound = 0;
+            meta.bound = Default::default();
             let n = *nleft;
             if old.columns().iter().all(|&c| c < n) {
                 replace_restriction(cat, Arc::make_mut(left), old, new)

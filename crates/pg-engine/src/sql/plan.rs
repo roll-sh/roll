@@ -397,6 +397,17 @@ impl std::fmt::Debug for Rti {
     }
 }
 
+/// `JoinMeta::bound`: numbered afresh by each planning, read by that planning only. Not part
+/// of its Debug text (as `Rti`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundId(pub u64);
+
+impl std::fmt::Debug for BoundId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
+}
+
 /// A system catalog's scan as the planner chose it: `scan` reads a stand-in table of the
 /// catalog's columns and Postgres's indexes on it (`sql::paths::sys_table`), its access path
 /// planned as a table's; its rows come in that index's order when `ordered` (a sort above
@@ -531,7 +542,7 @@ pub struct JoinMeta {
     pub from_top: bool,
     /// A FROM subquery's planned join tree: the `ExecCtx::bound_trees` entry with the tree
     /// its level had before planning (0: none).
-    pub bound: u64,
+    pub bound: BoundId,
     /// The clauses the binder pushed into that planned tree since (`optimize::add_filter`),
     /// over this join's row: the tree as bound gets them too (`lift::bound_form`).
     pub bound_pushed: Vec<Expr>,

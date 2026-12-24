@@ -1209,7 +1209,7 @@ fn sublink_written(rhs: &Plan, bound: &[crate::sql::paths::BoundTree]) -> Option
         j => j,
     };
     let Plan::Join { meta, .. } = j else { return None };
-    let b = bound.iter().find(|b| meta.bound != 0 && b.id == meta.bound)?;
+    let b = bound.iter().find(|b| meta.bound != Default::default() && b.id == meta.bound)?;
     // (The tree's row over the planned join's: the projections between them.)
     let mut row: Vec<Expr> = (0..width(j)).map(|i| Expr::Col(i, crate::types::DataType::Unknown)).collect();
     for g in b.glue.iter().rev() {

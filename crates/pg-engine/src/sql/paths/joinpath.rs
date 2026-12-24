@@ -8231,7 +8231,7 @@ impl Search<'_, '_, '_> {
                         tlist: self.tlist_order(p.set, &both),
                         explicit: false,
                         from_top: false,
-                        bound: 0,
+                        bound: Default::default(),
                         bound_pushed: Vec::new(),
                         phv_outer_width: (!phv_params.is_empty()).then_some(outer.width),
                         lateral_sub: false,

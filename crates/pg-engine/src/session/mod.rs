@@ -170,7 +170,8 @@ struct PlanUses {
     /// Whether a custom plan folds parameter values into constants that may fail
     /// (`fold::param_folds` of the generic binding), found at the first Bind with values.
     param_folds: Option<bool>,
-    /// Its Parse binding left PL/pgSQL calls for planning (`Procs::deferred`): a Bind plans it.
+    /// Its Parse binding left PL/pgSQL calls or reads of columns' ends for planning
+    /// (`Procs::deferred`, `Procs::ends`): a Bind plans it.
     proc_deferred: bool,
     /// A binding of it ran or left PL/pgSQL calls (`Procs`): each custom plan is bound
     /// afresh, running them again (`litplan::param_custom`, `values_custom`).
@@ -2119,7 +2120,7 @@ impl Session {
             && *v == version
             && *sp == path
             && *w == who
-            && (!b.procs.deferred || self.defer_procs)
+            && (!(b.procs.deferred || b.procs.ends) || self.defer_procs)
         {
             return Ok(b.clone());
         }
@@ -2184,7 +2185,8 @@ impl Session {
             };
             let waited = ctx.defer_estimates(false);
             bound.map(|(mut bq, u)| {
-                bq.procs.deferred |= waited;
+                bq.procs.deferred |= waited.call;
+                bq.procs.ends |= waited.end;
                 (bq, u)
             })
         })?;
@@ -2385,7 +2387,7 @@ impl Session {
                 // (Debug builds: it is the custom plan, costing what that does.)
                 #[cfg(debug_assertions)]
                 {
-                    let own = self.bound_custom(p, stmt, params, false)?;
+                    let own = crate::sql::literals::uncounted(|| self.bound_custom(p, stmt, params, false))?;
                     assert!(litplan::same_plan(&own, &bq, &p.param_types, params), "custom plan of {:?}", p.sql);
                     let c = self.plan_cost(&own, params, true);
                     let cost = cost.unwrap_or_else(|| self.plan_cost(&bq, params, true));
@@ -2572,7 +2574,7 @@ impl Session {
                     // (Debug builds: the kept plan is the one the query plans to.)
                     #[cfg(debug_assertions)]
                     {
-                        let own = self.planned(p, own(p)?, params)?.0;
+                        let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
                         assert!(litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1), "kept plan of {:?}", p.sql);
                     }
                     kept
@@ -2956,16 +2958,19 @@ impl Session {
             #[cfg(debug_assertions)]
             if let Some(stmt) = p.stmt.as_ref() {
                 self.infer_params = true;
-                let own = self.bound(&p, stmt, &[]);
+                let own = crate::sql::literals::uncounted(|| self.bound(&p, stmt, &[]));
                 self.infer_params = false;
                 *p.bound.lock() = None;
                 let own = own.expect("a kept Parse binding binds again");
-                assert!(litplan::same_plan(&own, &parsed.bq, &[], &[]), "kept Parse binding of {sql:?}");
+                assert!(
+                    litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_ends_hold(sql, param_oids),
+                    "kept Parse binding of {sql:?}"
+                );
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
             }
             p.param_types = parsed.param_types;
             let mut plans = p.plans.lock();
-            plans.proc_deferred = parsed.bq.procs.deferred;
+            plans.proc_deferred = parsed.bq.procs.deferred || parsed.bq.procs.ends;
             plans.procs = parsed.bq.procs.deferred || parsed.bq.procs.folded;
             plans.param_oids = parsed.param_oids;
             plans.fixed_result = parsed.fixed_result;
@@ -3009,7 +3014,7 @@ impl Session {
                     }
                     let mut plans = p.plans.lock();
                     plans.param_oids = oids;
-                    plans.proc_deferred = b.procs.deferred;
+                    plans.proc_deferred = b.procs.deferred || b.procs.ends;
                     plans.procs = b.procs.deferred || b.procs.folded;
                     plans.fixed_result = Some(result_row(&b.cols));
                     drop(plans);
@@ -3515,8 +3520,8 @@ impl Session {
                 p.plans.lock().param_folds = Some(f);
                 f
             });
-        // (A statement whose analysis left PL/pgSQL calls for the planner, `procs`: planning
-        // runs them, at the Bind.)
+        // (A statement whose analysis left PL/pgSQL calls or reads of columns' ends for the
+        // planner, `procs`: planning runs them, at the Bind.)
         let mut planned = None;
         if p.is_query()
             && (mismatch || generic_failed || folds || procs)

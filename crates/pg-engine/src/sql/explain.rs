@@ -23690,7 +23690,7 @@ pub fn dump_plan(p: &Plan, depth: usize) {
         Plan::Append { inh, alias, .. } => format!("inh={inh:?} alias={alias:?}"),
         Plan::Join { kind, cond, hash, params, nleft, meta, .. } => format!(
             "{kind:?} nleft={nleft} cond={cond:?} hash={hash:?} params={params:?} bound={} lateral_held={} ec_written={:?}",
-            meta.bound, meta.lateral_held, meta.ec_written
+            meta.bound.0, meta.lateral_held, meta.ec_written
         )
         .chars()
         .take(600)

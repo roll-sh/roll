@@ -1885,7 +1885,6 @@ pub fn column_ends_by_rows_for_test() -> usize {
 /// non-NULL value among the rows the snapshot sees (None: none), read from the end of a
 /// btree index on it when one serves, as PostgreSQL reads only the end it was asked for.
 pub fn column_end(t: &Table, col: usize, min: bool, count: bool, ctx: &ExecCtx) -> Result<Option<Value>> {
-    crate::sql::literals::note_read(|| crate::sql::literals::SizeRead::Data);
     if let Some(r) = column_end_by_index(t, col, min, count, ctx)? {
         return Ok(r);
     }

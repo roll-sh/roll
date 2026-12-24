@@ -292,7 +292,7 @@ pub(super) fn bound_tree(p: &Plan, bound: &[crate::sql::paths::BoundTree], unbin
     let Plan::Join { meta, .. } = join else {
         return None;
     };
-    let b = bound.iter().find(|b| meta.bound != 0 && b.id == meta.bound && (b.semi || unbind))?;
+    let b = bound.iter().find(|b| meta.bound != Default::default() && b.id == meta.bound && (b.semi || unbind))?;
     let glue_ok = glue.len() == b.glue.len()
         && glue
             .iter()

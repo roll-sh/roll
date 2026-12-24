@@ -2364,7 +2364,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let Compiled::Query { perms, .. } = c else { return None };
         let [rel] = &perms.rels[..] else { return None };
         let cat = self.cx().catalog();
-        let table = cat.table(rel.oid)?.clone();
+        let table = crate::session::litplan::plain_table(&cat, rel.oid, self.cx().sess)?;
         let mut stmt = *crate::sql::parse::parse(text).ok()?.into_iter().next()?.stmt?;
         let (sig, _, aliases) = self.signature();
         let slot = |name: &str| {
@@ -2402,7 +2402,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             _ => {}
         });
-        let cands = crate::session::litplan::candidates(&stmt, &cat, &table)?;
+        let cands = crate::session::litplan::candidates(&stmt, &cat, std::slice::from_ref(&table))?;
         let free = slots.iter().all(|&i| cands.contains(&crate::session::litplan::Slot::Param(i as i32 + 1)));
         (ok && free && !slots.is_empty()).then_some(slots)
     }

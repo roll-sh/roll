@@ -112,6 +112,10 @@ pub struct Procs {
     /// Some were left as calls, the statement being only analyzed (a Parse, a Describe:
     /// `Binder::defer_procs`): planning it for an execution binds it again.
     pub deferred: bool,
+    /// The statement being only analyzed, its plan read ends of columns, counted by nothing
+    /// (`ExecCtx::estimates_deferred`): PostgreSQL plans it, and counts them, for an
+    /// execution, which binds it again or reads them again (`litplan::param_custom`).
+    pub ends: bool,
     /// The calls planning ran, with their values: a prepared statement bound again after a
     /// catalog change none of its plan's objects saw (PostgreSQL's plan stays valid) takes
     /// them from here instead of running them again (`Binder::proc_memo`).

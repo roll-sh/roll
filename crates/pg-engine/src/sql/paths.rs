@@ -2339,7 +2339,8 @@ impl<'c, 'a> Planner<'c, 'a> {
     fn endpoint(&self, v: &VarRef, min: bool, clause: &str) -> Option<Value> {
         // (Counted, and the dead entries passed marked, only for a planning 18.6 does too:
         // not a re-derivation's, nor a PREPARE's or a Parse's, `estimates_deferred`.)
-        let count = || !self.rederived && !self.ctx.estimates_deferred();
+        use crate::sql::literals::{EndRead, SizeRead, counting, note_read};
+        let count = || !self.rederived && !self.ctx.estimates_deferred() && counting();
         // An index expression: read from the index whose first key it is, as
         // get_actual_variable_range matches it (match_index_to_operand, its column 0).
         if let Some((ix, icol, ty)) = &v.expr {
@@ -2350,6 +2351,7 @@ impl<'c, 'a> Planner<'c, 'a> {
             if let Some(r) = self.ends.borrow().get(&key) {
                 return r.clone();
             }
+            note_read(|| SizeRead::Data);
             let r = crate::exec::scan::index_end(&v.table, *ix, ty, min, count(), self.ctx).ok().flatten();
             self.ends.borrow_mut().insert(key, r.clone());
             return r;
@@ -2382,7 +2384,14 @@ impl<'c, 'a> Planner<'c, 'a> {
         // (A re-derivation's, of a key its planning's relation didn't read (a clause the scan
         // took later, as a join's parameter): counted and marked by nothing, `column_end`.)
         let r = if indexed {
-            crate::exec::scan::column_end(t, v.col, min, count(), self.ctx).ok().flatten()
+            let r = crate::exec::scan::column_end(t, v.col, min, count(), self.ctx);
+            note_read(|| match &r {
+                Ok(value) => {
+                    SizeRead::End(Box::new(EndRead { table: t.oid, col: v.col, min, value: value.clone(), counts: !self.rederived }))
+                }
+                Err(_) => SizeRead::Data,
+            });
+            r.ok().flatten()
         } else {
             None
         };
@@ -8034,7 +8043,7 @@ pub(crate) fn join_tree_key(p: &Plan) -> Option<(Vec<usize>, usize)> {
 /// under the projections `glue` (the planned row put back in the tree's order), if any.
 #[derive(Clone, Debug)]
 pub struct BoundTree {
-    pub id: u64,
+    pub id: crate::sql::plan::BoundId,
     pub tree: Arc<Plan>,
     pub glue: Vec<Vec<Expr>>,
     /// The relations (`join_tree_key`) both trees have.
@@ -8099,7 +8108,7 @@ fn note_bound_join_tree(ctx: &ExecCtx, plan: &mut Plan, (projs, tree, semi): Lev
         cur = Arc::make_mut(input);
     }
     let Plan::Join { meta, .. } = cur else { return };
-    let id = BOUND_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = crate::sql::plan::BoundId(BOUND_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     meta.bound = id;
     meta.bound_pushed.clear();
     ctx.bound_trees.borrow_mut().push(BoundTree {

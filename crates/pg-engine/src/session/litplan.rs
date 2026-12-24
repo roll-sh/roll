@@ -7,13 +7,15 @@
 //! those literals as parameters (the generic binding), and its later queries run that plan
 //! with their values, skipping binding and planning.
 //!
-//! The literals made parameters are only (`candidates`): in WHERE, a value compared by `=`
-//! with a column that a unique single-column index covers, every conjunct of the WHERE being
-//! one such comparison (the planner estimates 1 / rows for any value, and no conjunct reads
-//! anything that changes with time); in an UPDATE's SET, an INSERT's VALUES row, a value
-//! stored as it is or combined with a column by `+`, `-` or `*`. Other literals stay
-//! constants of the plan, which is kept for their texts only. The statement reads one plain
-//! table (no rules, row security, inheritance or partitions) and no sub-select.
+//! The literals made parameters are only (`candidates`): in WHERE or a join's ON, a value
+//! compared by `=` with a column whose estimate is the same for every value
+//! (`value_free_column`), and so for each column the conditions make equal to it, every
+//! conjunct being such a comparison, `column = column` or `column IS [NOT] NULL` (which read
+//! nothing that changes with time but the ends of columns merge joins are estimated from,
+//! below); in an UPDATE's SET, an INSERT's VALUES row, a value stored as it is or combined
+//! with a column by `+`, `-` or `*`. Other literals stay constants of the plan, which is kept
+//! for their texts only. The statement reads plain tables (no rules, row security,
+//! inheritance or partitions; one, unless a SELECT joins them) and no sub-select.
 //!
 //! When the template's plan is made, the query's own plan (bound the usual way, with its
 //! literals as constants) is compared with it, parameters put in as those constants: they
@@ -21,14 +23,16 @@
 //! literal's value changed, folding it, coercing it, estimating with it, shows there). A kept
 //! plan is used while the catalog, settings, search_path, role and row security are the same
 //! and each relation size the planner read when it was made reads the same
-//! (`literals::SizeRead`), as PostgreSQL would plan that query now.
+//! (`literals::SizeRead`), as PostgreSQL would plan that query now. The ends of columns it
+//! read (get_actual_variable_range) are read again each time, counted in pg_stat as
+//! PostgreSQL's planning of the query counts them.
 
 use super::{Prepared, Session};
-use crate::catalog::Catalog as Cat;
+use crate::catalog::{Catalog as Cat, Table};
 use crate::sql::binder::{Analyzed, Binder, BoundQuery};
 use crate::sql::binder::custom::Custom;
 use crate::sql::expr::Expr;
-use crate::sql::literals::{LitKind, Scan, SizeRead, Template};
+use crate::sql::literals::{EndRead, LitKind, Scan, SizeRead, Template, uncounted};
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
 use pg_query::protobuf::{self as pb, Node};
@@ -201,14 +205,25 @@ struct Kept {
 pub(super) struct Watched {
     reads: Arc<[SizeRead]>,
     watches: Arc<[Option<crate::catalog::heapsim::SizeWatch>]>,
+    /// The ends of columns it read: nothing watches them (`Session::ends_hold`).
+    ends: Arc<[EndRead]>,
 }
 
 impl Watched {
     fn new(reads: Vec<SizeRead>) -> Self {
-        Watched { reads: reads.into(), watches: Arc::new([]) }
+        let mut ends = Vec::new();
+        let mut sizes = reads;
+        sizes.retain(|r| match r {
+            SizeRead::End(e) => {
+                ends.push((**e).clone());
+                false
+            }
+            _ => true,
+        });
+        Watched { reads: sizes.into(), watches: Arc::new([]), ends: ends.into() }
     }
 
-    /// Whether every read is watched and its watch holds.
+    /// Whether every size read is watched and its watch holds.
     fn watched(&self) -> bool {
         self.watches.len() == self.reads.len() && self.watches.iter().all(|w| w.as_ref().is_some_and(|w| w.holds()))
     }
@@ -288,19 +303,31 @@ impl Session {
             }
             vals.push(v);
         }
-        if k.reads.watched() {
-            return Some((k.bq.clone(), vals));
-        }
+        // (The ends' reads are counted once, as the query's planning counts them: here, else
+        // by planning it again below.)
+        let mut counted = false;
         let (bq, mut reads) = (k.bq.clone(), k.reads.clone());
-        if self.reads_hold(&mut reads) {
-            self.lit_plans.map.get_mut(&l.scan.shape)?.plans[at].reads = reads;
-            return Some((bq, vals));
+        let watched = reads.watched();
+        if watched || self.reads_hold(&mut reads) {
+            let ends = reads.ends.clone();
+            if !watched {
+                self.lit_plans.map.get_mut(&l.scan.shape)?.plans[at].reads = reads;
+            }
+            if self.ends_hold(&ends, true) {
+                return Some((bq, vals));
+            }
+            counted = true;
         }
-        // A size changed: the plan another session made since, while what it read holds.
+        // What it read changed: the plan another session made since, while what that read holds.
         let shared = self.shared_env(&env);
         let k = &self.lit_plans.map.get(&l.scan.shape)?.plans[at];
         if let Some(mut s) = shared.as_ref().and_then(|e| shared_plan(&l.scan.shape, e, k))
             && self.reads_hold(&mut s.2)
+            && {
+                let same = self.ends_hold(&s.2.ends.clone(), !counted);
+                counted = true;
+                same
+            }
         {
             let k = &mut self.lit_plans.map.get_mut(&l.scan.shape)?.plans[at];
             (k.bq, k.unplanned, k.reads) = (s.0.clone(), s.1, s.2);
@@ -313,11 +340,14 @@ impl Session {
         let (generic, types) = (k.generic.clone(), k.params.iter().map(|p| p.2.clone()).collect());
         let (bound, reads) = match k.unplanned.clone() {
             Some(u) => {
-                let (b, reads) = self.lit_replan(&u, &env.path);
+                let (b, reads) = match counted {
+                    true => uncounted(|| self.lit_replan(&u, &env.path)),
+                    false => self.lit_replan(&u, &env.path),
+                };
                 // (Debug builds: what binding it again gives.)
                 #[cfg(debug_assertions)]
                 {
-                    let again = self.lit_bind(&generic, types, &env.path).0;
+                    let again = uncounted(|| self.lit_bind(&generic, types, &env.path)).0;
                     match (&b, again) {
                         (Some(b), Some(again)) => assert!(same_plan(&again.bq, b, &[], &[]), "re-planned {:?}", p.sql),
                         (None, None) => {}
@@ -326,6 +356,7 @@ impl Session {
                 }
                 (b.map(|bq| Bound { bq, unplanned: Some(u) }), reads)
             }
+            None if counted => uncounted(|| self.lit_bind(&generic, types, &env.path)),
             None => self.lit_bind(&generic, types, &env.path),
         };
         let kp = self.lit_plans.map.get_mut(&l.scan.shape)?;
@@ -363,7 +394,11 @@ impl Session {
     fn lit_replan(&mut self, u: &Analyzed, path: &crate::catalog::names::SearchPath) -> (Option<BoundQuery>, Vec<SizeRead>) {
         let (bound, reads) =
             crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| u.plan(ctx)));
-        (bound.ok().filter(|_| !reads.contains(&SizeRead::Data)), reads)
+        let mut bound = bound.ok().filter(|_| !reads.contains(&SizeRead::Data));
+        if let Some(bq) = &mut bound {
+            bq.procs.ends = reads.iter().any(|r| matches!(r, SizeRead::End(_)));
+        }
+        (bound, reads)
     }
 
     /// After `p` (read through a template) was planned the usual way as `planned`: keep a plan
@@ -414,8 +449,8 @@ impl Session {
     }
 
     fn lit_make(&mut self, l: &LitStmt, stmt: &Node, planned: &BoundQuery) -> Option<Kept> {
-        let (cat, table) = planned_table(self, planned)?;
-        let cands = candidates(stmt, &cat, &table)?;
+        let (cat, tables) = planned_tables(self, planned)?;
+        let cands = candidates(stmt, &cat, &tables)?;
         // The statement with the candidate literals' A_Consts made parameters.
         let mut generic = stmt.clone();
         let (mut j, mut ok) = (0, true);
@@ -446,7 +481,8 @@ impl Session {
         }
         let env = self.lit_env()?;
         let types: Vec<DataType> = params.iter().map(|p| p.2.clone()).collect();
-        let (bound, reads) = self.lit_bind(&generic, types.clone(), &env.path);
+        // (The query's own planning read, and counted, the ends of columns already.)
+        let (bound, reads) = uncounted(|| self.lit_bind(&generic, types.clone(), &env.path));
         let Bound { bq, unplanned } = bound?;
         if !same_plan(planned, &bq, &types, &vals) {
             return None;
@@ -560,7 +596,7 @@ impl Session {
         // already.)
         let notices = self.notices.len();
         let own = crate::exec::collected_notices(|| match p.stmt.as_ref() {
-            Some(stmt) => self.planned(p, stmt, &[]).map(|r| r.0),
+            Some(stmt) => uncounted(|| self.planned(p, stmt, &[])).map(|r| r.0),
             None => Err(crate::error::internal("a query without a tree")),
         });
         self.notices.truncate(notices);
@@ -761,6 +797,21 @@ impl Session {
         true
     }
 
+    /// Whether the ends of columns `ends` read now what they read, each read again (`count`:
+    /// counted in pg_stat, as the planning this stands for counts them).
+    fn ends_hold(&mut self, ends: &[EndRead], count: bool) -> bool {
+        ends.is_empty()
+            || self
+                .with_ctx(&[], |ctx| {
+                    let mut same = true;
+                    for e in ends {
+                        same &= e.again(count, ctx) == e.value;
+                    }
+                    Ok(same)
+                })
+                .unwrap_or(false)
+    }
+
     /// Whether `reads` read now what they read (the size model's answers first, without a
     /// statement).
     fn values_hold(&mut self, reads: &[SizeRead]) -> bool {
@@ -798,9 +849,11 @@ impl Session {
             self.param_entry(sql, oids)?.reads = reads;
             return Some((parsed, env.version, env.path, env.who, custom));
         }
-        // A size changed: its analysis planned again (`Analyzed::replannable`).
+        // A size changed: its analysis planned again (`Analyzed::replannable`; PostgreSQL plans
+        // nothing at a Parse, so nothing is counted, and ends that moved are seen when an
+        // execution plans it, `param_current`).
         let u = self.param_entry(sql, oids)?.unplanned.clone()?;
-        let (bq, reads) = self.lit_replan(&u, &env.path);
+        let (bq, reads) = uncounted(|| self.lit_replan(&u, &env.path));
         let parsed = Parsed { bq: Arc::new(bq?), ..parsed };
         let e = self.param_entry(sql, oids)?;
         (e.parsed, e.reads, e.custom_cost, e.kept) = (parsed.clone(), Watched::new(reads), None, None);
@@ -867,7 +920,7 @@ impl Session {
         if fresh
             && unnamed
             && self.reads_every_index()
-            && let Some(bq) = p.bound.lock().as_ref().map(|b| b.3.clone())
+            && let Some(bq) = p.bound.lock().as_ref().map(|b| b.3.clone()).filter(|bq| !bq.procs.ends)
         {
             self.param_plans.uses += 1;
             return Some((bq, None));
@@ -882,19 +935,7 @@ impl Session {
         if e.env != env || e.parsed.param_types != p.param_types {
             return None;
         }
-        let (mut bq, mut reads, mut cost) = (e.parsed.bq.clone(), e.reads.clone(), e.custom_cost);
-        if self.reads_hold(&mut reads) {
-            self.param_entry(&p.sql, &oids)?.reads = reads;
-        } else {
-            // A size changed: its analysis planned again, as the next Parse would plan it
-            // (`param_parsed`), is the custom plan now (a named statement has no next Parse).
-            let u = self.param_entry(&p.sql, &oids)?.unplanned.clone()?;
-            let (b, reads) = self.lit_replan(&u, &env.path);
-            bq = Arc::new(b?);
-            cost = None;
-            let e = self.param_entry(&p.sql, &oids)?;
-            (e.parsed.bq, e.reads, e.custom_cost, e.kept) = (bq.clone(), Watched::new(reads), None, None);
-        }
+        let (bq, cost) = self.param_current(&p.sql, &oids, &env, true)?;
         let cost = match cost {
             _ if unnamed => None,
             Some(c) => Some(c),
@@ -906,6 +947,38 @@ impl Session {
         };
         self.param_plans.uses += 1;
         Some((bq, cost))
+    }
+
+    /// The generic binding kept for `sql` with `oids` as planning it now under `env`, the
+    /// entry's, would give it, and its cost as a custom plan when known: the one kept, while
+    /// what it read reads the same, else its analysis planned again (as the next Parse would,
+    /// `param_parsed`; a named statement has none). `count`: this stands for a planning
+    /// PostgreSQL makes, its reads of columns' ends counted once.
+    fn param_current(&mut self, sql: &str, oids: &[u32], env: &Env, count: bool) -> Option<(Arc<BoundQuery>, Option<f64>)> {
+        let e = self.param_entry(sql, oids)?;
+        let (bq, mut reads, cost) = (e.parsed.bq.clone(), e.reads.clone(), e.custom_cost);
+        let mut count = count;
+        if self.reads_hold(&mut reads) {
+            let ends = reads.ends.clone();
+            self.param_entry(sql, oids)?.reads = reads;
+            if self.ends_hold(&ends, count) {
+                return Some((bq, cost));
+            }
+            count = false;
+        }
+        let u = self.param_entry(sql, oids)?.unplanned.clone()?;
+        let (b, reads) = if count { self.lit_replan(&u, &env.path) } else { uncounted(|| self.lit_replan(&u, &env.path)) };
+        let bq = Arc::new(b?);
+        let e = self.param_entry(sql, oids)?;
+        (e.parsed.bq, e.reads, e.custom_cost, e.kept) = (bq.clone(), Watched::new(reads), None, None);
+        Some((bq, None))
+    }
+
+    /// Whether the ends of columns the binding kept for `sql` read haven't moved.
+    #[cfg(debug_assertions)]
+    pub(super) fn param_ends_hold(&mut self, sql: &str, oids: &[u32]) -> bool {
+        let ends = self.param_entry(sql, oids).map(|e| e.reads.ends.clone());
+        ends.is_none_or(|e| self.ends_hold(&e, false))
     }
 
     /// Whether `param_learn` may note something of `p` (its text has generic bindings kept):
@@ -926,11 +999,8 @@ impl Session {
         if e.custom_is_generic.is_some() || e.env != env || e.parsed.param_types != p.param_types {
             return;
         }
-        let (bq, mut reads) = (e.parsed.bq.clone(), e.reads.clone());
-        // (Bound over other sizes, it could differ by its estimates alone: checked later.)
-        if !self.reads_hold(&mut reads) {
-            return;
-        }
+        // (Bound over other sizes, it could differ by its estimates alone.)
+        let Some((bq, _)) = self.param_current(&p.sql, &oids, &env, false) else { return };
         let ok = params_free(self, stmt, custom) && same_plan(custom, &bq, &p.param_types, params);
         if let Some(e) = self.param_entry(&p.sql, &oids) {
             e.custom_is_generic = Some(ok);
@@ -998,7 +1068,7 @@ impl Session {
             }
         };
         // (A scan's estimates read from its data are made again as its path is chosen.)
-        reads.retain(|r| *r != SizeRead::Data);
+        reads.retain(|r| !matches!(r, SizeRead::Data | SizeRead::End(_)));
         let kept = choice.filter(|_| a.rechoosable()).map(|choice| KeptCustom { last: bq.plan.clone(), bq: bq.clone(), choice, reads: Watched::new(reads) });
         if checked && !cfg!(debug_assertions) {
             if let Some(e) = self.param_entry(&p.sql, &oids) {
@@ -1008,7 +1078,7 @@ impl Session {
             return Some(bq);
         }
         let notices = self.notices.len();
-        let own = crate::exec::collected_notices(|| self.bound_custom_afresh(p, stmt, params));
+        let own = crate::exec::collected_notices(|| uncounted(|| self.bound_custom_afresh(p, stmt, params)));
         self.notices.truncate(notices);
         let own = own.ok()?;
         let same = same_plan(&own, &bq, &[], &[]);
@@ -1025,8 +1095,8 @@ impl Session {
 /// Whether every parameter of `stmt` (planned as `planned`) is one whose value can't change
 /// its plan (`candidates`), with no sub-select or window function.
 fn params_free(s: &Session, stmt: &Node, planned: &BoundQuery) -> bool {
-    let Some((cat, table)) = planned_table(s, planned) else { return false };
-    let Some(cands) = candidates(stmt, &cat, &table) else { return false };
+    let Some((cat, tables)) = planned_tables(s, planned) else { return false };
+    let Some(cands) = candidates(stmt, &cat, &tables) else { return false };
     let mut ok = true;
     crate::sql::nodewalk::node(&mut stmt.clone(), &mut |n| match &n.node {
         Some(NodeEnum::SubLink(_)) => ok = false,
@@ -1060,15 +1130,26 @@ pub(super) fn same_plan(planned: &BoundQuery, generic: &BoundQuery, types: &[Dat
     g == format!("{:?}", planned.plan)
 }
 
-/// The one plain table a planned statement reads or writes (its only relation, with no
-/// rules, row security, inheritance or partitions).
-fn planned_table(s: &Session, planned: &BoundQuery) -> Option<(Arc<Cat>, Arc<crate::catalog::Table>)> {
-    let [rel] = &planned.perms.rels[..] else { return None };
-    if rel.as_user.is_some() {
-        return None;
-    }
+/// The tables a planned statement reads or writes, each once, when all are plain (no rules,
+/// row security, inheritance or partitions).
+fn planned_tables(s: &Session, planned: &BoundQuery) -> Option<(Arc<Cat>, Vec<Arc<Table>>)> {
     let cat = s.txn.as_ref()?.borrow().catalog();
-    let t = cat.table(rel.oid)?.clone();
+    let mut tables: Vec<Arc<Table>> = Vec::with_capacity(planned.perms.rels.len());
+    for rel in &planned.perms.rels {
+        if rel.as_user.is_some() {
+            return None;
+        }
+        if !tables.iter().any(|t| t.oid == rel.oid) {
+            tables.push(plain_table(&cat, rel.oid, &s.state)?);
+        }
+    }
+    (!tables.is_empty()).then_some((cat, tables))
+}
+
+/// Table `oid`, a user's with no rules, row security, inheritance or partitions, and no CHECK
+/// constraint under constraint_exclusion = on (which some values contradict, others not).
+pub(crate) fn plain_table(cat: &Cat, oid: u32, sess: &super::state::SessionState) -> Option<Arc<Table>> {
+    let t = cat.table(oid)?.clone();
     let plain = t.oid >= crate::catalog::FIRST_USER_OID
         && !t.rls
         && t.inherits.is_empty()
@@ -1077,15 +1158,18 @@ fn planned_table(s: &Session, planned: &BoundQuery) -> Option<(Arc<Cat>, Arc<cra
         && t.foreign.is_none()
         && cat.children(t.oid).is_empty()
         && !cat.class_has_subclass.contains(&t.oid)
-        && !cat.class_has_rules.contains(&t.oid);
-    plain.then_some((cat, t))
+        && !cat.class_has_rules.contains(&t.oid)
+        && !(t.constraints.iter().any(|c| matches!(c.kind, crate::catalog::ConstraintKind::Check { .. }))
+            && sess.settings.borrow().get_str("constraint_exclusion") == Some("on"));
+    plain.then_some(t)
 }
 
-/// The literals and parameters of `stmt` (on `table`) whose values may be parameters of a
+/// The literals and parameters of `stmt` (on `tables`) whose values may be parameters of a
 /// plan kept for every value (see above); None when the statement keeps no plan.
-pub(crate) fn candidates(stmt: &Node, cat: &Cat, table: &crate::catalog::Table) -> Option<Vec<Slot>> {
+pub(crate) fn candidates(stmt: &Node, cat: &Cat, tables: &[Arc<Table>]) -> Option<Vec<Slot>> {
     let mut out = Vec::new();
-    let rel = match stmt.node.as_ref()? {
+    let mut from = Joined { cat, tables, rels: Vec::new(), using: Vec::new(), equal: Vec::new(), values: Vec::new() };
+    match stmt.node.as_ref()? {
         NodeEnum::UpdateStmt(u) => {
             if !u.from_clause.is_empty() || u.with_clause.is_some() {
                 return None;
@@ -1097,15 +1181,15 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, table: &crate::catalog::Table) 
                 }
                 stored(r.val.as_deref()?, &mut out);
             }
-            quals(u.where_clause.as_deref()?, u.relation.as_ref()?, cat, table, &mut out)?;
-            u.relation.as_ref()?
+            from.table(u.relation.as_ref()?)?;
+            from.quals(u.where_clause.as_deref()?)?;
         }
         NodeEnum::DeleteStmt(d) => {
             if !d.using_clause.is_empty() || d.with_clause.is_some() {
                 return None;
             }
-            quals(d.where_clause.as_deref()?, d.relation.as_ref()?, cat, table, &mut out)?;
-            d.relation.as_ref()?
+            from.table(d.relation.as_ref()?)?;
+            from.quals(d.where_clause.as_deref()?)?;
         }
         NodeEnum::InsertStmt(i) => {
             if i.on_conflict_clause.is_some() || i.with_clause.is_some() {
@@ -1117,7 +1201,7 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, table: &crate::catalog::Table) 
             for v in &row.items {
                 out.extend(v.node.as_ref().and_then(slot));
             }
-            i.relation.as_ref()?
+            from.table(i.relation.as_ref()?)?;
         }
         NodeEnum::SelectStmt(s) => {
             let plain = s.distinct_clause.is_empty()
@@ -1126,22 +1210,176 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, table: &crate::catalog::Table) 
                 && s.having_clause.is_none()
                 && s.window_clause.is_empty()
                 && s.values_lists.is_empty()
-                && s.sort_clause.is_empty()
-                && s.limit_offset.is_none()
-                && s.limit_count.is_none()
                 && s.with_clause.is_none()
                 && s.op == pb::SetOperation::SetopNone as i32;
-            let [from] = &s.from_clause[..] else { return None };
-            let Some(NodeEnum::RangeVar(rv)) = &from.node else { return None };
             if !plain {
                 return None;
             }
-            quals(s.where_clause.as_deref()?, rv, cat, table, &mut out)?;
-            rv
+            let mut on = Vec::new();
+            for f in &s.from_clause {
+                from.item(f, &mut on)?;
+            }
+            for q in on {
+                from.quals(q)?;
+            }
+            s.where_clause.as_deref().map_or(Some(()), |w| from.quals(w))?;
         }
         _ => return None,
-    };
-    (rel.relname == table.name).then_some(out)
+    }
+    from.value_free(&mut out)?;
+    Some(out)
+}
+
+/// The FROM of a statement `candidates` reads: its relations, each one of `tables`, and what
+/// its conditions compare.
+struct Joined<'a> {
+    cat: &'a Cat,
+    tables: &'a [Arc<Table>],
+    /// Each relation's name in the query, and its table (in `tables`).
+    rels: Vec<(&'a str, usize)>,
+    /// The columns of JOIN ... USING.
+    using: Vec<&'a str>,
+    /// Columns (a relation, a column of its table) the conditions make equal.
+    equal: Vec<[(usize, usize); 2]>,
+    /// Values, with the column each is compared with.
+    values: Vec<((usize, usize), Slot)>,
+}
+
+impl<'a> Joined<'a> {
+    fn table(&mut self, rv: &'a pb::RangeVar) -> Option<()> {
+        let mut named = (0..self.tables.len()).filter(|&i| self.tables[i].name == rv.relname);
+        let at = named.next().filter(|_| named.next().is_none())?;
+        // (Another name for a column, `AS t(a, b)`, isn't its table's.)
+        if rv.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) {
+            return None;
+        }
+        let name = crate::sql::binder::ast::rv_refname(rv);
+        if self.rels.iter().any(|r| r.0 == name) {
+            return None;
+        }
+        self.rels.push((name, at));
+        Some(())
+    }
+
+    /// An item of FROM: a table, or a join of them, whose ON goes to `on`.
+    fn item(&mut self, n: &'a Node, on: &mut Vec<&'a Node>) -> Option<()> {
+        match n.node.as_ref()? {
+            NodeEnum::RangeVar(rv) => self.table(rv),
+            NodeEnum::JoinExpr(j) if !j.is_natural && j.alias.is_none() && j.join_using_alias.is_none() => {
+                self.item(j.larg.as_deref()?, on)?;
+                self.item(j.rarg.as_deref()?, on)?;
+                for c in &j.using_clause {
+                    let Some(NodeEnum::String(c)) = &c.node else { return None };
+                    self.using.push(&c.sval);
+                }
+                on.extend(j.quals.as_deref());
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// The column a reference names (one of a USING's: any relation's column of the name,
+    /// `value_free` taking them all as equal).
+    fn column(&self, r: &pb::ColumnRef) -> Option<(usize, usize)> {
+        let mut names = r.fields.iter().map(|f| match &f.node {
+            Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        });
+        let (first, second) = (names.next()??, names.next());
+        if names.next().is_some() {
+            return None;
+        }
+        let (rel, name) = match second {
+            Some(c) => (Some(first), c?),
+            None => (None, first),
+        };
+        let mut found = self
+            .rels
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| rel.is_none_or(|n| n == r.0))
+            .filter_map(|(i, r)| Some((i, self.position(r.1, name)?)));
+        let c = found.next()?;
+        (found.next().is_none() || self.using.contains(&name)).then_some(c)
+    }
+
+    fn position(&self, table: usize, name: &str) -> Option<usize> {
+        self.tables[table].columns.iter().position(|c| !c.dropped && c.name == name)
+    }
+
+    /// A conjunction of `column = value`, `column = column` and `column IS [NOT] NULL`.
+    fn quals(&mut self, n: &'a Node) -> Option<()> {
+        match n.node.as_ref()? {
+            NodeEnum::BoolExpr(b) if b.boolop == pb::BoolExprType::AndExpr as i32 => {
+                b.args.iter().try_for_each(|a| self.quals(a))
+            }
+            NodeEnum::NullTest(t) => match t.arg.as_deref()?.node.as_ref()? {
+                NodeEnum::ColumnRef(r) => self.column(r).map(|_| ()),
+                _ => None,
+            },
+            NodeEnum::AExpr(e) if e.kind == pb::AExprKind::AexprOp as i32 && op_name(e) == Some("=") => {
+                match (e.lexpr.as_deref()?.node.as_ref()?, e.rexpr.as_deref()?.node.as_ref()?) {
+                    (NodeEnum::ColumnRef(l), NodeEnum::ColumnRef(r)) => {
+                        self.equal.push([self.column(l)?, self.column(r)?]);
+                    }
+                    (NodeEnum::ColumnRef(r), v) | (v, NodeEnum::ColumnRef(r)) => {
+                        self.values.push((self.column(r)?, slot(v)?));
+                    }
+                    _ => return None,
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// The values compared, to `out`: None unless every column equal to one, by the
+    /// conditions, has the same estimates whatever it is, and is equal to no other value (the
+    /// planner compares every column of an equivalence class with its constant; two would
+    /// have to be the same one).
+    fn value_free(&self, out: &mut Vec<Slot>) -> Option<()> {
+        // (Every table the plan reads is in FROM: a view's, or an inlined function's, isn't.)
+        if (0..self.tables.len()).any(|t| !self.rels.iter().any(|r| r.1 == t)) {
+            return None;
+        }
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for (c, v) in &self.values {
+            if seen.contains(c) {
+                return None;
+            }
+            let from = seen.len();
+            seen.push(*c);
+            let mut i = from;
+            while i < seen.len() {
+                let at = seen[i];
+                i += 1;
+                let mut add = |o: (usize, usize)| {
+                    if !seen[from..].contains(&o) {
+                        seen.push(o);
+                    }
+                };
+                for e in &self.equal {
+                    if e.contains(&at) {
+                        e.iter().for_each(|o| add(*o));
+                    }
+                }
+                let name = &self.tables[self.rels[at.0].1].columns[at.1].name;
+                if self.using.contains(&name.as_str()) {
+                    (0..self.rels.len()).for_each(|r| {
+                        if let Some(k) = self.position(self.rels[r].1, name) {
+                            add((r, k));
+                        }
+                    });
+                }
+            }
+            if !seen[from..].iter().all(|(r, k)| value_free_column(self.cat, &self.tables[self.rels[*r].1], *k)) {
+                return None;
+            }
+            out.push(*v);
+        }
+        Some(())
+    }
 }
 
 /// A literal (its A_Const's location) or a parameter (its number) of a statement.
@@ -1181,59 +1419,29 @@ fn op_name(e: &pb::AExpr) -> Option<&str> {
     }
 }
 
-/// A WHERE that is a conjunction of `column = constant` over columns of `table` a unique
-/// single-column index covers: their A_Consts.
-fn quals(
-    n: &Node,
-    rel: &pb::RangeVar,
-    cat: &Cat,
-    table: &crate::catalog::Table,
-    out: &mut Vec<Slot>,
-) -> Option<()> {
-    match n.node.as_ref()? {
-        NodeEnum::BoolExpr(b) if b.boolop == pb::BoolExprType::AndExpr as i32 => {
-            for a in &b.args {
-                quals(a, rel, cat, table, out)?;
-            }
-            Some(())
-        }
-        NodeEnum::AExpr(e) if e.kind == pb::AExprKind::AexprOp as i32 && op_name(e) == Some("=") => {
-            let (col, c) = match (e.lexpr.as_deref()?.node.as_ref()?, e.rexpr.as_deref()?.node.as_ref()?) {
-                (NodeEnum::ColumnRef(r), v) | (v, NodeEnum::ColumnRef(r)) => (r, slot(v)?),
-                _ => return None,
-            };
-            let names: Vec<&str> = col
-                .fields
-                .iter()
-                .map(|f| match &f.node {
-                    Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()?;
-            let name = match names[..] {
-                [c] => c,
-                [q, c] if q == rel.alias.as_ref().map_or(rel.relname.as_str(), |a| a.aliasname.as_str()) => c,
-                _ => return None,
-            };
-            value_free_column(cat, table, name)?;
-            out.push(c);
-            Some(())
-        }
-        _ => None,
+/// Whether what the planner estimates and chooses for `column = value` (column `col` of
+/// `table`) can't depend on the value: a valid unique btree index on it alone (no predicate)
+/// covers it (1 / rows), or it has no most-common-values list and no extended statistics
+/// (var_eq_const's estimate is then the same for every value: the fraction not null over the
+/// distinct values); and no partial index's predicate reads it, which some values would imply
+/// (predicate_implied_by) and others not, except its being not null, which every value does.
+fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
+    let name = &table.columns[col].name;
+    let implied = |ix: &Arc<crate::catalog::Index>| {
+        ix.predicate.as_ref().is_some_and(|p| {
+            let p = p.trim_matches(['(', ')', ' ']);
+            // (A name with a quote is written with two.)
+            (p.contains(name.as_str()) || name.contains('"')) && p.strip_suffix(" IS NOT NULL") != Some(name)
+        })
+    };
+    if table.indexes.iter().filter_map(|o| cat.indexes.get(o)).any(implied) {
+        return false;
     }
-}
-
-/// Column `name` of `table`, when what the planner estimates for `name = value` can't depend
-/// on the value: a valid unique btree index on it alone (no predicate) covers it (1 / rows),
-/// or it has no most-common-values list and no extended statistics (var_eq_const's estimate
-/// is then the same for every value: the fraction not null over the distinct values).
-fn value_free_column(cat: &Cat, table: &crate::catalog::Table, name: &str) -> Option<()> {
-    let col = table.columns.iter().position(|c| !c.dropped && c.name == name)?;
     if unique_column(cat, table, col) {
-        return Some(());
+        return true;
     }
     if cat.statistics.contains_key(&table.oid) {
-        return None;
+        return false;
     }
     let stats = cat.colstats.get(&table.oid);
     let mcv = stats.is_some_and(|all| {
@@ -1241,12 +1449,12 @@ fn value_free_column(cat: &Cat, table: &crate::catalog::Table, name: &str) -> Op
             .filter(|s| s.attnum as usize == col + 1)
             .any(|s| s.slots.iter().any(|sl| sl.kind == 1))
     }) || crate::sql::costs::col_stats(cat, table.oid, col).is_some_and(|s| s.slots.iter().any(|sl| sl.kind == 1));
-    (!mcv).then_some(())
+    !mcv
 }
 
 /// Whether a valid unique btree index on column `col` of `table` alone (no predicate)
 /// covers it.
-fn unique_column(cat: &Cat, table: &crate::catalog::Table, col: usize) -> bool {
+fn unique_column(cat: &Cat, table: &Table, col: usize) -> bool {
     table
         .indexes
         .iter()

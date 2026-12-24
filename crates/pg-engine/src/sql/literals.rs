@@ -588,8 +588,8 @@ pub fn parse(sql: &str, sc: Scan, parse: impl Fn() -> Result<Vec<RawStmt>>) -> R
 
 /// What a plan read when it was made besides its catalog and settings (`recording`): the
 /// relation sizes the planner estimates from, as the size model gave them. A plan kept for a
-/// template (`session::litplan`) is only used again while each reads the same; `Data` (a
-/// column's current minimum or maximum, read from its rows) never does.
+/// template (`session::litplan`) is only used again while each reads the same; `Data` never
+/// does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SizeRead {
     /// A table's heap blocks (`costs::rel_size`).
@@ -598,7 +598,45 @@ pub enum SizeRead {
     Fork(u32, u64),
     /// A btree's height: (its table, index, the pages it was asked for, key width, height).
     BtreeLevel(u32, u32, u64, u32, u32),
+    /// A column's current least or greatest value, read from its index (`EndRead`).
+    End(Box<EndRead>),
+    /// Rows, read in a way that isn't read again to compare.
     Data,
+}
+
+/// get_actual_variable_range's read of one end of a column, by a clause's estimate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndRead {
+    pub table: u32,
+    pub col: usize,
+    pub min: bool,
+    /// What it read (None: no row, or the probe gave up).
+    pub value: Option<crate::types::Value>,
+    /// PostgreSQL's planning makes this read, and pg_stat counts it.
+    pub counts: bool,
+}
+
+impl EndRead {
+    /// Read it again (`count`: as a planning of an execution does, counted in pg_stat).
+    pub fn again(&self, count: bool, ctx: &crate::exec::ExecCtx) -> Option<crate::types::Value> {
+        let t = ctx.catalog().table(self.table)?.clone();
+        crate::exec::scan::column_end(&t, self.col, self.min, count && self.counts, ctx).ok().flatten()
+    }
+}
+
+thread_local! {
+    static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, a planning PostgreSQL doesn't make (a statement planned a second time, to keep or to
+/// check a plan): its reads of columns' ends (`EndRead`) count nothing in pg_stat.
+pub fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    let _on = crate::scoped::set(&UNCOUNTED, true, "literals::UNCOUNTED");
+    f()
+}
+
+pub fn counting() -> bool {
+    !UNCOUNTED.get()
 }
 
 thread_local! {
@@ -658,7 +696,7 @@ impl SizeRead {
             SizeRead::BtreeLevel(t, ix, pages, width, level) => {
                 sizing::btree_level(*t, *ix, f64::from_bits(*pages), *width, &ctx.sess.db) == *level
             }
-            SizeRead::Data => false,
+            SizeRead::End(_) | SizeRead::Data => false,
         }
     }
 
@@ -673,7 +711,7 @@ impl SizeRead {
                 None => size_watch(cat.tables.get(&cat.indexes.get(oid)?.table)?, *oid, cat, db),
             },
             SizeRead::BtreeLevel(t, ix, ..) => size_watch(cat.tables.get(t)?, *ix, cat, db),
-            SizeRead::Data => None,
+            SizeRead::End(_) | SizeRead::Data => None,
         }
     }
 
@@ -690,7 +728,7 @@ impl SizeRead {
             SizeRead::BtreeLevel(t, ix, pages, width, level) => {
                 Some(sizing::btree_level(*t, *ix, f64::from_bits(*pages), *width, db) == *level)
             }
-            SizeRead::Data => Some(false),
+            SizeRead::End(_) | SizeRead::Data => Some(false),
         }
     }
 }
