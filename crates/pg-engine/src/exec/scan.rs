@@ -2590,7 +2590,9 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, cols: Option<&[bool]>, kept: &mut
                 st.rows += out.len() as u64;
                 st.searches += searches;
             });
-            if super::pgstat::scan_counts(ctx) {
+            // (Conditions no key can meet, an equality with NULL among them: _bt_first returns
+            // before it counts a scan.)
+            if super::pgstat::scan_counts(ctx) && !(ranges.is_empty() && index.method == "btree") {
                 if !counted_at_init(index, quals) {
                     super::pgstat::count_index_scan(ctx, index.oid);
                 }
