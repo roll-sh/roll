@@ -2951,7 +2951,13 @@ impl Cluster for Engine {
                     .lock()
                     .iter()
                     .find(|h| h.0 == cat.shared_stamp.0)
-                    .map(|h| h.1.clone());
+                    .map(|h| h.1.clone())
+                    // (The history starts with the process. A recovered prepared transaction
+                    // brings the catalog its DDL started from.)
+                    .or_else(|| {
+                        let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
+                        Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
+                    });
                 let Some(merged) = base.and_then(|b| SharedCatalog::merge(&b, &mine, &shared))
                 else {
                     txn.refused();

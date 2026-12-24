@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(get(s, "SELECT last_value FROM s"), "1", "{at}");
         assert_eq!(code_of(s, "SELECT * FROM n"), "42P01", "{at}");
         s.query("SET lock_timeout = 30").unwrap();
-        for held in ["UPDATE t SET v = 'x' WHERE i = 1", "INSERT INTO t VALUES (2, 'x')", "SELECT nextval('s')", "LOCK t"] {
+        for held in ["UPDATE t SET v = 'x' WHERE i = 1", "INSERT INTO t VALUES (2, 'x')", "SELECT nextval('s')", "ALTER TABLE t ADD x int"] {
             assert_eq!(code_of(s, held), "55P03", "{at}: {held}");
         }
         s.query("RESET lock_timeout").unwrap();
