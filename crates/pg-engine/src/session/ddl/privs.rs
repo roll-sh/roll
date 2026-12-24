@@ -1356,6 +1356,14 @@ impl Ddl<'_, '_> {
             ));
         }
         let cascade = s.behavior == pb::DropBehavior::DropCascade as i32;
+        // objectNamesToOids: the relations named are locked (not those of ALL ... IN SCHEMA).
+        if matches!(objtype, O::ObjectTable | O::ObjectSequence) && s.targtype == pb::GrantTargetType::AclTargetObject as i32 {
+            for n in &s.objects {
+                if let Some(NodeEnum::RangeVar(rv)) = inner(n) {
+                    self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)?;
+                }
+            }
+        }
         let mut targets = self.grant_targets(s, objtype)?;
         // ExecGrant_Relation / ExecGrant_Database update the object's pg_class /
         // pg_database row (SearchSysCacheLocked1, then heap_update): they wait for another

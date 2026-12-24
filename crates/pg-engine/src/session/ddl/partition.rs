@@ -296,8 +296,9 @@ impl Ddl<'_, '_> {
     }
 
     /// The parent named by PARTITION OF / ATTACH PARTITION, which must be partitioned.
-    pub(super) fn partitioned_parent(&self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
-        let p = match self.lookup(rv)? {
+    pub(super) fn partitioned_parent(&mut self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
+        // (DefineRelation's parentLockmode: the new partition changes its descriptor.)
+        let p = match self.open_rel_locked(rv, super::table::lockmode::ACCESS_EXCLUSIVE)? {
             Some(Relation::Table(t)) if !self.cat.views.contains_key(&t.oid) => t,
             Some(_) => {
                 return Err(Error::new(
@@ -804,15 +805,8 @@ impl Ddl<'_, '_> {
             )
             .detail("This operation is not supported for tables."));
         }
-        let t = self.table(rv)?;
-        self.require_owner(
-            t.owner,
-            if t.is_foreign() { "foreign table" } else { "table" },
-            &t.name,
-        )?;
-        // ATExecAttachPartition: the table attached AccessExclusiveLock, and the default
-        // partition too (its constraint changes; its own partitions with it).
-        self.note_lock(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        // ATExecAttachPartition: the default partition AccessExclusiveLock (its constraint
+        // changes; its own partitions with it), then the table attached and what is below it.
         let default = self.cat.partitions(parent.oid).into_iter().find(|p| {
             self.cat
                 .tables
@@ -820,9 +814,18 @@ impl Ddl<'_, '_> {
                 .is_some_and(|x| x.partbound.as_ref().is_some_and(|b| b.is_default()))
         });
         if let Some(d) = default {
-            for o in self.cat.inheritors(d) {
-                self.note_lock(o, super::table::lockmode::ACCESS_EXCLUSIVE)?;
-            }
+            self.note_lock(d, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        }
+        let found = self.open_rel_locked(rv, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        let t = self.as_table(rv, found)?;
+        self.require_owner(
+            t.owner,
+            if t.is_foreign() { "foreign table" } else { "table" },
+            &t.name,
+        )?;
+        self.lock_inheritors(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        if let Some(d) = default {
+            self.lock_inheritors(d, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         }
         if t.partbound.is_some() {
             return Err(Error::new(
@@ -1030,17 +1033,15 @@ impl Ddl<'_, '_> {
                 "cannot detach partitions concurrently when a default partition exists",
             ));
         }
-        let t = self.table(rv)?;
-        self.note_lock(
-            t.oid,
-            if cmd.concurrent {
-                lockmode::SHARE_UPDATE_EXCLUSIVE
-            } else {
-                lockmode::ACCESS_EXCLUSIVE
-            },
-        )?;
-        self.refresh_catalog()?;
-        let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
+        // (DetachPartitionConcurrently aside, the default partition's lock comes first.)
+        if let Some(d) = self.cat.partitions(parent.oid).into_iter().find(|p| {
+            self.cat.tables.get(p).is_some_and(|x| x.partbound.as_ref().is_some_and(|b| b.is_default()))
+        }) {
+            self.note_lock(d, lockmode::ACCESS_EXCLUSIVE)?;
+        }
+        let mode = if cmd.concurrent { lockmode::SHARE_UPDATE_EXCLUSIVE } else { lockmode::ACCESS_EXCLUSIVE };
+        let found = self.open_rel_locked(rv, mode)?;
+        let t = self.as_table(rv, found)?;
         if t.partbound.is_none() || t.inherits.first() != Some(&parent.oid) {
             return Err(Error::new(
                 code::UNDEFINED_TABLE,
@@ -1151,10 +1152,8 @@ impl Ddl<'_, '_> {
         cmd: &pb::PartitionCmd,
     ) -> Result<Table> {
         let rv = cmd.name.as_ref().unwrap();
-        let t = self.table(rv)?;
-        self.note_lock(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
-        self.refresh_catalog()?;
-        let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
+        let found = self.open_rel_locked(rv, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        let t = self.as_table(rv, found)?;
         // WaitForOlderSnapshots: a canceled concurrent detach finalized at once must still
         // not finish under queries whose snapshots planned with the partition (they may
         // hold no lock on it). (Before RemoveInheritance's checks, as Postgres.)

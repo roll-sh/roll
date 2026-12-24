@@ -18,7 +18,8 @@ impl Ddl<'_, '_> {
         let instead = s.timing & tt::INSTEAD as i32 != 0;
         let events = s.events as u16;
         // CreateTrigger's relkind checks come first.
-        let (t, is_view) = match self.lookup(rv)? {
+        // (CreateTrigger locks the table before it looks at it, and a constraint's other one.)
+        let (t, is_view) = match self.open_rel_locked(rv, super::table::lockmode::SHARE_ROW_EXCLUSIVE)? {
             Some(Relation::Table(t)) if t.is_foreign() => {
                 let foreign = |detail: &str| {
                     Error::new(
@@ -76,8 +77,10 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_rel_priv(t.oid, crate::catalog::acl::TRIGGER, false)?;
-        // CreateTrigger locks the table SHARE ROW EXCLUSIVE.
-        self.note_lock(t.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
+        // (Its partitions get clones of a row trigger.)
+        if s.row && t.partkey.is_some() {
+            self.lock_inheritors(t.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
+        }
         if s.row && events & tt::TRUNCATE != 0 {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -356,7 +359,7 @@ impl Ddl<'_, '_> {
         };
         // FROM: the table a constraint trigger's constraint refers to.
         let constr_rel = match &s.constrrel {
-            Some(rv) if s.isconstraint => match self.lookup(rv)? {
+            Some(rv) if s.isconstraint => match self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)? {
                 Some(r) => r.oid(),
                 None => {
                     return Err(crate::catalog::no_such_relation(
@@ -533,7 +536,8 @@ impl Ddl<'_, '_> {
         if missing_ok && self.skip_missing_relation(rel) {
             return Ok(None);
         }
-        let t = match self.cat.lookup(schema, &table, self.search_path())? {
+        let rv = Self::name_rv(rel);
+        let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_EXCLUSIVE)? {
             Some(Relation::Table(t)) => t,
             Some(Relation::View(v)) => v.as_table(),
             Some(_) | None => return Err(crate::catalog::no_such_relation(schema, &table)),
@@ -577,8 +581,16 @@ impl Ddl<'_, '_> {
             .relation
             .as_ref()
             .ok_or_else(|| crate::error::internal("trigger rename without table"))?;
-        let t = self.table(rv)?;
-        self.require_owner(t.owner, "table", &t.name)?;
+        const AEL: i32 = super::table::lockmode::ACCESS_EXCLUSIVE;
+        let found = self.open_locked(rv, |_| AEL, |d, r| {
+            let t = d.as_table(rv, Some(r.clone()))?;
+            d.require_owner(t.owner, "table", &t.name)
+        })?;
+        let t = self.as_table(rv, found)?;
+        // (renametrig: the partitions' clones are renamed with it.)
+        if t.partkey.is_some() {
+            self.lock_inheritors(t.oid, AEL)?;
+        }
         let Some(trig) = self
             .cat
             .triggers
