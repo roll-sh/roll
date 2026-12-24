@@ -173,6 +173,9 @@ impl Code {
         if self.agents.linked(&m.id, stale, tokio::time::Instant::now() + wait).await {
             return None;
         }
+        if store::sandbox(db, &s.id).ok().flatten().is_some_and(|s| s.error.as_deref() == Some(super::NO_ROOM)) {
+            return offline(&format!("every server is full right now, and the sandbox starts by itself as soon as there's room{SEND_AGAIN}"));
+        }
         offline(&format!("the sandbox is still waking up (it didn't connect within {} s){SEND_AGAIN}", wait.as_secs()))
     }
 }

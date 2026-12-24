@@ -249,7 +249,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
           )}
         </p>
       )}
-      {status === "creating" && !sb?.plan_limit && <p data-line className="text-[11.5px] text-subtle">Booting. It connects automatically and isn't billed until it does.</p>}
+      {status === "creating" && !sb?.plan_limit && !sb?.error && <p data-line className="text-[11.5px] text-subtle">Booting. It connects automatically and isn't billed until it does.</p>}
       {/* Up, but its daemon never said hello: the server bills nothing until it does. */}
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
@@ -268,7 +268,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
           {controls && update && !moving && <p className="mt-1 text-subtle">{update}</p>}
         </div>
       )}
-      {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
+      {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className={`text-[11.5px] ${moving ? "text-muted" : "text-danger"}`}>{sb.error}</p>}
       {controls && sb && services && status !== "deleting" && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
           {confirm ? (

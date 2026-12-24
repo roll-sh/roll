@@ -1733,6 +1733,26 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   fails, machines clears the pending flag and restores the old image when it emits `image_failed`.
   roll detects that fallback from the machine view and offers **Update** again. The sandbox
   keeps running on the old image. An older host may leave an update pending until it upgrades.
+- **Copies.** A new sandbox can start as a copy of one the owner has (`copy_of`; **Make copies…** in
+  its ⋯ menu makes up to twenty at once, `build-2`, `build-3`…), so ten of them start with the same
+  checkouts, tools and finished builds. Only on roll's machines, once a server that's up can do it
+  (asked each minute; `copies` in the list): the copies
+  share every chunk of the disk neither has changed, so nothing is copied and one takes as long as
+  a cold start.
+  - **What comes along**: the home and disk volumes, as last written back (seconds ago, when it's
+    running), the size, and the variables it was made with. Values from roll secrets stay under
+    whoever copied them into the first one: read again as they may now, taken out once they may
+    not. Running programs, memory and `/tmp` don't come along. One that just stopped is copied once
+    its last writes are kept; the copy says `creating` meanwhile.
+  - **It's a machine of its own.** roll gives it its own id and token and sets `ROLL_AGENT_COPY`. Its
+    daemon, before it opens anything, forgets what was the other machine's
+    (`agent-host/src/copied.rs`): threads and their records, the seal key and what's sealed to it,
+    and the gateway's and the pool's sign-ins, which live on one machine only. A login file on the
+    disk is ignored when it's another machine's. Projects stay, under new ids. This happens once;
+    a copy of a copy does it again.
+  - **What people keep in the home comes along as it is**, a provider CLI's own sign-in included: roll
+    never reads those. Both sandboxes are then signed in with it, and a provider that rotates a
+    sign-in may sign one of them out.
 - **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep, update,
   delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
   - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
@@ -1750,7 +1770,9 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     made with). The service discards a sleeping machine's checkpoint and boots with the new env
     in response to that one request. While a
     machine's `desired` and `state` disagree (asked to run but still asleep, or the other way) it's
-    on its way, and the reconciler waits. Errors: unreachable, 5xx (`no_capacity` too), 409
+    on its way, and the reconciler waits, unless machines says no host could take it (`error`
+    `no_capacity` or `adopt_failed`): then it's `starting` with why, and asked to start again at
+    every look until a host has room. Errors: unreachable, 5xx, `no_capacity`, 409
     `invalid_state` and the tenant's own 429 are retried; 400 `invalid_spec` and 401 aren't. A
     refusal by the account's plan (429 `limit_reached` / `rate_limited`, 403 `size_not_allowed` /
     `account_suspended`, 402) is a plan limit ("Billing on roll's machines"). The key goes only to
@@ -1828,7 +1850,10 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     a sleep loses it (provider logins, `agent.db`); an EFS access point per sandbox would keep it.
 - **The image** is `deploy/agent/Dockerfile`: the users `roll` (the daemon) and `agent` (what
   agents run, "Two users" below), the `roll` CLI built from
-  this repository, git, node, ripgrep, and the codex and claude CLIs at pinned versions,
+  this repository, git, node, ripgrep, what projects need to compile (C and C++ with the mold
+  linker, cmake, pkg-config, OpenSSL's and zlib's headers, Python's venv, pip and headers, protoc,
+  and rustup: the first `cargo` installs the project's own Rust in the home), gh, psql, sqlite3,
+  rsync, and the codex and claude CLIs at pinned versions,
   `IS_SANDBOX=1`, and a pinned CLIProxyAPI release for hosting an org's pool, named by
   `ROLL_AGENT_POOL=/etc/roll/pool.toml` (docs/code/bots.md §8.6, "The pool"). Its command is `roll agent up`, which, with no login file, takes the machine token
   from `ROLL_AGENT_TOKEN` (and `ROLL_API_URL`, `ROLL_AGENT_MACHINE`, `ROLL_AGENT_OWNER`,
@@ -1902,7 +1927,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   charged (`price_nanos`, beside the backend's cost for the operator); `GET …/sandboxes/usage`
   shows the time and the price. On the backends other than machines there's no payment processor.
 - **Errors** a person sees are roll's: `reconcile.rs` turns what the backend said into one of a
-  few sentences (try again soon, refused, failed; a plan limit names the limit) and logs the
+  few sentences (try again soon, every server is full, refused, failed; a plan limit names the
+  limit) and logs the
   backend's own words with the sandbox's id. A sandbox made on a backend this server no longer
   runs (the agent37 backend's, before roll's machines) fails with roll's words and deletes without
   calling any backend; the server logs its backend and id, for the operator to delete it there.

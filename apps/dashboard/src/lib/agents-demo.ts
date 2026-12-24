@@ -1177,16 +1177,16 @@ export class DemoOwner implements AgentsTransport {
       sandboxes: {
         async list() {
           owner.start();
-          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, unlimited: false, asleep_free_gb: 40, enabled: true, local: false };
+          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, unlimited: false, asleep_free_gb: 40, enabled: true, local: false, copies: true };
         },
         async create(_o, req = {}) {
           owner.start();
           if ([...owner.sandboxes.values()].filter((s) => s.desired !== "deleted").length >= 5) throw new ApiError("at the limit of 5 sandboxes", 422, null);
-          const { hourly, ...size } = DEMO_SIZES.find((z) => z.name === req.size) ?? DEMO_SIZES[0];
+          const { hourly, ...size } = DEMO_SIZES.find((z) => z.name === (req.copy_of ? sandbox(req.copy_of).size.name : req.size)) ?? DEMO_SIZES[0];
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", update_available: false, image_pending: false, image_failed: false, plan_limit: null };
+          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", update_available: false, image_pending: false, image_failed: false, plan_limit: null, copy_of: req.copy_of ?? null };
           owner.sandboxes.set(sid, s);
           const t = req.temporary;
           owner.machines.set(mid, {

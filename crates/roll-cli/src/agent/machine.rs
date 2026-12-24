@@ -19,6 +19,10 @@ struct Saved {
     owner: String,
     name: String,
     token: String,
+    /// Its disk started as a copy of another machine's (a sandbox made as a copy): never saved,
+    /// only handed over from the environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copy: bool,
 }
 
 fn saved_path() -> anyhow::Result<PathBuf> {
@@ -86,7 +90,9 @@ pub async fn run(api: &str, json_out: bool, cmd: Agent) -> anyhow::Result<()> {
 /// Variables a sandbox's machine runs `up` with instead of a login file: roll created the
 /// machine and handed its token to the sandbox.
 const ENV_TOKEN: &str = "ROLL_AGENT_TOKEN";
-const ENV_VARS: [&str; 4] = [ENV_TOKEN, "ROLL_AGENT_MACHINE", "ROLL_AGENT_OWNER", "ROLL_AGENT_NAME"];
+/// Set on a sandbox made as a copy of another.
+const ENV_COPY: &str = "ROLL_AGENT_COPY";
+const ENV_VARS: [&str; 5] = [ENV_TOKEN, "ROLL_AGENT_MACHINE", "ROLL_AGENT_OWNER", "ROLL_AGENT_NAME", ENV_COPY];
 /// The pipe `up` hands the login from [`ENV_VARS`] over on when it starts itself again without
 /// them (`null`: there was no token to take).
 const ENV_FD: &str = "ROLL_AGENT_LOGIN_FD";
@@ -111,8 +117,11 @@ fn env_login(api: &str) -> anyhow::Result<Option<Saved>> {
         return Ok(None);
     }
     let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let copy = get(ENV_COPY).is_some();
+    // A login file on a copied disk is the other machine's, unless this one logged in since.
+    let other = || copy && load().is_ok_and(|s| Some(s.machine) != get("ROLL_AGENT_MACHINE"));
     let saved = match get(ENV_TOKEN) {
-        Some(_) if saved_path()?.exists() => None,
+        Some(_) if saved_path()?.exists() && !other() => None,
         Some(token) => {
             if !token.starts_with("rlm_") {
                 bail!("{ENV_TOKEN} isn't a machine token (rlm_…)");
@@ -123,6 +132,7 @@ fn env_login(api: &str) -> anyhow::Result<Option<Saved>> {
                 owner: get("ROLL_AGENT_OWNER").unwrap_or_else(|| "?".into()),
                 name: get("ROLL_AGENT_NAME").unwrap_or_else(hostname),
                 token,
+                copy,
             })
         }
         None => None,
@@ -201,7 +211,7 @@ async fn login(api: &str, json_out: bool, name: Option<String>) -> anyhow::Resul
             agent_proto::LoginPoll::Pending | agent_proto::LoginPoll::Expired => bail!("the code expired before it was confirmed: run `roll agent login` again"),
             agent_proto::LoginPoll::Denied => bail!("the login was denied"),
             agent_proto::LoginPoll::Approved { token, machine, owner } => {
-                return saved_login(json_out, Saved { api: api.clone(), machine: machine.0, owner, name: name.clone(), token }).await;
+                return saved_login(json_out, Saved { api: api.clone(), machine: machine.0, owner, name: name.clone(), token, copy: false }).await;
             }
         }
     }
@@ -248,7 +258,7 @@ async fn login_with_code(api: &str, json_out: bool, code: &str, name: Option<Str
     let name = name.unwrap_or_else(hostname);
     let polled = post(&http, &format!("{api}/v1/code/agents/login/poll"), json!({ "device_code": code, "name": name })).await?;
     match serde_json::from_value(polled).context("exchanging the code: not a roll agents API")? {
-        agent_proto::LoginPoll::Approved { token, machine, owner } => saved_login(json_out, Saved { api, machine: machine.0, owner, name, token }).await,
+        agent_proto::LoginPoll::Approved { token, machine, owner } => saved_login(json_out, Saved { api, machine: machine.0, owner, name, token, copy: false }).await,
         agent_proto::LoginPoll::Denied => bail!("roll refused the code (the owner may have as many machines as it can: remove one first)"),
         agent_proto::LoginPoll::Pending | agent_proto::LoginPoll::Expired => {
             bail!("this code was already used or has expired (they're good once, for 15 minutes): copy a fresh command under Connect your computer in the dashboard")
@@ -278,7 +288,7 @@ async fn login_with_token(api: &str, json_out: bool, token: &str) -> anyhow::Res
         bail!("checking the token: {}", v["error"].as_str().map(str::to_string).unwrap_or_else(|| status.to_string()));
     }
     let who: agent_proto::MachineLogin = res.json().await.context("checking the token: not a roll agents API")?;
-    saved_login(json_out, Saved { api, machine: who.machine.id.0, owner: who.owner, name: who.machine.name, token: token.to_string() }).await
+    saved_login(json_out, Saved { api, machine: who.machine.id.0, owner: who.owner, name: who.machine.name, token: token.to_string(), copy: false }).await
 }
 
 /// The providers the daemon's config describes: Codex, Claude Code, OpenCode, Pi, then the ACP
@@ -349,6 +359,7 @@ async fn up(api: &str) -> anyhow::Result<()> {
     };
     let mut config = agent_host::config::Config::load()?;
     config.code_api = Some(saved.api.clone());
+    config.copy = saved.copy.then(|| saved.machine.clone());
     let home = config.home.clone();
     let providers = match fake_providers() {
         Some(fake) => {

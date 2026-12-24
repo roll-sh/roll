@@ -2,16 +2,16 @@
  * What can be done with a machine, the same everywhere it shows (docs/code/agents.md,
  * "Machines"): its card's ⋯, its name on a project's group in the sidebar, and its settings.
  * `machineActions` is the one list: a new agent or project there, a sandbox's wake, start and
- * stop, rename, settings, and deleting a sandbox or removing a connected machine (each asked
+ * stop, copies, rename, settings, and deleting a sandbox or removing a connected machine (each asked
  * once more). What fails says so in a toast.
  */
 
-import { ArrowUpCircle, FolderPlus, Pencil, Play, Plus, Settings2, Square, Trash2, Unplug } from "lucide-react";
+import { ArrowUpCircle, Copy, FolderPlus, Pencil, Play, Plus, Settings2, Square, Trash2, Unplug } from "lucide-react";
 import { useState } from "react";
 import { reachable, type Machine } from "@/lib/agents-api";
 import { closeProjectDialog, openProjectDialog } from "@/lib/agents-project-dialogs";
 import { setAgentsView } from "@/lib/agents-surface";
-import { canStart, canStop, sandboxUpdateNote, sandboxUpdateStatus } from "@/lib/sandboxes-api";
+import { canCopy, canStart, canStop, sandboxUpdateNote, sandboxUpdateStatus } from "@/lib/sandboxes-api";
 import { input, primary, btn } from "../ui";
 import type { MenuItem } from "./menu";
 import { showInboxToast } from "./threads-sidebar";
@@ -32,7 +32,7 @@ async function attempt(what: string, fn: () => Promise<unknown>, after?: () => v
 
 /**
  * A machine's actions, in this order: new agent, add a project, wake or start and stop (a
- * sandbox), rename, settings, then delete the sandbox or remove the machine.
+ * sandbox), copies of it, rename, settings, then delete the sandbox or remove the machine.
  */
 export function machineActions(env: MachineActionsEnv, machine: Machine, opts: { onGone?: () => void } = {}): MenuItem[] {
   const { owner, startNew, services, sandboxes, readOnly } = env;
@@ -73,6 +73,7 @@ export function machineActions(env: MachineActionsEnv, machine: Machine, opts: {
       note: update,
       onSelect: () => void attempt(`update ${machine.name}`, () => services.sandboxes.update(owner, sb.id), reload),
     },
+    !!sb && !!services && !!sandboxes?.list?.copies && canCopy(sb) && { label: "Make copies…", icon: <Copy />, onSelect: () => openProjectDialog({ kind: "copy", machine: machine.id }) },
     !!services && { label: "Rename…", icon: <Pencil />, onSelect: () => openProjectDialog({ kind: "rename", machine: machine.id }) },
     { label: "Settings", icon: <Settings2 />, onSelect: () => setAgentsView({ kind: "settings", target: `m:${machine.id}` }) },
     !!sb && !!services && sb.status !== "deleting" && {

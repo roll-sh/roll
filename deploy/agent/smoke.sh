@@ -70,3 +70,7 @@ if [ "$marker" != 10002 ]; then
   exit 1
 fi
 echo "$image runs its daemon and its agents as two users"
+# What an agent runs can compile and link, as the user it runs as.
+docker exec --user 10002 -w /tmp "$name" sh -ec \
+  'echo "int main(void) { return 0; }" > ok.c; cc -o ok ok.c; ./ok; ld --version | grep -q mold; command -v cargo c++ cmake pkg-config >/dev/null'
+echo "$image compiles"

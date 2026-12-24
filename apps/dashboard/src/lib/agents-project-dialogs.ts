@@ -1,6 +1,6 @@
 /**
  * Which project dialog is open (docs/code/agents.md, "Projects"): adding a project to a machine,
- * putting a repo on a machine or a new sandbox, or renaming a machine. Page state, opened from
+ * putting a repo on a machine or a new sandbox, renaming a machine, or copying a sandbox. Page state, opened from
  * wherever a project or machine shows (its card, the folded rows, the sidebar, ⌘K, the empty
  * states, a workspace project's Agents) and shown by one host.
  */
@@ -14,7 +14,9 @@ export type ProjectDialog =
   /** Clone a roll repo onto a machine the owner has (waking it) or a sandbox rented for it, then start an agent there. */
   | { kind: "place"; repo: RepoRef; name: string }
   /** A machine's new name. */
-  | { kind: "rename"; machine: string };
+  | { kind: "rename"; machine: string }
+  /** Copies of a sandbox (its machine). */
+  | { kind: "copy"; machine: string };
 
 let current: ProjectDialog | null = null;
 const subs = new Set<() => void>();

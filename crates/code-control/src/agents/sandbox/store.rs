@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     -- 1: its backend may still hold names an older roll let into its env that make programs load
     -- code (agent_proto::SANDBOX_ENV_INJECTION): its next start takes them out, then it's 0. Set
     -- once for sandboxes whose copied secrets named one (db.rs, `agent_sandboxes_env_scrub`).
-    env_scrub INTEGER NOT NULL DEFAULT 0
+    env_scrub INTEGER NOT NULL DEFAULT 0,
+    -- The sandbox (sbx_…) it was made as a copy of.
+    copy_of TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -130,6 +132,8 @@ pub struct SandboxRow {
     pub project: Option<String>,
     /// The plan limit behind `error`, when it was one.
     pub plan_limit: Option<PlanLimit>,
+    /// The sandbox it was made as a copy of.
+    pub copy_of: Option<String>,
 }
 
 /// The roll secrets environment a sandbox's env has values of, and which of its variables they
@@ -162,7 +166,7 @@ impl SandboxRow {
     }
 
     pub fn spec(&self) -> super::SandboxSpec {
-        super::SandboxSpec { id: self.id.clone(), name: self.name.clone(), size: self.size.clone(), env: Default::default(), account: self.account.clone().unwrap_or_default() }
+        super::SandboxSpec { id: self.id.clone(), name: self.name.clone(), size: self.size.clone(), env: Default::default(), account: self.account.clone().unwrap_or_default(), copy_of: None, unset: Vec::new() }
     }
 
     pub fn info(&self) -> SandboxInfo {
@@ -188,7 +192,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -242,6 +246,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         image: r.get(30)?,
         image_target: r.get(31)?,
         env_scrub: r.get::<_, i64>(32)? != 0,
+        copy_of: r.get(33)?,
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -336,6 +341,7 @@ pub struct NewSandbox<'a> {
     pub secrets_by: Option<&'a str>,
     pub secrets_from: Option<&'a SecretsFrom>,
     pub project: Option<&'a str>,
+    pub copy_of: Option<&'a str>,
     /// A bot's turn's own name for it ([`by_nonce`]), never shown.
     pub nonce: Option<&'a str>,
 }
@@ -371,7 +377,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?)"),
             params![
                 n.id,
                 n.owner_id,
@@ -392,7 +398,8 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.rates.cost.stopped,
                 n.rates.markup.0 as i64,
                 n.size.tier.as_str(),
-                n.project
+                n.project,
+                n.copy_of
             ],
         )?;
         if let Some(nonce) = n.nonce {

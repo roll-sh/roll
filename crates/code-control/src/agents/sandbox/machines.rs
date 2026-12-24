@@ -153,6 +153,8 @@ pub struct Machines {
     /// than that, and none is asked of it again (its machines are one user's, and a bot would be
     /// moved to another new sandbox on every turn).
     one_user_service: AtomicBool,
+    /// A server that's up starts copies ([`SandboxBackend::refresh_features`]).
+    copies: AtomicBool,
     /// [`MachinesConfig::image_from`], opened.
     published: Option<pg_storage::Objects>,
 }
@@ -199,7 +201,7 @@ impl Answer {
     }
 
     /// A plan's refusal is [`BackendError::Limited`] (a 429 tried again; a 403 or 402 not). Else
-    /// worth retrying: its side failing or out of capacity (5xx, 503 `no_capacity`), a state in
+    /// worth retrying: no host with room (`no_capacity`), its side failing (5xx), a state in
     /// transition (409 `invalid_state`), rate limits. A refusal (400 `invalid_spec`, 401, 403) isn't.
     fn error(&self) -> BackendError {
         if let Some(l) = self.plan_limit() {
@@ -207,6 +209,7 @@ impl Answer {
             return BackendError::Limited(l, message);
         }
         match self.status {
+            _ if self.code() == "no_capacity" => BackendError::NoRoom(self.describe()),
             StatusCode::UNAUTHORIZED => BackendError::Permanent("machines refused roll's API key (ROLL_MACHINES_API_KEY)".into()),
             s if s.is_server_error() || s == StatusCode::CONFLICT || s == StatusCode::TOO_MANY_REQUESTS => BackendError::Transient(self.describe()),
             _ => BackendError::Permanent(self.describe()),
@@ -224,14 +227,21 @@ fn check_id(id: &str) -> Result<&str, BackendError> {
 }
 
 /// A machine as roll sees it. While its `desired` and `state` disagree (asked to run but still
-/// stopped or asleep, asked to stop or sleep but still running) it's on its way: `Busy`.
+/// stopped or asleep, asked to stop or sleep but still running) it's on its way: `Busy`; or
+/// `Waiting`, when machines says no host could take it (it may leave it at that until it's asked again).
 pub fn state_of(machine: &Value) -> BackendState {
     let desired = machine["desired"].as_str().unwrap_or("");
     match machine["state"].as_str().unwrap_or("") {
         "creating" => BackendState::Creating,
         "running" if matches!(desired, "stopped" | "sleeping") => BackendState::Busy,
         "running" => BackendState::Running,
-        "sleeping" | "released" | "stopped" if desired == "running" => BackendState::Busy,
+        "sleeping" | "released" | "stopped" if desired == "running" => match machine["error"]["code"].as_str() {
+            Some(code @ ("no_capacity" | "adopt_failed")) => {
+                let why = machine["error"]["message"].as_str().unwrap_or_default();
+                BackendState::Waiting { full: code == "no_capacity", why: format!("machines: {code}: {}", why.chars().take(300).collect::<String>()) }
+            }
+            _ => BackendState::Busy,
+        },
         "sleeping" | "released" => BackendState::Sleeping,
         "stopped" if machine["released"] == true || matches!(desired, "sleeping" | "released") => BackendState::Sleeping,
         "stopped" => BackendState::Stopped,
@@ -260,7 +270,7 @@ impl Machines {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
         let published = config.image_from.as_deref().map(releases).transpose()?;
         let image = RwLock::new(Pinned { image: config.image.clone(), two_users: false });
-        Ok(Machines { image, one_user_service: AtomicBool::new(false), config, http, published })
+        Ok(Machines { image, one_user_service: AtomicBool::new(false), copies: AtomicBool::new(false), config, http, published })
     }
 
     fn current(&self) -> String {
@@ -352,6 +362,10 @@ impl SandboxBackend for Machines {
         list_price(size)
     }
 
+    fn copies(&self) -> bool {
+        self.copies.load(Ordering::Relaxed)
+    }
+
     fn bills_accounts(&self) -> bool {
         true
     }
@@ -366,6 +380,22 @@ impl SandboxBackend for Machines {
     async fn create_missing(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
         let account = if spec.account.is_empty() { ROLL_ACCOUNT } else { spec.account.as_str() };
         roll_billing::machines::check_account(account).map_err(|e| BackendError::Permanent(e.message))?;
+        // A copy takes everything but its image from the machine it's of, its account too (the
+        // reconciler moves it to its own), and its env under this one.
+        if let Some(source) = &spec.copy_of {
+            let mut change = EnvChange { set: spec.env.clone(), unset: spec.unset.clone() };
+            change.scrub();
+            let body = json!({ "env_change": { "set": change.set, "unset": change.unset }, "image": self.current(), "metadata": { "roll_sandbox": spec.id } });
+            let a = self.call(Method::POST, &format!("/v1/machines/{}/copy", check_id(source)?), &[], Some(&body), MAX_BODY).await?;
+            return match a.status {
+                s if s.is_success() => {
+                    let id = a.body["id"].as_str().ok_or_else(|| BackendError::Transient("machines' copy answer has no machine id".into()))?;
+                    Ok(check_id(id)?.to_string())
+                }
+                StatusCode::NOT_FOUND => Err(BackendError::Ours("The sandbox it's a copy of is gone.".into())),
+                _ => Err(a.error()),
+            };
+        }
         let mut body = json!({
             "account": account,
             "image": self.current(),
@@ -428,6 +458,16 @@ impl SandboxBackend for Machines {
         }
         *image = next;
         Ok(true)
+    }
+
+    async fn refresh_features(&self) -> Result<(), BackendError> {
+        let a = self.call(Method::GET, "/v1/features", &[], None, MAX_BODY).await?;
+        // A service from before it says is one that can't.
+        if !a.status.is_success() && a.status != StatusCode::NOT_FOUND {
+            return Err(a.error());
+        }
+        self.copies.store(a.body["copies"] == true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
@@ -544,6 +584,11 @@ mod tests {
         for (state, desired) in [("stopped", "running"), ("sleeping", "running"), ("running", "stopped"), ("running", "sleeping")] {
             assert_eq!(s(state, desired), BackendState::Busy, "{state} asked {desired}");
         }
+        // Asked to run, and no host could take it.
+        for state in ["stopped", "sleeping", "released"] {
+            let full = json!({ "state": state, "desired": "running", "error": { "code": "no_capacity", "message": "no host has room" } });
+            assert_eq!(state_of(&full), BackendState::Waiting { full: true, why: "machines: no_capacity: no host has room".into() }, "{state}");
+        }
     }
 
     #[test]
@@ -603,7 +648,8 @@ mod tests {
     #[test]
     fn errors_say_whether_to_retry() {
         let a = |status: u16, code: &str| Answer { status: StatusCode::from_u16(status).unwrap(), body: json!({ "error": { "code": code, "message": "m" } }), retry_after: None };
-        for (status, code) in [(503, "no_capacity"), (409, "invalid_state"), (500, "internal"), (502, ""), (429, "rate_limited")] {
+        assert!(matches!(a(503, "no_capacity").error(), BackendError::NoRoom(_)));
+        for (status, code) in [(409, "invalid_state"), (500, "internal"), (502, ""), (429, "rate_limited")] {
             assert!(matches!(a(status, code).error(), BackendError::Transient(_)), "{status}");
         }
         for (status, code) in [(400, "invalid_spec"), (403, "forbidden")] {

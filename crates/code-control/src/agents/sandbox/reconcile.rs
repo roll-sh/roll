@@ -83,6 +83,7 @@ impl From<BackendError> for Fault {
             BackendError::Limited(limit, message) => Fault { message, limit: Some(limit), detail: None },
             BackendError::Ours(message) => message.into(),
             BackendError::Transient(why) => Fault { message: super::TRANSIENT.into(), limit: None, detail: Some(why) },
+            BackendError::NoRoom(why) => Fault { message: super::NO_ROOM.into(), limit: None, detail: Some(why) },
             BackendError::Permanent(why) => Fault { message: super::REFUSED.into(), limit: None, detail: Some(why) },
         }
     }
@@ -112,6 +113,8 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
         BackendState::Running => (SandboxStatus::Running, None),
         BackendState::Stopped | BackendState::Sleeping => (SandboxStatus::Stopped, None),
         BackendState::Busy => (s.status, s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None })),
+        BackendState::Waiting { full: true, why } => (SandboxStatus::Starting, Some(BackendError::NoRoom(why).into())),
+        BackendState::Waiting { full: false, why } => (SandboxStatus::Starting, Some(BackendError::Transient(why).into())),
         BackendState::Failed(why) => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some(why) })),
         BackendState::Gone => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some("the backend no longer has it".into()) })),
     }
@@ -121,6 +124,10 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
 const SWEEP: &str = "sandbox-sweep";
 /// How often a server reads the published sandbox image again (seconds).
 const IMAGE_EVERY: u64 = 60;
+/// A create that couldn't be made yet is tried again this often for this long (someone's
+/// waiting for it), then at the usual pace.
+const MAKE_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
+const MAKE_AGAIN_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Code {
     /// Resume the reconcilers of owners with sandboxes on a single node (in a cluster an owner's
@@ -154,6 +161,9 @@ impl Code {
             rt.spawn(async move {
                 let (mut warm, mut delay) = (true, 1);
                 while weak.strong_count() > 0 {
+                    if let Err(e) = backend.refresh_features().await {
+                        tracing::warn!(error = %e, "asking what the sandbox servers can do; keeping what they last said");
+                    }
                     match backend.refresh_image().await {
                         Ok(true) => {
                             tracing::info!(image = %backend.image().unwrap_or_default(), "the sandbox image moved to the one the deploy published");
@@ -321,11 +331,21 @@ impl Code {
                 }
                 return;
             }
+            let every = self.config.sandboxes.reconcile_every;
+            let wait = if self.to_be_made(&owner_id) { every.min(MAKE_AGAIN) } else { every };
             tokio::select! {
                 _ = rc.wake.notified() => {}
-                _ = tokio::time::sleep(self.config.sandboxes.reconcile_every) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+
+    /// Whether the owner just asked for a sandbox no look could make yet (the one it's a copy of
+    /// is still being saved, say).
+    fn to_be_made(&self, owner_id: &str) -> bool {
+        let since = code_sql::now_ms() - MAKE_AGAIN_FOR.as_millis() as i64;
+        let asked = |s: &SandboxRow| s.status == SandboxStatus::Creating && s.backend_id.is_none() && s.created_at > since;
+        store::live(self.db.sql(), owner_id).is_ok_and(|rows| rows.iter().any(asked))
     }
 
     /// One look at every sandbox of the owner: how many aren't deleted yet.
@@ -424,6 +444,7 @@ impl Code {
         // has no memory worth keeping: an image that can't start there is left for the current one
         // (machines shows a machine that exited and gave its host up as asleep).
         let cold = state == BackendState::Stopped || (state == BackendState::Sleeping && self.never_connected(&s.machine_id));
+        let waiting = matches!(state, BackendState::Waiting { .. });
         let (mut status, mut error) = observed(&s, state);
         // Its project moved into another namespace (or it's from before accounts): its machine
         // moves to the account that pays now, before it's started there.
@@ -445,6 +466,8 @@ impl Code {
                 error = s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None });
                 None
             }
+            // Asked before, and no server had room: asked again until one does.
+            (Desired::Running, SandboxStatus::Starting) if waiting && !self.held_back(&s.id) => Some(self.start_sandbox(b, &mut s, &backend_id, cold).await),
             (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &mut s, &backend_id, cold).await),
             (desired, SandboxStatus::Running | SandboxStatus::Creating | SandboxStatus::Starting) if desired.is_stopped() => {
                 // The daemon on that link is on its way down: a wake waits for the next one.
@@ -531,6 +554,9 @@ impl Code {
         let timeout = self.config.sandboxes.create_timeout;
         if code_sql::now_ms() - s.created_at > timeout.as_millis() as i64 {
             let mut why = format!("It wasn't created within {} minutes", timeout.as_secs() / 60);
+            if s.error.as_deref() == Some(super::NO_ROOM) {
+                why = format!("{why}: every server was full. Delete it and make another");
+            }
             // Held back by a plan limit all along: it says which.
             if let Some(l) = &s.plan_limit {
                 why = format!("{why}: {} ({}); change the plan, then make it again", l.what(), l.limit.as_deref().unwrap_or(&l.code));
@@ -573,6 +599,8 @@ impl Code {
         }
         // Never a name that makes programs load code (sealed before roll refused them).
         spec.env.retain(|k, _| !agent_proto::sandbox_env_injects(k));
+        // A copy doesn't take over a copied value it may not have.
+        spec.unset = s.secrets_from.iter().flat_map(|f| f.keys.iter()).filter(|k| !spec.env.contains_key(*k)).cloned().collect();
         // Roll's machines: the account's spend cap isn't reached, and roll billing has the account
         // (its quotas at machines) before its first machine is made there.
         if let Some(account) = account {
@@ -593,6 +621,21 @@ impl Code {
             }
             spec.account = account.to_string();
         }
+        if let Some(source) = &s.copy_of {
+            match store::sandbox(self.db.sql(), source).map(|s| s.filter(|s| s.deleted_at.is_none()).and_then(|s| s.backend_id)) {
+                Ok(Some(id)) => spec.copy_of = Some(id),
+                Ok(None) => {
+                    self.note(s, SandboxStatus::Failed, Some("The sandbox it's a copy of is gone.".to_string().into()), None, true).await;
+                    return None;
+                }
+                Err(e) => {
+                    self.note(s, SandboxStatus::Creating, Some(format!("reading the sandbox it's a copy of: {e}").into()), None, false).await;
+                    return None;
+                }
+            }
+        }
+        // A copy is made in the account of the sandbox it's of; the look moves it to its own.
+        let account = account.filter(|_| spec.copy_of.is_none());
         match b.create_missing(&spec).await {
             Ok(id) => {
                 tracing::info!(sandbox = %s.id, backend = %s.backend, id = %id, account = account.unwrap_or("-"), "created a sandbox");
@@ -733,7 +776,7 @@ impl Code {
         let sealed = s.sealed.as_deref().ok_or("its secrets are gone")?;
         let text = sealer.open(&seal_scope(&s.id), sealed).map_err(|e| e.to_string())?;
         let env: BTreeMap<String, String> = serde_json::from_str(&text).map_err(|_| "its secrets can't be read".to_string())?;
-        Ok(SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env, account: String::new() })
+        Ok(SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env, account: String::new(), copy_of: None, unset: Vec::new() })
     }
 
     async fn delete_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow, elsewhere: bool) {
