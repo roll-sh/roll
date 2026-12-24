@@ -18,6 +18,8 @@ it("a change that needs a fresh proof asks for it, runs again once confirmed, an
   await expect(result).resolves.toBe("changed");
   expect(reauth).toHaveBeenCalledExactlyOnceWith({ code: "123456" });
   expect(change).toHaveBeenCalledTimes(2);
+  // The box shows it worked, then goes by itself.
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), { timeout: 3000 });
 
   const again = vi.fn().mockRejectedValue(refused);
   let second: Promise<unknown> = Promise.resolve();
