@@ -116,8 +116,9 @@ struct Args {
     #[arg(long)]
     downgrade_catalog: bool,
     /// List what the databases store of tables and indexes their catalogs don't have, then exit:
-    /// a table that was lost, not dropped. The server must be stopped (or give it a copy of the
-    /// data directory). Repairs nothing.
+    /// a table that was lost, not dropped. Give it a COPY of a stopped server's data directory: it
+    /// opens the databases as a server does (recovery, compaction), and beside a running server it
+    /// destroys what that one writes. Repairs nothing.
     #[arg(long)]
     find_lost_tables: bool,
     /// A run-time parameter, as `postgres -c name=value` (repeatable): above
