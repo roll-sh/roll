@@ -726,7 +726,6 @@ impl Database {
             catalog_base: None,
             catalog_base_cat: None,
             relcache: Vec::new(),
-            stmt_catalog: None,
             read_catalog: None,
             locks_held: room.held,
             table_used: false,
@@ -1322,13 +1321,8 @@ pub struct TxnState {
     /// (`catalog::relcache_changes`): each session's insertion target for them is forgotten
     /// when it commits, this session's at once and when it ends either way.
     relcache: Vec<u32>,
-    /// The database's catalog as the running statement began: no newer than any catalog the
-    /// statement's DDL is made from, so it can stand as that DDL's base (a newer one would
-    /// take what other DDL committed meanwhile for this DDL's removals).
-    stmt_catalog: Option<Arc<Catalog>>,
-    /// The catalog the running statement reads (`catalog`, while it has none of its own):
-    /// `stmt_catalog`, then the database's as it is whenever the statement takes a new
-    /// lock. (Never older than `stmt_catalog`, which stays the base of its DDL.)
+    /// The catalog the running statement reads (`catalog`, while it has none of its own): the
+    /// database's as it began, then as it is whenever the statement takes a new lock.
     read_catalog: Option<Arc<Catalog>>,
     /// Heavyweight locks held, by key and mode, with the subtransaction depth that took them.
     locks_held: hashbrown::HashMap<HeldLock, usize>,
@@ -1416,12 +1410,12 @@ pub struct TxnState {
     pub seq_drops: Vec<u32>,
     /// The transactional statistics counts (`exec::pgstat`).
     pub pgstat: crate::exec::pgstat::XactStats,
-    /// Databases whose owner this transaction changed: (name, the previous owner), put
-    /// back when it rolls back.
-    pub db_owner_undo: Vec<(String, String)>,
+    /// Databases whose owner this transaction changed: (name, the previous owner, the new one),
+    /// put back when it rolls back.
+    pub db_owner_undo: Vec<(String, String, String)>,
     /// Databases whose options (datistemplate, datallowconn, datconnlimit) this transaction
-    /// changed: (name, the previous options), put back when it rolls back.
-    pub db_options_undo: Vec<(String, crate::session::state::DbOptions)>,
+    /// changed: (name, the previous options, the new ones), put back when it rolls back.
+    pub db_options_undo: Vec<(String, crate::session::state::DbOptions, crate::session::state::DbOptions)>,
     /// It exported snapshots (pg_export_snapshot), which go when it ends.
     exported: bool,
     /// A prepared transaction (PREPARE TRANSACTION): its commit checks ran when it prepared.
@@ -1815,11 +1809,6 @@ impl TxnState {
             let rc = &self.read_catalog;
             if let Some(now) = self.db.with_catalog(|now| (!rc.as_ref().is_some_and(|rc| Arc::ptr_eq(rc, now))).then(|| now.clone())) {
                 self.read_catalog = Some(now);
-            }
-            if let Some(rc) = &self.read_catalog
-                && !self.stmt_catalog.as_ref().is_some_and(|s| Arc::ptr_eq(s, rc))
-            {
-                self.stmt_catalog = Some(rc.clone());
             }
         }
         self.stmt_snapshot = needs_snapshot;
@@ -2270,18 +2259,12 @@ impl TxnState {
 
     /// Replace the catalog (DDL), made from `from` (the catalog the command started from):
     /// a first change records it as the base a commit merges from when other DDL committed
-    /// meanwhile (which may have happened while the command ran).
-    pub fn set_catalog_from(&mut self, c: Catalog, from: &Arc<Catalog>) -> Result<()> {
+    /// meanwhile (which may have happened while the command ran). It's written at commit.
+    /// (There is no way to set one without what it was made from: with the database's catalog of
+    /// that moment for its base, a role change on its way into another database took a table
+    /// committed there since it had read the catalog for one it had dropped.)
+    pub fn set_catalog_from(&mut self, mut c: Catalog, from: &Arc<Catalog>) -> Result<()> {
         let from = &from.with_detached();
-        if self.catalog_base.is_none() && self.catalog.is_none() {
-            self.catalog_base = Some(from.version);
-            self.catalog_base_cat = Some(from.clone());
-        }
-        self.set_catalog(c)
-    }
-
-    /// Replace the catalog (DDL). It's written at commit.
-    pub fn set_catalog(&mut self, mut c: Catalog) -> Result<()> {
         if self.read_only {
             bail!(
                 READ_ONLY_SQL_TRANSACTION,
@@ -2289,9 +2272,8 @@ impl TxnState {
             );
         }
         if self.catalog_base.is_none() {
-            let base = self.stmt_catalog.take().unwrap_or_else(|| self.db.catalog());
-            self.catalog_base = Some(base.version);
-            self.catalog_base_cat = Some(base);
+            self.catalog_base = Some(from.version);
+            self.catalog_base_cat = Some(from.clone());
         }
         c.unview();
         // The tables this change invalidates the relcache entries of: this session forgets its
@@ -2317,10 +2299,6 @@ impl TxnState {
     pub fn set_catalog_inplace(&mut self, mut c: Catalog, from: &Arc<Catalog>) -> Result<()> {
         let from = &from.with_detached();
         c.unview();
-        if self.catalog_base.is_none() && self.catalog.is_none() {
-            self.catalog_base = Some(from.version);
-            self.catalog_base_cat = Some(from.clone());
-        }
         if self.read_only {
             bail!(
                 READ_ONLY_SQL_TRANSACTION,
@@ -2328,9 +2306,8 @@ impl TxnState {
             );
         }
         if self.catalog_base.is_none() {
-            let base = self.stmt_catalog.take().unwrap_or_else(|| self.db.catalog());
-            self.catalog_base = Some(base.version);
-            self.catalog_base_cat = Some(base);
+            self.catalog_base = Some(from.version);
+            self.catalog_base_cat = Some(from.clone());
         }
         c.bump();
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
@@ -2365,11 +2342,14 @@ impl TxnState {
     /// it moves onto the database's current catalog if only shared-catalog updates were
     /// committed since this transaction's DDL began (`c` must carry those already).
     pub fn replace_catalog(&mut self, mut c: Catalog, rebase: bool) -> Result<()> {
+        // (The catalog first: a commit says it is a local one before any catalog has its changes,
+        // so one that got into `cur_cat` is seen. Read after, a table committed between the two was
+        // in the base and not in `c`: dropped by this commit.)
+        let cur_cat = self.db.catalog();
         if rebase
             && let Some(base) = self.catalog_base
             && self.db.last_local.load(Ordering::Acquire) <= base
         {
-            let cur_cat = self.db.catalog();
             let cur = cur_cat.version;
             self.catalog_base = Some(cur);
             self.catalog_base_cat = Some(cur_cat);
@@ -5550,6 +5530,7 @@ impl TxnState {
         }
         let est_undo = &self.est_undo;
         let told = std::cell::Cell::new(false);
+        let publish = self.publish;
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
             crate::storage::refuse_at("check")?;
             // Other DDL committed since this transaction's began: its catalog changes are
@@ -5573,6 +5554,12 @@ impl TxnState {
                     writes.extend(persist::writes(&cur, &merged)?);
                 }
                 *catalog.borrow_mut() = Some(Arc::new(merged));
+            }
+            // (Before the next commit, which holds this one's changes whatever it is, can publish them:
+            // `replace_catalog`. As it was published itself, a shared-catalog update after it could
+            // be first, and passed for the only change there had been.)
+            if !publish && let Some(c) = catalog.borrow().as_deref() {
+                db.last_local.fetch_max(c.version, Ordering::AcqRel);
             }
             if strict {
                 for k in &keys {
@@ -5611,7 +5598,6 @@ impl TxnState {
             crate::storage::refuse_at("checked")
         };
         let db2 = &self.db;
-        let publish = self.publish;
         // A new catalog is published under the commit lock, with the data (`check` may have
         // merged it onto the current one).
         let index_since = &self.db.index_since;
@@ -5621,7 +5607,7 @@ impl TxnState {
             }
             if let Some(c) = catalog.borrow_mut().take() {
                 if !publish {
-                    db2.last_local.fetch_max(c.version, Ordering::AcqRel);
+                    crate::engine::hold_at(|| format!("publish a catalog of {}", db2.name));
                 }
                 db2.publish_catalog(ts, c);
             }

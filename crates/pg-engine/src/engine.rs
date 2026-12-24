@@ -343,12 +343,14 @@ pub(crate) fn hold_at(point: impl FnOnce() -> String) {
         return;
     }
     let point = point();
-    if h.0.as_deref() != Some(&point) {
+    // (Several points, by `|`: each let go once it is named no more.)
+    let held = |h: &Option<String>| h.as_deref().is_some_and(|at| at.split('|').any(|p| p == point));
+    if !held(&h.0) {
         return;
     }
     h.1 += 1;
     let until = std::time::Instant::now() + Duration::from_secs(60);
-    while h.0.as_deref() == Some(&point) && std::time::Instant::now() < until {
+    while held(&h.0) && std::time::Instant::now() < until {
         drop(h);
         std::thread::sleep(Duration::from_millis(2));
         h = HOLD.lock();
@@ -1215,13 +1217,14 @@ impl Engine {
             }
             let mut c: Catalog = (*cur).clone();
             shared.apply(&mut c, &dbs, version);
+            hold_at(|| format!("shared catalogs of {}", db.name));
             let mut txn = db.begin(
                 Isolation::ReadCommitted,
                 false,
                 Arc::new(AtomicBool::new(false)),
             );
             txn.publish = true;
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &cur)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1573,10 +1576,11 @@ impl Engine {
     /// Record `db`'s index key format.
     fn set_index_key_format(db: &Arc<Database>, format: u32) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.index_key_format = format;
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1641,14 +1645,15 @@ impl Engine {
     /// index key format 4 (`Catalog::bpchar_legacy_keys`), which writers keep up: ready.
     fn mark_index(db: &Arc<Database>, oid: u32, legacy: bool) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             let Some(ix) = c.index(oid).map(|ix| (**ix).clone()) else { return Ok(()) };
             if legacy {
                 c.bpchar_legacy_keys.insert(oid);
             }
             c.put_index(crate::catalog::Index { valid: false, not_ready: !legacy, ..ix });
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1683,10 +1688,11 @@ impl Engine {
     /// Record `db`'s table storage format.
     fn set_storage_format(db: &Arc<Database>, format: u32) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.storage_format = format;
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -2038,13 +2044,14 @@ impl Engine {
         }
         Self::upgrade_batch(db, &mut |txn| {
             txn.delete(staged.clone())?;
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.indexes.insert(pix.oid, Arc::new(pix.clone()));
             for (_, moved) in &others {
                 c.indexes.insert(moved.oid, Arc::new(moved.clone()));
             }
             c.tables.insert(oid, Arc::new(nt.clone()));
-            txn.set_catalog(c)
+            txn.set_catalog_from(c, &from)
         })?;
         // Its models were of the old keys: laid out again when next needed.
         let mut forget: Vec<u32> = vec![oid];
@@ -2092,6 +2099,46 @@ impl Engine {
             let writes = crate::catalog::persist::downgrade_writes(&db.catalog())?;
             db.store.commit(writes, |_| Ok(()))?;
             out.push(entry.name.clone());
+        }
+        Ok(out)
+    }
+
+    /// What each database's store holds of tables and indexes its catalog doesn't have (`roll-engine
+    /// --find-lost-tables`): a line each. A DROP deletes its records with the catalog's entry, so
+    /// these are of a table another commit wrote over: until a364-57, one committed in a database
+    /// while a role change came into it. Nothing is changed.
+    pub fn lost_tables(&self) -> Result<Vec<String>> {
+        let entries: Vec<DbEntry> = self.registry.lock().databases.clone();
+        let mut out = Vec::new();
+        for entry in entries {
+            let db = self.open_db(&entry)?;
+            let (cat, ts) = (db.catalog(), db.store.visible_ts());
+            // (Table 0 is the engine's own records; index 0 a table's rows, the last their large
+            // values.)
+            let mut from = crate::storage::keys::index_prefix(1, 0);
+            while let Some(first) = db.store.scan_raw(&from, &[], ts).next().transpose()? {
+                let word = |at: usize| first.0.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                let (table, index) = (word(0), word(4));
+                let prefix = crate::storage::keys::index_prefix(table, index);
+                let end = crate::storage::keys::prefix_end(&prefix);
+                let known = cat.index_table(table).is_some_and(|t| matches!(index, 0 | crate::storage::toast::SPACE) || t.indexes.iter().chain(&t.pkey_index).any(|i| cat.indexes.get(i).is_some_and(|x| x.id == index)));
+                if !known {
+                    let (mut n, mut bytes) = (0u64, 0u64);
+                    for r in db.store.scan_raw(&prefix, &end, ts) {
+                        let (k, v) = r?;
+                        n += 1;
+                        bytes += (k.len() + v.len()) as u64;
+                    }
+                    let what = match (cat.index_table(table), index) {
+                        (None, crate::storage::toast::SPACE) => format!("large values of the table with oid {table}: the catalog has no such table"),
+                        (Some(t), _) => format!("index {index} of table {} (oid {table}): the catalog has no such index", t.name),
+                        (None, 0) => format!("table with oid {table}: the catalog has no such table"),
+                        (None, _) => format!("index {index} of the table with oid {table}: the catalog has neither"),
+                    };
+                    out.push(format!("{}: {n} records, {bytes} bytes of {what}", entry.name));
+                }
+                from = end;
+            }
         }
         Ok(out)
     }
@@ -2389,6 +2436,15 @@ impl Engine {
         .detail(Self::others_detail(n))
     }
 
+    /// pg_database_datname_index.
+    fn name_free(r: &Registry, name: &str) -> Result<()> {
+        if r.databases.iter().any(|d| d.name == name) {
+            return Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_database_datname_index\"")
+                .detail(format!("Key (datname)=({name}) already exists.")));
+        }
+        Ok(())
+    }
+
     fn others_detail(n: usize) -> String {
         if n == 1 {
             "There is 1 other session using the database.".to_string()
@@ -2543,9 +2599,9 @@ impl Cluster for Engine {
             .map(|d| d.owner.clone())
     }
 
-    fn set_database_owner(&self, name: &str, owner: &str) -> Result<()> {
+    fn set_database_owner(&self, name: &str, was: Option<&str>, owner: &str) -> Result<()> {
         let mut r = self.registry.lock();
-        if let Some(d) = r.databases.iter_mut().find(|d| d.name == name) {
+        if let Some(d) = r.databases.iter_mut().find(|d| d.name == name && was.is_none_or(|w| d.owner == w)) {
             d.owner = owner.to_string();
         }
         self.save(&r)
@@ -2569,6 +2625,10 @@ impl Cluster for Engine {
         let Some(d) = r.databases.iter_mut().find(|d| d.oid == oid) else {
             return Ok(());
         };
+        // (Another VACUUM of the database may have come further since the caller looked.)
+        if d.min_mxid.is_some_and(|now| crate::txn::multixact::precedes(m.multi, now.multi)) {
+            return Ok(());
+        }
         d.min_mxid = Some(m);
         self.save(&r)
     }
@@ -2578,10 +2638,12 @@ impl Cluster for Engine {
         r.databases.iter().filter(|d| d.oid != oid).map(|d| d.min_mxid.map_or(0, |m| m.bound)).min()
     }
 
-    fn set_database_options(&self, name: &str, options: DbOptions) -> Result<()> {
+    fn change_database_options(&self, name: &str, from: DbOptions, to: DbOptions, undo: bool) -> Result<()> {
         let mut r = self.registry.lock();
         if let Some(d) = r.databases.iter_mut().find(|d| d.name == name) {
-            d.set_options(options);
+            let mut now = d.options();
+            now.change(from, to, undo);
+            d.set_options(now);
         }
         self.save(&r)
     }
@@ -2750,6 +2812,12 @@ impl Cluster for Engine {
             db.store.close()?;
         }
         let mut r = self.registry.lock();
+        // (Another session may have taken the name while the files were copied.)
+        if let Err(e) = Self::name_free(&r, name) {
+            drop(r);
+            let _ = crate::storage::durable::remove_dir_all(&dir);
+            return Err(e);
+        }
         let mut entry = DbEntry {
             name: name.into(),
             oid,
@@ -2877,6 +2945,7 @@ impl Cluster for Engine {
         }
         let closed = self.close_now(entry.oid, |n| Self::busy(from, n))?;
         let mut r = self.registry.lock();
+        Self::name_free(&r, to)?;
         if let Some(d) = r.databases.iter_mut().find(|d| d.oid == entry.oid) {
             d.name = to.to_string();
         }

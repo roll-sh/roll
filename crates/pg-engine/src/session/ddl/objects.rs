@@ -2657,7 +2657,7 @@ impl Ddl<'_, '_> {
                 let r = super::Ddl::new(&child, self.sql).run(&node);
                 self.ctx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
                 r?;
-                self.cat = (*self.ctx.catalog()).clone();
+                self.reload_catalog();
             }
             Ok(())
         })();

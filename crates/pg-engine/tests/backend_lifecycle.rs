@@ -142,6 +142,84 @@ fn a_connection_waits_for_its_own_database_only() {
         }
         rows(&mut admin, "ALTER ROLE held_role CONNECTION LIMIT 5");
         started(connect_and_ask(&e, 15, "held_open", limit), "5", "a connection opening a database closed through a role change");
+        // A database's options are each set by themselves, and a rollback puts back its own only.
+        // (Each wrote all of them as it had read them.)
+        let options = "SELECT datconnlimit || ' ' || datallowconn || ' ' || datistemplate FROM pg_database WHERE datname = 'held_open'";
+        let mut other = e.connect(19, "postgres", "postgres", "t").unwrap();
+        rows(&mut admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9");
+        rows(&mut other, "ALTER DATABASE held_open IS_TEMPLATE true");
+        rows(&mut admin, "ROLLBACK");
+        assert_eq!(rows(&mut other, options), ["-1 true true"]);
+        rows(&mut admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9");
+        rows(&mut other, "ALTER DATABASE held_open CONNECTION LIMIT 8");
+        rows(&mut admin, "ROLLBACK");
+        assert_eq!(rows(&mut other, options), ["8 true true"]);
+        drop(other);
+        e.shutdown();
+        drop(admin);
+        drop(e);
+
+        // A role change comes into the catalog of a database where a new table is just being
+        // committed. (`held_for_test` counts who has come to a point held.)
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), password: None, ..EngineOptions::default() }).unwrap();
+        let mut admin = e.connect(1, "postgres", "postgres", "admin").unwrap();
+        rows(&mut admin, "CREATE DATABASE held");
+        rows(&mut admin, "CREATE ROLE held_role");
+        // (Opening it brings it up to date: before the holds.)
+        let open = e.connect(8, "held", "postgres", "t").unwrap();
+        let held = |n: usize, what: &str| {
+            let at = Instant::now();
+            while pg_engine::engine::held_for_test() < n {
+                assert!(at.elapsed() < Duration::from_secs(20), "{what} never came");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let ended = |got: std::sync::mpsc::Receiver<Vec<String>>, what: &str| drop(got.recv_timeout(Duration::from_secs(20)).expect(what));
+        let tables = |pid: i32, want: &str, what: &str| {
+            let sql = "SELECT string_agg(relname, ' ' ORDER BY relname) FROM pg_class WHERE relname ~ '^made'";
+            started(connect_and_ask(&e, pid, "held", sql), want, what);
+        };
+        // Made from the catalog before the table's, and committed after it. (It took the catalog
+        // of its commit for the one it was made from: the table was gone, for good.)
+        pg_engine::engine::hold_for_test(Some("publish a catalog of held|shared catalogs of held"));
+        let made = connect_and_ask(&e, 2, "held", "CREATE TABLE made_1(a int)");
+        held(1, "the new table's commit");
+        let change = connect_and_ask(&e, 3, "postgres", "ALTER ROLE held_role CONNECTION LIMIT 7");
+        held(2, "the role change");
+        pg_engine::engine::hold_for_test(Some("shared catalogs of held"));
+        ended(made, "the new table");
+        pg_engine::engine::hold_for_test(None);
+        ended(change, "the role change");
+        tables(4, "made_1", "a table committed while a role change came into its database");
+        // Published first, with the table in it, and DDL from before both commits after it. (That
+        // took the role change's for the only catalog since its own, and for its base.)
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (done, older) = std::sync::mpsc::channel();
+        let e2 = e.clone();
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut s = e2.connect(5, "held", "postgres", "t").unwrap();
+                let _ = done.send(rows(&mut s, "BEGIN; CREATE TABLE made_2(a int)"));
+                wait.recv().unwrap();
+                let _ = done.send(rows(&mut s, "COMMIT"));
+            })
+            .unwrap();
+        older.recv_timeout(Duration::from_secs(20)).expect("the older transaction's table");
+        pg_engine::engine::hold_for_test(Some("publish a catalog of held"));
+        let made = connect_and_ask(&e, 6, "held", "CREATE TABLE made_3(a int)");
+        held(1, "the new table's commit");
+        rows(&mut admin, "ALTER ROLE held_role CONNECTION LIMIT 8");
+        go.send(()).unwrap();
+        held(2, "the older transaction's commit");
+        pg_engine::engine::hold_for_test(None);
+        ended(older, "the older transaction's commit");
+        ended(made, "the new table");
+        tables(7, "made_1 made_2 made_3", "tables published after a role change that has one of them");
+        // (A table so lost leaves its rows in the store: `roll-engine --find-lost-tables`.)
+        assert_eq!(e.lost_tables().unwrap(), Vec::<String>::new());
+        drop(open);
         e.shutdown();
     });
 }

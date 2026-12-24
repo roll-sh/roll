@@ -290,6 +290,17 @@ impl Prepared {
     }
 }
 
+/// A transaction that rolls back puts back the owners and options it gave databases, where no other
+/// session changed them since.
+fn undo_database_changes(cluster: &dyn state::Cluster, t: &mut Txn) {
+    for (name, was, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
+        let _ = cluster.set_database_owner(&name, Some(&owner), &was);
+    }
+    for (name, was, new) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
+        let _ = cluster.change_database_options(&name, new, was, true);
+    }
+}
+
 /// Capture SET LOCAL before transaction cleanup. Only the leader needs
 /// the sibling count, taken at flush time.
 fn commit_settings(state: &SessionState, txn: &mut Txn) {
@@ -1142,12 +1153,7 @@ impl Session {
             Some(t) => {
                 let mut t = t.into_inner();
                 stats = std::mem::take(&mut t.pgstat);
-                for (name, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
-                    let _ = self.state.cluster.set_database_owner(&name, &owner);
-                }
-                for (name, o) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
-                    let _ = self.state.cluster.set_database_options(&name, o);
-                }
+                undo_database_changes(&*self.state.cluster, &mut t);
                 t.rollback();
                 committed_notify(&self.state, false, &[]);
                 Ok(())
@@ -4732,12 +4738,7 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         committed_notify(ctx.sess, r.is_ok(), &notes);
         r
     } else {
-        for (name, owner) in std::mem::take(&mut old.db_owner_undo).into_iter().rev() {
-            let _ = ctx.sess.cluster.set_database_owner(&name, &owner);
-        }
-        for (name, o) in std::mem::take(&mut old.db_options_undo).into_iter().rev() {
-            let _ = ctx.sess.cluster.set_database_options(&name, o);
-        }
+        undo_database_changes(&*ctx.sess.cluster, &mut old);
         old.rollback();
         committed_notify(ctx.sess, false, &[]);
         Ok(None)

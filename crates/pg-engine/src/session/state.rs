@@ -59,7 +59,8 @@ pub trait Cluster: Send + Sync {
     fn database_owner(&self, _name: &str) -> Option<String> {
         None
     }
-    fn set_database_owner(&self, _name: &str, _owner: &str) -> Result<()> {
+    /// Database `name`'s owner is now `owner`, if it is `was` (when given: what a rollback puts back).
+    fn set_database_owner(&self, _name: &str, _was: Option<&str>, _owner: &str) -> Result<()> {
         Err(crate::error::unsupported("ALTER DATABASE OWNER"))
     }
     /// pg_database.datminmxid of database `oid` in its own MultiXactIds, with the bound it puts
@@ -81,7 +82,9 @@ pub trait Cluster: Send + Sync {
     fn database_options(&self, _oid: u32) -> DbOptions {
         DbOptions::default()
     }
-    fn set_database_options(&self, _name: &str, _options: DbOptions) -> Result<()> {
+    /// The options that differ between `from` and `to` are now `to`'s, not the others, which another
+    /// session may have changed since `from` was read (`DbOptions::change`).
+    fn change_database_options(&self, _name: &str, _from: DbOptions, _to: DbOptions, _undo: bool) -> Result<()> {
         Err(crate::error::unsupported("ALTER DATABASE"))
     }
     /// Commit `txn`; the engine also takes changes to the cluster-wide catalogs (roles,
@@ -180,6 +183,21 @@ pub struct DbOptions {
     pub allow_connections: bool,
     /// DATCONNLIMIT_UNLIMITED, a limit, or DATCONNLIMIT_INVALID_DB.
     pub conn_limit: i32,
+}
+
+impl DbOptions {
+    /// What differs between `from` and `to`, made as `to` has it; with `undo`, only what is still
+    /// as `from` has it.
+    pub fn change(&mut self, from: DbOptions, to: DbOptions, undo: bool) {
+        fn set<T: PartialEq>(now: &mut T, from: T, to: T, undo: bool) {
+            if from != to && (!undo || *now == from) {
+                *now = to;
+            }
+        }
+        set(&mut self.is_template, from.is_template, to.is_template, undo);
+        set(&mut self.allow_connections, from.allow_connections, to.allow_connections, undo);
+        set(&mut self.conn_limit, from.conn_limit, to.conn_limit, undo);
+    }
 }
 
 /// datconnlimit's "no limit".

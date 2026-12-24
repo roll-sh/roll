@@ -670,7 +670,6 @@ impl crate::txn::TxnState {
         self.lock_timeout = None;
         self.deadline = None;
         self.lo_descs.clear();
-        self.stmt_catalog = None;
         drop(std::mem::take(&mut self.journal));
         // (Of what DDL that read the newest rows left, only its new indexes matter now, for
         // COMMIT PREPARED: it runs no statement, its commit checks nothing, and the pins of
