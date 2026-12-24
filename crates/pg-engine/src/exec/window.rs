@@ -127,11 +127,9 @@ fn chained(calls: &[WindowCall], presorted: &[String], ctx: &ExecCtx) -> bool {
     }
 }
 
-/// The calls' windows in the order PostgreSQL's WindowAggs compute them (bottom first,
-/// select_active_windows's, as `run_windows` orders them): each window's calls and the keys
-/// its input is sorted on (partition keys, then order keys). None when a partition key
-/// compares under a nondeterministic collation.
-fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>, Vec<NeedKey>)>> {
+/// The calls of each window (the same partitioning, ordering and frame), in the order
+/// PostgreSQL's WindowAggs compute them, bottom first (select_active_windows).
+fn window_groups(calls: &[WindowCall]) -> Vec<Vec<usize>> {
     use crate::sql::binder::optimize::pseudo_constant;
     let mut wins: Vec<(String, Vec<usize>)> = Vec::new();
     for (ci, call) in calls.iter().enumerate() {
@@ -188,9 +186,18 @@ fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>
         }
         unique_orders[b].len().cmp(&unique_orders[a].len())
     });
-    let mut out = Vec::with_capacity(wins.len());
-    for wi in sequence {
-        let call0 = &calls[wins[wi].1[0]];
+    sequence.into_iter().map(|wi| std::mem::take(&mut wins[wi].1)).collect()
+}
+
+/// The calls' windows in the order PostgreSQL's WindowAggs compute them (bottom first,
+/// select_active_windows's, as `run_windows` orders them): each window's calls and the keys
+/// its input is sorted on (partition keys, then order keys). None when a partition key
+/// compares under a nondeterministic collation.
+fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>, Vec<NeedKey>)>> {
+    use crate::sql::binder::optimize::pseudo_constant;
+    let mut out = Vec::new();
+    for calls_of in window_groups(calls) {
+        let call0 = &calls[calls_of[0]];
         let part_exprs: Vec<crate::sql::expr::Expr> = call0.partition_by.iter().filter(|e| !pseudo_constant(e)).cloned().collect();
         let colls = partition_collations(&part_exprs, ctx);
         let mut need: Vec<NeedKey> = Vec::new();
@@ -209,7 +216,7 @@ fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>
                 need.push(NeedKey { key: k.clone(), coll: None, repr });
             }
         }
-        out.push((std::mem::take(&mut wins[wi].1), need));
+        out.push((calls_of, need));
     }
     Some(out)
 }
@@ -412,6 +419,7 @@ impl Node for WindowNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if !self.started {
             self.started = true;
+            self.fix_offsets(ctx)?;
             self.stream = streamed_partitions(&self.calls, &self.presorted, ctx);
             // (EXPLAIN ANALYZE counts the store of a partition that fits by `count_store`, of
             // one streamed as the stream holds it: `Streamed::record`.)
@@ -498,7 +506,48 @@ impl Node for WindowNode {
     }
 }
 
+/// A window function that ignores its frame (optimize_window_clauses).
+fn frameless(c: &WindowCall) -> bool {
+    use WinKind::*;
+    matches!(c.func, WinFunc::Builtin(RowNumber | Rank | DenseRank | PercentRank | CumeDist | Ntile))
+}
+
 impl WindowNode {
+    /// The frames' offsets, evaluated and checked once before the input is read, and constants
+    /// from here on: each WindowAgg evaluates its own when it is first asked for a row
+    /// (calculate_frame_offsets), so the last window's come first. A window whose functions all
+    /// ignore the frame gets the plain one (optimize_window_clauses).
+    fn fix_offsets(&mut self, ctx: &ExecCtx) -> Result<()> {
+        use crate::sql::expr::Expr;
+        fn offsets(c: &WindowCall) -> impl Iterator<Item = (&Expr, bool)> {
+            [(&c.frame.start, true), (&c.frame.end, false)].into_iter().filter_map(|(b, start)| match b {
+                FrameBound::Preceding(e) | FrameBound::Following(e) => Some((e, start)),
+                _ => None,
+            })
+        }
+        // (Constants that are right show nothing.)
+        let fixed = |c: &WindowCall| offsets(c).all(|(e, start)| matches!(e, Expr::Const(..)) && offset_value(e, ctx, c.frame.unit, start).is_ok());
+        if self.calls.iter().all(fixed) {
+            return Ok(());
+        }
+        for cs in window_groups(&self.calls).into_iter().rev() {
+            let mut frame = self.calls[cs[0]].frame.clone();
+            if cs.iter().all(|&c| frameless(&self.calls[c])) {
+                (frame.unit, frame.start, frame.end) = (FrameUnit::Rows, FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
+                frame.exclude = FrameExclude::NoOthers;
+            }
+            for (b, start) in [(&mut frame.start, true), (&mut frame.end, false)] {
+                if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
+                    *e = Expr::Const(offset_value(e, ctx, frame.unit, start)?, e.ty());
+                }
+            }
+            for c in cs {
+                self.calls[c].frame = frame.clone();
+            }
+        }
+        Ok(())
+    }
+
     /// The streamed partition's next row; None once it is out (it is released).
     #[inline(never)]
     fn stream_next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
@@ -910,84 +959,14 @@ fn run_windows(
 ) -> Result<Vec<usize>> {
     use crate::sql::binder::optimize::pseudo_constant;
     let n = rows.len();
-    // Windows: calls sharing partitioning, ordering and frame.
-    let mut wins: Vec<(String, Vec<usize>)> = Vec::new();
-    for (ci, call) in calls.iter().enumerate() {
-        let part: Vec<String> = call
-            .partition_by
-            .iter()
-            .filter(|e| !pseudo_constant(e))
-            .map(|e| key_repr(e, false, false))
-            .collect();
-        let order: Vec<String> = call
-            .order_by
-            .iter()
-            .map(|k| key_repr(&k.expr, k.desc, k.nulls_first))
-            .collect();
-        let spec = format!("{part:?}{order:?}{:?}", call.frame);
-        match wins.iter_mut().find(|w| w.0 == spec) {
-            Some(w) => w.1.push(ci),
-            None => wins.push((spec, vec![ci])),
-        }
-    }
-    // select_active_windows (as EXPLAIN orders them).
-    let mut refs: Vec<String> = Vec::new();
-    let mut ref_of = |e: &crate::sql::expr::Expr| {
-        let k = format!("{e:?}");
-        match refs.iter().position(|r| *r == k) {
-            Some(i) => i,
-            None => {
-                refs.push(k);
-                refs.len() - 1
-            }
-        }
-    };
-    let mut unique_orders: Vec<Vec<(usize, bool, bool)>> = Vec::new();
-    for (_, cs) in &wins {
-        let call = &calls[cs[0]];
-        for k in &call.order_by {
-            ref_of(&k.expr);
-        }
-        for e in &call.partition_by {
-            ref_of(e);
-        }
-        let mut u: Vec<(usize, bool, bool)> = Vec::new();
-        for e in &call.partition_by {
-            let x = (ref_of(e), false, false);
-            if !u.contains(&x) {
-                u.push(x);
-            }
-        }
-        for k in &call.order_by {
-            let x = (ref_of(&k.expr), k.desc, k.nulls_first);
-            if !u.contains(&x) {
-                u.push(x);
-            }
-        }
-        unique_orders.push(u);
-    }
-    let mut sequence: Vec<usize> = (0..wins.len()).collect();
-    sequence.sort_by(|&a, &b| {
-        for (x, y) in unique_orders[a].iter().zip(&unique_orders[b]) {
-            let o = y
-                .0
-                .cmp(&x.0)
-                .then(x.1.cmp(&y.1).reverse())
-                .then(x.2.cmp(&y.2).reverse());
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        unique_orders[b].len().cmp(&unique_orders[a].len())
-    });
     let mut order: Vec<usize> = (0..n).collect();
     let mut sorted: Vec<String> = presorted.to_vec();
     // (No window's results yet: rows that are the same are the same in every way.)
     let mut first = true;
     // (The calls of the windows computed so far: the tuples of a WindowAgg above carry them.)
     let mut done: Vec<usize> = Vec::new();
-    for (si, wi) in sequence.into_iter().enumerate() {
-        let call0 = &calls[wins[wi].1[0]];
+    for (si, calls_of) in window_groups(calls).into_iter().enumerate() {
+        let call0 = &calls[calls_of[0]];
         let part_exprs: Vec<&crate::sql::expr::Expr> = call0
             .partition_by
             .iter()
@@ -1140,7 +1119,7 @@ fn run_windows(
         // (Each partition's peer groups, found by its first call: the window's calls share
         // its ORDER BY.)
         let mut peers: Vec<Option<Vec<(usize, usize)>>> = vec![None; parts.len()];
-        for &ci in &wins[wi].1 {
+        for &ci in &calls_of {
             let call = &calls[ci];
             // (Call ci's results: its column of them, row i's at i.)
             let out = &mut results[ci * n..(ci + 1) * n];
@@ -1158,10 +1137,10 @@ fn run_windows(
             }
         }
         if let Some(st) = store.as_deref_mut() {
-            let w = Win { si, calls: &wins[wi].1, done: &done, order: &order, parts: &parts, peers: &peers, okeys: &okeys };
+            let w = Win { si, calls: &calls_of, done: &done, order: &order, parts: &parts, peers: &peers, okeys: &okeys };
             count_store(st, &w, calls, rows, results, ctx)?;
         }
-        done.extend_from_slice(&wins[wi].1);
+        done.extend_from_slice(&calls_of);
         first = false;
     }
     Ok(order)
@@ -2003,6 +1982,7 @@ fn partition_with(
                         let (s, e) = frame(i)?;
                         let mut found = Value::Null;
                         let mut visit = |p: usize| -> Result<bool> {
+                            ctx.check()?;
                             if excluded(call, i, p, peers) {
                                 return Ok(false);
                             }
@@ -2056,6 +2036,7 @@ fn partition_with(
                 let mut st = new_state(agg, direct.clone())?;
                 let mut fed = 0usize;
                 for i in 0..m {
+                    ctx.check()?;
                     let (_, e) = frame(i)?;
                     while fed < e {
                         feed(agg, &mut st, &rows[part[fed]], ctx)?;
@@ -2066,16 +2047,41 @@ fn partition_with(
                     out[part[i]] = v;
                 }
             } else {
+                // eval_windowaggregates: while the frame's head stays, the state goes on, the rows
+                // new to the frame fed to it, and a row whose frame's end the last one's covers has
+                // its result; a head that moves starts it again.
+                let goes_on = call.frame.exclude == FrameExclude::NoOthers && !agg.distinct && agg.order_by.is_empty();
+                let end_reuses = matches!(call.frame.end, FrameBound::UnboundedFollowing | FrameBound::CurrentRow);
+                // The state to go on with: the frame's head it began at, and the first row not fed.
+                let mut kept: Option<(usize, usize, super::agg::AggState)> = None;
+                let mut ahead = (m > 0).then(|| frame(0));
                 for i in 0..m {
-                    let (s, e) = frame(i)?;
-                    let mut st = new_state(agg, direct.clone())?;
-                    for p in s..e {
-                        if excluded(call, i, p, peers) {
+                    let (s, e) = ahead.take().expect("the row's frame")?;
+                    // (An error of the next row's frame is that row's.)
+                    ahead = (i + 1 < m).then(|| frame(i + 1));
+                    let stays = goes_on && matches!(&ahead, Some(Ok((next, _))) if *next == s);
+                    let (mut st, mut upto) = match kept.take() {
+                        Some((_, upto, st)) if end_reuses && s <= i && upto > i => {
+                            out[part[i]] = out[part[i - 1]].clone();
+                            kept = stays.then_some((s, upto, st));
                             continue;
                         }
-                        feed(agg, &mut st, &rows[part[p]], ctx)?;
+                        Some((_, upto, st)) if upto > s => (st, upto),
+                        _ => (new_state(agg, direct.clone())?, s),
+                    };
+                    while upto < e {
+                        ctx.check()?;
+                        if goes_on || !excluded(call, i, upto, peers) {
+                            feed(agg, &mut st, &rows[part[upto]], ctx)?;
+                        }
+                        upto += 1;
                     }
-                    out[part[i]] = finish(agg, st, ctx)?;
+                    if stays {
+                        out[part[i]] = snapshot_result(agg, &mut st, ctx)?;
+                        kept = Some((s, upto, st));
+                    } else {
+                        out[part[i]] = finish(agg, st, ctx)?;
+                    }
                 }
             }
         }
@@ -2385,4 +2391,77 @@ fn partition_collations(
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Engine, EngineOptions};
+    use crate::session::Session;
+
+    fn session() -> (tempfile::TempDir, std::sync::Arc<Engine>, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Engine::open(EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "window-test").unwrap();
+        s.query(
+            "CREATE TABLE w (i int, g int, h int, r float8, pad text);
+             ALTER TABLE w ALTER pad SET STORAGE PLAIN;
+             INSERT INTO w SELECT k, k % 3, nullif(k / 4, 2), CASE k WHEN 5 THEN 'NaN' WHEN 6 THEN 'Infinity' WHEN 7 THEN '-Infinity' ELSE k / 3::float8 END,
+               repeat('x', 6000) FROM generate_series(1, 24) k;
+             CREATE SEQUENCE seq",
+        )
+        .unwrap();
+        (dir, eng, s)
+    }
+
+    fn rows(s: &mut Session, sql: &str) -> String {
+        match s.query(sql) {
+            Ok(r) => format!("{:?}", r.last().unwrap().rows),
+            Err(e) => format!("{} {}", e.code, e.message),
+        }
+    }
+
+    /// A partition computed at once and one streamed past work_mem give the same results and
+    /// run a volatile argument as often, whatever the frame: with its end before its start,
+    /// peers, NULL and NaN keys, and an exclusion.
+    #[test]
+    fn a_partition_streamed_gives_what_it_does_at_once() {
+        let (_dir, eng, mut s) = session();
+        let bounds = ["UNBOUNDED PRECEDING", "3 PRECEDING", "0 PRECEDING", "CURRENT ROW", "0 FOLLOWING", "2 FOLLOWING", "UNBOUNDED FOLLOWING"];
+        let place = |b: &str| if b.ends_with("PRECEDING") { 0 } else if b == "CURRENT ROW" { 1 } else { 2 };
+        let mut n = 0;
+        for over in ["ORDER BY i", "ORDER BY h, i / 9", "ORDER BY r DESC", "PARTITION BY g ORDER BY h, i"] {
+            for unit in ["ROWS", "RANGE", "GROUPS"] {
+                for (a, start) in bounds.iter().enumerate().take(6) {
+                    for end in &bounds[1..] {
+                        let offset = |b: &str| b.starts_with(|c: char| c.is_ascii_digit());
+                        if place(start) > place(end) || unit == "RANGE" && over.contains("h, ") && (offset(start) || offset(end)) {
+                            continue;
+                        }
+                        n += 1;
+                        let exclude = ["", "EXCLUDE CURRENT ROW", "", "EXCLUDE GROUP", "", "EXCLUDE TIES"][(n + a) % 6];
+                        // (Peers come in no order of their own: what depends on it is left out.)
+                        let ties = over.contains("i / 9");
+                        if ties && unit == "ROWS" {
+                            continue;
+                        }
+                        let calls = ["sum(i)", "max(i)", "count(h)", "sum(nextval('seq') * 0 + i)", "array_agg(i)", "first_value(i)", "last_value(i)", "nth_value(i, 2)", "lag(i)"][..if ties { 4 } else { 9 }]
+                            .iter()
+                            .map(|f| format!("{f} OVER w"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let sql = format!("SELECT i, length(pad), {calls} FROM w WINDOW w AS ({over} {unit} BETWEEN {start} AND {end} {exclude}) ORDER BY i");
+                        let mut got = Vec::new();
+                        for mem in ["64MB", "64kB"] {
+                            s.query(&format!("SET work_mem = '{mem}'; ALTER SEQUENCE seq RESTART")).unwrap();
+                            got.push((rows(&mut s, &sql), rows(&mut s, "SELECT last_value, is_called FROM seq")));
+                        }
+                        assert_eq!(got[0], got[1], "{sql}");
+                        assert!(got[0].0.starts_with("[["), "{sql}: {}", got[0].0);
+                    }
+                }
+            }
+        }
+        drop(s);
+        eng.shutdown();
+    }
 }

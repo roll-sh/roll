@@ -14,7 +14,7 @@
 //! aggregate over a frame from the partition's start grows, one with a moving
 //! implementation runs it (`window::Moving`), any other starts again each row.
 
-use super::agg::{AggState, feed, finish, new_state, peek};
+use super::agg::{AggState, feed, new_state, peek};
 use super::spill::{RowReader, TempAcct, TempCleanup, TempFile, put_row};
 use super::window::{Moving, MovingState, offset_value, range_stop};
 use super::workmem::{BLCKSZ, MINIMAL_TUPLE_DATA_OFFSET, StoreMem, minimal_tuple_len_cols};
@@ -333,6 +333,9 @@ pub(super) struct Part {
     moving: Vec<Option<MovingRun>>,
     /// first_value's and nth_value's last results, and the row they were read at (by call).
     fixed: Vec<Option<(usize, Value)>>,
+    /// The frame's head the restarted aggregates began at, and the first row not fed to them.
+    from: usize,
+    upto: usize,
     /// Each builtin's mark (by call).
     marks: Vec<usize>,
     cleanup: Rc<TempCleanup>,
@@ -376,6 +379,8 @@ impl Part {
             results: vec![None; n],
             moving: (0..n).map(|_| None).collect(),
             fixed: vec![None; n],
+            from: 0,
+            upto: 0,
             marks: vec![0; n],
             cleanup: ctx.temp_cleanup.clone(),
         }
@@ -695,6 +700,8 @@ impl Part {
             Some(m) => (s.min(m), e.min(m)),
             None => (s, e),
         };
+        // (An empty frame whose end is before its start: what the tail pointer is on stays.)
+        let tail = e;
         let e = e.max(s);
         // The results.
         let mut out: Vec<Value> = Vec::with_capacity(spec.funcs.len());
@@ -719,22 +726,35 @@ impl Part {
                 self.fed += 1;
             }
         }
-        // (Aggregates that start again: one pass over the frame's rows for all of them.)
-        let mut restarted: Vec<Option<AggState>> = Vec::new();
+        // Aggregates that start again when the frame's head moves, one pass over its rows for all
+        // of them (eval_windowaggregates: while it stays, the rows new to it are fed to the
+        // states; a row whose frame's end the last one's covers has its results).
+        let mut stands = false;
         if spec.funcs.contains(&Func::Agg(AggMode::Restart)) {
-            for (f, c) in spec.funcs.iter().zip(calls) {
-                restarted.push(match (f, &c.func) {
-                    (Func::Agg(AggMode::Restart), WinFunc::Agg(agg)) => Some(new_state(agg, eval_all(&agg.direct, &[], ctx)?)?),
-                    _ => None,
-                });
+            let on = spec.exclude == FrameExclude::NoOthers && r > 0 && self.from == s && self.upto > s;
+            stands = on && matches!(spec.end, Bound::Unbounded | Bound::CurrentRow) && s <= r && self.upto > r;
+            if !on {
+                (self.from, self.upto) = (s, s);
+                for ((f, c), st) in spec.funcs.iter().zip(calls).zip(self.states.iter_mut()) {
+                    if let (Func::Agg(AggMode::Restart), WinFunc::Agg(agg)) = (f, &c.func) {
+                        *st = Some(new_state(agg, eval_all(&agg.direct, &[], ctx)?)?);
+                    }
+                }
             }
-            for p in s..e {
+            while !stands && self.upto < e {
+                ctx.check()?;
+                let p = self.upto;
+                self.upto += 1;
                 if self.excluded(spec, p) {
                     continue;
                 }
-                let row = self.at(SCAN, p)?;
-                for (st, c) in restarted.iter_mut().zip(calls) {
-                    if let (Some(st), WinFunc::Agg(agg)) = (st.as_mut(), &c.func) {
+                self.at(SCAN, p)?;
+                let row = match &self.disk {
+                    Some(d) => &d.cursors[SCAN].row,
+                    None => &self.rows[p - self.deleted],
+                };
+                for ((f, c), st) in spec.funcs.iter().zip(calls).zip(self.states.iter_mut()) {
+                    if let (Func::Agg(AggMode::Restart), WinFunc::Agg(agg), Some(st)) = (f, &c.func, st) {
                         feed(agg, st, row, ctx)?;
                     }
                 }
@@ -813,7 +833,14 @@ impl Part {
                 }
                 Func::Agg(AggMode::Restart) => {
                     let WinFunc::Agg(agg) = &c.func else { unreachable!() };
-                    finish(agg, restarted[ci].take().expect("a restarted aggregate"), ctx)?
+                    match &self.results[ci] {
+                        Some((_, v)) if stands => v.clone(),
+                        _ => {
+                            let v = peek(agg, self.states[ci].as_mut().expect("a restarted aggregate"), ctx)?;
+                            self.results[ci] = Some((0, v.clone()));
+                            v
+                        }
+                    }
                 }
                 Func::Agg(AggMode::Moving) => self.moving_next(spec, c, ci, s, e, ctx)?,
             };
@@ -835,7 +862,7 @@ impl Part {
         let excl = spec.exclude != FrameExclude::NoOthers;
         let mut old = r + 1;
         if spec.tail_ptr {
-            old = old.min(e.saturating_add(1));
+            old = old.min(tail.saturating_add(1));
         }
         if spec.head_ptr {
             old = old.min(s + 1);
