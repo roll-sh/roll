@@ -2227,14 +2227,7 @@ impl Ddl<'_, '_> {
         let name = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
         self.note_lock(oid, mode)?;
         self.refresh_catalog()?;
-        // (A transaction that did DDL keeps the catalog it started from: what others changed of
-        // the sequence since is read from theirs, unless this command changed it.)
-        let own = self.cat.sequences.get(&oid);
-        let q = match (own, self.base.sequences.get(&oid)) {
-            (Some(q), Some(b)) if Arc::ptr_eq(q, b) => self.ctx.txn.borrow().sequence_now(oid),
-            _ => own.cloned(),
-        };
-        q.ok_or_else(|| crate::catalog::no_such_relation(None, &name))
+        self.cat.sequences.get(&oid).cloned().ok_or_else(|| crate::catalog::no_such_relation(None, &name))
     }
 
     /// Whether these options leave log_cnt (init_params' reset_state: all but START and
@@ -6008,7 +6001,7 @@ impl Ddl<'_, '_> {
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut last = None;
         loop {
-            let found = self.find_to_drop(kind, parts, missing_ok, false)?;
+            let found = self.find_to_drop(kind, parts, missing_ok)?;
             if last.is_some() && found != last {
                 self.ctx.txn.borrow_mut().release_locks_since(mark);
             }
@@ -6031,25 +6024,19 @@ impl Ddl<'_, '_> {
                 self.note_lock_ok(pp, super::table::lockmode::ACCESS_EXCLUSIVE)?;
             }
             // (The name looked up again once the locks are held: `open_locked`.)
-            let named = self.lock_seen(oid, mode, true)?;
-            if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
-                let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].as_str());
-                let moved = parts.last().is_some_and(|n| self.name_moved(schema, n));
-                return self.find_to_drop(kind, parts, missing_ok && !moved, true);
-            }
+            self.lock_seen(oid, mode, true)?;
             self.refresh_catalog()?;
             last = found;
         }
     }
 
     /// The relation a DROP names, of its kind and the current user's to drop. None: missing
-    /// (`gone`: as another transaction left it), IF EXISTS.
+    /// IF EXISTS.
     fn find_to_drop(
         &mut self,
         kind: pb::ObjectType,
         parts: &[String],
         missing_ok: bool,
-        gone: bool,
     ) -> Result<Option<u32>> {
         use pb::ObjectType as O;
         let name = parts.last().cloned().unwrap_or_default();
@@ -6078,7 +6065,7 @@ impl Ddl<'_, '_> {
                 format!("schema \"{s}\" does not exist"),
             ));
         }
-        let Some(rel) = self.cat.lookup(schema, &name, self.search_path())?.filter(|_| !gone) else {
+        let Some(rel) = self.cat.lookup(schema, &name, self.search_path())? else {
             if missing_ok {
                 self.notice(format!("{what} \"{name}\" does not exist, skipping"));
                 return Ok(None);

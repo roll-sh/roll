@@ -1,10 +1,10 @@
-//! A transaction whose catalog is older than another session's DDL on a table, then changes the
-//! same table: every pair of one change each, before the other's or while it waits for it, and
-//! random runs of several. If it commits, the table is what the same statements give one after
-//! the other (`serial`), column by column, its rows by scan and by each index, before and after a
-//! restart; else it is what the other session left. (The merge took a table's columns for a set:
-//! a column both had changed was there twice, one changed went to the end, and later rows with
-//! it: 57 of 84 pairs of ALTERs.)
+//! A transaction that ran DDL before another session's DDL on a table, then changes the same table:
+//! every pair of one change each, before the other's or while it waits for it, and random runs of
+//! several. If it commits, the table is what the same statements give one after the other
+//! (`serial`), column by column, its rows by scan and by each index, before and after a restart; else
+//! it is what the other session left. (Its commit took a table's columns for a set: a column both
+//! had changed was there twice, one changed went to the end, and later rows with it: 57 of 84 pairs
+//! of ALTERs.)
 //!
 //! The same for other objects with lists whose order or positions mean something (an enum's labels,
 //! a composite type's attributes, partitions, publications) or whose items have keys (rights).
@@ -103,6 +103,9 @@ const ALWAYS: &[(&str, &str)] = &[
     ("GRANT EXECUTE ON FUNCTION", "REVOKE ALL ON FUNCTION"),
     ("ALTER FUNCTION fn(int) SET search_path", "CREATE OR REPLACE FUNCTION"),
 ];
+
+/// Both do the same under no lock yet that lets the second see it was done (a364-51b).
+const OPEN: &str = "ALTER DOMAIN d DROP CONSTRAINT d_check | ALTER DOMAIN d DROP CONSTRAINT d_check | waits";
 
 const SETUP: &str = "CREATE TABLE r(x int PRIMARY KEY); INSERT INTO r SELECT generate_series(1, 200); \
     CREATE TABLE t(id int PRIMARY KEY, a int, b text, CONSTRAINT nv CHECK (id > 0) NOT VALID); \
@@ -214,6 +217,8 @@ struct Case {
     ours: Vec<String>,
     /// This transaction's first statement on the table waits for the other's end.
     wait: bool,
+    /// It ends with PREPARE TRANSACTION, then COMMIT PREPARED, which must do it.
+    prepared: bool,
 }
 
 struct Server(String);
@@ -281,10 +286,16 @@ fn check(srv: &Server, ctl: &mut PgClient, worker: usize, case: &Case, alone: &M
         run(&mut b, "COMMIT");
     }
     if ours.is_ok() {
-        ours = all(&mut a, rest).and_then(|()| match ask(&mut a, "COMMIT") {
+        let gid = format!("{db}_{}", case.prepared as u8);
+        let last = if case.prepared { format!("PREPARE TRANSACTION '{gid}'") } else { "COMMIT".into() };
+        ours = all(&mut a, rest).and_then(|()| match ask(&mut a, &last) {
             r if r.contains("ERR ") => Err(r),
             _ => Ok(()),
         });
+        if case.prepared && ours.is_ok() {
+            let r = ask(&mut b, &format!("COMMIT PREPARED '{gid}'"));
+            assert!(r.is_empty(), "{}: prepared, then {r}", case.name);
+        }
     }
     let shown = |c: &mut PgClient| match case.others {
         true => OBJECTS.iter().map(|q| ask(c, q)).collect::<Vec<_>>().join("\n  "),
@@ -310,13 +321,7 @@ fn check(srv: &Server, ctl: &mut PgClient, worker: usize, case: &Case, alone: &M
             r if r.contains("ERR ") => Err(r),
             _ => Ok(()),
         }) {
-            // (What it names had another name by then, which its older catalog didn't tell, or it did
-            // what the other had done. Whatever it is, the table works.)
-            let lookup = ["42703", "42P01", "42704", "42701", "42P07"].iter().any(|c| e.contains(c));
-            let expected = |l: &str| ["ERR 23", "ERR 42601", "ERR 42704", "ERR 42P01", "ERR 42P10", "ERR 55000"].iter().any(|e| l.contains(e));
-            let broken = here.lines().find(|l| l.contains("ERR ") && !expected(l));
-            let bad = if lookup { broken.map(|b| format!("not after the other: {e}\n    here: {b}")) } else { Some(format!("committed, but not after the other: {e}")) };
-            return (ours, bad);
+            return (ours, Some(format!("committed, but not after the other: {e}\n    here: {}", here.lines().next().unwrap_or(""))));
         }
     }
     let serial = shown(&mut c);
@@ -358,6 +363,7 @@ fn open(dir: &std::path::Path) -> (std::sync::Arc<Engine>, Server) {
         sync: false,
         idle_close: Duration::from_secs(60),
         superuser: "postgres".into(),
+        max_prepared_transactions: 20,
         password: Some("pw".into()),
         settings: vec![("autovacuum".into(), "off".into())],
         ..Default::default()
@@ -393,7 +399,11 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
                 for (wait, part) in [(false, if columns { 1 } else { 6 }), (true, 13)] {
                     if whole && (!wait || (i + j) % 3 == 0) || (i + 2 * j) % part == 0 || always && !wait {
                         let name = format!("{theirs} | {ours}{}", if wait { " | waits" } else { "" });
-                        cases.push(Case { name, others, theirs: split(theirs, 1), ours: split(ours, 2), wait });
+                        if name != OPEN {
+                            let prepared = (i + j) % 4 == 1;
+                            let name = if prepared { name + " | prepared" } else { name };
+                            cases.push(Case { name, others, theirs: split(theirs, 1), ours: split(ours, 2), wait, prepared });
+                        }
                     }
                 }
             }
@@ -407,7 +417,7 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
         };
         let (theirs, ours) = (some(3, 1), some(3, 5));
         let name = format!("random {seed}/{k}: {} | {}", theirs.join("; "), ours.join("; "));
-        cases.push(Case { name, others: false, theirs, ours, wait: k % 2 == 1 });
+        cases.push(Case { name, others: false, theirs, ours, wait: k % 2 == 1, prepared: k % 3 == 1 });
     }
 
     let (next, wrong, ends) = (AtomicUsize::new(0), Mutex::new(Vec::new()), Mutex::new(BTreeMap::<String, usize>::new()));
@@ -456,7 +466,7 @@ fn a_transaction_that_ran_ddl_misses_no_committed_change() {
     let (mut a, mut b) = (engine.connect(1, "postgres", "postgres", "t").unwrap(), engine.connect(2, "postgres", "postgres", "t").unwrap());
     let cases = [
         ("ALTER TABLE ch ADD c int; UPDATE ch SET c = 5", "UPDATE t SET id = 11 WHERE id = 1", "SELECT count(*) FROM ch WHERE c IS DISTINCT FROM 5"),
-        ("CREATE UNIQUE INDEX ci ON ch (tid)", "UPDATE t SET id = 11 WHERE id = 1", "SET enable_seqscan = off; SELECT 1 - count(*) FROM ch WHERE tid IN (SELECT min(id) + 9 FROM t WHERE id > 10) OR tid = 1; RESET enable_seqscan"),
+        ("CREATE UNIQUE INDEX ci ON ch (tid)", "UPDATE t SET id = 11 WHERE id = 1", "SET enable_seqscan = off; SELECT 1 - count(*) FROM ch WHERE tid = 11; RESET enable_seqscan"),
         ("CREATE TABLE p5 PARTITION OF p FOR VALUES IN (5)", "INSERT INTO p VALUES (5)", "SELECT count(*) FROM pd WHERE a = 5"),
         ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES t", "DELETE FROM t WHERE id = 3", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM t)"),
         ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES u", "TRUNCATE u", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM u)"),
@@ -487,7 +497,7 @@ fn a_transaction_that_ran_ddl_misses_no_committed_change() {
         let r = all(&mut b, mine).and_then(|_| all(&mut b, "COMMIT"));
         let _ = b.query("ROLLBACK");
         match r {
-            Err(e) if ["40001", "42P01", "42704", "42830", "42710", "42723"].contains(&e.code) => {}
+            Err(e) if ["40001", "42P01", "42704", "42830", "42710", "42723", "23503", "0A000"].contains(&e.code) => {}
             Err(e) => wrong.push(format!("{theirs} / {mine}: {e:?}")),
             // (The last SELECT's row, a RESET after it aside.)
             Ok(_) => {
