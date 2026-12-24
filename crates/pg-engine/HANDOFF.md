@@ -13990,6 +13990,54 @@ that failed is 55000 "cannot be run" (it read as no rows). `wire.rs` `fetch_from
 Also open: PREPARE TRANSACTION outside a block through Execute leaves the portals bound; TRUNCATE, DROP or ALTER of
 a table a suspended portal reads isn't refused (18.6: 55006).
 
+## Stored definitions keep their built-in objects (cand/a367-56b, 2026-12-24)
+
+SECURITY. Views, policies, CHECKs, defaults, rules, trigger conditions, index expressions and SQL-standard bodies are stored
+as text, a user's names with their schema, built-in ones bare, and were bound under the search path of whoever used
+the object. A role with a schema of its own (`"$user"`, on the default path) could make a better matching
+lower(varchar) and read every row past someone's policy, get past a CHECK, or drop both by dropping its function
+with CASCADE, dependencies being found the same way. Now `binder/pin.rs` names every built-in function, operator,
+collation and reg* literal of a stored text in pg_catalog as it is parsed (`ast::parse_expr`, `ast::parse_stmt`,
+`parse::parse_body`; kept in the parse cache, so once a text). The files don't change. Rules to keep:
+- WRITTEN and STORED definitions are different things, and nothing ever finds out which one a text is from the text. What a
+  statement writes is its tree. The code that creates or changes the object binds it once under the statement's path and
+  makes the stored text of it (`Ddl::store_expr` and its kin in `ddl/stored.rs`: `store_over`, `store_default`,
+  `store_generated`, `store_domain_check`, `store_view_query`, `store_rule`, `store_body`, `store_reprints`), before
+  anything can evaluate it. Every text in the catalog, the one a running DDL statement is changing included, is stored,
+  and `ast::parse_expr` / `parse_stmt` / `parse::parse_body` always pin it: a new reader can't get it wrong. A definition
+  that doesn't bind fails its statement. (The first version, cand/a367-56, kept a set of the statement's own texts:
+  a CHECK with the same words as someone's policy switched that policy's names to the caller's path. Don't go back.)
+- What the engine PRINTS (pg_get_expr's input, ALTER COLUMN TYPE's reprint, a parameter default as it shows) has the
+  session's visibility in it: `Written::Printed`, or `ast::parse_written_expr` when it is bound at once and not kept.
+- Never put a stored text into SQL that is run: the walsender did that with row filters. They are bound now
+  (`Binder::bind_row_filter`; in pg_logical_slot_*_changes too, which sent every row before), and the subscriber clears
+  search_path on its connection, as libpqrcv_connect does: its initial copy ran the filter there under the role's path.
+- Operators a construct implies (IN, BETWEEN, IS DISTINCT FROM, NULLIF, CASE x WHEN, LIKE, USING, IN (SELECT)) are looked for
+  in the operands' own types' schemas (citext's `=`), then pg_catalog: `OpScope::Implied`.
+- Bodies written as strings (SQL, PL/pgSQL) follow the caller's path or their SET, as in PostgreSQL.
+- Types and relations can't be taken over: a built-in type's, system relation's or collation's bare name is always that
+  object here. (18.6 finds a user's own first when the path says so, and a temporary table before pg_class.)
+- Printers show `pg_catalog.lower(...)` where the bare name finds something else (`ruleutils::shown_function`).
+
+Existing databases heal when opened by this version (pg_depend is made from the text), but:
+- An EXPRESSION INDEX (or a unique, exclusion or partial index, a stored generated column, a materialized view) written to
+  while such a function was found holds what it returned. To find candidates: indexes with `indexprs` or `indpred`
+  whose definitions use a name that a function or operator outside pg_catalog also has; to repair, REINDEX them
+  (REFRESH the materialized view, rewrite the column). Nothing does it by itself.
+- Every build until this one stored users' names bare in routines' argument defaults, domains' and views' column defaults
+  and operators in rule conditions. Opening such a database once gives each the schema of the only object with its name
+  (names format 1: `catalog/bare_names.rs`, a catalog change in one transaction). STILL OPEN, and logged as a warning per
+  object: a name several schemas have, still looked for along the caller's path, and a user's name that is a built-in's
+  too, which now means the built-in. Create those again. Also open: a view whose query came from CREATE RULE "_RETURN",
+  and any definition of the builds from 2026-10-20 to 10-24 (before 590cb17106).
+
+A dump of a database with such defaults didn't restore before; it does now, and dumps again the same. Open: a view with
+`ORDER BY x USING <` is printed as stored; EXPLAIN and messages show a user's type named like a built-in one bare.
+
+Tests: goldens a367_56_{objects,unprivileged,users_names,implied_ops,in_ddl,own_names}, `bare_names.rs` (a data directory of the
+build before), `logical_apply.rs` (row filters). The engine's own catalog queries were swept with
+hostile overloads of 42 names: none takes one.
+
 ## What a non-volatile function may run (cand/a367-49, 2026-12-24)
 
 A STABLE or IMMUTABLE function refuses a command that isn't read only (CommandIsReadOnly): anything but a SELECT

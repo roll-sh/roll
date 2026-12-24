@@ -38299,3 +38299,21 @@ The same binaries, client ms a query, best of 2, B/N/B/N, the machine shared:
 | running sum by partition, 300,000 rows | 288 / 246 | 269 / 242 |
 | the same, partitions descending | 314 / 315 | 289 / 302 |
 | `array_agg` over 50 preceding, 40,000 rows | 114 / 107 | 117 / 116 |
+
+## Stored definitions named in pg_catalog (cand/a367-56b, 2026-12-24)
+
+Plain dist, `61eef4af54` against the candidate, lane A, B/N/N/B, foreign load 1.24 and 0.01 cores. The first cell plans and
+runs 15,000 INSERTs into a table with two defaults and two CHECKs and 15,000 SELECTs from a view of lower, upper, CASE and
+BETWEEN, each through EXECUTE; the second runs 400 rounds of CREATE TABLE (six defaults, a generated column, three CHECKs),
+CREATE INDEX on an expression, CREATE VIEW, ALTER TABLE ADD COLUMN and DROP; the third is point_select at 8 clients:
+
+| per | base | new | change |
+|---|---|---|---|
+| statement over stored definitions, instructions | 291,638 / 291,138 | 286,947 / 287,283 | -1.47% |
+| statement over stored definitions, cycles | 303,620 / 293,510 | 295,688 / 300,743 | -0.12% |
+| DDL statement, instructions | 1,643,824 / 1,643,310 | 1,617,272 / 1,617,694 | -1.59% |
+| DDL statement, cycles | 1,522,252 / 1,458,136 | 1,498,194 / 1,502,105 | +0.67% |
+| point select, instructions | 33,849 / 33,855 | 33,834 / 33,808 | -0.09% |
+| point select, cycles | 65,870 / 64,805 | 64,987 / 64,322 | -1.05% |
+
+A name in pg_catalog is looked for there alone, not along the path; the trees are named once, as they enter the parse cache.
