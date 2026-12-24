@@ -693,7 +693,7 @@ pub struct Kept {
     log: Option<Box<crate::repl::log::TxnLog>>,
 }
 
-impl TxnState {
+impl super::TxnState {
     /// Before COMMIT PREPARED: what `restore_prepared` needs should it be refused.
     pub fn kept_prepared(&self) -> Kept {
         Kept {
@@ -845,4 +845,205 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
 #[allow(clippy::type_complexity)]
 fn catalog_records(d: &mut Dec<'_>) -> Result<Vec<(u8, u32, Option<Bytes>)>> {
     (0..d.u64()?).map(|_| Ok((d.u8()?, d.u32()?, d.opt_bytes()?.map(Bytes::copy_from_slice)))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, EngineOptions};
+    use crate::session::Session;
+    use crate::types::Value;
+
+    fn open(dir: &std::path::Path) -> Arc<Engine> {
+        let settings = vec![("wal_level".into(), "logical".into())];
+        Engine::open(EngineOptions { data_dir: dir.into(), max_prepared_transactions: 5, settings, ..Default::default() }).unwrap()
+    }
+
+    fn connect(e: &Arc<Engine>, pid: i32) -> Session {
+        e.connect(pid, "postgres", "postgres", "t").unwrap()
+    }
+
+    /// The last statement's first column, comma-separated.
+    fn get(s: &mut Session, sql: &str) -> String {
+        let r = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.code, e.message));
+        let show = |v: &Value| match v {
+            Value::Text(t) => t.to_string(),
+            v => v.as_i64().map_or_else(|| format!("{v:?}"), |i| i.to_string()),
+        };
+        r.last().map_or_else(String::new, |r| r.rows.iter().map(|r| show(&r[0])).collect::<Vec<_>>().join(","))
+    }
+
+    fn code_of(s: &mut Session, sql: &str) -> &'static str {
+        s.query(sql).err().map_or("", |e| e.code)
+    }
+
+    const SETUP: &str = "CREATE TABLE t (i int PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a'); CREATE SEQUENCE s;
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE ROLE r";
+    const PREPARE: &str = "BEGIN; INSERT INTO t VALUES (2, 'b'); UPDATE t SET v = 'c' WHERE i = 1; CREATE TABLE n (i int);
+        ALTER SEQUENCE s RESTART 50; SELECT nextval('s'); PREPARE TRANSACTION 'p'";
+
+    /// 'p' is prepared and holds what it held: others don't see its rows, nor get past its locks.
+    fn assert_prepared(s: &mut Session, at: &str) {
+        assert_eq!(get(s, "SELECT gid FROM pg_prepared_xacts"), "p", "{at}");
+        assert_eq!(get(s, "SELECT v FROM t ORDER BY i"), "a", "{at}");
+        assert_eq!(get(s, "SELECT last_value FROM s"), "1", "{at}");
+        assert_eq!(code_of(s, "SELECT * FROM n"), "42P01", "{at}");
+        s.query("SET lock_timeout = 30").unwrap();
+        for held in ["UPDATE t SET v = 'x' WHERE i = 1", "INSERT INTO t VALUES (2, 'x')", "SELECT nextval('s')", "LOCK t"] {
+            assert_eq!(code_of(s, held), "55P03", "{at}: {held}");
+        }
+        s.query("RESET lock_timeout").unwrap();
+        assert_eq!(code_of(s, "BEGIN; INSERT INTO t VALUES (3, 'x'); PREPARE TRANSACTION 'p'"), "42710", "{at}");
+    }
+
+    /// Refused at each step before its record is in the WAL, spilled or not, COMMIT PREPARED
+    /// leaves the transaction as it was: finished either way, at once or after a restart.
+    #[test]
+    fn a_refused_commit_prepared_stays_prepared() {
+        for spill in [false, true] {
+            let steps: &[&'static str] = match spill {
+                false => &["start", "catalog", "check", "checked", "append"],
+                true => &["start", "runs", "catalog", "check", "checked"],
+            };
+            let run = |step: &'static str, finish: &str, restart: bool| {
+                let at = format!("{step}, {finish}, spill {spill}, restart {restart}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut e = open(dir.path());
+                let mut s = connect(&e, 1);
+                s.query(SETUP).unwrap();
+                s.query(PREPARE).unwrap();
+                assert_prepared(&mut s, &at);
+                crate::storage::REFUSE_AT.set(step);
+                let err = s.query("COMMIT PREPARED 'p'").unwrap_err();
+                assert_eq!(crate::storage::REFUSE_AT.get(), "", "{at}: the step wasn't reached");
+                assert!(err.message.contains("refused at"), "{at}: {}", err.message);
+                assert!(err.hint.as_deref().is_some_and(|h| h.contains("still prepared")), "{at}");
+                assert_prepared(&mut s, &at);
+                if restart {
+                    drop(s);
+                    e.shutdown();
+                    e = open(dir.path());
+                    s = connect(&e, 1);
+                    assert_prepared(&mut s, &at);
+                }
+                s.query(&format!("{finish} PREPARED 'p'")).unwrap();
+                let (rows, next) = if finish == "COMMIT" { ("c,b", "51") } else { ("a", "1") };
+                assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), rows, "{at}");
+                assert_eq!(get(&mut s, "SELECT nextval('s')"), next, "{at}");
+                assert_eq!(code_of(&mut s, "SELECT * FROM n").is_empty(), finish == "COMMIT", "{at}");
+                assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts; SELECT count(*) FROM pg_locks WHERE NOT fastpath AND pid IS NULL"), "0", "{at}");
+                s.query("UPDATE t SET v = 'z' WHERE i = 1; INSERT INTO t VALUES (9, 'z')").unwrap();
+                drop(s);
+                e.shutdown();
+            };
+            let all = || {
+                for &step in steps {
+                    for (finish, restart) in [("COMMIT", false), ("ROLLBACK", false), ("COMMIT", true), ("ROLLBACK", true)] {
+                        run(step, finish, restart);
+                    }
+                }
+            };
+            if spill { crate::storage::with_txn_spill_bytes(1, all) } else { all() }
+        }
+    }
+
+    /// What another session committed over the same catalog row can't be merged: every try is
+    /// refused, also after a restart, the rows are kept, and the other's change stays.
+    #[test]
+    fn a_catalog_conflict_leaves_the_transaction_prepared() {
+        for (mine, theirs, check, want) in [
+            ("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'", "SELECT f()", "3"),
+            ("ALTER ROLE r SET work_mem = '1MB'", "ALTER ROLE r SET work_mem = '2MB'", "SELECT rolconfig[1] FROM pg_roles WHERE rolname = 'r'", "work_mem=2MB"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut e = open(dir.path());
+            let mut s = connect(&e, 1);
+            s.query(SETUP).unwrap();
+            s.query(&format!("BEGIN; INSERT INTO t VALUES (2, 'b'); {mine}; PREPARE TRANSACTION 'p'")).unwrap();
+            s.query(theirs).unwrap();
+            for round in 0..4 {
+                let err = s.query("COMMIT PREPARED 'p'").unwrap_err();
+                assert_eq!(err.code, "40001", "{mine}, try {round}");
+                assert!(err.hint.as_deref().is_some_and(|h| h.contains("ROLLBACK PREPARED")), "{mine}");
+                assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts"), "p", "{mine}, try {round}");
+                assert_eq!(get(&mut s, "SELECT i FROM t"), "1", "{mine}, try {round}");
+                assert_eq!(get(&mut s, check), want, "{mine}, try {round}");
+                if round == 1 {
+                    drop(s);
+                    e.shutdown();
+                    e = open(dir.path());
+                    s = connect(&e, 1);
+                }
+            }
+            s.query("ROLLBACK PREPARED 'p'").unwrap();
+            assert_eq!(get(&mut s, check), want);
+            s.query("INSERT INTO t VALUES (2, 'again')").unwrap();
+            drop(s);
+            e.shutdown();
+        }
+    }
+
+    /// Whether a commit whose sync failed is in the WAL only recovery knows: the server stops,
+    /// and the transaction is then committed or prepared, whole.
+    #[test]
+    fn a_failed_sync_leaves_the_outcome_to_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        s.query(SETUP).unwrap();
+        s.query(PREPARE).unwrap();
+        s.state.db.store.fail_next_wal_sync();
+        let err = s.query("COMMIT PREPARED 'p'").unwrap_err();
+        assert_eq!(err.severity, crate::error::Severity::Fatal);
+        assert!(err.hint.as_deref().is_none_or(|h| !h.contains("still prepared")), "{:?}", err.hint);
+        assert!(s.query("ROLLBACK PREPARED 'p'").is_err());
+        drop(s);
+        e.shutdown();
+        drop(e);
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        match get(&mut s, "SELECT count(*) FROM pg_prepared_xacts").as_str() {
+            "1" => assert_prepared(&mut s, "after recovery"),
+            _ => assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "c,b"),
+        }
+        drop(s);
+        e.shutdown();
+    }
+
+    /// A state record from before it had what its catalog changes started from.
+    #[test]
+    fn a_state_record_without_its_base_still_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        s.query(SETUP).unwrap();
+        s.query(PREPARE).unwrap();
+        let store = s.state.db.store.clone();
+        let b = store.get(&record_key("p"), store.visible_ts()).unwrap().unwrap();
+        let mut base = Enc::default();
+        {
+            let tp = s.state.db.twophase();
+            let l = tp.list.lock();
+            let t = l[0].txn.as_ref().unwrap();
+            let was = persist::record_changes(t.catalog.as_ref().unwrap(), t.catalog_base_cat.as_ref().unwrap()).unwrap();
+            base.u64(was.len() as u64);
+            for (tag, oid, v) in was {
+                base.u8(tag);
+                base.u32(oid);
+                base.opt_bytes(v.as_deref());
+            }
+        }
+        let old = b.strip_suffix(&base.0[..]).expect("the base is the record's end").to_vec();
+        store.commit(vec![(record_key("p"), Some(old.into()))], |_| Ok(())).unwrap();
+        drop((s, store));
+        e.shutdown();
+        drop(e);
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        assert_prepared(&mut s, "old record");
+        s.query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "c,b");
+        drop(s);
+        e.shutdown();
+    }
 }

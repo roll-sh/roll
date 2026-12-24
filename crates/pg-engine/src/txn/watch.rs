@@ -130,6 +130,14 @@ impl Watch {
         Some(out)
     }
 
+    /// The commit whose writes were just logged was refused: every structure goes, as any may
+    /// have been told of rows that aren't there (and would be again, if it is tried again).
+    pub fn refused(&self) {
+        if self.any.load(Ordering::Acquire) {
+            self.tables.lock().clear();
+        }
+    }
+
     /// Drops `table`'s structures (DDL changed what they derive from).
     pub fn forget(&self, table: u32) {
         if self.any.load(Ordering::Acquire) {

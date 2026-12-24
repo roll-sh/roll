@@ -959,6 +959,22 @@ struct CommitState {
     wal: WalWriter,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The step before its WAL record at which this thread's next commit is refused.
+    pub(crate) static REFUSE_AT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+#[inline(always)]
+pub(crate) fn refuse_at(_step: &str) -> Result<()> {
+    #[cfg(test)]
+    if REFUSE_AT.get() == _step {
+        REFUSE_AT.set("");
+        return Err(internal(format!("refused at {_step}")));
+    }
+    Ok(())
+}
+
 /// The calling session supplies a sibling check only for nonzero
 /// commit_delay. Internal commits use the server's current settings.
 #[derive(Default)]
@@ -2422,6 +2438,7 @@ impl Store {
             ts = self.assigned.load(Ordering::Acquire) + 1;
             // (Written by the fsync that makes it durable, `wait_group`, into space taken
             // now: a full disk fails this commit alone, cleanly.)
+            refuse_at("append")?;
             c.wal.append_reserved(ts, &writes)?;
             self.assigned.store(ts, Ordering::Release);
             self.sync_assigned.store(ts, Ordering::Release);

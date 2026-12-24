@@ -5402,6 +5402,7 @@ impl TxnState {
             self.ssi_finish(false, 0);
             return Err(e);
         }
+        crate::storage::refuse_at("start")?;
         // (The undo log is done with: freed before the commit copies anything.)
         drop(std::mem::take(&mut self.journal));
         // A transaction that wrote nothing (a read-only one): what the path below does with
@@ -5455,7 +5456,7 @@ impl TxnState {
                             return Err(e);
                         }
                     };
-                if let Err(e) = self.link_fresh_buffer(&mut runs) {
+                if let Err(e) = crate::storage::refuse_at("runs").and_then(|()| self.link_fresh_buffer(&mut runs)) {
                     self.refused();
                     return Err(e);
                 }
@@ -5508,7 +5509,7 @@ impl TxnState {
             // The records of what changed since the catalog the DDL started from (the one
             // published now, unless other DDL committed since: `check` then writes the
             // merged catalog's over the current one instead).
-            match self.catalog_writes(c) {
+            match crate::storage::refuse_at("catalog").and_then(|()| self.catalog_writes(c)) {
                 Ok(w) => writes.extend(w),
                 Err(e) => {
                     self.refused();
@@ -5534,7 +5535,9 @@ impl TxnState {
             writes.push((placeholder.clone(), None));
         }
         let est_undo = &self.est_undo;
+        let told = std::cell::Cell::new(false);
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
+            crate::storage::refuse_at("check")?;
             // Other DDL committed since this transaction's began: its catalog changes are
             // carried onto the current catalog (the commit lock is held, so it stays current).
             if let Some(base) = base
@@ -5577,6 +5580,7 @@ impl TxnState {
             }
             // (Under the commit lock, before the writes are visible: `watch`. Range
             // deletions and linked runs change rows the writes don't list.)
+            told.set(true);
             db.watch.committing(writes);
             for (k, _) in writes.iter().filter(|w| crate::storage::rdel::is_marker(&w.0)) {
                 db.watch.committing_table(TxnState::marker_table(k));
@@ -5590,7 +5594,7 @@ impl TxnState {
                 crate::exec::sizing::estkeep::take_rewrites(db, cat, est_undo, writes);
             }
             crate::exec::sizing::estkeep::take(db, catalog.borrow().as_deref(), writes);
-            Ok(())
+            crate::storage::refuse_at("checked")
         };
         let db2 = &self.db;
         let publish = self.publish;
@@ -5686,6 +5690,9 @@ impl TxnState {
         {
             let mut seqs = self.db.seqs.lock();
             new.prepared.iter().for_each(|oid| drop(seqs.remove(oid)));
+        }
+        if let Err(e) = &result && told.get() && e.uncertain_ts == 0 {
+            self.db.watch.refused();
         }
         // (A prepared transaction whose commit is known not to be in the WAL stays as it was, its
         // ids running and its locks held: `Session::finish_prepared` gives it back what this
