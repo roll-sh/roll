@@ -14008,6 +14008,43 @@ Open: in volatile functions these are still unsupported (0A000): CHECKPOINT, SET
 TRANSACTION, COPY with a file, DEALLOCATE, DISCARD, LOAD, PREPARE, and EXPLAIN in a SQL function; OPEN of an INSERT ...
 RETURNING, SHOW or EXPLAIN is refused as no cursor (42P11).
 
+## Windows: frame offsets, frames that stay, partition order (cand/a367-46d, 2026-12-24)
+
+Every window's frame offsets are evaluated and checked once, before any input is read, the last window's first
+(`WindowNode::fix_offsets`), so a bad one fails over no rows too. While a frame's head stays its aggregates go on
+(eval_windowaggregates; in `partition_with` and in winstream), so a frame that doesn't move is linear and a volatile
+argument runs once a row there. A frame whose end is before its start is empty (it was XX000 past work_mem). ntile
+reads its argument once a partition. The window loops see a cancel.
+
+PARTITION BY p ORDER BY p DESC sorts the partitions descending, NULLS as written (transformGroupClause):
+`WindowCall::partition_by` holds SortKeys; a list copied from a named window keeps that window's order.
+`plan::window_sequence` orders several windows by the level's sort group references (`WindowCall::sort_refs`: the query's
+ORDER BY, GROUP BY, DISTINCT, then the windows'), for the executor and EXPLAIN alike. Window definitions
+that nothing uses are analysed.
+
+Against 18.6: 31,278 fuzz queries, none moved away from 18.6's rows and no error lost against the base, 830 moved to
+them; partition order sweep 2,225 of 2,287 row sets (1,367 before), 2,153 of 2,287 plans (1,046).
+
+DELIBERATE DIFFERENCE: a window computes a partition at once, so an error in it comes before the partition's
+rows, and a query whose LIMIT stops before the row that fails errors on roll and works on 18.6. Volatile
+arguments run in another order too. Running a failed partition again as a stream, and volatile windows a row at a
+time, was built and given up after three reviews (cand/a367-46, -46b, -46c; ~/.cache/a367/patches/a367-46c.patch): it
+needed a reviewed list of 1,190 built-ins without effects, and each round broke a query that worked, in the
+end by letting a CREATE TABLE AS that must fail succeed. Of 6,853 fuzz queries with planted errors:
+
+| 18.6 / engine | before | with it |
+|---|---|---|
+| succeeds / error, with a LIMIT | 257 | 58 |
+| succeeds / error, no LIMIT (mostly ntile, fixed above, and the unused column below) | 131 | 57 |
+| succeeds / other rows | 106 | 38 |
+| ERROR / succeeds | 2 | 9 |
+
+Don't take it up again without a new idea for telling which calls have effects.
+
+Open: an unused window column of a FROM subquery is still computed, so it can fail the query; the executor sorts again for
+an ORDER BY the last window's sort gives (other ties under a LIMIT); equal windows of different names show as one;
+GROUP BY keys aren't reordered for the ORDER BY above windows; a backward index scan for NULLS FIRST isn't tried.
+
 ## Built-in function declarations (cand/a367-45, 2026-12-23)
 
 The five pg_proc fields already matched PostgreSQL 18.6. Registration now

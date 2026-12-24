@@ -38255,3 +38255,25 @@ function with one query and 60,000 of a STABLE SQL function run by statement; th
 | statement in a function, cycles | 84,856 / 83,685 | 84,023 / 84,537 | +0.01% |
 | point select, instructions | 32,134 / 32,132 | 32,142 / 32,151 | +0.04% |
 | point select, cycles | 69,323 / 68,562 | 69,167 / 71,588 | +2.09% |
+
+## Window frames that stay, offsets first, partition order (cand/a367-46d, 2026-12-24)
+
+Plain dist, cand/a367-50 (`a23628bfe8`) against the candidate on `f8e9df33c6` (so with the commits between them), lane A,
+B/N/N/B, foreign load 0.21 and 0.32 cores: the analytic window cell (200,000 rows), G a run.
+
+| counter | base | new | change |
+|---|---|---|---|
+| instructions | 1.2440 / 1.2440 | 1.2397 / 1.2397 | -0.35% |
+| cycles | 0.5862 / 0.5943 | 0.5851 / 0.5875 | -0.67% |
+
+The same binaries, client ms a query, best of 2, B/N/B/N, the machine shared:
+
+| query | base | new |
+|---|---|---|
+| `sum(i)` over peers to the end (`RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING`), 30,000 rows, 100 peer groups | 9,558 / 9,356 | 71 / 79 |
+| `sum(i*random())` running, 300,000 rows | 420 / 338 | 337 / 347 |
+| a volatile plpgsql argument, `OVER ()`, 4,000 rows | 28 / 26 | 25 / 26 |
+| `sum(q.i*random()) OVER ()` in 4,000 LATERAL runs | 31 / 27 | 27 / 25 |
+| running sum by partition, 300,000 rows | 288 / 246 | 269 / 242 |
+| the same, partitions descending | 314 / 315 | 289 / 302 |
+| `array_agg` over 50 preceding, 40,000 rows | 114 / 107 | 117 / 116 |
