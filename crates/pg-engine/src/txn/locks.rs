@@ -411,10 +411,11 @@ fn describe(tag: &Tag, db: u32) -> String {
 }
 
 /// One backend's exclusion constraint entries in progress (`State::excl`): (lock key, row
-/// key, writer), and the length at which its ended ones are dropped next.
+/// key, writer, its place among all entries), and the length at which its ended ones are dropped
+/// next.
 #[derive(Default)]
 struct ExclList {
-    entries: Vec<(Vec<u8>, Vec<u8>, KeyHolder)>,
+    entries: Vec<(Vec<u8>, Vec<u8>, KeyHolder, u64)>,
     prune_at: usize,
 }
 
@@ -644,6 +645,8 @@ struct State {
     /// (dropped lazily). By backend, so a check reads only the other backends' entries: a
     /// statement's own thousands of new rows used to be filtered for each of them.
     excl: HashMap<u32, HashMap<u64, ExclList>>,
+    /// How many entries were made so far.
+    excl_made: u64,
     /// Autovacuum workers' backends, with what cancels each one's work.
     autovacuum: HashMap<u64, std::sync::Arc<AtomicBool>>,
     /// Relation keys with a strong lock held or awaited, counted in `strong` (the fast path's
@@ -1781,12 +1784,13 @@ impl LockManager {
         let Some(proc) = s.locks.get(key).and_then(|e| e.holds.iter().find(|h| h.owner == owner)).map(|h| h.proc) else {
             return;
         };
-        let State { locks, excl, .. } = &mut *s;
+        let State { locks, excl, excl_made, .. } = &mut *s;
+        *excl_made += 1;
         let list = excl.entry(con).or_default().entry(proc).or_default();
-        list.entries.push((key.to_vec(), row.to_vec(), kh));
+        list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
         // (Its ended entries dropped as the list doubles: amortized, not per entry.)
         if list.entries.len() >= list.prune_at {
-            list.entries.retain(|(k, _, _)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
+            list.entries.retain(|(k, ..)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
             list.prune_at = (list.entries.len() * 2).max(64);
         }
     }
@@ -1800,7 +1804,7 @@ impl LockManager {
             for p in procs {
                 let Some(list) = by.get_mut(&p) else { continue };
                 // (The entry just added is the last one, or near it.)
-                for (_, _, kh) in list.entries.iter_mut().rev().filter(|(k, _, _)| k == key) {
+                for (_, _, kh, _) in list.entries.iter_mut().rev().filter(|(k, ..)| k == key) {
                     kh.token = None;
                 }
             }
@@ -1808,7 +1812,9 @@ impl LockManager {
     }
 
     /// The entries in progress of exclusion constraint `con` that backends other than `proc`
-    /// are writing: (row key, writer). (Ended writers' entries go.)
+    /// are writing: (row key, writer). (Ended writers' entries go.) In the order they were made,
+    /// as an index scan meets them: of two that conflict with a new row its writer waits for the
+    /// first. (By backend, it waited for the later one, whose session could be waiting for it.)
     pub fn excl_entries(&self, con: u32, proc: u64) -> Vec<(Vec<u8>, KeyHolder)> {
         let mut s = self.state.lock();
         let State { locks, excl, .. } = &mut *s;
@@ -1818,19 +1824,20 @@ impl LockManager {
             if *p == proc {
                 return true;
             }
-            list.entries.retain(|(k, _, _)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
+            list.entries.retain(|(k, ..)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
             out.extend(
                 list.entries
                     .iter()
-                    .filter(|(k, _, _)| locks.get(k).is_some_and(|e| e.holds.iter().any(|h| h.proc != proc)))
-                    .map(|(_, row, kh)| (row.clone(), kh.clone())),
+                    .filter(|(k, ..)| locks.get(k).is_some_and(|e| e.holds.iter().any(|h| h.proc != proc)))
+                    .map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))),
             );
             !list.entries.is_empty()
         });
         if by.is_empty() {
             excl.remove(&con);
         }
-        out
+        out.sort_unstable_by_key(|(n, _)| *n);
+        out.into_iter().map(|(_, e)| e).collect()
     }
 
     /// The in-progress entry another backend than `proc` holds unique key lock `key` for:
