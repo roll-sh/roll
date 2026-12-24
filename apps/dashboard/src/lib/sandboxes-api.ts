@@ -65,6 +65,8 @@ export interface Sandbox {
   account: string | null;
   /** The plan limit behind `error`, when it was one. */
   plan_limit: PlanLimit | null;
+  /** The sandbox (`sbx_…`) it was made as a copy of. */
+  copy_of?: string | null;
 }
 
 /**
@@ -96,12 +98,16 @@ export interface SandboxList {
   enabled: boolean;
   /** They run in this server's own Docker, so they reach its network (a gateway there). */
   local: boolean;
+  /** A new one can start as a copy of another (`NewSandbox.copy_of`). */
+  copies?: boolean;
 }
 
 export interface NewSandbox {
   name?: string;
   /** A size's name; the default size when left out. */
   size?: string;
+  /** Start with the files, tools, projects and variables of this one (`sbx_…`), at its size. */
+  copy_of?: string;
   /** Passed to the sandbox only (e.g. `ANTHROPIC_API_KEY`); never returned. */
   env?: Record<string, string>;
   /** A workspace project of the owner's own namespace (`prj_…`): its namespace pays. */
@@ -184,6 +190,7 @@ export const sandboxD = obj<Sandbox>({
   project: withDefault(nullable(str), () => null),
   account: withDefault(nullable(str), () => null),
   plan_limit: withDefault(nullable(planLimitD), () => null),
+  copy_of: withDefault(nullable(str), () => null),
 });
 
 export const sandboxListD = obj<SandboxList>({
@@ -194,6 +201,7 @@ export const sandboxListD = obj<SandboxList>({
   asleep_free_gb: withDefault(nullable(int), () => null),
   enabled: withDefault(bool, () => false),
   local: withDefault(bool, () => false),
+  copies: withDefault(bool, () => false),
 });
 
 const createdD = obj<CreatedSandbox>({ sandbox: sandboxD, machine: machineD });
@@ -304,6 +312,21 @@ export function planLimitOf(e: unknown): PlanLimit | null {
 export const canStart = (s: Sandbox) => s.desired !== "deleted" && s.status === "stopped";
 /** A sandbox the owner can stop (an asleep one already is). */
 export const canStop = (s: Sandbox) => s.desired === "running" && (s.status === "running" || s.status === "creating" || s.status === "starting");
+
+/** A sandbox another can start as a copy of: made, and not failed or on its way out. */
+export const canCopy = (s: Sandbox) => s.desired !== "deleted" && s.status !== "creating" && s.status !== "failed" && s.status !== "deleting";
+
+/** Names for `count` copies of `name`: `build-2`, `build-3`… counting on from it, past the ones taken. */
+export function copyNames(name: string, count: number, taken: Iterable<string>): string[] {
+  const used = new Set(taken);
+  const [, stem, n] = /^(.*?)(?:-(\d{1,6}))?$/s.exec(name)!;
+  const out: string[] = [];
+  for (let i = Math.max(2, Number(n ?? 1) + 1); out.length < count; i++) {
+    const next = `${stem}-${i}`;
+    if (!used.has(next)) out.push(next);
+  }
+  return out;
+}
 
 export function sandboxUpdateNote(s: Sandbox): string | null {
   if (!s.update_available) return null;

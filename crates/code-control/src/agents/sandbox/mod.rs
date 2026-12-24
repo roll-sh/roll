@@ -503,11 +503,15 @@ pub struct SandboxSpec {
     /// The billing account its machine goes in (`org_…`, `usr_…`, or [`ROLL_ACCOUNT`]): set for a
     /// backend that [bills accounts](SandboxBackend::bills_accounts), empty for the others.
     pub account: String,
+    /// The backend's id of the sandbox it starts as a copy of.
+    pub copy_of: Option<String>,
+    /// Of a copy, which starts with the env of the sandbox it's of under its own: those it doesn't.
+    pub unset: Vec<String>,
 }
 
 impl std::fmt::Debug for SandboxSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).field("account", &self.account).finish()
+        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).field("account", &self.account).field("copy_of", &self.copy_of).finish()
     }
 }
 
@@ -563,6 +567,9 @@ pub enum BackendState {
     Sleeping,
     /// On its way between states (starting, stopping, restarting): look again later.
     Busy,
+    /// Asked to run, and no server took it: none has room (`full`), or the ones that tried
+    /// failed. It's asked again at every look, so it comes up as soon as one does.
+    Waiting { full: bool, why: String },
     Failed(String),
     /// The backend has no such sandbox.
     Gone,
@@ -572,6 +579,8 @@ pub enum BackendState {
 /// its codes, anything about roll's account there). The backend's own words go to the server's
 /// log (`reconcile`'s `note`).
 pub(crate) const TRANSIENT: &str = "Its host isn't answering right now. roll keeps trying.";
+/// No server has room for it now: it waits its turn, and roll asks again at every look.
+pub(crate) const NO_ROOM: &str = "Every server is full right now. It starts by itself as soon as there's room.";
 /// The backend refused what was asked (a create, a start, a stop): it stays as it was.
 pub(crate) const REFUSED: &str = "Its host refused that. Try again later, or delete it and make another.";
 /// The backend says the sandbox failed, or no longer has it.
@@ -582,6 +591,9 @@ pub enum BackendError {
     /// Worth trying again (network, capacity, a state in transition).
     #[error("{0}")]
     Transient(String),
+    /// No server has room for it now: tried again at every look.
+    #[error("{0}")]
+    NoRoom(String),
     /// Won't work as asked (refused, misconfigured).
     #[error("{0}")]
     Permanent(String),
@@ -600,7 +612,7 @@ impl BackendError {
     /// Worth trying again at the next look.
     pub fn transient(&self) -> bool {
         match self {
-            BackendError::Transient(_) => true,
+            BackendError::Transient(_) | BackendError::NoRoom(_) => true,
             BackendError::Permanent(_) | BackendError::Ours(_) => false,
             BackendError::Limited(l, _) => l.transient(),
         }
@@ -672,6 +684,10 @@ pub trait SandboxBackend: Send + Sync {
     async fn refresh_image(&self) -> Result<bool, BackendError> {
         Ok(false)
     }
+    /// Learn again what it can do now ([`Self::copies`]): its servers are updated on their own.
+    async fn refresh_features(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// Read the actual image with the state, including for sandboxes made before it was recorded.
     async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
         Ok((self.status(backend_id).await?, None))
@@ -701,6 +717,10 @@ pub trait SandboxBackend: Send + Sync {
     }
     /// Delete it and its data. One that's already gone counts as deleted.
     async fn delete(&self, backend_id: &str) -> Result<(), BackendError>;
+    /// Whether a new sandbox can start as a copy of another's disk ([`SandboxSpec::copy_of`]).
+    fn copies(&self) -> bool {
+        false
+    }
     /// Whether what it makes is in a billing account (roll's machines): then the reconciler picks
     /// the account ([`SandboxSpec::account`]), asks roll billing before each create, and moves a
     /// machine whose account changed ([`SandboxBackend::move_account`]).
@@ -904,7 +924,7 @@ mod tests {
             assert!(SandboxConfig::from_lookup(move |k: &str| (k == bad.0).then(|| bad.1.to_string())).is_err(), "{bad:?}");
         }
         // A spec's env values never show in Debug output either.
-        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into(), account: String::new() };
+        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into(), account: String::new(), copy_of: None, unset: Vec::new() };
         let d = format!("{spec:?}");
         assert!(d.contains("ROLL_AGENT_TOKEN") && !d.contains("rlm_secret"), "{d}");
     }

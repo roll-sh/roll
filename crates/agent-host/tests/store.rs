@@ -1,4 +1,4 @@
-//! The entity store: newest seq per record, tombstones, receipts, reopening.
+//! The entity store: newest seq per record, tombstones, receipts, reopening, starting as a copy.
 
 use agent_host::store::{Receipt, Store};
 use agent_proto::*;
@@ -84,4 +84,74 @@ fn survives_reopen_with_receipts_and_thread_state() {
     assert_eq!(state["native"], "abc");
     assert_eq!(store.prune_receipts(11).unwrap(), 2);
     assert_eq!(store.begin_command("owner", "cmd-1", 13).unwrap(), Receipt::New);
+}
+
+/// A sandbox made as a copy of another starts on that one's disk (docs/code/agents.md, "Copies").
+#[test]
+fn a_copied_machine_keeps_the_projects_and_nothing_of_the_other_machine() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = agent_host::config::Config::load_from(home.path().to_path_buf()).unwrap();
+    let sign_ins = || {
+        for dir in ["gateway", "pool"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+            std::fs::write(home.path().join(dir).join("sign-in"), "secret").unwrap();
+        }
+    };
+    let kept = || ["gateway", "pool"].iter().any(|d| home.path().join(d).exists());
+    let projects = |store: &Store| -> Vec<(String, String)> {
+        let list = store.list(EntityKind::Project).unwrap().into_iter();
+        list.map(|e| match e {
+            Entity::Project(p) => (p.id.0, p.path),
+            e => panic!("{e:?}"),
+        })
+        .collect()
+    };
+    let thread = ThreadId("thr_x".into());
+    sign_ins();
+    {
+        let store = Store::open(&config.db_path()).unwrap();
+        store.put(vec![project("prj_a", "a")], |_| {}).unwrap();
+        store.begin_command("owner", "cmd-1", 10).unwrap();
+        store.put_thread_state(&thread, &serde_json::json!({"native": "abc"})).unwrap();
+        store.put_setting("seal_key", &"the-other-machines-private-key").unwrap();
+        // Its own machine: nothing goes.
+        agent_host::copied::settle(&config, &store).unwrap();
+        assert_eq!(projects(&store)[0].0, "prj_a");
+        assert!(kept());
+    }
+
+    config.copy = Some("mch_copy".into());
+    let first = {
+        let store = Store::open(&config.db_path()).unwrap();
+        agent_host::copied::settle(&config, &store).unwrap();
+        let now = projects(&store);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].1, "/src/a");
+        assert_ne!(now[0].0, "prj_a", "the other machine still has that project");
+        assert!(store.thread_state::<serde_json::Value>(&thread).unwrap().is_none());
+        assert!(store.setting::<String>("seal_key").unwrap().is_none());
+        assert_eq!(store.begin_command("owner", "cmd-1", 11).unwrap(), Receipt::New);
+        assert!(!kept());
+        // Not left behind in the file either.
+        for f in ["agent.db", "agent.db-wal"] {
+            let bytes = std::fs::read(home.path().join(f)).unwrap_or_default();
+            assert!(!bytes.windows(30).any(|w| w == b"the-other-machines-private-key"), "{f}");
+        }
+        now
+    };
+
+    // Once: what it does from then on is its own, sign-ins too.
+    sign_ins();
+    let store = Store::open(&config.db_path()).unwrap();
+    store.put_setting("seal_key", &"its-own").unwrap();
+    agent_host::copied::settle(&config, &store).unwrap();
+    assert_eq!(projects(&store), first);
+    assert_eq!(store.setting::<String>("seal_key").unwrap().as_deref(), Some("its-own"));
+    assert!(kept());
+
+    // A copy of the copy is another machine again.
+    config.copy = Some("mch_copy_of_copy".into());
+    agent_host::copied::settle(&config, &store).unwrap();
+    assert_ne!(projects(&store), first);
+    assert!(!kept());
 }

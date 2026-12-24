@@ -243,6 +243,41 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets everything but the usable projects, which become new ones, and keeps `setting` =
+    /// `value` to say so, in one transaction: how many projects ([`crate::copied`]).
+    pub fn start_as_copy(&self, setting: &str, value: &str) -> anyhow::Result<usize> {
+        let projects: Vec<Entity> = self
+            .list(EntityKind::Project)?
+            .into_iter()
+            .filter_map(|e| match e {
+                Entity::Project(mut p) if p.clone_status.is_none() => {
+                    p.id = agent_proto::ProjectId::from_suffix(&format!("{:016x}", rand::random::<u64>()));
+                    Some(Entity::Project(p))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut db = self.db();
+        // What's deleted leaves the file too, its write-ahead log included.
+        db.pragma_update(None, "secure_delete", "ON")?;
+        let tx = db.transaction()?;
+        tx.execute_batch("DELETE FROM entities; DELETE FROM receipts; DELETE FROM thread_state; DELETE FROM settings;")?;
+        let mut seq = tx.query_row("SELECT value FROM counters WHERE name = 'seq'", [], |r| r.get::<_, i64>(0))?;
+        for p in &projects {
+            seq += 1;
+            tx.execute(
+                "INSERT INTO entities (kind, id, thread, removed, seq, json) VALUES ('project', ?1, NULL, 0, ?2, ?3)",
+                params![p.id(), seq, serde_json::to_string(p)?],
+            )?;
+        }
+        tx.execute("UPDATE counters SET value = ?1 WHERE name = 'seq'", [seq])?;
+        tx.execute("INSERT INTO settings (key, json) VALUES (?1, ?2)", params![setting, serde_json::to_string(value)?])?;
+        tx.commit()?;
+        db.pragma_update(None, "secure_delete", "OFF")?;
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(projects.len())
+    }
+
     /// A setting the daemon keeps (never mirrored as a record).
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
         let json: Option<String> = self.db().query_row("SELECT json FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;

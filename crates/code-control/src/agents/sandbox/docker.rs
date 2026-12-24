@@ -439,6 +439,8 @@ mod tests {
             size: super::super::default_sizes()[0].clone(),
             env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into(),
             account: String::new(),
+            copy_of: None,
+            unset: Vec::new(),
         };
         let a = d.run_args(&spec, "/tmp/x.env").await.join(" ");
         for want in [

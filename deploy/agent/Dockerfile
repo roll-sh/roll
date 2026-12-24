@@ -87,10 +87,20 @@ FROM node:24-trixie-slim
 ARG CODEX_VERSION=0.164.0
 ARG CLAUDE_CODE_VERSION=2.1.310
 # tini reaps what agents leave behind and forwards SIGTERM so `roll agent up` stops cleanly.
-# The rest is what coding agents reach for from their shell.
+# The rest is what coding agents reach for from their shell. `agent` can't install packages
+# (it's never root), so what a project needs to compile is here: C and C++, the headers most
+# native modules link, cmake, Python's venv and headers, and rustup, whose first `cargo` gets the
+# project's own Rust. mold is the linker: GNU ld takes over twice its memory and is what a big
+# build fills a sandbox with (`-fuse-ld=bfd` still picks GNU's).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tini git openssh-client ripgrep curl less procps jq unzip xz-utils make python3 locales \
+      build-essential mold pkg-config cmake libssl-dev zlib1g-dev protobuf-compiler \
+      python3-dev python3-venv python3-pip rustup \
+      gh sqlite3 postgresql-client rsync zip wget file \
+ && ln -s /usr/bin/mold /usr/local/bin/ld \
+ && mkdir -p /etc/rustup \
+ && printf 'version = "12"\ndefault_toolchain = "stable"\nprofile = "minimal"\n' > /etc/rustup/settings.toml \
  && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g --omit=dev "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \

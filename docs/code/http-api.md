@@ -2685,9 +2685,12 @@ GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest fir
        asleep_free_gb /* sleeping disk the owner's plan has for free, GB kept all month (docs/billing.md, "Plans"); past it
          hourly.stopped is charged; null where roll billing doesn't charge for sandboxes */,
        enabled /* false: sandboxes are off (creating one is a 503) */,
-       local /* they run in this server's own Docker, so they reach its network (a gateway, docs/code/gateway.md) */}
+       local /* they run in this server's own Docker, so they reach its network (a gateway, docs/code/gateway.md) */,
+       copies /* a new one can start as a copy of another (copy_of) */}
        Answers name a price only: never where a sandbox runs, what it costs roll, or a markup.
-POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
+POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */,
+       copy_of? /* sbx_…: start with that one's disk and env, at its size (docs/code/agents.md, "Copies") */,
+       env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
        project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
        role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
@@ -2704,6 +2707,9 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: 
        is made); 422 at the owner's limit (deleting ones count until gone), without ROLL_SECRET_KEY on the
        server, or a project that isn't of the owner's namespace (an org's owner on the org's projects, a
        person's on their own); 503 sandboxes are off, or project without the workspace.
+       With copy_of, env goes over that one's, and its values from roll secrets stay their copier's (read
+       again as they may now). 400 with secrets or another size, 404 not one of the owner's, 409 it isn't up
+       yet, it failed or it's being deleted, 422 this server's backend can't copy.
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
@@ -2739,6 +2745,7 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */,
            project? /* the workspace project it was made for */,
            account? /* roll's machines: the billing account its machine is in (org_…, usr_…, roll), as last made or moved */,
+           copy_of? /* the sandbox (sbx_…) it was made as a copy of */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,

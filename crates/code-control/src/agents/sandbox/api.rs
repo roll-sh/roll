@@ -61,6 +61,7 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         "updated_at": s.updated_at,
         "last_active_at": s.last_active_at,
         "project": s.project,
+        "copy_of": s.copy_of,
     })
 }
 
@@ -149,6 +150,7 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
         "unlimited": max >= crate::agents::store::MAX_MACHINES as u32,
         "enabled": code.sandboxes.backend.is_some(),
         "local": code.sandboxes.local(),
+        "copies": code.sandboxes.backend.as_ref().is_some_and(|b| b.copies()),
     })))
 }
 
@@ -162,7 +164,7 @@ fn requested_size<'a>(code: &'a Code, value: Option<&Value>) -> Result<&'a Size>
     .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))
 }
 
-/// `POST …/sandboxes {name?, size?, env?, secrets?, project?, role?, color?, tags?, temporary?}`: a
+/// `POST …/sandboxes {name?, size?, copy_of?, env?, secrets?, project?, role?, color?, tags?, temporary?}`: a
 /// machine and its sandbox (with the machine's role, colour, tags and lifetime, as `PATCH
 /// …/machines/{machine}` takes them), created
 /// in the background (`status: creating` until the backend runs it). On roll's machines it bills
@@ -181,7 +183,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
     let o = chat::owner(&code, &caller, &owner)?;
     let name = machine_name(b.get("name"), "sandbox")?;
     let cfg = &code.config.sandboxes;
-    let size = requested_size(&code, b.get("size"))?.clone();
+    let mut size = requested_size(&code, b.get("size"))?.clone();
     if let Some(bot) = caller.bot() {
         if b.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size"))) {
             return Err(Error::Invalid("A bot can request a sandbox by name and size only.".into()));
@@ -203,6 +205,28 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
         Some(_) => return Err(Error::Invalid("project is a workspace project's id".into())),
     };
     let backend = code.sandboxes.backend.clone().ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
+    // `copy_of: sbx_…`: it starts with that one's disk, at its size.
+    let copy = match b.get("copy_of") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(source)) => {
+            let source = find(&code, &o.id, source)?;
+            if !backend.copies() || source.backend != backend.name() {
+                return Err(Error::Unprocessable("sandboxes can't be copied on this server".into()));
+            }
+            if source.backend_id.is_none() || source.desired == Desired::Deleted || source.status == agent_proto::SandboxStatus::Failed {
+                return Err(Error::Conflict(format!("{} can't be copied: it isn't up yet, it failed or it's being deleted", source.name)));
+            }
+            if b.get("size").is_some_and(|v| !v.is_null()) && size.name != source.size.name {
+                return Err(Error::Invalid(format!("a copy has the size of the sandbox it's of ({})", source.size.name)));
+            }
+            if b.get("secrets").is_some_and(|v| !v.is_null()) {
+                return Err(Error::Invalid("a copy has the secrets of the sandbox it's of".into()));
+            }
+            size = source.size.clone();
+            Some(source)
+        }
+        Some(_) => return Err(Error::Invalid("copy_of is a sandbox's id".into())),
+    };
     let sealer = code.ai.sealer.as_ref().ok_or_else(|| Error::Unprocessable("sandboxes need ROLL_SECRET_KEY on the server".into()))?;
     if let Some(p) = &project {
         code.check_sandbox_project(&o.id, &o.name, p)?;
@@ -240,6 +264,15 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
         let keys = values.into_keys().filter(|k| !env.contains_key(k)).collect();
         secrets_from = Some(store::SecretsFrom { project: revealed.project, environment: environment.to_string(), keys });
     }
+    // A copy starts with the env of the sandbox it's of. Its values from roll secrets stay
+    // whoever copied them's: read again as they may now, and taken out once they may not.
+    if let Some(source) = copy.as_ref().filter(|s| s.secrets_dropped.is_none()) {
+        secrets_by = source.secrets_by.clone();
+        secrets_from = source.secrets_from.clone().map(|mut f| {
+            f.keys.retain(|k| !env.contains_key(k));
+            f
+        });
+    }
     let api_url = cfg.api_url.clone().unwrap_or_else(|| code.config.api_url.clone());
     let mut full = env;
     // A plain http:// URL is the operator's own choice (local development): `roll` in the sandbox
@@ -252,10 +285,15 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
     full.insert("ROLL_AGENT_MACHINE".into(), machine_id.clone());
     full.insert("ROLL_AGENT_OWNER".into(), o.name.clone());
     full.insert("ROLL_AGENT_NAME".into(), name.clone());
+    // Its disk is another machine's: its daemon starts there as itself, without that one's
+    // threads, keys and sign-ins (agent_host's `copied`). Its home is laid out already.
+    if copy.is_some() {
+        full.insert("ROLL_AGENT_COPY".into(), "1".into());
+    }
     // Made now, on a disk of its own, with an image known to do it: its daemon may lay its home
     // out for two users (agent_host's `user::LAYOUT_ENV`). Only roll sets it: an owner's env and
     // copied secrets never hold `ROLL_*`.
-    if backend.two_users().await {
+    if copy.is_none() && backend.two_users().await {
         full.insert("ROLL_AGENT_LAYOUT".into(), "two-users".into());
     }
     let sealed = sealer.seal(&seal_scope(&id), &serde_json::to_string(&full).unwrap_or_default());
@@ -276,6 +314,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
         secrets_by: secrets_by.as_deref(),
         secrets_from: secrets_from.as_ref(),
         project: project.as_deref(),
+        copy_of: copy.as_ref().map(|s| s.id.as_str()),
         nonce: nonce.as_deref(),
     };
     let (s, mut m) = match store::create(code.db.sql(), &new)? {

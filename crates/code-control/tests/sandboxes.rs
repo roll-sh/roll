@@ -823,6 +823,8 @@ async fn the_docker_backend_runs_hardened_containers() {
         size: default_sizes()[0].clone(),
         env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_docker_test".to_string()), ("ANTHROPIC_API_KEY".to_string(), "sk-ant-x".to_string())].into(),
         account: String::new(),
+        copy_of: None,
+        unset: Vec::new(),
     };
     let name = d.create(&spec).await.unwrap();
     assert_eq!(name, format!("roll-sbx-test{}", std::process::id()));
@@ -1004,7 +1006,7 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     // 0.36¢ an hour, then 1.8¢ (0.1¢ asleep).
     let (before, after) = (rates(3_600_000, 0), rates(18_000_000, 1_000_000));
     let size = Size::new("standard", 2, 4, 8);
-    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None, nonce: None };
+    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None, copy_of: None, nonce: None };
     assert!(matches!(store::create(db.sql(), &new).unwrap(), store::Created::Ok(..)));
     db.sql().execute("UPDATE agent_machines SET last_seen = 1 WHERE id = 'mch_1'", ()).unwrap();
     let hour = 3_600_000;
@@ -1119,6 +1121,11 @@ struct Fleet {
     hold_creating: bool,
     /// Deletes answer 500 (a sandbox stays `deleting`).
     fail_deletes: bool,
+    /// No host has room: a start leaves the machine as it was, wanted running, saying
+    /// `no_capacity`, and nothing tries it again but another start.
+    full: bool,
+    /// A machine that just came to rest is still being written to object storage.
+    saving: bool,
     /// A service from before `own_users`: it ignores the field.
     one_user: bool,
 }
@@ -1228,6 +1235,25 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
     let mut f = f.lock();
     f.calls.push((format!("POST /v1/machines/{id}/{action}"), body.clone()));
     let Some(state) = f.machines.get(&id).map(|m| m["state"].as_str().unwrap_or("").to_string()) else { return err(StatusCode::NOT_FOUND, "not_found") };
+    if action == "copy" {
+        // At rest it's copied once its last writes are kept.
+        if f.saving {
+            return err(StatusCode::CONFLICT, "conflict");
+        }
+        f.next += 1;
+        let copy = format!("m_{:026}", f.next);
+        let mut m = f.machines[&id].clone();
+        (m["id"], m["metadata"], m["image"]) = (json!(copy), body["metadata"].clone(), body["image"].clone());
+        (m["state"], m["desired"]) = (json!("running"), json!("running"));
+        let mut env = f.envs[&id].clone();
+        for k in body["env_change"]["unset"].as_array().unwrap() {
+            env.remove(k.as_str().unwrap());
+        }
+        env.extend(body["env_change"]["set"].as_object().unwrap().clone());
+        f.envs.insert(copy.clone(), env);
+        f.machines.insert(copy, m.clone());
+        return (StatusCode::CREATED, Json(m)).into_response();
+    }
     if action == "image" {
         let m = f.machines.get_mut(&id).unwrap();
         if m["image"] == body["image"] {
@@ -1239,7 +1265,7 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
     }
     let next = match (action.as_str(), state.as_str()) {
         ("start", "stopped" | "sleeping" | "released") => "running",
-        ("stop", "running" | "sleeping") => "stopped",
+        ("stop", "running" | "sleeping" | "stopped") => "stopped",
         ("sleep", "running") => "sleeping",
         ("start" | "stop" | "sleep", _) => return err(StatusCode::CONFLICT, "invalid_state"),
         _ => return err(StatusCode::NOT_FOUND, "not_found"),
@@ -1253,8 +1279,14 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
             env.insert(k.clone(), v.clone());
         }
     }
+    let full = f.full;
     let m = f.machines.get_mut(&id).unwrap();
+    if action == "start" && full {
+        (m["desired"], m["error"]) = (json!("running"), json!({ "code": "no_capacity", "message": "no host has room to wake this machine" }));
+        return (StatusCode::ACCEPTED, Json(m.clone())).into_response();
+    }
     if action == "start" {
+        m["error"] = Value::Null;
         m.as_object_mut().unwrap().remove("image_pending");
         m.as_object_mut().unwrap().remove("released");
     }
@@ -1303,6 +1335,7 @@ async fn m_warm(State(f): State<F>, h: HeaderMap, body: Option<Json<Value>>) -> 
 async fn fleet() -> (String, F) {
     let f: F = Arc::default();
     let router = Router::new()
+        .route("/v1/features", get(async || Json(json!({ "copies": true }))))
         .route("/v1/images/warm", get(m_warm).put(m_warm))
         .route("/v1/machines", get(m_list).post(m_create))
         .route("/v1/machines/{id}", get(m_one).delete(m_delete))
@@ -1598,6 +1631,83 @@ async fn a_sandbox_on_roll_machines_sleeps_and_a_command_wakes_it() {
     assert!(fleet.lock().calls.iter().all(|(c, _)| c.contains("/v1/machines")));
 }
 
+/// A start no server has room for says so, and is asked again until one has: nobody starts it a
+/// second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_with_no_room_says_so_and_comes_up_once_there_is() {
+    let (w, _, fleet) = machines_world(|_| {}).await;
+    let made = w.create(json!({ "name": "box" })).await;
+    let id = made["sandbox"]["id"].as_str().unwrap().to_string();
+    w.until(&id, "running", status_is("running")).await;
+    let one = |action: &str| format!("/v1/code/agents/acme/sandboxes/{id}/{action}");
+    w.req("POST", &one("stop"), None).await;
+    w.until(&id, "stopped", status_is("stopped")).await;
+
+    fleet.lock().full = true;
+    w.req("POST", &one("start"), None).await;
+    let waiting = w.until(&id, "waiting for room", |s| s["error"].is_string()).await;
+    assert_eq!((waiting["status"].as_str(), waiting["error"].as_str()), (Some("starting"), Some("Every server is full right now. It starts by itself as soon as there's room.")));
+    // Stopped while it waits, it's stopped.
+    w.req("POST", &one("stop"), None).await;
+    let stopped = w.until(&id, "stopped while waiting", status_is("stopped")).await;
+    assert_eq!(stopped["error"], Value::Null);
+
+    w.req("POST", &one("start"), None).await;
+    w.until(&id, "waiting again", |s| s["error"].is_string()).await;
+    fleet.lock().full = false;
+    let up = w.until(&id, "up by itself", status_is("running")).await;
+    assert_eq!(up["error"], Value::Null);
+}
+
+/// A copy starts from its sandbox's disk with a machine, token and env of its own, says so to its
+/// daemon, and waits by itself while that disk is still being saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_is_copied_with_a_machine_of_its_own() {
+    let (w, _, fleet) = machines_world(|_| {}).await;
+    let secrets = Arc::new(Reveals::default());
+    w.a.code.set_secret_env(secrets.clone());
+    let id = w.create_as("usr_ada", json!({ "name": "box", "size": "large", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" }, "secrets": { "project": "acme", "environment": "development" } })).await;
+    w.until(&id, "running", status_is("running")).await;
+    w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/stop"), None).await;
+    w.until(&id, "stopped", status_is("stopped")).await;
+
+    fleet.lock().saving = true;
+    let copied = w.create(json!({ "name": "box-2", "copy_of": id })).await;
+    let copy = copied["sandbox"]["id"].as_str().unwrap().to_string();
+    assert_eq!((&copied["sandbox"]["copy_of"], &copied["sandbox"]["size"]["name"]), (&json!(id), &json!("large")));
+    let waits = w.until(&copy, "waiting for the save", |s| s["error"].is_string()).await;
+    assert_eq!(waits["status"], "creating");
+    fleet.lock().saving = false;
+    let up = w.until(&copy, "running", status_is("running")).await;
+    assert_eq!(up["error"], Value::Null);
+    {
+        let f = fleet.lock();
+        let ((source, _), (mine, _)) = (f.of(&id), f.of(&copy));
+        assert_ne!(source, mine);
+        let (theirs, own) = (&f.envs[&source], &f.envs[&mine]);
+        assert_eq!((own.get("ROLL_AGENT_COPY"), theirs.get("ROLL_AGENT_COPY")), (Some(&json!("1")), None));
+        assert_eq!(own["ROLL_AGENT_MACHINE"], copied["machine"]["id"]);
+        assert_ne!(own["ROLL_AGENT_TOKEN"], theirs["ROLL_AGENT_TOKEN"]);
+        // Its keys come along, the values from roll secrets read again for whoever copied them.
+        assert_eq!((&own["ANTHROPIC_API_KEY"], &own["DATABASE_URL"]), (&json!("sk-ant-owner-key"), &json!("postgres://dev-only")));
+    }
+    secrets.removed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let late = w.create(json!({ "copy_of": id })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    w.until(&late, "running", status_is("running")).await;
+    {
+        let f = fleet.lock();
+        let own = &f.envs[&f.of(&late).0];
+        assert_eq!((own.get("ANTHROPIC_API_KEY"), own.get("DATABASE_URL")), (Some(&json!("sk-ant-owner-key")), None));
+    }
+
+    // Another size, another owner's sandbox, and one that's gone.
+    let refused = async |owner: &str, body: Value| w.a.req("POST", &format!("/v1/code/agents/{owner}/sandboxes"), Some(body), Some(ADMIN)).await.0.as_u16();
+    assert_eq!(refused("acme", json!({ "copy_of": id, "size": "standard" })).await, 400);
+    assert_eq!(refused("acme", json!({ "copy_of": id, "secrets": { "project": "acme", "environment": "development" } })).await, 400);
+    assert_eq!(refused("other", json!({ "copy_of": id })).await, 404);
+    assert_eq!(refused("acme", json!({ "copy_of": "sbx_none" })).await, 404);
+}
+
 /// The daemon's first hello brings a pending boot up to date without waiting for
 /// the periodic sweep. Only the fleet can confirm that the sandbox is running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1696,7 +1806,7 @@ async fn machines_are_deleted_and_strays_swept() {
 async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
     let (url, fleet) = fleet().await;
     let b = machines_client(&url);
-    let spec = SandboxSpec { id: "sbx_1".into(), name: "box".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_x".to_string())].into(), account: String::new() };
+    let spec = SandboxSpec { id: "sbx_1".into(), name: "box".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_x".to_string())].into(), account: String::new(), copy_of: None, unset: Vec::new() };
     let id = b.create(&spec).await.unwrap();
     assert_eq!(b.create(&spec).await.unwrap(), id, "found again, not made twice");
     assert_eq!(fleet.lock().creates.len(), 1);

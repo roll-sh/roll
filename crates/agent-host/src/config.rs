@@ -67,6 +67,9 @@ pub struct Config {
     pub clone_dir: Option<PathBuf>,
     /// From the machine login. Git may be served on a different host.
     pub code_api: Option<String>,
+    /// From the machine login too: this machine's id, when its disk started as a copy of another
+    /// machine's ([`crate::copied`]).
+    pub copy: Option<String>,
     /// `[projects] pull_every`; read it through [`Config::pull_every`].
     pub pull_every: Option<std::time::Duration>,
     /// `[registry] url`: where the ACP registry's index is fetched from (`None`: the official
@@ -343,6 +346,7 @@ impl Config {
                 max_children: file.delegation.max_children.unwrap_or(Delegation::default().max_children),
             },
             code_api: None,
+            copy: None,
             clone_dir: file.code.clone_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_tilde(d.trim())),
             pull_every: file.projects.pull_every.map(std::time::Duration::from_secs),
             registry_url,

@@ -373,6 +373,7 @@ impl Host {
             crate::user::as_agent(|| std::fs::create_dir_all(&work))?;
         }
         let store = Store::open(&config.db_path())?;
+        crate::copied::settle(&config, &store)?;
         store.prune_receipts(now().saturating_sub(RECEIPT_DAYS * 86_400_000))?;
         let providers: BTreeMap<_, _> = providers.into_iter().map(|p| (p.id(), p)).collect();
         let registry = crate::registry::Registry::new(&config);

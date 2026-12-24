@@ -30,6 +30,7 @@ import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { SandboxesProblem } from "./sandbox";
 import { MachineIcon } from "./identity";
 import { groupByRole, roleMachine } from "@/lib/machine-roles";
+import { CopySandboxDialog } from "./copy-sandbox";
 import { RenameMachineDialog } from "./machine-actions";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
 import { AddProjectDialog, reopenAfterGithub } from "./project-new";
@@ -113,7 +114,7 @@ export function useProjectActions(project: Project, opts: { remove?: () => void 
   return projectActions({ ...ctx, canvas }, project, opts);
 }
 
-/** The page's project dialogs (add a project, put a repo on a machine, rename a machine); mount once. */
+/** The page's project dialogs (add a project, put a repo on a machine, rename a machine, copy a sandbox); mount once. */
 export function ProjectDialogs() {
   const { client } = useAgents();
   // Back from connecting GitHub: the add-project dialog that went there, open again.
@@ -126,6 +127,10 @@ export function ProjectDialogs() {
   if (shown.kind === "rename") {
     const machine = client.data.machines.get(shown.machine)?.value;
     return machine ? <RenameMachineDialog key={kept.key} machine={machine} open={kept.open} onExited={kept.onExited} /> : null;
+  }
+  if (shown.kind === "copy") {
+    const machine = client.data.machines.get(shown.machine)?.value;
+    return machine ? <CopySandboxDialog key={kept.key} machine={machine} open={kept.open} onExited={kept.onExited} /> : null;
   }
   const { repo, name } = shown;
   return (

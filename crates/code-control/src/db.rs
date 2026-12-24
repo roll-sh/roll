@@ -782,6 +782,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "image", "TEXT"),
     ("agent_sandboxes", "image_target", "TEXT"),
     ("agent_sandboxes", "env_scrub", "INTEGER NOT NULL DEFAULT 0"),
+    ("agent_sandboxes", "copy_of", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
