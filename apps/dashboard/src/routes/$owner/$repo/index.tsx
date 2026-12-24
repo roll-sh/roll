@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { GitBranch, Link2, Tag } from "lucide-react";
-import { HostIcon } from "@/components/code/host-mark";
+import { GitHubMark } from "@/components/code/github-mark";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
 import { LatestLandings, LivePanel } from "@/components/repo/live";
@@ -91,7 +91,7 @@ function Rail({ repo, landings, release, now }: { repo: Repo; landings: Changese
           </div>
         )}
         <div className="mt-3 flex items-center gap-1.5 font-mono text-[11.5px] text-subtle">
-          {repo.remote ? <HostIcon kind={repo.remote.kind} className="size-3.5 shrink-0" /> : <Link2 className="size-3.5 shrink-0" />}
+          {repo.remote?.kind === "github" ? <GitHubMark className="size-3.5 shrink-0" /> : <Link2 className="size-3.5 shrink-0" />}
           {repo.remote ? (
             <a href={repo.remote.web_url} target="_blank" rel="noreferrer" className="truncate text-accent hover:underline">
               {repo.remote.web_url.replace(/^https?:\/\//, "")}
