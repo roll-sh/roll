@@ -142,6 +142,20 @@ fn a_connection_waits_for_its_own_database_only() {
         }
         rows(&mut admin, "ALTER ROLE held_role CONNECTION LIMIT 5");
         started(connect_and_ask(&e, 15, "held_open", limit), "5", "a connection opening a database closed through a role change");
+        // A role change on its way into a database's catalog goes beside DDL that commits there
+        // meanwhile. (It was made from the catalog before, and committed as the one after: the new
+        // table was gone, for good.)
+        let mut there = e.connect(16, "held_open", "postgres", "t").unwrap();
+        rows(&mut there, "CREATE TABLE before(a int)");
+        pg_engine::engine::hold_for_test(Some("shared catalogs of held_open"));
+        let change = connect_and_ask(&e, 17, "postgres", "ALTER ROLE held_role CONNECTION LIMIT 7");
+        wait_held("the role change never came to the other database");
+        rows(&mut there, "CREATE TABLE made_meanwhile(a int); DROP TABLE before");
+        pg_engine::engine::hold_for_test(None);
+        change.recv_timeout(Duration::from_secs(20)).expect("the role change");
+        let left = "SELECT string_agg(relname, ' ') || (SELECT ' ' || rolconnlimit FROM pg_roles WHERE rolname = 'held_role') FROM pg_class WHERE relname IN ('before', 'made_meanwhile')";
+        started(connect_and_ask(&e, 18, "held_open", left), "made_meanwhile 7", "a table made while a role change came into its database");
+        drop(there);
         e.shutdown();
     });
 }

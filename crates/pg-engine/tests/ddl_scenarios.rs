@@ -1,7 +1,8 @@
 //! What DDL does beside other sessions' DDL, step by step, as PostgreSQL 18.6 does it: a table
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
-//! and the locks each command holds (`locks.txt`). The files, in `ddl_scenarios/`, each with its
+//! the locks each command holds (`locks.txt`), and transactions that ran DDL going on with what
+//! others commit (`moved.txt`). The files, in `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
 //!     S: <sql>          before the first scenario: what every one starts from
@@ -279,7 +280,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 3] = ["locks", "names", "rights"];
+const FILES: [&str; 4] = ["locks", "moved", "names", "rights"];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
@@ -339,6 +340,7 @@ fn ddl_beside_ddl_as_postgres_does() {
         idle_close: Duration::from_millis(200),
         superuser: "postgres".into(),
         password: Some("pw".into()),
+        max_prepared_transactions: 10,
         // (Its ANALYZEs would take locks the scenarios wait for.)
         settings: vec![("autovacuum".into(), "off".into())],
         ..Default::default()
@@ -365,75 +367,4 @@ fn ddl_beside_ddl_as_postgres_does() {
     }
     engine.shutdown();
     assert!(wrong.is_empty(), "{} scenarios differ:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-/// A transaction that ran DDL keeps the catalog it began with, so where 18.6 goes on with the
-/// table that has the name now, its next DDL is refused. It never lands on the table that had the
-/// name: ALTER TABLE added its column to that one.
-#[test]
-fn ddl_of_a_transaction_that_ran_ddl_leaves_the_table_that_had_the_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
-        data_dir: dir.path().to_path_buf(),
-        sync: false,
-        idle_close: Duration::from_secs(600),
-        superuser: "postgres".into(),
-        ..Default::default()
-    })
-    .unwrap();
-    let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
-    let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
-    let commands = [
-        "ALTER TABLE t ADD c int",
-        "ALTER TABLE t DROP a",
-        "ALTER TABLE t ALTER a SET NOT NULL",
-        "ALTER TABLE t ALTER a TYPE bigint",
-        "ALTER TABLE t ADD CHECK (a < 100)",
-        "ALTER TABLE t DROP CONSTRAINT ck",
-        "ALTER TABLE t OWNER TO other",
-        "ALTER TABLE t SET (fillfactor = 50)",
-        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE t DISABLE TRIGGER ALL",
-        "ALTER TABLE t INHERIT p",
-        "ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t",
-        "ALTER TABLE t RENAME a TO z",
-        "ALTER TABLE t SET SCHEMA s",
-        "CREATE INDEX n ON t (a)",
-        "CREATE POLICY po ON t",
-        "CREATE STATISTICS st ON id, a FROM t",
-        "REINDEX INDEX i",
-        "TRUNCATE t",
-        "DROP TABLE t",
-    ];
-    for (n, command) in commands.into_iter().enumerate() {
-        let run = |s: &mut pg_engine::session::Session, sql: &str| {
-            for q in sql.split("; ") {
-                s.query(q).unwrap_or_else(|e| panic!("{command}: {q}: {e:?}"));
-            }
-        };
-        if n == 0 {
-            run(&mut a, "CREATE ROLE other; CREATE SCHEMA s");
-        }
-        run(&mut a, "CREATE TABLE p (a int); CREATE TABLE k (x int)");
-        for (t, i) in [("t", "i"), ("u", "j")] {
-            run(&mut a, &format!("CREATE TABLE {t} (id int PRIMARY KEY, a int, CONSTRAINT ck CHECK (a > 0)); INSERT INTO {t} VALUES (1, 1); CREATE INDEX {i} ON {t} (a)"));
-        }
-        let state = "SELECT c.relname, c.relowner, c.relnamespace, c.reloptions, c.relrowsecurity, c.relfilenode, \
-             (SELECT string_agg(attname || atttypid || attnotnull, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid), \
-             (SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint WHERE conrelid = c.oid OR confrelid = c.oid), \
-             (SELECT string_agg(polname, ',') FROM pg_policy WHERE polrelid = c.oid), (SELECT count(*) FROM pg_inherits WHERE inhrelid = c.oid), \
-             (SELECT count(*) FROM pg_index WHERE indrelid = c.oid), (SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = c.oid), \
-             (SELECT count(*) FROM t_old) FROM pg_class c WHERE relname IN ('t_old', 'i_old') ORDER BY 1";
-        run(&mut b, "BEGIN; CREATE TABLE own (i int)");
-        run(&mut a, "ALTER TABLE t RENAME TO t_old; ALTER INDEX i RENAME TO i_old; ALTER TABLE u RENAME TO t; ALTER INDEX j RENAME TO i");
-        let had = format!("{:?}", a.query(state).unwrap().last().unwrap().rows);
-        // (Refused, or done to the table named t now.)
-        let _ = b.query(command);
-        b.query("COMMIT").unwrap_or_else(|e| panic!("{command}: {e:?}"));
-        let has = format!("{:?}", a.query(state).unwrap().last().unwrap().rows);
-        assert_eq!(has, had, "{command}");
-        run(&mut a, "DROP TABLE IF EXISTS t, s.t, t_old, k, p, own CASCADE");
-    }
-    drop((a, b));
-    engine.shutdown();
 }

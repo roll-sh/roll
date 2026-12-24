@@ -1215,13 +1215,15 @@ impl Engine {
             }
             let mut c: Catalog = (*cur).clone();
             shared.apply(&mut c, &dbs, version);
+            hold_at(|| format!("shared catalogs of {}", db.name));
             let mut txn = db.begin(
                 Isolation::ReadCommitted,
                 false,
                 Arc::new(AtomicBool::new(false)),
             );
             txn.publish = true;
-            txn.set_catalog(c)?;
+            // (Made from `cur`: DDL committed since isn't undone by it.)
+            txn.set_catalog_from(c, &cur)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1573,10 +1575,11 @@ impl Engine {
     /// Record `db`'s index key format.
     fn set_index_key_format(db: &Arc<Database>, format: u32) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.index_key_format = format;
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1641,14 +1644,15 @@ impl Engine {
     /// index key format 4 (`Catalog::bpchar_legacy_keys`), which writers keep up: ready.
     fn mark_index(db: &Arc<Database>, oid: u32, legacy: bool) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             let Some(ix) = c.index(oid).map(|ix| (**ix).clone()) else { return Ok(()) };
             if legacy {
                 c.bpchar_legacy_keys.insert(oid);
             }
             c.put_index(crate::catalog::Index { valid: false, not_ready: !legacy, ..ix });
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -1683,10 +1687,11 @@ impl Engine {
     /// Record `db`'s table storage format.
     fn set_storage_format(db: &Arc<Database>, format: u32) -> Result<()> {
         for _ in 0..20 {
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.storage_format = format;
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog(c)?;
+            txn.set_catalog_from(c, &from)?;
             match txn.commit() {
                 Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
@@ -2038,13 +2043,14 @@ impl Engine {
         }
         Self::upgrade_batch(db, &mut |txn| {
             txn.delete(staged.clone())?;
-            let mut c: Catalog = (*db.catalog()).clone();
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
             c.indexes.insert(pix.oid, Arc::new(pix.clone()));
             for (_, moved) in &others {
                 c.indexes.insert(moved.oid, Arc::new(moved.clone()));
             }
             c.tables.insert(oid, Arc::new(nt.clone()));
-            txn.set_catalog(c)
+            txn.set_catalog_from(c, &from)
         })?;
         // Its models were of the old keys: laid out again when next needed.
         let mut forget: Vec<u32> = vec![oid];
