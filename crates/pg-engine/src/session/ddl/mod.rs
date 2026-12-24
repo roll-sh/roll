@@ -1631,7 +1631,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         mode: impl Fn(&Relation) -> i32,
         check: impl Fn(&Self, &Relation) -> Result<()>,
     ) -> Result<Option<Relation>> {
-        let mut last: Option<(u32, Option<crate::txn::locks::LockMode>)> = None;
+        let mut last: Option<(u32, Option<i32>)> = None;
         loop {
             let found = self.lookup(rv)?;
             if let Some((oid, taken)) = last {
@@ -1639,8 +1639,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     return Ok(found);
                 }
                 if let Some(m) = taken {
-                    let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
-                    self.ctx.txn.borrow_mut().unlock(&key, m);
+                    self.unlock_relation(oid, m);
                 }
             }
             let Some(r) = found else {
@@ -1648,10 +1647,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             };
             check(self, &r)?;
             let (oid, mode) = (r.oid(), mode(&r));
-            let taken = crate::txn::locks::LockMode::from_number(mode).filter(|&m| {
-                let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
-                !self.ctx.txn.borrow().holds_lock_mode(&key, m)
-            });
+            let taken = (!self.holds_relation(oid, mode)).then_some(mode);
             let named = self.lock_seen(oid, mode, true)?;
             // (`refresh_catalog` leaves a transaction the catalog it changed itself.)
             if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
@@ -1678,9 +1674,26 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// lock was waited for is left out.
     fn lock_inheritors(&mut self, oid: u32, mode: i32) -> Result<()> {
         for c in self.cat.inheritors(oid).into_iter().skip(1) {
-            self.note_lock_ok(c, mode)?;
+            let held = self.holds_relation(c, mode);
+            if !self.note_lock_ok(c, mode)? && !held {
+                self.unlock_relation(c, mode);
+            }
         }
         self.refresh_catalog()
+    }
+
+    /// Whether the transaction holds relation `oid`'s lock in `mode` (a lockdefs.h number).
+    fn holds_relation(&self, oid: u32, mode: i32) -> bool {
+        let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
+        crate::txn::locks::LockMode::from_number(mode).is_some_and(|m| self.ctx.txn.borrow().holds_lock_mode(&key, m))
+    }
+
+    /// UnlockRelationOid: a lock this command took on a relation it leaves alone after all.
+    fn unlock_relation(&self, oid: u32, mode: i32) {
+        let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
+        if let Some(m) = crate::txn::locks::LockMode::from_number(mode) {
+            self.ctx.txn.borrow_mut().unlock(&key, m);
+        }
     }
 
     /// A RangeVar of a dotted name.
