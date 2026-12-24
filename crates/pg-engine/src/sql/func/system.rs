@@ -5216,11 +5216,16 @@ pub fn register(r: &mut Registry) {
         Bool,
         |a, c| {
             let cat = c.exec.catalog();
-            Ok(Value::Bool(
-                cat.tables
-                    .get(&oid_arg(&a[0]))
-                    .is_some_and(|t| crate::catalog::pubsub::publishable(t)),
-            ))
+            let oid = oid_arg(&a[0]);
+            let rel = cat.rel_oid_edits.rel_of(true, oid);
+            if cat.rel_oid_edits.shown(true, rel) == oid && let Some(t) = cat.tables.get(&rel) {
+                return Ok(Value::Bool(crate::catalog::pubsub::publishable(t)));
+            }
+            // (Another relation isn't; without a pg_class row the answer is NULL.)
+            Ok(match c.exec.fmt().names.as_ref().and_then(|n| n.rel_name(oid)) {
+                Some(_) => Value::Bool(false),
+                None => Value::Null,
+            })
         },
     );
     r.srf_cols(
