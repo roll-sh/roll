@@ -5016,7 +5016,24 @@ impl TxnState {
         if got && mode >= self.refresh_from {
             self.refresh_after_lock(mode);
         }
+        if got && mode == LockMode::RowExclusive && self.catalog.is_some() {
+            self.check_writable(rel)?;
+        }
         Ok(got)
+    }
+
+    /// A transaction that ran DDL goes on with the catalog of its first: it can't write the rows of
+    /// a table others altered since. (An UPDATE wrote them without the column that had been added,
+    /// whose committed values were gone; a unique index took what it already had.)
+    fn check_writable(&self, rel: u32) -> Result<()> {
+        let Some(base) = &self.catalog_base_cat else { return Ok(()) };
+        let old = self.db.with_catalog(|now| {
+            now.version != base.version
+                && base.tables.get(&rel).is_some_and(|was| {
+                    now.tables.get(&rel).is_none_or(|now| !Arc::ptr_eq(was, now) && catmerge::outdated(was, now))
+                })
+        });
+        if old { Err(catmerge::conflict()) } else { Ok(()) }
     }
 
     /// The lock id of the running (sub)transaction (whose transaction lock its row locks

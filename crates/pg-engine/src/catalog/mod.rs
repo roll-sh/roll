@@ -231,7 +231,7 @@ impl FkAction {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum ConstraintKind {
     PrimaryKey {
         index: u32,

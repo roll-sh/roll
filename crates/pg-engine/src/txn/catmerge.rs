@@ -8,18 +8,21 @@
 //! longer the current one carries its changes over: a three-way merge of the serialized
 //! catalogs (base, this transaction's, current). Objects (map entries, keyed by oid) only
 //! one side changed take that side's version; an object both changed is merged field by
-//! field; a list both changed (a table's indexes, a set of oids) keeps the current one's
-//! items, less those this transaction removed, plus those it added. What can't be merged
-//! (one value both changed differently, a name both took) fails as a serialization failure,
-//! which is what the transaction got before.
+//! field; a list both changed by what it is (`list_of`): a table's columns by position, a list
+//! of things with a key item by item, a set (a table's indexes) keeps the current one's items,
+//! less those this transaction removed, plus those it added; any other list is one value. What
+//! can't be merged (one value both changed differently, a name both took) fails as a
+//! serialization failure, which is what the transaction got before. So does a merge of changes
+//! that don't go together although no value was changed twice (`check_tables`): an index on a
+//! column the other side dropped, a CHECK naming one it renamed.
 
-use crate::catalog::{Catalog, persist};
+use crate::catalog::{Catalog, Table, persist};
 use crate::error::{Error, Result, code};
 use bytes::Bytes;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-fn conflict() -> Error {
+pub fn conflict() -> Error {
     Error::new(
         code::SERIALIZATION_FAILURE,
         "could not serialize access due to concurrent schema change",
@@ -55,7 +58,7 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             "comment_tick" => continue,
             _ => {
                 let field = |c: &Catalog| persist::header_field(c, k);
-                merge_opt(field(base)?.as_ref(), field(mine)?.as_ref(), field(cur)?.as_ref())?
+                merge_opt(field(base)?.as_ref(), field(mine)?.as_ref(), field(cur)?.as_ref(), At { tag: 0, path: k })?
             }
         };
         if let Some(v) = v {
@@ -73,7 +76,8 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
     let mut commented = Vec::new();
     // The relations whose name index entries may change (tables, indexes, views, sequences).
     let mut rels = BTreeSet::new();
-    for (tag, oid) in persist::changed_record_keys(base, mine) {
+    let changed = persist::changed_record_keys(base, mine);
+    for &(tag, oid) in &changed {
         if tag == persist::CLASS_ORDER_TAG {
             moved.push((oid, mine.class_order.contains_key(&oid)));
             continue;
@@ -103,16 +107,40 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
         }
         let j = |c: &Catalog| persist::record_json(c, tag, oid);
         let sequence = tag == persist::SEQUENCE_TAG || tag == persist::FILENODE_TAG && mine.sequences.contains_key(&oid);
-        let merge = if sequence { merge_later } else { merge_opt };
-        let v = merge(j(base)?.as_ref(), j(mine)?.as_ref(), j(cur)?.as_ref())?
+        // (CREATE OR REPLACE sets every field, those it doesn't name to their defaults: field by
+        // field, a function kept the SET clauses it was replaced without.)
+        // (Functions, triggers, languages, transforms, rules, views.)
+        let replaced = matches!(tag, 13 | 16 | 29 | 33 | 47) || tag == 4 && mine.views.get(&oid).is_none_or(|v| !v.materialized);
+        if replaced {
+            return Err(conflict());
+        }
+        let (b, m, c) = (j(base)?, j(mine)?, j(cur)?);
+        let v = match sequence {
+            true => merge_later(b.as_ref(), m.as_ref(), c.as_ref())?,
+            false => merge_opt(b.as_ref(), m.as_ref(), c.as_ref(), At { tag, path: "" })?,
+        }
             .map(|m| serde_json::to_vec(&m).map(Bytes::from).map_err(internal))
             .transpose()?;
         persist::apply_record(&mut out, tag, oid, v.as_deref()).map_err(|_| conflict())?;
+    }
+    // What is kept beside a relation goes with one this transaction dropped: its new file, its
+    // statistics (both changed those: the current ones stayed).
+    for &(_, oid) in changed.iter().filter(|(tag, oid)| matches!(tag, 2..=5) && gone(mine, *oid)) {
+        if !gone(&out, oid) {
+            continue;
+        }
+        let toast = base.index_table(oid).map_or(0, |t| t.toast);
+        for of in [Some(oid), (toast != 0).then_some(toast), (toast != 0).then_some(toast + 1)].into_iter().flatten() {
+            for tag in persist::STATS_TAGS.into_iter().chain([persist::FILENODE_TAG, persist::CLASS_ORDER_TAG]) {
+                persist::copy_record(mine, &mut out, tag, of);
+            }
+        }
     }
     class_order(mine, moved, &mut out);
     merge_comments(base, mine, &commented, &mut out);
     out.oids = mine.oids.clone();
     out.catalog_format = cur.catalog_format;
+    check_tables(base, (mine, &changed), cur, &out)?;
     // (The name index and children of the relations this transaction changed, and the
     // check that no two took one name: `cur`'s were whole. Rebuilding them over the whole
     // catalog, under the commit lock, made every racing DDL commit O(catalog).)
@@ -170,6 +198,11 @@ fn newer_stamp(m: Option<&Value>, c: Option<&Value>) -> Option<Value> {
     if version(m) >= version(c) { m.or(c).cloned() } else { c.cloned() }
 }
 
+/// Whether `c` has no relation `oid`.
+fn gone(c: &Catalog, oid: u32) -> bool {
+    !(c.tables.contains_key(&oid) || c.indexes.contains_key(&oid) || c.views.contains_key(&oid) || c.sequences.contains_key(&oid))
+}
+
 /// A prepared transaction's catalog and the one its DDL started from, made again from its state
 /// record when the database opens with `cur`: `hb` / `hm` are their header fields, `changes`
 /// the records of its own that differ, `was` those records in the base. Everything else is as
@@ -208,7 +241,7 @@ pub fn recovered(
 }
 
 /// A value that may be absent on any side (absent: not there, or a default skipped).
-fn merge_opt(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<Option<Value>> {
+fn merge_opt(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>, at: At) -> Result<Option<Value>> {
     if m == b {
         return Ok(c.cloned());
     }
@@ -223,7 +256,7 @@ fn merge_opt(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<
                 Value::Array(_) => Value::Array(Vec::new()),
                 _ => Value::Null,
             };
-            merge_value(b.unwrap_or(&empty), m, c).map(Some)
+            merge_value(b.unwrap_or(&empty), m, c, at).map(Some)
         }
         _ => Err(conflict()),
     }
@@ -244,18 +277,145 @@ fn merge_later(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Resul
             out.retain(|k, _| m.contains_key(k) || was(k).is_none());
             out.extend(changed);
             for k in ["schema", "name", "owner"] {
-                if let Some(v) = merge_opt(b.and_then(|b| b.get(k)), m.get(k), c.get(k))? {
+                if let Some(v) = merge_opt(b.and_then(|b| b.get(k)), m.get(k), c.get(k), At { tag: persist::SEQUENCE_TAG, path: k })? {
                     out.insert(k.into(), v);
                 }
             }
             Ok(Some(Value::Object(out)))
         }
         (Some(m), Some(_)) => Ok(Some(m.clone())),
-        _ => merge_opt(b, m, c),
+        _ => merge_opt(b, m, c, At { tag: persist::SEQUENCE_TAG, path: "" }),
     }
 }
 
-fn merge_value(b: &Value, m: &Value, c: &Value) -> Result<Value> {
+/// Where a value stands: in a record of `tag` (0: the header), under the fields `path` names
+/// (dotted; a list's items are at the list's own).
+#[derive(Clone, Copy)]
+struct At<'a> {
+    tag: u8,
+    path: &'a str,
+}
+
+/// How a list both changed is merged.
+enum List {
+    /// By position: each item one side's (a table's columns, whose positions the rows, the
+    /// indexes, the constraints and the statistics hold).
+    Positions,
+    /// Item by item, each found by its key. (As sets, two changes of one item were two items: a
+    /// constraint one validated and the other renamed, two ACLs of one object.)
+    Keyed(fn(&Value) -> Option<String>),
+    /// Items without an order that matters, nor anything but themselves.
+    Set,
+    /// The current catalog's (statistics: as `STATS_TAGS`).
+    Current,
+    /// One value: its order or its items' positions mean something, or another list goes with it.
+    Whole,
+}
+
+fn list_of(at: At) -> List {
+    /// The fields `of` of an object, or the items at them of an array.
+    fn key(x: &Value, of: &[&str]) -> Option<String> {
+        let mut out = String::new();
+        for k in of {
+            let v = match k.parse::<usize>() {
+                Ok(i) => x.get(i),
+                Err(_) => x.get(*k),
+            };
+            out += &v.unwrap_or(&Value::Null).to_string();
+            out.push(' ');
+        }
+        Some(out)
+    }
+    // "name=value"
+    fn option(x: &Value) -> Option<String> {
+        x.as_str().map(|s| s.split('=').next().unwrap_or(s).to_string())
+    }
+    // (A materialized view's storage is a table.)
+    let (tag, path) = match (at.tag, at.path.strip_prefix("storage.")) {
+        (4, Some(path)) => (2, path),
+        _ => (at.tag, at.path),
+    };
+    // (Tags as `persist::stored_fields` numbers them: 2 tables, 3 indexes, 4 views, 15 extensions,
+    // 19 extended statistics, 30 to 32 foreign wrappers, servers and user mappings, 34 tablespaces,
+    // 37 publications, 51 a subscription's tables.)
+    match (tag, path) {
+        (19, "data") => List::Current,
+        (2, "columns") => List::Positions,
+        (2, "constraints") => List::Keyed(|x| {
+            // (Constraints from before they had oids: by name.)
+            let k = if x.get("oid").and_then(Value::as_u64).unwrap_or(0) == 0 { "name" } else { "oid" };
+            key(x, &[k])
+        }),
+        (2, "indexes" | "inherits") => List::Set,
+        (2, "foreign.col_options") => List::Keyed(|x| key(x, &["0"])),
+        (2, "options" | "foreign.options") | (3 | 4 | 30..=32 | 34, "options") => List::Keyed(option),
+        (15, "members") => List::Set,
+        (15, "config") => List::Keyed(|x| key(x, &["0"])),
+        (37, "rels") => List::Keyed(|x| key(x, &["rel"])),
+        (37, "schemas") => List::Keyed(|x| key(x, &["schema"])),
+        (51, "") => List::Keyed(|x| key(x, &["relid"])),
+        (0, "acls") => List::Keyed(|x| key(x, &["class", "oid", "sub"])),
+        (0, "default_acls") => List::Keyed(|x| key(x, &["role", "schema", "objtype"])),
+        (0, "acls.acl" | "default_acls.acl") => List::Keyed(|x| key(x, &["grantee", "grantor"])),
+        (0, "members") => List::Keyed(|x| key(x, &["role", "member", "grantor"])),
+        (0, "role_settings") => List::Keyed(|x| key(x, &["role", "database"])),
+        (0, "role_settings.settings") => List::Keyed(|x| key(x, &["0"])),
+        (0, "extensions" | "parameters") => List::Keyed(|x| key(x, &["1"])),
+        (0, "class_comments") => List::Keyed(|x| key(x, &["0", "1", "2"])),
+        (0, "depend_edits.added" | "depend_edits.removed") => List::Set,
+        _ => List::Whole,
+    }
+}
+
+/// `merge_value` of two lists of columns: a position only one side changed is that side's, and
+/// only one may have added any. Never moved: a row holds its values by them.
+fn merge_positions(b: &[Value], m: &[Value], c: &[Value]) -> Result<Value> {
+    if m.len() < b.len() || c.len() < b.len() || m.len() > b.len() && c.len() > b.len() {
+        return Err(conflict());
+    }
+    let mut out = Vec::with_capacity(m.len().max(c.len()));
+    for ((b, m), c) in b.iter().zip(m).zip(c) {
+        out.push(match (m == b, c == b || c == m) {
+            (true, _) => c.clone(),
+            (_, true) => m.clone(),
+            _ => return Err(conflict()),
+        });
+    }
+    let longer = if m.len() > b.len() { m } else { c };
+    out.extend_from_slice(&longer[b.len()..]);
+    Ok(Value::Array(out))
+}
+
+/// `merge_value` of two lists whose items have keys: the current one's order, then what only
+/// this transaction added.
+fn merge_items(b: &[Value], m: &[Value], c: &[Value], key: fn(&Value) -> Option<String>, at: At) -> Result<Value> {
+    type Items<'a> = std::collections::HashMap<String, &'a Value>;
+    let by_key = |l: &'_ [Value]| -> Result<Vec<String>> { l.iter().map(|x| key(x).ok_or_else(conflict)).collect() };
+    let (bk, mk, ck) = (by_key(b)?, by_key(m)?, by_key(c)?);
+    let items = |keys: &[String], l: &'_ [Value]| -> Result<()> {
+        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+        if distinct.len() == l.len() { Ok(()) } else { Err(conflict()) }
+    };
+    items(&bk, b)?;
+    items(&mk, m)?;
+    items(&ck, c)?;
+    let bi: Items = bk.into_iter().zip(b).collect();
+    let mi: Items = mk.iter().cloned().zip(m).collect();
+    let ci: Items = ck.iter().cloned().zip(c).collect();
+    let mut out = Vec::with_capacity(c.len().max(m.len()));
+    for k in ck.iter().chain(mk.iter().filter(|k| !ci.contains_key(*k))) {
+        let (b, m, c) = (bi.get(k).copied(), mi.get(k).copied(), ci.get(k).copied());
+        // (Both made it: neither's is a change of the other's. An object's first GRANT and its first
+        // REVOKE each start from the default rights: put together, PUBLIC kept what was revoked.)
+        if b.is_none() && m.is_some() && c.is_some() && m != c {
+            return Err(conflict());
+        }
+        out.extend(merge_opt(b, m, c, at)?);
+    }
+    Ok(Value::Array(out))
+}
+
+fn merge_value(b: &Value, m: &Value, c: &Value, at: At) -> Result<Value> {
     if m == b {
         return Ok(c.clone());
     }
@@ -272,7 +432,8 @@ fn merge_value(b: &Value, m: &Value, c: &Value) -> Result<Value> {
                 let v = if k == "next_index_id" {
                     Some(max_num(m.get(k), c.get(k)))
                 } else {
-                    merge_opt(b.get(k), m.get(k), c.get(k))?
+                    let path = if at.path.is_empty() { k.clone() } else { format!("{}.{k}", at.path) };
+                    merge_opt(b.get(k), m.get(k), c.get(k), At { tag: at.tag, path: &path })?
                 };
                 if let Some(v) = v {
                     out.insert(k.clone(), v);
@@ -281,8 +442,14 @@ fn merge_value(b: &Value, m: &Value, c: &Value) -> Result<Value> {
             Ok(Value::Object(out))
         }
         (Value::Array(b), Value::Array(m), Value::Array(c)) => {
-            // (By the items' text in hash sets: lists such as the header's comments and ACLs
-            // hold an item per object, and comparing every pair was quadratic.)
+            match list_of(at) {
+                List::Positions => return merge_positions(b, m, c),
+                List::Keyed(key) => return merge_items(b, m, c, key, at),
+                List::Whole => return Err(conflict()),
+                List::Current => return Ok(Value::Array(c.clone())),
+                List::Set => {}
+            }
+            // (By the items' text in hash sets: comparing every pair was quadratic.)
             let key = |x: &Value| x.to_string();
             let (bk, mk): (std::collections::HashSet<String>, std::collections::HashSet<String>) =
                 (b.iter().map(key).collect(), m.iter().map(key).collect());
@@ -306,6 +473,215 @@ fn merge_value(b: &Value, m: &Value, c: &Value) -> Result<Value> {
         }
         _ => Err(conflict()),
     }
+}
+
+/// Whether the relations both sides changed something of fit together, though neither changed what
+/// the other did. A session's catalog is as old as its transaction's first DDL, so a change can
+/// have been made of a table that another session had altered since: what it wrote then holds the
+/// old column names, or rows laid out as the table was. The merge of the two fails as a conflict
+/// does; stored, it would be a table that can't be written, or read as something else.
+fn check_tables(base: &Catalog, (mine, changed): (&Catalog, &[(u8, u32)]), cur: &Catalog, out: &Catalog) -> Result<()> {
+    let ours = touched(base, mine, changed);
+    if ours.is_empty() {
+        return Ok(());
+    }
+    let theirs_changed = persist::changed_record_keys(base, cur);
+    let theirs = touched(base, cur, &theirs_changed);
+    for (oid, m) in &ours {
+        let Some(c) = theirs.get(oid) else { continue };
+        let (Some(bt), Some(mt), Some(ct)) = (base.index_table(*oid), mine.index_table(*oid), cur.index_table(*oid)) else {
+            // (One dropped it: what the other did of it goes nowhere. Its own record is a
+            // conflict already.)
+            match base.index_table(*oid).is_some() {
+                true => return Err(conflict()),
+                false => continue,
+            }
+        };
+        // Its rows written again, or gone, as the table was: a column the other added, with its
+        // values, and an index it made would hold the rows from before.
+        if m.rewritten && (!alike(&ct.columns, &bt.columns) || ct.indexes != bt.indexes || ct.pkey_index != bt.pkey_index) {
+            return Err(conflict());
+        }
+        // Columns one side renamed, retyped or dropped, and what the other wrote that names
+        // columns.
+        if reshaped(&bt, &mt) && c.names_columns || reshaped(&bt, &ct) && m.names_columns {
+            return Err(conflict());
+        }
+        // A child or partition one side gave it, or took from it, and what the other did that every
+        // child follows; two new partitions, whose bounds weren't compared.
+        if m.children && (c.shape || c.children && bt.partkey.is_some()) || c.children && m.shape {
+            return Err(conflict());
+        }
+        whole(*oid, [mine, cur], out)?;
+    }
+    Ok(())
+}
+
+/// What one side changed of a table.
+#[derive(Default)]
+struct Touched {
+    /// Its rows are stored anew (a rewrite, TRUNCATE).
+    rewritten: bool,
+    /// Something that names its columns in text was made or changed.
+    names_columns: bool,
+    /// Its columns, indexes, constraints or triggers changed.
+    shape: bool,
+    /// A table became its child, or no longer is one.
+    children: bool,
+}
+
+/// The tables, by oid, `side` changed since `base`, itself or what belongs to them. (A table a new
+/// foreign key references too.) `changed`: the records that differ.
+fn touched(base: &Catalog, side: &Catalog, changed: &[(u8, u32)]) -> std::collections::BTreeMap<u32, Touched> {
+    use crate::catalog::ConstraintKind;
+    let mut all: std::collections::BTreeMap<u32, Touched> = Default::default();
+    for &(tag, oid) in changed {
+        // (2 tables, 3 indexes, 4 views, 16 triggers, 17 policies, 19 extended statistics, 47 rules.)
+        match tag {
+            2 => {
+                let (was, now) = (base.tables.get(&oid), side.tables.get(&oid));
+                let parents = |t: Option<&std::sync::Arc<Table>>| t.map_or(Vec::new(), |t| t.inherits.clone());
+                if parents(was) != parents(now) || was.map(|t| &t.partbound) != now.map(|t| &t.partbound) {
+                    for p in parents(was).into_iter().chain(parents(now)) {
+                        all.entry(p).or_default().children = true;
+                    }
+                }
+                let mut named = false;
+                if let Some(t) = now {
+                    for k in &t.constraints {
+                        if was.is_some_and(|w| w.constraints.iter().any(|x| x.oid == k.oid && x.kind == k.kind)) {
+                            continue;
+                        }
+                        named |= matches!(k.kind, ConstraintKind::Check { .. });
+                        if let ConstraintKind::ForeignKey { ref_table, .. } = k.kind {
+                            all.entry(ref_table).or_default();
+                        }
+                    }
+                    named |= t.columns.iter().enumerate().any(|(i, c)| {
+                        c.generated.is_some() && was.and_then(|w| w.columns.get(i)).is_none_or(|w| w.generated != c.generated)
+                    });
+                }
+                let entry = all.entry(oid).or_default();
+                entry.names_columns |= named;
+                entry.shape |= was.zip(now).is_none_or(|(was, now)| outdated(was, now));
+            }
+            persist::FILENODE_TAG if side.index_table(oid).is_some() => all.entry(oid).or_default().rewritten = true,
+            3 => {
+                let Some(i) = side.indexes.get(&oid).or_else(|| base.indexes.get(&oid)) else { continue };
+                let text = i.predicate.is_some() || i.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)));
+                all.entry(i.table).or_default().names_columns |= text && side.indexes.contains_key(&oid);
+            }
+            4 => {
+                // (A view's query, by the tables it reads.)
+                let Some(v) = side.views.get(&oid) else { continue };
+                if let Some(s) = &v.storage {
+                    all.entry(s.oid).or_default();
+                }
+                if base.views.get(&oid).is_none_or(|b| b.query != v.query) {
+                    for d in &v.deps {
+                        all.entry(*d).or_default().names_columns = true;
+                    }
+                }
+            }
+            16 => {
+                let Some(t) = side.triggers.get(&oid) else { continue };
+                let entry = all.entry(t.table).or_default();
+                entry.names_columns |= t.when.is_some();
+                entry.shape = true;
+            }
+            17 => {
+                let Some(p) = side.policies.get(&oid) else { continue };
+                all.entry(p.table).or_default().names_columns = true;
+            }
+            19 => {
+                let Some(x) = side.statistics.get(&oid) else { continue };
+                all.entry(x.table).or_default().names_columns |= !x.exprs.is_empty();
+            }
+            47 => {
+                let Some(r) = side.rules.get(&oid) else { continue };
+                all.entry(r.table).or_default().names_columns = true;
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Whether rows written to `now` as the table was in `was` would be wrong there: a column added,
+/// whose values an UPDATE would lose, or dropped or retyped, an index their entries would miss, a
+/// constraint they weren't checked by.
+pub fn outdated(was: &Table, now: &Table) -> bool {
+    let kinds = |t: &Table| t.constraints.iter().map(|k| (k.oid, k.kind.clone())).collect::<Vec<_>>();
+    (&was.indexes, was.pkey_index) != (&now.indexes, now.pkey_index) || !alike(&was.columns, &now.columns) || kinds(was) != kinds(now)
+}
+
+fn alike<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether a column of `a` has another name or type in `b`, or is gone there.
+fn reshaped(a: &Table, b: &Table) -> bool {
+    a.columns.len() > b.columns.len()
+        || a.columns.iter().zip(&b.columns).any(|(a, b)| {
+            (&a.name, &a.ty, a.dropped, a.domain, &a.collation) != (&b.name, &b.ty, b.dropped, b.domain, &b.collation)
+        })
+}
+
+/// Table `oid` of the merged catalog `out` holds together: its live columns' names are distinct,
+/// each column is where one of the `sides` has it, and the numbers its constraints, indexes,
+/// triggers and statistics keep are of columns that are there, an index's of the types it was made
+/// over.
+fn whole(oid: u32, sides: [&Catalog; 2], out: &Catalog) -> Result<()> {
+    use crate::catalog::{ConstraintKind, IndexKey};
+    let Some(t) = out.index_table(oid) else { return Ok(()) };
+    let mut names = std::collections::HashSet::new();
+    let live = |n: usize| t.columns.get(n).is_some_and(|c| !c.dropped);
+    let mut good = t.live_columns().all(|(_, c)| names.insert(&c.name));
+    let was = sides.map(|s| s.index_table(oid));
+    good &= t.columns.iter().enumerate().all(|(i, c)| was.iter().flatten().any(|w| w.columns.get(i).is_some_and(|w| alike(w, c))));
+    good &= t.pkey.iter().flatten().all(|&c| live(c));
+    good &= t.partkey.iter().flat_map(|k| k.cols.iter().filter_map(|c| c.col)).all(live);
+    let (mut oids, mut names) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for k in &t.constraints {
+        good &= (k.oid == 0 || oids.insert(k.oid)) && names.insert(&k.name);
+        good &= match &k.kind {
+            ConstraintKind::PrimaryKey { index } | ConstraintKind::Unique { index } | ConstraintKind::Exclusion { index, .. } => {
+                out.indexes.get(index).is_some_and(|i| i.table == oid)
+            }
+            ConstraintKind::NotNull { column } => live(*column),
+            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } => {
+                // (Of the types they have on a side that has the constraint.)
+                let made = was.iter().zip(sides).find_map(|(w, s)| {
+                    let w = w.as_ref().filter(|w| w.constraints.iter().any(|x| x.oid == k.oid && x.kind == k.kind))?;
+                    Some((w, s.tables.get(ref_table)?))
+                });
+                made.zip(out.tables.get(ref_table)).is_some_and(|((from, to), now)| {
+                    columns.len() == ref_columns.len()
+                        && columns.iter().all(|&c| live(c) && from.columns.get(c).is_some_and(|w| w.ty == t.columns[c].ty))
+                        && ref_columns.iter().all(|&c| {
+                            now.columns.get(c).is_some_and(|n| !n.dropped && to.columns.get(c).is_some_and(|w| w.ty == n.ty))
+                        })
+                })
+            }
+            ConstraintKind::Check { .. } => true,
+        };
+    }
+    for ix in t.indexes.iter().chain(&t.pkey_index) {
+        let Some(i) = out.indexes.get(ix).filter(|i| i.table == oid) else { return Err(conflict()) };
+        let keys = i.columns.iter().filter_map(|c| match c.key {
+            IndexKey::Column(n) => Some(n),
+            IndexKey::Expr(_) => None,
+        });
+        // (As the side that has this very entry has the table.)
+        let made = sides.iter().zip(&was).find(|(s, _)| s.indexes.get(ix).is_some_and(|x| std::sync::Arc::ptr_eq(x, i)));
+        for n in keys.chain(i.include.iter().copied()) {
+            let of = made.and_then(|(_, w)| w.as_ref()).or(was[0].as_ref()).and_then(|w| w.columns.get(n));
+            good &= live(n) && of.is_some_and(|w| (&w.ty, &w.collation) == (&t.columns[n].ty, &t.columns[n].collation));
+        }
+    }
+    good &= out.triggers.values().filter(|x| x.table == oid).all(|x| x.columns.iter().all(|&c| live(c)));
+    good &= out.statistics.values().filter(|x| x.table == oid).all(|x| x.columns.iter().all(|&c| live(c)));
+    if good { Ok(()) } else { Err(conflict()) }
 }
 
 /// `class_order` / `class_tick`: the current catalog's, plus the relations whose position
@@ -408,5 +784,32 @@ mod tests {
         assert_eq!(out.relstats.get(&70_000).map(|s| s.tuples), Some(20.0));
         assert_eq!(out.relstats.get(&70_001).map(|s| s.tuples), Some(5.0));
         assert_eq!(out.frozen_xids.get(&70_000), Some(&9));
+    }
+
+    /// Lists both changed: columns by position, keyed ones item by item, others not at all.
+    #[test]
+    fn lists_merge_by_what_they_are() {
+        let j = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let merge = |tag: u8, path: &str, b: &str, m: &str, c: &str| {
+            merge_opt(Some(&j(b)), Some(&j(m)), Some(&j(c)), At { tag, path }).ok().flatten().map(|v| v.to_string())
+        };
+        // (Neither side's change moves a column; each position is one side's.)
+        assert_eq!(merge(2, "columns", "[1,2,3]", "[1,20,3]", "[1,2,30]").as_deref(), Some("[1,20,30]"));
+        assert_eq!(merge(2, "columns", "[1,2,3]", "[1,20,3]", "[1,2,3,4]").as_deref(), Some("[1,20,3,4]"));
+        assert_eq!(merge(2, "columns", "[1,2,3]", "[1,2,3,4]", "[10,2,3]").as_deref(), Some("[10,2,3,4]"));
+        assert_eq!(merge(2, "columns", "[1,2,3]", "[1,20,3]", "[1,21,3]"), None);
+        assert_eq!(merge(2, "columns", "[1,2,3]", "[1,2,3,4]", "[1,2,3,5]"), None);
+        assert_eq!(merge(4, "storage.columns", "[1,2]", "[10,2]", "[1,20]").as_deref(), Some("[10,20]"));
+        // (Two rights given on one object: one list of both, not two lists.)
+        let acl = |g: &str| format!(r#"[{{"class":1,"oid":2,"sub":0,"acl":[{{"grantee":1,"grantor":1,"privs":1}}{g}]}}]"#);
+        let (two, three) = (r#",{"grantee":2,"grantor":1,"privs":1}"#, r#",{"grantee":3,"grantor":1,"privs":1}"#);
+        let both = merge(0, "acls", &acl(""), &acl(two), &acl(three)).expect("two grants");
+        assert_eq!(j(&both), j(&acl(&format!("{three}{two}"))));
+        // (One changed, the other removed; both changed.)
+        assert_eq!(merge(2, "options", r#"["a=1","b=1"]"#, r#"["a=2","b=1"]"#, r#"["b=1"]"#), None);
+        assert_eq!(merge(2, "options", r#"["a=1"]"#, r#"["a=2"]"#, r#"["a=3"]"#), None);
+        assert_eq!(merge(2, "options", r#"["a=1","b=1"]"#, r#"["a=2","b=1"]"#, r#"["a=1"]"#).as_deref(), Some(r#"["a=2"]"#));
+        assert_eq!(merge(6, "labels", r#"["a"]"#, r#"["a","b"]"#, r#"["a","c"]"#), None);
+        assert_eq!(merge(2, "indexes", "[1,2]", "[1,2,4]", "[2,3]").as_deref(), Some("[2,3,4]"));
     }
 }
