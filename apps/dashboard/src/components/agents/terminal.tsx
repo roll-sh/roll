@@ -1,10 +1,11 @@
 import { showInboxToast } from "./threads-sidebar";
 import "@xterm/xterm/css/xterm.css";
-import { SquareTerminal, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Minimize2, SquareTerminal, Trash2 } from "lucide-react";
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Machine, Terminal as TerminalRec } from "@/lib/agents-api";
-import { Card } from "./nodes";
+import { Card, Tool } from "./nodes";
 import { resolveColor } from "@roll/brand";
+import { FleetContext } from "./fleet-context";
 import { TerminalKeys, withCtrl } from "./terminal-keys";
 import { useAgents } from "./use-agents";
 
@@ -28,12 +29,112 @@ function encode(text: string): string {
 
 const cssVar = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+/** Terminals opened to full size on a fleet's canvas, for as long as the page is open. */
+let openedTerminals: ReadonlySet<string> = new Set();
+const openedListeners = new Set<() => void>();
+
+export function showTerminal(id: string, on = true) {
+  if (openedTerminals.has(id) === on) return;
+  const next = new Set(openedTerminals);
+  if (on) next.add(id);
+  else next.delete(id);
+  openedTerminals = next;
+  for (const f of openedListeners) f();
+}
+
+const subscribeOpened = (f: () => void) => {
+  openedListeners.add(f);
+  return () => void openedListeners.delete(f);
+};
+
+/** The last line a terminal shows with something on it, as plain text (colours and cursor moves dropped). */
+export function lastLine(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  const plain = text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g, "");
+  const lines = plain.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    // A progress line rewrites itself after a carriage return: what it says last.
+    const said = lines[i].split("\r").findLast((s) => s.trim());
+    if (said) return said.trim();
+  }
+  return "";
+}
+
+/** What a terminal said last, following it. */
+function useLastLine(terminal: TerminalRec, machine: Machine | undefined): string {
+  const { client } = useAgents();
+  const [line, setLine] = useState("");
+  const mid = machine?.online ? machine.id : null;
+  useEffect(() => {
+    // The end of the output is enough: a line is rarely longer than this.
+    let tail = "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let off = false;
+    const text = new TextDecoder();
+    const add = (b64: string) => {
+      tail = (tail + text.decode(decode(b64), { stream: true })).slice(-4000);
+      // A build prints hundreds of lines a second: a few of them are enough to follow it.
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        setLine(lastLine(tail));
+      }, 250);
+    };
+    const sub = client.onTerminal(terminal.id, add);
+    if (sub.backlog.length) sub.backlog.forEach(add);
+    // Only from a machine that's up: asking one that's asleep would wake it.
+    else if (mid)
+      client
+        .run<{ type: "scrollback"; data: string }>(mid, { type: "terminal.scrollback", terminal: terminal.id }, "scrollback")
+        .then((r) => !off && !tail && r.data && add(r.data))
+        .catch(() => {});
+    return () => {
+      off = true;
+      sub.off();
+      clearTimeout(timer);
+    };
+  }, [client, mid, terminal.id]);
+  return line;
+}
+
 /** A PTY on the machine as a canvas card (its Close is in the card's floating tools). */
 export function TerminalNode({ terminal, machine }: { terminal: TerminalRec; machine: Machine | undefined }) {
+  const opened = useSyncExternalStore(subscribeOpened, () => openedTerminals.has(terminal.id), () => false);
+  if (useContext(FleetContext) && !opened) return <FoldedTerminal terminal={terminal} machine={machine} />;
   return (
     <Card width={620} label={`Terminal ${terminal.title}`}>
       <TerminalView terminal={terminal} machine={machine} className="h-[340px] rounded-b-[11px]" />
     </Card>
+  );
+}
+
+/** A terminal among many machines: what it runs, how it ended and what it said last. A click opens it to type in. */
+function FoldedTerminal({ terminal, machine }: { terminal: TerminalRec; machine: Machine | undefined }) {
+  const { focus } = useAgents();
+  const line = useLastLine(terminal, machine);
+  const exited = terminal.status === "exited";
+  const failed = exited && !!terminal.exit_code;
+  return (
+    <Card width={272} tone={failed ? "error" : undefined} label={`Open terminal ${terminal.title}`} onClick={() => focus(`x:${terminal.id}`)}>
+      <div className="px-3 py-2">
+        <div className="flex items-center gap-2 text-[12px]">
+          <SquareTerminal className="size-3.5 shrink-0 text-subtle" />
+          <span data-title title={terminal.title} className="min-w-0 flex-1 truncate font-mono">{terminal.title}</span>
+          <span data-line className={`shrink-0 text-[11px] ${failed ? "text-danger" : "text-subtle"}`}>{exited ? (terminal.exit_code === null ? "ended" : failed ? `exited ${terminal.exit_code}` : "done") : "open"}</span>
+        </div>
+        <p data-line title={line || undefined} className="mt-1 truncate font-mono text-[11px] text-muted">{line || terminal.cwd}</p>
+      </div>
+    </Card>
+  );
+}
+
+/** A tool in an opened terminal's toolbar on a fleet's canvas: back to its short card. */
+export function FoldTerminal({ terminal }: { terminal: TerminalRec }) {
+  const opened = useSyncExternalStore(subscribeOpened, () => openedTerminals.has(terminal.id), () => false);
+  if (!useContext(FleetContext) || !opened) return null;
+  return (
+    <Tool label="Fold the terminal (it keeps running)" onClick={() => showTerminal(terminal.id, false)}>
+      <Minimize2 />
+    </Tool>
   );
 }
 

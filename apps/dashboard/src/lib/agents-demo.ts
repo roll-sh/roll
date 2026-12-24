@@ -942,6 +942,8 @@ export class DemoOwner implements AgentsTransport {
     private many = 0,
     /** Nothing steps: no runs start (the canvas checker's frozen data, `&still`). */
     private still = false,
+    /** `?demo=fleet`: many more sandboxes on the gateway, most with nothing on them, some with a terminal. */
+    private fleet = false,
   ) {}
 
   // ── records ──
@@ -1533,8 +1535,9 @@ export class DemoOwner implements AgentsTransport {
     this.poolMachines.set(BOX, ["codex"]);
     this.poolMachines.set(DOCK, ["claude"]);
     this.layEndpoints(BOX, [{ ...DEMO_CLIPROXY, providers: ["claude"], key: "sealed", models: demoModels("cliproxy"), checked_at: t0 }, poolEndpoint(["codex"], t0)], false);
-    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK, providers: ["codex"] }]);
-    for (const mid of [SRV, MBP, DOCK]) {
+    const fleet = this.fleet ? this.seedFleet(t0) : [];
+    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK, providers: ["codex"] }, ...fleet.map((machine) => ({ machine }))]);
+    for (const mid of [SRV, MBP, DOCK, ...fleet]) {
       const ep = this.gateway.endpointFor(mid);
       if (ep) this.layEndpoints(mid, setEndpoint(this.machines.get(mid)?.info?.settings?.endpoints ?? [], ep), false);
     }
@@ -1738,6 +1741,33 @@ export class DemoOwner implements AgentsTransport {
     this.after(400, () => this.begin("thr_demo_flaky", "The queue test fails one time in ten. Find out why and fix it.", flakyScript));
     this.after(1200, () => this.begin("thr_demo_next", "Upgrade the web app to Next 16.4", nextScript));
     this.after(2000, () => this.begin("thr_demo_ci", "Move our CI from GitHub Actions to roll checks", ciScript));
+  }
+
+  /** `?demo=fleet`: the sandboxes an agent rents to build and test on. Every third has a terminal, half are asleep. */
+  private seedFleet(t0: number): MachineId[] {
+    const names = ["api-build", "api-tests", "bench-1", "bench-2", "bot-rollie-8mzg74", "ci-linux", "ci-musl", "docs-preview", "e2e-chrome", "e2e-webkit", "fuzz-parser", "image-build", "lint", "load-test", "migrations", "nightly", "pg-upgrade", "release", "repro-3121", "search-index", "staging-seed", "wasm-build"];
+    const colors = ["yellow", "green", "teal", "pink", "red", "violet", "blue", "slate"] as const;
+    return names.map((name, i) => {
+      const mid = `mch_fleet_${i}`;
+      const asleep = i % 3 !== 0 && i % 2 === 0;
+      const size = DEMO_SIZES[i % 2];
+      this.machines.set(mid, {
+        id: mid,
+        name,
+        online: !asleep,
+        info: { hostname: name, os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(mid, "/home/roll", [claude(), codex()]) },
+        sandbox: { size: size.name, tier: size.tier, status: asleep ? "stopped" : "running", ...(asleep && { stopped_reason: "idle" as const }), hourly: size.hourly },
+        appearance: { color: colors[i % colors.length] },
+        created_at: t0 + i,
+        last_seen: now(),
+      });
+      this.sandboxes.set(`sbx_fleet_${i}`, { ...this.sandboxes.get("sbx_demo_box")!, id: `sbx_fleet_${i}`, name, machine: mid, size, hourly: size.hourly, status: asleep ? "stopped" : "running", desired: asleep ? "stopped" : "running", stopped_reason: asleep ? "idle" : null });
+      if (i % 3 === 0) {
+        const over = i % 2 === 1;
+        this.put("terminal", { id: `trm_fleet_${i}`, project: null, thread: null, cwd: "/home/roll", title: over ? "cargo test --workspace" : "bash", status: over ? "exited" : "running", exit_code: over ? 101 : null, cols: 100, rows: 26, created_at: t0 + i }, mid);
+      }
+      return mid;
+    });
   }
 
   /** When fewer than two threads are working, give an idle one something to do. */
@@ -2570,6 +2600,7 @@ export class DemoOwner implements AgentsTransport {
         this.remove("terminal", c.terminal, null);
         return { type: "ok" };
       case "terminal.scrollback":
+        if (c.terminal.startsWith("trm_fleet_")) return { type: "scrollback", data: b64("roll@sandbox:~$ cargo test --workspace\r\n   Compiling api v0.1.0 (/home/roll/api)\r\n    Finished `test` profile in 41.20s\r\n     Running unittests src/lib.rs\r\n\r\ntest billing::rounds_up ... FAILED\r\ntest queue::lands_in_order ... ok\r\n\r\ntest result: FAILED. 41 passed; 1 failed\r\n") };
         return { type: "scrollback", data: "" };
       case "provider.refresh":
         this.logIn(machine, () => true);

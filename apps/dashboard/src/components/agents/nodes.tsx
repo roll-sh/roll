@@ -208,6 +208,8 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
   const login = (p: ProviderInfo) => run(`login:${p.id}`, () => startSignIn(client, machine, p));
   // A sign-in started from a chip (another provider on a machine that can already run agents).
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
+  // Nothing on it: among many machines its card is short (`[data-fleet]` in globals.css hides what's `data-spare`).
+  const bare = projects === 0 || undefined;
   const openTerminal = () =>
     run("term", async () => {
       const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", cols: 100, rows: 26 }, "created");
@@ -258,7 +260,7 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
       <div className="space-y-2.5 px-3 pt-2.5 pb-3">
         {botHome && <div className="flex items-center gap-2">{identity}</div>}
         {!botHome && os && (
-          <p data-detail data-line className="truncate font-mono text-[11px] text-subtle">
+          <p data-detail data-spare={bare} data-line className="truncate font-mono text-[11px] text-subtle">
             {os}
           </p>
         )}
@@ -275,7 +277,7 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
         ) : (
           listed.length > 0 && (!botHome || projects > 0 || listed.some((p) => p.auth === "missing" || p.checking)) && (
             // Wrapping, the "+3" went alone onto a line of its own: one line, names give way first.
-            <ul data-chips className={cn("flex gap-1", more.length > 0 ? "flex-nowrap" : "flex-wrap")} aria-label="Providers">
+            <ul data-chips data-spare={bare} className={cn("flex gap-1", more.length > 0 ? "flex-nowrap" : "flex-wrap")} aria-label="Providers">
               {chips.map((p) => (
                 <li key={p.id} className="flex min-w-0">
                   {p.checking ? (
@@ -323,11 +325,14 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
             </ul>
           )
         )}
-        <ViaChips machine={machine} />
+        {/* In a fleet the gateway's card says who uses it, and pointing at this one draws its line. */}
+        <div data-spare={bare} className="empty:hidden">
+          <ViaChips machine={machine} />
+        </div>
         {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         {!botHome && reachable(machine) && projects === 0 && (
-          <button data-nodrag onClick={add} className={`${btn} w-full justify-center`}>
+          <button data-nodrag data-spare={bare} onClick={add} className={`${btn} w-full justify-center`}>
             <FolderPlus className="size-3.5" /> Add a project
           </button>
         )}

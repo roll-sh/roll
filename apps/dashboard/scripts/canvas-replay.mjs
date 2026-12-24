@@ -24,7 +24,7 @@ function frameFor(c, overview) {
   const tree = { roots: input.tree.roots, nodes };
   const size = (k) => input.sizes[k] ?? { w: 0, h: 0 };
   const sections = new Set(input.sections);
-  const shape = { direction: input.direction, level: (k) => input.levels[k] ?? null, section: (k) => sections.has(k), spacing: input.spacing, shared: input.shared, access: input.access && { ...input.access, near: (k) => input.access.near[k] ?? [] } };
+  const shape = { direction: input.direction, level: (k) => input.levels[k] ?? null, section: (k) => sections.has(k), spacing: input.spacing, shared: input.shared, fleet: input.fleet, access: input.access && { ...input.access, near: (k) => input.access.near[k] ?? [] } };
   const important = new Set(input.important);
   const matters = (k) => important.has(k);
   const t0 = performance.now();
