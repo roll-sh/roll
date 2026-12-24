@@ -14,6 +14,7 @@ import { useMemo, useState } from "react";
 import type { Thread } from "@/lib/agents-api";
 import { newestRuns, statusGroupLabel, type StatusGroup } from "@/lib/agents-graph";
 import { useCanvasFolds } from "./canvas-folds";
+import { useTiled } from "./fleet-context";
 import { projectColor } from "@/lib/agents-identity";
 import { Card, THREAD_H } from "./nodes";
 import { ago } from "./shared";
@@ -30,6 +31,7 @@ export function FoldedThreads({ container }: { container: string }) {
   const { folded, toggle, drill } = useCanvasFolds();
   const data = client.data;
   const fold = folded.get(container);
+  const tiled = useTiled(`f:${container}`);
   const group = container.startsWith("g:") ? (container.split(":")[2] as StatusGroup) : null;
   const projectId = container.startsWith("p:") ? container.slice(2) : container.split(":")[1];
   const project = data.projects.get(projectId)?.value;
@@ -41,6 +43,15 @@ export function FoldedThreads({ container }: { container: string }) {
   const what = group === "done" ? "done" : group === "quiet" ? "quiet" : "";
   const label = expanded ? "Show fewer" : plural(threads.length, `more ${what ? `${what} ` : ""}thread`, `more ${what ? `${what} ` : ""}threads`);
   const open = group || !drill ? () => toggle(container) : () => drill(project.id);
+  if (tiled)
+    return (
+      <Card width={272} tint={projectColor(project)} edge onClick={() => toggle(container)} label={expanded ? `Fold these ${threads.length} threads again` : `${label}: show them here`}>
+        <div className="flex h-7 items-center gap-2 pr-2.5 pl-3.5 text-[12px] text-muted">
+          <span data-title className="min-w-0 flex-1 truncate">{label}</span>
+          {expanded ? <ChevronUp className="size-3.5 shrink-0 text-subtle" /> : <ChevronDown className="size-3.5 shrink-0 text-subtle" />}
+        </div>
+      </Card>
+    );
   return (
     <div className="relative">
       {/* The rest of the pile: two sheets of the same card under it, so it reads as many. */}

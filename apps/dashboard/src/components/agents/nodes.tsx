@@ -34,7 +34,9 @@ import { onThreadContextMenu, openThreadMenuAt, ThreadMenuButton } from "./threa
 import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
-import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
+import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips, ViaMarks } from "./access";
+import { useTiled } from "./fleet-context";
+import { MachineUsage } from "./machine-usage";
 import { Link } from "@/components/link";
 import { rollProjectOf, useRollProjects } from "./roll-projects";
 import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
@@ -208,8 +210,9 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
   const login = (p: ProviderInfo) => run(`login:${p.id}`, () => startSignIn(client, machine, p));
   // A sign-in started from a chip (another provider on a machine that can already run agents).
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
-  // Nothing on it: among many machines its card is short (`[data-fleet]` in globals.css hides what's `data-spare`).
-  const bare = projects === 0 || undefined;
+  // Among many machines its card is short: what's `data-spare` isn't shown (globals.css, `data-tiled`).
+  const tiled = useTiled(`m:${machine.id}`);
+  const bare = true;
   const openTerminal = () =>
     run("term", async () => {
       const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", cols: 100, rows: 26 }, "created");
@@ -220,7 +223,8 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
       <MachineIcon machine={machine} tile={!botHome} className={botHome ? "size-4" : "size-6"} />
       <span data-title title={machine.name} className={cn("min-w-0 flex-auto truncate", botHome ? "text-[12.5px] font-medium" : "text-[13.5px] font-semibold tracking-[-0.015em]")}>{machine.name}</span>
       {/* Its role gives way before its name does. */}
-      <RoleChip machine={machine} className="shrink-[4]" />
+      {!tiled && <RoleChip machine={machine} className="shrink-[4]" />}
+      {tiled && <ViaMarks machine={machine} />}
       <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
         <StatusDot status={machine.online ? "online" : "offline"} />
         <span className={coming(state) ? "shimmer" : ""}>{state}</span>
@@ -257,7 +261,7 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
         </Tool>
         <Menu label="More for this machine" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
       </HoverActions>
-      <div className="space-y-2.5 px-3 pt-2.5 pb-3">
+      <div data-body className={tiled ? "space-y-2 px-3 pt-2 pb-2.5" : "space-y-2.5 px-3 pt-2.5 pb-3"}>
         {botHome && <div className="flex items-center gap-2">{identity}</div>}
         {!botHome && os && (
           <p data-detail data-spare={bare} data-line className="truncate font-mono text-[11px] text-subtle">
@@ -269,7 +273,8 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
             {machine.last_seen ? `Last seen ${ago(machine.last_seen)}.` : "Not connected yet."} <span className="whitespace-nowrap">Start it with <code className="font-mono text-fg">roll agent up</code>.</span>
           </p>
         )}
-        {sandbox && <SandboxPanel machine={machine} botHome={botHome} />}
+        {sandbox && <SandboxPanel machine={machine} botHome={botHome} tiled={tiled} />}
+        <MachineUsage machine={machine} />
         <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.
@@ -325,7 +330,6 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
             </ul>
           )
         )}
-        {/* In a fleet the gateway's card says who uses it, and pointing at this one draws its line. */}
         <div data-spare={bare} className="empty:hidden">
           <ViaChips machine={machine} />
         </div>
@@ -369,7 +373,25 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   // Ready and with nothing in it: one row (what it is, where, and starting there), so the projects
   // with work keep the canvas.
   const bare = !!start && !stats.threads && !error;
+  const tiled = useTiled(`p:${project.id}`);
   const title = open ? (start ? `Start an agent in ${project.name}` : `${project.name} settings`) : `Open ${project.name}: its threads by status (F)`;
+  const tools = (
+    <HoverActions>
+      {startNew && !project.clone_status && (
+        <Tool label={runnable ? "New agent here (or drag onto the canvas)" : (notReadyReason(machine) ?? "New agent here")} launch={`p:${project.id}`} disabled={!runnable} onClick={() => startNew(project.id)}>
+          <Plus />
+        </Tool>
+      )}
+      <Tool
+        label="Open a terminal here"
+        disabled={!online || busy !== null || !!project.clone_status}
+        onClick={() => run("term", () => client.run(machine!.id, { type: "terminal.open", project: project.id, cols: 100, rows: 26 }))}
+      >
+        <SquareTerminal />
+      </Tool>
+      <Menu label="More for this project" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
+    </HoverActions>
+  );
   return (
     <div
       onClick={
@@ -385,6 +407,33 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       title={enter ? title : undefined}
       className={enter ? "cursor-pointer" : undefined}
     >
+    {tiled ? (
+      // In a tile: a label over its agents, no card of its own.
+      <div data-drag role="group" aria-label={`Project ${project.name}`} style={{ width: 272, ...tintStyle(projectColor(project)) }} className="group/card relative rounded-lg px-1.5 transition-colors hover:bg-fg/[0.04]">
+        <div className="flex h-7 items-center gap-2">
+          <ProjectIcon project={project} className="size-4" />
+          <span data-title className="min-w-0 truncate text-[12.5px] font-medium tracking-[-0.01em]">{project.name}</span>
+          {project.clone_status ? (
+            <span data-line className={`ml-auto min-w-0 truncate text-[11px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>{cloneLabel(project.clone_status)}</span>
+          ) : (
+            project.git?.branch && (
+              <span data-line className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[10.5px] text-subtle" title={project.git.dirty ? `${project.git.branch}, with uncommitted changes` : project.git.branch}>
+                <GitBranch className="size-3 shrink-0" />
+                <span className="truncate">{project.git.branch}</span>
+                {project.git.dirty && <span className="size-1 shrink-0 rounded-full bg-muted" role="img" aria-label="dirty" />}
+              </span>
+            )
+          )}
+          {bare && (
+            <button data-nodrag onClick={start} aria-label={`Start an agent in ${project.name}`} className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted transition-colors hover:bg-fg/[0.08] hover:text-fg">
+              <Plus className="size-3" /> Start
+            </button>
+          )}
+          {tools}
+        </div>
+        {error && <p data-line className="pb-1.5 text-[11.5px] text-danger">{error}</p>}
+      </div>
+    ) : (
     <Card width={272} tint={projectColor(project)} label={`Project ${project.name}`}>
       <TintedHeader>
         <ProjectIcon project={project} className="size-6" />
@@ -400,21 +449,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           </button>
         )}
         {!stats.threads && !bare && <span className="text-[11.5px] text-subtle">0 threads</span>}
-        <HoverActions>
-          {startNew && !project.clone_status && (
-            <Tool label={runnable ? "New agent here (or drag onto the canvas)" : (notReadyReason(machine) ?? "New agent here")} launch={`p:${project.id}`} disabled={!runnable} onClick={() => startNew(project.id)}>
-              <Plus />
-            </Tool>
-          )}
-          <Tool
-            label="Open a terminal here"
-            disabled={!online || busy !== null || !!project.clone_status}
-            onClick={() => run("term", () => client.run(machine!.id, { type: "terminal.open", project: project.id, cols: 100, rows: 26 }))}
-          >
-            <SquareTerminal />
-          </Tool>
-          <Menu label="More for this project" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
-        </HoverActions>
+        {tools}
       </TintedHeader>
       {!bare && <div className="flex items-center gap-2 px-3 pt-2.5 pb-3 font-mono text-[11px] text-subtle">
         {project.git?.branch && (
@@ -461,6 +496,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
         </p>
       )}
     </Card>
+    )}
     </div>
   );
 }
@@ -583,6 +619,8 @@ export function useThreadFacts(data: AgentsData): (thread: Thread) => ThreadFact
 /** A thread's card from its facts alone, so it renders again only when they change. */
 /** A thread card's height on the canvas: fixed, so a grid's rows line up and its cells match. */
 export const THREAD_H = 128;
+/** …and in a machine's tile, where it's two lines. */
+export const TILE_THREAD_H = 54;
 /** The width a thread card's lines have (its 296 less its padding). */
 const LINE_W = 268;
 
@@ -620,6 +658,7 @@ export const ThreadCard = memo(function ThreadCard({
   menu?: () => MenuEntry[];
 } & ThreadFacts) {
   const { client, openThread, startNew, readOnly } = useAgents();
+  const tiled = useTiled(`t:${thread.id}`);
   const providers = machine?.info?.providers ?? NO_PROVIDERS;
   const { run: runFork, error: forkError } = useRun();
   // A touch screen has no right-click: a long press opens the menu where the finger is.
@@ -658,18 +697,90 @@ export const ThreadCard = memo(function ThreadCard({
   const line = error ? null : asks ? asks : running ? (thread.activity ?? threadStatusLabel[thread.status]) : thread.status === "waiting" ? (thread.activity ?? null) : delivered ? null : lastRun ? lastRun.prompt : null;
   // Idle with nothing to say but the last prompt: no line when that's the title again.
   const said = !!(error || delivered || (line && !(!asks && !running && line.trim().toLowerCase() === thread.title.trim().toLowerCase())) || (!lastRun && thread.status === "idle" && !thread.error));
+  const lineW = tiled ? 246 : LINE_W;
+  const says = said && (
+        <p data-line className={`${tiled ? "mt-0.5 text-[11.5px]" : "mt-1 text-[12px]"} truncate ${error ? "text-danger" : running || pending.length ? "" : "text-muted"}`}>
+          {error ? (
+            <span className="flex items-center gap-1">
+              <CircleAlert className="size-3 shrink-0" /> <span className="truncate">{fitWords(error, lineW - 16)}</span>
+            </span>
+          ) : asks ? (
+            fitWords(asks, lineW)
+          ) : running ? (
+            <span className="shimmer">{fitWords(line ?? "", lineW)}</span>
+          ) : delivered && lastRun ? (
+            <DeliveredText run={lastRun} />
+          ) : line ? (
+            fitWords(line, lineW)
+          ) : (
+            <span className="text-subtle">No runs yet</span>
+          )}
+        </p>
+  );
+  const actions = !readOnly && (
+    <HoverActions data-card-tools>
+      {tools}
+      {forkable && (
+        <Tool label="Fork (or drag onto the canvas)" launch={`t:${thread.id}`} onClick={fork}>
+          <GitFork />
+        </Tool>
+      )}
+      <ThreadMenuButton thread={thread.id} extra={menu} />
+    </HoverActions>
+  );
+  const many = pending.length > 1 && (
+    <span className="mt-px shrink-0 rounded-full bg-accent px-1.5 py-px font-mono text-[10.5px] font-semibold text-white tabular-nums" title={`${pending.length} waiting for you`}>
+      {pending.length}
+    </span>
+  );
+  const when = pill ? (
+    <StatusPill pill={pill} line />
+  ) : (
+    <span data-line className="text-[11px] text-subtle tabular-nums" title="Last activity">
+      {ago(lastActive(thread, lastRun))}
+    </span>
+  );
+  const frame = {
+    tone,
+    tint: project ? projectColor(project) : undefined,
+    edge: true,
+    onClick: () => openThread(thread.id),
+    onContextMenu: readOnly ? undefined : (e: React.MouseEvent) => onThreadContextMenu(e, thread.id, menu),
+    touch: readOnly ? undefined : press,
+    label: `Thread ${thread.title}`,
+  } as const;
+  const failed = forkError && (
+    <p role="alert" className="absolute inset-x-3.5 -bottom-6 truncate text-[11.5px] text-danger">
+      Couldn&apos;t fork: {forkError}
+    </p>
+  );
+  // In a machine's tile: what it's called, how it stands and what it's doing, in two lines.
+  if (tiled)
+    return (
+      <Card width={272} height={TILE_THREAD_H} {...frame}>
+        <div className="flex h-full flex-col justify-center pr-3 pl-3.5">
+          <div className="flex items-center gap-2">
+            <p data-title title={thread.title} className="min-w-0 flex-1 truncate text-[12.5px] leading-snug font-medium tracking-[-0.01em]">{thread.title}</p>
+            {many}
+            {when}
+            {actions}
+          </div>
+          {says || (
+            <p data-line className="mt-0.5 truncate text-[11.5px] text-subtle">
+              {providerName(providers, thread.provider)}
+              {model && ` · ${model}`}
+            </p>
+          )}
+          {failed}
+        </div>
+      </Card>
+    );
   // Where it sits says its project and machine (the tree, its colour): the card says what tells it apart.
   return (
     <Card
       width={296}
       height={THREAD_H}
-      tone={tone}
-      tint={project ? projectColor(project) : undefined}
-      edge
-      onClick={() => openThread(thread.id)}
-      onContextMenu={readOnly ? undefined : (e) => onThreadContextMenu(e, thread.id, menu)}
-      touch={readOnly ? undefined : press}
-      label={`Thread ${thread.title}`}
+      {...frame}
     >
       <div className="flex h-full flex-col px-3.5 pt-2.5 pb-2.5">
         <div className="flex h-4 min-w-0 items-center gap-1.5 text-[11px] text-subtle">
@@ -687,13 +798,7 @@ export const ThreadCard = memo(function ThreadCard({
             </span>
           )}
           <span className="ml-auto flex shrink-0 items-center gap-1.5">
-            {pill ? (
-              <StatusPill pill={pill} line />
-            ) : (
-              <span data-line className="tabular-nums" title="Last activity">
-                {ago(lastActive(thread, lastRun))}
-              </span>
-            )}
+            {when}
           </span>
         </div>
         <div className="mt-1.5 flex items-start gap-2">
@@ -702,43 +807,11 @@ export const ThreadCard = memo(function ThreadCard({
             <span data-bar>{unbroken(thread.title).map((w, i) => (typeof w === "string" ? w : <span key={i} className="whitespace-nowrap">{w.nowrap}</span>))}</span>
           </p>
           {/* One toolbar: the place's own (pins), Fork, then everything else in ⋯ (T3's thread menu). */}
-          {!readOnly && (
-            <HoverActions data-card-tools>
-              {tools}
-              {forkable && (
-                <Tool label="Fork (or drag onto the canvas)" launch={`t:${thread.id}`} onClick={fork}>
-                  <GitFork />
-                </Tool>
-              )}
-              <ThreadMenuButton thread={thread.id} extra={menu} />
-            </HoverActions>
-          )}
+          {actions}
           {/* Several asks: how many (one is the pill and the line already). */}
-          {pending.length > 1 && (
-            <span className="mt-px shrink-0 rounded-full bg-accent px-1.5 py-px font-mono text-[10.5px] font-semibold text-white tabular-nums" title={`${pending.length} waiting for you`}>
-              {pending.length}
-            </span>
-          )}
+          {many}
         </div>
-        {said && (
-        <p data-line className={`mt-1 truncate text-[12px] ${error ? "text-danger" : running || pending.length ? "" : "text-muted"}`}>
-          {error ? (
-            <span className="flex items-center gap-1">
-              <CircleAlert className="size-3 shrink-0" /> <span className="truncate">{fitWords(error, LINE_W - 16)}</span>
-            </span>
-          ) : asks ? (
-            fitWords(asks, LINE_W)
-          ) : running ? (
-            <span className="shimmer">{fitWords(line ?? "", LINE_W)}</span>
-          ) : delivered && lastRun ? (
-            <DeliveredText run={lastRun} />
-          ) : line ? (
-            fitWords(line, LINE_W)
-          ) : (
-            <span className="text-subtle">No runs yet</span>
-          )}
-        </p>
-        )}
+        {says}
         {/* Whole chips or none: a chip that doesn't fit wraps onto a hidden second line rather than
             losing its meaning. The empty first item keeps the first line from being empty, so even
             one chip wider than the row goes there (a line's first item stays however wide it is). */}
@@ -768,11 +841,7 @@ export const ThreadCard = memo(function ThreadCard({
             {thread.context && <ContextMeter context={thread.context} size={12} label />}
           </span>
         </div>
-        {forkError && (
-          <p role="alert" className="absolute inset-x-3.5 -bottom-6 truncate text-[11.5px] text-danger">
-            Couldn&apos;t fork: {forkError}
-          </p>
-        )}
+        {failed}
       </div>
     </Card>
   );

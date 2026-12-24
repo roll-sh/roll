@@ -535,7 +535,7 @@ fn cursor_of(ev: &StreamEvent) -> Option<u64> {
         | StreamEvent::Automation { cursor, .. }
         | StreamEvent::AutomationRemoved { cursor, .. }
         | StreamEvent::AutomationRun { cursor, .. } => Some(*cursor),
-        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => None,
+        StreamEvent::Delta { .. } | StreamEvent::Usage { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => None,
     }
 }
 
@@ -545,6 +545,7 @@ fn kind_of(ev: &StreamEvent) -> &'static str {
         StreamEvent::Machine { .. } => "machine",
         StreamEvent::MachineRemoved { .. } => "machine_removed",
         StreamEvent::Delta { .. } => "delta",
+        StreamEvent::Usage { .. } => "usage",
         StreamEvent::Canvas { .. } => "canvas",
         StreamEvent::Settings { .. } => "settings",
         StreamEvent::Automation { .. } => "automation",
@@ -570,6 +571,7 @@ impl Stream {
             | StreamEvent::Automation { .. }
             | StreamEvent::AutomationRemoved { .. }
             | StreamEvent::AutomationRun { .. }
+            | StreamEvent::Usage { .. }
             | StreamEvent::Notice { .. }
             | StreamEvent::BotSession { .. }
             | StreamEvent::Bot { .. }

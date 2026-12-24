@@ -104,6 +104,8 @@ export interface CanvasShape {
    * filling columns as wide as `Wraps.tiles`.
    */
   fleet?: boolean;
+  /** A fleet's machine that's a tile: its card with all it holds stacked close under it, in a frame (`Placement.frames`). */
+  tile?: (key: string) => boolean;
   /** Additional machine → project edges. Each project still occupies just one lane. */
   shared?: readonly { from: string; to: string }[];
 }
@@ -147,6 +149,8 @@ export interface Wraps {
 export const FLEET = 5;
 /** A fleet's tile is at most this wide (a machine's card, a phone's). */
 const TILE_W = 320;
+/** Between the cards of a tile: close, so they read as one. */
+const TILE_GAP = 6;
 
 /** A plain column of threads under each project, one stack of machines. */
 export const NO_WRAPS: Wraps = { lines: 0, lanes: 0, roots: 0 };
@@ -162,6 +166,8 @@ export interface Placement {
   routes: Map<string, Point[]>;
   /** A section header's width: its cards'. */
   widths: Map<string, number>;
+  /** What a tile with more than its machine's card covers, from that card's corner. */
+  frames: Map<string, Size>;
   /** How each parent's children are arranged, for dragging among them (`dropIndex`). */
   across: Map<string, boolean | "grid">;
 }
@@ -235,6 +241,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   const kids = (k: string) => tree.nodes.get(k)?.children ?? [];
   const roots = new Set(tree.roots);
   const widths = new Map<string, number>();
+  const frames = new Map<string, Size>();
   const across = new Map<string, boolean | "grid">();
 
   // A card and everything under it, stacked (the cell of a grid's item, or a lane with no level).
@@ -243,18 +250,20 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
     const routes: [string, Point[]][] = [];
     let y = 0;
     let w = 0;
+    const gap = shape.tile?.(key) ? TILE_GAP : g.stack;
     // Stacked right under the card they belong to, they read as attached: no line (10 px of one
     // with its ports read as a tick).
     const visit = (k: string) => {
       const s = size(k);
       at.push([k, { x: 0, y }]);
       w = Math.max(w, s.w);
-      y += s.h + g.stack;
+      y += s.h + gap;
       for (const c of kids(k)) if (claim(c)) visit(c);
     };
     visit(key);
     const lead = ANCHOR(size(key).h);
-    return { w, h: y - g.stack, at, routes, heads: [{ key, x: 0, y: lead, top: 0 }], row: false, lead };
+    if (shape.tile?.(key) && at.length > 1) frames.set(key, { w, h: y - gap });
+    return { w, h: y - gap, at, routes, heads: [{ key, x: 0, y: lead, top: 0 }], row: false, lead };
   };
 
   // Every grid's cells first, so a column is as wide as its widest card in any grid.
@@ -564,7 +573,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
 
   // Machines: each with its work, `wraps.roots` to a column (growing right) or a row (down); the
   // ones with nothing open after them, each where there's room, so they never sit among another's projects.
-  const out: Placement = { positions: new Map(), routes: new Map(), widths, across };
+  const out: Placement = { positions: new Map(), routes: new Map(), widths, frames, across };
   const blocks: Block[] = [];
   const idle: Block[] = [];
   const tiles: Block[] = [];
@@ -660,9 +669,9 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
 /**
  * Where a machine's connections leave it (its port on the left edge, toward where its models come
  * from): lower than the header's middle (`ANCHOR`), in line with where its projects' edge leaves
- * the other side.
+ * the other side. A card that's only its header has it inside still.
  */
-export const PORT_Y = (h: number) => Math.max(h / 2, 52);
+export const PORT_Y = (h: number) => Math.min(Math.max(h / 2, 52), h - 14);
 
 /**
  * A connection's curve (world px, a cubic Bézier's four points): out of the machine's port on its
@@ -867,7 +876,8 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   const phone = room.w < 640;
   const machines = new Set(tree.roots).size;
   // What a fleet lays out as blocks: machines with projects, or with a terminal open to full size.
-  const busy = tree.roots.filter((r) => shape.level(r) || tree.nodes.get(r)?.children.some((c) => size(c).w > TILE_W)).length;
+  const wide = (k: string): boolean => !!tree.nodes.get(k)?.children.some((c) => tree.nodes.has(c) && (size(c).w > TILE_W || wide(c)));
+  const busy = tree.roots.filter((r) => shape.level(r) || wide(r)).length;
   const any = machines < 2 ? [0] : shape.fleet ? [0, 1, 2, 3, 4, 6, 9, 14, 20].filter((r) => r < Math.max(1, busy)) : [0, 1, 2, 3].filter((r) => r < machines);
   // Keep the projects beside the machines on a wide canvas even before a project's first thread.
   // A stacked layout would put an empty project below its machine.

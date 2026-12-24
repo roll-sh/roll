@@ -958,6 +958,10 @@ fn covered_reply(r: &Reply) {
     }
 }
 
+fn usage() -> MachineUsage {
+    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }) }
+}
+
 fn deltas() -> Vec<Delta> {
     vec![
         Delta::Text { thread: thr(), node: node(1), text: "Looking".into() },
@@ -1509,19 +1513,20 @@ fn daemon_frames() -> Vec<DaemonFrame> {
         DaemonFrame::Entities { items: vec![Stamped { seq: 41, entity: Entity::Project(project()) }] },
         DaemonFrame::Delta { delta: deltas().remove(0) },
         DaemonFrame::Reply { id: "cmd_1".into(), result: Reply::Created { id: thr().0 } },
+        DaemonFrame::Usage { usage: usage() },
         DaemonFrame::Pong,
     ]
 }
 
 fn covered_daemon(f: &DaemonFrame) {
     match f {
-        DaemonFrame::Hello { .. } | DaemonFrame::Entities { .. } | DaemonFrame::Delta { .. } | DaemonFrame::Reply { .. } | DaemonFrame::Pong => {}
+        DaemonFrame::Hello { .. } | DaemonFrame::Entities { .. } | DaemonFrame::Delta { .. } | DaemonFrame::Usage { .. } | DaemonFrame::Reply { .. } | DaemonFrame::Pong => {}
     }
 }
 
 fn relay_frames() -> Vec<RelayFrame> {
     vec![
-        RelayFrame::Welcome { machine: mch(), owner: "acme".into(), resume_from: 40 },
+        RelayFrame::Welcome { machine: mch(), owner: "acme".into(), resume_from: 40, usage_every: Some(3) },
         RelayFrame::Ack { seq: 41 },
         RelayFrame::Notice { message: "roll didn't keep 3 of this machine's records".into() },
         RelayFrame::Command { id: "cmd_1".into(), by: "acme".into(), command: Box::new(Command::RunInterrupt { thread: thr(), run: None }), grant: None, ceiling: None },
@@ -1595,6 +1600,7 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::Machine { cursor: 8, machine: Box::new(machine()) },
         StreamEvent::MachineRemoved { cursor: 9, machine: mch() },
         StreamEvent::Delta { machine: mch(), delta: deltas().remove(1) },
+        StreamEvent::Usage { machine: mch(), usage: usage() },
         StreamEvent::Canvas { cursor: 10, revision: 3, updated_at: 1_762_000_000_000 },
         StreamEvent::Settings { cursor: 11, revision: 2, updated_at: 1_762_000_000_000 },
         StreamEvent::Automation { cursor: 12, automation: Box::new(automation_samples::automations().remove(1)) },
@@ -1611,7 +1617,7 @@ fn stream() -> Vec<StreamEvent> {
 
 fn covered_stream(e: &StreamEvent) {
     match e {
-        StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
+        StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Usage { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
         StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } | StreamEvent::BotRoutine { .. } | StreamEvent::Profile { .. } => {}
     }
 }

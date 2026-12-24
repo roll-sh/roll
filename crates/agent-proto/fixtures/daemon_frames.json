@@ -515,7 +515,8 @@
         "bot.more_mcp",
         "bot.runtime_mode",
         "bot.lower",
-        "thread.agent_ceiling"
+        "thread.agent_ceiling",
+        "machine.usage"
       ]
     }
   },
@@ -622,6 +623,20 @@
     "result": {
       "type": "created",
       "id": "thr_a1b2c3d4e5f60718"
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "cpu": 43,
+      "memory": {
+        "used": 2147483648,
+        "total": 8589934592
+      },
+      "disk": {
+        "used": 12884901888,
+        "total": 42949672960
+      }
     }
   },
   {

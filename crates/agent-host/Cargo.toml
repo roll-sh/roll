@@ -56,6 +56,10 @@ urlencoding.workspace = true
 zeroize = { workspace = true, features = ["serde"] }
 zip.workspace = true
 
+# What the machine uses (`usage.rs`); Linux says so in files.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo.workspace = true
+
 [dev-dependencies]
 code-control.workspace = true
 parking_lot.workspace = true

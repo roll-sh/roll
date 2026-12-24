@@ -156,7 +156,7 @@ async fn send(ws: &mut Server, f: &RelayFrame) {
 /// Hello, then welcome with `resume_from`.
 async fn welcome(ws: &mut Server, resume_from: u64) {
     assert!(matches!(next(ws).await, DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, .. }));
-    send(ws, &RelayFrame::Welcome { machine: agent_proto::MachineId("mch_1".into()), owner: "acme".into(), resume_from }).await;
+    send(ws, &RelayFrame::Welcome { machine: agent_proto::MachineId("mch_1".into()), owner: "acme".into(), resume_from, usage_every: None }).await;
 }
 
 /// Entity frames until `upto` arrives: the seqs, in the order sent, and each frame's size.
@@ -534,16 +534,19 @@ async fn hello_does_not_wait_for_a_stuck_probe() {
     let p = &info.providers[0];
     assert_eq!(p.id.0, "acp:stuck");
     assert!(p.checking && !p.installed, "{p:?}");
-    send(&mut ws, &RelayFrame::Welcome { machine: agent_proto::MachineId("mch_1".into()), owner: "acme".into(), resume_from: 0 }).await;
+    send(&mut ws, &RelayFrame::Welcome { machine: agent_proto::MachineId("mch_1".into()), owner: "acme".into(), resume_from: 0, usage_every: Some(1) }).await;
 
-    // The probe gives up after its 2 s, and `hello` comes again with what it found.
+    // The probe gives up after its 2 s, and `hello` comes again with what it found. This relay
+    // asked what the machine uses (every second): it's said meanwhile.
+    let mut used = 0;
     let p = loop {
-        if let DaemonFrame::Hello { info, .. } = next(&mut ws).await
-            && !info.providers[0].checking
-        {
-            break info.providers[0].clone();
+        match next(&mut ws).await {
+            DaemonFrame::Hello { info, .. } if !info.providers[0].checking => break info.providers[0].clone(),
+            DaemonFrame::Usage { usage } => used += usize::from(usage.cpu <= 100),
+            _ => {}
         }
     };
+    assert!(used > 0, "the machine's usage, asked for every second");
     assert!(started.elapsed() >= Duration::from_secs(2), "{p:?}");
     assert_eq!(p.auth, agent_proto::AuthStatus::Unknown);
     let detail = p.detail.unwrap_or_default();

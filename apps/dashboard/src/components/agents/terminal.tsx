@@ -99,7 +99,7 @@ function useLastLine(terminal: TerminalRec, machine: Machine | undefined): strin
 /** A PTY on the machine as a canvas card (its Close is in the card's floating tools). */
 export function TerminalNode({ terminal, machine }: { terminal: TerminalRec; machine: Machine | undefined }) {
   const opened = useSyncExternalStore(subscribeOpened, () => openedTerminals.has(terminal.id), () => false);
-  if (useContext(FleetContext) && !opened) return <FoldedTerminal terminal={terminal} machine={machine} />;
+  if (useContext(FleetContext).on && !opened) return <FoldedTerminal terminal={terminal} machine={machine} />;
   return (
     <Card width={620} label={`Terminal ${terminal.title}`}>
       <TerminalView terminal={terminal} machine={machine} className="h-[340px] rounded-b-[11px]" />
@@ -130,7 +130,7 @@ function FoldedTerminal({ terminal, machine }: { terminal: TerminalRec; machine:
 /** A tool in an opened terminal's toolbar on a fleet's canvas: back to its short card. */
 export function FoldTerminal({ terminal }: { terminal: TerminalRec }) {
   const opened = useSyncExternalStore(subscribeOpened, () => openedTerminals.has(terminal.id), () => false);
-  if (!useContext(FleetContext) || !opened) return null;
+  if (!useContext(FleetContext).on || !opened) return null;
   return (
     <Tool label="Fold the terminal (it keeps running)" onClick={() => showTerminal(terminal.id, false)}>
       <Minimize2 />

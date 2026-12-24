@@ -296,13 +296,13 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
     if let Err(e) = ws.send(frame(&DaemonFrame::Hello { protocol: PROTOCOL, info: daemon.info().await })).await {
         return retry(format!("sending hello: {e}"), false);
     }
-    let resume_from = loop {
+    let (resume_from, usage_every) = loop {
         match tokio::time::timeout(WELCOME_WAIT, recv(&mut ws)).await {
             Err(_) => return retry("no welcome from the relay".into(), false),
             Ok(Err(e)) => return e,
-            Ok(Ok(In::Frame(RelayFrame::Welcome { machine, owner, resume_from }))) => {
+            Ok(Ok(In::Frame(RelayFrame::Welcome { machine, owner, resume_from, usage_every }))) => {
                 let _ = events.send(LinkEvent::Connected { machine: machine.0, owner, resume_from });
-                break resume_from;
+                break (resume_from, usage_every);
             }
             Ok(Ok(In::Frame(RelayFrame::Ping))) => {
                 let _ = ws.send(frame(&DaemonFrame::Pong)).await;
@@ -311,6 +311,7 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
         }
     };
     let mut out = Out { replay: Some(resume_from), sent: resume_from };
+    let mut usage = crate::usage::every(usage_every);
     // Forwarded streams ride this link and end with it.
     let (tunnels, mut streams_out) = crate::tunnel::Session::start(daemon.clone());
     let mut acked = resume_from;
@@ -503,6 +504,11 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
                 }
                 Err(broadcast::error::RecvError::Closed) => return End::Stop(LinkError::Config("the daemon stopped".into())),
             },
+            Some(usage) = usage.recv() => {
+                if let Err(e) = ws.send(frame(&DaemonFrame::Usage { usage })).await {
+                    return retry(format!("sending what the machine uses: {e}"), true);
+                }
+            }
             _ = tokio::time::sleep_until(heard + SILENCE) => return retry("nothing from the relay for 60 s".into(), true),
             // Let the replay loop go on when nothing else is ready.
             _ = std::future::ready(()), if replaying => {}

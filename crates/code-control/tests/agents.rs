@@ -526,6 +526,14 @@ async fn records_are_mirrored_into_state_and_events() {
     assert_eq!((e.event.as_str(), e.id), ("delta", None));
     assert!(matches!(&e.data, StreamEvent::Delta { delta: got, .. } if *got == delta));
 
+    // What the machine is using: to everyone on the owner's stream, without an id, within its bounds.
+    let gauge = |used, total| Some(agent_proto::Gauge { used, total });
+    d.send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 250, memory: gauge(9, 8), disk: gauge(1, 40) } }).await;
+    let e = ev.next().await;
+    assert_eq!((e.event.as_str(), e.id), ("usage", None));
+    let want = agent_proto::MachineUsage { cpu: 100, memory: gauge(8, 8), disk: gauge(1, 40) };
+    assert!(matches!(&e.data, StreamEvent::Usage { machine, usage } if machine.as_str() == id && *usage == want));
+
     let (s, state) = w.req("GET", "/v1/code/agents/acme/state?threads=thr_b", None, &w.owner).await;
     assert_eq!(s, StatusCode::OK);
     let state: agent_proto::State = serde_json::from_value(state).unwrap();
