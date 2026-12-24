@@ -1708,16 +1708,17 @@ impl Apps {
     /// project), before the page is cut. So the cursor is always a service the grant reads, a
     /// page says nothing of the rows between, and views are built only for what's answered. The
     /// gate still filters the answer after.
-    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize, grant: Option<&roll_auth::Grant>) -> Result<(Vec<Service>, Option<String>)> {
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize, grants: [Option<&roll_auth::Grant>; 2]) -> Result<(Vec<Service>, Option<String>)> {
         let limit = limit.clamp(1, MAX_SERVICES_PAGE);
         // One more than asked: whether anything follows, without a count.
-        let mut rows = match grant.cloned() {
-            None => self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?,
-            Some(g) => {
+        let grants: Vec<roll_auth::Grant> = grants.into_iter().flatten().cloned().collect();
+        let mut rows = match grants.is_empty() {
+            true => self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?,
+            false => {
                 self.db(move |s| {
                     let reads = |r: &ServiceRow| {
                         let on = roll_auth::scope::Resource { product: "apps".into(), id: Some(r.id.clone()), project: Some(r.project.clone()), ..Default::default() };
-                        g.allows(&on, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow
+                        grants.iter().all(|g| g.allows(&on, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow)
                     };
                     // A cursor it can't read is one it was never given: as a service that isn't
                     // there, so `after` doesn't tell which ids exist.

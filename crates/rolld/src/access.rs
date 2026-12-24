@@ -861,7 +861,7 @@ fn rename(name: &str) -> String {
 }
 
 /// The catalogue's actions a roll code route can be (`roll_access::catalog`): its row's, or, when
-/// its body decides (an agent command, a land), any action, since the tool's body isn't known
+/// its body decides (a land), any action, since the tool's body isn't known
 /// here. A route with no row is the operator's and adds none.
 fn route_actions(method: &str, route: &str) -> Vec<roll_auth::scope::Action> {
     use roll_access::catalog::Act;
@@ -928,8 +928,9 @@ fn code_tools() -> Vec<Value> {
                 t["_meta"]["roll/lands"] = Value::Bool(true);
             }
             // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
-            // destructive for clients that read hints.
-            if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
+            // destructive for clients that read hints, and so is an agents tool that needs admin (a
+            // machine's command).
+            if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy) || (product == "agents" && *a == Action::Admin)) {
                 t["annotations"]["destructiveHint"] = Value::Bool(true);
             }
             if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {

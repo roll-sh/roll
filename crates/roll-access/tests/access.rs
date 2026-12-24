@@ -201,7 +201,8 @@ fn postgres() -> Router {
             .post(|| async { (StatusCode::CREATED, axum::Json(json!({ "id": "pnew", "password": "fresh" }))) }),
         )
         .route("/v1/projects/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
-        .route("/v1/endpoints/{id}/query", post(|body: String| async move { axum::Json(json!({ "ran": body })) }))
+        // What the gate says the caller may do beside the SQL's own action (`roll_auth::Capable`).
+        .route("/v1/endpoints/{id}/query", post(|ext: axum::http::Extensions, body: String| async move { axum::Json(json!({ "ran": body, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
         .route("/v1/queues/overview", get(|| async { "{}" }))
         .route("/v1/unclassified", get(|| async { "{}" }))
         .route("/v1/mcp/upstreams", get(|| async { "[]" }))
@@ -212,6 +213,8 @@ fn postgres() -> Router {
         // roll code's: a work item, and its comments (a person's or a bot's).
         .route("/v1/code/work/{id}", axum::routing::patch(|| async { axum::Json(json!({})) }))
         .route("/v1/code/work/{id}/comments", post(|| async { (StatusCode::CREATED, axum::Json(json!({}))) }))
+        // roll code's: a command for an owner's machine.
+        .route("/v1/code/agents/{owner}/machines/{machine}/commands", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/internal/tasks", axum::routing::any(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/git/{owner}/{repo}/git-receive-pack", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
@@ -238,7 +241,7 @@ fn postgres() -> Router {
             "/v1/search/clusters",
             post(|| async { axum::Json(json!({ "id": "cl_new", "password": "fresh" })) })
                 // Every cluster the stand-in knows: the gate keeps what the caller's grant reaches.
-                .get(|| async { axum::Json(json!([{ "id": "cl_home" }, { "id": "cl_foreign" }, { "id": "cl_bobs" }, { "id": "cl_other" }])) }),
+                .get(|| async { axum::Json(json!(["cl_home", "cl_foreign", "cl_bobs", "cl_other"].map(|id| json!({ "id": id, "password": format!("pw-{id}") })))) }),
         )
         .route("/v1/search/clusters/{id}", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }).delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/search/clusters/{id}/branches", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
@@ -359,6 +362,7 @@ impl Daemon {
             roll_auth::Rule { route: "/v1/secrets", access: roll_auth::Access::UserOrCredential("a project's members, or a token") },
             roll_auth::Rule { route: "/v1/previews", access: roll_auth::Access::User("a project's members") },
             roll_auth::Rule { route: "/v1/search", access: roll_auth::Access::User("a person's own clusters, and their projects'") },
+            roll_auth::Rule { route: "/v1/endpoints", access: roll_auth::Access::User("their projects' databases") },
             roll_auth::Rule { route: "/internal", access: roll_auth::Access::Product("signed hops") },
         ];
         let people = Arc::new(People::default());
@@ -410,6 +414,14 @@ impl Daemon {
     async fn send(&self, token: &str, method: Method, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (StatusCode, Value) {
         let body = body.map_or(Body::empty(), |b| Body::from(b.to_string()));
         self.raw(token, method, path, body, headers, None).await
+    }
+
+    /// A token `user` makes whose rules leave nothing out: every product, every resource.
+    async fn everything(&self, user: &str) -> String {
+        let rules = json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "admin": "allow", "reveal": "allow" } }]);
+        let (s, t) = self.as_user(user, Method::POST, "/v1/access/tokens", Some(json!({ "name": "everything", "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        t["token"].as_str().unwrap().to_string()
     }
 
     /// As a signed-in user (their session cookie, and the CSRF header a write needs).
@@ -4794,9 +4806,32 @@ async fn a_members_role_decides_what_they_do() {
         assert_eq!(listed("usr_bob").await, ["cl_home", "cl_bobs"]);
         assert_eq!(listed("usr_ada").await, ["cl_home"]);
         assert!(listed("usr_eve").await.is_empty());
+        // So do lists read with a token of theirs, whatever its rules say (every cluster, every
+        // action): the clusters its person reaches, and a password only where they reveal it.
+        let with_token = |who: &'static str| {
+            let d = &d;
+            async move {
+                let (s, list) = d.call(&d.everything(who).await, Method::GET, "/v1/search/clusters", None).await;
+                assert_eq!(s, StatusCode::OK, "{list}");
+                list.as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["password"].as_str().is_some_and(|p| p.starts_with("pw-")))).collect::<Vec<_>>()
+            }
+        };
+        let only = |l: &[(&str, bool)]| l.iter().map(|(id, shown)| (id.to_string(), *shown)).collect::<Vec<_>>();
+        assert_eq!(with_token("usr_bob").await, only(&[("cl_home", false), ("cl_bobs", true)]), "a viewer there, and his own");
+        assert_eq!(with_token("usr_ada").await, only(&[("cl_home", true)]));
+        assert_eq!(with_token("usr_eve").await, only(&[]), "in no project: an empty list, not everybody's");
+        // An admin's token is roll's: every cluster, with its password.
+        d.people.add("usr_root", "root");
+        d.people.set_admin("usr_root", true);
+        assert_eq!(with_token("usr_root").await.iter().filter(|(_, shown)| *shown).count(), 4);
         // A new admin password is refused to a grant that can't reveal it (the product reads `Capable`).
         let (_, pw) = d.as_user("usr_dee", Method::POST, "/v1/search/clusters/cl_home/password", None).await;
         assert_eq!(pw["reveal"], true, "{pw}");
+        // With a token of theirs on everything, its person's role still decides who makes one.
+        for (who, cluster, want) in [("usr_bob", "cl_home", no), ("usr_cy", "cl_home", no), ("usr_eve", "cl_home", gone), ("usr_dee", "cl_home", ok), ("usr_bob", "cl_bobs", ok)] {
+            let (s, pw) = d.call(&d.everything(who).await, Method::POST, &format!("/v1/search/clusters/{cluster}/password"), None).await;
+            assert_eq!((s, pw["reveal"].as_bool()), (want, (want == ok).then_some(true)), "{who} on {cluster}: {pw}");
+        }
         // Made a home of the project, the dropped cluster counts.
         d.workspace.set_home(&roll_workspace::Actor::operator(), &id, search, "cl_foreign", false).unwrap();
         assert_eq!(matrix("usr_bob", "cl_foreign").await, [ok, no, no, no, no, no, no]);
@@ -4820,6 +4855,29 @@ async fn a_members_role_decides_what_they_do() {
         assert_eq!(create("usr_dee", Some(id.as_str())).await, ok);
         assert_eq!(create("usr_eve", Some(id.as_str())).await, gone, "a stranger's project doesn't exist");
         assert_eq!(create("usr_cy", None).await, ok, "her own");
+    }
+}
+
+/// What the gate tells a product a caller may do beside the route's own action (`Capable`: SQL runs
+/// as more than a writer, and drops things) is its person's role's too, whatever their token's
+/// rules say.
+#[tokio::test]
+async fn a_persons_token_may_no_more_beside_a_route_than_they() {
+    let d = Daemon::with_resolvers(0, |_| {}, |r| r.protected_whole("postgres", |_: &str| Some(false)));
+    for (u, h) in [("usr_ada", "ada"), ("usr_cy", "cy")] {
+        d.people.add(u, h);
+    }
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let (_, inv) = d.as_user("usr_ada", Method::POST, &format!("/v1/workspace/projects/{id}/invites"), Some(json!({ "email": "cy@acme.test", "role": "developer" }))).await;
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    let postgres = roll_workspace::Kind::Postgres;
+    d.workspace.place(roll_workspace::Scope::All, &id, postgres, "pa", 0.0, 0.0).unwrap();
+    d.workspace.set_home(&roll_workspace::Actor::operator(), &id, postgres, "pa", false).unwrap();
+    for (who, may) in [("usr_cy", json!([])), ("usr_ada", json!(["admin", "delete"]))] {
+        let (s, ran) = d.call(&d.everything(who).await, Method::POST, "/v1/endpoints/ep_pa/query", Some(json!({ "sql": "select 1", "read_only": true }))).await;
+        assert_eq!((s, &ran["may"]), (StatusCode::OK, &may), "{who}: {ran}");
     }
 }
 
@@ -7420,4 +7478,32 @@ async fn a_turns_grant_is_held_until_its_turn_is_lowered() {
     lowering.0.store(false, std::sync::atomic::Ordering::SeqCst);
     let (s, made) = tool_call(&d, &token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" })), &[]).await;
     assert_eq!(s, StatusCode::CREATED, "{made}");
+}
+
+/// A command for an owner's machine needs `admin` on its agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_commands_need_admin() {
+    let d = Daemon::new(200);
+    let path = "/v1/code/agents/acme/machines/mch_1/commands";
+    let with = |action: &str| json!([{ "product": "agents", "resources": "*", "actions": { action: "allow" } }]);
+    let (reads, _) = d.token(with("read"), json!({})).await;
+    let (writes, _) = d.token(with("write"), json!({})).await;
+    let (admin, _) = d.token(with("admin"), json!({})).await;
+    let bodies = [
+        json!({ "id": "cmd_1", "command": { "type": "message.send", "thread": "thr_1", "text": "hello" } }),
+        json!({}),
+        json!([]),
+    ];
+    for body in bodies {
+        for token in [&reads, &writes] {
+            let (s, out) = d.call(token, Method::POST, path, Some(body.clone())).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{body}: {out}");
+        }
+        let (s, out) = d.call(&admin, Method::POST, path, Some(body.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{body}: {out}");
+    }
+    for token in [&reads, &writes] {
+        let (s, out) = d.call(token, Method::POST, path, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "no body: {out}");
+    }
 }

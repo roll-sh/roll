@@ -2007,7 +2007,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A stronger action the product may use here (the row's `capable`): decided at it already
     // (allowed or approved), or allowed outright. An `ask` for it asks nobody: the product just
     // does less.
-    let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || scope.outcome(&target, *a) == Outcome::Allow).collect();
+    // `held`: a person's token on a member product is held to their session in what it's answered
+    // too (below), as the request itself was: what the token's rules say of it, its person has to
+    // reach themselves.
+    let held = within_scope.clone().filter(|_| roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product) && !own_create);
+    let theirs = |a: Action| held.as_ref().is_none_or(|w| w.outcome(&target, a) == Outcome::Allow);
+    let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || (scope.outcome(&target, *a) == Outcome::Allow && theirs(*a))).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));
     }
@@ -2101,18 +2106,19 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A list filtered, an answer's credentials redacted, a create placed: the answer is read.
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
-    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || narrowed(&scope, row.product, action) || guard.about(row.product, action));
+    // So does a person's session for a token of theirs, whatever its rules say (every resource).
+    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || held.is_some() || narrowed(&scope, row.product, action) || guard.about(row.product, action));
     // A bot's turn's grant never sees a credential in an answer, whatever it may reveal
     // (crate::turns, docs/code/bots.md §5.14): `reveal` is what lets it lend one to a service in
     // process (`apps_link`), and the turn's answers are kept in its work log.
     let turn = crate::turns::is_turn(&ctx.grant.created_by);
-    let redact_fields = !row.reveals.is_empty() && (turn || scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
+    let redact_fields = !row.reveals.is_empty() && (turn || scope.outcome(&target, Action::Reveal) != Outcome::Allow || !theirs(Action::Reveal) || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
     let redact_items = !redact_fields
         && !row.reveals.is_empty()
         && matches!(row.target, Tgt::List { .. })
-        && (scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow || guard.about(row.product, Action::Reveal));
+        && (held.is_some() || scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow || guard.about(row.product, Action::Reveal));
     let place = match (&row.target, &target) {
         (Tgt::Create { place: Some(kind), id_field, .. }, Target::Create { project: Some(p), .. }) => Some((*kind, *id_field, p.clone())),
         _ => None,
@@ -2144,7 +2150,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some() || made.is_some()) {
-        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
+        post_process(&ctx, row, action, &scope, held, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
     } else {
         resp
     };
@@ -3037,6 +3043,7 @@ async fn post_process(
     row: &Row,
     action: Action,
     scope: &Arc<Scope>,
+    held: Option<Arc<Scope>>,
     guard: &crate::guardrails::Guard,
     resp: Response,
     filter_list: bool,
@@ -3102,12 +3109,14 @@ async fn post_process(
                 // development environment): its name is how a person names it (`roll run -p shop`).
                 Some(if product == "workspace" { Resource { project: Some(id.into()), filters_itself: true, ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
             };
-            let may = |item: &Value, act: Action| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), act) && s.outcome(&Target::One(r), act) == Outcome::Allow);
+            // By the token's rules, and by its person's session (`held`): the weaker of the two.
+            let allows = |t: &Target, act: Action| s.outcome(t, act) == Outcome::Allow && held.as_ref().is_none_or(|w| w.outcome(t, act) == Outcome::Allow);
+            let may = |item: &Value, act: Action| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), act) && allows(&Target::One(r), act));
             if filter_list {
                 // Where the product answers only what the grant reaches of each item (an upstream's
                 // tools), a rule about some of an item keeps it; its credentials are never shown
                 // for that (`may` asks about the item as a whole).
-                let keeps = |item: &Value| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), action) && s.outcome(&Target::One(Resource { filters_index, ..r }), action) == Outcome::Allow);
+                let keeps = |item: &Value| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), action) && allows(&Target::One(Resource { filters_index, ..r }), action));
                 for list in item_lists(&mut v, items, id_field) {
                     list.retain(|item| keeps(item));
                 }

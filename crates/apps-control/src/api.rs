@@ -666,8 +666,9 @@ async fn list_services(State(apps): S, ext: Extensions, Query(q): Query<ProjectQ
         return ok(apps.deleted_services(q.project).await?);
     }
     if q.limit.is_some() || q.after.is_some() {
-        // A grant's page is cut from the services it may read, so the id below is one of them.
-        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100), roll_auth::Grant::on(&ext)).await?;
+        // A grant's page is cut from the services it may read (a person's token: that their session
+        // reads too), so the id below is one of them.
+        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
         let mut resp = Json(page).into_response();
         if let Some(v) = next.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
             resp.headers_mut().insert(NEXT_AFTER, v);
