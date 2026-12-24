@@ -956,20 +956,6 @@ fn database_options() {
             a.batch_execute(&format!("DROP OWNED BY {both}")).await.unwrap_or_else(|e| panic!("{n}: {e}"));
             acl("other {=Tc/other,other=CTc/other}").await;
         }
-        // An owner the other transaction drops, in both orders of the commits: the second fails.
-        // (18.6 has the DROP ROLE wait, or find the owner gone.)
-        let b = s.connect("postgres").await;
-        for drop_first in [true, false] {
-            a.batch_execute("CREATE ROLE gone").await.unwrap();
-            a.batch_execute("BEGIN; ALTER DATABASE owndb OWNER TO gone").await.unwrap();
-            b.batch_execute("BEGIN; DROP ROLE gone").await.unwrap();
-            let (first, second) = if drop_first { (&b, &a) } else { (&a, &b) };
-            first.batch_execute("COMMIT").await.unwrap();
-            assert_eq!(second.batch_execute("COMMIT").await.unwrap_err().code().map(|c| c.code()), Some("40001"), "{drop_first}");
-            acl(if drop_first { "other {=Tc/other,other=CTc/other}" } else { "gone {=Tc/gone,gone=CTc/gone}" }).await;
-            a.batch_execute("ALTER DATABASE owndb OWNER TO other").await.unwrap();
-            a.batch_execute("DROP ROLE IF EXISTS gone").await.unwrap();
-        }
         a.batch_execute("DROP DATABASE owndb").await.unwrap();
         a.batch_execute("DROP ROLE dbo; DROP ROLE other").await.unwrap();
     });

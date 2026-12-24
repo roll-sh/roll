@@ -248,14 +248,9 @@ impl SharedCatalog {
             if base.databases.contains_key(&oid) && !theirs.databases.contains_key(&oid) {
                 continue;
             }
-            let d = DatabaseAttrs::merge(&of(base), &of(mine), &of(theirs))?;
-            // (A new owner one side gave it and the other dropped.)
-            if d.owner.is_some_and(|o| !roles.contains_key(&o) && (mine.roles.contains_key(&o) || theirs.roles.contains_key(&o))) {
-                return None;
-            }
-            databases.insert(oid, d);
+            databases.insert(oid, DatabaseAttrs::merge(&of(base), &of(mine), &of(theirs))?);
         }
-        Some(SharedCatalog {
+        let merged = SharedCatalog {
             databases,
             roles,
             members,
@@ -265,7 +260,22 @@ impl SharedCatalog {
             parameters,
             tablespaces,
             subscriptions,
-        })
+        };
+        // (One side's reference to a role the other dropped. The locks on roles keep the two apart
+        // (`sharedlocks`): this is what stays if they don't.)
+        let gone = |r: u32| r != 0 && !merged.roles.contains_key(&r) && (mine.roles.contains_key(&r) || theirs.roles.contains_key(&r));
+        let ok = !merged.roles_named().any(gone);
+        ok.then_some(merged)
+    }
+
+    /// The roles its entries refer to.
+    fn roles_named(&self) -> impl Iterator<Item = u32> {
+        (self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
+            .chain(self.role_settings.iter().map(|s| s.role))
+            .chain(self.acls.iter().flat_map(|a| a.acl.iter().flat_map(|i| [i.grantee, i.grantor])))
+            .chain(self.tablespaces.values().map(|t| t.owner))
+            .chain(self.subscriptions.values().map(|x| x.owner))
+            .chain(self.databases.values().filter_map(|d| d.owner))
     }
 
     /// FNV-1a of the serialised form: whether a transaction changed its copy.

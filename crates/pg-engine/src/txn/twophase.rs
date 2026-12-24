@@ -238,6 +238,16 @@ impl TwoPhase {
         self.list.lock().iter().filter(|g| g.valid).map(|g| g.info.clone()).collect()
     }
 
+    /// Database `db` was opened with its prepared transactions: their strong locks on shared objects
+    /// are held in the others too.
+    pub fn hold_shared(&self, db: &Database, locks: &Arc<super::sharedlocks::SharedLocks>) {
+        for g in self.list.lock().iter_mut().filter(|g| g.info.db == db.oid) {
+            if let Some(t) = &mut g.txn {
+                t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
+            }
+        }
+    }
+
     /// How many prepared transactions database `db` has (CountOtherDBBackends'
     /// nprepared).
     pub fn in_database(&self, db: u32) -> usize {
@@ -659,6 +669,7 @@ impl crate::txn::TxnState {
             new.undo.clear();
         }
         self.db.locks.transfer(self.id, self.id);
+        self.shared_holds.iter().for_each(super::sharedlocks::SharedHold::prepared);
         self.fast_slot = std::sync::OnceLock::from(None);
         self.lock_peer = None;
         if self.sxact {
