@@ -1855,6 +1855,9 @@ impl Ddl<'_, '_> {
         for (oid, old) in native {
             self.rebuild_am_index(oid, old)?;
         }
+        if let Some(st) = self.cat.index_table(storage.oid) {
+            self.rebuild_invalid_indexes(&st, true)?;
+        }
         Ok(())
     }
 

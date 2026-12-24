@@ -210,6 +210,23 @@ pub fn ctid_of(key: &[u8]) -> Value {
     Value::Tid((h >> 33) as u32, (h % 0xFFFE) as u16 + 1)
 }
 
+/// The heap TID row `key` of `table`, stored as `bytes`, shows: the one stored with it, else
+/// (a row stored without, by an ALTER of an engine before 2026-12-24) where the heap model or
+/// its estimate has it, else its key's stand-in. Every reader of a row takes this one: a join
+/// on ctid compares what two scans of the row show, a Tid Scan finds it by the model.
+pub fn shown_tid(table: u32, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> (u32, u16) {
+    if let Some(tid) = stored_tid(bytes) {
+        return tid;
+    }
+    if let Some(tid) = super::sizing::modelled_tid(table, key, ctx).or_else(|| super::sizing::estimated_ctid(table, key, &ctx.sess.db)) {
+        return tid;
+    }
+    match ctid_of(key) {
+        Value::Tid(b, o) => (b, o),
+        _ => (0, 1),
+    }
+}
+
 /// System column values for a row of `table`: ctid, xmin, cmin, xmax, cmax, tableoid.
 /// `xmax` is the transaction that locked or replaced the version, or 0.
 pub fn sys_values(key: &[u8], xmin: u64, xmax: u64, table: u32) -> [Value; NUM_SYS_COLS] {
@@ -3377,8 +3394,7 @@ fn tid_keys(s: &ScanPlan, quals: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Re
     let mut keys = Vec::with_capacity(found.len());
     for (tid, key) in found {
         let Ok(i) = sorted.binary_search(&key) else { continue };
-        let shown = rows[i].as_deref().map(|b| stored_tid(b).map_or_else(|| ctid_of(&key), |(b, o)| Value::Tid(b, o)));
-        if shown == Some(Value::Tid(tid.0, tid.1)) {
+        if rows[i].as_deref().is_some_and(|b| shown_tid(s.table.oid, &key, b, ctx) == tid) {
             keys.push(key);
         }
     }
@@ -7058,9 +7074,8 @@ fn scan_row_rest(plan: &ScanPlan, key: &[u8], bytes: &[u8], mut row: Row, ctx: &
             }
             // (Too big to model: where its estimate placed it, for a table keyed by row ids.)
             None => {
-                if let Some((b, o)) = super::sizing::estimated_ctid(plan.table.oid, key, &ctx.sess.db) {
-                    sys[0] = Value::Tid(b, o);
-                }
+                let (b, o) = shown_tid(plan.table.oid, key, bytes, ctx);
+                sys[0] = Value::Tid(b, o);
                 None
             }
         };
@@ -10477,13 +10492,7 @@ impl ScanNode {
             && predicate_locked(&self.plan.table, ctx)
             && fetched(&row)
         {
-            let tid = match stored_tid(bytes) {
-                Some(t) => t,
-                None => match ctid_of(key) {
-                    Value::Tid(b, o) => (b, o),
-                    _ => (0, 1),
-                },
-            };
+            let tid = shown_tid(self.plan.table.oid, key, bytes, ctx);
             ctx.txn
                 .borrow_mut()
                 .predicate_lock(self.plan.table.oid, Some(tid));

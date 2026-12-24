@@ -21,6 +21,31 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// The invalid indexes of `t` (a failed CREATE INDEX CONCURRENTLY's) once the table has new
+    /// files: reindex_relation builds them with the others, so they are valid, or fail as they
+    /// did. A unique one stays as it is unless `check` (REINDEX_REL_CHECK_CONSTRAINTS: an ALTER
+    /// and a REFRESH check constraints; VACUUM FULL, CLUSTER and TRUNCATE don't).
+    pub(super) fn rebuild_invalid_indexes(&mut self, t: &Table, check: bool) -> Result<()> {
+        for &i in t.indexes.iter().chain(&t.pkey_index) {
+            if self.cat.index(i).is_some_and(|x| check || !x.unique) {
+                self.rebuild_if_invalid(t, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Build index `i` of `t` when it is invalid: valid then.
+    pub(super) fn rebuild_if_invalid(&mut self, t: &Table, i: u32) -> Result<()> {
+        if let Some(ix) = self.cat.index(i).filter(|x| !x.valid).map(|x| (**x).clone()) {
+            if !crate::ext::index_am::is_native(&self.cat, &ix.method) {
+                self.delete_index_storage(t, &ix)?;
+                self.build_index(t, &ix)?;
+            }
+            self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+        }
+        Ok(())
+    }
+
     /// VACUUM of the indexes of native methods of table `t`: ambulkdelete over the entries
     /// whose rows are dead to everyone (`index_am::entry_dead`), then amvacuumcleanup.
     pub(super) fn vacuum_am_indexes(&mut self, t: &Table) -> Result<()> {

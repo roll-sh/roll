@@ -757,6 +757,7 @@ impl Database {
             seq_logged: Default::default(),
             commit_delay: Default::default(),
             new_storage: HashMap::new(),
+            rekeyed: Vec::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
             sxact: false,
@@ -1388,6 +1389,10 @@ pub struct TxnState {
     pub(crate) commit_delay: crate::storage::CommitDelay,
     /// Storage replacements (TRUNCATE, rewrite) by relation.
     new_storage: HashMap<u32, StorageChanges>,
+    /// Relations whose rows an ALTER stored under new keys, their files the old ones (nothing
+    /// PostgreSQL rewrites), and the nesting depth it ran at. Their models follow the new keys at
+    /// once: an abort lays them out again from the rows, back under their old keys.
+    rekeyed: Vec<(u32, usize)>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
@@ -2904,6 +2909,7 @@ impl TxnState {
             crate::exec::sizing::estkeep::finish(&self.db, &mut self.est_undo, 0, committed);
         }
         let renewed = std::mem::take(&mut self.new_storage);
+        let rekeyed = std::mem::take(&mut self.rekeyed);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
             if let Some(new) = new_seqs.filter(|n| !n.files.is_empty()) {
@@ -2925,7 +2931,7 @@ impl TxnState {
         }
         if !committed {
             // The relations' old files are in use again.
-            for rel in renewed.into_keys() {
+            for rel in renewed.into_keys().chain(rekeyed.into_iter().map(|(rel, _)| rel)) {
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
             }
         }
@@ -5299,6 +5305,7 @@ impl TxnState {
                 depths.push(i);
             }
         }
+        self.rekeyed.iter_mut().for_each(|r| r.1 = r.1.min(i));
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.iter_mut().for_each(|a| a.3 = a.3.min(i));
             d.stale.iter_mut().for_each(|a| a.2 = a.2.min(i));
@@ -5319,6 +5326,12 @@ impl TxnState {
             changes.depths.push(depth);
         }
         changes.newest_valid = true;
+    }
+
+    /// Relation `rel`'s rows are stored under new keys in the current subtransaction, and its
+    /// models follow (`rekeyed`).
+    pub fn mark_rekeyed(&mut self, rel: u32) {
+        self.rekeyed.push((rel, self.savepoints.len()));
     }
 
     /// Whether `rel` was created, or given new storage, in the current subtransaction
@@ -5814,6 +5827,12 @@ impl TxnState {
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
             }
             !changes.depths.is_empty()
+        });
+        self.rekeyed.retain(|&(rel, d)| {
+            if d >= depth {
+                crate::exec::sizing::storage_rolled_back(rel, &self.db);
+            }
+            d < depth
         });
     }
 

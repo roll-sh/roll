@@ -6961,9 +6961,11 @@ pub(crate) fn can_reuse_rowids(oid: u32, rows: usize, db: &Database) -> bool {
 }
 
 /// Move the old models only after the new rows have passed validation.
-/// The old layout must survive errors because only the deletion markers roll back.
+/// The old layout must survive errors because only the deletion markers roll back; an abort
+/// after that lays it out again (`TxnState::mark_rekeyed`).
 pub(crate) fn rekey_rewrite(old: &Table, new: &Table, keys: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) {
     let db = &ctx.sess.db;
+    ctx.txn.borrow_mut().mark_rekeyed(old.oid);
     let saved = keys.map(|_| detach(old, db)).unwrap_or_default();
     truncated(old, db);
     indexes_emptied(old, ctx);

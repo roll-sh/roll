@@ -545,6 +545,7 @@ impl Ddl<'_, '_> {
                                 self.send_rewrite_end(&r, pages, dead, kept, &began);
                             }
                             self.rebuild_vacuum_indexes(&r, native)?;
+                            self.rebuild_invalid_indexes(&r, false)?;
                             crate::exec::pgstat::io_rewrite(self.ctx, r.oid);
                         } else if process_toast && r.toast != 0 {
                             self.cat.new_filenode(r.toast);
@@ -1725,6 +1726,7 @@ impl Ddl<'_, '_> {
         for (oid, old) in native {
             self.rebuild_am_index(oid, old)?;
         }
+        self.rebuild_invalid_indexes(t, false)?;
         if let Some((pages, dead, began)) = before {
             self.send_rewrite_end(t, pages, dead, n, &began);
         }

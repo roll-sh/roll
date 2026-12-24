@@ -35,6 +35,14 @@
 # a look: <why>", then the failing stages' status lines and first failing tests, and what each
 # pass found. Every pass keeps its logs in $BT_HOME/full/runs/<time>-<head>/pass.<N>/.
 #
+# Random joins: after the first pass of a head whose build is good, tools/random-joins.py runs
+# FS_RANDOM_QUERIES (5000; 0: none) queries no head has run (its seeds are the time) on
+# PostgreSQL 18.6 and on the checked build, about two minutes. Queries that differ are bugs old
+# or new, a different set each time: no candidate is at fault for them, nothing is reverted and
+# the head stays as green as its stages. The first line says "...; random joins: <n> differ
+# (seeds <a>-<b>)", the report what each gave and how to run them again, and every run is a line
+# of $BT_HOME/random-joins.tsv (when, head, seeds, what it said).
+#
 # Measurements (the lanes): a crash or power stage and a measurement never overlap. Before each
 # such stage the train waits for marked measurements to end (TRAIN_MEASURE_YIELD; tools/lane.sh
 # marks them through tools/train-wait.sh --measure, which also keeps a measurement from starting
@@ -49,7 +57,7 @@
 # Environment: BT_HOME (default ~/.cache/pg-engine-train; its caps file's jobs, threads, pool,
 # crash and refs lines apply), FS_PREFIX (containers, default btf), FS_CPUS (default the build
 # CPUs 0-5,18-23), FS_DRY=1 (judge, push nothing), FS_TRAIN_SCRIPT (another train script, to
-# test this one), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
+# test this one), FS_RANDOM_TOOL (another random-joins.py, the same), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -343,11 +351,32 @@ flakes() {
   done
 }
 
+# Random joins on the checked build of the head as it is: $RANDOM_SAYS when some differ.
+random_joins() {
+  bin=$WT/target/verify-checked/roll-engine n=${FS_RANDOM_QUERIES:-5000}
+  [ "$n" -gt 0 ] && [ -x "$bin" ] && awk '$1 == "build" && $2 == 0 {ok = 1} END {exit !ok}' "$TD/status" || return 0
+  a=$(date +%s); b=$((a + (n + 2499) / 2500 - 1))
+  log "random joins, seeds $a-$b"
+  HEAVY_NO_SLOT=1 nice -n 19 timeout "${FS_RANDOM_MAX:-900}" python3 -I "${FS_RANDOM_TOOL:-$WT/crates/pg-engine/tools/random-joins.py}" \
+    "$bin" "$a-$b" --n $((n < 2500 ? n : 2500)) --cpus "$CPUS" >"$RD/random-joins.log" 2>&1
+  rc=$?
+  d=$(sed -n 's/^seed .* \([0-9][0-9]*\) different$/\1/p' "$RD/random-joins.log" | awk '{n += $1} END {print n + 0}')
+  if [ "$rc" = 0 ]; then says="0 differ"
+  elif [ "$d" -gt 0 ]; then says="$d differ"
+  else says="did not run ($rc: $(tail -1 "$RD/random-joins.log" | cut -c1-200))"; fi
+  log "random joins: $says"
+  printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%MZ)" "$(echo "$HEAD_O" | cut -c1-9)" "$a-$b" "$says" >>"$H/random-joins.tsv"
+  [ "$rc" = 0 ] && return 0
+  RANDOM_SAYS="; random joins: $says (seeds $a-$b)"
+  rep "random joins: $says. Again: tools/random-joins.py <a verify-checked roll-engine> $a-$b --n $((n < 2500 ? n : 2500))"
+  grep -v '^seed ' "$RD/random-joins.log" | head -60 | sed 's/^/    /' >>"$RD/report"
+}
 # Judge origin's head $HEAD_O: $VERDICT.
 judge() {
   git -C "$WT" checkout -q --detach -f "$HEAD_O" && git -C "$WT" clean -qfd
   PASS=0 WHY=
   train "$TIER_FULL"
+  random_joins
   if green; then VERDICT=green; return; fi
   S=$(failing); B=$(fail_bins)
   rep "pass 0: failing $S${B:+ ($B)}"; why
@@ -425,8 +454,9 @@ while :; do
   mkdir -p "$RD"; : >"$RD/report"
   ident $$ >"$F/running"
   log "full suite on $HEAD_O ($RD)"
-  VERDICT=
+  VERDICT= RANDOM_SAYS=
   judge
+  VERDICT=$VERDICT$RANDOM_SAYS
   rm -f "$F/running"
   case $VERDICT in green*) echo "$HEAD_O" >"$F/green" ;; esac
   echo "$HEAD_O" >"$F/seen"

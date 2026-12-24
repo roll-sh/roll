@@ -42148,6 +42148,29 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Rows an ALTER leaves alone (agent 365, cand/a365-27, 2026-12-24)
+
+An UPDATE by ctid changed 0 rows after ALTER TYPE. An ALTER 18.6 makes without a rewrite (the same type, a longer
+varchar, varchar to text, a wider numeric, ADD of a virtual column) stored every row again here: without its ctid,
+under a new key, with a new xmin. A Tid Scan, UPDATE, DELETE and MERGE by ctid then found nothing.
+- Types that store a value alike: nothing is stored again now (`Ddl::stored_alike`), committed or rolled back.
+- Others (int to oid, a virtual column): the rows are written under the keys they have, with their xmin and ctid, and
+  the page model stays as it is (`stay` in `rewrite_column`). In a table past the model such an ALTER also lost the
+  estimate: a primary key of 8 kB, and rows written later with a made-up ctid.
+- A table an older build left so: every reader shows and finds the same ctid (`scan::shown_tid`).
+- `pk_clustered` turned on or off and rolled back: the model is laid out again (`TxnState::mark_rekeyed`).
+Found beside it, both wrong data:
+- **ALTER TYPE of a column added with a constant default turned its NULLs into that default** (since the first
+  version). The missing value also stays, converted, as `attmissingval`.
+- An index left invalid is built by what gives its table new files (ALTER, REFRESH; a non-unique one also by VACUUM
+  FULL, CLUSTER, TRUNCATE), or fails as it did: ALTER succeeded over duplicates 18.6 reports.
+Tests: golden `a365_ctid_kept`, `big_tables` `alters_without_a_rewrite_keep_the_layout`. ON CONFLICT, foreign keys, FOR
+UPDATE and CURRENT OF find rows by key, not ctid; the last two are in the golden with MERGE.
+`tools/full-suite.sh` runs `tools/random-joins.py` on each head: 5,000 queries, new seeds, about two minutes. What
+differs is in the result's first line and `random-joins.tsv`. It reverts nothing: a new seed finds old bugs too.
+Open: past the model, a rolled back UPDATE leaves the row showing the aborted version's ctid (`EstHeap::moved` has no
+undo); `DROP TABLE pg_temp.x` without a temporary schema is 42P01 here, 3F000 in 18.6.
+
 ## Wrong rows on key joins (agent 365, cand/a365-26, 2026-12-24)
 
 Random joins against 18.6 (`tools/random-joins.py`): 142 of 20,000 differed (105 wrong rows, 37 errors), now 2, both

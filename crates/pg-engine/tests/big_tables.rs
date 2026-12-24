@@ -4580,3 +4580,42 @@ fn varwidth_rows_keep_ctids_of_their_own_past_the_model() {
         }
     });
 }
+
+/// An ALTER PostgreSQL makes without a rewrite leaves a table too big to model its rows' ctids
+/// and its sizes, committed or rolled back, and rows written later get theirs after the last.
+#[test]
+fn alters_without_a_rewrite_keep_the_layout() {
+    with_max_versions(100, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE t (id int8 PRIMARY KEY, w int8, v varchar(9)) WITH (autovacuum_enabled=off);
+            INSERT INTO t SELECT g, g, g FROM generate_series(1, 3000) g;
+            UPDATE t SET w = 0 WHERE id % 10 = 0;
+            CREATE TABLE was AS SELECT id, ctid AS c FROM t");
+        let now = "SELECT count(*) FILTER (WHERE t.ctid = c), pg_relation_size('t'), pg_relation_size('t_pkey'), \
+                   (SELECT id FROM t WHERE ctid = '(5,6)') FROM t JOIN was USING (id)";
+        let before = rows(&mut s, now);
+        assert!(before[0].starts_with("[Int8(3000)"), "{before:?}");
+        // (Nothing stored again; the last two do store the rows again.)
+        for alter in ["ALTER w TYPE int8", "ALTER v TYPE text", "ALTER v TYPE varchar", "ALTER w TYPE oid USING w::int4", "ADD g int GENERATED ALWAYS AS (1) VIRTUAL"] {
+            let rewrites = alter.contains("USING");
+            for end in ["ROLLBACK", "COMMIT"] {
+                if rewrites && end == "COMMIT" {
+                    continue;
+                }
+                run(&mut s, &format!("BEGIN;\nALTER TABLE t {alter};\n{end}"));
+                assert_eq!(rows(&mut s, now), before, "{alter}, {end}");
+            }
+        }
+        run(&mut s, "INSERT INTO t VALUES (3001, 1), (3002, 1)");
+        let last = rows(&mut s, "SELECT count(*) FROM t WHERE ctid = ANY (ARRAY(SELECT ctid FROM t WHERE id > 3000)) AND id > 3000 AND ctid > (SELECT max(c) FROM was)");
+        assert_eq!(last, ["[Int8(2)]"]);
+        drop(s);
+        drop(eng);
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut s, "SELECT count(*), sum(w) FROM t"), rows(&mut s, "SELECT count(id + 0), sum(w + 0) FROM t"));
+        assert_eq!(rows(&mut s, "SELECT id FROM t WHERE ctid = '(5,6)'").len(), 1);
+    });
+}

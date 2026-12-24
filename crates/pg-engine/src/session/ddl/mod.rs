@@ -347,6 +347,8 @@ pub(crate) struct Ddl<'c, 'a> {
     /// work-queue order: the constraints (owner table, oid) in changedConstraintOids order,
     /// and the plain indexes.
     pub type_rebuilds: Vec<table::TypeRebuild>,
+    /// The invalid indexes among them, by table: made anew, they are built (at the end).
+    pub type_built: Vec<(u32, u32)>,
     /// Extended statistics ALTER COLUMN TYPE re-creates (in the last pass).
     pub stat_rebuilds: Vec<u32>,
     /// CREATE FOREIGN TABLE: what the table `create_table` makes is (taken by it).
@@ -398,6 +400,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             laid_out: Vec::new(),
             laid_out_rows: Vec::new(),
             type_rebuilds: Vec::new(),
+            type_built: Vec::new(),
             stat_rebuilds: Vec::new(),
             params: Vec::new(),
             param_domains: Vec::new(),

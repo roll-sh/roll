@@ -4035,21 +4035,25 @@ impl Ddl<'_, '_> {
     }
 
     /// The same snapshot and TOAST resolution as table_rows, taking a batch of
-    /// stored rows at a time before any rewrite expressions run.
-    fn rewrite_input(&self, t: &Table) -> Result<Vec<(Vec<u8>, Row)>> {
+    /// stored rows at a time before any rewrite expressions run. With each row's xmin and
+    /// heap TID, as stored with it.
+    #[allow(clippy::type_complexity)]
+    fn rewrite_input(&self, t: &Table) -> Result<(Vec<(Vec<u8>, Row)>, Vec<(u64, Option<(u32, u16)>)>)> {
         let mut scan = self.scan_rows(t).scan;
         let mut batch = crate::storage::batch::RowBatch::default();
-        let mut rows = Vec::new();
+        let (mut rows, mut headers) = (Vec::new(), Vec::new());
         loop {
             batch.clear();
             scan.fill_batch(&mut batch, 256)?;
             if batch.is_empty() {
-                return Ok(rows);
+                return Ok((rows, headers));
             }
             for i in 0..batch.len() {
                 self.ctx.check()?;
                 let (key, bytes) = batch.get(i);
                 rows.push((key.to_vec(), crate::exec::scan::decode_table_row(t, bytes)?));
+                let (xmin, tid, _) = crate::exec::scan::split_header_tid(bytes)?;
+                headers.push((xmin, tid));
             }
         }
     }
@@ -4108,19 +4112,23 @@ impl Ddl<'_, '_> {
         if new.oid != old.oid {
             self.adopt_latest(new)?;
         }
-        let mut rows = self.rewrite_input(old)?;
+        let (mut rows, stored) = self.rewrite_input(old)?;
         // The rows keep their places in the heap: the rewrite PostgreSQL does too happens at
         // the end of the ALTER TABLE (ATRewriteTables), which lays the heap out afresh from
         // them. When this ALTER will (`rewrite_later`), they are laid out so here, as they are
         // written (`fresh`): read in heap order, written with their new heap TIDs, so the
-        // end of the ALTER needn't read and stamp every row again (`laid_out`).
+        // end of the ALTER needn't read and stamp every row again (`laid_out`). Where it won't,
+        // PostgreSQL doesn't write the rows at all: each keeps its xmin and heap TID (`stored`).
         let fresh = self.rewrites.contains(&new.oid);
         if fresh {
             crate::exec::sizing::in_heap_order(old, &mut rows, self.ctx);
         }
+        // So it keeps its key as well, and the table's layout, row locks and indexes' shapes
+        // are what they were.
+        let stay = !fresh && new.oid == old.oid && old.has_rowid() && new.has_rowid();
         self.laid_out.retain(|(o, _)| *o != new.oid && *o != old.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid && *o != old.oid);
-        let rekey = crate::exec::sizing::needs_rekey(old, &self.ctx.sess.db);
+        let rekey = !stay && crate::exec::sizing::needs_rekey(old, &self.ctx.sess.db);
         let replacement = if fresh
             && change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
             && !rekey && crate::exec::sizing::can_reuse_rowids(old.oid, rows.len(), &self.ctx.sess.db)
@@ -4132,6 +4140,8 @@ impl Ddl<'_, '_> {
         };
         if replacement.is_some() {
             crate::exec::dml::reset_heap(old, self.ctx)?;
+        } else if stay {
+            crate::exec::dml::delete_table_entries(old, self.ctx)?;
         } else {
             crate::exec::dml::truncate_rows(old, self.ctx)?;
         }
@@ -4185,14 +4195,16 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         // With new row ids the heap and all its index entries are fresh.
-        let entries = self.rewrite_rows(new, &mut rows, &checked, &bixs, written.as_mut())?;
+        let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, written.as_mut())?;
         // ATRewriteTables has drained the pending rewrites by the time it
         // materializes missing values or adopts a newer snapshot. It already
         // marked the new storage, but the old estimate is still here.
-        if fresh || self.ctx.txn.borrow().storage_new_here(old.oid) {
-            crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
+        if !stay {
+            if fresh || self.ctx.txn.borrow().storage_new_here(old.oid) {
+                crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
+            }
+            crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
         }
-        crate::exec::sizing::rekey_rewrite(old, new, written.as_deref(), self.ctx);
         drop(written);
         // (The end of the ALTER's layout: `rewrite_heap_rows`.)
         let keep = fresh && new.has_rowid();
@@ -4204,7 +4216,10 @@ impl Ddl<'_, '_> {
             (Vec::new(), None)
         };
         let ctx = self.ctx;
-        let direct = with_bulk_sink(ctx, new.has_rowid(), |sink| {
+        // (Written again for a rewrite whose end lays them out: new versions, new files.)
+        let renewed = ctx.txn.borrow().storage_new_here(new.oid);
+        // (Keys with older versions don't go through the sink: its writes are fresh ones.)
+        let direct = with_bulk_sink(ctx, new.has_rowid() && !stay, |sink| {
             let direct = sink && live.is_some() && entries.runs_ok(new, &bixs, ctx)?;
             let xid = ctx.txn.borrow_mut().cur_xid();
             let mut start = 0;
@@ -4224,7 +4239,11 @@ impl Ddl<'_, '_> {
                     }
                 }
                 let dkey = if keep { dkey.clone() } else { std::mem::take(dkey) };
-                let tid = tids.get(i).copied();
+                let (xid, tid) = match stored[i] {
+                    _ if fresh || new.oid != old.oid => (xid, tids.get(i).copied()),
+                    (xmin, tid) if stay && !renewed && xmin != 0 => (xmin, tid),
+                    (_, tid) => (xid, tid),
+                };
                 if sink {
                     crate::exec::toast::put_new_row(new, dkey, nr, xid, tid, &mut txn)?;
                 } else {
@@ -4251,11 +4270,13 @@ impl Ddl<'_, '_> {
 
     /// Map the rows in place and collect their index entries. The caller only
     /// stores them once every row has passed. A modelled heap also needs the
-    /// old-to-new keys to move its existing rows and TOAST records.
+    /// old-to-new keys to move its existing rows and TOAST records. (`stay`: under the keys
+    /// they have.)
     fn rewrite_rows(
         &self,
         new: &Table,
         rows: &mut [(Vec<u8>, Row)],
+        stay: bool,
         f: &impl Fn(Row) -> Result<Row>,
         bixs: &[BoundIndex],
         mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
@@ -4282,12 +4303,16 @@ impl Ddl<'_, '_> {
         }).collect();
         for (okey, row) in rows {
             let nr = f(std::mem::take(row))?;
-            let rowid = if new.has_rowid() {
-                Some(self.ctx.sess.db.nextval(&rowid_seq)?)
+            let dkey = if stay {
+                okey.clone()
             } else {
-                None
+                let rowid = if new.has_rowid() {
+                    Some(self.ctx.sess.db.nextval(&rowid_seq)?)
+                } else {
+                    None
+                };
+                data_key(new, &nr, rowid)
             };
-            let dkey = data_key(new, &nr, rowid);
             let before = entries.ends.len();
             for (bix, stores, columns, dup, seen) in &mut indexes {
                 let ix = &bix.index;
@@ -4352,6 +4377,7 @@ impl Ddl<'_, '_> {
             .collect::<Result<_>>()?;
         crate::exec::sizing::in_heap_order(new, &mut rows, self.ctx);
         // (The models stay as they are, the rows' keys aside: nothing moves in the heap.)
+        self.ctx.txn.borrow_mut().mark_rekeyed(new.oid);
         let saved = crate::exec::sizing::detach(old, &self.ctx.sess.db);
         // (A snapshot missing changes to the rows read: none it sees stays, not just those
         // read now.)
@@ -4868,7 +4894,7 @@ impl Ddl<'_, '_> {
     /// sees afterwards are the rewrite's (`adopt_latest`).
     fn rewrite_rows_latest(&mut self, t: &Table) -> Result<()> {
         if self.adopt_latest(t)? {
-            return self.rewrite(t, t, Ok);
+            self.rewrite(t, t, Ok)?;
         }
         // (Laid out by this ALTER's rewrite as it wrote them, from a table that reads as this
         // one does: columns and options the same.)
@@ -5440,7 +5466,8 @@ impl Ddl<'_, '_> {
         {
             self.cat.put_table(t.clone());
         }
-        for oid in std::mem::take(&mut self.rewrites) {
+        let rewritten = std::mem::take(&mut self.rewrites);
+        for &oid in &rewritten {
             self.fire_table_rewrite(oid)?;
             // (finish_heap_swap builds its indexes again: reindex_relation.)
             if let Some(r) = self.cat.tables.get(&oid).cloned() {
@@ -5477,6 +5504,16 @@ impl Ddl<'_, '_> {
             }
         }
         self.cat.put_table(t);
+        for oid in rewritten {
+            if let Some(t) = self.cat.tables.get(&oid).cloned() {
+                self.rebuild_invalid_indexes(&t, true)?;
+            }
+        }
+        for (oid, i) in std::mem::take(&mut self.type_built) {
+            if let Some(t) = self.cat.tables.get(&oid).cloned() {
+                self.rebuild_if_invalid(&t, i)?;
+            }
+        }
         // Values of its row type stored elsewhere take its new columns.
         self.retype_relation_rows(&orig)?;
         self.save()?;
@@ -7173,7 +7210,7 @@ impl Ddl<'_, '_> {
         t.columns[idx].domain = domain;
         t.columns[idx].collation = collation;
         t.columns[idx].ndims = Some(tn.array_bounds.len() as i16);
-        t.columns[idx].missing = None;
+        let missing = t.columns[idx].missing.take();
         // The default must still convert; it is stored anew. PostgreSQL keeps the cooked
         // expression and coerces it to the new type, implicitly (deparsed without the cast):
         // it is the default as it showed under the old type (`''::character varying` of a
@@ -7234,6 +7271,12 @@ impl Ddl<'_, '_> {
         {
             self.rewrite_later(t.oid, 4);
         }
+        // Without a rewrite, what rows stored before the column was added show stays too.
+        if let Some(m) = missing.filter(|_| !self.rewrites.contains(&t.oid)) {
+            let mut row = vec![Value::Null; old.columns.len()];
+            row[idx] = m;
+            t.columns[idx].missing = Some(eval(&conv, &row, self.ctx)?);
+        }
         // The column's indexes are made anew over the new type before any row converts
         // (ATPostAlterTypeCleanup in ATRewriteCatalogs, ahead of ATRewriteTables): one whose
         // access method has no default operator class for it fails first.
@@ -7268,16 +7311,12 @@ impl Ddl<'_, '_> {
             return Ok(t);
         }
         // Foreign keys must stay type-compatible: re-check by rebuilding them.
-        let missing_old = old.columns[idx].missing.clone();
-        self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
-            if r[idx].is_null()
-                && let Some(m) = &missing_old
-            {
-                r[idx] = m.clone();
-            }
-            r[idx] = eval(&conv, &r, self.ctx)?;
-            Ok(r)
-        })?;
+        if !self.stored_alike(&old, &t, &[idx]) {
+            self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
+                r[idx] = eval(&conv, &r, self.ctx)?;
+                Ok(r)
+            })?;
+        }
         // Foreign keys over the column are made anew (ATPostAlterTypeCleanup): their
         // types must still go together.
         let fk_mismatch = |name: &str, ca: &str, cb: &str, a: &DataType, b: &DataType| {
@@ -7340,23 +7379,37 @@ impl Ddl<'_, '_> {
         t: &Table,
         convs: &[(usize, Expr)],
     ) -> Result<()> {
-        let missing: Vec<Option<Value>> = from.columns.iter().map(|c| c.missing.clone()).collect();
-        self.rewrite(from, t, |r| {
-            let mut src = r.clone();
-            for (i, v) in src.iter_mut().enumerate() {
-                if v.is_null()
-                    && let Some(Some(m)) = missing.get(i)
-                {
-                    *v = m.clone();
+        let columns: Vec<usize> = convs.iter().map(|(i, _)| *i).collect();
+        if !self.stored_alike(from, t, &columns) {
+            self.rewrite(from, t, |r| {
+                let mut out = r.clone();
+                for (idx, conv) in convs {
+                    out[*idx] = eval(conv, &r, self.ctx)?;
                 }
-            }
-            let mut out = r;
-            for (idx, conv) in convs {
-                out[*idx] = eval(conv, &src, self.ctx)?;
-            }
-            Ok(out)
-        })?;
+                Ok(out)
+            })?;
+        }
         self.check_rewritten_rows(t)
+    }
+
+    /// Whether `old`'s stored rows and index entries are `new`'s as they are, byte for byte,
+    /// `columns` having changed their types: PostgreSQL doesn't rewrite the table (`rewrites`)
+    /// and the types store a value alike (a longer varchar, varchar to text, the same type
+    /// again), sorted alike. The rows then keep their keys, xmin, ctid and row locks, and the
+    /// table its layout, whether the ALTER commits or not. (An index that isn't whole is built
+    /// anew with its rows.)
+    fn stored_alike(&self, old: &Table, new: &Table, columns: &[usize]) -> bool {
+        use DataType::{Text, Varchar};
+        !self.rewrites.contains(&new.oid)
+            && columns.iter().all(|&i| {
+                let (a, b) = (&old.columns[i], &new.columns[i]);
+                !b.virtual_gen
+                    && a.collation == b.collation
+                    && (a.ty == b.ty || a.ty.oid() == b.ty.oid() && !a.ty.is_array() || matches!((&a.ty, &b.ty), (Text | Varchar(_), Text | Varchar(_))))
+            })
+            && old.indexes.iter().chain(&old.pkey_index).all(|i| {
+                self.cat.index(*i).is_some_and(|ix| ix.valid && !ix.not_ready && ix.check_xmin == 0)
+            })
     }
 
     /// Check the constraints bound over the new types after the rewrite.
@@ -8673,6 +8726,7 @@ impl Ddl<'_, '_> {
                     self.cat.truncate_files(t);
                     let xmin = self.recent_xmin();
                     self.set_frozen_xid(t, xmin);
+                    self.rebuild_invalid_indexes(t, false)?;
                 } else {
                     // In-place TRUNCATE has no file change to trigger the
                     // native rebuild at statement end. Empty its pages now.
@@ -9580,6 +9634,8 @@ impl Ddl<'_, '_> {
                 if reuse {
                     let node = self.cat.filenodes.get(&ix).copied().unwrap_or(ix);
                     self.cat.filenodes.insert(new, node);
+                } else if tb.partkey.is_none() && self.cat.index(new).is_some_and(|i| !i.valid) {
+                    self.type_built.push((tb.oid, new));
                 }
                 let mut new_con = 0;
                 if let Some(con) = con {
@@ -10798,8 +10854,25 @@ fn type_change_rewrites(from: &DataType, to: &DataType) -> bool {
                 let (fm, tm) = (fm - 4, tm - 4);
                 tm >= 0 && (fm < 0 || (tm & 0xffff) != (fm & 0xffff) || tm >> 16 < fm >> 16)
             }
-            T::Time(_) | T::Timetz(_) | T::Timestamp(_) | T::Timestamptz(_) | T::Interval(_) => {
-                tm >= 0 && (fm < 0 || tm < fm)
+            // (6 is what the type has without: TemporalSimplify.)
+            T::Time(_) | T::Timetz(_) | T::Timestamp(_) | T::Timestamptz(_) => {
+                (0..6).contains(&tm) && (fm < 0 || tm < fm)
+            }
+            // (interval_support: the least field kept, 0 a second, and its precision.)
+            T::Interval(_) => {
+                let least = |m: i32| match (m >> 16) & 0x7fff {
+                    _ if m < 0 => 0,
+                    r if r & 1 << 12 != 0 => 0,
+                    r if r & 1 << 11 != 0 => 1,
+                    r if r & 1 << 10 != 0 => 2,
+                    r if r & 1 << 3 != 0 => 3,
+                    r if r & 1 << 1 != 0 => 4,
+                    _ => 5,
+                };
+                let precision = |m: i32| if m < 0 { 0xffff } else { m & 0xffff };
+                tm >= 0
+                    && !(least(tm) <= least(fm)
+                        && (least(fm) > 0 || precision(tm) >= 6 || precision(tm) >= precision(fm)))
             }
             _ => true,
         };
