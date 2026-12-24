@@ -3,7 +3,8 @@
     "type": "welcome",
     "machine": "mch_fedcba0987654321",
     "owner": "acme",
-    "resume_from": 40
+    "resume_from": 40,
+    "usage_every": 3
   },
   {
     "type": "ack",

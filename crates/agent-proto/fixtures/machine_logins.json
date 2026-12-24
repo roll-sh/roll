@@ -517,7 +517,8 @@
           "bot.more_mcp",
           "bot.runtime_mode",
           "bot.lower",
-          "thread.agent_ceiling"
+          "thread.agent_ceiling",
+          "machine.usage"
         ]
       },
       "sandbox": {

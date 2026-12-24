@@ -2017,6 +2017,24 @@ export type Delta =
   | { type: "output"; thread: ThreadId; node: NodeId; text: string }
   | { type: "terminal"; terminal: TerminalId; data: string };
 
+/** What a machine is using now: every few seconds while it's connected, never stored. */
+export interface MachineUsage {
+  /** Percent of all its CPUs (0 to 100). */
+  cpu: number;
+  memory?: Gauge;
+  /** The disk its home is on. */
+  disk?: Gauge;
+}
+
+/** Bytes used, of how many. */
+export interface Gauge {
+  used: number;
+  total: number;
+}
+
+/** In `MachineInfo.features`: its daemon says what the machine is using. */
+export const USAGE_FEATURE = "machine.usage";
+
 export interface Mirrored {
   cursor: number;
   machine: MachineId;
@@ -2034,6 +2052,8 @@ export type StreamEvent =
   | { type: "machine"; cursor: number; machine: Machine }
   | { type: "machine_removed"; cursor: number; machine: MachineId }
   | { type: "delta"; machine: MachineId; delta: Delta }
+  /** What a machine is using now (no cursor: the newest wins). */
+  | { type: "usage"; machine: MachineId; usage: MachineUsage }
   /** The owner's canvas was saved: a device showing an older `revision` loads it again. */
   | { type: "canvas"; cursor: number; revision: number; updated_at: Millis }
   /** The owner's agents settings were saved: a device showing an older `revision` loads them again. */
@@ -2111,11 +2131,12 @@ export type DaemonFrame =
   | { type: "hello"; protocol: number; info: MachineInfo }
   | { type: "entities"; items: Stamped[] }
   | { type: "delta"; delta: Delta }
+  | { type: "usage"; usage: MachineUsage }
   | { type: "reply"; id: string; result: Reply }
   | { type: "pong" };
 
 export type RelayFrame =
-  | { type: "welcome"; machine: MachineId; owner: string; resume_from: number }
+  | { type: "welcome"; machine: MachineId; owner: string; resume_from: number; usage_every?: number }
   | { type: "ack"; seq: number }
   | { type: "notice"; message: string }
   | {
@@ -3215,11 +3236,14 @@ const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
   return v as Record<string, unknown>;
 };
 
+const gaugeD = obj<Gauge>({ used: int, total: int });
+const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD) });
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),
   machine_removed: obj<{ cursor: number; machine: MachineId }>({ cursor: int, machine: str }),
   delta: obj<{ machine: MachineId; delta: Delta }>({ machine: str, delta: deltaD }),
+  usage: obj<{ machine: MachineId; usage: MachineUsage }>({ machine: str, usage: machineUsageD }),
   canvas: obj<{ cursor: number; revision: number; updated_at: Millis }>({ cursor: int, revision: int, updated_at: int }),
   settings: obj<{ cursor: number; revision: number; updated_at: Millis }>({ cursor: int, revision: int, updated_at: int }),
   automation: obj<{ cursor: number; automation: Automation }>({ cursor: int, automation: automationD }),
@@ -3246,12 +3270,13 @@ export const daemonFrameD: Decoder<DaemonFrame> = tagged("type", {
   hello: obj<{ protocol: number; info: MachineInfo }>({ protocol: int, info: machineInfoD }),
   entities: obj<{ items: Stamped[] }>({ items: array(stampedD) }),
   delta: obj<{ delta: Delta }>({ delta: deltaD }),
+  usage: obj<{ usage: MachineUsage }>({ usage: machineUsageD }),
   reply: obj<{ id: string; result: Reply }>({ id: str, result: replyD }),
   pong: obj<object>({}),
 } satisfies Record<DaemonFrame["type"], Decoder<object>>);
 
 export const relayFrameD: Decoder<RelayFrame> = tagged("type", {
-  welcome: obj<{ machine: string; owner: string; resume_from: number }>({ machine: str, owner: str, resume_from: int }),
+  welcome: obj<{ machine: string; owner: string; resume_from: number; usage_every?: number }>({ machine: str, owner: str, resume_from: int, usage_every: optional(int) }),
   ack: obj<{ seq: number }>({ seq: int }),
   notice: obj<{ message: string }>({ message: str }),
   command: obj<{ id: string; by: string; command: Command; grant: CodeGrant | null; ceiling?: RuntimeMode }>({

@@ -287,11 +287,15 @@ describe("agents layout", () => {
     add("a:gateway", 240, 300);
     const roots = ["m0", ...idle];
     const lv = (k: string): Level | null => (k === "m0" ? "lanes" : k === "p0" ? "items" : null);
+    const tile = (k: string) => k.startsWith("s");
     for (const direction of ["horizontal", "vertical"] as const)
       for (const [w, h] of [[1184, 704], [1728, 832], [760, 800], [390, 640]]) {
-        const shape = { direction, level: lv, fleet: true, access: { cards: ["a:gateway"], near: () => idle, under: w < 640 } };
+        const shape = { direction, level: lv, fleet: true, tile, access: { cards: ["a:gateway"], near: () => idle, under: w < 640 } };
         const room = roomFor(w, h);
-        const { positions: p } = layoutCanvas({ roots, nodes }, sz, shape, planWraps({ roots, nodes }, sz, shape, room));
+        const { positions: p, frames } = layoutCanvas({ roots, nodes }, sz, shape, planWraps({ roots, nodes }, sz, shape, room));
+        // A machine's terminal sits close under it, and its frame holds both.
+        expect([p.get("x3")!.x - p.get("s3")!.x, p.get("x3")!.y - p.get("s3")!.y]).toEqual([0, 124]);
+        expect([frames.get("s3"), frames.get("s1")]).toEqual([{ w: 272, h: 180 }, undefined]);
         const at = [...p].map(([k, q]) => ({ k, ...q, ...sz(k) }));
         expect(at).toHaveLength(nodes.size);
         for (const a of at) for (const b of at) if (a.k < b.k) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, `${direction} ${w}: ${a.k} and ${b.k} overlap`).toBe(true);

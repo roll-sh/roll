@@ -163,7 +163,8 @@ export function sandboxLabel(info: SandboxInfo): string {
  * (`controls`) it has labelled Start, Stop and Delete too; on the canvas those are the card's ⋯
  * (machine-actions.tsx).
  */
-export function SandboxPanel({ machine, controls = false, botHome = false }: { machine: Machine; controls?: boolean; botHome?: boolean }) {
+/** `tiled`: on a canvas of many machines it's one line, and nothing for one that's only asleep (its header says so). */
+export function SandboxPanel({ machine, controls = false, botHome = false, tiled = false }: { machine: Machine; controls?: boolean; botHome?: boolean; tiled?: boolean }) {
   const { owner, services, sandboxes } = useAgents();
   const sb = sandboxes?.byMachine.get(machine.id);
   const info = machine.sandbox!;
@@ -212,10 +213,11 @@ export function SandboxPanel({ machine, controls = false, botHome = false }: { m
       : status === "stopped"
         ? `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}`
         : `Running. Asleep, ${asleepCost} for its disk`;
+  if (tiled && asleep && !busy && !updateStatus && !sb?.plan_limit && !sb?.error) return null;
   return (
-    <div className={botHome ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
+    <div className={botHome || tiled ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
-        {!botHome && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
+        {!botHome && !tiled && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
         {/* Running is the machine's "online": then the line is what's rented. */}
         <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"

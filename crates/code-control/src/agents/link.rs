@@ -15,6 +15,8 @@ use std::time::Duration;
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(60);
+/// How often a daemon says what its machine is using, in seconds.
+const USAGE_EVERY: u32 = 3;
 /// How often a link tells its daemon that records are over the quota.
 const NOTICE_EVERY: Duration = Duration::from_secs(60);
 
@@ -120,7 +122,7 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
             code.kick_sandboxes(&machine.owner_id);
         }
     }
-    let welcome = RelayFrame::Welcome { machine: MachineId(machine.id.clone()), owner: owner.name.clone(), resume_from };
+    let welcome = RelayFrame::Welcome { machine: MachineId(machine.id.clone()), owner: owner.name.clone(), resume_from, usage_every: Some(USAGE_EVERY) };
     // The owner's gateway: a new sandbox joins when the owner said so, a member a move left
     // without a key joins again, an old gateway is forgotten (in the background).
     super::gateway::member_hello(&code, &machine);
@@ -246,6 +248,10 @@ async fn run(
                             code.agents.touch(&machine.id);
                         }
                         let _ = hub.events.send(Arc::new(StreamEvent::Delta { machine: MachineId(machine.id.clone()), delta }));
+                    }
+                    // Never activity: it comes from an idle sandbox too, which has to fall asleep.
+                    DaemonFrame::Usage { usage } => {
+                        let _ = hub.events.send(Arc::new(StreamEvent::Usage { machine: MachineId(machine.id.clone()), usage: usage.bounded() }));
                     }
                     DaemonFrame::Reply { id, result } => code.agents.replied(&machine.id, &id, result),
                     DaemonFrame::Hello { protocol, info } => {

@@ -53,7 +53,7 @@ import type {
   ThreadId,
   Todo,
 } from "./agents-api";
-import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
+import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable, USAGE_FEATURE } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { promptWithNames } from "./agents-compose";
 import { DemoAutomations } from "./automations-demo";
@@ -856,6 +856,9 @@ interface Wake {
   text: string;
   task: NodeId;
 }
+/** `?demo=fleet`'s sandboxes. */
+const FLEET_NAMES = ["api-build", "api-tests", "bench-1", "bench-2", "bot-rollie-8mzg74", "ci-linux", "ci-musl", "docs-preview", "e2e-chrome", "e2e-webkit", "fuzz-parser", "image-build", "lint", "load-test", "migrations", "nightly", "pg-upgrade", "release", "repro-3121", "search-index", "staging-seed", "wasm-build"];
+
 export class DemoOwner implements AgentsTransport {
   private cursor = 0;
   private machines = new Map<MachineId, Machine>();
@@ -944,7 +947,14 @@ export class DemoOwner implements AgentsTransport {
     private still = false,
     /** `?demo=fleet`: many more sandboxes on the gateway, most with nothing on them, some with a terminal. */
     private fleet = false,
-  ) {}
+    /** `?demo=fleet&agents`: with agents working on all of them. */
+    private fleetAgents = false,
+    /** `&machines=100`: how many sandboxes. */
+    fleetSize = FLEET_NAMES.length,
+  ) {
+    this.fleetNames = Array.from({ length: fleetSize }, (_, i) => FLEET_NAMES[i % FLEET_NAMES.length]! + (i < FLEET_NAMES.length ? "" : `-${Math.floor(i / FLEET_NAMES.length) + 1}`));
+  }
+  private fleetNames: string[];
 
   // ── records ──
 
@@ -954,7 +964,7 @@ export class DemoOwner implements AgentsTransport {
   }
 
   private emit(ev: StreamEvent) {
-    if (ev.type !== "delta") {
+    if (ev.type !== "delta" && ev.type !== "usage") {
       this.log.push(ev);
       if (this.log.length > 4000) this.log.splice(0, 1000);
     }
@@ -1397,7 +1407,7 @@ export class DemoOwner implements AgentsTransport {
   /** A demo machine's providers and settings (none set yet), keeping the full list for `machine.configure`. */
   private catalog(mid: MachineId, home: string, all: ProviderInfo[], fileEnv?: Record<string, string[]>) {
     this.allProviders.set(mid, all);
-    return { ...demoConfig(home, all, {}, fileEnv), file_attachments: true };
+    return { ...demoConfig(home, all, {}, fileEnv), file_attachments: true, features: [USAGE_FEATURE] };
   }
 
   // ── seed ──
@@ -1661,6 +1671,21 @@ export class DemoOwner implements AgentsTransport {
         m,
       );
     }
+    // `&agents`: an agent (or three) working in a checkout on every sandbox.
+    if (this.fleet && this.fleetAgents) {
+      const work = ["Fix the billing webhook", "Speed up the image build", "Port the parser tests", "Chase the flaky queue test", "Bisect the slow query", "Upgrade the toolchain", "Write the migration guide", "Fuzz the decoder"];
+      for (let i = 0; i < this.fleetNames.length; i++) {
+        const mid = `mch_fleet_${i}`;
+        const pid = `prj_fleet_${i}`;
+        const repo = ["api", "web", "infra"][i % 3]!;
+        this.put("project", project(pid, repo, `/home/roll/${repo}`, "main", false, repo), mid);
+        for (let j = 0; j < (i % 5 === 0 ? 3 : 1); j++) {
+          const r = (i * 3 + j) % 11;
+          const status = !this.machines.get(mid)?.online ? "idle" : r === 0 ? "error" : r === 4 ? "idle" : "running";
+          this.put("thread", base(`thr_fleet_${i}_${j}`, pid, work[(i + j) % work.length]!, j % 2 ? "codex" : "claude", j % 2 ? "gpt-5.5-codex" : "claude-opus-5-5", { status, error: status === "error" ? "The run failed" : null, activity: status === "running" ? "Running cargo test" : null, created_at: t0 + i * 1000 + j, updated_at: t0 + i * 1000 + j, cwd: `/home/roll/${repo}` }), mid);
+        }
+      }
+    }
     this.completedRun("thr_demo_json", 1, "Add a --json flag to `roll code status`", "Added `--json` to `roll code status`: it prints the same fields as the table, pretty-printed. `roll-cli/tests/code.rs` covers both outputs.", [fc("crates/roll-cli/src/code/status.rs", "modify", DIFF_STATUS)], t0 + 2000);
     this.put(
       "thread",
@@ -1732,6 +1757,7 @@ export class DemoOwner implements AgentsTransport {
       context: { used_tokens: 312_400, max_tokens: 1_000_000, total_processed_tokens: null, cache_ttl_ms: 3_600_000, auto_compact_at: 467_000 },
     });
 
+    this.measure();
     if (this.keepAlive) this.idle();
     if (this.still) {
       // Frozen (`&still`): the three busy threads stay running where they are, nothing steps.
@@ -1743,11 +1769,24 @@ export class DemoOwner implements AgentsTransport {
     this.after(2000, () => this.begin("thr_demo_ci", "Move our CI from GitHub Actions to roll checks", ciScript));
   }
 
+  /** What each machine that's up is using, every few seconds: busier while agents run on it. */
+  private measure(round = 0) {
+    [...this.machines.values()].forEach((m, i) => {
+      if (!m.online || !m.info) return;
+      const running = [...this.records.values()].filter((r) => r.machine === m.id && r.entity.kind === "thread" && r.entity.status === "running").length;
+      const wave = (n: number) => (Math.sin(i * 7.3 + n * 2.1 + round * 0.9) + 1) / 2;
+      const total = ([...this.sandboxes.values()].find((s) => s.machine === m.id)?.size.memory_gb ?? 32) * 1024 ** 3;
+      const cpu = Math.min(100, Math.round(running ? 35 + running * 12 + wave(0) * 40 : wave(0) * 6));
+      const used = total * Math.min(0.96, (running ? 0.35 : 0.12) + Math.abs(Math.sin(i * 3.7)) * 0.55);
+      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.round((6 + (i % 9) * 3.6) * 1024 ** 3), total: 40 * 1024 ** 3 } } });
+    });
+    if (!this.still || round < 2) this.after(3000, () => this.measure(round + 1));
+  }
+
   /** `?demo=fleet`: the sandboxes an agent rents to build and test on. Every third has a terminal, half are asleep. */
   private seedFleet(t0: number): MachineId[] {
-    const names = ["api-build", "api-tests", "bench-1", "bench-2", "bot-rollie-8mzg74", "ci-linux", "ci-musl", "docs-preview", "e2e-chrome", "e2e-webkit", "fuzz-parser", "image-build", "lint", "load-test", "migrations", "nightly", "pg-upgrade", "release", "repro-3121", "search-index", "staging-seed", "wasm-build"];
     const colors = ["yellow", "green", "teal", "pink", "red", "violet", "blue", "slate"] as const;
-    return names.map((name, i) => {
+    return this.fleetNames.map((name, i) => {
       const mid = `mch_fleet_${i}`;
       const asleep = i % 3 !== 0 && i % 2 === 0;
       const size = DEMO_SIZES[i % 2];
