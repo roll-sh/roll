@@ -5336,7 +5336,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 out.push(row(db, &d));
             }
             for (oid, _, deps) in crate::catalog::shdepend::remote(ctx.sess) {
-                out.extend(deps.iter().map(|d| row(oid, d)));
+                out.extend(deps.iter().flatten().map(|d| row(oid, d)));
             }
         }
         PgDefaultAcl => {

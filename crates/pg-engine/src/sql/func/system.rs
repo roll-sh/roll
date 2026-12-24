@@ -296,11 +296,9 @@ fn may_signal(pid: i32, c: &FnCtx, terminate: bool) -> Result<bool> {
     }
     Ok(true)
 }
-/// pg_blocking_pids(pid): the backends holding the heavyweight locks `pid` waits for.
-fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let pid = int_arg(&a[0]) as i32;
-    // (The backend's locks are in its own database's lock manager: any open one's.)
-    let sess = &c.exec.sess;
+/// The backends holding the heavyweight locks `pid` waits for. (In its own database's lock manager,
+/// any open one's; for a lock on a role, in another's.)
+fn blocking_pids(pid: i32, sess: &crate::session::state::SessionState) -> Vec<i32> {
     let mut pids = sess.db.locks.blocking_pids(pid);
     if pids.is_empty() {
         for db in sess.cluster.opened_databases().iter().filter(|d| !Arc::ptr_eq(d, &sess.db)) {
@@ -310,6 +308,11 @@ fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
             }
         }
     }
+    pids
+}
+/// pg_blocking_pids(pid).
+fn pg_blocking_pids(a: &[Value], c: &FnCtx) -> Result<Value> {
+    let pids = blocking_pids(int_arg(&a[0]) as i32, c.exec.sess);
     Ok(Value::Array(Arc::new(ArrayValue::from_vec(
         T::Int4,
         pids.into_iter().map(Value::Int4).collect(),
@@ -336,14 +339,7 @@ fn pg_isolation_test_session_is_blocked(a: &[Value], c: &FnCtx) -> Result<Value>
         return Err(Error::new(code::INTERNAL_ERROR, "array must not contain nulls"));
     }
     let interesting: Vec<i32> = arr.items.iter().map(|v| int_arg(v) as i32).collect();
-    let blocked = c
-        .exec
-        .sess
-        .db
-        .locks
-        .blocking_pids(pid)
-        .iter()
-        .any(|p| interesting.contains(p));
+    let blocked = blocking_pids(pid, c.exec.sess).iter().any(|p| interesting.contains(p));
     // (Or waiting for a safe snapshot, whoever it waits for.)
     Ok(Value::Bool(blocked || !c.exec.sess.db.ssi.safe_snapshot_blockers(pid).is_empty()))
 }

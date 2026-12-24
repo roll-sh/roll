@@ -48834,8 +48834,7 @@ cluster-wide catalogs now (`shared::DatabaseAttrs`, by oid, what was changed onl
 (-59, above); `Engine::register` brings the list's entry up to date, which connections and older builds
 read. REASSIGN OWNED takes databases along (it left them), and a new owner gets the old one's place in
 datacl. DROP OWNED leaves the ACL of a database or tablespace its role owns. Open: two sessions changing one option of one database: the second commit fails as 40001 where
-18.6 waits (object locks, -51b), and so does an ALTER DATABASE OWNER whose new owner another session
-drops, or that DROP ROLE, whichever commits last; ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
+18.6 waits (object locks, -51b); ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
 18.6 waits (object locks, -51b); ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
 acknowledged change at the next kill. The registry now notes the database and the version before the
 commit (`Registry::changing`, one more durable write a role change); at a start `Engine::settle_change`
@@ -48866,3 +48865,18 @@ more instructions; each of 1,000 CREATE TABLEs in one transaction beside another
 OPEN: a snapshot older than another's TRUNCATE or rewrite still reads the rows (18.6: none); pg_attribute
 is read as of the catalog, not the snapshot; an INSERT with too many values for the old table fails
 before it waits for the lock.
+
+**A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
+TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
+each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE
+DATABASE ... OWNER, and what a session of r made after r was gone. As 18.6 now: each role a command starts to
+refer to (`Catalog::roles_since`) is locked, AccessShare, and looked up again (42704 "was concurrently
+dropped"); DROP ROLE locks it AccessExclusive and then looks for what depends on it (2BP01).
+Each database has its own lock manager, so a strong lock on a shared object is taken in all of them
+(`txn/sharedlocks.rs`), as PostgreSQL does with its fast path: the weak ones stay local. A database opened
+meanwhile gets it before anyone connects; a prepared transaction's are held again after a restart. A
+deadlock through several databases' locks is looked for at deadlock_timeout, over all their tables at once.
+A database that can't be opened may have objects of the role: DROP ROLE fails (55000) and says which.
+GRANT role TO takes the role's own lock (one at a time), and refuses a role dropped meanwhile, where 18.6
+leaves a membership of no role. Collations count as owned objects (they weren't in pg_shdepend).
+Tests: tests/role_locks.rs. Open: COMMENT ON ROLE and ALTER ROLE take no lock yet (-51b).

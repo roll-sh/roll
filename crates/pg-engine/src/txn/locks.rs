@@ -316,6 +316,11 @@ pub fn object_key(db: u32, class: u32, obj: u32, sub: u16) -> Vec<u8> {
     k
 }
 
+/// Whether `key` is an object's that belongs to no database (LockSharedObject).
+pub fn is_shared_object(key: &[u8]) -> bool {
+    key.len() == 22 && key[..12] == [0, 0, 0, 0, 0, 0, 0, OBJECT, 0, 0, 0, 0]
+}
+
 /// What a lock key names, for pg_locks and deadlock reports.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tag {
@@ -822,13 +827,15 @@ impl State {
 pub struct LockManager {
     state: Mutex<State>,
     fast: FastPath,
+    /// The cluster's locks on shared objects, some of which are in every database's manager.
+    pub across: std::sync::OnceLock<std::sync::Weak<super::sharedlocks::SharedLocks>>,
 }
 
 impl Default for LockManager {
     fn default() -> Self {
         let fast = FastPath::default();
         let state = State { strong: fast.strong.clone(), ..Default::default() };
-        LockManager { state: Mutex::new(state), fast }
+        LockManager { state: Mutex::new(state), fast, across: Default::default() }
     }
 }
 
@@ -1189,6 +1196,8 @@ impl LockManager {
         crate::exec::flush_live_notices();
         let mut s = self.state.lock();
         let mut checked = false;
+        // Whether the check found nothing in this manager: the other databases' come next.
+        let mut across = false;
         // log_lock_waits (the statement carries a log context only when it is on).
         let log_waits = crate::log::logs_lock_waits();
         let mut logged = false;
@@ -1248,12 +1257,23 @@ impl LockManager {
                             logged = true;
                             log_wait(&s, key, proc, mode, start, "still waiting for", true);
                         }
+                        across = true;
                         None
                     }
                 }
             } else {
                 None
             };
+            if std::mem::take(&mut across)
+                && let Some(all) = self.across.get().and_then(std::sync::Weak::upgrade)
+            {
+                drop(s);
+                if let Some(e) = all.deadlock(proc) {
+                    return Err(e);
+                }
+                s = self.state.lock();
+                continue;
+            }
             if let Some(e) = fail {
                 self.remove_waiter(&mut s, proc);
                 drop(s);
@@ -2297,6 +2317,60 @@ impl LockManager {
         }
         Deadlock::Soft
     }
+}
+
+/// `SharedLocks::deadlock`: a cycle of waits from backend `proc` back to it through the locks of
+/// `managers`, one for each open database, always in the same order. It waits no more then: the
+/// others in the circle find none.
+pub(super) fn deadlock_across(managers: &[&LockManager], proc: u64) -> Option<Error> {
+    // (A transaction of no session, the engine's own, waits in its own database only.)
+    if proc >> 62 == 0 {
+        return None;
+    }
+    let mut states: Vec<_> = managers.iter().map(|m| m.state.lock()).collect();
+    // (A session is one backend in all of them; an owner without one, a prepared transaction, is
+    // its own database's.)
+    let node = |at: usize, p: u64| if p >> 62 == 0 { (at, p) } else { (usize::MAX, p) };
+    let mut path: Vec<(usize, u64)> = Vec::new();
+    let mut seen = HashSet::new();
+    fn go(states: &[parking_lot::MutexGuard<'_, State>], node: &dyn Fn(usize, u64) -> (usize, u64), n: (usize, u64), to: u64, seen: &mut HashSet<(usize, u64)>, path: &mut Vec<(usize, u64)>) -> bool {
+        if !seen.insert(n) {
+            return false;
+        }
+        for (at, s) in states.iter().enumerate().filter(|(at, _)| n.0 == usize::MAX || n.0 == *at) {
+            let Some(w) = s.waiters.get(&n.1).filter(|w| w.status == Status::Waiting) else { continue };
+            let Some(e) = s.locks.get(&w.key) else { continue };
+            path.push((at, n.1));
+            let ahead = e.queue.iter().take_while(|q| **q != n.1).filter(|q| s.waiters.get(q).is_some_and(|o| w.mode.conflicts_with(o.mode)));
+            let holders = e.holds.iter().filter(|h| h.proc != n.1 && w.mode.conflicts_with(h.mode)).map(|h| &h.proc);
+            for p in holders.chain(ahead) {
+                if *p == to || go(states, node, node(at, *p), to, seen, path) {
+                    return true;
+                }
+            }
+            path.pop();
+        }
+        false
+    }
+    if !go(&states, &node, node(0, proc), proc, &mut seen, &mut path) {
+        return None;
+    }
+    let mut detail = Vec::new();
+    for (i, (at, p)) in path.iter().enumerate() {
+        let s = &states[*at];
+        let w = &s.waiters[p];
+        let pid = |p: u64| s.pids.get(&p).copied().or_else(|| pid_of(p)).unwrap_or(0);
+        let tag = tag_of(&w.key, s.locks.get(&w.key).map_or(0, |e| e.xid));
+        let db = match tag {
+            Tag::Relation { db, .. } | Tag::Tuple { db, .. } | Tag::Object { db, .. } => db,
+            _ => 0,
+        };
+        let next = path.get(i + 1).unwrap_or(&path[0]).1;
+        detail.push(format!("Process {} waits for {} on {}; blocked by process {}.", pid(*p), w.mode.name(), describe(&tag, db), pid(next)));
+    }
+    let at = path[0].0;
+    managers[at].remove_waiter(&mut states[at], proc);
+    Some(Error::new(code::DEADLOCK_DETECTED, "deadlock detected").detail(detail.join("\n")).hint("See server log for query details."))
 }
 
 /// A waits-for edge of a soft cycle: `waiter` is queued behind `blocker` on `lock`.

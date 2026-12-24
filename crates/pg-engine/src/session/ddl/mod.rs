@@ -70,7 +70,7 @@ const NAMESPACE_CLASS: u32 = 2615;
 const TYPE_CLASS: u32 = 1247;
 const PROC_CLASS: u32 = 1255;
 const FDW_CLASS: u32 = 2328;
-const ROLE_CLASS: u32 = 1260;
+pub(crate) const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 
@@ -212,6 +212,11 @@ impl<'c, 'a> LatestReads<'c, 'a> {
         };
         LatestReads((reads && ctx.txn.borrow_mut().begin_latest_reads()).then_some(ctx))
     }
+
+    /// Until it drops, what is committed now is read.
+    fn now(ctx: &'c ExecCtx<'a>) -> Self {
+        LatestReads(ctx.txn.borrow_mut().begin_latest_reads().then_some(ctx))
+    }
 }
 
 impl Drop for LatestReads<'_, '_> {
@@ -296,6 +301,20 @@ impl Drop for SessionLocks {
             self.db.locks.release(&k, self.owner, m);
         }
     }
+}
+
+/// shdepLockAndCheckObject: role `oid`, which an object of the transaction is to refer to, is locked
+/// against DROP ROLE, and still there. (Not one that initdb made.)
+pub(crate) fn lock_role(ctx: &ExecCtx, oid: u32) -> Result<()> {
+    if oid < crate::catalog::FIRST_USER_OID {
+        return Ok(());
+    }
+    let key = crate::txn::locks::object_key(0, ROLE_CLASS, oid, 0);
+    ctx.sess.cluster.lock_shared(&mut ctx.txn.borrow_mut(), &key, crate::txn::locks::LockMode::AccessShare)?;
+    if ctx.txn.borrow().with_catalog(|c| c.roles.contains_key(&oid)) {
+        return Ok(());
+    }
+    Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")))
 }
 
 pub(crate) struct Ddl<'c, 'a> {
@@ -764,8 +783,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Lock database object (`class`, `oid`) in `mode` (LockDatabaseObject; a role's
     /// is a shared object's, LockSharedObject) until the transaction ends.
     pub(super) fn lock_object(&self, class: u32, oid: u32, mode: crate::txn::locks::LockMode) -> Result<()> {
-        let db = if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) { 0 } else { self.ctx.sess.db.oid };
-        let key = crate::txn::locks::object_key(db, class, oid, 0);
+        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) {
+            let key = crate::txn::locks::object_key(0, class, oid, 0);
+            return self.ctx.sess.cluster.lock_shared(&mut self.ctx.txn.borrow_mut(), &key, mode);
+        }
+        let key = crate::txn::locks::object_key(self.ctx.sess.db.oid, class, oid, 0);
         self.ctx
             .txn
             .borrow_mut()
@@ -901,7 +923,6 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 add(TYPE_CLASS, f.arg_domains.get(i).copied().flatten().unwrap_or_else(|| ty(t)));
             }
             add(TYPE_CLASS, f.ret_domain.unwrap_or_else(|| ty(&f.ret)));
-            add(ROLE_CLASS, f.owner);
             if f.sql_body.is_some() {
                 for (class, o, _) in crate::catalog::depend::sql_body_refs(self.ctx, &before, f) {
                     if class == PROC_CLASS {
@@ -953,6 +974,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
             add(FDW_CLASS, sv.fdw);
         }
+        // (A role: whatever refers to one, an owner, an ACL, a policy, a membership. The owner's too who
+        // makes it, whom another session may be dropping.)
+        for role in self.cat.roles_since(&before) {
+            add(ROLE_CLASS, role);
+        }
         // (Types made with this command's objects, a table's row type, aren't others'.)
         refs.retain(|(class, o)| *class != TYPE_CLASS || before_has_type(&before, *o));
         // (But a new table's row type: its array type's dependency on it locks it.)
@@ -980,34 +1006,41 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 PROC_CLASS => c.functions.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
                 crate::catalog::depend::REL => c.relation_place(oid).is_some(),
-                ROLE_CLASS => c.roles.contains_key(&oid),
                 _ => true,
             };
+            if class == ROLE_CLASS {
+                self.check_role(&before, oid)?;
+                continue;
+            }
             // (Dropped by another transaction since this command read it, before or while its lock was
             // waited for. One this command makes isn't in `synced` yet.)
             if !exists(&now) && exists(&self.synced) {
-                return Err(match class {
-                    ROLE_CLASS => Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!("role {oid} was concurrently dropped"),
+                return Err(Error::new(
+                    code::UNDEFINED_OBJECT,
+                    format!(
+                        "referenced {} was concurrently dropped",
+                        match class {
+                            NAMESPACE_CLASS => "schema",
+                            TYPE_CLASS => "type",
+                            PROC_CLASS => "function",
+                            crate::catalog::depend::REL => "relation",
+                            _ => "foreign-data wrapper",
+                        }
                     ),
-                    _ => Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!(
-                            "referenced {} was concurrently dropped",
-                            match class {
-                                NAMESPACE_CLASS => "schema",
-                                TYPE_CLASS => "type",
-                                PROC_CLASS => "function",
-                                crate::catalog::depend::REL => "relation",
-                                _ => "foreign-data wrapper",
-                            }
-                        ),
-                    ),
-                });
+                ));
             }
         }
         Ok(())
+    }
+
+    /// shdepLockAndCheckObject's check of role `oid`, locked: there still, or made by this command
+    /// (`before`: the catalog it began with).
+    fn check_role(&self, before: &Catalog, oid: u32) -> Result<()> {
+        let made = self.cat.roles.contains_key(&oid) && !before.roles.contains_key(&oid);
+        if made || self.ctx.txn.borrow().with_catalog(|c| c.roles.contains_key(&oid)) {
+            return Ok(());
+        }
+        Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")))
     }
 
     /// USAGE on a type a command stores (aclcheck_error_type): `ty`, or domain `domain`.

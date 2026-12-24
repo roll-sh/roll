@@ -4411,6 +4411,18 @@ impl Session {
                 opts.check_strategy()?;
                 let superuser = cat.roles.get(&me).is_some_and(|r| r.superuser);
                 let locale = self.createdb_locale(&opts, tname, &src, superuser)?;
+                // The owner is locked until the database is there (shdepLockAndCheckObject).
+                let role = cat.role_by_name(&owner).map(|r| r.oid);
+                let mut txn = self.state.db.begin(Isolation::ReadCommitted, false, self.cancel.clone());
+                txn.lock_peer = Some(self.state.lock_owner);
+                txn.lock_timeout = Some(self.state.settings.borrow().lock_timeout()).filter(|t| *t > 0).map(|t| std::time::Duration::from_millis(t as u64));
+                if let Some(oid) = role.filter(|o| *o >= crate::catalog::FIRST_USER_OID) {
+                    let key = crate::txn::locks::object_key(0, crate::session::ddl::ROLE_CLASS, oid, 0);
+                    cluster.lock_shared(&mut txn, &key, crate::txn::locks::LockMode::AccessShare)?;
+                    if !self.state.db.catalog().roles.contains_key(&oid) {
+                        return Err(Error::new(code::UNDEFINED_OBJECT, format!("role {oid} was concurrently dropped")));
+                    }
+                }
                 cluster.create_database(
                     &c.dbname,
                     &owner,
