@@ -14081,6 +14081,33 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Inner bitmap scans looked up, one tree for a dear plan, TPC-H SF 0.05 (agent 365, cand/a365-22, 2026-12-24)
+
+Plain dist, -21 (9418b7a9e1) → dc8ca9cb1a on f8e9df33c6, lane C at 2.993 GHz (7 of 88 cells up to 0.4%
+low), format 4, workers 2/8. 11 alternating executions per query and build on fresh connections, two
+passes with the builds swapped, 0.03/0.04 foreign cores. No query's instructions rose over 0.04%.
+
+| Query | M ins | Δ | M cycles | Δ | ms | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| q03 | 200.50 → 197.77 | -1.36% | 145.01 → 142.88 | -1.47% | 22.95 → 22.25 | -3.05% |
+| q05 | 148.99 → 146.59 | -1.62% | 130.69 → 129.17 | -1.16% | 21.95 → 21.40 | -2.51% |
+| q08 | 136.84 → 132.22 | -3.38% | 96.38 → 95.38 | -1.03% | 32.70 → 32.25 | -1.38% |
+| q09 | 420.42 → 417.05 | -0.80% | 283.11 → 285.34 | +0.79% | 95.50 → 96.70 | +1.26% |
+| q10 | 309.26 → 305.52 | -1.21% | 232.75 → 230.12 | -1.13% | 42.70 → 41.70 | -2.34% |
+| q11 | 27.61 → 27.54 | -0.25% | 21.31 → 22.03 | +3.41% | 7.40 → 7.35 | -0.68% |
+| q19 | 36.90 → 25.63 | -30.53% | 26.42 → 18.59 | -29.65% | 8.70 → 6.05 | -30.46% |
+| q20 | 34.71 → 33.81 | -2.61% | 34.23 → 33.13 | -3.21% | 11.35 → 10.85 | -4.41% |
+| All | 4299.21 → 4260.81 | -0.89% | 2919.84 → 2900.21 | -0.67% | 587.75 → 581.60 | -1.05% |
+
+| q19 on one warm connection, 4 × 21 executions, 0.08 foreign | M ins | M cycles | ms |
+|---|---:|---:|---:|
+| PostgreSQL 18.6 | 21.35 | 11.01 | 3.68 |
+| cand/a365-21 | 36.15 | 19.82 | 6.47 |
+| cand/a365-22 | 24.95 | 12.77 | 4.17 |
+
+Planning on a warm connection with -21, from cycle profiles, M cycles (PostgreSQL's from its own): q20 7.8
+of 31.6 (0.7 of 18.0), q11 6.8 of 19.9 (0.5 of 12.0), q19 6.9 of 22.6 before -22 (1.5 of 12.6).
+
 ## Correlated aggregates looked up, sub-selects estimated once, TPC-H SF 0.05 (agent 365, cand/a365-21, 2026-12-24)
 
 Plain dist, -19 as handed in (badb6ef3dc) → 9418b7a9e1 on baa1bb0e37, lane C at 2.993 GHz, format 4,

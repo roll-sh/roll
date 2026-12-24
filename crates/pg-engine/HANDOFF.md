@@ -42102,6 +42102,23 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Inner bitmap scans looked up (agent 365, cand/a365-22, 2026-12-24)
+
+TPC-H q19 rescans a bitmap over lineitem for each of 26 parts, 42% of its cycles. The recheck was only
+3.5% of them, so the whole inner scan goes through `Lookup` instead, as an inner index scan does
+(`scanned_index`): one btree index, its conditions the bounds' equalities, a modelled heap, an inner or
+left join. An outer row at a time and only under an aggregate no value can stop (`takes_all`), since a
+run's entries and rows are counted together. The gate is -19's (`store_reader`: one store, one
+timestamp, nothing written); the scan's whole filter still runs, and a row it can't decide sends the run
+back to the scan uncounted. Rows are in TID order. A cancel is looked at after each run.
+`tree_total_gathers` made a serial tree first and the full one when that cost a Gather or more. It skips
+the first where the scans' own costs say so (`scans_cost`, a hint: the tree found is the same).
+Fixed: a bitmap index scan whose key is NULL was counted; 18.6 returns before it counts.
+q19 8.70 -> 6.05 ms (warm 6.47 -> 4.17, 18.6 3.68), the 22 -1.05%. 14,096 statements at 0 and 2 workers:
+196 idx_scan readings changed by that fix, 164 of them now 18.6's whole answer, nothing else.
+Next: planning, 7 M cycles of each of q20, q11 and q19 (18.6 0.5-1.5 M; q11's is 80% of its gap); path
+search is the most of it. In q20's correlated sum, TID order an exact sum doesn't need is 2.4 M of 31.6.
+
 ## Correlated aggregates and sub-select estimates (agent 365, cand/a365-21, 2026-12-24)
 
 TPC-H q20 at SF 0.05 has 18.6's plan. Two parts of its 47.8 M cycles (18.6 17.4 M):
@@ -42117,7 +42134,8 @@ q20 17.25 -> 11.85 ms, the 22 -1.8%. 13,466 statements at 0 and 2 workers: none 
 Left in q20 on a warm connection: 30.8 M cycles against 17.4, not profiled again. q14's leftovers (row
 fetches, part's hash) have no counterpart in q20, q19 or q11. Next: q19 rechecks its bitmap's rows on
 each of 26 rescans (25% of it); `tree_total_gathers` plans again for q19 and q11 (5-6%).
-Base differs from 18.6: an EXISTS over a grouped sub-select is hashed, its index scans not counted.
+Base counts fewer index scans than 18.6 after some of the new scripts' statements. A guess, not
+checked: an EXISTS over a grouped sub-select is hashed here, its runs' index scans not counted.
 
 ## Sparse bitmaps read by key under hash joins and exact sums (agent 365, cand/a365-19, 2026-12-23)
 
