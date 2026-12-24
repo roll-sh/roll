@@ -154,8 +154,8 @@ impl Ddl<'_, '_> {
             .txn
             .borrow_mut()
             .db_options_undo
-            .push((name.to_string(), old));
-        self.ctx.sess.cluster.set_database_options(name, new)
+            .push((name.to_string(), old, new));
+        self.ctx.sess.cluster.change_database_options(name, old, new, false)
     }
 
     /// ALTER DATABASE name [WITH] option ... (AlterDatabase).

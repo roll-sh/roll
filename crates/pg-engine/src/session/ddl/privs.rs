@@ -3065,9 +3065,9 @@ impl Ddl<'_, '_> {
                             .txn
                             .borrow_mut()
                             .db_owner_undo
-                            .push((name.to_string(), old));
+                            .push((name.to_string(), old, new_name.clone()));
                     }
-                    self.ctx.sess.cluster.set_database_owner(&name, &new_name)?;
+                    self.ctx.sess.cluster.set_database_owner(&name, None, &new_name)?;
                 }
             }
             _ => {}

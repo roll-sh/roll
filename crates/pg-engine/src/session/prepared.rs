@@ -172,12 +172,7 @@ impl Session {
                 t.pgstat = stats;
                 return Err(self.still_prepared(&info, t, None, r.unwrap_err()));
             }
-            for (name, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
-                let _ = self.state.cluster.set_database_owner(&name, &owner);
-            }
-            for (name, o) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
-                let _ = self.state.cluster.set_database_options(&name, o);
-            }
+            super::undo_database_changes(&*self.state.cluster, &mut t);
             t.rollback();
             if let (Ok(_), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);

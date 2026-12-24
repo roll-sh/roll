@@ -944,11 +944,12 @@ impl Worker<'_> {
     /// Change the subscription's catalog row in the open local transaction.
     fn alter_sub(&mut self, f: impl FnOnce(&mut Subscription)) -> Result<(), String> {
         let t = self.sess.block_txn().ok_or("no local transaction is open")?;
-        let mut c = (*t.borrow().catalog()).clone();
+        let from = t.borrow().catalog();
+        let mut c = (*from).clone();
         if let Some(s) = c.subscriptions.get_mut(&self.sub.oid) {
             f(s);
         }
-        t.borrow_mut().set_catalog(c).map_err(|e| e.into_data().message)
+        t.borrow_mut().set_catalog_from(c, &from).map_err(|e| e.into_data().message)
     }
 
     /// clear_subscription_skip_lsn: subskiplsn back to 0/0 with the skipped transaction's

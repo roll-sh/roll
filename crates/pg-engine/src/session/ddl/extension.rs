@@ -436,7 +436,7 @@ impl Ddl<'_, '_> {
         let _undefine = Undefine(switch.then_some(definer));
         let _creating = crate::scoped::set(&CREATING, ext_oid, "ddl::CREATING_EXTENSION");
         self.run_script(ext_oid, &file, &sql)?;
-        self.cat = (*self.ctx.catalog()).clone();
+        self.reload_catalog();
         Ok(())
     }
 
@@ -501,7 +501,8 @@ impl Ddl<'_, '_> {
                 )
             })?;
             // What the statement created is the extension's.
-            let mut cat = (*self.ctx.catalog()).clone();
+            let from = self.ctx.catalog();
+            let mut cat = (*from).clone();
             let after = member_candidates(&cat);
             let info = cat.extension_info.entry(ext_oid).or_default();
             for m in after.difference(&before) {
@@ -510,7 +511,7 @@ impl Ddl<'_, '_> {
                 }
             }
             info.members.retain(|m| after.contains(m));
-            self.ctx.txn.borrow_mut().set_catalog(cat)?;
+            self.ctx.txn.borrow_mut().set_catalog_from(cat, &from)?;
         }
         Ok(())
     }

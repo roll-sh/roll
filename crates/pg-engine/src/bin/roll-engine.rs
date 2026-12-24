@@ -115,6 +115,11 @@ struct Args {
     /// older build on the data directory.
     #[arg(long)]
     downgrade_catalog: bool,
+    /// List what the databases store of tables and indexes their catalogs don't have, then exit:
+    /// a table that was lost, not dropped. The server must be stopped (or give it a copy of the
+    /// data directory). Repairs nothing.
+    #[arg(long)]
+    find_lost_tables: bool,
     /// A run-time parameter, as `postgres -c name=value` (repeatable): above
     /// postgresql.conf and ALTER SYSTEM's postgresql.auto.conf, pg_settings' "command line".
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE", value_parser = parse_setting)]
@@ -303,6 +308,13 @@ fn main() -> anyhow::Result<()> {
         for name in engine.downgrade_catalogs()? {
             println!("{name}: catalog stored in format 1");
         }
+        engine.shutdown();
+        return Ok(());
+    }
+    if a.find_lost_tables {
+        let lost = engine.lost_tables()?;
+        lost.iter().for_each(|l| println!("{l}"));
+        println!("{} found", lost.len());
         engine.shutdown();
         return Ok(());
     }

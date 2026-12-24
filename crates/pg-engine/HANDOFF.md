@@ -48714,3 +48714,18 @@ lands.) Also gone: a REVOKE from PUBLIC undone by another's GRANT on the same ob
 replaced beside ALTER FUNCTION ... SET keeping it. `tests/ddl_merge.rs` compares pairs and random
 runs with the same statements one after the other; `DDL_MERGE_ALL=1` runs all 3,400 (4 minutes).
 `tools/damaged-tables.sql` finds tables that are damaged already.
+
+**A table committed while a role changed elsewhere is no longer lost** (a364-57, 2026-12-24). A role
+change brings the cluster-wide catalogs into every open database: `Engine::sync_locked` read the
+database's catalog, put them into a copy and called `set_catalog`, which took the catalog of that later
+moment as what the copy was made from. DDL committed between the two was undone for good: a table gone
+with its rows still in the store, a dropped one back (57 of 19,859 new tables in 20 s beside an ALTER
+ROLE loop; none now). `set_catalog` is gone: `TxnState::set_catalog_from` takes the catalog the change
+was made from, and the commit merges. Other places that read, changed and put back: extension scripts,
+subscription rows and the storage upgrades (the same call); `replace_catalog`'s rebase (a
+commit counts as a local one before its catalog can be published by the next, not as it publishes it
+itself, and the catalog is read first: DDL committing beside both lost a table, or brought one back); a database's options and owner (each option by itself, a rollback only
+its own, `DbOptions::change`); datminmxid (never backwards); CREATE / RENAME DATABASE (the name again
+under the registry's lock). Slots, origins, postgresql.auto.conf, size models and statistics hold their
+lock from read to write. `roll-engine --find-lost-tables` lists what a stopped server's directory
+stores without a catalog entry.
