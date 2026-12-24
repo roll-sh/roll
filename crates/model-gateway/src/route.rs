@@ -20,7 +20,8 @@
 //!   host or key (two Anthropic keys, two Azure resources, two Bedrock regions are one
 //!   provider); a compatible upstream is the provider at its host; two upstreams at one host
 //!   are one provider whatever their kinds. A subscription upstream is the provider at its API's
-//!   host (a Claude plan and an Anthropic key are one provider).
+//!   host (a Claude plan and an Anthropic key are one provider; the subscription/key split in
+//!   `server.rs` lets a paired plan and API key take over from each other).
 //! - **Affinity** ([`session_id`]): explicit session ids only, ported from CLIProxyAPI's
 //!   `sdk/cliproxy/auth/selector.go` `extractSessionIDs` / `sdk/cliproxy/session/info.go`
 //!   (MIT) without its message hashing: Claude Code's `X-Claude-Code-Session-Id`, Codex's
@@ -109,14 +110,15 @@ pub fn host_of(spec: &UpstreamSpec) -> String {
     }
 }
 
-/// Whether two upstreams are one provider (a 429 from one never fails over to the other).
+/// Whether two upstreams are one provider (a 429 from one never fails over to the other, except
+/// a paired plan and API key in `server.rs`'s subscription/key split).
 pub fn same_provider(a: &UpstreamSpec, b: &UpstreamSpec) -> bool {
     if a.kind == UpstreamKind::Subscription && b.kind == UpstreamKind::Subscription {
         return a.provider == b.provider;
     }
     // A subscription is its provider's API host: a Claude plan and an Anthropic key are one
-    // provider, and a plan's limits are never got around with the owner's key of it (or the
-    // other way).
+    // provider, and (outside the subscription/key split in `server.rs`) a plan's limits are never
+    // got around with the owner's key of it (or the other way).
     let named = |k: UpstreamKind| !matches!(k, UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible | UpstreamKind::Subscription);
     (named(a.kind) && a.kind == b.kind) || host_of(a) == host_of(b)
 }

@@ -20,7 +20,9 @@
 //! after it; no spoofed headers, user agents, device profiles or system prompts; the one
 //! exception, at the owner's request, is Antigravity and Devin, `subscription::disguise`), or move
 //! between API keys of one provider to get around its rate limits (a 429 cools that upstream down
-//! and only an upstream of another provider may take over).
+//! and only an upstream of another provider may take over; the subscription/key split is the
+//! owner's exception between their plan and its API key: a Claude plan and an Anthropic key, or a
+//! ChatGPT/Codex plan and an OpenAI key).
 //!
 //! Layout:
 //! - [`wire`]: the three APIs, the translation between them (requests, responses and streams)

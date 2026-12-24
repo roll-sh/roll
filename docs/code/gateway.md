@@ -59,6 +59,11 @@ These are the user's and roll's rules, not settings:
   provider's rule above apply.
   Failover between providers the owner pays for, on errors and outages, is what LiteLLM and
   OpenRouter do.
+  - **The subscription/key split** is the exception for a provider's plan and the owner's own API
+    key: a Claude plan with an Anthropic key, or a ChatGPT/Codex plan with an OpenAI key. When
+    both serve a model, that provider's own client's requests (Claude Code; Codex) go to the plan
+    first and fall to the key when the plan is rate limited, and every other tool's requests go
+    to the key (never the plan). Several API keys still obey the rule above with each other.
 - **No management API.** The gateway has no management HTTP API. It is managed through daemon
   commands over the relay, and none of them returns a key, so no route exists to download one.
 
@@ -601,6 +606,14 @@ For a request asking for model `m`:
      that renames the model.
    - **No route**: every enabled upstream that serves `m` (its `models` patterns, or what its
      `/models` listed), in the settings' order (priority).
+   - **Subscription/key split**: when both a subscription and its provider's API key are
+     candidates, that provider's own client's requests put the subscription first and keep the
+     rest in order; every other client's drop the subscription and keep the rest in order. A
+     request from another tool never goes to the plan while its provider's key serves the model.
+     The pairs are Claude (Claude Code, identified by `claude-cli` or `claude-code` in its user
+     agent, `x-app: cli`, or `x-claude-code-session-id`) with an Anthropic key, and ChatGPT/Codex
+     (Codex, identified by its user agents, `originator`, `x-codex-window-id` or
+     `x-codex-turn-metadata`) with an OpenAI key.
 2. **Health.**
    - An open circuit skips the upstream until it half-opens: 5 failures in a row open it for 30 s,
      doubling up to 5 minutes; one request then tries it, and a success closes it.
@@ -618,7 +631,9 @@ For a request asking for model `m`:
    - A 429 moves only to an upstream of another provider, and while it cools down every upstream
      of its provider is skipped. The named kinds are one provider each, whatever their host or
      key (two Anthropic keys, two Azure resources, two Bedrock regions); a compatible upstream is
-     the provider at its host; two upstreams at one host are one provider.
+     the provider at its host; two upstreams at one host are one provider. A split's two lanes
+     (a paired plan and its API key) don't bar each other: a plan's 429 lets that provider's own
+     client take the key, and a cooling plan doesn't bar the key for anything else.
    - A subscription upstream tries its accounts first: a 429 or 401/403 moves to its next account
      ("Subscriptions"), and only once all of them cool does the upstream.
    - Every upstream tried is in the log entry's `attempts`.
@@ -729,7 +744,10 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
   - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
     a minute.
   - Only when every account cools does the upstream cool. Then, as for a key, no upstream of its
-    provider takes over (a Claude plan and an Anthropic key are one provider: the API's host).
+    provider takes over (a Claude plan and an Anthropic key are one provider: the API's host),
+    except the subscription/key split ("Routing"): the provider's own client goes on to its API
+    key, and the plan's cool-down doesn't bar the key. (A Codex plan and an OpenAI key are paired
+    by the split too, though their hosts already differ.)
   - `attempts[].account` names the account tried. Usage is counted by upstream, as for a key.
 - **Hosts.** Every URL is a constant on the provider's own host. A provider's answer that names a
   host (xAI's discovery, Copilot's API, Meta's base URL) is kept only when it's `https` on that

@@ -683,6 +683,175 @@ async fn a_paused_account_takes_no_requests() {
     assert!(!g.gw.pause_account("gwa_nope", true).await.unwrap());
 }
 
+/// The Claude Code split (docs/code/gateway.md, "Routing"): with a Claude subscription and an
+/// Anthropic API key both serving a model, Claude Code's requests go to the plan even when the key
+/// is listed first, and every other tool's go to the key (never the plan). When the plan answers
+/// 429, Claude Code falls over to the key, and the next request goes straight there while the
+/// plan cools. The plan and the key never bar each other as one provider.
+#[tokio::test]
+async fn claude_code_uses_the_plan_and_other_tools_the_key_which_takes_over_when_the_plan_is_limited() {
+    let limited = Arc::new(AtomicBool::new(false));
+    let l2 = limited.clone();
+    let plan_mock = Mock::start(move |s| match path(s) {
+        "/v1/oauth/token" => json(200, json!({ "access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "account": { "uuid": "u-1" } })),
+        "/v1/messages" if l2.load(Ordering::SeqCst) => {
+            Response::builder().status(429).header("retry-after", "120").header("content-type", "application/json").body(r#"{"type":"error","error":{"type":"rate_limit_error","message":"plan limit"}}"#.into()).unwrap()
+        }
+        "/v1/messages" => json(200, messages_answer("claude-sonnet-4-5", 1, 1)),
+        _ => status(404),
+    })
+    .await;
+    let key_mock = Mock::start(|s| match path(s) {
+        "/v1/messages" => {
+            assert_eq!(s.header("x-api-key"), Some("sk-ant-test"));
+            assert!(s.header("authorization").is_none());
+            json(200, messages_answer("claude-sonnet-4-5", 2, 2))
+        }
+        _ => status(404),
+    })
+    .await;
+    let plan = sub(P::Claude);
+    let plan_id = plan.id.clone();
+    // The key is listed first: the split still picks the plan for Claude Code and the key for
+    // other tools.
+    let g = Gw::start(vec![upstream("anthropic-key", UpstreamKind::Anthropic, &key_mock.url("")), plan], vec![], &[("anthropic-key", "sk-ant-test")]).await;
+    g.gw.set_provider_base_for_tests(Some(plan_mock.url("")));
+    sign_claude(&g.gw, "1").await;
+    let ask = |ua: &str| {
+        let r = g.http.post(g.url("/v1/messages")).bearer_auth(&g.key).json(&messages("claude-sonnet-4-5", false));
+        if ua.is_empty() { r } else { r.header("user-agent", ua) }
+    };
+    let plan_asks = || plan_mock.seen().iter().filter(|s| path(s) == "/v1/messages").count();
+
+    // Claude Code (its own user agent) goes to the plan, with the plan's token and no API key.
+    let r = ask("claude-cli/2.1.0 (external, cli)").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (1, 0));
+    let sent = plan_mock.seen().into_iter().rfind(|s| path(s) == "/v1/messages").unwrap();
+    assert_eq!((bearer(&sent).as_str(), sent.header("x-api-key")), ("at-1", None));
+
+    // Another tool (no Claude Code identity, and not even `x-app: cli`) goes to the key, never
+    // the plan.
+    for ua in ["opencode/0.10.0", ""] {
+        let r = ask(ua).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    assert_eq!((plan_asks(), key_mock.count()), (1, 2));
+
+    // Claude Code identified by `x-app: cli` (its own header) also goes to the plan.
+    let r = g.http.post(g.url("/v1/messages")).bearer_auth(&g.key).header("user-agent", "node").header("x-app", "cli").json(&messages("claude-sonnet-4-5", false)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (2, 2));
+
+    // The plan says 429: Claude Code moves to the key and reports both attempts.
+    limited.store(true, Ordering::SeqCst);
+    let r = ask("claude-cli/2.1.0 (external, cli)").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(key_mock.count(), 3);
+    let log = g.logged(4).await;
+    let attempts: Vec<(&str, u16)> = log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect();
+    assert_eq!(attempts, vec![(plan_id.as_str(), 429), ("anthropic-key", 200)], "{:?}", log[0].attempts);
+
+    // While the plan cools, Claude Code goes straight to the key (the plan isn't asked again).
+    let before = plan_asks();
+    let r = ask("claude-cli/2.1.0 (external, cli)").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 4));
+    // Other tools still go to the key.
+    let r = ask("opencode/0.10.0").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 5));
+}
+
+/// The same split for Codex: with a ChatGPT plan and an OpenAI API key both serving a model,
+/// Codex's own client goes to the plan even when the key is listed first, and every other tool
+/// goes to the key. When the plan answers 429, Codex falls over to the key and later requests go
+/// straight there while the plan cools.
+#[tokio::test]
+async fn codex_uses_the_plan_and_other_tools_the_key_which_takes_over_when_the_plan_is_limited() {
+    let limited = Arc::new(AtomicBool::new(false));
+    let l2 = limited.clone();
+    let plan_mock = Mock::start(move |s| match path(s) {
+        "/api/accounts/deviceauth/usercode" => json(200, json!({ "user_code": "ABCD-EFGH", "device_auth_id": "dev-1", "interval": 1 })),
+        "/api/accounts/deviceauth/token" => json(200, json!({ "authorization_code": "ac-1", "code_verifier": "cv-1" })),
+        "/oauth/token" => json(200, json!({ "access_token": "cx-1", "refresh_token": "cr-1", "expires_in": 3600 })),
+        "/backend-api/codex/responses" if l2.load(Ordering::SeqCst) => {
+            json(429, json!({ "error": { "type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 600 } }))
+        }
+        "/backend-api/codex/responses" => {
+            let completed = json!({ "type": "response.completed", "response": {
+                "id": "resp_1", "object": "response", "status": "completed", "model": "gpt-5.5",
+                "output": [{ "type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{ "type": "output_text", "text": "hello", "annotations": [] }] }],
+                "usage": { "input_tokens": 5, "output_tokens": 2, "total_tokens": 7 }
+            }});
+            sse(&[format!("event: response.completed\ndata: {completed}\n\n")])
+        }
+        _ => status(404),
+    })
+    .await;
+    let key_mock = Mock::start(|s| match path(s) {
+        "/v1/responses" => {
+            assert_eq!(s.header("authorization"), Some("Bearer sk-oai-test"));
+            json(200, json!({ "id": "resp_k", "object": "response", "status": "completed", "model": "gpt-5.5", "output": [], "usage": { "input_tokens": 2, "output_tokens": 1, "total_tokens": 3 } }))
+        }
+        _ => status(404),
+    })
+    .await;
+    let plan = sub(P::Codex);
+    let plan_id = plan.id.clone();
+    let g = Gw::start(vec![upstream("openai-key", UpstreamKind::Openai, &key_mock.url("/v1")), plan], vec![], &[("openai-key", "sk-oai-test")]).await;
+    g.gw.set_provider_base_for_tests(Some(plan_mock.url("")));
+    let started = g.gw.signin_start(P::Codex, None, None).await.unwrap();
+    assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
+    let ask = |ua: &str, originator: Option<&str>| {
+        let r = g.http.post(g.url("/v1/responses")).bearer_auth(&g.key).json(&json!({ "model": "gpt-5.5", "input": "hi" }));
+        let r = if ua.is_empty() { r } else { r.header("user-agent", ua) };
+        match originator {
+            Some(o) => r.header("originator", o),
+            None => r,
+        }
+    };
+    let plan_asks = || plan_mock.seen().iter().filter(|s| path(s) == "/backend-api/codex/responses").count();
+
+    // Codex's own user agent goes to the plan, with the plan's token and no API key.
+    let r = ask("codex_cli_rs/0.20.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(answer["output"][0]["content"][0]["text"], "hello", "{answer}");
+    assert_eq!((plan_asks(), key_mock.count()), (1, 0));
+    let sent = plan_mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap();
+    assert_eq!((bearer(&sent).as_str(), sent.header("x-api-key")), ("cx-1", None));
+
+    // Another tool goes to the key, never the plan.
+    let r = ask("opencode/0.10.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (1, 1));
+
+    // Codex identified by its own `originator` header (generic user agent) also goes to the plan.
+    let r = ask("node", Some("codex_cli_rs")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (2, 1));
+
+    // The plan says 429: Codex moves to the key and reports both attempts.
+    limited.store(true, Ordering::SeqCst);
+    let r = ask("codex_cli_rs/0.20.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(key_mock.count(), 2);
+    let log = g.logged(4).await;
+    let attempts: Vec<(&str, u16)> = log[0].attempts.iter().map(|a| (a.upstream.as_str(), a.status)).collect();
+    assert_eq!(attempts, vec![(plan_id.as_str(), 429), ("openai-key", 200)], "{:?}", log[0].attempts);
+
+    // While the plan cools, Codex goes straight to the key (the plan isn't asked again).
+    let before = plan_asks();
+    let r = ask("codex_cli_rs/0.20.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 3));
+    // Other tools still go to the key.
+    let r = ask("opencode/0.10.0", None).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!((plan_asks(), key_mock.count()), (before, 4));
+}
+
 /// A renewal the provider refuses signs the account out (kept across a restart), and the
 /// request isn't sent on a stale token.
 #[tokio::test]
