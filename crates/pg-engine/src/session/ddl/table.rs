@@ -4567,6 +4567,17 @@ impl Ddl<'_, '_> {
         collect(&bq.plan, self.ctx, None)
     }
 
+    /// `perms::locked` for a query that a command runs, whose catalog has the command's own changes:
+    /// `bind` binds it over that, brought up to date first.
+    pub(super) fn locked_query(&mut self, mut bq: crate::sql::binder::BoundQuery, mut bind: impl FnMut(&mut Self) -> Result<crate::sql::binder::BoundQuery>) -> Result<crate::sql::binder::BoundQuery> {
+        while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+            self.refresh_catalog()?;
+            bq = bind(self)?;
+            bq.perms.bound_over(self.ctx.catalog_version());
+        }
+        Ok(bq)
+    }
+
     pub(super) fn create_table_as(&mut self, s: &pb::CreateTableAsStmt) -> Result<String> {
         let into = s.into.as_ref().unwrap();
         let rv = into.rel.as_ref().unwrap();
@@ -4613,6 +4624,16 @@ impl Ddl<'_, '_> {
             }
         }
         if !into.skip_data {
+            // (`locked_query`, keeping the binder.)
+            while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+                drop(b);
+                self.refresh_catalog()?;
+                b = self.binder();
+                b.unplanned = matview;
+                b.persistent = matview;
+                bq = b.bind_statement(q)?;
+                bq.perms.bound_over(self.ctx.catalog_version());
+            }
             bq.check_perms(self.ctx)?;
         }
         let colnames = names(&into.col_names);
@@ -4751,12 +4772,8 @@ impl Ddl<'_, '_> {
             // waited for committed: its snapshot is taken after its locks, as a query's
             // (CREATE TABLE AS is analyzed, and its relations locked, before PostgreSQL takes
             // the snapshot it runs with).
-            crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            // (What lies under a view it reads was waited for only now: planned over it as it is.)
-            if self.moved_on() {
-                self.refresh_catalog()?;
-                bq = self.binder().bind_statement(q)?;
-            }
+            // (What lies under a view it reads is waited for only now: planned over it as it is.)
+            bq = self.locked_query(bq, |me| Ok(me.binder().bind_statement(q)?))?;
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
         }
         // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.

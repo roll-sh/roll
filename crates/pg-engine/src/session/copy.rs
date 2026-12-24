@@ -570,6 +570,33 @@ pub struct CopyOut {
 }
 
 impl Session {
+    /// DoCopy's table_openrv: the relation is locked before anything is read of it, and its name
+    /// looked up again once the lock is held (`Ddl::open_locked`).
+    fn copy_lock(&mut self, s: &pb::CopyStmt, params: &[Value]) -> Result<()> {
+        let Some(rv) = s.relation.as_ref().filter(|_| s.query.is_none()) else { return Ok(()) };
+        let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+        let path = self.state.search_path();
+        let mode = if s.is_from { crate::txn::locks::LockMode::RowExclusive } else { crate::txn::locks::LockMode::AccessShare };
+        self.with_ctx(params, |ctx| {
+            let mut last = None;
+            // (One that isn't there, or can't be read, is refused by what looks at it next.)
+            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &path) {
+                if last == Some(r.oid()) {
+                    break;
+                }
+                let mut txn = ctx.txn.borrow_mut();
+                let mark = txn.lock_mark();
+                txn.lock_relation(r.oid(), mode, crate::txn::locks::WaitPolicy::Block, &|| rv.relname.clone())?;
+                last = Some(r.oid());
+                drop(txn);
+                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &path), Ok(Some(n)) if n.oid() == r.oid()) {
+                    ctx.txn.borrow_mut().release_locks_since(mark);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn copy_stmt(&mut self, s: &pb::CopyStmt, params: &[Value]) -> Result<Outcome> {
         if let Some(NodeEnum::SelectStmt(sel)) = s.query.as_deref().and_then(inner)
             && crate::sql::binder::ast::select_into(sel).is_some()
@@ -622,6 +649,7 @@ impl Session {
                     .hint("Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."));
             }
         }
+        self.copy_lock(s, params)?;
         let cols = names(&s.attlist);
         // DoCopy opens the relation and resolves the column list (CopyGetAttnums) before
         // BeginCopyFrom / BeginCopyTo process the options; COPY TO refuses what it can't
@@ -708,7 +736,7 @@ impl Session {
                 }],
                 locks: vec![(t.oid, crate::txn::locks::LockMode::RowExclusive)],
                 named_locks: 1,
-                ..Default::default()
+                ..crate::sql::binder::perms::Perms::new(cat.version)
             };
             let filter = self.with_ctx(params, |ctx| {
                 crate::sql::binder::perms::check(&perms, ctx)?;
@@ -916,7 +944,7 @@ impl Session {
                     }],
                     locks: vec![(t.oid, crate::txn::locks::LockMode::AccessShare)],
                     named_locks: 1,
-                    ..Default::default()
+                    ..crate::sql::binder::perms::Perms::new(cat.version)
                 };
                 rel_perms = Some(perms);
                 let rel = if rv.schemaname.is_empty() {
@@ -968,7 +996,8 @@ impl Session {
             if let Some(p) = &rel_perms {
                 crate::sql::binder::perms::check(p, ctx)?;
             }
-            let bq = Binder::new(ctx, Vec::new()).bind_statement(&stmt)?;
+            let bind = |ctx: &ExecCtx| Binder::new(ctx, Vec::new()).bind_statement(&stmt);
+            let bq = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |b| &b.perms, bind)?;
             bq.check_perms(ctx)?;
             // BeginCopyTo opens the file (or starts the program) once the query is planned.
             let file = match (to_file, s.is_program) {
@@ -1210,7 +1239,7 @@ impl Session {
                 binary: f.binary,
                 feed: Default::default(),
             });
-            let mut route = crate::sql::binder::partition_routing(&t, ctx)?;
+            let route = crate::sql::binder::partition_routing(&t, ctx)?;
             // NextCopyFrom coerces supplied fields (prepare) and real defaults to
             // their domains. An omitted column without a default stays NULL without
             // a coercion. Only generated columns still need a domain check at insert.
@@ -1222,12 +1251,9 @@ impl Session {
                 }
             }
             let mut insert_rules = rules.clone();
-            retain_generated_domain_checks(&mut insert_rules);
-            if let Some(route) = &mut route {
-                for leaf in &mut Arc::make_mut(route).leaves {
-                    retain_generated_domain_checks(&mut leaf.rules);
-                }
-            }
+            insert_rules.keep_generated_domains();
+            let extra = crate::sql::plan::LeafExtra { generated_domains: true, ..Default::default() };
+            let route = route.map(|r| Arc::new(Arc::unwrap_or_clone(r).with_extra(extra)));
             let plan = Arc::new(Plan::Insert(Box::new(InsertPlan {
                 rules: insert_rules,
                 source: Arc::new(Plan::Values {
@@ -1288,14 +1314,6 @@ impl Session {
             Ok(ctx.processed.get())
         })?;
         Ok(QueryResult::command(format!("COPY {processed}")))
-    }
-}
-
-fn retain_generated_domain_checks(rules: &mut crate::sql::plan::TableRules) {
-    for (check, generated) in rules.domain_checks.iter_mut().zip(&rules.generated) {
-        if generated.is_none() {
-            *check = None;
-        }
     }
 }
 

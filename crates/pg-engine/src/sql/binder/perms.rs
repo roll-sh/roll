@@ -47,9 +47,60 @@ pub struct Perms {
     pub row_mark: Option<(usize, &'static str)>,
     /// A data-modifying WITH query (`hasModifyingCTE`).
     pub modifying_cte: bool,
+    /// The version of the catalog it was bound over. A statement may run by it only if that is no
+    /// older than the transaction's last lock (`current`). (Raised if a plan is found to fit a newer
+    /// one as it is: `lock`.)
+    pub over: Over,
+}
+
+/// A catalog version (see `Perms::over`).
+#[derive(Debug, Default)]
+pub struct Over(std::sync::atomic::AtomicU64);
+
+impl Clone for Over {
+    fn clone(&self) -> Over {
+        Over::from(self.get())
+    }
+}
+
+impl From<u64> for Over {
+    fn from(v: u64) -> Over {
+        Over(v.into())
+    }
+}
+
+impl Over {
+    fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn raise(&self, v: u64) {
+        self.0.fetch_max(v, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Perms {
+    /// Of a statement bound over the catalog of version `over`.
+    pub fn new(over: u64) -> Perms {
+        Perms { over: over.into(), ..Default::default() }
+    }
+
+    /// It was bound over the catalog of version `v` with a command's own changes, which has none.
+    pub fn bound_over(&self, v: u64) {
+        self.over.raise(v);
+    }
+
+    /// Whether what the statement was bound to is what its locks found: it was bound over the catalog
+    /// of the transaction's last lock, or a later one. (What another session commits after that
+    /// changes no relation the transaction has locked.)
+    #[inline]
+    pub fn current(&self, ctx: &ExecCtx) -> bool {
+        self.over.get() >= ctx.txn.borrow().locked_at()
+    }
+
+    /// Whether it changes a relation's rows.
+    fn writes(&self) -> bool {
+        self.locks.iter().any(|l| l.1 >= LockMode::RowExclusive)
+    }
     pub fn is_empty(&self) -> bool {
         self.rels.is_empty() && self.funcs.is_empty() && self.locks.is_empty()
     }
@@ -388,12 +439,108 @@ pub fn check_row_security(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     Ok(())
 }
 
-/// ExecCheckPermissions.
+/// The statement's relations are locked, and it is bound to what they are under the locks: every
+/// statement is run through here. `made`: it as bound, of which `perms` are its Perms. If a lock let
+/// in what another session committed since, `again` binds it again, in a context whose names are the
+/// newer catalog's, and the relations it now names are locked. That ends: a round that locks nothing
+/// new is the last, whatever others commit meanwhile. (Parse analysis and planning lock each relation
+/// before they read it; a plan made earlier is checked once AcquireExecutorLocks has its locks.)
+pub fn locked<T>(ctx: &ExecCtx, mut made: T, perms: impl Fn(&T) -> &Perms, mut again: impl FnMut(&ExecCtx) -> Result<T>) -> Result<T> {
+    while !lock(perms(&made), ctx)? {
+        made = if ctx.names_stale() { again(&ctx.resynced())? } else { again(ctx)? };
+    }
+    Ok(made)
+}
+
+/// `locked`'s step: lock the relations of a statement. False: it is to be bound again.
+pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
+    if perms.locks.is_empty() {
+        return Ok(true);
+    }
+    // (The catalog it was planned over, if that is the statement's now.)
+    let planned = ctx.catalog();
+    lock_over(&planned, perms, ctx, perms.locks.len())?;
+    if perms.current(ctx) {
+        return Ok(true);
+    }
+    // Members of an inheritance tree are found before they are locked: one that another session took
+    // out of it meanwhile, or dropped, is still the statement's (`recheck_child`).
+    let now = ctx.catalog();
+    if perms.over.get() == planned.version && members_left(&planned, &now, perms) {
+        perms.over.raise(now.version);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether all that changed of the relations of `perms` between `was` and `now` is that some of their
+/// inheritance children are gone or no longer children.
+fn members_left(was: &crate::catalog::Catalog, now: &crate::catalog::Catalog, perms: &Perms) -> bool {
+    use std::sync::Arc;
+    let mut left = Vec::new();
+    for (i, (oid, _)) in perms.locks.iter().enumerate() {
+        let (Some(old), new) = (was.tables.get(oid), now.tables.get(oid)) else {
+            // (An index, a view, a sequence: as they were.)
+            if was.indexes.get(oid).map(Arc::as_ptr) != now.indexes.get(oid).map(Arc::as_ptr) && !left.iter().any(|t: &Arc<crate::catalog::Table>| t.indexes.contains(oid) || t.pkey_index == Some(*oid)) {
+                return false;
+            }
+            if was.views.get(oid).map(Arc::as_ptr) != now.views.get(oid).map(Arc::as_ptr) {
+                return false;
+            }
+            continue;
+        };
+        if new.is_some_and(|n| Arc::ptr_eq(old, n)) {
+            continue;
+        }
+        let child = i >= perms.named_locks && old.partbound.is_none() && !old.inherits.is_empty();
+        let same = match new {
+            None => true,
+            Some(n) => {
+                let mut n = (**n).clone();
+                let apart = n.inherits != old.inherits;
+                n.inherits = old.inherits.clone();
+                apart && serde_json::to_value(&n).ok() == serde_json::to_value(&**old).ok()
+            }
+        };
+        if !(child && same) {
+            return false;
+        }
+        left.push(old.clone());
+    }
+    let of = |c: &crate::catalog::Catalog, oid: u32| -> Vec<(u32, usize)> {
+        (c.triggers.values().filter(|x| x.table == oid).map(|x| (x.oid, Arc::as_ptr(x) as usize)))
+            .chain(c.policies.values().filter(|x| x.table == oid).map(|x| (x.oid, Arc::as_ptr(x) as usize)))
+            .chain(c.rules.values().filter(|x| x.table == oid).map(|x| (x.oid, Arc::as_ptr(x) as usize)))
+            .collect()
+    };
+    !left.is_empty()
+        && perms.locks.iter().all(|(oid, _)| {
+            let gone = |c: &u32| left.iter().any(|t| t.oid == *c);
+            left.iter().any(|t| t.oid == *oid) || (of(was, *oid) == of(now, *oid) && was.children(*oid).iter().filter(|c| !gone(c)).eq(now.children(*oid).iter().filter(|c| !gone(c))))
+        })
+}
+
+/// A statement whose relations another session changed after it was bound, about to run by what it was
+/// bound to: it didn't go through `locked`. It would write by definitions that are no more, a unique
+/// index unfilled or a CHECK unasked.
+#[cold]
+fn stale(perms: &Perms) -> Result<()> {
+    debug_assert!(false, "a statement bound before its relations were locked: {perms:?}");
+    if perms.writes() {
+        return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+    }
+    Ok(())
+}
+
+/// ExecCheckPermissions, of a statement whose relations are locked (`locked`).
 pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     if perms.is_empty() {
         return Ok(());
     }
-    lock_relations(perms, ctx)?;
+    if !perms.locks.is_empty() && !perms.current(ctx) {
+        stale(perms)?;
+    }
+    debug_assert!(ctx.txn.borrow().holds_relations(&perms.locks), "a statement whose relations aren't locked: {perms:?}");
     // The system views' columns read (see `ExecCtx::sys_cols`).
     for p in &perms.rels {
         if !p.select_cols.is_empty()
@@ -554,13 +701,8 @@ fn check_xact_read_only(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     Ok(())
 }
 
-/// Take the locks the statement's relations need (AcquireExecutorLocks), until the
-/// transaction ends.
-pub fn lock_relations(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
-    lock_some(perms, ctx, perms.locks.len())
-}
-
-/// Take the locks of the relations the statement names (what parse analysis locks).
+/// Take the locks of the relations the statement names (what parse analysis locks): for one that is
+/// only analyzed now.
 pub fn lock_named_relations(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     lock_some(perms, ctx, perms.named_locks)
 }
@@ -579,10 +721,13 @@ fn lock_some(perms: &Perms, ctx: &ExecCtx, n: usize) -> Result<()> {
     if perms.locks.is_empty() {
         return Ok(());
     }
-    // (The catalog the statement was planned over.)
-    let cat = ctx.catalog();
+    lock_over(&ctx.catalog(), perms, ctx, n)
+}
+
+/// `cat`: the catalog the statement was planned over.
+fn lock_over(cat: &crate::catalog::Catalog, perms: &Perms, ctx: &ExecCtx, n: usize) -> Result<()> {
     for (i, (oid, mode)) in perms.locks[..n.min(perms.locks.len())].iter().enumerate() {
-        let name = || rel_word(&cat, *oid).1;
+        let name = || rel_word(cat, *oid).1;
         let child = i >= perms.named_locks;
         let before = if child { ctx.catalog_version() } else { 0 };
         ctx.txn
@@ -591,7 +736,7 @@ fn lock_some(perms: &Perms, ctx: &ExecCtx, n: usize) -> Result<()> {
         // An inheritance child the plan found, locked after a wait (find_all_inheritors):
         // looked at again as other transactions left it.
         if child && ctx.catalog_version() != before {
-            recheck_child(&cat, *oid, perms, ctx)?;
+            recheck_child(cat, *oid, perms, ctx)?;
         }
     }
     Ok(())

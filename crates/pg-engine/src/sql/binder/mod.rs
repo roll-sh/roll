@@ -1084,6 +1084,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 .get_raw("enable_partition_pruning")
                 .is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0")),
         );
+        let over = cat.version;
         Binder {
             cat,
             ctx,
@@ -1109,7 +1110,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             deparse: false,
             defer_plan: Default::default(),
             lock_pending: None,
-            perms: perms::Perms::default(),
+            perms: perms::Perms::new(over),
             check_as: None,
             definer: None,
             rls_stack: Vec::new(),

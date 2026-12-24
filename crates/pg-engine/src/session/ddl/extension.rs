@@ -536,8 +536,9 @@ impl Ddl<'_, '_> {
             | NodeEnum::MergeStmt(_)
                 if !matches!(node, NodeEnum::UpdateStmt(u) if super::catalog_dml::is_pg_class_update(u)) =>
             {
-                let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
-                let bq = b.bind_statement(&pb::Node { node: Some(node.clone()) })?;
+                let node = pb::Node { node: Some(node.clone()) };
+                let bind = |ctx: &crate::exec::ExecCtx| crate::sql::binder::Binder::new(ctx, Vec::new()).bind_statement(&node);
+                let bq = crate::sql::binder::perms::locked(&ctx, bind(&ctx)?, |b| &b.perms, bind)?;
                 crate::sql::binder::perms::check(&bq.perms, &ctx)?;
                 let plan = Arc::new(bq.plan);
                 ctx.new_statement(|| crate::exec::collect(&plan, &ctx, None)).map(|_| ())

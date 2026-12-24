@@ -1773,16 +1773,14 @@ impl Ddl<'_, '_> {
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            while self.moved_on() {
-                self.refresh_catalog()?;
+            let v = v.oid;
+            bq = self.locked_query(bq, |me| {
                 // (Its text too: a column or table it reads may have another name by now.)
-                if let Some(v) = self.cat.views.get(&v.oid) {
+                if let Some(v) = me.cat.views.get(&v) {
                     node = ast::parse_stmt(&v.query)?;
                 }
-                bq = self.binder().bind_statement(&node)?;
-                crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            }
+                me.binder().bind_statement(&node)
+            })?;
             // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
             let index_mode = match s.concurrent {
                 true => super::table::lockmode::ROW_EXCLUSIVE,

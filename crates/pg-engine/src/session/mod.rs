@@ -2486,6 +2486,17 @@ impl Session {
         Ok(self.planned(p, stmt, params)?.0)
     }
 
+    /// `perms::locked` for a statement bound in contexts of the session's: `bind` binds it, again if
+    /// a lock it needs lets in what changed its relations.
+    pub(super) fn locked_plan(&mut self, params: &[Value], mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>) -> Result<Arc<BoundQuery>> {
+        loop {
+            let bq = bind(self)?;
+            if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
+                return Ok(bq);
+            }
+        }
+    }
+
     /// cached_plan_cost (`plan_cost_estimate`).
     fn plan_cost(&mut self, bq: &BoundQuery, params: &[Value], planning: bool) -> f64 {
         // (A cost already found for the plan needs no statement of its own; debug builds
@@ -2609,12 +2620,7 @@ impl Session {
         let mut fused = true;
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
-                for _ in 0..8 {
-                    let before = version(self);
-                    self.with_ctx(given, |ctx| crate::sql::binder::perms::lock_named_relations(&bq.perms, ctx))?;
-                    if version(self) == before {
-                        break;
-                    }
+                while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
                     bq = self.planned_again(p, own(p)?, given)?;
                     lit_vals.clear();
                 }
@@ -2651,9 +2657,7 @@ impl Session {
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
                 if fused {
-                    let before = ctx.txn.borrow().catalog_version();
-                    crate::sql::binder::perms::lock_named_relations(&bq.perms, ctx)?;
-                    if ctx.txn.borrow().catalog_version() != before {
+                    if !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
                         return Ok(None);
                     }
                     if timed {
@@ -3522,7 +3526,7 @@ impl Session {
             && let Some(stmt) = p.stmt.as_ref()
         {
             self.ensure_txn();
-            let bq = self.planned(&p, stmt, &values)?.0;
+            let bq = self.locked_plan(&values, |me| Ok(me.planned(&p, stmt, &values)?.0))?;
             if mismatch {
                 self.with_ctx(&values, |ctx| bq.check_perms(ctx))?;
             }

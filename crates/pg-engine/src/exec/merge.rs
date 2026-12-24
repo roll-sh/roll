@@ -177,7 +177,7 @@ impl MergeNode {
                             row,
                             stored,
                             &key,
-                            routing.leaves[leaf].rules.table.oid,
+                            routing.planned()[leaf].rules.table.oid,
                             "INSERT",
                             ctx,
                         );
@@ -587,7 +587,9 @@ impl MergeNode {
         let events: Vec<u16> = self.events.iter().rev().copied().collect();
         let mut runs: Vec<trigger::Run> = Vec::new();
         let mut cur: Option<Owner> = None;
-        for (o, a) in std::mem::take(&mut self.ordered) {
+        let ordered = std::mem::take(&mut self.ordered);
+        let leaves = super::dml::leaves_of(p.route.as_deref(), ordered.iter().filter_map(|(o, _)| if let Owner::Leaf(k) = o { Some(*k) } else { None }), ctx);
+        for (o, a) in ordered {
             if cur != Some(o) {
                 cur = Some(o);
                 runs.push(match o {
@@ -606,7 +608,7 @@ impl MergeNode {
                         root: false,
                     },
                     Owner::Leaf(k) => {
-                        let l = &p.route.as_ref().expect("a routed row").leaves[k];
+                        let l = &leaves[&k];
                         trigger::Run {
                             trigs: &l.rules.triggers,
                             table: &l.rules.table,

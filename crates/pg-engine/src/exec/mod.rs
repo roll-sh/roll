@@ -789,6 +789,9 @@ pub struct ExecCtx<'a> {
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
+    /// The leaf partitions rows were routed to that had changed by the time they were locked, as they
+    /// are since (`dml::leaf_of`), by their routing and place in it.
+    pub leaves_now: RefCell<HashMap<(u64, usize), Rc<crate::sql::plan::PartLeaf>>>,
     /// EvalPlanQual: while a LockRows rechecks a row a concurrent update changed, the test
     /// row each of its level's scans returns instead of reading its table (by the scan's
     /// address; None: no row).
@@ -1368,6 +1371,7 @@ impl<'a> ExecCtx<'a> {
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
+            leaves_now: RefCell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
@@ -1509,6 +1513,7 @@ impl<'a> ExecCtx<'a> {
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
+            leaves_now: RefCell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
@@ -2695,11 +2700,37 @@ impl ExecCtx<'_> {
         r
     }
 
-    /// A snapshot for a new command (CommandCounterIncrement first).
+    /// A routine's next command, run by `f`: in a volatile one it reads what is committed by now
+    /// (GetTransactionSnapshot, under READ COMMITTED a new one each time), not the snapshot of the
+    /// statement that called the routine, which that goes on with after it.
+    pub fn routine_command<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.stable_snap.borrow().is_some() {
+            return f();
+        }
+        let kept = match self.txn.try_borrow_mut() {
+            Ok(mut t) if t.snapshot_behind() => {
+                let kept = (t.id, t.keep_snapshot());
+                t.refresh_read_committed_snapshot();
+                kept
+            }
+            _ => return f(),
+        };
+        let r = f();
+        let mut t = self.txn.borrow_mut();
+        if t.id == kept.0 {
+            t.restore_snapshot(kept.1);
+        }
+        r
+    }
+
+    /// A snapshot for a routine's new command (CommandCounterIncrement first).
     pub fn fresh_snapshot(&self) -> Rc<crate::txn::Snap> {
-        let mut txn = self.txn.borrow_mut();
-        let cid = txn.next_cid();
-        Rc::new(txn.snap_for(cid))
+        let snap = self.routine_command(|| {
+            let mut txn = self.txn.borrow_mut();
+            let cid = txn.next_cid();
+            Ok(Rc::new(txn.snap_for(cid)))
+        });
+        snap.expect("taking a snapshot can't fail")
     }
 
     /// A cursor's snapshot, taken at its OPEN for a command of its own (in a non-volatile
@@ -2708,9 +2739,7 @@ impl ExecCtx<'_> {
         if let Some(s) = self.stable_snap.borrow().clone() {
             return s;
         }
-        let mut txn = self.txn.borrow_mut();
-        let cid = txn.next_cid();
-        Rc::new(txn.snap_for(cid))
+        self.fresh_snapshot()
     }
 
     /// CommandCounterIncrement between the queries of a statement the rule system made

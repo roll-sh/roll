@@ -61,7 +61,7 @@ const CONFLICTS: [u16; 9] = [
 ];
 
 impl LockMode {
-    const ALL: [LockMode; 8] = [
+    pub const ALL: [LockMode; 8] = [
         LockMode::AccessShare,
         LockMode::RowShare,
         LockMode::RowExclusive,

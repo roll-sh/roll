@@ -970,21 +970,48 @@ pub(crate) fn sql_fn_context_plan(
     ctx: &ExecCtx,
     c: &crate::sql::plan::SqlFnCustom,
     generic: &Arc<Plan>,
-) -> Result<Option<Arc<Plan>>> {
-    let args: Vec<Value> = (0..c.arg_types.len())
-        .map(|i| ctx.outer_value(1, i))
-        .collect::<Result<_>>()?;
+) -> Result<Option<(Arc<Plan>, crate::sql::binder::perms::Perms)>> {
+    // (No ParamListInfo without arguments: always the generic one.)
+    if c.arg_types.is_empty() {
+        return Ok(None);
+    }
+    let args = sql_fn_args(ctx, c)?;
     let f = &*c.func;
     let scalar = matches!(c.place, crate::sql::plan::SqlFnPlace::Scalar);
     let generic_cost = || sql_fn_cost(ctx, &args, statement_plan(generic, scalar), 0, false);
     if !sql_fn_custom(ctx, f, 0, &args, generic_cost)? {
         return Ok(None);
     }
-    let (plan, rtes) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &args)?;
+    let (plan, rtes, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &args)?;
     let plan = Arc::new(plan);
     let cost = sql_fn_cost(ctx, &args, statement_plan(&plan, scalar), rtes, true)?;
     sql_fn_custom_built(ctx, f, 0, cost);
-    Ok(Some(plan))
+    Ok(Some((plan, perms)))
+}
+
+/// The arguments of the call whose statement `c` is: the innermost outer row.
+fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<Vec<Value>> {
+    (0..c.arg_types.len()).map(|i| ctx.outer_value(1, i)).collect()
+}
+
+/// Statement `c` of a call bound again: its relations changed since the calling statement was.
+pub(crate) fn sql_fn_again(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<(Arc<Plan>, crate::sql::binder::perms::Perms)> {
+    let (plan, _, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &sql_fn_args(ctx, c)?)?;
+    Ok((Arc::new(plan), perms))
+}
+
+/// A body's plan, as `bind` makes it, with its relations locked and its privileges checked.
+#[allow(clippy::type_complexity)]
+fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<OutCol>)>) -> Result<(Arc<Plan>, Vec<OutCol>, crate::sql::binder::perms::Perms)> {
+    let made = |ctx: &ExecCtx| {
+        let mut b = Binder::new(ctx, Vec::new());
+        let (plan, cols) = bind(&mut b)?;
+        b.perms.add_plan_locks(&plan, &b.cat);
+        Ok((Arc::new(plan), cols, b.perms))
+    };
+    let r = crate::sql::binder::perms::locked(ctx, made(ctx)?, |m| &m.2, made)?;
+    crate::sql::binder::perms::check(&r.2, ctx)?;
+    Ok(r)
 }
 
 /// Run a SQL function's statements in order over `args`; the last one's rows are the result,
@@ -1010,7 +1037,11 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
             continue;
         };
         // Each statement is planned when it is reached (PostgreSQL 18's functions.c), under
-        // the search path an earlier one may have set.
+        // the search path an earlier one may have set; and again (`perms::locked`), if a lock it
+        // takes lets in what changed its relations.
+        let again = Cell::new(false);
+        let r = loop {
+        again.set(false);
         let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
         let ctx = resynced.as_ref().unwrap_or(caller);
         let text = crate::sql::parse::stmt_text(&f.body, raw)
@@ -1047,7 +1078,12 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             let rtes = b.hidden_rtes;
                             Ok((b, plan, cols, rtes))
                         };
-                        let (b, plan, cols) = sql_fn_planned(ctx, f, i, &args, bind)?;
+                        let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, &bind)?;
+                        b.perms.add_plan_locks(&plan, &b.cat);
+                        if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
+                            again.set(true);
+                            return Ok(None);
+                        }
                         // check_sql_fn_retval, as the function's statements are planned.
                         if final_stmt {
                             crate::sql::binder::check_sql_retval(
@@ -1079,7 +1115,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                         let started = std::time::Instant::now();
                         let rows = ctx.temp_cleanup.statement(|| {
                             if f.volatility == 'v' {
-                                ctx.new_statement(run)
+                                ctx.routine_command(|| ctx.new_statement(run))
                             } else {
                                 ctx.statement(run)
                             }
@@ -1157,6 +1193,10 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         if let Some(c) = &resynced {
             caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
         }
+        if !again.get() {
+            break r;
+        }
+        };
         if let Some(rows) = r? {
             result = Some(rows);
         }
@@ -1241,10 +1281,7 @@ fn sql_fn_call(
             body: format!("SELECT {}", texts.join(", ")),
             ..f.clone()
         };
-        let mut b = Binder::new(ctx, Vec::new());
-        let (plan, cols) = crate::sql::scs::quietly(|| b.bind_user_body(&one, consts))?;
-        crate::sql::binder::perms::check(&b.perms, ctx)?;
-        let plan = Arc::new(plan);
+        let (plan, cols, _) = body_locked(ctx, |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
         let rows = ctx.with_outer(Rc::new(args.to_vec()), || collect(&plan, ctx, None))?;
         (
             rows.into_iter().next().unwrap_or_default(),
@@ -1382,14 +1419,12 @@ fn call_procedure_in(
     }
     let frame = crate::sql::binder::sql_fn_frame(f, crate::error::SqlFnAt::Statement(1));
     ctx.sess.framed(frame, |_| {
-        let mut b = Binder::new(ctx, Vec::new());
         let consts: Vec<Expr> = inputs
             .into_iter()
             .zip(&f.args)
             .map(|(v, (_, t))| Expr::Const(v, t.clone()))
             .collect();
-        let (plan, cols) = b.bind_user_body(f, &consts)?;
-        crate::sql::binder::perms::check(&b.perms, ctx)?;
+        let (plan, cols, _) = body_locked(ctx, |b| b.bind_user_body(f, &consts))?;
         let _d = DefinerGuard::enter(ctx, f);
         let values: Vec<Value> = consts
             .iter()
@@ -1399,7 +1434,7 @@ fn call_procedure_in(
             })
             .collect();
         let started = std::time::Instant::now();
-        let rows = ctx.with_outer(Rc::new(values), || collect(&Arc::new(plan), ctx, None))?;
+        let rows = ctx.with_outer(Rc::new(values), || collect(&plan, ctx, None))?;
         sql_fn_pgss(ctx, f, f.body.trim().trim_end_matches(';').trim_end(), rows.len() as u64, started);
         if f.out_cols.is_empty() {
             return Ok(None);
@@ -1893,6 +1928,16 @@ enum Compiled {
     Utility(Box<Node>),
 }
 
+impl Compiled {
+    fn perms(&self) -> &crate::sql::binder::perms::Perms {
+        static NONE: std::sync::LazyLock<crate::sql::binder::perms::Perms> = std::sync::LazyLock::new(Default::default);
+        match self {
+            Compiled::Query { perms, .. } => perms,
+            Compiled::Utility(_) => &NONE,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Flow {
     Normal,
@@ -2278,6 +2323,25 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// with the variables' current values as constants. A simple expression and one that
     /// reads no variable always take the generic plan.
     fn compile(
+        &self,
+        e: &PlExpr,
+        stmt: bool,
+        targets: Option<&[DataType]>,
+    ) -> Result<Rc<Compiled>> {
+        // GetCachedPlan: its relations are locked, then the plan is looked at again.
+        loop {
+            let c = self.compile_plan(e, stmt, targets)?;
+            if let Compiled::Query { perms, .. } = &*c
+                && !crate::sql::binder::perms::lock(perms, &self.cx())?
+            {
+                self.resync();
+                continue;
+            }
+            return Ok(c);
+        }
+    }
+
+    fn compile_plan(
         &self,
         e: &PlExpr,
         stmt: bool,
@@ -2769,7 +2833,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             i
         });
         let ae_start = std::time::Instant::now();
-        let r = child.with_outer(Rc::new(values), || {
+        let r = child.routine_command(|| child.with_outer(Rc::new(values), || {
             let rows = match simple {
                 Some(exprs) => vec![
                     exprs
@@ -2790,7 +2854,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .collect(),
                 None => Ok(rows),
             }
-        });
+        }));
         if let Some(a) = ae.as_ref().filter(|_| r.is_ok()) {
             let secs = ae_start.elapsed().as_secs_f64();
             if ae_instr.is_some() {
@@ -4588,10 +4652,13 @@ impl<'c, 'a> Interp<'c, 'a> {
         let cx = self.cx();
         let child = cx.child(&vals);
         let r = (|| -> Result<(Vec<Row>, Vec<OutCol>, u64)> {
-            let mut b = Binder::new(&child, types.clone());
-            // A one-shot plan: always custom, over the USING values (choose_custom_plan).
-            b.param_consts = !vals.is_empty();
-            let compiled = sess.framed(frame(), |_| bind_node(&mut b, *node, None))?;
+            let bind = |ctx: &ExecCtx| {
+                let mut b = Binder::new(ctx, types.clone());
+                // A one-shot plan: always custom, over the USING values (choose_custom_plan).
+                b.param_consts = !vals.is_empty();
+                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
+            };
+            let compiled = crate::sql::binder::perms::locked(&child, bind(&child)?, Compiled::perms, bind)?;
             if matches!(how, Dynamic::Cursor) {
                 cursor_plan(&child, &compiled)?;
             }
@@ -4631,7 +4698,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                                     .map(|e| eval(e, &[], &child))
                                     .collect::<Result<Row>>()?,
                             ],
-                            None => collect(&plan, &child, None)?,
+                            None => child.routine_command(|| collect(&plan, &child, None))?,
                         };
                         let n = if cols.is_empty() {
                             child.processed.get()
@@ -4984,10 +5051,13 @@ impl<'c, 'a> Interp<'c, 'a> {
         let cx = self.cx();
         let child = cx.child(&vals);
         let r = (|| {
-            let mut b = Binder::new(&child, types.clone());
-            // (A plan made for this run: custom over the USING values, choose_custom_plan.)
-            b.param_consts = !vals.is_empty();
-            let compiled = sess.framed(frame(), |_| bind_node(&mut b, *node, None))?;
+            let bind = |ctx: &ExecCtx| {
+                let mut b = Binder::new(ctx, types.clone());
+                // (A plan made for this run: custom over the USING values, choose_custom_plan.)
+                b.param_consts = !vals.is_empty();
+                sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
+            };
+            let compiled = crate::sql::binder::perms::locked(&child, bind(&child)?, Compiled::perms, bind)?;
             cursor_plan(&child, &compiled)?;
             if self.read_only {
                 sess.framed(frame(), |_| self.check_read_only(&compiled))?;
@@ -5481,13 +5551,13 @@ pub fn spi_query(ctx: &ExecCtx, sql: &str, read_only: bool) -> Result<(Vec<Row>,
     }
     let child = ctx.child(&[]);
     let r = (|| {
-        let mut b = Binder::new(&child, Vec::new());
-        let bq = b.bind_statement(&node)?;
+        let bind = |ctx: &ExecCtx| Binder::new(ctx, Vec::new()).bind_statement(&node);
+        let bq = crate::sql::binder::perms::locked(&child, bind(&child)?, |b| &b.perms, bind)?;
         if read_only && let Some(tag) = bq.perms.not_read_only() {
             return Err(crate::session::cmdtag::not_allowed(tag));
         }
         crate::sql::binder::perms::check(&bq.perms, &child)?;
-        Ok((collect(&bq.plan, &child, None)?, bq.cols.to_vec()))
+        Ok((child.routine_command(|| collect(&bq.plan, &child, None))?, bq.cols.to_vec()))
     })();
     ctx.notices
         .borrow_mut()

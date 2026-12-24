@@ -682,16 +682,32 @@ impl Session {
             q.plans.lock().param_oids = domains;
             self.infer_params = true;
             self.defer_procs = true;
-            let b = self.bound(&q, &stmt, &[]);
+            // Parse analysis locks the relations the statement names (as it will run them), until
+            // the transaction ends, and reads them as they are then.
+            let b = loop {
+                match self.bound(&q, &stmt, &[]) {
+                    Ok(b) => {
+                        let current = self.with_ctx(&[], |ctx| {
+                            crate::sql::binder::perms::lock_named_relations(&b.perms, ctx)?;
+                            Ok(b.perms.locks.is_empty() || b.perms.current(ctx))
+                        });
+                        match current {
+                            Ok(true) => break Ok(b),
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.infer_params = false;
+                                self.defer_procs = false;
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
             self.infer_params = false;
             self.defer_procs = false;
             p.param_types = match b {
                 Ok(b) => {
-                    // Parse analysis locks the relations the statement names (as it will
-                    // run them), until the transaction ends.
-                    self.with_ctx(&[], |ctx| {
-                        crate::sql::binder::perms::lock_named_relations(&b.perms, ctx)
-                    })?;
                     // The result's types are known once it is analyzed (result_types).
                     if !is_select_into && !b.cols.is_empty() {
                         p.plans.lock().cols = Some(super::result_types(&b.cols));
@@ -998,7 +1014,12 @@ impl Session {
         // EXPLAIN EXECUTE takes the plan EXECUTE would (and counts it); otherwise parameter
         // values make a custom plan, unless a generic one is asked for.
         let (bq, generic) = if prepared.is_some() {
-            let (bq, custom) = self.planned_as(&p, q, &values, false)?;
+            let mut custom = false;
+            let bq = self.locked_plan(&values, |me| {
+                let (bq, c) = me.planned_as(&p, q, &values, false)?;
+                custom = c;
+                Ok(bq)
+            })?;
             (bq, !custom)
         } else {
             let generic = o.generic_plan
@@ -1010,12 +1031,14 @@ impl Session {
                     .as_deref()
                     == Some("force_generic_plan");
             self.infer_params = o.generic_plan;
-            let bq = if !generic && !values.is_empty() && !p.param_types.is_empty() {
-                self.bound_custom(&p, q, &values, false)
-            } else {
-                // (`p` is this EXPLAIN's own: nothing else runs the plan bound here.)
-                self.bound_with(&p, q, &values, declare, true)
-            };
+            let bq = self.locked_plan(&values, |me| {
+                if !generic && !values.is_empty() && !p.param_types.is_empty() {
+                    me.bound_custom(&p, q, &values, false)
+                } else {
+                    // (`p` is this EXPLAIN's own: nothing else runs the plan bound here.)
+                    me.bound_with(&p, q, &values, declare, true)
+                }
+            });
             self.infer_params = false;
             (bq?, generic)
         };
@@ -1158,7 +1181,7 @@ impl Session {
             plans: Default::default(),
             lit: None,
         };
-        let bq = self.bound_as(&p, q, params, true)?;
+        let bq = self.locked_plan(params, |me| me.bound_as(&p, q, params, true))?;
         if bq.plan.writes() {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -1674,13 +1697,17 @@ pub(crate) fn bind_call_typed(
             ));
         }
     };
-    let mut b = Binder::new(ctx, params.to_vec());
-    // The arguments are evaluated when it runs (an output argument's never is).
-    b.unplanned = true;
-    let r = b
-        .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?
-        .expect("CALL resolves or fails");
-    crate::sql::binder::perms::check(&b.perms, ctx)?;
+    let bind = |ctx: &crate::exec::ExecCtx| {
+        let mut b = Binder::new(ctx, params.to_vec());
+        // The arguments are evaluated when it runs (an output argument's never is).
+        b.unplanned = true;
+        let r = b
+            .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?
+            .expect("CALL resolves or fails");
+        Ok((r, b.perms))
+    };
+    let (r, perms) = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |m| &m.1, bind)?;
+    crate::sql::binder::perms::check(&perms, ctx)?;
     Ok(r)
 }
 

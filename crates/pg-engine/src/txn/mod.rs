@@ -727,6 +727,7 @@ impl Database {
             catalog_base_cat: None,
             relcache: Vec::new(),
             read_catalog: None,
+            locked_at: 0,
             locks_held: room.held,
             table_used: false,
             lock_journal: room.journal,
@@ -1323,6 +1324,9 @@ pub struct TxnState {
     /// The catalog the running statement reads (`catalog`, while it has none of its own): the
     /// database's as it began, then as it is whenever the statement takes a new lock.
     read_catalog: Option<Arc<Catalog>>,
+    /// The version of the catalog as the transaction was last granted a lock (or waited): what was
+    /// read of a relation from one before that may be from before its lock (`Perms::over`).
+    locked_at: u64,
     /// Heavyweight locks held, by key and mode, with the subtransaction depth that took them.
     locks_held: hashbrown::HashMap<HeldLock, usize>,
     /// Something went to the lock manager's main table (a lock off the fast path, a row lock,
@@ -4879,14 +4883,24 @@ impl TxnState {
     /// The running statement reads the database's catalog as it is now, after a lock or a
     /// wait (AcceptInvalidationMessages): `catalog`'s `read_catalog`.
     pub fn accept_catalog(&mut self) {
-        if self.catalog.is_none()
-            && let Some(rc) = &self.read_catalog
-        {
+        if let Some(own) = &self.catalog {
+            self.locked_at = own.version;
+        } else if let Some(rc) = &self.read_catalog {
             // (Unchanged, as it mostly is: no new reference to it.)
-            if let Some(now) = self.db.with_catalog(|now| (!Arc::ptr_eq(rc, now)).then(|| now.clone())) {
-                self.read_catalog = Some(now);
+            match self.db.with_catalog(|now| (!Arc::ptr_eq(rc, now)).then(|| now.clone())) {
+                Some(now) => {
+                    self.locked_at = now.version;
+                    self.read_catalog = Some(now);
+                }
+                None => self.locked_at = rc.version,
             }
         }
+    }
+
+    /// The version of the catalog as the transaction was last granted a lock.
+    #[inline]
+    pub fn locked_at(&self) -> u64 {
+        self.locked_at
     }
 
     /// Begin a speculative insertion (SpeculativeInsertionLockAcquire): its token, whose lock
@@ -4998,6 +5012,14 @@ impl TxnState {
             self.check_writable(rel)?;
         }
         Ok(got)
+    }
+
+    /// Whether it holds relations `rels` locked, in those modes or stronger ones.
+    pub fn holds_relations(&self, rels: &[(u32, LockMode)]) -> bool {
+        rels.iter().all(|(rel, mode)| {
+            let key = locks::relation_key_bytes(self.db.oid, *rel);
+            self.holds_lock_mode(&key, *mode) || LockMode::ALL.iter().any(|m| m > mode && self.holds_lock_mode(&key, *m))
+        })
     }
 
     /// A transaction that ran DDL goes on with the catalog of its first: it can't write the rows of
@@ -5210,6 +5232,8 @@ impl TxnState {
             self.catalog_base = None;
             self.catalog_base_cat = None;
         }
+        // (Its versions are older ones again.)
+        self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
         self.rollback_rewrites(i + 1, self.savepoints[i].est_undo_len);
