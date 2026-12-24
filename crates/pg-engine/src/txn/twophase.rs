@@ -502,8 +502,9 @@ impl crate::txn::TxnState {
                 }
             }
         }
-        // Its catalog changes go in with others' committed since (`catmerge`), or it fails here:
-        // COMMIT PREPARED must not. (What they change later isn't what this holds locks on.)
+        // Its catalog changes go in with others' committed since (`catmerge`), or it fails here,
+        // where the client can run it again. (COMMIT PREPARED still fails on a change committed
+        // after this to something it changed under no lock: a function replaced, ALTER ROLE.)
         if let (Some(base), Some(mine)) = (&self.catalog_base_cat, &self.catalog) {
             let cur = self.db.latest_catalog();
             if cur.version != base.version {

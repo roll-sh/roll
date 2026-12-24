@@ -47842,8 +47842,13 @@ TABLE ... SET LOGGED under their lock. Cached values are told by
 SeqState::file, not the catalog's file number, which comes with the statement's
 end and stays pinned after own DDL. persist_sequences leaves a newer record.
 TRUNCATE of a partition no longer restarts its parent's identity.
-Two ALTER SEQUENCEs merge in lock order (one failed at COMMIT with 40001). Any
-other catalog conflict fails at PREPARE: COMMIT PREPARED could never succeed.
+Two ALTER SEQUENCEs merge in lock order (one failed at COMMIT with 40001), but
+not their schema, name and owner (-47c: SET SCHEMA, REASSIGN OWNED and ALTER
+TABLE ... OWNER TO take no lock on the sequence, and another's committed change
+was written over). A catalog conflict there is when PREPARE runs fails it. OPEN:
+one committed after PREPARE to something changed under no lock (CREATE OR
+REPLACE FUNCTION, ALTER ROLE) still fails COMMIT PREPARED, and the gid and its
+rows are gone; 18.6 makes the other session wait.
 nextval compares a pointer instead of loading the catalog three times, and a
 transaction's new files are one box that is empty in most.
 tests/sequence_model.rs draws from random transactions and catches no lock,

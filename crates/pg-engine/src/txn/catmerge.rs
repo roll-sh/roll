@@ -243,9 +243,11 @@ fn merge_opt(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<
     }
 }
 
-/// `merge_opt` of a sequence's record or file number. Whatever changes one holds its lock to
-/// the end, so what `cur` has was committed before this transaction got it: where both changed
-/// a field, this one did so later.
+/// `merge_opt` of a sequence's record or file number. Whatever changes its options holds its
+/// lock to the end, so what `cur` has was committed before this transaction got it: where both
+/// changed one, this one did so later. Not so its schema, name and owner, which are a conflict
+/// as any other relation's: SET SCHEMA, REASSIGN OWNED and ALTER TABLE ... OWNER TO take no lock
+/// on it, and RENAME finds it by the name it had in this transaction's older catalog.
 fn merge_later(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Result<Option<Value>> {
     match (m, c) {
         (Some(Value::Object(m)), Some(Value::Object(c))) => {
@@ -255,6 +257,11 @@ fn merge_later(b: Option<&Value>, m: Option<&Value>, c: Option<&Value>) -> Resul
             // (A default is skipped: a field back at it is in `b` alone.)
             out.retain(|k, _| m.contains_key(k) || was(k).is_none());
             out.extend(changed);
+            for k in ["schema", "name", "owner"] {
+                if let Some(v) = merge_opt(b.and_then(|b| b.get(k)), m.get(k), c.get(k))? {
+                    out.insert(k.into(), v);
+                }
+            }
             Ok(Some(Value::Object(out)))
         }
         (Some(m), Some(_)) => Ok(Some(m.clone())),
@@ -387,6 +394,12 @@ mod tests {
         let mine = j(r#"{"increment":3,"cache":1,"max":7}"#);
         let out = merge_later(Some(&base), Some(&mine), Some(&cur)).unwrap().unwrap();
         assert_eq!(out, j(r#"{"increment":3,"cache":5,"max":7,"cycle":true}"#));
+        // (Another's committed RENAME, SET SCHEMA or owner isn't written over.)
+        for k in ["name", "schema", "owner"] {
+            let v = |x: &str| serde_json::json!({ k: x, "increment": 1 });
+            assert!(merge_later(Some(&v("a")), Some(&v("b")), Some(&v("c"))).is_err(), "{k}");
+            assert_eq!(merge_later(Some(&v("a")), Some(&v("a")), Some(&v("c"))).unwrap(), Some(v("c")), "{k}");
+        }
         let files = [1, 2, 3].map(Value::from);
         assert_eq!(merge_later(Some(&files[0]), Some(&files[1]), Some(&files[2])).unwrap(), Some(files[1].clone()));
     }

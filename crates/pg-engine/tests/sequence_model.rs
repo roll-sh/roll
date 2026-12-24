@@ -219,7 +219,7 @@ fn run_seed(seed: u64) {
         let failed = m.tx[i].as_ref().is_some_and(|t| t.failed);
         let depth = m.tx[i].as_ref().map_or(0, |t| t.levels.len());
         if depth == 0 && p < 30 {
-            c[i].run(["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"][(p % 4 == 0) as usize]).unwrap();
+            c[i].run(["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"][p.is_multiple_of(4) as usize]).unwrap();
             m.log.push(format!("s{i}: BEGIN"));
             m.tx[i] = Some(Tx { levels: vec![BTreeMap::new()], failed: false });
         } else if depth > 1 && (p < 12 || failed && p < 60) {
@@ -261,7 +261,7 @@ fn run_seed(seed: u64) {
         } else {
             let name = SEQS[q];
             let (does, sql) = match p {
-                0..=66 if q == 2 && p % 2 == 0 => (Does::Draw, format!("INSERT INTO t (w) SELECT 1 FROM generate_series(1, {}) RETURNING id", 1 + r.below(6))),
+                0..=66 if q == 2 && p.is_multiple_of(2) => (Does::Draw, format!("INSERT INTO t (w) SELECT 1 FROM generate_series(1, {}) RETURNING id", 1 + r.below(6))),
                 0..=66 => (Does::Draw, format!("SELECT nextval('{name}') FROM generate_series(1, {})", 1 + r.below(6))),
                 67..=71 => {
                     let v = m.files.iter().flatten().max().unwrap_or(&0) + 20 + r.below(40) as i64;
