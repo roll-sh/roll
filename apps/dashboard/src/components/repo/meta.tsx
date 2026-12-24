@@ -29,8 +29,8 @@ export function Languages({ languages }: { languages: Record<string, number> }) 
   );
 }
 
-/** Merges per day as a calm static line; the last day carries the accent dot. */
-export function Sparkline({ values, width = 120, height = 28, label = "Merges per day, last 30 days" }: { values: number[]; width?: number; height?: number; label?: string }) {
+/** Merges per day as a calm static line; the last day carries the accent dot. `filled` is a chart rather than a hint: a stronger line and area, all in the text's colour. */
+export function Sparkline({ values, width = 120, height = 28, label = "Merges per day, last 30 days", filled = false }: { values: number[]; width?: number; height?: number; label?: string; filled?: boolean }) {
   if (values.length < 2) return null;
   const max = Math.max(1, ...values);
   const step = width / (values.length - 1);
@@ -39,9 +39,9 @@ export function Sparkline({ values, width = 120, height = 28, label = "Merges pe
   const [lx, ly] = pts[pts.length - 1];
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="overflow-visible" aria-label={label} role="img">
-      <path d={`${d}L${width},${height}L0,${height}Z`} fill="currentColor" opacity={0.06} />
-      <path d={d} fill="none" stroke="currentColor" strokeWidth={1.25} strokeLinejoin="round" strokeLinecap="round" opacity={0.7} />
-      <circle cx={lx} cy={ly} r={2} className="fill-accent" />
+      <path d={`${d}L${width},${height}L0,${height}Z`} fill="currentColor" opacity={filled ? 0.28 : 0.06} />
+      <path d={d} fill="none" stroke="currentColor" strokeWidth={filled ? 1.75 : 1.25} strokeLinejoin="round" strokeLinecap="round" opacity={filled ? 1 : 0.7} />
+      <circle cx={lx} cy={ly} r={2} className={filled ? "fill-current" : "fill-accent"} />
     </svg>
   );
 }

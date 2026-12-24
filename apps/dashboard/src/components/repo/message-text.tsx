@@ -25,18 +25,20 @@ export function MessageText({ text, repo }: { text: string; repo: string }) {
 
 /**
  * A message's first line as a list row's link (GitHub's commit list): its text leads to `href`, each
- * `#N` in it to that pull request or issue.
+ * `#N` in it to that pull request or issue. `clamp` lets it run to a second line.
  */
-export function MessageTitle({ text, repo, href, className }: { text: string; repo: string; href: string; className?: string }) {
+export function MessageTitle({ text, repo, href, title, clamp = false, className }: { text: string; repo: string; href: string; title?: string; clamp?: boolean; className?: string }) {
   const parts = messageParts(text);
+  const cut = clamp ? "line-clamp-2" : "block truncate";
   if (!parts.some((p) => "ref" in p))
     return (
-      <Link href={href} className={`block truncate ${className ?? ""}`}>
+      <Link href={href} title={title} className={`${cut} ${className ?? ""}`}>
         {text}
       </Link>
     );
   return (
-    <p className={`truncate ${className ?? ""}`}>
+    // Not a <p>: a row's title, so its links aren't underlined as a sentence's are (globals.css).
+    <span title={title} className={`${cut} ${className ?? ""}`}>
       {parts.map((p, i) =>
         "ref" in p ? (
           <Link key={i} href={changeHref(repo, p.ref)} className="text-accent hover:underline">
@@ -48,6 +50,6 @@ export function MessageTitle({ text, repo, href, className }: { text: string; re
           </Link>
         ),
       )}
-    </p>
+    </span>
   );
 }

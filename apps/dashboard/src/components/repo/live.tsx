@@ -1,6 +1,5 @@
 import { GitMerge } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Link } from "@/components/link";
 import { formatCount } from "@/lib/format-count";
 import { formatMergeRate, subscribe, type ChangesetSummary, type CodeEvents, type LandedEvent } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -8,6 +7,7 @@ import { mayPulse, measuredRate, prependBatch, prune } from "@/lib/live-rate";
 import { queueStripText, summaryFromEvent, summaryFromStats, type QueueSummary } from "@/lib/queue-live";
 import { ago } from "@/lib/time";
 import { useMarkState } from "../mark-state";
+import { MessageTitle } from "./message-text";
 
 interface Live {
   mergesToday: number;
@@ -264,11 +264,9 @@ export function LatestLandings({ repo, initial, now }: { repo: string; initial: 
     <ul className="space-y-3">
       {rows.map((r) => (
         <li key={r.id} className={`flex gap-2.5 ${r.fresh ? "rise" : ""}`}>
-          <GitMerge className={`mt-0.5 size-3.5 shrink-0 ${r.fresh ? "text-ok" : "text-subtle"}`} />
+          <GitMerge className="mt-0.5 size-3.5 shrink-0 text-(--family-messaging)" />
           <div className="min-w-0">
-            <Link href={`/${repo}/changeset/${r.id}`} className="line-clamp-2 text-[13px] leading-6 hover:text-accent">
-              {firstLine(r.message) || "(no message)"}
-            </Link>
+            <MessageTitle clamp text={firstLine(r.message) || "(no message)"} repo={repo} href={`/${repo}/changeset/${r.id}`} className="text-[13px] leading-6 hover:text-accent" />
             <p className="mt-0.5 truncate font-mono text-[11px] text-subtle">
               {shortId(r.id).slice(0, 10)} · {r.author} · {ago(r.at, clock)}
             </p>

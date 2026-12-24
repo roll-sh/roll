@@ -7,10 +7,8 @@ import { ROLL_API } from "@/lib/roll-api";
 import type { Repo } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { canChange, useViewer } from "@/lib/viewer";
-import { HostIcon } from "../code/host-mark";
 import { RetryImport } from "../code/retry-import";
 import { VisibilityBadge } from "../code/shared";
-import { Portrait } from "./avatar";
 import { CopyBlock, CopyLine } from "./clone-box";
 import { DownloadLink } from "../code/download-link";
 import { Dropdown } from "./dropdown";
@@ -27,32 +25,20 @@ const raised =
 
 /**
  * The repo in the header's crumbs, the page's one name for it: `owner / repo`, whether the world
- * can read it, and where it's mirrored to.
+ * can read it. Names only: the header's one mark is roll's (where it's mirrored to is in About).
  */
-export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "owner_kind" | "name" | "full_name" | "visibility" | "remote"> }) {
+export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "name" | "full_name" | "visibility"> }) {
   return (
     <>
-      <Link href={`/${repo.owner}`} aria-label={repo.owner} className="flex min-h-6 min-w-6 shrink items-center gap-2 text-muted transition-colors hover:text-fg">
-        <Portrait name={repo.owner} size={22} org={repo.owner_kind === "org"} />
-        <span className="truncate max-sm:hidden">{repo.owner}</span>
+      <Link href={`/${repo.owner}`} className="flex min-h-6 min-w-6 shrink-[3] items-center text-muted transition-colors hover:text-fg">
+        <span className="truncate">{repo.owner}</span>
       </Link>
       <Slash />
       <h1 className="min-w-0 truncate text-[14.5px] font-semibold tracking-[-0.02em]">
         <Link href={`/${repo.full_name}`} className="inline-flex min-h-6 items-center">{repo.name}</Link>
       </h1>
-      <span className="ml-0.5 flex shrink-0 items-center gap-1.5">
+      <span className="ml-0.5 flex shrink-0 items-center">
         <VisibilityBadge visibility={repo.visibility} />
-        {repo.remote && (
-          <a
-            href={repo.remote.web_url}
-            target="_blank"
-            rel="noreferrer"
-            className="min-h-6 inline-flex max-w-[14rem] min-w-0 items-center gap-1.5 rounded-full border border-line px-2 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg max-lg:hidden"
-            title={`Mirrored to ${remoteHost(repo.remote)}`}
-          >
-            <HostIcon kind={repo.remote.kind} className="size-3.5 shrink-0" /> <span className="truncate">{repo.remote.path}</span>
-          </a>
-        )}
       </span>
     </>
   );

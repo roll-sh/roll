@@ -40,7 +40,7 @@ const WITH_TABS = "6.25rem";
  * a pull request's or an issue's comments docks beside the page (the page makes room from 1200 px; narrower, it floats over the page),
  * and links to bots open it rather than leaving.
  */
-export function PublicShell({ crumb, search, tabs, flush = false, feed = true, children }: { crumb?: ReactNode; search?: ReactNode; tabs?: ReactNode; /** The way to the feed, beside the search; off on the feed itself. */ feed?: boolean; /** The page is a workspace as tall as the window: nothing under it, so its panes never ride up over a footer. */ flush?: boolean; children: ReactNode }) {
+export function PublicShell({ crumb, search, tabs, flush = false, feed = true, repo = false, children }: { /** A repository's page: its own greys and colours (globals.css, `[data-repo-page]`). */ repo?: boolean; crumb?: ReactNode; search?: ReactNode; tabs?: ReactNode; /** The way to the feed, beside the search; off on the feed itself. */ feed?: boolean; /** The page is a workspace as tall as the window: nothing under it, so its panes never ride up over a footer. */ flush?: boolean; children: ReactNode }) {
   const { state } = useMarkState();
   const signedIn = useViewer().status === "signed_in";
   useHostsPanel(signedIn);
@@ -49,20 +49,21 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, c
   return (
     <LucideProvider strokeWidth={1.5}>
       <PanelLinks.Provider value={signedIn}>
-      <div className="flex min-w-0 flex-1 flex-col transition-[padding] duration-[var(--teammate-slide,260ms)] ease-drawer motion-reduce:transition-none max-[1199px]:!pr-0" style={{ paddingRight: docked ? ROOM : 0 }}>
+      <div data-repo-page={repo || undefined} className="flex min-w-0 flex-1 flex-col transition-[padding] duration-[var(--teammate-slide,260ms)] ease-drawer motion-reduce:transition-none max-[1199px]:!pr-0" style={{ paddingRight: docked ? ROOM : 0 }}>
       <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[13px] text-fg focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
         Skip to content
       </a>
       <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl">
         <div data-titlebar="page" className={`${PAGE} flex h-14 items-center gap-2.5`}>
           <Link href="/" aria-label="roll home" className="inline-flex items-center justify-center min-h-6 min-w-6 -ml-1 shrink-0 rounded-md p-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
-            {/* With crumbs beside it on a phone, the mark alone. Flex boxes, not lines of text: a
+            {/* With crumbs beside it on a phone, and on a repository's pages at any width (`roll` would
+                read as part of `owner / repo`), the mark alone. Flex boxes, not lines of text: a
                 line leaves room under the logo for descenders and lifts it off the crumbs' centre. */}
-            <span className={crumb ? "flex max-sm:hidden" : "flex"}>
+            <span className={repo ? "hidden" : crumb ? "flex max-sm:hidden" : "flex"}>
               <RollLogo state={state} size={19} />
             </span>
             {crumb && (
-              <span className="flex sm:hidden">
+              <span className={repo ? "flex" : "flex sm:hidden"}>
                 <HorizonMark state={state} size={28} label="" />
               </span>
             )}

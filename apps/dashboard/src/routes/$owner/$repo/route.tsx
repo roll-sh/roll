@@ -54,7 +54,7 @@ function RepoFrame() {
         queueDepth={r.land_policy === "post_merge" ? null : r.stats.queue_depth}
         queueBatch={r.stats.queue_batch ?? 0}
       >
-        <PublicShell crumb={<RepoCrumb repo={r} />} search={<FinderButton />} tabs={<RepoBar repo={r} />} flush={reading !== null}>
+        <PublicShell repo crumb={<RepoCrumb repo={r} />} search={<FinderButton />} tabs={<RepoBar repo={r} />} flush={reading !== null}>
           <ImportNote repo={r} />
           {/* roll's own "Are you sure?" for every repo page's deletes, closes and resets (the browser's box otherwise). */}
           <ConfirmHost />
@@ -78,6 +78,7 @@ function RepoFrame() {
 function RepoFallback() {
   return (
     <PublicShell
+      repo
       crumb={<span className="h-4 w-40 rounded bg-panel-2" />}
       tabs={
         <div className="flex gap-5 pb-3.5">

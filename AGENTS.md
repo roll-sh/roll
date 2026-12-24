@@ -37,7 +37,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). A bot
   has its own colour (`avatar.color`, one of ten `--bot-*` tokens in globals.css, one lightness like
   the languages'): its head's fill and a faint tint behind its sidebar row and panel header, never
-  text, a button or a state; only a blocked or failed head has a marker, muted or danger. Still
+  text, a button or a state; only a blocked or failed head has a marker, muted or danger. A
+  repository's pages (`[data-repo-page]` in globals.css) sit on slightly lighter neutral greys and
+  colour what means something: folders, links, the activity chart, a landing, a person's portrait.
+  They keep to the repository: no bots, drawings or background effects there. Still
   no orange, and never colour as decoration.
 - Type is Geist Sans for UI and Geist Mono for ids, code and numbers.
   - Headlines use tight tracking (`-0.04em` to `-0.05em`) and weight 600.
