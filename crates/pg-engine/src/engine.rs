@@ -389,6 +389,8 @@ pub struct Engine {
     /// Held while committing catalog changes, so the cluster-wide catalogs change one
     /// transaction at a time and reach every open database in order.
     shared_lock: Mutex<()>,
+    /// Locks on roles and other shared objects, across the databases.
+    shared_objects: Arc<crate::txn::sharedlocks::SharedLocks>,
     /// The newest version of the cluster-wide catalogs whose commit has returned (or is
     /// about to: every open database has it by then, `sync_open`). A database whose copy is
     /// at least this new misses no change a client was told of (`ensure_synced`).
@@ -723,6 +725,7 @@ impl Engine {
                 unlogged_reset: Mutex::new(unlogged_reset),
                 reopenable: Condvar::new(),
                 shared_lock: Mutex::new(()),
+                shared_objects: Default::default(),
                 shared_acked: AtomicU64::new(0),
                 shared_history: Mutex::new(Default::default()),
                 oids,
@@ -962,7 +965,12 @@ impl Engine {
         self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
-        self.open.lock().dbs.insert(entry.oid, db.clone());
+        self.shared_objects.opened(&db, || {
+            self.open.lock().dbs.insert(entry.oid, db.clone());
+        });
+        if self.twophase.in_database(entry.oid) > 0 {
+            self.twophase.hold_shared(&db, &self.shared_objects);
+        }
         Ok(db)
     }
 
@@ -1062,6 +1070,118 @@ impl Engine {
         if let Err(e) = self.save(r) {
             warn!(error = %e, "saving shared catalogs failed");
         }
+    }
+
+    /// `Cluster::commit_in` of a transaction whose catalog is `cat`.
+    fn commit_changed(&self, txn: &mut Txn, cat: Arc<Catalog>) -> Result<u64> {
+        // A transaction whose copy of the shared catalogs is current and unchanged commits
+        // without the shared lock: racing DDL commits of databases' own objects
+        // (`pg_restore -j`) took turns under it for the whole commit, WAL write and catalog
+        // merge included. (A shared change committed meanwhile is published onto the
+        // database's current catalog, which this commit's catalog is merged onto.)
+        {
+            let (version, has_shared, dbs) = {
+                let r = self.registry.lock();
+                (r.shared_version, r.shared.is_some(), r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>())
+            };
+            if !has_shared
+                || (cat.shared_stamp.0 == version && SharedCatalog::extract(&cat, &dbs).hash() == cat.shared_stamp.1)
+            {
+                return txn.commit_in();
+            }
+        }
+        let _g = self.shared_lock.lock();
+        hold_at(|| "shared catalog commit".into());
+        let (version, shared, dbs) = {
+            let r = self.registry.lock();
+            (
+                r.shared_version,
+                r.shared.clone(),
+                r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>(),
+            )
+        };
+        let Some(shared) = shared else {
+            return txn.commit_in();
+        };
+        let mut mine = SharedCatalog::extract(&cat, &dbs);
+        let changed = mine.hash() != cat.shared_stamp.1;
+        let stale = cat.shared_stamp.0 != version;
+        if stale {
+            // Another database changed the shared catalogs since this transaction's DDL
+            // started: keep their changes, and merge this one's into them.
+            if changed {
+                let base = self
+                    .shared_history
+                    .lock()
+                    .iter()
+                    .find(|h| h.0 == cat.shared_stamp.0)
+                    .map(|h| h.1.clone())
+                    // (The history starts with the process. A recovered prepared transaction
+                    // brings the catalog its DDL started from.)
+                    .or_else(|| {
+                        let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
+                        Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
+                    });
+                let Some(merged) = base.and_then(|b| SharedCatalog::merge(&b, &mine, &shared))
+                else {
+                    txn.refused();
+                    return Err(Error::new(
+                        code::SERIALIZATION_FAILURE,
+                        "could not serialize access due to concurrent update",
+                    ));
+                };
+                if let Some(dup) = duplicate_role(&merged) {
+                    txn.refused();
+                    return Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_authid_rolname_index\"")
+                        .detail(format!("Key (rolname)=({dup}) already exists.")));
+                }
+                mine = merged;
+            } else {
+                let mut c: Catalog = (*cat).clone();
+                shared.apply(&mut c, &dbs, version);
+                txn.replace_catalog(c, true)?;
+                return txn.commit_in();
+            }
+        } else if !changed {
+            return txn.commit_in();
+        }
+        let mut c: Catalog = (*cat).clone();
+        mine.apply(&mut c, &dbs, version + 1);
+        txn.replace_catalog(c, stale)?;
+        let (db, hash) = (txn.db.oid, mine.hash());
+        // The registry says what is coming before the database commits it: killed in between, the
+        // next start asks the database. (A role was lost there, and a table made with it was
+        // left to an owner that isn't one.)
+        let noted = {
+            let mut r = self.registry.lock();
+            Self::may_change(&r).and_then(|()| {
+                r.changing = Some(Changing { db, version: version + 1, hash, tries: 0 });
+                self.save(&r).inspect_err(|_| r.changing = None)
+            })
+        };
+        if let Err(e) = noted {
+            txn.refused();
+            return Err(e);
+        }
+        hold_at(|| "role change its database hasn't committed".into());
+        let ts = txn.commit_in().inspect_err(|e| {
+            if e.uncertain_ts == 0 {
+                self.registry.lock().changing = None;
+            }
+        })?;
+        hold_at(|| "role change before the registry has it".into());
+        {
+            let mut r = self.registry.lock();
+            self.register(&mut r, &shared, mine);
+            // (Not written, the next start finds it as it was noted.)
+            if let Err(e) = self.save(&r) {
+                warn!(error = %e, "saving shared catalogs failed");
+            }
+        }
+        self.sync_open(Some(db));
+        // (Every open database has it: the client is told now.)
+        self.shared_acked.fetch_max(version + 1, Ordering::AcqRel);
+        Ok(ts)
     }
 
     /// The registry's cluster-wide catalogs, `was`, are now `new`, their next version: the one
@@ -3144,118 +3264,29 @@ impl Cluster for Engine {
         Some(dir_size(&self.db_dir(e.oid)) as i64)
     }
 
+    fn lock_shared(&self, txn: &mut crate::txn::TxnState, key: &[u8], mode: crate::txn::locks::LockMode) -> Result<()> {
+        self.shared_objects.lock(txn, key, mode)?;
+        if mode > crate::txn::locks::LockMode::RowExclusive {
+            // (A transaction of another database let its lock go as that committed, and what it did to
+            // the cluster-wide catalogs is on its way into this one.)
+            drop(self.shared_lock.lock());
+            txn.accept_catalog()?;
+        }
+        Ok(())
+    }
+
     fn commit_in(&self, txn: &mut Txn) -> Result<u64> {
         let Some(cat) = txn.changed_catalog().filter(|_| !txn.publish) else {
             return txn.commit_in();
         };
-        // A transaction whose copy of the shared catalogs is current and unchanged commits
-        // without the shared lock: racing DDL commits of databases' own objects
-        // (`pg_restore -j`) took turns under it for the whole commit, WAL write and catalog
-        // merge included. (A shared change committed meanwhile is published onto the
-        // database's current catalog, which this commit's catalog is merged onto.)
-        {
-            let (version, has_shared, dbs) = {
-                let r = self.registry.lock();
-                (r.shared_version, r.shared.is_some(), r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>())
-            };
-            if !has_shared
-                || (cat.shared_stamp.0 == version && SharedCatalog::extract(&cat, &dbs).hash() == cat.shared_stamp.1)
-            {
-                return txn.commit_in();
-            }
+        // (Its locks in the other databases go once those have what it changed; not if it goes on,
+        // prepared.)
+        let holds = std::mem::take(&mut txn.shared_holds);
+        let r = self.commit_changed(txn, cat);
+        if r.is_err() {
+            txn.shared_holds = holds;
         }
-        let _g = self.shared_lock.lock();
-        hold_at(|| "shared catalog commit".into());
-        let (version, shared, dbs) = {
-            let r = self.registry.lock();
-            (
-                r.shared_version,
-                r.shared.clone(),
-                r.databases.iter().map(|d| d.oid).collect::<BTreeSet<u32>>(),
-            )
-        };
-        let Some(shared) = shared else {
-            return txn.commit_in();
-        };
-        let mut mine = SharedCatalog::extract(&cat, &dbs);
-        let changed = mine.hash() != cat.shared_stamp.1;
-        let stale = cat.shared_stamp.0 != version;
-        if stale {
-            // Another database changed the shared catalogs since this transaction's DDL
-            // started: keep their changes, and merge this one's into them.
-            if changed {
-                let base = self
-                    .shared_history
-                    .lock()
-                    .iter()
-                    .find(|h| h.0 == cat.shared_stamp.0)
-                    .map(|h| h.1.clone())
-                    // (The history starts with the process. A recovered prepared transaction
-                    // brings the catalog its DDL started from.)
-                    .or_else(|| {
-                        let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
-                        Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
-                    });
-                let Some(merged) = base.and_then(|b| SharedCatalog::merge(&b, &mine, &shared))
-                else {
-                    txn.refused();
-                    return Err(Error::new(
-                        code::SERIALIZATION_FAILURE,
-                        "could not serialize access due to concurrent update",
-                    ));
-                };
-                if let Some(dup) = duplicate_role(&merged) {
-                    txn.refused();
-                    return Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_authid_rolname_index\"")
-                        .detail(format!("Key (rolname)=({dup}) already exists.")));
-                }
-                mine = merged;
-            } else {
-                let mut c: Catalog = (*cat).clone();
-                shared.apply(&mut c, &dbs, version);
-                txn.replace_catalog(c, true)?;
-                return txn.commit_in();
-            }
-        } else if !changed {
-            return txn.commit_in();
-        }
-        let mut c: Catalog = (*cat).clone();
-        mine.apply(&mut c, &dbs, version + 1);
-        txn.replace_catalog(c, stale)?;
-        let (db, hash) = (txn.db.oid, mine.hash());
-        // The registry says what is coming before the database commits it: killed in between, the
-        // next start asks the database. (A role was lost there, and a table made with it was
-        // left to an owner that isn't one.)
-        let noted = {
-            let mut r = self.registry.lock();
-            Self::may_change(&r).and_then(|()| {
-                r.changing = Some(Changing { db, version: version + 1, hash, tries: 0 });
-                self.save(&r).inspect_err(|_| r.changing = None)
-            })
-        };
-        if let Err(e) = noted {
-            txn.refused();
-            return Err(e);
-        }
-        hold_at(|| "role change its database hasn't committed".into());
-        let ts = txn.commit_in().inspect_err(|e| {
-            if e.uncertain_ts == 0 {
-                self.registry.lock().changing = None;
-            }
-        })?;
-        hold_at(|| "role change before the registry has it".into());
-        {
-            let mut r = self.registry.lock();
-            self.register(&mut r, &shared, mine);
-            // (Not written, the next start finds it as it was noted.)
-            if let Err(e) = self.save(&r) {
-                warn!(error = %e, "saving shared catalogs failed");
-            }
-        }
-        self.sync_open(Some(db));
-        // (Every open database has it: the client is told now.)
-        self.shared_acked.fetch_max(version + 1, Ordering::AcqRel);
-        Ok(ts)
+        r
     }
 
     fn opened_databases(&self) -> Vec<Arc<Database>> {
@@ -3280,14 +3311,13 @@ impl Cluster for Engine {
         db.map(|db| crate::exec::pgstat::db_entry(&db))
     }
 
-    fn other_databases(&self, current: u32) -> Vec<(u32, String, Arc<Database>)> {
+    fn other_databases(&self, current: u32) -> Vec<(u32, String, Option<Arc<Database>>)> {
         let entries = self.registry.lock().databases.clone();
         let mut out = Vec::new();
-        for e in entries.iter().filter(|e| e.oid != current) {
-            match self.open_db(e) {
-                Ok(db) => out.push((e.oid, e.name.clone(), db)),
-                Err(err) => warn!(database = %e.name, error = %err, "opening database failed"),
-            }
+        // (Not one that a DROP DATABASE didn't finish.)
+        for e in entries.iter().filter(|e| e.oid != current && !e.options().is_invalid()) {
+            let db = self.open_db(e).inspect_err(|err| warn!(database = %e.name, error = %err, "opening database failed"));
+            out.push((e.oid, e.name.clone(), db.ok()));
         }
         out
     }

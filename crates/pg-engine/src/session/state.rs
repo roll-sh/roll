@@ -78,6 +78,11 @@ pub trait Cluster: Send + Sync {
     fn database_options(&self, _oid: u32) -> DbOptions {
         DbOptions::default()
     }
+    /// Lock shared object `key` (LockSharedObject) in `mode` until `txn` ends, against every
+    /// database's transactions.
+    fn lock_shared(&self, txn: &mut crate::txn::TxnState, key: &[u8], mode: crate::txn::locks::LockMode) -> Result<()> {
+        txn.lock(key, mode, crate::txn::locks::WaitPolicy::Block, &|| "a shared object".into()).map(drop)
+    }
     /// Commit `txn`; the engine also takes changes to the cluster-wide catalogs (roles,
     /// memberships, …) to every other database.
     fn commit(&self, mut txn: crate::txn::Txn) -> Result<u64> {
@@ -88,8 +93,9 @@ pub trait Cluster: Send + Sync {
     fn commit_in(&self, txn: &mut crate::txn::Txn) -> Result<u64> {
         txn.commit_in()
     }
-    /// The other databases, opened, for what refers to roles there: (oid, name, database).
-    fn other_databases(&self, _current: u32) -> Vec<(u32, String, Arc<Database>)> {
+    /// The other databases, opened, for what refers to roles there: (oid, name, database; None: it
+    /// can't be opened).
+    fn other_databases(&self, _current: u32) -> Vec<(u32, String, Option<Arc<Database>>)> {
         Vec::new()
     }
     /// The databases open now (sessions' locks and statistics are in them; a closed one
