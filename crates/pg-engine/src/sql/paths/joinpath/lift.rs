@@ -130,7 +130,7 @@ fn subst_outer(e: Expr, params: &[Expr]) -> Expr {
 
 /// Whether the plan reads any value of an enclosing level (a LATERAL join's parameters
 /// included).
-fn reads_outer(p: &Plan) -> bool {
+pub(super) fn reads_outer(p: &Plan) -> bool {
     // (A nested loop passing its inner side parameters: the inner side's `Outer(1, …)`
     // are those, values of its outer side; the level's own come in through them.)
     if let Plan::Join {
@@ -265,8 +265,9 @@ fn semi_written_dropped(p: &Plan) -> Plan {
         }
     }
     let mut q = p.clone();
-    if let Plan::Join { kind, right, .. } = &mut q
-        && matches!(kind, JoinKind::Semi | JoinKind::Anti)
+    // (Or an inner join now, its right side's key being unique.)
+    if let Plan::Join { kind, right, params, .. } = &mut q
+        && (matches!(kind, JoinKind::Semi | JoinKind::Anti) || *kind == JoinKind::Inner && params.is_empty())
     {
         *right = Arc::new(strip(right));
     }
@@ -2096,7 +2097,7 @@ fn merge_one_row(
 /// row; `pinfo`: the relations each reads) taken out as clauses over the join's row: join
 /// clauses, unless the relations they read are among those the scan's own LATERAL
 /// references need (its parameterized path then checks them).
-fn lateral_quals(r: Plan, params: &[Expr], pinfo: &[(u32, u64)], nleft: usize) -> (Plan, Vec<Expr>) {
+pub(super) fn lateral_quals(r: Plan, params: &[Expr], pinfo: &[(u32, u64)], nleft: usize) -> (Plan, Vec<Expr>) {
     // A filter over another plan (a VALUES list): its clauses reading the LATERAL values
     // that read more than the plan below does.
     if let Plan::Filter { input, pred } = &r

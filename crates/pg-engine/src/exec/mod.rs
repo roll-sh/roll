@@ -38,6 +38,8 @@ pub mod toast;
 pub mod trigger;
 pub mod tuplestore;
 pub mod vector;
+#[cfg(debug_assertions)]
+mod widths;
 pub mod window;
 mod winstream;
 pub mod workmem;
@@ -2081,6 +2083,11 @@ impl<'a> ExecCtx<'a> {
     /// (`defer_estimates`), nor once a function's call failed (`estimate_call`).
     pub(crate) fn estimates_settled(&self) -> bool {
         !self.est_defer.get().0 && self.est_error.borrow().is_none()
+    }
+
+    /// Planning can't go on: it fails with `e` (`take_estimate_error`).
+    pub(crate) fn fail_estimate(&self, e: impl FnOnce() -> Error) {
+        self.est_error.borrow_mut().get_or_insert_with(e);
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate

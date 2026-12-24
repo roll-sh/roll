@@ -2155,9 +2155,7 @@ fn reduce_unique(cat: &Catalog, j: Plan) -> Plan {
                 .iter()
                 .chain(t.pkey_index.and_then(|o| cat.index(o)))
                 .any(|ix| {
-                    (ix.unique || ix.primary)
-                        && ix.valid
-                        && ix.predicate.is_none()
+                    cat.proves_unique(t, ix)
                         && ix.columns.iter().all(|c| {
                             matches!(c.key, crate::catalog::IndexKey::Column(k) if fixed.contains(&k))
                         })

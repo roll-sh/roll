@@ -65,6 +65,10 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
         need = ctx.logical_need.take();
     }
     let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
+    #[cfg(debug_assertions)]
+    {
+        node = super::widths::Width::wrap(node, plan);
+    }
     if let Some(part) = ctx.worker_parts.borrow().iter().find(|p| p.key == Arc::as_ptr(plan) as usize) {
         node = super::parallel_part::WorkerPart::wrap(node, part.initplans.clone(), part.alone);
     }
@@ -7883,6 +7887,14 @@ impl super::kernel::Cols for Pair<'_> {
     }
 }
 
+/// A join's outer row isn't as wide as its plan: the inner row's columns, numbered after all of
+/// its, would be read as others. An error, never another column's value.
+#[cold]
+#[inline(never)]
+fn misfit(got: usize, want: usize) -> crate::error::Error {
+    crate::error::internal(format!("a join's outer row has {got} columns for {want}"))
+}
+
 fn concat_rows(l: &[Value], r: &[Value]) -> Row {
     let mut out = Vec::with_capacity(l.len() + r.len());
     out.extend_from_slice(l);
@@ -8796,7 +8808,12 @@ impl NestLoopNode {
             a.pos = None;
             while a.ls.len() < a.size {
                 match left.next(ctx)? {
-                    Some(l) => a.ls.push(l),
+                    Some(l) => {
+                        if l.len() != nleft {
+                            return Err(misfit(l.len(), nleft));
+                        }
+                        a.ls.push(l)
+                    }
                     None => break,
                 }
             }
@@ -8889,6 +8906,9 @@ impl NestLoopNode {
                         Some(Item::Row(r, _)) => Some(r),
                     },
                 };
+                if let Some(l) = next.as_ref().filter(|l| l.len() != self.nleft) {
+                    return Err(misfit(l.len(), self.nleft));
+                }
                 match next {
                     Some(l) if self.streams(ctx) => {
                         let p = Rc::new(eval_all(&self.params, &l, ctx)?);
@@ -8933,6 +8953,7 @@ impl NestLoopNode {
                         }
                     }
                 };
+                debug_assert_eq!(r.len(), self.nright, "a nested loop's inner row: {:?}", self.right_plan);
                 let pair = Pair(l, r);
                 let early = self.cond_kernel.as_ref().and_then(|k| k.passes(&pair));
                 // (Columns a projection above picks (`pick`): the row made of them from the
@@ -9400,7 +9421,9 @@ struct HashJoinNode {
     rnorm: Vec<super::pipe::Norm>,
     /// The joined rows' columns anything reads, the condition's too (None: all).
     keep: Option<Box<[bool]>>,
-    /// `keep` reads none of them (`reads_none`, asked once): its rows are of no columns.
+    /// Its rows are only counted (`count_rest`) and `keep` reads none of their columns: they are
+    /// of no columns. Never for a reader that takes them: a join above numbers its inner side's
+    /// columns after all of this one's.
     none: bool,
     /// An inner hash join can consume its outer row at the final match.
     take_last: bool,
@@ -9616,10 +9639,10 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
     Some(Arc::new(Plan::Scan(Box::new(crate::sql::plan::ScanPlan { index: None, reverse: false, access: Access::Seq, ..(**sp).clone() }))))
 }
 
-/// Whether `keep` reads none of a joined row's columns (nothing above the join reads them: a
-/// count(*) over it). A hash join's rows are then of no columns, not a NULL for each, made and
-/// dropped again above: a chain of nine joins' top join made 21 for each of its 294,738 rows.
-/// Asked once, when the node is made (`HashJoinNode::none`). Asked of `keep` for each joined
+/// Whether `keep` reads none of a joined row's columns. The rows of a hash join that are only
+/// counted are then of no columns, not a NULL for each, made and dropped again: a chain of nine
+/// joins' top join made 21 for each of its 294,738 rows.
+/// Asked once, as the counting begins (`HashJoinNode::none`). Asked of `keep` for each joined
 /// row it cost TPC-H q07 and q08 0.2-0.4%; a flag tested for each row in the pipeline's copies
 /// as well cost q10 0.3% (and bought nothing: a pipeline's last stage hands a count(*) its
 /// rows unmade).
@@ -9658,7 +9681,7 @@ impl HashJoinNode {
         let rerun: Box<[usize]> = lkeys.iter().enumerate().filter(|(_, e)| key_reruns(e)).map(|(i, _)| i).collect();
         let keep = join_keep(need, cond.as_ref(), nleft + nright);
         HashJoinNode {
-            none: reads_none(keep.as_deref()),
+            none: false,
             take_last: false,
             keep,
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
@@ -10013,11 +10036,10 @@ impl HashJoinNode {
                 i += 1;
                 continue;
             }
-            // (Inner rows whose keys are null come first under NULLS FIRST: passed over
-            // before any match, as nodeMergejoin skips non-matchable inner tuples.)
-            while j < inner.len()
-                && ((j < lead_nulls) || (!null(&ikeys[j]) && cmp(ok, &ikeys[j])? == Ordering::Greater))
-            {
+            // (Inner rows with a null key match nothing: those that come first, under NULLS
+            // FIRST, are passed over before any match, as nodeMergejoin skips non-matchable
+            // inner tuples; one with a null in a later key where it sorts, among the others.)
+            while j < inner.len() && (j < lead_nulls || cmp(ok, &ikeys[j])? == Ordering::Greater) {
                 if !matched[j] {
                     out.push(unmatched_inner(&inner[j]));
                 }
@@ -10739,6 +10761,9 @@ impl HashJoinNode {
                 };
                 match next {
                     Some(l) => {
+                        if l.len() != self.nleft {
+                            return Err(misfit(l.len(), self.nleft));
+                        }
                         ctx.check()?;
                         // (The probe's key in one vector for all rows: the values `next_outer`
                         // evaluated (`okeys`), else evaluated here, once.)
@@ -10832,6 +10857,7 @@ impl HashJoinNode {
                     return Ok(Some(Item::Row(super::pipe::joined_from(outer, r, self.keep.as_deref()), level)));
                 }
                 // (Nothing above reads the joined row: one of no columns, `reads_none`.)
+                debug_assert_eq!(t.inner(j).width(), self.nright, "a hash join's inner row: {:?}", self.right_plan);
                 let combined = match none {
                     true => Vec::new(),
                     false => super::pipe::joined(l, t.inner(j), self.keep.as_deref(), 0),
@@ -10965,6 +10991,7 @@ impl Node for HashJoinNode {
         if ctx.instrumented() || self.tried || self.table.is_some() || self.cur.is_some() || self.first.is_some() {
             return Ok(None);
         }
+        self.none = reads_none(self.keep.as_deref());
         let mut n = 0u64;
         while let Some(it) = self.step(ctx)? {
             match it {

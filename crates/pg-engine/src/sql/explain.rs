@@ -19169,8 +19169,7 @@ fn unique_for(cat: &crate::catalog::Catalog, p: &Plan, keys: &[&Expr]) -> bool {
                 .iter()
                 .chain(parent.pkey_index.and_then(|o| cat.index(o)))
                 .any(|ix| {
-                    (ix.unique || ix.primary)
-                        && ix.predicate.is_none()
+                    cat.proves_unique(parent, ix)
                         && ix.columns.iter().all(|c| {
                             matches!(c.key, crate::catalog::IndexKey::Column(k) if cols.contains(&k))
                         })
@@ -19189,9 +19188,7 @@ fn unique_for(cat: &crate::catalog::Catalog, p: &Plan, keys: &[&Expr]) -> bool {
                 .iter()
                 .chain(t.pkey_index.and_then(|o| cat.index(o)))
                 .any(|ix| {
-                    (ix.unique || ix.primary)
-                        && ix.valid
-                        && ix.predicate.is_none()
+                    cat.proves_unique(t, ix)
                         && ix.columns.iter().all(|c| {
                             matches!(c.key, crate::catalog::IndexKey::Column(k) if cols.contains(&k))
                         })

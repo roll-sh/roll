@@ -678,7 +678,8 @@ impl Planner<'_, '_> {
     }
 
     /// Merge leaf `r` into leaf `k` (remove_self_join_rel): `r`'s quals and the clauses
-    /// now over `k` alone go to `k`'s scan, every reference to `r` reads `k`.
+    /// now over `k` alone go to `k`'s scan, every reference to `r` reads `k`. (Not a clause
+    /// checked above an outer join that nulls `k`, `k.x IS NULL`: it stays there.)
     fn merge_self_join(
         &self,
         leaves: &mut Vec<(Plan, usize)>,
@@ -717,7 +718,7 @@ impl Planner<'_, '_> {
             if !cs.is_empty()
                 && cs.iter().all(|&c| c >= ko && c < ko + n)
                 && !e.is_volatile()
-                && m.is_none_or(|m| m.0.is_none())
+                && m.is_none_or(|m| m.0.is_none() && m.1 & !(1 << r | 1 << k) == 0 && m.2 == 0)
                 && (m.is_some() || !on)
             {
                 let q = replace_selfjoin_qual(e.shift_cols(-(ko as isize)));

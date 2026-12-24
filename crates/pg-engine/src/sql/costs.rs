@@ -370,7 +370,8 @@ impl VarRef {
         }
     }
 
-    /// A unique index on just this column (no predicate).
+    /// A unique index on just this column (no predicate), a valid one (get_relation_info leaves
+    /// the others out).
     fn unique(&self, cat: &Catalog) -> bool {
         if self.sub {
             return false;
@@ -380,7 +381,7 @@ impl VarRef {
         if let Some((ix, k, _)) = &self.expr {
             return *k == 0
                 && cat.indexes.get(ix).is_some_and(|ix| {
-                    ix.unique && ix.predicate.is_none() && ix.columns.len() == 1
+                    ix.unique && ix.valid && ix.predicate.is_none() && ix.columns.len() == 1
                 });
         }
         if crate::sql::paths::sys_unique_col(&self.table, self.col) {
@@ -393,6 +394,7 @@ impl VarRef {
             .filter_map(|o| cat.indexes.get(o))
             .any(|ix| {
                 ix.unique
+                    && (ix.valid || self.table.partkey.is_some())
                     && ix.predicate.is_none()
                     && ix.columns.len() == 1
                     && matches!(ix.columns[0].key, IndexKey::Column(c) if c == self.col)

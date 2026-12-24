@@ -214,6 +214,7 @@ fn walk(
             off + nl
         };
         let map = |c: usize| if c < nl { off + c } else { roff + (c - nl) };
+        let mut moved = Vec::new();
         let (r, ri) = if params.is_empty() {
             walk(right, roff, virt, leaves, joins, laterals, phvs, frame, flat, limit.item(), &mut rjl)
         } else if meta.lateral_flat {
@@ -225,11 +226,24 @@ fn walk(
             walk(right, roff, virt, leaves, joins, laterals, phvs, &inner_frame, flat, limit.item(), &mut rjl)
         } else {
             // A LATERAL item: its values from the left side, which it must be joined to
-            // the inside of a nested loop of.
+            // the inside of a nested loop of. (A scan's clauses over them are the join's, as
+            // `lift` makes them, which doesn't look below a semi or anti join: its paths take
+            // the values they are passed from the clauses moved into them only.)
+            let item = match &**right {
+                Plan::Scan(_) if matches!(kind, JoinKind::Inner | JoinKind::Left) => {
+                    let (r, q) = super::lift::lateral_quals((**right).clone(), params, &vec![(0, 0); params.len()], nl);
+                    moved = q;
+                    r
+                }
+                r => r.clone(),
+            };
             let i = leaves.len();
             rjl.push(JItem::Leaf(i));
-            leaves.push(((**right).clone(), roff));
-            laterals.push((i, params.iter().map(|e| subst_frame(e.clone().remap_cols(&map), frame)).collect()));
+            // (One whose references went otherwise stays an item parameterized by them.)
+            if moved.is_empty() || super::lift::reads_outer(&item) {
+                laterals.push((i, params.iter().map(|e| subst_frame(e.clone().remap_cols(&map), frame)).collect()));
+            }
+            leaves.push((item, roff));
             (1u32 << i.min(31), 0)
         };
         if jx {
@@ -237,7 +251,7 @@ fn walk(
         } else {
             jl.extend(super::comma_list(left, ljl, rjl, limit));
         }
-        let mut conds = Vec::new();
+        let mut conds: Vec<Expr> = moved.into_iter().map(|e| subst_frame(e.remap_cols(&map), frame)).collect();
         if let Some(c) = cond {
             let mut parts = Vec::new();
             conjuncts(c.clone(), &mut parts);

@@ -3252,6 +3252,17 @@ impl Catalog {
         }
     }
 
+    /// Whether index `ix` of `t` proves its keys unique to the planner
+    /// (relation_has_unique_index_for): unique, valid (get_relation_info leaves an invalid one
+    /// out; a partitioned table's is so until its partitions' are attached), not partial, and
+    /// immediate (a deferrable constraint's may hold duplicates until it is checked).
+    pub fn proves_unique(&self, t: &Table, ix: &Index) -> bool {
+        (ix.unique || ix.primary)
+            && (ix.valid || t.partkey.is_some())
+            && ix.predicate.is_none()
+            && !t.constraints.iter().any(|c| c.deferrable && c.kind.index() == Some(ix.oid))
+    }
+
     pub fn table_indexes(&self, t: &Table) -> Vec<Arc<Index>> {
         // (A system catalog's planning stand-in: the catalog's indexes.)
         if t.next_index_id == u32::MAX

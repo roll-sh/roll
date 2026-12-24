@@ -7924,7 +7924,10 @@ fn plan_level_ordered(
 ) -> usize {
     let p = Planner::new(ctx);
     p.group_dirs.replace(dirs);
-    pull_up_semi_trees(ctx, plan);
+    #[cfg(debug_assertions)]
+    let passed = passes_params(plan, true);
+    let lowered = joinpath::limits_lowered(ctx);
+    pull_up_semi_trees(ctx, plan, lowered);
     sublinkcopy::copy_into_merge(plan);
     p.ref_marks.replace(rowmarks::referenced(plan));
     p.copy_marks.replace(rowmarks::copied(plan));
@@ -7938,6 +7941,10 @@ fn plan_level_ordered(
     p.reduce_outer_joins(plan);
     p.remove_result_semijoins(plan);
     p.remove_useless_joins(plan, needed);
+    // (A subquery that was joined to a removed relation only is now all the level reads.)
+    if p.removed.get() > 0 {
+        pull_up_semi_trees(ctx, plan, true);
+    }
     p.reduce_dummies(plan);
     joinpath::whole_rows(plan, &mut p.whole_rows.borrow_mut());
     p.null_unused_level_outputs(plan, needed);
@@ -7973,7 +7980,25 @@ fn plan_level_ordered(
         note_bound_join_tree(ctx, plan, b);
     }
     crate::ext::postgres_fdw::pushdown::push_level(ctx, plan);
+    #[cfg(debug_assertions)]
+    assert!(!passed || passes_params(plan, false), "a scan reads a value no join passes it: {plan:?}");
     p.removed.get()
+}
+
+/// Debug builds: whether no scan of the level reads a value no nested loop of it passes;
+/// `strict`: nor anything else of it. (A correlated sub-select's does, the enclosing query's:
+/// before it is planned too, perhaps in a projection then.)
+#[cfg(debug_assertions)]
+fn passes_params(p: &Plan, strict: bool) -> bool {
+    let (mut es, mut fine) = (Vec::new(), true);
+    if strict || matches!(p, Plan::Scan(_)) {
+        crate::sql::explain::node_exprs(p, &mut es);
+        es.iter().for_each(|e| e.walk(&mut |x| fine &= !matches!(x, Expr::Outer(1, ..))));
+    }
+    fine && match p {
+        Plan::Join { left, right, params, .. } => passes_params(left, strict) && (!params.is_empty() || passes_params(right, strict)),
+        _ => crate::sql::explain::plan_inputs(p).into_iter().all(|c| passes_params(c, strict)),
+    }
 }
 
 /// pull_up_subqueries of a FROM subquery whose join tree has semi / anti joins
@@ -7982,34 +8007,36 @@ fn plan_level_ordered(
 /// its level planned it apart, a semi join's side unique-ified becoming a leaf the join
 /// search here can't see into. Postgres pulls the subquery up before any join search and
 /// plans its semi joins once, at this level: the tree as its level had it before planning
-/// goes in place of the planned join.
-fn pull_up_semi_trees(ctx: &ExecCtx, plan: &mut Plan) {
+/// goes in place of the planned join. `any`: any tree, semi joins or not: the level is about
+/// to plan the subquery's joins with its own, and planned nested loops taken into its problem
+/// would lose the values they pass.
+fn pull_up_semi_trees(ctx: &ExecCtx, plan: &mut Plan, any: bool) {
     fn above_joins(p: &Plan) -> bool {
         matches!(
             p,
             Plan::Project { .. } | Plan::Filter { .. } | Plan::Agg { .. } | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Distinct { .. } | Plan::Window { .. }
         )
     }
-    fn found(p: &Plan, bound: &[BoundTree]) -> bool {
-        joinpath::has_bound_semi_tree(p, bound)
-            || above_joins(p) && crate::sql::explain::plan_inputs(p).into_iter().any(|c| found(c, bound))
+    fn found(p: &Plan, bound: &[BoundTree], any: bool) -> bool {
+        joinpath::has_bound_semi_tree(p, bound, any)
+            || above_joins(p) && crate::sql::explain::plan_inputs(p).into_iter().any(|c| found(c, bound, any))
     }
-    fn go(p: &mut Plan, bound: &[BoundTree]) {
-        if let Some(t) = joinpath::bound_semi_tree(p, bound) {
+    fn go(p: &mut Plan, bound: &[BoundTree], any: bool) {
+        if let Some(t) = joinpath::bound_semi_tree(p, bound, any) {
             *p = t;
             return;
         }
         if above_joins(p) {
             for c in crate::sql::explain::plan_inputs_mut(p) {
-                if found(c, bound) {
-                    go(Arc::make_mut(c), bound);
+                if found(c, bound, any) {
+                    go(Arc::make_mut(c), bound, any);
                 }
             }
         }
     }
     let bound = ctx.bound_trees.borrow();
-    if !bound.is_empty() && found(plan, &bound) {
-        go(plan, &bound);
+    if !bound.is_empty() && found(plan, &bound, any) {
+        go(plan, &bound, any);
     }
 }
 

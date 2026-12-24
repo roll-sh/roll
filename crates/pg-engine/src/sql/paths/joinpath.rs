@@ -24,16 +24,20 @@ pub(super) fn lift_subst(e: &Expr, map: &[Expr]) -> Expr {
 /// A planned FROM subquery's join with semi / anti joins, as the join tree its level had
 /// before planning, its scans to plan again (`lift::bound_tree`); not one reading a value of
 /// an enclosing level (as `lift` pulls up none: a correlated sub-select's level stays apart).
-pub(super) fn bound_semi_tree(p: &Plan, bound: &[super::BoundTree]) -> Option<Plan> {
-    match lift::bound_tree(p, bound, false)? {
-        (t, true) if !lift::semi_tree_reads_outer(&t) => Some(lift::unplanned(Arc::unwrap_or_clone(t))),
-        _ => None,
-    }
+/// `any`: one without them too.
+pub(super) fn bound_semi_tree(p: &Plan, bound: &[super::BoundTree], any: bool) -> Option<Plan> {
+    let (t, _) = lift::bound_tree(p, bound, any)?;
+    (!lift::semi_tree_reads_outer(&t)).then(|| lift::unplanned(Arc::unwrap_or_clone(t)))
 }
 
 /// Whether `bound_semi_tree` has a tree for `p`.
-pub(super) fn has_bound_semi_tree(p: &Plan, bound: &[super::BoundTree]) -> bool {
-    matches!(lift::bound_tree(p, bound, false), Some((t, true)) if !lift::semi_tree_reads_outer(&t))
+pub(super) fn has_bound_semi_tree(p: &Plan, bound: &[super::BoundTree], any: bool) -> bool {
+    lift::bound_tree(p, bound, any).is_some_and(|(t, _)| !lift::semi_tree_reads_outer(&t))
+}
+
+/// Whether FROM subqueries are pulled up as written (`Limits::lowered`).
+pub(super) fn limits_lowered(ctx: &ExecCtx) -> bool {
+    Limits::read(ctx).lowered()
 }
 mod outerjoins;
 mod partitionwise;
@@ -78,6 +82,8 @@ fn joinlist_without(list: Vec<JItem>, r: usize) -> Vec<JItem> {
             JItem::Leaf(l) => Some(JItem::Leaf(if l > r { l - 1 } else { l })),
             JItem::List(sub) => Some(JItem::List(joinlist_without(sub, r))),
         })
+        // (A sub-list left with no relation goes too.)
+        .filter(|it| !matches!(it, JItem::List(sub) if sub.is_empty()))
         .collect()
 }
 
@@ -1681,6 +1687,12 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         (p >= base && i < self.clauses.len()).then_some(i)
     }
 
+    /// In a group with outer joins: clause `c` put its sides in a class (an outer join's own
+    /// clause, or one checked above an outer join, equates nothing).
+    fn classed(&self, c: &Clause) -> bool {
+        c.ecable && c.req == c.leaves && (c.sj.is_none() || self.semi_classes() && self.semi_clause(c))
+    }
+
     fn clause_ec_now(&self, c: &Clause) -> Option<usize> {
         // (A semi join's own clause equates its sides as an inner join's does.)
         if !c.ecable
@@ -1886,10 +1898,12 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
 
     /// Leaf `l`'s columns don't come out of relation `set`: it is on the right of a semi or
     /// anti join made inside `set` (the engine's semi join returns its left side's row
-    /// only, where Postgres's can carry the right side's Vars its reltarget needs).
+    /// only, where Postgres's can carry the right side's Vars its reltarget needs). It is made
+    /// as soon as the relations it needs of its left side are there (min_lefthand), the rest
+    /// of its FROM list (syn_lefthand) joined above it.
     fn hidden(&self, l: usize, set: u32) -> bool {
         self.sjs.iter().any(|s| {
-            matches!(s.kind, JoinKind::Semi | JoinKind::Anti) && s.syn_r >> l & 1 == 1 && (s.syn_l | s.syn_r) & !set == 0
+            matches!(s.kind, JoinKind::Semi | JoinKind::Anti) && s.syn_r >> l & 1 == 1 && (s.min_l | s.min_r) & !set == 0
         })
     }
 
@@ -1912,14 +1926,18 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     }
 
     /// Add the equalities between equivalence class members of different FROM items the
-    /// query doesn't write.
+    /// query doesn't write. A join checks one equality per class, so every pair must have one:
+    /// where no clause has the two members' types, the operator the parser finds for them
+    /// (18.6 looks in the class's operator families: `int8 = int4`); a class with a pair that
+    /// has none is no class, its clauses checked as written (ec_broken).
     fn derive_equalities(&mut self) {
         let members = self.ec_members();
         let n = self.clauses.len();
         let mut add = Vec::new();
+        let mut broken: Vec<usize> = Vec::new();
         for (i, &x) in members.iter().enumerate() {
             for &y in &members[i + 1..] {
-                if self.m_ec(x) != self.m_ec(y) || self.m_leaf(x) == self.m_leaf(y) {
+                if self.m_ec(x) != self.m_ec(y) || self.m_leaf(x) == self.m_leaf(y) || broken.contains(&self.m_ec(x)) {
                     continue;
                 }
                 let exists = self.clauses[..n].iter().any(|c| self.equates(c, x, y));
@@ -1932,23 +1950,34 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                     None => self.col_type(g),
                 };
                 let (tx, ty) = (m_ty(x), m_ty(y));
-                let Some(template) = self.clauses[..n].iter().find(|c| {
-                    self.clause_ec(c) == Some(self.m_ec(x))
-                        && c.eq.as_ref().is_some_and(|(a, b, _, _)| {
-                            a.ty().without_typmod() == tx.without_typmod()
-                                && b.ty().without_typmod() == ty.without_typmod()
-                        })
-                }) else {
-                    continue;
+                let mut of_class = self.clauses[..n].iter().filter(|c| self.clause_ec(c) == Some(self.m_ec(x)));
+                let same = of_class.clone().find(|c| {
+                    c.eq.as_ref().is_some_and(|(a, b, _, _)| {
+                        a.ty().without_typmod() == tx.without_typmod()
+                            && b.ty().without_typmod() == ty.without_typmod()
+                    })
+                });
+                let int = |t: &DataType| matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8);
+                let found = match same {
+                    Some(c) => match &c.expr {
+                        Expr::Call(def, _, rt) => Some((c, def.clone(), rt.clone(), true)),
+                        _ => None,
+                    },
+                    // (Hashed and merged across types within integer_ops only.)
+                    None => of_class.next().zip(crate::sql::func::resolve_binop("=", &tx, &ty).ok()).and_then(|(c, r)| {
+                        (r.arg_types.len() == 2 && r.arg_types[0].same_base(&tx) && r.arg_types[1].same_base(&ty))
+                            .then(|| (c, r.def.clone(), DataType::Bool, int(&tx) && int(&ty)))
+                    }),
                 };
-                let Expr::Call(def, _, rt) = &template.expr else {
+                let Some((template, def, rt, sorts)) = found else {
+                    broken.push(self.m_ec(x));
                     continue;
                 };
                 let (ex, ey) = (self.m_expr(x, tx.clone()), self.m_expr(y, ty.clone()));
                 let (lx, ly) = (1u32 << self.m_leaf(x), 1u32 << self.m_leaf(y));
-                let expr = Expr::Call(def.clone(), vec![ex.clone(), ey.clone()], rt.clone());
+                let expr = Expr::Call(def, vec![ex.clone(), ey.clone()], rt);
                 // (The engine merges on a column against an expression, not two of them.)
-                let cols = key_col(&ex).is_some() || key_col(&ey).is_some();
+                let cols = sorts && (key_col(&ex).is_some() || key_col(&ey).is_some());
                 let eq = Some((ex, ey, lx, ly));
                 add.push(Clause {
                     cost: costs::qual_cost(&expr),
@@ -1956,7 +1985,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                     leaves: lx | ly,
                     name_text: mergeable_name_text(template.mergeable && cols, &eq),
                     eq,
-                    hashable: template.hashable,
+                    hashable: template.hashable && sorts,
                     mergeable: template.mergeable && cols,
                     ecable: true,
                     commutes: template.commutes,
@@ -1969,7 +1998,23 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 });
             }
         }
+        add.retain(|c| self.clause_ec(c).is_none_or(|e| !broken.contains(&e)));
         self.clauses.extend(add);
+        self.dissolve(&broken);
+    }
+
+    /// The classes `broken` are none: every member a class of its own.
+    fn dissolve(&mut self, broken: &[usize]) {
+        for h in 0..self.ec.len() {
+            if broken.contains(&self.ec[h]) {
+                self.ec[h] = h;
+            }
+        }
+        for (k, m) in self.xm.iter_mut().enumerate() {
+            if broken.contains(&m.ec) {
+                m.ec = usize::MAX - k;
+            }
+        }
     }
 
     /// The orientation an equivalence class's join clauses get from their first
@@ -2219,8 +2264,24 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 })
                 .collect()
         };
-        // (What follows chooses among these.)
-        if all.is_empty() || (self.general && !self.semi_classes()) {
+        // (What follows chooses among these. In a group with outer joins: of a class's
+        // equalities between the same two items one, each item's members of the class being
+        // equal there, its restriction.)
+        if self.general && !self.semi_classes() {
+            let mut out: Vec<usize> = Vec::with_capacity(all.len());
+            for i in all {
+                let c = &self.clauses[i];
+                let same = |j: &usize| {
+                    let d = &self.clauses[*j];
+                    d.leaves == c.leaves && self.classed(d) && self.clause_ec(d) == self.clause_ec(c)
+                };
+                if !(self.classed(c) && self.clause_ec(c).is_some() && out.iter().any(same)) {
+                    out.push(i);
+                }
+            }
+            return out;
+        }
+        if all.is_empty() {
             return all;
         }
         if !matches!(self.kind, JoinKind::Inner | JoinKind::Semi) && !self.clauses.iter().any(|c| c.derived) {
@@ -2350,10 +2411,12 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
             Some(r) => r.phvs_of.get(g).unwrap_or(&none).iter().any(|&i| f(&self.phvs[i as usize])),
             None => self.phvs.iter().any(|p| f(p) && p.expr.columns().contains(&g)),
         };
-        // (An outer join's own clause over one side only, its preserved side's, is checked
-        // at the join, not below it: what it reads goes up to there.)
+        // (A clause over one side of an outer join only is checked at a join, not below it,
+        // where the join is its own (its preserved side's) or it is a WHERE clause on the
+        // nullable side (`u.x IS NULL`): what it reads goes up to the relations it requires,
+        // as distribute_qual_to_rels adds its Vars with required_relids.)
         let full = (1u32 << self.leaves.len()) - 1;
-        if any_clause(&|c| c.leaves & !set != 0 || (c.on && (c.req & !set != 0 || (!self.general && set != full)))) {
+        if any_clause(&|c| (c.leaves | c.req) & !set != 0 || (c.on && !self.general && set != full)) {
             return true;
         }
         // (generate_base_implied_equalities_no_const: an equivalence class's member Vars are
@@ -5251,14 +5314,11 @@ impl Search<'_, '_, '_> {
             }
         }
         let cat = &self.pl.cat;
-        let partitioned = t.partkey.is_some();
         cat.table_indexes(t)
             .iter()
             .chain(t.pkey_index.and_then(|o| cat.index(o)))
             .any(|ix| {
-                (ix.unique || ix.primary)
-                    && (ix.valid || partitioned)
-                    && ix.predicate.is_none()
+                cat.proves_unique(t, ix)
                     && ix.columns.iter().all(|c| {
                         matches!(c.key, crate::catalog::IndexKey::Column(k) if cols.contains(&k))
                     })
@@ -5930,15 +5990,14 @@ impl Search<'_, '_, '_> {
             if crate::sql::explain::expr_volatile_deep(&cl.expr) {
                 return None;
             }
-            // paraminfo_get_equal_hashops: the clause's outer side, hashable.
+            // paraminfo_get_equal_hashops: the clause's outer side, hashable. (One whose value
+            // comes from a nested loop further up has no side in this outer relation: nothing
+            // to cache by, clause_sides_match_join.)
+            let sides = |x: u32, y: u32| x & !op.set == 0 && y & !ip.set == 0;
             let outer_side = match &cl.eq {
-                Some((a, b, al, _)) => {
-                    if *al & op.set != 0 && *al & !op.set == 0 {
-                        a.clone()
-                    } else {
-                        b.clone()
-                    }
-                }
+                Some((a, _, al, bl)) if sides(*al, *bl) => a.clone(),
+                Some((_, b, al, bl)) if sides(*bl, *al) => b.clone(),
+                Some(_) => return None,
                 None => match &cl.expr {
                     Expr::Call(_, args, _) if args.len() == 2 => {
                         let (la, lb) = (leaves_of(&args[0]), leaves_of(&args[1]));
@@ -7255,12 +7314,20 @@ impl Search<'_, '_, '_> {
         out
     }
 
+    /// Group column `g` has no place where the plan being made reads it: planning fails with
+    /// an error (`ExecCtx::take_estimate_error`), as nothing else would show that the column
+    /// read in its stead is another one.
+    fn misplaced(&self, g: usize) -> usize {
+        self.pl.ctx.fail_estimate(|| crate::error::internal(format!("a join reads column {g}, which its input doesn't return")));
+        g
+    }
+
     /// A parameter (over the group row) as a nested loop over `layout` evaluates it: its
     /// outer row's column, or a value an enclosing nested loop passed in.
     fn param_ref(&self, e: &Expr, layout: &[usize]) -> Expr {
         let pos = |g: usize| layout.iter().position(|&x| x == g);
         if e.columns().iter().all(|&g| pos(g).is_some()) {
-            return e.clone().remap_cols(&|g| pos(g).unwrap_or(g));
+            return e.clone().remap_cols(&|g| pos(g).unwrap_or_else(|| self.misplaced(g)));
         }
         let stack = self.param_stack.borrow();
         let top = stack.last();
@@ -7273,7 +7340,7 @@ impl Search<'_, '_, '_> {
                             ps.iter().position(|y| matches!(y, Expr::Col(h, _) if *h == g))
                         }) {
                             Some(j) => Expr::Outer(1, j, t),
-                            None => Expr::Col(g, t),
+                            None => Expr::Col(self.misplaced(g), t),
                         },
                     },
                     x => x,
@@ -7561,13 +7628,13 @@ impl Search<'_, '_, '_> {
                 // or a HashAggregate grouping on them over the columns, as
                 // create_unique_plan's AGG_HASHED plan computes its keys.)
                 let (p, layout) = self.build(input);
-                let pos = |g: usize| layout.iter().position(|&x| x == g).unwrap_or(g);
+                let pos = |g: usize| layout.iter().position(|&x| x == g).unwrap_or_else(|| self.misplaced(g));
                 if *hashed {
                     let proj = Plan::Project {
                         input: Arc::new(p),
                         exprs: cols.iter().map(|&g| Expr::Col(pos(g), self.col_type(g))).collect(),
                     };
-                    let at = |g: usize| cols.iter().position(|&c| c == g).unwrap_or(g);
+                    let at = |g: usize| cols.iter().position(|&c| c == g).unwrap_or_else(|| self.misplaced(g));
                     let plan = Plan::Distinct {
                         input: Arc::new(proj),
                         on: Some(keyx.iter().map(|e| e.clone().remap_cols(&at)).collect()),
@@ -7625,7 +7692,7 @@ impl Search<'_, '_, '_> {
                 ..
             } => {
                 let (p, layout) = self.build(input);
-                let pos = |g: usize| layout.iter().position(|&x| x == g).unwrap_or(g);
+                let pos = |g: usize| layout.iter().position(|&x| x == g).unwrap_or_else(|| self.misplaced(g));
                 let exprs: Vec<Expr> = cols
                     .iter()
                     .map(|&g| Expr::Col(pos(g), self.col_type(g)))
@@ -7846,7 +7913,7 @@ impl Search<'_, '_, '_> {
                                 // (Sorted by an expression of the class: a merge clause's.)
                                 let e = self.ec_expr_in(k.ec, layout)?;
                                 return Some(SortKey {
-                                    expr: e.remap_cols(&|g| pos(layout, g).unwrap_or(g)),
+                                    expr: e.remap_cols(&|g| pos(layout, g).unwrap_or_else(|| self.misplaced(g))),
                                     desc: k.desc,
                                     nulls_first: k.nulls_first,
                                     using: None,
@@ -10238,9 +10305,11 @@ impl Planner<'_, '_> {
         }
         // generate_base_implied_equalities: members of a class within one FROM item are
         // equal there, a restriction of it (each to the one before); the joins need just
-        // one equality per class (`crossing`).
+        // one equality per class (`crossing`). In a group with outer joins too: an index
+        // on any member gives the class's order (a pathkey), which is the others' only
+        // where the item checks them equal.
         let mut leaves = leaves;
-        if matches!(s.kind, JoinKind::Inner | JoinKind::Semi) && s.ec_mode() {
+        if matches!(s.kind, JoinKind::Inner | JoinKind::Semi) || s.general {
             let col_ty = |g: usize| {
                 if let Some(k) = g.checked_sub(s.ec.len()) {
                     return Some(s.xm[k].expr.ty());
@@ -10252,6 +10321,7 @@ impl Planner<'_, '_> {
             };
             let mut prev: Vec<(usize, usize, usize)> = Vec::new();
             let mut drop_xm: Vec<usize> = Vec::new();
+            let mut broken: Vec<usize> = Vec::new();
             // (The members in process_equivalence's order: the equalities as written first,
             // in deconstruct_jointree's order, a JOIN's ON before the WHERE.)
             let (pairs, _) = s.written_pairs(p, &alias);
@@ -10277,11 +10347,12 @@ impl Planner<'_, '_> {
                                 && b.ty().without_typmod() == tg.without_typmod()
                         })
                 });
-                // (An expression member: the class's operator family's `=` for the two
-                // types, as generate_base_implied_equalities_no_const finds it, when no
-                // clause has those types. The join keeps one clause per class, so the item
-                // must check it.)
-                let xm_op = (template.is_none() && (pg >= s.ec.len() || g >= s.ec.len()))
+                // (The class's operator family's `=` for the two types, as
+                // generate_base_implied_equalities_no_const finds it, when no clause has
+                // those types. The join keeps one clause per class, so the item must check
+                // it.)
+                let xm_op = template
+                    .is_none()
                     .then(|| crate::sql::func::resolve_binop("=", &tp, &tg).ok())
                     .flatten()
                     .filter(|r| r.arg_types.len() == 2 && r.arg_types[0].same_base(&tp) && r.arg_types[1].same_base(&tg));
@@ -10290,9 +10361,12 @@ impl Planner<'_, '_> {
                     (_, Some(r)) => (r.def.clone(), DataType::Bool),
                     _ => {
                         // (None to be had: the class keeps no expression members, its
-                        // clauses with them checked as written.)
+                        // clauses with them checked as written; one with two such columns
+                        // is no class.)
                         if pg >= s.ec.len() || g >= s.ec.len() {
                             drop_xm.push(e);
+                        } else {
+                            broken.push(e);
                         }
                         continue;
                     }
@@ -10319,6 +10393,7 @@ impl Planner<'_, '_> {
                     m.ec = usize::MAX - k;
                 }
             }
+            s.dissolve(&broken);
         }
         // Each leaf: planned for itself, then sized.
         // (The columns the clauses read, listed once for all the leaves' columns: the loop
@@ -10369,7 +10444,12 @@ impl Planner<'_, '_> {
             }
             let mut proj = None;
             let mut sys = None;
+            // (A LATERAL item's scan with clauses of its own over the values it is passed, which
+            // `lift` couldn't make the join's: an item planned apart, in their scope. The
+            // group's paths of a scan pass it what the clauses moved into them read, only.)
+            let own_lateral = laterals.iter().any(|(li, _)| *li == i) && lift::reads_outer(&plan);
             let scan = match &plan {
+                _ if own_lateral => None,
                 Plan::Scan(sp) if plannable(sp) => {
                     let sp = (**sp).clone();
                     self.rel(&sp, &lneed).map(|r| (sp, r))
@@ -11062,7 +11142,13 @@ impl Planner<'_, '_> {
                     };
                     match layout.iter().position(|&x| x == g) {
                         Some(i) => Expr::Col(i, ty),
-                        None => Expr::Const(Value::Null, ty),
+                        // (Nothing above reads it: NULL.)
+                        None => {
+                            if s.needed.get(g).copied().unwrap_or(false) {
+                                s.misplaced(g);
+                            }
+                            Expr::Const(Value::Null, ty)
+                        }
                     }
                 })
                 .collect();
