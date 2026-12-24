@@ -36,7 +36,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// A model list is read up to this.
-const MAX_LIST: usize = 4 << 20;
+pub(crate) const MAX_LIST: usize = 4 << 20;
 /// Models kept from one upstream's list.
 pub const MAX_MODELS: usize = 500;
 const ANTHROPIC_VERSION: &str = "2023-06-01";

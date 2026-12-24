@@ -718,8 +718,13 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
   - A renewal that answers no new refresh token (Google's) keeps the old one.
 - **Several accounts.** A session goes back to the account it started on; otherwise accounts take
   turns.
-  - A 429 cools that account for its `retry-after`, or the `retryDelay` of Google's `RetryInfo` in
-    the body (60 s without one, at most 6 hours), and the request moves to the next account.
+  - A 429 cools that account for its `retry-after`, the `retryDelay` of Google's `RetryInfo`, or
+    Codex's `resets_at`/`resets_in_seconds` in the body (60 s without one, at most 6 hours), and
+    the request moves to the next account.
+  - A Claude 429 rests only what it limits, read from Anthropic's `anthropic-ratelimit-unified-*`
+    headers: the 5-hour or weekly window rests the account, a model's own allowance rests that
+    model on it, and one that names neither a limit nor a wait rests nothing (the client hears it),
+    so one client's request never stops everyone's.
   - A 401/403 renews that account before its next use and moves on.
   - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
     a minute.
@@ -743,6 +748,14 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
   - A provider that refuses an honest request refuses it.
   - **Except Antigravity and Devin** (Limits): their requests carry the IDE's and `devin-cli`'s
     identity from `subscription/disguise.rs` and nothing else does.
+- **Models.** `GET /v1/models` answers what each provider lists for the signed-in accounts
+  (`providers::list`, all their plans together), asked every 10 minutes and by the background sweep,
+  so a new model shows on its own. Gemini CLI and Devin have no list; for them, and while a
+  provider's can't be read, `known_models` stands in. The list limits nothing: any name the
+  upstream's patterns match (`claude-*`) is served, the day it comes out.
+- **Codex's requests.** What OpenAI's Responses API takes and Codex's backend refuses is put right
+  (`codex_input`): a plain-string `input`, `system` items, a call with empty arguments, and
+  fields it doesn't know.
 - **Testing** (`gateway.test`). A subscription is never asked to generate (that spends the plan).
   It's ready when one of its accounts is.
 

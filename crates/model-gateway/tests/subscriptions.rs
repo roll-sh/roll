@@ -556,6 +556,111 @@ async fn a_429_moves_the_request_to_the_next_account() {
     assert!(g.gw.accounts().iter().all(|a| a.state == AccountState::Cooling));
 }
 
+async fn offered(g: &Gw) -> Vec<String> {
+    let v: Value = g.http.get(g.url("/v1/models")).bearer_auth(&g.key).send().await.unwrap().json().await.unwrap();
+    v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// `GET /v1/models` answers what the subscription's provider lists for the account (a model out
+/// today too), nothing before anyone signs in, and the known models when the provider won't say.
+/// Codex's hidden models stay hidden, and OpenAI's plain-string `input` is made the list its
+/// backend takes. A spent plan waits as long as Codex's error says.
+#[tokio::test]
+async fn a_subscription_lists_its_models_and_codex_takes_openais_requests() {
+    let lists = Arc::new(AtomicBool::new(true));
+    let spent = Arc::new(AtomicBool::new(false));
+    let (l, sp) = (lists.clone(), spent.clone());
+    let mock = Mock::start(move |s| match path(s) {
+        "/api/accounts/deviceauth/usercode" => json(200, json!({ "user_code": "ABCD-EFGH", "device_auth_id": "dev-1", "interval": 1 })),
+        "/api/accounts/deviceauth/token" => json(200, json!({ "authorization_code": "ac-1", "code_verifier": "cv-1" })),
+        "/oauth/token" => json(200, json!({ "access_token": "cx-1", "refresh_token": "cr-1", "expires_in": 3600 })),
+        "/backend-api/codex/models" if l.load(Ordering::SeqCst) => {
+            assert!(s.uri.contains("client_version=") && bearer(s) == "cx-1");
+            json(200, json!({ "models": [{ "slug": "gpt-99-new", "visibility": "list" }, { "slug": "gpt-reserve", "visibility": "hide" }] }))
+        }
+        "/backend-api/codex/responses" if sp.load(Ordering::SeqCst) => {
+            json(429, json!({ "error": { "type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 10_800 } }))
+        }
+        "/backend-api/codex/responses" => {
+            sse(&[format!("event: response.completed\ndata: {}\n\n", json!({ "type": "response.completed", "response": { "id": "resp_1", "object": "response", "status": "completed", "output": [] } }))])
+        }
+        _ => status(404),
+    })
+    .await;
+    for listed in [true, false] {
+        lists.store(listed, Ordering::SeqCst);
+        let g = gateway(P::Codex, &mock).await;
+        assert!(offered(&g).await.is_empty(), "nobody is signed in");
+        let started = g.gw.signin_start(P::Codex, None, None).await.unwrap();
+        assert_eq!(finished(&g.gw, &started.id).await.state, SigninState::Done);
+        let models = offered(&g).await;
+        if listed {
+            assert_eq!(models, ["gpt-99-new"]);
+            continue;
+        }
+        assert!(models.contains(&"gpt-6.3-astra".to_string()), "{models:?}");
+
+        let r = g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": "hi", "user": "u", "max_tokens": 9 })).await;
+        assert_eq!(r.status(), 200, "a model it doesn't list is still served");
+        let sent = mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap().json();
+        assert_eq!(sent["input"], json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]));
+        assert!(sent.get("user").is_none() && sent.get("max_tokens").is_none(), "{sent}");
+        let items = json!([{ "role": "system", "content": "be brief" }, { "type": "function_call", "call_id": "c", "name": "f", "arguments": "" }]);
+        assert_eq!(g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": items })).await.status(), 200);
+        let sent = mock.seen().into_iter().rfind(|s| path(s) == "/backend-api/codex/responses").unwrap().json();
+        assert_eq!((sent["input"][0]["role"].as_str(), sent["input"][1]["arguments"].as_str()), (Some("developer"), Some("{}")));
+
+        spent.store(true, Ordering::SeqCst);
+        for again in [false, true] {
+            let before = mock.count();
+            let r = g.post("/v1/responses", &json!({ "model": "gpt-99-new", "input": "hi" })).await;
+            let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+            assert!(r.status() == 429 && (10_700..=10_800).contains(&wait), "{wait}");
+            assert_eq!(mock.count() - before, usize::from(!again), "not asked again before it resets");
+        }
+    }
+}
+
+/// Whose limit a Claude 429 is: one that names no limit rests nobody (one person's request never
+/// stops everyone's), a model's own allowance rests that model only, and the plan's window rests
+/// the account until it resets.
+#[tokio::test]
+async fn a_claude_429_rests_only_what_it_limits() {
+    let mock = Mock::start(|s| {
+        if path(s) != "/v1/messages" {
+            return claude_accounts(Arc::default())(s);
+        }
+        let limited = |headers: &[(&str, &str)]| {
+            let mut r = json(429, json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "Error" } }));
+            for (k, v) in headers {
+                r.headers_mut().insert(axum::http::HeaderName::try_from(*k).unwrap(), v.parse().unwrap());
+            }
+            r
+        };
+        match s.json()["model"].as_str().unwrap() {
+            "claude-refused" => limited(&[]),
+            "claude-opus-5-5" => limited(&[("retry-after", "7200"), ("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-5h-status", "allowed")]),
+            "claude-spent" => limited(&[("retry-after", "7200"), ("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-5h-status", "rejected")]),
+            m => json(200, messages_answer(m, 1, 1)),
+        }
+    })
+    .await;
+    let g = gateway(P::Claude, &mock).await;
+    sign_claude(&g.gw, "3").await;
+    let ask = async |m: &str| g.post("/v1/messages", &messages(m, false)).await.status().as_u16();
+
+    assert_eq!((ask("claude-refused").await, ask("claude-haiku-5-5").await), (429, 200));
+    assert_eq!((ask("claude-opus-5-5").await, ask("claude-haiku-5-5").await), (429, 200));
+    let before = mock.count();
+    assert_eq!((ask("claude-opus-5-5").await, mock.count()), (429, before), "that model waits");
+    assert_eq!(g.gw.accounts()[0].state, AccountState::Ready);
+
+    assert_eq!((ask("claude-spent").await, ask("claude-haiku-5-5").await), (429, 429));
+    assert_eq!(g.gw.accounts()[0].state, AccountState::Cooling);
+    let status = g.gw.status().await;
+    assert!(status.upstreams[0].cooling_until.is_some(), "{:?}", status.upstreams);
+}
+
 /// A paused account (its person's, "Your model access") takes no request and stays signed in;
 /// resumed, it's in the turn again.
 #[tokio::test]

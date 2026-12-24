@@ -320,6 +320,11 @@ impl Gateway {
             .map(|u| {
                 let mut h = self.inner.health.health(&u.id, now);
                 (h.requests_hour, h.p50_ms) = self.stats_of(&u.id, now);
+                // A subscription waits when all of its accounts do.
+                if let Some(until) = u.provider.and_then(|p| self.inner.accounts.cooling(p, None, now)) {
+                    h.cooling_until = Some(until);
+                    h.last_error.get_or_insert_with(|| "every account is resting or rate limited".into());
+                }
                 if let Some(why) = self.inner.refused.lock().unwrap().get(&u.id) {
                     h.last_error = Some(format!("its key can't be used: {why}"));
                 }

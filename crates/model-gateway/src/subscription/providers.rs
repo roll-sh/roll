@@ -64,6 +64,7 @@ const CLAUDE_REDIRECT: &str = "http://localhost:54545/callback";
 const CLAUDE_SCOPE: &str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const CLAUDE_AUTHORIZE_SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const CLAUDE_API: &str = "https://api.anthropic.com/v1/messages";
+const CLAUDE_MODELS: &str = "https://api.anthropic.com/v1/models";
 const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
 
 // Codex's OAuth client (openai_auth.go, codex_device.go).
@@ -76,6 +77,10 @@ const CODEX_DEVICE_TOKEN: &str = "https://auth.openai.com/api/accounts/deviceaut
 const CODEX_DEVICE_PAGE: &str = "https://auth.openai.com/codex/device";
 const CODEX_DEVICE_REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
 const CODEX_API: &str = "https://chatgpt.com/backend-api/codex/responses";
+const CODEX_MODELS: &str = "https://chatgpt.com/backend-api/codex/models";
+/// The catalogue leaves out models newer than the Codex release that asks (`gpt-6.3-astra` from
+/// 0.177.0). The gateway only reads names from it, so it asks for all of them.
+const CODEX_MODELS_VERSION: &str = "999.0.0";
 
 // GitHub Copilot (copilot/client.go).
 const GITHUB_DEVICE_CODE: &str = "https://github.com/login/device/code";
@@ -939,9 +944,22 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
         }
         (P::Codex, WireFormat::Responses) => {
             if let Some(o) = body.as_object_mut() {
-                for k in ["previous_response_id", "prompt_cache_retention", "safety_identifier", "stream_options", "max_completion_tokens", "temperature", "top_p"] {
+                for k in [
+                    "previous_response_id",
+                    "prompt_cache_options",
+                    "prompt_cache_retention",
+                    "safety_identifier",
+                    "stream_options",
+                    "max_completion_tokens",
+                    "max_tokens",
+                    "temperature",
+                    "top_p",
+                    "truncation",
+                    "user",
+                ] {
                     o.remove(k);
                 }
+                codex_input(o);
                 o.insert("stream".into(), Value::Bool(true));
                 o.insert("store".into(), Value::Bool(false));
                 if o.get("instructions").is_none_or(Value::is_null) {
@@ -1058,6 +1076,125 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
         None => serde_json::to_vec(&body).map_err(|e| e.to_string())?,
     };
     Ok((Outgoing { method: reqwest::Method::POST, url, headers, body: Some(body), framing }, collect))
+}
+
+/// What OpenAI's Responses API takes as `input` and Codex's backend refuses, as it takes it
+/// (`codex_openai-responses_request.go`): a plain string is one user message, `system` is
+/// `developer`, and a call without arguments has `{}`.
+fn codex_input(o: &mut serde_json::Map<String, Value>) {
+    if let Some(Value::String(s)) = o.get("input") {
+        let text = json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": s }] }]);
+        o.insert("input".into(), text);
+    }
+    for item in o.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten() {
+        if item["role"] == "system" {
+            item["role"] = Value::from("developer");
+        }
+        if item["type"] == "function_call" && item["arguments"].as_str().is_some_and(|a| a.trim().is_empty()) {
+            item["arguments"] = Value::from("{}");
+        }
+    }
+}
+
+/// The models `p` says the account may use, newest catalogue each time. `Ok(None)`: it has no
+/// such list (Code Assist for Gemini CLI, Devin): [`known_models`] stands in.
+pub async fn list(net: &Net, hosts: &Hosts, p: P, tokens: &Tokens) -> Result<Option<Vec<String>>, String> {
+    let mut headers = vec![("user-agent".to_string(), crate::server::user_agent(None)), ("accept".to_string(), "application/json".to_string())];
+    headers.push(("authorization".into(), format!("Bearer {}", tokens.access.as_str())));
+    let mut post: Option<Value> = None;
+    let url = match p {
+        P::Claude => {
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            headers.push(("anthropic-beta".into(), CLAUDE_OAUTH_BETA.into()));
+            hosts.url(&format!("{CLAUDE_MODELS}?limit=1000"))?
+        }
+        P::Codex => {
+            if let Some(a) = &tokens.account_id {
+                headers.push(("chatgpt-account-id".into(), a.clone()));
+            }
+            hosts.url(&format!("{CODEX_MODELS}?client_version={CODEX_MODELS_VERSION}"))?
+        }
+        P::Copilot => {
+            headers.push(("x-github-api-version".into(), COPILOT_API_VERSION.into()));
+            join(&hosts.trusted(tokens.base_url.as_deref().unwrap_or(COPILOT_DEFAULT_API), COPILOT_HOSTS)?, "/models")?
+        }
+        P::Kimi | P::KimiAi => {
+            for (k, v) in kimi_headers(tokens.device_id.as_deref().unwrap_or_default()) {
+                headers.push((k.into(), v));
+            }
+            hosts.url(&format!("{}/v1/models", kimi_hosts(p).1))?
+        }
+        P::Xai => hosts.url(&format!("{XAI_API}/models"))?,
+        P::Meta => join(&hosts.trusted(tokens.base_url.as_deref().unwrap_or(META_DEFAULT_API), META_HOSTS)?, "/models")?,
+        P::Antigravity => {
+            headers[0].1 = disguise::antigravity::user_agent();
+            headers.push(("content-type".into(), "application/json".into()));
+            post = Some(tokens.project.as_ref().map_or_else(|| json!({}), |p| json!({ "project": p })));
+            hosts.url(&format!("{ANTIGRAVITY_API}:fetchAvailableModels"))?
+        }
+        P::GeminiCli | P::Devin => return Ok(None),
+    };
+    let method = if post.is_some() { reqwest::Method::POST } else { reqwest::Method::GET };
+    let body = post.map(|b| b.to_string().into_bytes());
+    let out = Outgoing { method, url, headers, body, framing: Framing::Http };
+    let resp = crate::upstream::send_on(net, out, hosts.allow_private())?.send().await.map_err(|e| crate::server::error_chain(&e))?;
+    let status = resp.status();
+    let body = crate::server::read_capped(resp, crate::upstream::MAX_LIST).await?;
+    if !status.is_success() {
+        return Err(format!("{status}"));
+    }
+    let ids = model_ids(&serde_json::from_slice(&body).map_err(|_| "the answer isn't JSON".to_string())?);
+    if ids.is_empty() { Err("the answer lists no models".into()) } else { Ok(Some(ids)) }
+}
+
+/// The ids in a model list: `data[].id` (OpenAI's and Anthropic's shape), Codex's
+/// `models[].slug` less the ones it hides, or Antigravity's `models` by id.
+fn model_ids(v: &Value) -> Vec<String> {
+    let ids: Vec<&str> = match (v.get("data"), v.get("models")) {
+        (Some(Value::Array(a)), _) => a.iter().filter_map(|m| m["id"].as_str()).collect(),
+        (_, Some(Value::Array(a))) => a.iter().filter(|m| m["visibility"] != "hide").filter_map(|m| m["slug"].as_str()).collect(),
+        (_, Some(Value::Object(o))) => o.keys().map(String::as_str).collect(),
+        _ => Vec::new(),
+    };
+    ids.into_iter().filter(|id| !id.is_empty() && id.len() <= 256).take(crate::upstream::MAX_MODELS).map(str::to_string).collect()
+}
+
+/// What `p` is known to serve (CLIProxyAPI's catalogue, `internal/registry/models`, December
+/// 2026): shown only while the provider's own list can't be had. It limits nothing: a model
+/// that isn't here is still served when it's asked for.
+pub fn known_models(p: P) -> &'static [&'static str] {
+    match p {
+        P::Claude => &[
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+        ],
+        P::Codex => &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"],
+        P::Copilot => &["claude-opus-5.6", "claude-sonnet-5.6", "claude-haiku-5.5", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gemini-4-argon", "gemini-4-carbon", "grok-4.7"],
+        P::Kimi | P::KimiAi => &["kimi-k3.1-pro", "kimi-k3", "kimi-k2.8", "kimi-k2.8-code"],
+        P::Xai => &["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
+        P::Meta => &["muse-ember-1.1", "muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3"],
+        P::GeminiCli => &[
+            "gemini-3.1-pro-preview",
+            "gemini-3-pro-preview",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ],
+        P::Antigravity => &["gemini-4-argon-high", "gemini-4-carbon-high", "gemini-3.8-flash-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"],
+        P::Devin => &["swe-2-1", "swe-2", "swe-2-flash"],
+    }
 }
 
 /// A conversation's id at a provider that keeps one (Antigravity's session and cascade, Devin's

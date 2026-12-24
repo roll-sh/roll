@@ -55,6 +55,9 @@ pub const COOL_DEFAULT: Duration = Duration::from_secs(60);
 pub const COOL_MAX: Duration = Duration::from_secs(6 * 3600);
 pub const FAIL_AFTER: u32 = 3;
 pub const FAIL_FOR: Duration = Duration::from_secs(60);
+/// Accounts of one provider asked for their models at once, and how long each may take.
+const LISTED_ACCOUNTS: usize = 8;
+const LIST_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Accounts on one gateway.
 pub const MAX_ACCOUNTS: usize = 64;
 const SESSIONS_MAX: usize = 10_000;
@@ -64,9 +67,26 @@ fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
 
+/// Whose limit a 429 is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Limit {
+    /// The account's: it takes no request until it resets.
+    Account,
+    /// One model's: the account still serves the others.
+    Model,
+    /// Neither: the provider turned this request away without naming a limit, so the account
+    /// stays in its turn (one client's request never rests it for everyone's).
+    Request,
+}
+
+/// Models one account remembers a limit of.
+const MODEL_LIMITS: usize = 64;
+
 #[derive(Default)]
 struct Health {
     cooling_until: Option<u64>,
+    /// Models at a limit of their own, until when.
+    models: HashMap<String, u64>,
     failures: u32,
     failed_until: Option<u64>,
     last_error: Option<String>,
@@ -77,6 +97,14 @@ struct Health {
     stale: bool,
     /// Paused by whoever connected it (or someone who manages the gateway): never picked.
     paused: bool,
+}
+
+impl Health {
+    /// Until when it takes nothing for `model` (`None`: for any).
+    fn resting(&self, model: Option<&str>, now: u64) -> Option<u64> {
+        let limited = model.and_then(|m| self.models.get(m).copied());
+        [self.cooling_until, self.failed_until, limited].into_iter().flatten().filter(|t| now < *t).max()
+    }
 }
 
 /// One signed-in account.
@@ -100,9 +128,10 @@ impl std::fmt::Debug for Account {
 }
 
 impl Account {
-    fn available(&self, now: u64) -> bool {
+    /// Whether it can take a request for `model` now (`None`: for any).
+    fn available(&self, model: Option<&str>, now: u64) -> bool {
         let h = self.health.lock().unwrap();
-        !h.paused && h.signed_out.is_none() && h.cooling_until.is_none_or(|t| now >= t) && h.failed_until.is_none_or(|t| now >= t)
+        !h.paused && h.signed_out.is_none() && h.resting(model, now).is_none()
     }
 
     fn info(&self, now: u64) -> GatewayAccount {
@@ -211,8 +240,9 @@ impl Accounts {
         })
     }
 
-    /// `p`'s accounts a request may try now, in order: the session's own first, then by turns.
-    pub fn pick(&self, p: P, session: Option<&str>, now: u64) -> Vec<Arc<Account>> {
+    /// `p`'s accounts a request for `model` may try now, in order: the session's own first, then
+    /// by turns.
+    pub fn pick(&self, p: P, model: &str, session: Option<&str>, now: u64) -> Vec<Arc<Account>> {
         let all: Vec<Arc<Account>> = self.list.read().unwrap().iter().filter(|a| a.provider == p).cloned().collect();
         if all.is_empty() {
             return all;
@@ -224,7 +254,7 @@ impl Accounts {
             *t = t.wrapping_add(1);
             s
         };
-        let mut out: Vec<Arc<Account>> = all.iter().cycle().skip(start).take(all.len()).filter(|a| a.available(now)).cloned().collect();
+        let mut out: Vec<Arc<Account>> = all.iter().cycle().skip(start).take(all.len()).filter(|a| a.available(Some(model), now)).cloned().collect();
         let bound = session.and_then(|s| self.sessions.lock().unwrap().get(s).filter(|(_, at)| now.saturating_sub(*at) < SESSION_TTL).map(|(id, _)| id.clone()));
         if let Some(id) = bound
             && let Some(i) = out.iter().position(|a| a.id == id)
@@ -235,26 +265,48 @@ impl Accounts {
         out
     }
 
-    /// Whether one of `p`'s accounts can take a request now.
-    pub fn any_available(&self, p: P, now: u64) -> bool {
-        self.list.read().unwrap().iter().any(|a| a.provider == p && a.available(now))
-    }
-
-    /// When the first of `p`'s cooling accounts is free again (none available now).
-    pub fn soonest(&self, p: P, now: u64) -> Option<u64> {
-        self.list
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|a| a.provider == p)
+    /// Until when every one of `p`'s accounts rests (for `model`; `None`: for any). `None`: one
+    /// can take a request now, or none ever will by waiting.
+    pub fn cooling(&self, p: P, model: Option<&str>, now: u64) -> Option<u64> {
+        let list = self.list.read().unwrap();
+        let mine = || list.iter().filter(|a| a.provider == p);
+        if mine().any(|a| a.available(model, now)) {
+            return None;
+        }
+        mine()
             .filter_map(|a| {
                 let h = a.health.lock().unwrap();
-                if h.signed_out.is_some() || h.paused {
-                    return None;
-                }
-                [h.cooling_until, h.failed_until].into_iter().flatten().filter(|t| now < *t).max()
+                if h.signed_out.is_some() || h.paused { None } else { h.resting(model, now) }
             })
             .min()
+    }
+
+    /// The models `p`'s signed-in accounts may use, asked of the provider now (each account's
+    /// plan may differ: all of them together). `None`: it wouldn't say.
+    pub async fn list_models(&self, p: P, net: &Net, hosts: &Hosts) -> Option<Vec<String>> {
+        let mine: Vec<Arc<Account>> = self.list.read().unwrap().iter().filter(|a| a.provider == p).cloned().collect();
+        let usable = mine.iter().filter(|a| {
+            let h = a.health.lock().unwrap();
+            h.signed_out.is_none() && !h.paused
+        });
+        let asked = usable.take(LISTED_ACCOUNTS).map(|a| async move {
+            let tokens = self.tokens(a, net, hosts, REFRESH_LEAD).await?;
+            tokio::time::timeout(LIST_ACCOUNT_TIMEOUT, providers::list(net, hosts, p, &tokens)).await.map_err(|_| "no answer".to_string())?
+        });
+        let mut out: Vec<String> = Vec::new();
+        for answer in futures_util::future::join_all(asked).await {
+            match answer {
+                Ok(models) => {
+                    for m in models.into_iter().flatten() {
+                        if !out.contains(&m) {
+                            out.push(m);
+                        }
+                    }
+                }
+                Err(e) => tracing::info!(provider = p.id(), "gateway: listing its models: {e}"),
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     pub fn bind(&self, session: &str, account: &str, now: u64) {
@@ -411,9 +463,19 @@ impl Accounts {
         }
     }
 
-    pub fn rate_limited(&self, a: &Account, retry_after: Option<Duration>, now: u64) {
+    pub fn rate_limited(&self, a: &Account, model: &str, limit: Limit, retry_after: Option<Duration>, now: u64) {
+        let until = now + ms(retry_after.unwrap_or(COOL_DEFAULT).min(COOL_MAX));
         let mut h = a.health.lock().unwrap();
-        h.cooling_until = Some(now + ms(retry_after.unwrap_or(COOL_DEFAULT).min(COOL_MAX)));
+        match limit {
+            Limit::Request => return,
+            Limit::Account => h.cooling_until = Some(until),
+            Limit::Model => {
+                h.models.retain(|_, t| now < *t);
+                if h.models.len() < MODEL_LIMITS || h.models.contains_key(model) {
+                    h.models.insert(model.to_string(), until);
+                }
+            }
+        }
         h.last_error = Some("429: rate limited".into());
         drop(h);
         self.bump();
@@ -495,7 +557,10 @@ impl Gateway {
             return Err(format!("no {} account is signed in", p.label()));
         }
         if mine.iter().any(|a| matches!(a.state, AccountState::Ready | AccountState::Refreshing)) {
-            return Ok(p.default_models().len() as u32);
+            let live = self.live();
+            let models = self.inner.models.lock().unwrap();
+            let listed = live.settings.upstreams.iter().filter(|u| u.provider == Some(p)).find_map(|u| models.get(&u.id)?.models.as_ref());
+            return Ok(listed.map_or(providers::known_models(p).len(), Vec::len) as u32);
         }
         Err(mine.iter().find_map(|a| a.error.clone()).unwrap_or_else(|| format!("no {} account can take a request now", p.label())))
     }
@@ -525,6 +590,12 @@ pub(crate) fn spawn_sweep(inner: std::sync::Weak<crate::Inner>) {
             let Some(inner) = inner.upgrade() else { return };
             let hosts = inner.hosts.lock().unwrap().clone();
             inner.accounts.sweep(&inner.net, &hosts, SWEEP_LEAD).await;
+            // The providers' newest models, there before anyone asks.
+            let gw = Gateway { inner };
+            let live = gw.live();
+            if live.settings.enabled {
+                gw.ensure_lists(&live, crate::server::Lists::Subscriptions).await;
+            }
         }
     });
 }
