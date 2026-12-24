@@ -1360,7 +1360,10 @@ impl Ddl<'_, '_> {
         if matches!(objtype, O::ObjectTable | O::ObjectSequence) && s.targtype == pb::GrantTargetType::AclTargetObject as i32 {
             for n in &s.objects {
                 if let Some(NodeEnum::RangeVar(rv)) = inner(n) {
-                    self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)?;
+                    let here = self.lookup(rv)?.is_some();
+                    if self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)?.is_none() && here {
+                        return Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname));
+                    }
                 }
             }
         }

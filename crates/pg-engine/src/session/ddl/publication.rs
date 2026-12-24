@@ -331,7 +331,12 @@ impl Ddl<'_, '_> {
             let Some(rv) = &t.relation else { continue };
             const SUE: i32 = super::table::lockmode::SHARE_UPDATE_EXCLUSIVE;
             // (The locks come first; `open_rel` then reads what is left, and knows the catalogs.)
-            if let Some(r) = self.open_rel_locked(rv, SUE)?
+            let here = self.lookup(rv)?.is_some();
+            let found = self.open_rel_locked(rv, SUE)?;
+            if found.is_none() && here {
+                return Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname));
+            }
+            if let Some(r) = found
                 && rv.inh
                 && matches!(&r, Relation::Table(t) if t.partkey.is_none())
             {

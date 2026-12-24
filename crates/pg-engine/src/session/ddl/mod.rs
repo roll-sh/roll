@@ -1665,11 +1665,21 @@ impl<'c, 'a> Ddl<'c, 'a> {
             let named = self.lock_seen(oid, mode, true)?;
             // (`refresh_catalog` leaves a transaction the catalog it changed itself.)
             if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
+                // (Another relation has the name by now: refused, not skipped as a missing one, nor
+                // looked up again in the old catalog, which still has the one that had it.)
+                if self.name_moved(Self::rv_schema(rv), &rv.relname) {
+                    return Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname));
+                }
                 return Ok(None);
             }
             self.refresh_catalog()?;
             last = Some(oid);
         }
+    }
+
+    /// Whether the committed catalog has a relation of this name.
+    fn name_moved(&self, schema: Option<&str>, name: &str) -> bool {
+        matches!(self.ctx.sess.db.latest_catalog().lookup(schema, name, self.search_path()), Ok(Some(_)))
     }
 
     /// ChooseRelationName: `base`'s first name no relation in the schema has, those of

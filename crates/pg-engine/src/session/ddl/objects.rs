@@ -269,7 +269,12 @@ fn deletion_locks(cat: &Catalog, (class, oid, sub): crate::catalog::depend::Addr
                 return Vec::new();
             };
             let mut v = excl(t.oid);
-            if let Some(crate::catalog::ConstraintKind::ForeignKey { ref_table, .. }) = t.constraints.iter().find(|c| c.oid == oid).map(|c| &c.kind) {
+            // (A partition's key that comes from its parent table's has no triggers there: those are
+            // that key's. One for a partition of the table referred to, whose parent key is this
+            // table's too, has its own.)
+            let here = |p: u32| t.constraints.iter().any(|c| c.oid == p);
+            let own = t.constraints.iter().find(|c| c.oid == oid && (c.parent == 0 || here(c.parent)));
+            if let Some(crate::catalog::ConstraintKind::ForeignKey { ref_table, .. }) = own.map(|c| &c.kind) {
                 v.push((*ref_table, ACCESS_EXCLUSIVE));
             }
             v
@@ -6025,7 +6030,9 @@ impl Ddl<'_, '_> {
             // (The name looked up again once the locks are held: `open_locked`.)
             let named = self.lock_seen(oid, mode, true)?;
             if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
-                return self.find_to_drop(kind, parts, missing_ok, true);
+                let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].as_str());
+                let moved = parts.last().is_some_and(|n| self.name_moved(schema, n));
+                return self.find_to_drop(kind, parts, missing_ok && !moved, true);
             }
             self.refresh_catalog()?;
             last = found;
@@ -6556,8 +6563,15 @@ impl Ddl<'_, '_> {
             }
             .map_err(required)?
         };
-        // AcquireDeletionLock of each relation the walk found (the roots are locked already), then
-        // the walk again if others committed DDL while one was waited for.
+        // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
+        // order it came upon them, before what deleting the others locks; then the walk again if
+        // others committed DDL while one was waited for.
+        let mut rels: Vec<&depend::Target> =
+            targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
+        rels.sort_by_key(|t| t.met);
+        for t in rels {
+            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        }
         for t in &targets {
             let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
             for (rel, mode) in deletion_locks(&cat, t.obj) {

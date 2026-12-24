@@ -47974,6 +47974,17 @@ owner change isn't seen. Its catalog has to move on (a364-51c).
 Also: ON CONFLICT with an exclusion constraint waited for the wrong one of two
 writers and hung (roll-exclusion-on-conflict, 37 of 280 runs; now 0 of 480);
 "no entry found for key" when a table's model went during an index's build.
+Second review (-51a3): a partition whose key comes from its parent's leaves the table referred to
+alone (dropping it queued every reader of that table); a cascade locks relations in the order its
+walk meets them, not newest first (new deadlocks with a writer going from table to table); IF
+EXISTS, GRANT, CREATE PUBLICATION and LIKE in a transaction that ran DDL are refused (42P01) when
+the name has moved to another relation, until its catalog moves forward (-51c). Tests: ddl_scenarios/
+drops.txt. OPEN: DROP OWNED still deadlocks (t, then u) where 18.6 doesn't; deletion_locks leaves out
+the table of an index dropped by cascade, a view whose column default goes, typed tables under ALTER
+TYPE ... ADD ATTRIBUTE CASCADE; two sessions altering ONE table can scramble its column list when one
+of them ran DDL before (catmerge merges it as a set: a364-56).
+CREATE TABLE AS over a view that waits for a table beneath reads what was committed during the wait;
+18.6's snapshot is from before it.
 
 **DDL locks its relations as 18.6 does** (a364-51a, 2026-12-24).
 CREATE / ALTER / DROP POLICY, RULE and TRIGGER, RENAME, SET SCHEMA, CREATE OR

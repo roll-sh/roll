@@ -2411,6 +2411,9 @@ pub struct Target {
     pub obj: Addr,
     pub flags: u16,
     pub dependee: Option<Addr>,
+    /// When the walk first came upon it among an object's dependents, in pg_depend's order (the
+    /// order findDependentObjects locks them in).
+    pub met: u32,
 }
 
 /// Why a deletion can't go ahead: `obj` is part of `owner` (dropped only with it).
@@ -2434,6 +2437,7 @@ struct Walk<'d> {
     by_obj: std::collections::HashMap<(u32, u32), Vec<u32>>,
     by_ref: std::collections::HashMap<(u32, u32), Vec<u32>>,
     target_ix: std::collections::HashMap<(u32, u32), Vec<u32>>,
+    met: std::collections::HashMap<Addr, u32>,
 }
 
 /// `deps`' positions by (class, oid) of what `key` picks, in order.
@@ -2587,6 +2591,10 @@ impl Walk<'_> {
                 (d.obj, f)
             })
             .collect();
+        for (o, _) in &dependents {
+            let n = self.met.len() as u32;
+            self.met.entry(*o).or_insert(n);
+        }
         let key = |a: &Addr| {
             self.keys
                 .get(&(a.0, a.1))
@@ -2617,6 +2625,7 @@ impl Walk<'_> {
             obj,
             flags,
             dependee,
+            met: self.met.get(&obj).copied().unwrap_or(0),
         });
         Ok(())
     }
@@ -2665,6 +2674,7 @@ fn find_dependents_in(
         by_obj: deps_by(deps, |d| d.obj),
         by_ref: deps_by(deps, |d| d.refobj),
         target_ix: Default::default(),
+        met: Default::default(),
     };
     for &r in roots {
         w.find(r, flag::ORIGINAL, &mut Vec::new())?;
