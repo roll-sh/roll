@@ -1,0 +1,27 @@
+-- DO ALSO NOTHING rules are kept, listed, replaced, renamed and dropped, and change nothing a statement does.
+CREATE TABLE ran_t (i int, v text);
+INSERT INTO ran_t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+CREATE RULE ran_1 AS ON DELETE TO ran_t DO ALSO NOTHING;
+CREATE RULE ran_2 AS ON UPDATE TO ran_t WHERE old.i > 1 DO ALSO NOTHING;
+CREATE RULE ran_3 AS ON INSERT TO ran_t DO NOTHING;
+SELECT rulename, ev_type, is_instead, ev_enabled, pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class = 'ran_t'::regclass ORDER BY 1;
+SELECT rulename, definition FROM pg_rules WHERE tablename = 'ran_t' ORDER BY 1;
+SELECT relhasrules FROM pg_class WHERE oid = 'ran_t'::regclass;
+CREATE RULE ran_1 AS ON DELETE TO ran_t DO ALSO NOTHING;
+CREATE OR REPLACE RULE ran_1 AS ON DELETE TO ran_t WHERE old.v = 'z' DO ALSO NOTHING;
+DELETE FROM ran_t WHERE i = 1 RETURNING *;
+UPDATE ran_t SET v = v || '!' RETURNING i, v;
+INSERT INTO ran_t VALUES (4, 'd') RETURNING *;
+SELECT * FROM ran_t ORDER BY i;
+MERGE INTO ran_t USING (VALUES (2)) s(i) ON ran_t.i = s.i WHEN MATCHED THEN DELETE;
+ALTER RULE ran_1 ON ran_t RENAME TO ran_9;
+ALTER TABLE ran_t DISABLE RULE ran_9;
+SELECT rulename, ev_enabled FROM pg_rewrite WHERE ev_class = 'ran_t'::regclass ORDER BY 1;
+CREATE VIEW ran_v AS SELECT i, v FROM ran_t;
+CREATE RULE ran_v1 AS ON UPDATE TO ran_v DO ALSO NOTHING;
+UPDATE ran_v SET v = 'x' WHERE i = 3;
+SELECT * FROM ran_v ORDER BY i;
+DROP RULE ran_9 ON ran_t;
+DROP RULE ran_9 ON ran_t;
+DROP RULE IF EXISTS ran_9 ON ran_t;
+DROP TABLE ran_t CASCADE;

@@ -118,10 +118,6 @@ impl Ddl<'_, '_> {
                 format!("non-view rule for \"{rel_name}\" must not be named \"_RETURN\""),
             ));
         }
-        // DO ALSO NOTHING does nothing.
-        if s.actions.is_empty() && !s.instead {
-            return Ok("CREATE RULE".into());
-        }
         let qual = s.where_clause.as_deref().map(ast::deparse_expr).transpose()?;
         // The rule names its objects for good (its tree holds their oids).
         let (qual, actions) = self.qualified_rule(&table, event, s.instead, qual, actions);
