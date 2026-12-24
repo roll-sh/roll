@@ -9,6 +9,8 @@ setup
   CREATE TABLE drl_u (a int, b int);
   CREATE INDEX drl_i ON drl (a);
   CREATE TABLE drl_p (a int PRIMARY KEY);
+  CREATE TABLE drl_r (a int);
+  CREATE TABLE drl_c () INHERITS (drl_r);
   CREATE FUNCTION drl_f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
   CREATE TRIGGER drl_g BEFORE INSERT ON drl FOR EACH ROW EXECUTE FUNCTION drl_f();
   CREATE VIEW drl_v AS SELECT a FROM drl_u;
@@ -20,7 +22,7 @@ teardown
   DROP SCHEMA drl_s CASCADE;
   DROP VIEW IF EXISTS drl_v;
   DROP SEQUENCE IF EXISTS drl_q;
-  DROP TABLE IF EXISTS drl, drl_u, drl_old, drl_kid, drl_p CASCADE;
+  DROP TABLE IF EXISTS drl, drl_u, drl_old, drl_kid, drl_p, drl_r, drl_c, drl_g CASCADE;
   DROP FUNCTION drl_f() CASCADE;
 }
 
@@ -42,6 +44,9 @@ step pol1	{ CREATE POLICY p1 ON drl USING (true); }
 step rule1	{ CREATE RULE r1 AS ON DELETE TO drl DO INSTEAD NOTHING; }
 step upol1	{ CREATE POLICY p1 ON drl_u USING (true); }
 step lock1	{ LOCK TABLE drl_p; }
+step gkid1	{ CREATE TABLE drl_g () INHERITS (drl_c); }
+step pdrop1	{ DROP TABLE drl_p; }
+step idx1	{ CREATE INDEX ON drl (b); }
 step seq1	{ CREATE SEQUENCE drl_q; }
 step kid1	{ CREATE TABLE drl_kid (x int); }
 teardown	{ DROP VIEW IF EXISTS drl_w; }
@@ -54,6 +59,10 @@ step stat2	{ CREATE STATISTICS drl_st ON a, b FROM drl; }
 step ren2	{ ALTER TABLE drl RENAME a TO y; }
 step mv2	{ ALTER TABLE drl SET SCHEMA drl_s; }
 step kid2	{ CREATE TABLE drl_kid () INHERITS (drl); }
+step rdrop2	{ DROP TABLE drl_r CASCADE; }
+step radd2	{ ALTER TABLE drl_r ADD n int; }
+step rchk2	{ ALTER TABLE drl_r ADD CONSTRAINT n CHECK (a > 0); }
+step idx2	{ CREATE INDEX ON drl (b); }
 step seq2	{ CREATE SEQUENCE drl_q OWNED BY drl_p.a; }
 step fk2	{ CREATE TABLE drl_kid (a int REFERENCES drl_p); }
 step view2	{ CREATE VIEW drl_v2 AS SELECT * FROM drl; }
@@ -84,6 +93,9 @@ step show3	{
     (SELECT string_agg(tgname, ' ' ORDER BY tgname) FROM pg_trigger WHERE tgrelid = c.oid) AS triggers,
     (SELECT string_agg(stxname, ' ' ORDER BY stxname) FROM pg_statistic_ext WHERE stxrelid = c.oid) AS stats
   FROM pg_class c WHERE relname LIKE 'drl%' ORDER BY 1, 2; }
+step kids3	{
+  SELECT relation::regclass, mode, granted FROM pg_locks
+  WHERE locktype = 'relation' AND relation IN ('drl_r'::regclass, 'drl_c'::regclass, 'drl_g'::regclass) ORDER BY 1, 2, 3; }
 step locks3	{
   SELECT relation::regclass, mode, granted FROM pg_locks
   WHERE locktype = 'relation' AND relation IN ('drl'::regclass, 'drl_u'::regclass) ORDER BY 1, 2, 3; }
@@ -113,6 +125,14 @@ permutation b1 swap1 b2 sp2 trig2 c1 rb2 old3 c2
 permutation b1 read1 kid1 kid2 c1 show3
 permutation b1 lock1 kid1 fk2 c1 show3
 permutation b1 lock1 seq1 seq2 c1 show3
+# Another transaction's uncommitted name isn't chosen either.
+permutation b1 idx1 idx2 c1 show3
+# A foreign key's table is dropped meanwhile.
+permutation b1 pdrop1 fk2 c1 show3
+# What the command reaches is made while it waits.
+permutation b1 gkid1 rdrop2 c1 show3
+permutation b1 gkid1 radd2 c1 show3
+permutation b1 gkid1 b2 rchk2 c1 kids3 c2 show3
 # None has.
 permutation b1 drop1 pol2 c1 show3
 permutation b1 drop1 dtab2 c1 show3

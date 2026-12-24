@@ -824,6 +824,10 @@ impl Ddl<'_, '_> {
             &t.name,
         )?;
         self.lock_inheritors(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        // (Its indexes are attached to the parent's.)
+        for i in parent.indexes.iter().chain(&parent.pkey_index) {
+            self.note_lock(*i, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
+        }
         if let Some(d) = default {
             self.lock_inheritors(d, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         }
@@ -1215,6 +1219,12 @@ impl Ddl<'_, '_> {
                 format!("cannot complete detaching partition \"{}\"", t.name),
             )
             .detail("There's no pending concurrent detach."));
+        }
+        // (Its indexes leave the parent's.)
+        for i in t.indexes.iter().chain(&t.pkey_index) {
+            if self.cat.indexes.get(i).is_some_and(|x| x.parent != 0) {
+                self.note_lock(*i, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            }
         }
         // (DetachPartitionFinalize's map of the parent's columns onto the partition's.)
         detach_attr_map(&self.cat, &parent, t, self.search_path())?;
@@ -1644,7 +1654,7 @@ impl Ddl<'_, '_> {
                 Some(_) => crate::catalog::Catalog::object_name(&t.name, &refs, "key"),
                 None => crate::catalog::Catalog::object_name(&t.name, &refs, "idx"),
             };
-            let name = self.cat.choose_name(t.schema, &base);
+            let name = self.choose_rel_name(t.schema, &base);
             let oid = self.cat.alloc_oid();
             let primary = six.primary;
             // (A primary key has entries of its own, unless `roll_pk_clustered`: see
@@ -1936,7 +1946,7 @@ impl Ddl<'_, '_> {
                 Some(_) => crate::catalog::Catalog::object_name(&part.name, &refs, "key"),
                 None => crate::catalog::Catalog::object_name(&part.name, &refs, "idx"),
             };
-            let name = self.cat.choose_name(part.schema, &base);
+            let name = self.choose_rel_name(part.schema, &base);
             let oid = self.cat.alloc_oid();
             // generateClonedIndexStmt: in the parent index's tablespace.
             let spc = self.cat.rel_tablespace(pix.oid);

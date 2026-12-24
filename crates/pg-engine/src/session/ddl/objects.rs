@@ -244,6 +244,48 @@ pub(super) fn index_options(cat: &crate::catalog::Catalog, method: &str, opts: &
     Ok(out)
 }
 
+/// The relations deleting `obj` locks (deleteOneObject's functions): the relation itself, or that
+/// of the column, default, constraint, trigger, rule, policy or statistics object, each opened
+/// ACCESS EXCLUSIVE (a statistics object's SHARE UPDATE EXCLUSIVE). A foreign key's triggers are on
+/// the table it references too, and a partition's default sibling gets another partition constraint.
+fn deletion_locks(cat: &Catalog, (class, oid, sub): crate::catalog::depend::Addr) -> Vec<(u32, i32)> {
+    use super::table::lockmode::{ACCESS_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE};
+    use crate::catalog::depend::{ATTRDEF, CONSTRAINT, POLICY, REL, REWRITE, STATEXT, TRIGGER};
+    let excl = |rel: u32| vec![(rel, ACCESS_EXCLUSIVE)];
+    match class {
+        REL => {
+            let mut v = excl(oid);
+            if sub == 0
+                && let Some(t) = cat.tables.get(&oid).filter(|t| t.partbound.is_some())
+                && let Some(p) = t.inherits.first()
+            {
+                v.extend(cat.default_partition(*p).filter(|d| *d != oid).map(|d| (d, ACCESS_EXCLUSIVE)));
+            }
+            v
+        }
+        CONSTRAINT => {
+            let owner = cat.tables.ix().con_owner.get(&oid).and_then(|o| o.keys().next());
+            let Some(t) = owner.and_then(|t| cat.tables.get(&t)) else {
+                return Vec::new();
+            };
+            let mut v = excl(t.oid);
+            if let Some(crate::catalog::ConstraintKind::ForeignKey { ref_table, .. }) = t.constraints.iter().find(|c| c.oid == oid).map(|c| &c.kind) {
+                v.push((*ref_table, ACCESS_EXCLUSIVE));
+            }
+            v
+        }
+        ATTRDEF => {
+            let owner = cat.tables.ix().def_owner.get(&oid).and_then(|o| o.keys().next());
+            owner.map(excl).unwrap_or_default()
+        }
+        TRIGGER => cat.triggers.get(&oid).map(|x| excl(x.table)).unwrap_or_default(),
+        REWRITE => cat.rules.get(&oid).map(|x| excl(x.table)).unwrap_or_default(),
+        POLICY => cat.policies.get(&oid).map(|x| excl(x.table)).unwrap_or_default(),
+        STATEXT => cat.statistics.get(&oid).map(|x| vec![(x.table, SHARE_UPDATE_EXCLUSIVE)]).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 impl Ddl<'_, '_> {
     // ── CREATE INDEX ──
 
@@ -449,8 +491,7 @@ impl Ddl<'_, '_> {
         let name_parts = parts.name_parts;
         let name = if s.idxname.is_empty() {
             let refs: Vec<&str> = name_parts.iter().map(String::as_str).collect();
-            self.cat
-                .choose_name(t.schema, &Catalog::object_name(&t.name, &refs, "idx"))
+            self.choose_rel_name(t.schema, &Catalog::object_name(&t.name, &refs, "idx"))
         } else {
             if self.cat.name_taken(t.schema, &s.idxname) {
                 if s.if_not_exists {
@@ -1138,17 +1179,22 @@ impl Ddl<'_, '_> {
         let mut b = self.binder();
         b.unplanned = true;
         b.persistent = true;
+        let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
         // Parse analysis locks the relations the query names. What was committed while one was
         // waited for is the view's to read.
-        crate::sql::binder::perms::lock_named_relations(&bq.perms, self.ctx)?;
-        if self.moved_on() {
+        crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
+        while self.moved_on() {
             drop(b);
             self.refresh_catalog()?;
             b = self.binder();
             b.unplanned = true;
             b.persistent = true;
-            bq = b.bind_statement(q)?;
+            let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
+            if was.perms.locks != bq.perms.locks {
+                self.ctx.txn.borrow_mut().release_locks_since(mark);
+                crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
+            }
         }
         // A view over a temporary relation is temporary itself (DefineView).
         let mut rv = s.view.clone().unwrap();
@@ -1171,16 +1217,24 @@ impl Ddl<'_, '_> {
         let (mut schema, mut name) = self.create_target(rv)?;
         // OR REPLACE: the relation it replaces, once it is known to be the current user's
         // (RangeVarGetAndCheckCreationNamespace), and the name again once it is locked.
-        while s.replace
-            && let Some(old) = self.cat.relation_in(schema, &name)
-        {
-            self.require_rel_owner(old.oid(), old.kind_name(), &name)?;
-            self.note_lock_ok(old.oid(), super::table::lockmode::ACCESS_EXCLUSIVE)?;
-            if !self.moved_on() {
-                break;
+        let mark = self.ctx.txn.borrow().lock_mark();
+        let mut last = None;
+        if s.replace {
+            loop {
+                let old = self.cat.relation_in(schema, &name);
+                if last.is_some() && old.as_ref().map(Relation::oid) != last {
+                    self.ctx.txn.borrow_mut().release_locks_since(mark);
+                }
+                let Some(old) = old else { break };
+                self.require_rel_owner(old.oid(), old.kind_name(), &name)?;
+                if last == Some(old.oid()) {
+                    break;
+                }
+                self.note_lock_ok(old.oid(), super::table::lockmode::ACCESS_EXCLUSIVE)?;
+                self.refresh_catalog()?;
+                (schema, name) = self.create_target(rv)?;
+                last = Some(old.oid());
             }
-            self.refresh_catalog()?;
-            (schema, name) = self.create_target(rv)?;
         }
         let aliases = names(&s.aliases);
         if aliases.len() > bq.cols.len() {
@@ -1480,7 +1534,8 @@ impl Ddl<'_, '_> {
                             if cmd.subtype == A::AtSetStorage as i32 {
                                 c.storage = super::table::storage_kind(name, &c.ty)?;
                             } else {
-                                if c.ty.typlen() != -1 {
+                                // (GetAttributeCompression: "default" before the type is looked at.)
+                                if name != "default" && c.ty.typlen() != -1 {
                                     return Err(Error::new(
                                         code::FEATURE_NOT_SUPPORTED,
                                         format!(
@@ -1708,22 +1763,30 @@ impl Ddl<'_, '_> {
         let rows: Vec<crate::exec::Row> = if s.skip_data {
             Vec::new()
         } else {
-            let node = ast::parse_stmt(&v.query)?;
+            let mut node = ast::parse_stmt(&v.query)?;
             let mut bq = self.binder().bind_statement(&node)?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
             crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            self.ctx.txn.borrow_mut().restore_snapshot(kept);
-            if self.moved_on() {
+            while self.moved_on() {
                 self.refresh_catalog()?;
                 // (Its text too: a column or table it reads may have another name by now.)
-                let node = match self.cat.views.get(&v.oid) {
-                    Some(v) => ast::parse_stmt(&v.query)?,
-                    None => node,
-                };
+                if let Some(v) = self.cat.views.get(&v.oid) {
+                    node = ast::parse_stmt(&v.query)?;
+                }
                 bq = self.binder().bind_statement(&node)?;
+                crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
             }
+            // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
+            let index_mode = match s.concurrent {
+                true => super::table::lockmode::ROW_EXCLUSIVE,
+                false => super::table::lockmode::ACCESS_EXCLUSIVE,
+            };
+            for b in bixs {
+                self.note_lock(b.index.oid, index_mode)?;
+            }
+            self.ctx.txn.borrow_mut().restore_snapshot(kept);
             // (As the view's owner: the rights on what it reads are theirs.)
             crate::sql::binder::perms::check(&bq.perms, self.ctx)?;
             crate::sql::binder::perms::check_row_security(&bq.perms, self.ctx)?;
@@ -2080,7 +2143,9 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_sequence(&mut self, s: &pb::AlterSeqStmt) -> Result<String> {
         let rv = s.sequence.as_ref().unwrap();
-        let sq = match self.open_rel_locked(rv, super::table::lockmode::SHARE_ROW_EXCLUSIVE)? {
+        // (RangeVarCallbackOwnsRelation.)
+        let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname);
+        let sq = match self.open_locked(rv, |_| super::table::lockmode::SHARE_ROW_EXCLUSIVE, check)? {
             Some(Relation::Sequence(q)) => q,
             None if s.missing_ok => {
                 self.notice(format!(
@@ -4975,9 +5040,14 @@ impl Ddl<'_, '_> {
         };
         // CommentObject's get_object_address: the relation (of a column, constraint, trigger,
         // policy) locked SHARE UPDATE EXCLUSIVE.
+        // (Of a constraint, trigger, policy or rule on it: ACCESS SHARE, `get_object_address_relobject`.)
+        let mode = match kind {
+            O::ObjectTabconstraint | O::ObjectTrigger | O::ObjectPolicy => super::table::lockmode::ACCESS_SHARE,
+            _ => super::table::lockmode::SHARE_UPDATE_EXCLUSIVE,
+        };
         let rel = |d: &mut Self, parts: &[String]| -> Result<Relation> {
             let rv = Self::name_rv(parts);
-            d.open_rel_locked(&rv, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?
+            d.open_rel_locked(&rv, mode)?
                 .ok_or_else(|| crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname))
         };
         if kind == O::ObjectLargeobject {
@@ -5863,12 +5933,6 @@ impl Ddl<'_, '_> {
                 self.lock_object(super::TYPE_CLASS, array, crate::txn::locks::LockMode::AccessExclusive)?;
             }
         }
-        // (RemoveStatisticsById locks the table as CREATE STATISTICS does.)
-        for r in roots.iter().filter(|r| r.0 == STATEXT) {
-            if let Some(t) = self.cat.statistics.get(&r.1).map(|s| s.table) {
-                self.note_lock_ok(t, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
-            }
-        }
         // The relations were locked above: what others committed while those locks were
         // waited for (an autovacuum worker's statistics of the table) is seen too, as
         // AcceptInvalidationMessages does at every lock, or the commit merged from before it
@@ -5933,9 +5997,13 @@ impl Ddl<'_, '_> {
         missing_ok: bool,
         mode: i32,
     ) -> Result<Option<u32>> {
+        let mark = self.ctx.txn.borrow().lock_mark();
         let mut last = None;
         loop {
             let found = self.find_to_drop(kind, parts, missing_ok, false)?;
+            if last.is_some() && found != last {
+                self.ctx.txn.borrow_mut().release_locks_since(mark);
+            }
             if found.is_none() || found == last {
                 return Ok(found);
             }
@@ -6490,8 +6558,13 @@ impl Ddl<'_, '_> {
         };
         // AcquireDeletionLock of each relation the walk found (the roots are locked already), then
         // the walk again if others committed DDL while one was waited for.
-        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0 && !roots.contains(&t.obj)) {
-            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        for t in &targets {
+            let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
+            for (rel, mode) in deletion_locks(&cat, t.obj) {
+                if !(root && rel == t.obj.1) {
+                    self.note_lock_ok(rel, mode)?;
+                }
+            }
         }
         if self.moved_on() {
             self.refresh_catalog()?;

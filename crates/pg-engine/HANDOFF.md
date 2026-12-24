@@ -47957,6 +47957,24 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**DDL's locks after review** (a364-51a2, 2026-12-24).
+Rights are checked again after a wait (OWNER TO, REVOKE), and before one: ALTER
+SEQUENCE, DROP POLICY / RULE / TRIGGER and RENAME CONSTRAINT queued anyone, the
+last checked no owner at all. A drop locks the table of every constraint,
+trigger, rule, policy, default and column it reaches, a foreign key's both. A
+key CREATE TABLE makes locks the table it refers to: beside a DROP TABLE it was
+left pointing at nothing. Children and views are followed until none is new.
+Names other transactions haven't committed yet are taken (t_a_idx1).
+tests/ddl_scenarios.rs: 771 scenarios recorded from 18.6 in 7 s: names that
+change during a wait, users without rights, the locks 189 commands hold.
+A transaction that ran DDL keeps the catalog it began with: where 18.6 goes on
+with the table that has the name now, its DDL is refused (42P01, 40001). OPEN:
+its INSERT, UPDATE, CREATE VIEW still use the table that HAD the name, and an
+owner change isn't seen. Its catalog has to move on (a364-51c).
+Also: ON CONFLICT with an exclusion constraint waited for the wrong one of two
+writers and hung (roll-exclusion-on-conflict, 37 of 280 runs; now 0 of 480);
+"no entry found for key" when a table's model went during an index's build.
+
 **DDL locks its relations as 18.6 does** (a364-51a, 2026-12-24).
 CREATE / ALTER / DROP POLICY, RULE and TRIGGER, RENAME, SET SCHEMA, CREATE OR
 REPLACE VIEW, INHERITS, PARTITION OF, LIKE, CREATE STATISTICS, publications,

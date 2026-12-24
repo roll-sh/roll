@@ -233,7 +233,8 @@ impl Ddl<'_, '_> {
         if missing_ok && self.skip_missing_relation(rel) {
             return Ok(None);
         }
-        let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_EXCLUSIVE)? {
+        // (get_object_address_relobject: ACCESS SHARE; dropping it locks the table, `drop_objects`.)
+        let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)? {
             Some(crate::catalog::Relation::Table(t)) => t,
             Some(_) => {
                 return Err(Error::new(
