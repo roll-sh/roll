@@ -42148,6 +42148,32 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Wrong rows on key joins (agent 365, cand/a365-26, 2026-12-24)
+
+Random joins against 18.6 (`tools/random-joins.py`): 142 of 20,000 differed (105 wrong rows, 37 errors), now 2, both
+the checked build's own EXPLAIN check below. Nine causes; all but the first are as old as the engine or nearly:
+1. `e2089ae603` (12-09): a hash join nothing reads a column of made rows of none, below another join too
+   (`HashJoinNode::none`: only while its rows are counted now).
+2. `needed_above_in` left out a WHERE clause above an outer join (`r.v IS NULL`): an index-only scan without `v`.
+3. `hidden` asked a semi join's whole left side, not `min_l`, and read a column the semi join doesn't return.
+4. With an outer join in the group a relation's columns of one class weren't equated in it, though an index on one
+   gave the class's order. The joins check one equality per class then (`crossing_all`).
+5. A class of int and bigint columns had no equality for some pair and lost it. `derive_equalities` makes it with
+   the parser's operator, or dissolves the class.
+6. `merge_outer` stopped at an inner row with a NULL in a later key.
+7. An index's proof of uniqueness is `Catalog::proves_unique` now: valid, not partial, not deferrable.
+8. Self-join elimination moved a filter above an outer join into the scan below it.
+9. A Memoize's key was the inner column itself where the value comes from further up.
+Errors fixed: a subquery left alone by a removed join, or under a lowered collapse limit, is planned from its
+written tree (`pull_up_semi_trees`), a LATERAL scan with clauses of its own is an item (`own_lateral`).
+Guards: every node's rows are as wide as its plan (`exec/widths.rs`, checked builds), a join's outer row in every
+build (XX000), a column a join's input doesn't return fails planning (`Search::misplaced`), `passes_params`.
+Tests: `tests/random_joins.rs` (8 s, no reference), golden
+`a365_join_rows`. Undoing any one fix fails them, but the pull-up after a removed join (an error, not rows).
+Open: `run_plan` finds a sorted tree where `ordered_plan` has none (rows right; the 2 above); an UPDATE by ctid of 0
+rows (-27); 18.6 names a merge join's Sort Key by the class's first member. The generator makes no DML, UNION,
+sub-selects in the select list, expression or partial indexes, text, numeric or domain keys (-28).
+
 ## Key joins keep their plan (agent 365, cand/a365-24, 2026-12-24)
 
 A join by key costs its planning: 450 of 852 k cycles for two tables, and an EXPLAIN tree made to learn that a
