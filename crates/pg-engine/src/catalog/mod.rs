@@ -2746,11 +2746,17 @@ impl Catalog {
                     && other != o
                     && self.name_entry(other).is_some_and(|x| x.0 == k)
                 {
+                    // (Two with a row type: its name is entered, and found taken, first.)
+                    let typed = |e: &(RelKind, u32)| !matches!(e.0, RelKind::Sequence | RelKind::Index);
+                    let (index, key) = match typed(&e) && self.names.get(&k).is_some_and(typed) {
+                        true => ("pg_type_typname_nsp_index", "typname, typnamespace"),
+                        false => ("pg_class_relname_nsp_index", "relname, relnamespace"),
+                    };
                     return Err(Error::new(
                         code::UNIQUE_VIOLATION,
-                        "duplicate key value violates unique constraint \"pg_class_relname_nsp_index\"",
+                        format!("duplicate key value violates unique constraint \"{index}\""),
                     )
-                    .detail(format!("Key (relname, relnamespace)=({}, {}) already exists.", k.1, k.0)));
+                    .detail(format!("Key ({key})=({}, {}) already exists.", k.1, k.0)));
                 }
                 self.names.insert(k, e);
             }
@@ -3262,6 +3268,14 @@ impl Catalog {
     /// The relation named `name` in `schema` (its kind and oid), from the name index.
     pub fn relation_entry(&self, schema: u32, name: &str) -> Option<(RelKind, u32)> {
         self.names.get(&(schema, name.to_string())).cloned()
+    }
+
+    /// The default partition of partitioned table `oid`.
+    pub fn default_partition(&self, oid: u32) -> Option<u32> {
+        self.partitions(oid).into_iter().find(|p| {
+            let b = self.table(*p).and_then(|p| p.partbound.as_ref());
+            b.is_some_and(partition::PartBound::is_default)
+        })
     }
 
     /// The schema and name relation `oid` has.

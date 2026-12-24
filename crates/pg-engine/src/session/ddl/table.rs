@@ -592,12 +592,12 @@ impl Ddl<'_, '_> {
                 self.require_owner(parent.owner, "table", &parent.name)?;
                 self.not_in_use(parent.oid, "CREATE TABLE .. PARTITION OF", &parent.name)?;
                 // (Its rows' partition constraint changes with every new partition.)
-                let default = self.cat.partitions(parent.oid).into_iter().find(|p| {
-                    let b = self.cat.table(*p).and_then(|p| p.partbound.as_ref());
-                    b.is_some_and(crate::catalog::partition::PartBound::is_default)
-                });
-                if let Some(d) = default {
+                if let Some(d) = self.cat.default_partition(parent.oid) {
                     self.note_lock(d, lockmode::ACCESS_EXCLUSIVE)?;
+                }
+                // (The partition's indexes are attached to the parent's.)
+                for i in parent.indexes.iter().chain(&parent.pkey_index) {
+                    self.note_lock(*i, lockmode::SHARE_UPDATE_EXCLUSIVE)?;
                 }
                 bound = Some((self.partition_bound(&parent, spec)?, spec, parent.clone()));
                 vec![parent]
@@ -1043,7 +1043,8 @@ impl Ddl<'_, '_> {
             col.storage = storage_kind(&cd.storage_name, &ty)?;
         }
         if !cd.compression.is_empty() {
-            if ty.typlen() != -1 {
+            // (GetAttributeCompression: "default" before the type is looked at.)
+            if cd.compression != "default" && ty.typlen() != -1 {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     format!(
@@ -1525,6 +1526,7 @@ impl Ddl<'_, '_> {
     /// ChooseRelationName for a constraint's index: a name no relation and no constraint in
     /// the schema has (the table's own constraints included).
     fn choose_constraint_index_name(&self, t: &Table, base: &crate::catalog::ObjectName) -> String {
+        // (`choose_rel_name`: those other transactions gave meanwhile too.)
         let used = |n: &str| {
             self.cat.name_taken(t.schema, n)
                 || t.constraints.iter().any(|c| c.name == n)
@@ -1544,7 +1546,7 @@ impl Ddl<'_, '_> {
             }),
             "constraint name index"
         );
-        base.choose(used)
+        base.choose(|n| used(n) || self.name_elsewhere(t.schema, n))
     }
 
     /// The sequence behind a serial or identity column.
@@ -1557,7 +1559,7 @@ impl Ddl<'_, '_> {
         opts: &[pb::Node],
     ) -> Result<Sequence> {
         let base = Catalog::object_name(&t.name, &[col], "seq");
-        let mut name = self.cat.choose_name(t.schema, &base);
+        let mut name = self.choose_rel_name(t.schema, &base);
         let oid = match self.seq_oids.pop_front() {
             Some(o) => o,
             None => self.cat.alloc_oid(),
@@ -2837,8 +2839,7 @@ impl Ddl<'_, '_> {
             }
             None => {
                 let refs: Vec<&str> = parts.name_parts.iter().map(String::as_str).collect();
-                self.cat
-                    .choose_name(t.schema, &Catalog::object_name(&t.name, &refs, "excl"))
+                self.choose_rel_name(t.schema, &Catalog::object_name(&t.name, &refs, "excl"))
             }
         };
         // A primary key's columns get their not-nulls first.
@@ -3065,7 +3066,11 @@ impl Ddl<'_, '_> {
         {
             t.clone()
         } else {
-            (*self.table(&f.ref_rv)?).clone()
+            // (ATAddForeignKeyConstraint: the referenced table is locked as it is opened, a key
+            // CREATE TABLE makes too. Unlocked, it could be dropped meanwhile, and the key left
+            // pointing at nothing, never checked.)
+            let found = self.open_rel_locked(&f.ref_rv, lockmode::SHARE_ROW_EXCLUSIVE)?;
+            (*self.as_table(&f.ref_rv, found)?).clone()
         };
         if self.only && t.partkey.is_some() {
             return Err(Error::new(
@@ -4565,7 +4570,22 @@ impl Ddl<'_, '_> {
         // refreshed, which plans its query: what fails then has taken the view's oids.
         b.unplanned = into.skip_data || matview;
         b.persistent = matview;
+        let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
+        // Parse analysis locks what the query names, and reads it as it is then (`create_view`).
+        crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
+        while self.moved_on() {
+            drop(b);
+            self.refresh_catalog()?;
+            b = self.binder();
+            b.unplanned = into.skip_data || matview;
+            b.persistent = matview;
+            let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
+            if was.perms.locks != bq.perms.locks {
+                self.ctx.txn.borrow_mut().release_locks_since(mark);
+                crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
+            }
+        }
         if !into.skip_data {
             bq.check_perms(self.ctx)?;
         }
@@ -4706,6 +4726,11 @@ impl Ddl<'_, '_> {
             // (CREATE TABLE AS is analyzed, and its relations locked, before PostgreSQL takes
             // the snapshot it runs with).
             crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
+            // (What lies under a view it reads was waited for only now: planned over it as it is.)
+            if self.moved_on() {
+                self.refresh_catalog()?;
+                bq = self.binder().bind_statement(q)?;
+            }
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
         }
         // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.
@@ -5326,7 +5351,7 @@ impl Ddl<'_, '_> {
                     format!("permission denied: \"{}\" is a system catalog", rv.relname),
                 ));
             }
-            _ => self.table(rv)?,
+            other => self.as_table(rv, other)?,
         };
         self.require_owner(
             t.owner,
@@ -6505,7 +6530,7 @@ impl Ddl<'_, '_> {
                             .and_then(ast::sval)
                             .unwrap_or("")
                             .to_string();
-                        if c.ty.typlen() != -1 {
+                        if name != "default" && c.ty.typlen() != -1 {
                             return Err(Error::new(
                                 code::FEATURE_NOT_SUPPORTED,
                                 format!(
@@ -7830,7 +7855,9 @@ impl Ddl<'_, '_> {
             }
             O::ObjectTabconstraint => {
                 let rv = s.relation.as_ref().unwrap();
-                let found = self.open_rel_locked(rv, lockmode::ACCESS_EXCLUSIVE)?;
+                // (RangeVarCallbackForRenameAttribute.)
+                let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname);
+                let found = self.open_locked(rv, |_| lockmode::ACCESS_EXCLUSIVE, check)?;
                 if s.missing_ok && found.is_none() {
                     self.notice(format!(
                         "relation \"{}\" does not exist, skipping",
@@ -8740,7 +8767,13 @@ impl Ddl<'_, '_> {
             match &rel {
                 Relation::View(v) => self.lock_view(v, s.mode, &mut vec![v.oid])?,
                 _ if rv.inh => {
-                    self.lock_inheritors(rel.oid(), s.mode)?;
+                    // (LockTableRecurse goes over the children there were when it began.)
+                    for c in self.cat.inheritors(rel.oid()).into_iter().skip(1) {
+                        if !self.note_lock_ok(c, s.mode)? {
+                            self.unlock_relation(c, s.mode);
+                        }
+                    }
+                    self.refresh_catalog()?;
                 }
                 _ => {}
             }
@@ -8903,7 +8936,7 @@ impl Ddl<'_, '_> {
         // TABLE in one transaction failed with "relation does not exist", grouped regress's
         // join_hash.)
         let now = self.ctx.sess.db.catalog();
-        if now.version != before && oid >= crate::catalog::FIRST_USER_OID {
+        if (named || now.version != before) && oid >= crate::catalog::FIRST_USER_OID {
             let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
             let (was, was_name) = crate::sql::binder::perms::rel_word(&from, oid);
             let (word, name) = crate::sql::binder::perms::rel_word(&now, oid);
@@ -9099,6 +9132,7 @@ fn check_not_self_member(t: &Table, ty: &DataType) -> Result<()> {
 pub(super) mod lockmode {
     pub const ACCESS_SHARE: i32 = 1;
     pub const ROW_SHARE: i32 = 2;
+    pub const ROW_EXCLUSIVE: i32 = 3;
     pub const SHARE_UPDATE_EXCLUSIVE: i32 = 4;
     pub const SHARE: i32 = 5;
     pub const SHARE_ROW_EXCLUSIVE: i32 = 6;
@@ -9217,9 +9251,6 @@ impl Ddl<'_, '_> {
                 A::AtAddColumn
                 | A::AtDropColumn
                 | A::AtColumnDefault
-                | A::AtAddIdentity
-                | A::AtSetIdentity
-                | A::AtDropIdentity
                 | A::AtSetNotNull
                 | A::AtDropNotNull
                 | A::AtSetExpression
@@ -9227,12 +9258,28 @@ impl Ddl<'_, '_> {
                 | A::AtSetStatistics
                 | A::AtSetStorage
                 | A::AtAlterColumnType
-                | A::AtAddConstraint
-                | A::AtDropConstraint
-                | A::AtAlterConstraint => true,
+                | A::AtAddConstraint => true,
+                // (Identity isn't inherited by plain inheritance children.)
+                A::AtAddIdentity | A::AtSetIdentity | A::AtDropIdentity => t.partkey.is_some(),
+                // (Nor is a constraint that is NO INHERIT, as keys and foreign keys of a plain table are.)
+                A::AtDropConstraint | A::AtAlterConstraint => {
+                    let name = match c.def.as_deref().and_then(inner) {
+                        Some(NodeEnum::AtalterConstraint(a)) => &a.conname,
+                        Some(NodeEnum::Constraint(k)) => &k.conname,
+                        _ => &c.name,
+                    };
+                    let k = t.constraints.iter().find(|k| k.name == *name);
+                    t.partkey.is_some()
+                        || k.is_none_or(|k| match k.kind {
+                            ConstraintKind::Check { no_inherit, .. } => !no_inherit,
+                            ConstraintKind::NotNull { .. } => !k.no_inherit,
+                            _ => false,
+                        })
+                }
+                // (One already validated isn't looked at again.)
                 A::AtValidateConstraint => {
                     let k = t.constraints.iter().find(|k| k.name == c.name);
-                    t.partkey.is_some() || !matches!(k.map(|k| &k.kind), Some(ConstraintKind::ForeignKey { .. }))
+                    k.is_some_and(|k| !k.validated && (t.partkey.is_some() || !matches!(k.kind, ConstraintKind::ForeignKey { .. })))
                 }
                 A::AtEnableTrig
                 | A::AtEnableAlwaysTrig
@@ -9246,6 +9293,15 @@ impl Ddl<'_, '_> {
             };
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
+                // (CheckAlterTableIsSafe of each.)
+                let mine = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
+                let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
+                if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
+                    return Err(Error::new(
+                        code::FEATURE_NOT_SUPPORTED,
+                        "cannot alter temporary tables of other sessions",
+                    ));
+                }
             }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {
                 // ATExecChangeOwner goes on to the indexes, the TOAST table and the sequences
@@ -9282,10 +9338,11 @@ impl Ddl<'_, '_> {
                     let Some(rv) = k.pktable.as_ref() else {
                         continue;
                     };
-                    let Ok(Some(Relation::Table(r))) = self.lookup(rv) else {
-                        continue;
+                    let r = match self.open_rel_locked(rv, lockmode::SHARE_ROW_EXCLUSIVE)? {
+                        Some(Relation::Table(r)) => r,
+                        Some(_) => continue,
+                        None => return Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)),
                     };
-                    self.note_lock(r.oid, lockmode::SHARE_ROW_EXCLUSIVE)?;
                     let ref_ix: Vec<u32> = indexes(&r)
                         .into_iter()
                         .filter(|i| self.cat.indexes.get(i).is_some_and(|x| x.unique))
@@ -9304,7 +9361,7 @@ impl Ddl<'_, '_> {
                     let Some(ConstraintKind::ForeignKey { ref_table, .. }) = t
                         .constraints
                         .iter()
-                        .find(|k| k.name == c.name)
+                        .find(|k| k.name == c.name && !k.validated)
                         .map(|k| &k.kind)
                     else {
                         continue;

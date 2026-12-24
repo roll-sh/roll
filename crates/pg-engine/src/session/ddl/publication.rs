@@ -983,6 +983,10 @@ impl Ddl<'_, '_> {
                 }
                 A::ApDropObjects => self.drop_tables(&mut p, &rels, false)?,
                 _ => {
+                    // (The tables SET drops are opened too.)
+                    for r in &p.rels {
+                        self.note_lock_ok(r.rel, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
+                    }
                     self.transform_where(&mut rels, p.via_root)?;
                     self.check_column_lists(&p.name, &rels, !schemas.is_empty(), p.via_root)?;
                     // Keep what is named again as it is; drop the rest.

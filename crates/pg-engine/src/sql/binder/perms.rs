@@ -565,6 +565,16 @@ pub fn lock_named_relations(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     lock_some(perms, ctx, perms.named_locks)
 }
 
+/// The same without what is read through a view, by its owner's rights: a view's definition
+/// isn't expanded when a view over it is made.
+pub fn lock_directly_named(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
+    let direct = |oid: u32| perms.rels.iter().any(|r| r.oid == oid && r.as_user.is_none());
+    let mut p = Perms::default();
+    p.locks = perms.locks[..perms.named_locks.min(perms.locks.len())].iter().filter(|(o, _)| direct(*o)).copied().collect();
+    p.named_locks = p.locks.len();
+    lock_some(&p, ctx, p.named_locks)
+}
+
 fn lock_some(perms: &Perms, ctx: &ExecCtx, n: usize) -> Result<()> {
     if perms.locks.is_empty() {
         return Ok(());

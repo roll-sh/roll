@@ -793,7 +793,14 @@ impl<'c, 'a> Ddl<'c, 'a> {
             names.push((RELNAME, schema, name.to_string(), oid));
         };
         for (_, was, now) in before.tables.changes(&self.cat.tables) {
-            if let Some(t) = now.filter(|t| !t.temporary && was.is_none_or(|w| w.name != t.name || w.schema != t.schema)) {
+            let Some(t) = now.filter(|t| !t.temporary) else { continue };
+            // (Its indexes move to the new schema with it.)
+            if was.is_some_and(|w| w.schema != t.schema) {
+                for i in t.indexes.iter().chain(&t.pkey_index).filter_map(|i| self.cat.indexes.get(i)) {
+                    rel(&mut names, i.oid, t.schema, &i.name, false);
+                }
+            }
+            if was.is_none_or(|w| w.name != t.name || w.schema != t.schema) {
                 rel(&mut names, t.oid, t.schema, &t.name, t.rowtype != 0);
             }
         }
@@ -812,6 +819,12 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 && let Some(t) = self.cat.index_table(i.table).filter(|t| !t.temporary)
             {
                 rel(&mut names, i.oid, t.schema, &i.name, false);
+            }
+        }
+        // (A composite type is a relation of its own.)
+        for (oid, c) in &self.cat.composites {
+            if before.composites.get(oid).is_none_or(|b| !Arc::ptr_eq(b, c) && (b.name != c.name || b.schema != c.schema)) {
+                rel(&mut names, c.oid, c.schema, &c.name, true);
             }
         }
         if names.is_empty() {
@@ -839,6 +852,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     || c.views.contains_key(&oid)
                     || c.sequences.contains_key(&oid)
                     || c.indexes.contains_key(&oid)
+                    || c.composites.contains_key(&oid)
             })
         };
         for (index, ns, name, mine) in &names {
@@ -850,7 +864,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     // had waited for a lock: still there under it here.)
                     let beside = || *mine != oid && self.cat.relation_place(oid) == Some((*ns, name.as_str()));
                     (!known(oid) || beside()) && (*index == RELNAME || rowtype)
-                }),
+                }) || now.composites.values().any(|c| c.schema == *ns && c.name == *name && c.oid != *mine && !known(c.oid)),
             };
             if taken {
                 let (index_name, detail) = match *index {
@@ -1631,31 +1645,54 @@ impl<'c, 'a> Ddl<'c, 'a> {
         mode: impl Fn(&Relation) -> i32,
         check: impl Fn(&Self, &Relation) -> Result<()>,
     ) -> Result<Option<Relation>> {
-        let mut last: Option<(u32, Option<i32>)> = None;
+        let mark = self.ctx.txn.borrow().lock_mark();
+        let mut last: Option<u32> = None;
         loop {
             let found = self.lookup(rv)?;
-            if let Some((oid, taken)) = last {
-                if found.as_ref().is_some_and(|r| r.oid() == oid) {
+            if let Some(oid) = last {
+                if let Some(r) = found.as_ref().filter(|r| r.oid() == oid) {
+                    // (The callback runs on every lookup: the owner may have changed meanwhile.)
+                    check(self, r)?;
                     return Ok(found);
                 }
-                if let Some(m) = taken {
-                    self.unlock_relation(oid, m);
-                }
+                self.ctx.txn.borrow_mut().release_locks_since(mark);
             }
             let Some(r) = found else {
                 return Ok(None);
             };
             check(self, &r)?;
             let (oid, mode) = (r.oid(), mode(&r));
-            let taken = (!self.holds_relation(oid, mode)).then_some(mode);
             let named = self.lock_seen(oid, mode, true)?;
             // (`refresh_catalog` leaves a transaction the catalog it changed itself.)
             if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
                 return Ok(None);
             }
             self.refresh_catalog()?;
-            last = Some((oid, taken));
+            last = Some(oid);
         }
+    }
+
+    /// ChooseRelationName: `base`'s first name no relation in the schema has, those of
+    /// transactions still running included (its snapshot is a dirty one). It is reserved as it is
+    /// chosen, as `reserve_names` does when the command is saved.
+    pub(super) fn choose_rel_name(&self, schema: u32, base: &crate::catalog::ObjectName) -> String {
+        base.choose(|n| self.cat.name_taken(schema, n) || self.name_elsewhere(schema, n))
+    }
+
+    /// Whether another transaction gave a relation in `schema` this name: one still running, or
+    /// one that committed since this command's catalog.
+    fn name_elsewhere(&self, schema: u32, name: &str) -> bool {
+        const RELNAME: u32 = 2663;
+        let key = crate::txn::locks::catalog_name_key(RELNAME, schema, name);
+        let skip = crate::txn::locks::WaitPolicy::SkipLocked;
+        let ours = self.ctx.txn.borrow_mut().lock_unique_key(&key, None, None, skip, &|| name.to_string(), None);
+        if !matches!(ours, Ok(true)) {
+            return true;
+        }
+        // (One this transaction dropped or renamed is in the catalog its DDL started from.)
+        let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
+        let now = self.ctx.sess.db.latest_catalog();
+        now.relation_entry(schema, name).is_some_and(|(_, oid)| from.relation_place(oid).is_none())
     }
 
     /// `open_locked` in `mode` with no check before the lock (relation_openrv).
@@ -1673,13 +1710,21 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// find_all_inheritors(oid, mode): `oid`'s descendants, each locked. One dropped while its
     /// lock was waited for is left out.
     fn lock_inheritors(&mut self, oid: u32, mode: i32) -> Result<()> {
-        for c in self.cat.inheritors(oid).into_iter().skip(1) {
-            let held = self.holds_relation(c, mode);
-            if !self.note_lock_ok(c, mode)? && !held {
-                self.unlock_relation(c, mode);
+        let mut seen = std::collections::HashSet::from([oid]);
+        loop {
+            let new: Vec<u32> = self.cat.inheritors(oid).into_iter().filter(|c| seen.insert(*c)).collect();
+            for c in &new {
+                let held = self.holds_relation(*c, mode);
+                if !self.note_lock_ok(*c, mode)? && !held {
+                    self.unlock_relation(*c, mode);
+                }
+            }
+            let moved = self.moved_on();
+            self.refresh_catalog()?;
+            if new.is_empty() || !moved {
+                return Ok(());
             }
         }
-        self.refresh_catalog()
     }
 
     /// Whether the transaction holds relation `oid`'s lock in `mode` (a lockdefs.h number).

@@ -98,7 +98,8 @@ impl Ddl<'_, '_> {
         if event == '1' {
             return self.create_select_rule(s, &rel, &name);
         }
-        // Parse analysis of the condition and the actions.
+        // Parse analysis of the condition and the actions, which locks the relations they name.
+        self.lock_rule_actions(s)?;
         let actions = {
             let mut b = self.binder();
             b.check_rule(
@@ -155,6 +156,41 @@ impl Ddl<'_, '_> {
         }
         self.save()?;
         Ok("CREATE RULE".into())
+    }
+
+    /// The relations a rule's actions name, locked as their own parse analysis locks them: an
+    /// INSERT's, UPDATE's or DELETE's target ROW EXCLUSIVE, the others ACCESS SHARE.
+    fn lock_rule_actions(&mut self, s: &pb::RuleStmt) -> Result<()> {
+        use super::table::lockmode;
+        for node in s.actions.iter().filter_map(|a| a.node.as_ref()) {
+            let target = match node {
+                NodeEnum::InsertStmt(x) => x.relation.as_ref(),
+                NodeEnum::UpdateStmt(x) => x.relation.as_ref(),
+                NodeEnum::DeleteStmt(x) => x.relation.as_ref(),
+                _ => None,
+            };
+            let mut names: Vec<(pb::RangeVar, i32)> = target.iter().map(|rv| ((*rv).clone(), lockmode::ROW_EXCLUSIVE)).collect();
+            let mut ctes = std::collections::HashSet::new();
+            for (n, ..) in node.nodes() {
+                match n {
+                    pg_query::NodeRef::CommonTableExpr(c) => {
+                        ctes.insert(c.ctename.clone());
+                    }
+                    pg_query::NodeRef::RangeVar(rv) if target.is_none_or(|t| t.location != rv.location) => {
+                        names.push((rv.clone(), lockmode::ACCESS_SHARE));
+                    }
+                    _ => {}
+                }
+            }
+            for (rv, mode) in names {
+                // (OLD and NEW are no relations, nor is a CTE's name; what isn't there fails below.)
+                let special = rv.schemaname.is_empty() && (ctes.contains(&rv.relname) || matches!(rv.relname.as_str(), "old" | "new"));
+                if !special && self.lookup(&rv).is_ok() {
+                    self.open_rel_locked(&rv, mode)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// CREATE RULE ... ON SELECT: only CREATE OR REPLACE RULE "_RETURN" on a view, which
@@ -311,8 +347,9 @@ impl Ddl<'_, '_> {
         if missing_ok && self.skip_missing_relation(relp) {
             return Ok(None);
         }
+        // (get_object_address_relobject: ACCESS SHARE; dropping it locks the relation, `drop_objects`.)
         let rv = Self::name_rv(relp);
-        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_EXCLUSIVE)?.ok_or_else(|| {
+        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)?.ok_or_else(|| {
             crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)
         })?;
         let (oid, owner, rname) = match &rel {
@@ -348,18 +385,8 @@ impl Ddl<'_, '_> {
     pub(super) fn rule_oid(&mut self, parts: &[String]) -> Result<u32> {
         let name = parts.last().cloned().unwrap_or_default();
         let relp = &parts[..parts.len().saturating_sub(1)];
-        let rv = pb::RangeVar {
-            schemaname: if relp.len() > 1 {
-                relp[0].clone()
-            } else {
-                String::new()
-            },
-            relname: relp.last().cloned().unwrap_or_default(),
-            inh: true,
-            relpersistence: "p".into(),
-            ..Default::default()
-        };
-        let rel = self.lookup(&rv)?.ok_or_else(|| {
+        let rv = Self::name_rv(relp);
+        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)?.ok_or_else(|| {
             crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)
         })?;
         let (oid, rname) = match &rel {

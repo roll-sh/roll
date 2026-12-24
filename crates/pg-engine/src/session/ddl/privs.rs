@@ -3092,6 +3092,21 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// ATExecChangeOwner's locks: the relation, its indexes and TOAST table, the sequences it owns.
+    fn lock_for_owner(&mut self, oid: u32) -> Result<()> {
+        const AEL: i32 = super::table::lockmode::ACCESS_EXCLUSIVE;
+        self.note_lock_ok(oid, AEL)?;
+        if let Some(t) = self.cat.index_table(oid) {
+            for i in t.indexes.iter().chain(&t.pkey_index).copied().chain((t.toast != 0).then_some(t.toast)) {
+                self.note_lock_ok(i, AEL)?;
+            }
+            for q in self.owned_seqs(oid) {
+                self.note_lock_ok(q, AEL)?;
+            }
+        }
+        Ok(())
+    }
+
     // ── REASSIGN OWNED / DROP OWNED ──
 
     pub(super) fn reassign_owned(&mut self, s: &pb::ReassignOwnedStmt) -> Result<String> {
@@ -3121,6 +3136,14 @@ impl Ddl<'_, '_> {
                 self.role_name(new)
             )));
         }
+        // (shdepReassignOwned's ATExecChangeOwner: each relation with its indexes and sequences,
+        // and what others committed while one was waited for.)
+        for (kind, oid, owner) in self.owned_objects() {
+            if old.contains(&owner) && matches!(kind, ObjKind::Table | ObjKind::Sequence) {
+                self.lock_for_owner(oid)?;
+            }
+        }
+        self.refresh_catalog()?;
         for (kind, oid, owner) in self.owned_objects() {
             if !old.contains(&owner) {
                 continue;

@@ -495,6 +495,12 @@ impl Ddl<'_, '_> {
                         continue;
                     }
                 };
+                // (do_analyze_rel's vac_open_indexes.)
+                if analyze && !vacuum {
+                    for i in r.indexes.iter().chain(&r.pkey_index) {
+                        self.note_lock(*i, super::table::lockmode::ACCESS_SHARE)?;
+                    }
+                }
                 if r.partkey.is_none() {
                     // (dead_items_alloc: a temporary table with two indexes or more isn't
                     // vacuumed in parallel.)

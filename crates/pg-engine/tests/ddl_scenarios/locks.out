@@ -1,0 +1,1701 @@
+== ALTER TABLE t ADD c int
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD c int
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t DROP a CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t DROP a CASCADE
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 mv: AccessExclusive, s1 mvi: AccessExclusive, s1 t: AccessExclusive, s1 v: AccessExclusive, s1 vv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ALTER a SET DEFAULT 5
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ALTER a SET DEFAULT 5
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ALTER a SET NOT NULL
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ALTER a SET NOT NULL
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ALTER a SET STATISTICS 7
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ALTER a SET STATISTICS 7
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ALTER a TYPE bigint USING 1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ALTER a TYPE bigint USING 1
+  s1 <- ERR 0A000 cannot alter type of a column used by a view or rule
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ADD CHECK (a < 100)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD CHECK (a < 100)
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t DROP CONSTRAINT ck
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t DROP CONSTRAINT ck
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ADD UNIQUE (a)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD UNIQUE (a)
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES pk NOT VALID
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES pk NOT VALID
+  s1 <- ok
+LK s1 pk: ShareRowExclusive, s1 t: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t SET (fillfactor=50)
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ENABLE ROW LEVEL SECURITY
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ENABLE ROW LEVEL SECURITY
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t CLUSTER ON i
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t CLUSTER ON i
+  s1 <- ok
+LK s1 i: ShareUpdateExclusive, s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t RENAME a TO aa
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t RENAME a TO aa
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t RENAME CONSTRAINT ck TO ck9
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t RENAME CONSTRAINT ck TO ck9
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t RENAME TO tt
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t RENAME TO tt
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t SET SCHEMA pg_catalog
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t SET SCHEMA pg_catalog
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE IF EXISTS t RENAME TO tt
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE IF EXISTS t RENAME TO tt
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t INHERIT k
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t INHERIT k
+  s1 <- ERR 42804 child table is missing column "x"
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE ch INHERIT t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE ch INHERIT t
+  s1 <- ERR 42804 column "id" in child table "ch" must be marked NOT NULL
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE t
+  s1 <- ERR 2BP01 cannot drop table t because other objects depend on it
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE IF EXISTS t
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE IF EXISTS t
+  s1 <- ERR 2BP01 cannot drop table t because other objects depend on it
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: DROP INDEX i
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER INDEX i RENAME TO ii
+s1: BEGIN
+  s1 <- ok
+s1: ALTER INDEX i RENAME TO ii
+  s1 <- ok
+LK s1 i: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER INDEX i SET (fillfactor=60)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER INDEX i SET (fillfactor=60)
+  s1 <- ok
+LK s1 i: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REINDEX INDEX i
+s1: BEGIN
+  s1 <- ok
+s1: REINDEX INDEX i
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: Share
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REINDEX TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: REINDEX TABLE t
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: Share, s1 t_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE INDEX n1 ON t(a)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE INDEX n1 ON t(a)
+  s1 <- ok
+LK s1 t: Share
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CLUSTER t USING i
+s1: BEGIN
+  s1 <- ok
+s1: CLUSTER t USING i
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE t
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE t
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()
+  s1 <- ok
+LK s1 t: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TRIGGER g2 BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TRIGGER g2 BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION tf()
+  s1 <- ok
+LK s1 t: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TRIGGER tg ON t RENAME TO tz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TRIGGER tg ON t RENAME TO tz
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TRIGGER tg ON t
+s1: BEGIN
+  s1 <- ok
+s1: DROP TRIGGER tg ON t
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING
+s1: BEGIN
+  s1 <- ok
+s1: CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP RULE ru ON t
+s1: BEGIN
+  s1 <- ok
+s1: DROP RULE ru ON t
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER RULE ru ON t RENAME TO rz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER RULE ru ON t RENAME TO rz
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE POLICY p2 ON t USING (a > 0)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE POLICY p2 ON t USING (a > 0)
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER POLICY po ON t USING (a > 1)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER POLICY po ON t USING (a > 1)
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER POLICY po ON t RENAME TO pz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER POLICY po ON t RENAME TO pz
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP POLICY po ON t
+s1: BEGIN
+  s1 <- ok
+s1: DROP POLICY po ON t
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== COMMENT ON TABLE t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON TABLE t IS 'c'
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== COMMENT ON COLUMN t.a IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON COLUMN t.a IS 'c'
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== COMMENT ON CONSTRAINT ck ON t IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON CONSTRAINT ck ON t IS 'c'
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== COMMENT ON INDEX i IS 'c'
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON INDEX i IS 'c'
+  s1 <- ok
+LK s1 i: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE STATISTICS st ON a, b FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE STATISTICS st ON a, b FROM t
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== GRANT SELECT ON t TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: GRANT SELECT ON t TO rvp
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== GRANT SELECT (a) ON t TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: GRANT SELECT (a) ON t TO rvp
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== GRANT SELECT ON ALL TABLES IN SCHEMA public TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: GRANT SELECT ON ALL TABLES IN SCHEMA public TO rvp
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE VIEW nv AS SELECT a FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE VIEW nv AS SELECT a FROM t
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE VIEW nv2 AS SELECT * FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE VIEW nv2 AS SELECT * FROM t
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE MATERIALIZED VIEW nm AS SELECT a FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE MATERIALIZED VIEW nm AS SELECT a FROM t
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE cta AS SELECT * FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE cta AS SELECT * FROM t
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE lk (LIKE t INCLUDING ALL)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE lk (LIKE t INCLUDING ALL)
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE tc() INHERITS (t)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE tc() INHERITS (t)
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE fk(x int REFERENCES t)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE fk(x int REFERENCES t)
+  s1 <- ok
+LK s1 t: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t
+  s1 <- ok
+LK s1 k: ShareRowExclusive, s1 t: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE PUBLICATION pb FOR TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE PUBLICATION pb FOR TABLE t
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE PUBLICATION pb FOR TABLE t (id, a)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE PUBLICATION pb FOR TABLE t (id, a)
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER SEQUENCE q OWNED BY t.a
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNED BY t.a
+  s1 <- ok
+LK s1 q: ShareRowExclusive, s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE SEQUENCE q2 OWNED BY t.a
+s1: BEGIN
+  s1 <- ok
+s1: CREATE SEQUENCE q2 OWNED BY t.a
+  s1 <- ERR 55000 sequence must have same owner as table it is linked to
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ANALYZE t
+s1: BEGIN
+  s1 <- ok
+s1: ANALYZE t
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE t
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== UPDATE t SET a = 77
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET a = 77
+  s1 <- ok
+LK s1 i: RowExclusive, s1 t: RowExclusive, s1 t_pkey: RowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TEMP TABLE tmpl (LIKE t)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TEMP TABLE tmpl (LIKE t)
+  s1 <- ok
+LK s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE FUNCTION ft(t) RETURNS int LANGUAGE sql AS 'SELECT 1'
+s1: BEGIN
+  s1 <- ok
+s1: CREATE FUNCTION ft(t) RETURNS int LANGUAGE sql AS 'SELECT 1'
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (30) TO (40)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (30) TO (40)
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 pd: AccessExclusive, s1 pix: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (50) TO (60)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (50) TO (60)
+  s1 <- ok
+LK s1 ct: AccessExclusive, s1 p: ShareUpdateExclusive, s1 pd: AccessExclusive, s1 pix: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p DETACH PARTITION p1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p DETACH PARTITION p1
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE p1
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE p1
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE p
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE p
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 p2: AccessExclusive, s1 p2_b_idx: AccessExclusive, s1 pd: AccessExclusive, s1 pd_b_idx: AccessExclusive, s1 pix: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE INDEX x1 ON p(a)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE INDEX x1 ON p(a)
+  s1 <- ok
+LK s1 p: Share, s1 p1: Share, s1 p2: Share, s1 pd: Share
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE INDEX x1 ON ONLY p(a)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE INDEX x1 ON ONLY p(a)
+  s1 <- ok
+LK s1 p: Share
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP INDEX pix
+s1: BEGIN
+  s1 <- ok
+s1: DROP INDEX pix
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 p2: AccessExclusive, s1 p2_b_idx: AccessExclusive, s1 pd: AccessExclusive, s1 pd_b_idx: AccessExclusive, s1 pix: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER INDEX pix RENAME TO piy
+s1: BEGIN
+  s1 <- ok
+s1: ALTER INDEX pix RENAME TO piy
+  s1 <- ok
+LK s1 pix: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REINDEX TABLE p1
+s1: BEGIN
+  s1 <- ok
+s1: REINDEX TABLE p1
+  s1 <- ok
+LK s1 p1: Share, s1 p1_b_idx: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ADD c int
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ADD c int
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ALTER b SET NOT NULL
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ALTER b SET NOT NULL
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p OWNER TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p OWNER TO rvp
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 pix: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p RENAME b TO bb
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p RENAME b TO bb
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p SET SCHEMA s1
+  s1 <- ok
+LK s1 p: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ADD PRIMARY KEY (a)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ADD PRIMARY KEY (a)
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ADD CHECK (b>0)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ADD CHECK (b>0)
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE p ADD FOREIGN KEY (b) REFERENCES pk
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE p ADD FOREIGN KEY (b) REFERENCES pk
+  s1 <- ok
+LK s1 p: ShareRowExclusive, s1 p1: ShareRowExclusive, s1 p2: ShareRowExclusive, s1 pd: ShareRowExclusive, s1 pk: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TRIGGER g AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf()
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TRIGGER g AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf()
+  s1 <- ok
+LK s1 p: ShareRowExclusive, s1 p1: ShareRowExclusive, s1 p2: ShareRowExclusive, s1 pd: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE p
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE p
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 p2: AccessExclusive, s1 p2_b_idx: AccessExclusive, s1 pd: AccessExclusive, s1 pd_b_idx: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE p
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE p
+  s1 <- ok
+LK s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p2: AccessExclusive, s1 pd: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== COMMENT ON TABLE p IS 'x'
+s1: BEGIN
+  s1 <- ok
+s1: COMMENT ON TABLE p IS 'x'
+  s1 <- ok
+LK s1 p: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE PUBLICATION pq FOR TABLE p
+s1: BEGIN
+  s1 <- ok
+s1: CREATE PUBLICATION pq FOR TABLE p
+  s1 <- ok
+LK s1 p: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE PUBLICATION pq FOR TABLE r
+s1: BEGIN
+  s1 <- ok
+s1: CREATE PUBLICATION pq FOR TABLE r
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive, s1 rc: ShareUpdateExclusive, s1 rg: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE PUBLICATION pq FOR TABLE ONLY r
+s1: BEGIN
+  s1 <- ok
+s1: CREATE PUBLICATION pq FOR TABLE ONLY r
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER PUBLICATION pb0 ADD TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER PUBLICATION pb0 ADD TABLE t
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER PUBLICATION pb0 SET TABLE t
+s1: BEGIN
+  s1 <- ok
+s1: ALTER PUBLICATION pb0 SET TABLE t
+  s1 <- ok
+LK s1 k: ShareUpdateExclusive, s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER PUBLICATION pb0 DROP TABLE k
+s1: BEGIN
+  s1 <- ok
+s1: ALTER PUBLICATION pb0 DROP TABLE k
+  s1 <- ok
+LK s1 k: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP PUBLICATION pb0
+s1: BEGIN
+  s1 <- ok
+s1: DROP PUBLICATION pb0
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE STATISTICS sx ON a,b FROM p
+s1: BEGIN
+  s1 <- ok
+s1: CREATE STATISTICS sx ON a,b FROM p
+  s1 <- ok
+LK s1 p: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ADD c int
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ADD c int
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r DROP b
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r DROP b
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER a SET DEFAULT 1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER a SET DEFAULT 1
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER a DROP NOT NULL
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER a DROP NOT NULL
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER a SET STATISTICS 4
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER a SET STATISTICS 4
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive, s1 rc: ShareUpdateExclusive, s1 rg: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER a TYPE bigint
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER a TYPE bigint
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r RENAME a TO z
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r RENAME a TO z
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r RENAME CONSTRAINT rck TO rcz
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r RENAME CONSTRAINT rck TO rcz
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r RENAME TO r2
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r RENAME TO r2
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r SET SCHEMA s1
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r DROP CONSTRAINT rck
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r DROP CONSTRAINT rck
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ADD CHECK (b>0)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ADD CHECK (b>0)
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE ONLY r ALTER a SET DEFAULT 1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE ONLY r ALTER a SET DEFAULT 1
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE r
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE r
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE ONLY r
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE ONLY r
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE r
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE r
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE ONLY r
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE ONLY r
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE rc NO INHERIT r
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE rc NO INHERIT r
+  s1 <- ok
+LK s1 r: AccessShare, s1 rc: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE lone INHERIT r
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE lone INHERIT r
+  s1 <- ERR 42804 child table is missing constraint "rck"
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE rg
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE rg
+  s1 <- ok
+LK s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE r CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE r CASCADE
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE r3() INHERITS (r)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE r3() INHERITS (r)
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ENABLE TRIGGER ALL
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ENABLE TRIGGER ALL
+  s1 <- ok
+LK s1 r: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r OWNER TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r OWNER TO rvp
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r SET (fillfactor=50)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r SET (fillfactor=50)
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r VALIDATE CONSTRAINT rck
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r VALIDATE CONSTRAINT rck
+  s1 <- ok
+LK s1 r: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP VIEW v CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP VIEW v CASCADE
+  s1 <- ok
+LK s1 v: AccessExclusive, s1 vv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE OR REPLACE VIEW v AS SELECT id, a, b FROM t
+s1: BEGIN
+  s1 <- ok
+s1: CREATE OR REPLACE VIEW v AS SELECT id, a, b FROM t
+  s1 <- ok
+LK s1 t: AccessShare, s1 v: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER VIEW v RENAME TO v9
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v RENAME TO v9
+  s1 <- ok
+LK s1 v: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER VIEW v SET (security_barrier=true)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v SET (security_barrier=true)
+  s1 <- ok
+LK s1 v: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER VIEW v ALTER a SET DEFAULT 1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER VIEW v ALTER a SET DEFAULT 1
+  s1 <- ok
+LK s1 v: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE v
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE v
+  s1 <- ok
+LK s1 t: AccessExclusive, s1 v: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== LOCK TABLE vv IN SHARE MODE
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE vv IN SHARE MODE
+  s1 <- ok
+LK s1 t: Share, s1 v: Share, s1 vv: Share
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REFRESH MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: REFRESH MATERIALIZED VIEW mv
+  s1 <- ok
+LK s1 mv: AccessExclusive, s1 mvi: AccessExclusive, s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+s1: BEGIN
+  s1 <- ok
+s1: REFRESH MATERIALIZED VIEW CONCURRENTLY mv
+  s1 <- ok
+LK s1 mv: Exclusive, s1 mvi: RowExclusive, s1 t: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER MATERIALIZED VIEW mv RENAME TO mw
+s1: BEGIN
+  s1 <- ok
+s1: ALTER MATERIALIZED VIEW mv RENAME TO mw
+  s1 <- ok
+LK s1 mv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP MATERIALIZED VIEW mv
+s1: BEGIN
+  s1 <- ok
+s1: DROP MATERIALIZED VIEW mv
+  s1 <- ok
+LK s1 mv: AccessExclusive, s1 mvi: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER MATERIALIZED VIEW mv SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER MATERIALIZED VIEW mv SET SCHEMA s1
+  s1 <- ok
+LK s1 mv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE t CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE t CASCADE
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 mv: AccessExclusive, s1 mvi: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive, s1 v: AccessExclusive, s1 vv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP STATISTICS st0
+s1: BEGIN
+  s1 <- ok
+s1: DROP STATISTICS st0
+  s1 <- ok
+LK s1 t: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER STATISTICS st0 SET STATISTICS 9
+s1: BEGIN
+  s1 <- ok
+s1: ALTER STATISTICS st0 SET STATISTICS 9
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER STATISTICS st0 RENAME TO st9
+s1: BEGIN
+  s1 <- ok
+s1: ALTER STATISTICS st0 RENAME TO st9
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t DROP b CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t DROP b CASCADE
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t ALTER b TYPE varchar
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t ALTER b TYPE varchar
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER SEQUENCE q INCREMENT 3
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q INCREMENT 3
+  s1 <- ok
+LK s1 q: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER SEQUENCE q RENAME TO qq
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q RENAME TO qq
+  s1 <- ok
+LK s1 q: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER SEQUENCE q OWNER TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNER TO rvp
+  s1 <- ok
+LK s1 q: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER SEQUENCE q OWNED BY k.x
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q OWNED BY k.x
+  s1 <- ok
+LK s1 k: AccessShare, s1 q: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP SEQUENCE q
+s1: BEGIN
+  s1 <- ok
+s1: DROP SEQUENCE q
+  s1 <- ok
+LK s1 q: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== SELECT nextval('q')
+s1: BEGIN
+  s1 <- ok
+s1: SELECT nextval('q')
+  s1 <- 1
+LK s1 q: RowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE k ALTER x SET DEFAULT nextval('q')
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE k ALTER x SET DEFAULT nextval('q')
+  s1 <- ok
+LK s1 k: AccessExclusive, s1 q: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE dq(x int DEFAULT nextval('q'))
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE dq(x int DEFAULT nextval('q'))
+  s1 <- ok
+LK s1 q: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt ALTER id RESTART
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt ALTER id RESTART
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt ALTER id DROP IDENTITY
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt ALTER id DROP IDENTITY
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt SET SCHEMA s1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt SET SCHEMA s1
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt OWNER TO rvo
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE idt RESTART IDENTITY
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE idt RESTART IDENTITY
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE idt
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE idt
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt DROP x
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt DROP x
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE idt SET UNLOGGED
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE idt SET UNLOGGED
+  s1 <- ok
+LK s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t SET UNLOGGED
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t SET UNLOGGED
+  s1 <- ok
+LK s1 i: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE fkt VALIDATE CONSTRAINT fkt_x_fkey
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE fkt VALIDATE CONSTRAINT fkt_x_fkey
+  s1 <- ok
+LK s1 fkt: ShareUpdateExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE fkt DROP CONSTRAINT fkt_x_fkey
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE fkt DROP CONSTRAINT fkt_x_fkey
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE fkt ALTER CONSTRAINT fkt_x_fkey DEFERRABLE
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE fkt ALTER CONSTRAINT fkt_x_fkey DEFERRABLE
+  s1 <- ok
+LK s1 fkt: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE pk, fkt
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE pk, fkt
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive, s1 pk_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== TRUNCATE pk CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: TRUNCATE pk CASCADE
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive, s1 pk_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE pk CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE pk CASCADE
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive, s1 pk_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP TABLE fkt
+s1: BEGIN
+  s1 <- ok
+s1: DROP TABLE fkt
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE pk DROP CONSTRAINT pk_pkey CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE pk DROP CONSTRAINT pk_pkey CASCADE
+  s1 <- ok
+LK s1 fkt: AccessExclusive, s1 pk: AccessExclusive, s1 pk_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE t REPLICA IDENTITY FULL
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t REPLICA IDENTITY FULL
+  s1 <- ok
+LK s1 t: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP SCHEMA public CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP SCHEMA public CASCADE
+  s1 <- ok
+LK s1 ch: AccessExclusive, s1 ct: AccessExclusive, s1 fkt: AccessExclusive, s1 i: AccessExclusive, s1 idt: AccessExclusive, s1 idt_id_seq: AccessExclusive, s1 idt_x_seq: AccessExclusive, s1 j: AccessExclusive, s1 k: AccessExclusive, s1 lone: AccessExclusive, s1 mv: AccessExclusive, s1 mvi: AccessExclusive, s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 p2: AccessExclusive, s1 p2_b_idx: AccessExclusive, s1 pd: AccessExclusive, s1 pd_b_idx: AccessExclusive, s1 pix: AccessExclusive, s1 pk: AccessExclusive, s1 pk_pkey: AccessExclusive, s1 q: AccessExclusive, s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive, s1 u: AccessExclusive, s1 u_pkey: AccessExclusive, s1 v: AccessExclusive, s1 vv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP FUNCTION tf() CASCADE
+s1: BEGIN
+  s1 <- ok
+s1: DROP FUNCTION tf() CASCADE
+  s1 <- ok
+LK s1 t: AccessExclusive, s1 u: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== DROP OWNED BY rvo
+s1: BEGIN
+  s1 <- ok
+s1: DROP OWNED BY rvo
+  s1 <- ERR 2BP01 cannot drop desired object(s) because other objects depend on them
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== REASSIGN OWNED BY rvo TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: REASSIGN OWNED BY rvo TO rvp
+  s1 <- ok
+LK s1 ch: AccessExclusive, s1 i: AccessExclusive, s1 j: AccessExclusive, s1 k: AccessExclusive, s1 p: AccessExclusive, s1 p1: AccessExclusive, s1 p1_b_idx: AccessExclusive, s1 p2: AccessExclusive, s1 p2_b_idx: AccessExclusive, s1 pd: AccessExclusive, s1 pd_b_idx: AccessExclusive, s1 pix: AccessExclusive, s1 q: AccessExclusive, s1 t: AccessExclusive, s1 t_pkey: AccessExclusive, s1 u: AccessExclusive, s1 u_pkey: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE like2 (LIKE p INCLUDING ALL)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE like2 (LIKE p INCLUDING ALL)
+  s1 <- ok
+LK s1 p: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE FOREIGN DATA WRAPPER w1
+s1: BEGIN
+  s1 <- ok
+s1: CREATE FOREIGN DATA WRAPPER w1
+  s1 <- ok
+LK none
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE a9(x serial PRIMARY KEY, y int REFERENCES pk)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE a9(x serial PRIMARY KEY, y int REFERENCES pk)
+  s1 <- ok
+LK s1 pk: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== GRANT USAGE ON SEQUENCE q TO rvp
+s1: BEGIN
+  s1 <- ok
+s1: GRANT USAGE ON SEQUENCE q TO rvp
+  s1 <- ok
+LK s1 q: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== SELECT * FROM vv
+s1: BEGIN
+  s1 <- ok
+s1: SELECT * FROM vv
+  s1 <- 1
+LK s1 t: AccessShare, s1 v: AccessShare, s1 vv: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== UPDATE r SET b=1
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE r SET b=1
+  s1 <- ok
+LK s1 r: RowExclusive, s1 rc: RowExclusive, s1 rg: RowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE VIEW n1 AS SELECT a FROM v
+s1: BEGIN
+  s1 <- ok
+s1: CREATE VIEW n1 AS SELECT a FROM v
+  s1 <- ok
+LK s1 v: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE OR REPLACE VIEW vv AS SELECT a FROM v
+s1: BEGIN
+  s1 <- ok
+s1: CREATE OR REPLACE VIEW vv AS SELECT a FROM v
+  s1 <- ok
+LK s1 v: AccessShare, s1 vv: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE TABLE ct0 AS SELECT a FROM v WITH NO DATA
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE ct0 AS SELECT a FROM v WITH NO DATA
+  s1 <- ok
+LK s1 v: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE MATERIALIZED VIEW m0 AS SELECT a FROM v WITH NO DATA
+s1: BEGIN
+  s1 <- ok
+s1: CREATE MATERIALIZED VIEW m0 AS SELECT a FROM v WITH NO DATA
+  s1 <- ok
+LK s1 v: AccessShare
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER a ADD GENERATED ALWAYS AS IDENTITY
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER a ADD GENERATED ALWAYS AS IDENTITY
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ADD CONSTRAINT rfk FOREIGN KEY (b) REFERENCES pk
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ADD CONSTRAINT rfk FOREIGN KEY (b) REFERENCES pk
+  s1 <- ok
+LK s1 pk: ShareRowExclusive, s1 r: ShareRowExclusive, s1 rc: ShareRowExclusive, s1 rg: ShareRowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ADD CONSTRAINT rni CHECK (b > 0) NO INHERIT
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ADD CONSTRAINT rni CHECK (b > 0) NO INHERIT
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ADD UNIQUE (b)
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ADD UNIQUE (b)
+  s1 <- ok
+LK s1 r: AccessExclusive, s1 rc: AccessExclusive, s1 rg: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ALTER b SET COMPRESSION DEFAULT
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ALTER b SET COMPRESSION DEFAULT
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE ONLY r ALTER a SET DEFAULT 6
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE ONLY r ALTER a SET DEFAULT 6
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r ENABLE ROW LEVEL SECURITY
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r ENABLE ROW LEVEL SECURITY
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== ALTER TABLE r OWNER TO rvo
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE r OWNER TO rvo
+  s1 <- ok
+LK s1 r: AccessExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
+== CREATE RULE r9 AS ON DELETE TO k DO ALSO UPDATE u SET b = (SELECT max(b) FROM t)
+s1: BEGIN
+  s1 <- ok
+s1: CREATE RULE r9 AS ON DELETE TO k DO ALSO UPDATE u SET b = (SELECT max(b) FROM t)
+  s1 <- ok
+LK s1 k: AccessExclusive, s1 t: AccessShare, s1 u: RowExclusive
+s1: ROLLBACK
+  s1 <- ok
+LK none
