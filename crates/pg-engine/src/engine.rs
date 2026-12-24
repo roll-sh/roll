@@ -940,10 +940,31 @@ impl Engine {
         }
         let _opening = Opening { engine: self, oid: entry.oid };
         let db = self.open_closed(entry)?;
+        self.drop_unregistered(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
         self.open.lock().dbs.insert(entry.oid, db.clone());
         Ok(db)
+    }
+
+    /// A role change killed between its database's commit and the registry's write is in that
+    /// database alone, stamped with the version the next change, made in another database, then
+    /// takes too. By the number alone this copy then passed for up to date: it never took that
+    /// change in, and its own next role change wrote it away everywhere. A database just opened
+    /// has no commit under way, so a copy ahead of the registry's, or another of its version, is
+    /// such a one: brought back to the registry's. (Under `shared_lock`, with the database still
+    /// `opening`: nothing that holds that lock opens a database.)
+    fn drop_unregistered(&self, db: &Arc<Database>) -> Result<()> {
+        let stamp = db.catalog().shared_stamp;
+        {
+            let r = self.registry.lock();
+            let Some(shared) = r.shared.as_ref() else { return Ok(()) };
+            if stamp.0 < r.shared_version || stamp == (r.shared_version, shared.hash()) {
+                return Ok(());
+            }
+        }
+        let _g = self.shared_lock.lock();
+        self.sync_locked(db)
     }
 
     /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
@@ -1210,9 +1231,10 @@ impl Engine {
             )
         };
         let Some(shared) = shared else { return Ok(()) };
+        let stamp = (version, shared.hash());
         for _ in 0..20 {
             let cur = db.catalog();
-            if cur.shared_stamp.0 == version {
+            if cur.shared_stamp == stamp {
                 return Ok(());
             }
             let mut c: Catalog = (*cur).clone();
@@ -3056,6 +3078,7 @@ impl Cluster for Engine {
         txn.replace_catalog(c, stale)?;
         let db = txn.db.oid;
         let ts = txn.commit_in()?;
+        hold_at(|| "role change before the registry has it".into());
         {
             let mut r = self.registry.lock();
             // Databases record their owner by name.

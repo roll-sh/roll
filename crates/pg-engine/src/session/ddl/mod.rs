@@ -304,6 +304,9 @@ pub(crate) struct Ddl<'c, 'a> {
     pub cat: Catalog,
     /// The catalog `cat` was copied from (the base of the transaction's catalog change).
     base: Arc<Catalog>,
+    /// The transaction's own catalog as `cat` last held it (this command's last save), when that
+    /// is later than `base` (`absorb_own`).
+    held: Option<Arc<Catalog>>,
     pub sql: &'c str,
     /// The types of `$n` in the statement (CREATE TABLE AS EXECUTE: the prepared one's).
     pub params: Vec<crate::types::DataType>,
@@ -384,6 +387,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             ctx,
             cat: (*base).clone(),
             base,
+            held: None,
             sql,
             typed_cascade: false,
             altering_attributes: None,
@@ -671,6 +675,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
 
     pub(super) fn reload_catalog(&mut self) {
         self.base = self.ctx.catalog();
+        self.held = None;
         self.cat = (*self.base).clone();
     }
 
@@ -710,6 +715,22 @@ impl<'c, 'a> Ddl<'c, 'a> {
         }
         self.cat = crate::txn::catmerge::merge(&self.base, &self.cat, &cur)?;
         self.base = cur;
+        self.held = None;
+        Ok(())
+    }
+
+    /// Before a save: what DDL that ran inside this command (a function its query, a default, a
+    /// check or a USING calls) made of the transaction's catalog since `cat` last held it is
+    /// taken in. Without it the save wrote over the nested DDL; and where that was the
+    /// transaction's first and began from a later catalog than `base` (an exception block or a
+    /// lock before it), over what other sessions had committed in between: their tables were gone.
+    fn absorb_own(&mut self) -> Result<()> {
+        let Some(now) = self.ctx.txn.borrow().changed_catalog() else { return Ok(()) };
+        let had = self.held.as_ref().unwrap_or(&self.base);
+        if now.version != had.version {
+            self.cat = crate::txn::catmerge::merge(had, &self.cat, &now)?;
+            self.held = Some(now);
+        }
         Ok(())
     }
 
@@ -740,13 +761,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
 
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
+        self.absorb_own()?;
         self.reserve_names()?;
         self.lock_references()?;
         self.prepare_save();
         let before = self.edited_from();
         self.cat.dodge_array_type_names_since(&before);
         self.check_new_type_usage()?;
-        self.ctx.txn.borrow_mut().set_catalog_from(self.cat.clone(), &self.base)
+        self.ctx.txn.borrow_mut().set_catalog_from(self.cat.clone(), &self.base)?;
+        self.held = self.ctx.txn.borrow().changed_catalog();
+        Ok(())
     }
 
     /// Lock database object (`class`, `oid`) in `mode` (LockDatabaseObject; a role's
@@ -1138,8 +1162,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Save with in-place catalog updates only (plain VACUUM's), which take no transaction
     /// id.
     fn save_inplace(&mut self) -> Result<()> {
+        self.absorb_own()?;
         self.prepare_save();
-        self.ctx.txn.borrow_mut().set_catalog_inplace(self.cat.clone(), &self.base)
+        self.ctx.txn.borrow_mut().set_catalog_inplace(self.cat.clone(), &self.base)?;
+        self.held = self.ctx.txn.borrow().changed_catalog();
+        Ok(())
     }
 
     fn prepare_save(&mut self) {

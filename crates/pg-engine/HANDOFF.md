@@ -48765,3 +48765,20 @@ its own, `DbOptions::change`); datminmxid (never backwards); CREATE / RENAME DAT
 under the registry's lock). Slots, origins, postgresql.auto.conf, size models and statistics hold their
 lock from read to write. `roll-engine --find-lost-tables` lists what a stopped server's directory
 stores without a catalog entry.
+
+**Three more ways to lose what was committed** (a364-58, 2026-12-24; found by -57's review).
+- A command whose own functions run DDL (a USING, a default, a CHECK, a CTAS query, a partition bound, an
+  event trigger) saved its catalog over theirs, made from an older one: another session's new table was
+  gone, a dropped one back, the function's own lost. `Ddl::absorb_own` takes in the transaction's catalog
+  before a save. Tests: ddl_scenarios/nested.txt (37 of 43 failed). Listed: a function that makes the
+  command's own name fails as 23505, 18.6 as 42P07; under the restricted search_path of index and
+  materialized view queries an unqualified CREATE fails as 3F000, 18.6 as 42501.
+- A role change killed between its database's commit and the registry's write kept the version the next
+  one, of another database, took: the number alone passed for up to date, and that acknowledged change
+  was gone everywhere (26 of 51 kills). The stamp is compared whole, and a database that opens ahead of
+  the registry, or beside it, takes the registry's (`Engine::drop_unregistered`). OPEN (a364-59): what the
+  same transaction made for a role it created is then without its owner.
+- A second roll-engine on a live data directory (another server, `--find-lost-tables`) recovered it and
+  took its WAL files: 403,200 of 484,100 rows left. The binary holds `roll-engine.lock` (flock: goes with
+  the process, holds between containers on one machine; a file system without locks gets a warning).
+  Engine::open itself takes none: tests open one directory twice.

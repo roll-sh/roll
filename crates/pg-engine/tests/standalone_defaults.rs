@@ -197,3 +197,52 @@ async fn fresh_restart_and_sql_settings() {
         );
     }
 }
+
+/// One server at a time has a data directory open, whatever it was started for: another ends before
+/// it opens it. (Opening recovers it: a second one took the first's WAL files, and the rows in them
+/// were gone at its next start.) A killed server leaves nothing in the way of the next.
+#[tokio::test]
+async fn a_data_directory_is_one_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    // (One that does open it would serve: ended after a while.)
+    let second = |extra: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roll-engine"))
+            .args(["--data", data.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let mut server = Server::start(&data, &[]);
+    let client = server.connect().await;
+    client.batch_execute("CREATE TABLE t(a int); INSERT INTO t SELECT generate_series(1, 1000)").await.unwrap();
+    for mode in [&[][..], &["--find-lost-tables"], &["--downgrade-catalog"]] {
+        let (ok, _, said) = second(mode);
+        assert!(!ok && said.contains("in use by another roll-engine"), "{mode:?}: {said}");
+    }
+    client.batch_execute("INSERT INTO t SELECT generate_series(1001, 2000)").await.unwrap();
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let mut server = Server::start(&data, &[]);
+    let rows: i64 = server.connect().await.query_one("SELECT count(*) FROM t", &[]).await.unwrap().get(0);
+    assert_eq!(rows, 2000);
+    server.stop();
+    let (ok, said, log) = second(&["--find-lost-tables"]);
+    assert!(ok && said == "0 found\n", "{said}{log}");
+    // (Nor does looking for lost tables make a data directory where there is none.)
+    let none = dir.path().join("none");
+    let out = Command::new(env!("CARGO_BIN_EXE_roll-engine")).args(["--data", none.to_str().unwrap(), "--find-lost-tables"]).output().unwrap();
+    assert!(!out.status.success() && !none.exists());
+}

@@ -116,9 +116,9 @@ struct Args {
     #[arg(long)]
     downgrade_catalog: bool,
     /// List what the databases store of tables and indexes their catalogs don't have, then exit:
-    /// a table that was lost, not dropped. Give it a COPY of a stopped server's data directory: it
-    /// opens the databases as a server does (recovery, compaction), and beside a running server it
-    /// destroys what that one writes. Repairs nothing.
+    /// a table that was lost, not dropped. Give it a copy of the data directory, made while the
+    /// server is stopped: it opens it as a server does, which recovers it and writes to it.
+    /// Repairs nothing.
     #[arg(long)]
     find_lost_tables: bool,
     /// A run-time parameter, as `postgres -c name=value` (repeatable): above
@@ -240,6 +240,31 @@ impl InitdbArgs {
     }
 }
 
+/// The data directory, held by this process alone until it ends (a killed one's lock goes with
+/// it; the file stays, and says nothing). Opening a directory writes to it, for
+/// `--find-lost-tables` too: beside a running server, that took the server's WAL files, and the
+/// rows in them were gone at its next recovery. `existing`: it must be one already.
+///
+/// The lock is the file's own (flock), so it holds between containers that share the directory
+/// on one machine. Where the file system has none, the server starts without it, as before.
+fn hold_data_dir(dir: &std::path::Path, existing: bool) -> anyhow::Result<std::fs::File> {
+    use std::fs::TryLockError;
+    if existing && !dir.join("databases.json").exists() {
+        anyhow::bail!("{} is not a data directory", dir.display());
+    }
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::File::options().create(true).append(true).open(dir.join("roll-engine.lock"))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => anyhow::bail!("data directory {} is in use by another roll-engine", dir.display()),
+        Err(TryLockError::Error(e)) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::ENOLCK | libc::EINVAL)) => {
+            eprintln!("warning: the file system of {} has no locks ({e}): make sure no other roll-engine uses it", dir.display());
+        }
+        Err(TryLockError::Error(e)) => return Err(e.into()),
+    }
+    Ok(f)
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "heapprof")]
     heapprof::start();
@@ -284,6 +309,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(ms) = a.flush_delay_ms {
         pg_engine::storage::set_flush_delay(Duration::from_millis(ms));
     }
+    let _held = hold_data_dir(&a.data, a.find_lost_tables)?;
     let engine = Engine::open(EngineOptions {
         data_dir: a.data,
         cache_bytes: profile.cache_bytes,
