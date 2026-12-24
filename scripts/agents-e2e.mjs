@@ -271,6 +271,9 @@ async function main() {
   const finished = await events.until("the run to complete with a checkpoint", (e) => e.event === "entity" && e.data.entity.kind === "run" && e.data.entity.status === "completed" && e.data.entity.checkpoint);
   const run = finished.data.entity;
   await events.any("the checkpoint record", (e) => e.event === "entity" && e.data.entity.kind === "checkpoint" && e.data.entity.run === run.id);
+  const { usage } = (await events.any("what the machine is using", (e) => e.event === "usage" && e.data.machine === machine)).data;
+  check(usage.cpu >= 0 && usage.cpu <= 100 && usage.memory.used > 0 && usage.disk.used <= usage.disk.total, `usage ${JSON.stringify(usage)}`);
+  log(`the machine says what it's using: ${JSON.stringify(usage)}`);
   events.close();
   check(readFileSync(join(repo, "ROLL_DEMO.md"), "utf8") === "hello from e2e\n", "the agent wrote the file");
   check(run.stat && run.stat.files === 1 && run.stat.additions === 1, `run stat ${JSON.stringify(run.stat)}`);
