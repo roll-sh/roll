@@ -17,12 +17,13 @@ import { useContextBilling } from "@/lib/billing-summary";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
-function Avatar({ name, size = 22 }: { name: string; size?: number }) {
+/** A person: their initial on their own colour. */
+export function PersonAvatar({ name, size = 22 }: { name: string; size?: number }) {
   return (
     <span
       aria-hidden
-      style={{ ...tint(seedColor(name)), width: size, height: size }}
-      className="grid shrink-0 place-items-center rounded-full bg-(--tint)/20 text-[10px] font-semibold text-(--tint) uppercase"
+      style={{ ...tint(seedColor(name)), width: size, height: size, fontSize: Math.round(size * 0.45) }}
+      className="grid shrink-0 place-items-center rounded-full bg-(--tint)/20 font-semibold text-(--tint) uppercase"
     >
       {name[0]}
     </span>
@@ -88,7 +89,7 @@ export function AccountMenu() {
         aria-expanded={open}
         className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
       >
-        <Avatar name={user?.name || owner} />
+        <PersonAvatar name={user?.name || owner} />
         <span title={user?.email} className="min-w-0 flex-1 truncate text-[13px] font-medium">
           {user?.name || owner}
           {!user && admin && <span className="font-normal text-subtle"> · admin token</span>}
@@ -125,7 +126,7 @@ export function AccountMenu() {
                   }}
                   className={item}
                 >
-                  <Avatar name={o.name} size={18} />
+                  <PersonAvatar name={o.name} size={18} />
                   <span title={o.name} className="min-w-0 flex-1 truncate">{o.name}</span>
                   {o.kind === "org" && <span className="text-[10.5px] text-subtle">team</span>}
                   {o.name === owner && <Check className="size-3.5 text-accent" />}

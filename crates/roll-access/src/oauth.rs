@@ -471,7 +471,11 @@ async fn tell_consented(a: &Arc<Access>, ext: &Extensions, asker: Option<String>
 /// their own: it acts as them): a code for the client, in the redirect the dashboard sends the
 /// browser to.
 pub async fn authorize(State(a): S, ext: Extensions, body: axum::body::Bytes) -> crate::Result<Response> {
-    let c: Consent = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let mut c: Consent = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let site = crate::site::origin(&c.client_id);
+    if let Some(s) = &site {
+        c.client_id.clone_from(s);
+    }
     if c.code_challenge_method.as_deref().unwrap_or("S256") != "S256" {
         return Err(Error::BadRequest("code_challenge_method must be S256".into()));
     }
@@ -487,8 +491,10 @@ pub async fn authorize(State(a): S, ext: Extensions, body: axum::body::Bytes) ->
         return crate::enterprise::ema_consent(&a, &ext, &c, domains).await;
     }
     let client = known_client(&a, &c.client_id).await?.ok_or_else(|| Error::BadRequest("unknown client_id".into()))?;
-    if !redirect_registered(&client.redirect_uris, &c.redirect_uri) {
-        return Err(Error::BadRequest("redirect_uri isn't one the client registered".into()));
+    match &site {
+        Some(s) if !crate::site::redirect_ok(s, &c.redirect_uri) => return Err(Error::BadRequest(crate::site::REDIRECT.into())),
+        None if !redirect_registered(&client.redirect_uris, &c.redirect_uri) => return Err(Error::BadRequest("redirect_uri isn't one the client registered".into())),
+        _ => {}
     }
     if !a.policy_now().allows_client(&client) {
         return Err(Error::Forbidden(crate::evaluate::CLIENT_NOT_ALLOWED.into()));
@@ -618,31 +624,47 @@ pub(crate) const METADATA_TTL_MS: i64 = 3600 * 1000;
 const METADATA_MAX: usize = 64 << 10;
 
 /// A client by its id: registered here, or (an https URL, MCP 2025-11-25) known by the metadata
-/// document at that URL, fetched when it isn't known or is an hour old.
+/// document at that URL, fetched when it isn't known or is an hour old. A bare address is a site
+/// ([`crate::site`]), whose front page is read the same way.
 pub async fn known_client(a: &Arc<Access>, id: &str) -> crate::Result<Option<crate::store::Client>> {
+    let site = crate::site::origin(id);
+    let id = site.as_deref().unwrap_or(id);
     let (a2, id2) = (a.clone(), id.to_string());
     let stored = tokio::task::spawn_blocking(move || a2.store.client(&id2)).await.map_err(|e| Error::Internal(e.to_string()))??;
-    let document = id.starts_with("https://") || (a.config.metadata_allow_private && id.starts_with("http://"));
+    let document = site.is_some() || id.starts_with("https://") || (a.config.metadata_allow_private && id.starts_with("http://"));
     if !document {
         return Ok(stored);
     }
     // roll itself is never a client (CIMD 10.1: a client id equal to the issuer or the resource).
-    if [api(a), resource(a)].iter().any(|own| id.trim_end_matches('/') == own.trim_end_matches('/')) {
+    if [api(a), resource(a), a.web_url().to_string()].iter().any(|own| id.trim_end_matches('/') == own.trim_end_matches('/')) {
         return Err(Error::BadRequest("roll's own address isn't a client".into()));
     }
+    let ttl = a.config.metadata_ttl.as_millis() as i64;
+    let ttl = if site.is_some() { ttl.min(crate::site::TTL_MS) } else { ttl };
     if let Some(c) = &stored
-        && code_sql::now_ms() - c.created_at < a.config.metadata_ttl.as_millis() as i64
+        && code_sql::now_ms() - c.created_at < ttl
     {
         return Ok(stored);
     }
-    let fetched = match fetch_metadata(id, a.config.metadata_allow_private).await {
+    if let Some(origin) = &site {
+        // A site roll can't read is still itself, by its address: kept once someone connects it.
+        let Some((c, logo)) = crate::site::read(origin, a.config.metadata_allow_private).await else { return Ok(Some(stored.unwrap_or_else(|| crate::site::client(origin)))) };
+        let (a2, c2) = (a.clone(), c.clone());
+        tokio::task::spawn_blocking(move || a2.store.put_metadata_client(&c2, logo.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))??;
+        return Ok(Some(c));
+    }
+    let (fetched, logo) = match fetch_metadata(id, a.config.metadata_allow_private).await {
         Ok(c) => c,
         // Unreachable a moment (a timeout, a 5xx): the copy roll has stays good (CIMD 6.1).
         Err(Fetch::Transient(_)) if stored.is_some() => return Ok(stored),
         Err(Fetch::Transient(e) | Fetch::Terminal(e)) => return Err(Error::BadRequest(e)),
     };
     let (a2, f2) = (a.clone(), fetched.clone());
-    let held = tokio::task::spawn_blocking(move || a2.store.put_metadata_client(&f2)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    let logo = match logo {
+        Some(u) => crate::site::icon(vec![u], a.config.metadata_allow_private).await,
+        None => None,
+    };
+    let held = tokio::task::spawn_blocking(move || a2.store.put_metadata_client(&f2, logo.as_deref())).await.map_err(|e| Error::Internal(e.to_string()))??;
     // What it says it is changed since some of its connections' people consented: each is held
     // for its person (docs/permissions.md, "When a client changes").
     a.hold_all(held);
@@ -660,7 +682,8 @@ pub enum Fetch {
 /// Fetched through roll's private-address guard (`roll-net`), without redirects, in 5 seconds, at
 /// most 64 KiB; it must name itself (`client_id` is the URL), list redirects a client may use, and
 /// be a public client roll can serve (no secret, `none` among its methods, codes among its grants).
-pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<crate::store::Client, Fetch> {
+/// Answers where it says its picture is too (`logo_uri`), not fetched here.
+pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<(crate::store::Client, Option<url::Url>), Fetch> {
     let bad = |e: &str| Fetch::Terminal(e.to_string());
     let url = url::Url::parse(id).map_err(|_| bad("client_id isn't a URL"))?;
     if url.scheme() != "https" && !(allow_private && url.scheme() == "http") {
@@ -675,11 +698,7 @@ pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<crate::stor
     if !allow_private && roll_net::literal_private_host(&url) {
         return Err(bad("a client metadata document can't be at a private address"));
     }
-    let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).no_proxy();
-    if !allow_private {
-        b = b.dns_resolver(roll_net::PublicOnly);
-    }
-    let client = b.build().map_err(|e| Fetch::Transient(e.to_string()))?;
+    let client = crate::site::guarded(allow_private, std::time::Duration::from_secs(5)).map_err(|e| Fetch::Transient(e.to_string()))?;
     let mut resp = client.get(url.clone()).header("accept", "application/json").send().await.map_err(|e| Fetch::Transient(format!("fetching the client's metadata: {e}")))?;
     let status = resp.status();
     if !status.is_success() {
@@ -714,7 +733,7 @@ pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<crate::stor
     let uri = doc["client_uri"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 500).map(str::to_string);
     let mut c = crate::store::Client { id: id.to_string(), name, uri, redirect_uris, created_at: code_sql::now_ms(), last_used_at: None, facts: None };
     c.facts = Some(crate::client_change::of_document(&c, &doc));
-    Ok(c)
+    Ok((c, doc["logo_uri"].as_str().filter(|u| u.len() <= 2000).and_then(|u| url::Url::parse(u).ok())))
 }
 
 /// PKCE: BASE64URL(SHA256(verifier)) == challenge.
@@ -837,6 +856,9 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
         };
     }
     let Some(client_id) = get("client_id") else { return Error::OAuth("invalid_client", "client_id is required".into()).into_response() };
+    let site = crate::site::origin(&client_id);
+    let is_site = site.is_some();
+    let client_id = site.unwrap_or(client_id);
     // roll's policy may list the clients that connect: checked before a code or refresh token is
     // spent (the store holds the grant to this client id), from what roll keeps (no fetch).
     let policy = a.policy_now();
@@ -869,8 +891,10 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             let Some(refresh) = get("refresh_token") else { return Error::OAuth("invalid_request", "refresh_token is required".into()).into_response() };
             // A metadata document's client is seen again here: read once its hour is up, so a
             // change holds its connections (docs/permissions.md, "When a client changes"). A
-            // document roll can't read now leaves the copy it has.
-            if let Err(e) = known_client(&a, &client_id).await {
+            // document roll can't read now leaves the copy it has. A site's page says nothing a
+            // connection is held to, so it isn't read here.
+            if !is_site
+                && let Err(e) = known_client(&a, &client_id).await {
                 tracing::info!(error = %e, "re-reading an OAuth client's metadata document at a refresh");
             }
             let proof = jkt.map(str::to_string);
@@ -1099,7 +1123,7 @@ pub async fn device_deny(State(a): S, ext: Extensions, axum::extract::Path(code)
 /// Whether a client's name keeps `c`: not a control character, a backtick, or one a person can't
 /// see but a model reads (zero-width and bidi controls, tag characters smuggling ASCII, variation
 /// selectors hiding bytes).
-fn shown(c: char) -> bool {
+pub(crate) fn shown(c: char) -> bool {
     !c.is_control()
         && c != '`'
         && !matches!(c as u32, 0x00AD | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)

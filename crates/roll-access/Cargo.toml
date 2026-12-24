@@ -21,6 +21,7 @@ code-sql.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
 hex.workspace = true
+html5ever.workspace = true
 ipnet.workspace = true
 percent-encoding.workspace = true
 roll-auth.workspace = true

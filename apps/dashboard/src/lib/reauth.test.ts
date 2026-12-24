@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { onReauthRequired } from "./reauth";
+import { onReauthRequired, withReauth } from "./reauth";
 import { ApiError, call } from "./roll-api";
 import { req } from "./secrets-call";
 
@@ -28,7 +28,19 @@ describe("sudo mode on a product's API", () => {
     onReauthRequired(confirm);
     await expect(req("GET", "/v1/secrets/projects/prj_a/environments/production/values")).resolves.toMatchObject({ values: { A: "1" } });
     expect(f).toHaveBeenCalledTimes(2);
-    expect(confirm).toHaveBeenCalledWith("step_up_required");
+    expect(confirm).toHaveBeenCalledWith("step_up_required", undefined);
+  });
+  it("calls refused together wait for one confirmation, and both go on", async () => {
+    const refused = Object.assign(new Error("confirm"), { code: "step_up_required" });
+    let done = () => {};
+    const confirm = vi.fn(() => new Promise<void>((r) => (done = r)));
+    onReauthRequired(confirm);
+    const both = Promise.all(["a", "b"].map((v) => withReauth(vi.fn().mockRejectedValueOnce(refused).mockResolvedValueOnce(v))));
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+    await Promise.resolve();
+    done();
+    await expect(both).resolves.toEqual(["a", "b"]);
+    expect(confirm).toHaveBeenCalledOnce();
   });
   it("any other refusal is the caller's, with its code", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ error: "no", code: "forbidden" }), { status: 403 })));

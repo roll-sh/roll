@@ -152,6 +152,10 @@ export interface OAuthClient {
   not_allowed?: string;
   /** roll's own CLI (`roll login`): the only client offered `cli_only` presets. */
   first_party?: boolean;
+  /** A website known by its address alone (docs/mcp.md, "Connect your site"): its id is that address. */
+  site?: boolean;
+  /** Its picture as its own address serves it, a `data:` URL. */
+  logo?: string;
 }
 
 /** A token's MCP offer: its tools, its prompts and what the list costs an agent's context. */

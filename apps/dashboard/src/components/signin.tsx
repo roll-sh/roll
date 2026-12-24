@@ -1,4 +1,4 @@
-import { RollLogo, useReducedMotion } from "@roll/brand";
+import { HorizonMark, RollLogo, useReducedMotion } from "@roll/brand";
 import { ArrowLeft, Check, Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -8,6 +8,7 @@ import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
+import { ProofMark } from "./proof-mark";
 import { SignInCrew, type CrewStep } from "./signin-crew";
 import { forgetOperatorToken } from "@/lib/code-token";
 import { peekReturn, safeReturn } from "@/lib/return-to";
@@ -30,6 +31,7 @@ const ERRORS: Record<string, string> = {
   link_required: "You have an account with that email. Sign in another way, then link it in your account settings.",
   linked_elsewhere: "That identity belongs to another roll account.",
   disabled: "This account is disabled.",
+  other_account: "That isn't the account you're signed in to roll with. Nothing changed.",
   domain: "Your company's sign-in vouched for an address outside its domains.",
   sso_required: "Your organization signs you in through its own provider: continue with your work email.",
 };
@@ -52,6 +54,29 @@ const ARRIVE_MS = 650;
 
 /** The API's answer to someone new while roll is in beta: their address is proved and on the list. */
 const BETA_REQUESTED = "beta_requested";
+
+/** Where a provider's window lands after "Confirm it's you" (reauth-dialog.tsx): the page that opened
+ *  it goes on by itself, so this one only says how it went and closes. */
+export function ConfirmedPage({ error }: { error?: string }) {
+  const session = useSession();
+  const user = session.status === "signed_in" ? session.user : null;
+  useEffect(() => {
+    if (error) return;
+    const t = setTimeout(() => window.close(), 900);
+    return () => clearTimeout(t);
+  }, [error]);
+  return (
+    <main className="grid min-h-svh place-items-center bg-bg px-4 text-center">
+      <div className="arrive max-w-[24rem]">
+        <ProofMark name={user?.name || user?.handle || "you"} by={<HorizonMark size={26} />} state={error ? "still" : "done"} />
+        <h1 className="mt-6 text-[2rem] leading-[1.05] font-semibold tracking-[-0.045em]">{error ? "Not confirmed" : "It's you"}</h1>
+        <p role={error ? "alert" : undefined} className="mt-3 text-[14px] leading-relaxed text-muted">
+          {error ? (ERRORS[error] ?? "That didn't work. Try again.") : "roll goes on where you left it."} You can close this window.
+        </p>
+      </div>
+    </main>
+  );
+}
 
 /** `/signin`: Google, GitHub, a company's SSO (by the email's domain) or a link and a code by
  *  email, then the second factor when the account has one. */

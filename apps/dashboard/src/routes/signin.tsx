@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { SignInPage } from "@/components/signin";
+import { ConfirmedPage, SignInPage } from "@/components/signin";
 import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/signin")({
@@ -9,5 +9,6 @@ export const Route = createFileRoute("/signin")({
 
 function Page() {
   const s = Route.useSearch() as Record<string, string | undefined>;
+  if (s.step === "confirmed") return <ConfirmedPage error={s.error} />;
   return <SignInPage invite={s.invite} link={s.link} step={s.step} returnTo={s.return_to} error={s.error} />;
 }

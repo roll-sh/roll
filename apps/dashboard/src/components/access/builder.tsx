@@ -26,6 +26,7 @@ import {
 import { gatewayApi } from "@/lib/mcp-gateway-api";
 import { loadInventory, resourcesByProduct } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
+import { Collapse } from "../agents/animated-height";
 import { input } from "../ui";
 
 const ENVIRONMENTS = ["development", "staging", "production", "preview"];
@@ -51,6 +52,7 @@ export function Builder({
   const ws = useWorkspace();
   const draft = draftOf(rules);
   const [preset, setPreset] = useState<string | null>(null);
+  const [limits, setLimits] = useState(Boolean(draft?.hours || draft?.quota));
   // What this rolld runs, and any product the rules name already (so editing never drops one).
   const products = ["*", ...catalog.products, ...rules.map((r) => r.product).filter((p) => p !== "*" && !catalog.products.includes(p))].filter((p, i, all) => all.indexOf(p) === i);
   // Every product's resources by name, for "only these" (what this rolld runs).
@@ -84,22 +86,21 @@ export function Builder({
     <div className="space-y-5">
       <fieldset>
         <legend className="mb-2 text-[12px] text-subtle">Start from</legend>
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="flex flex-wrap gap-1.5">
           {catalog.presets.map((p) => (
             <button
               key={p.id}
               type="button"
               onClick={() => apply(p)}
               aria-pressed={preset === p.id}
-              className={`rounded-lg border p-3 text-left transition-colors duration-150 ${
-                preset === p.id ? "border-fg bg-fg/[0.03]" : "border-line hover:border-line-2"
-              }`}
+              title={p.description}
+              className={`rounded-full border px-3 py-1 text-[12.5px] transition-colors duration-150 ${preset === p.id ? "border-fg text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
             >
-              <span className="block text-[13px] font-medium">{p.name}</span>
-              <span className="mt-1 block text-[12px] leading-snug text-muted">{p.description}</span>
+              {p.name}
             </button>
           ))}
         </div>
+        {preset && <p className="mt-2 text-[12px] leading-snug text-muted">{catalog.presets.find((p) => p.id === preset)?.description}</p>}
       </fieldset>
 
       {draft === null ? (
@@ -156,11 +157,22 @@ export function Builder({
                 {draft.environments.length ? "Only resources in these environments." : "Any environment."}
               </span>
             </div>
-            <Hours hours={draft.hours} onChange={(hours) => edit({ ...draft, hours })} />
-            <Quota draft={draft} onChange={(quota) => edit({ ...draft, quota })} />
           </fieldset>
 
           <Matrix draft={draft} products={products} inventory={inventory} onChange={edit} />
+
+          <div>
+            <button type="button" onClick={() => setLimits(!limits)} aria-expanded={limits} className="flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg">
+              <ChevronRight className={`size-3.5 transition-transform duration-150 ${limits ? "rotate-90" : ""}`} /> Hours and daily limits
+              {!limits && (draft.hours || draft.quota) && <span className="text-accent">set</span>}
+            </button>
+            <Collapse open={limits}>
+              <fieldset className="grid gap-4 pt-3 sm:grid-cols-2">
+                <Hours hours={draft.hours} onChange={(hours) => edit({ ...draft, hours })} />
+                <Quota draft={draft} onChange={(quota) => edit({ ...draft, quota })} />
+              </fieldset>
+            </Collapse>
+          </div>
         </>
       )}
       <Summary rules={rules} askOtherwise={askOtherwise} inventory={inventory} projectName={(id) => ws.projects.find((p) => p.id === id)?.name ?? id} />
@@ -180,6 +192,11 @@ function Matrix({
   onChange: (d: Draft) => void;
 }) {
   const [open, setOpen] = useState<string | null>(null);
+  // Everything, and the products with rules of their own; the rest are a pick away.
+  const [added, setAdded] = useState<string[]>([]);
+  const own = (p: string) => p === "*" || added.includes(p) || Object.keys(draft.matrix[p] ?? {}).length > 0 || Boolean(draft.ids[p]?.length);
+  const rows = products.filter(own);
+  const rest = products.filter((p) => !own(p));
   const setIds = (product: string, ids: string[]) => {
     const next = { ...draft.ids };
     if (ids.length) next[product] = ids;
@@ -209,7 +226,7 @@ function Matrix({
           </tr>
         </thead>
         <tbody>
-          {products.map((p) => (
+          {rows.map((p) => (
             <Fragment key={p}>
             <tr className={`border-b border-line last:border-0 ${p === "*" ? "bg-fg/[0.02]" : ""}`}>
               <td className="px-3 py-1.5 text-muted">{productName(p)}</td>
@@ -264,6 +281,18 @@ function Matrix({
         </tbody>
       </table>
       </div>
+      {rest.length > 0 && (
+        <div className="border-t border-line px-3 py-2">
+          <select value="" onChange={(e) => e.target.value && setAdded([...added, e.target.value])} aria-label="Set one product apart" className="h-7 rounded-md border border-line bg-panel px-2 text-[12px] text-muted outline-none focus:border-line-2">
+            <option value="">Set one product apart…</option>
+            {rest.map((p) => (
+              <option key={p} value={p}>
+                {productName(p)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
         <span className="flex items-center gap-1">
           <Check className="size-3.5" /> runs

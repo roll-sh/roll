@@ -406,15 +406,41 @@ fn provider(name: &str) -> Result<Provider> {
     Provider::parse(name).ok_or_else(|| Error::NotFound(format!("no sign-in provider {name:?}")))
 }
 
+/// Who starts a provider's flow and what for: nobody for a sign-in, else the signed-in person.
+fn person_for(me: Me, intent: Option<&str>) -> Result<Option<(String, crate::oauth::For)>> {
+    match intent.unwrap_or("signin") {
+        "signin" => Ok(None),
+        "link" => Ok(Some((signed_in(me)?.user, crate::oauth::For::Link))),
+        "confirm" => Ok(Some((signed_in(me)?.user, crate::oauth::For::Confirm))),
+        other => Err(Error::BadRequest(format!("intent is signin, link or confirm, not {other}"), None)),
+    }
+}
+
+/// A provider vouched for a signed-in person again (sudo mode): their session, the one this browser
+/// holds, is fresh for another two hours. Recorded as every confirmation is, a refused one too.
+async fn confirm(a: &Arc<Accounts>, me: &Me, done: Result<Finished>, method: &str, who: &Who) -> Result<Finished> {
+    let refused = matches!(&done, Err(e) if e.redirect_code() == "other_account");
+    if !refused && !matches!(done, Ok(Finished::Confirmed { .. })) {
+        return done;
+    }
+    let Some(Extension(u)) = me.clone() else { return Err(Error::signed_out()) };
+    let (method, who) = (method.to_string(), who.clone());
+    blocking(a, move |a| {
+        let done = done.and_then(|f| match &f {
+            Finished::Confirmed { user, .. } if *user == u.user => a.mark_verified(&u.user, &u.session).map(|_| f),
+            _ => Err(Error::BadRequest("that isn't the account you're signed in with".into(), Some("other_account"))),
+        });
+        a.record_reauth(&u.user, &method, done.as_ref().err(), &who);
+        done
+    })
+    .await
+}
+
 async fn oauth_start(State(a): S, me: Me, Path(p): Path<String>, b: Bytes) -> Result<Response> {
     let p = provider(&p)?;
     let OAuthStart { intent, invite, return_to } = body(&b)?;
-    let link_user = match intent.as_deref().unwrap_or("signin") {
-        "signin" => None,
-        "link" => Some(signed_in(me)?.user),
-        other => return Err(Error::BadRequest(format!("intent is signin or link, not {other}"), None)),
-    };
-    let started = blocking(&a, move |a| a.oauth_start(p, link_user.as_deref(), invite.as_deref(), return_to.as_deref())).await?;
+    let person = person_for(me, intent.as_deref())?;
+    let started = blocking(&a, move |a| a.oauth_start(p, person.as_ref().map(|(u, what)| (u.as_str(), *what)), invite.as_deref(), return_to.as_deref())).await?;
     let resp = Json(json!({ "url": started.url })).into_response();
     Ok(with_cookies(resp, [cookie(&a, a.config.oauth_cookie(), &started.browser, 10 * 60_000)]))
 }
@@ -445,7 +471,7 @@ struct Callback {
 }
 
 async fn oauth_callback(State(a): S, me: Me, ip: Ip, Path(p): Path<String>, Query(q): Query<Callback>, headers: HeaderMap) -> Response {
-    let who = Who::of(ip, &headers).person(me);
+    let who = Who::of(ip, &headers).person(me.clone());
     // A visitor's sign-in (its own cookie, and no sign-in to roll under way): its failures are
     // roll's page for them, whatever happened.
     let visit = roll_auth::cookie(&headers, a.config.visit_cookie()).map(str::to_string);
@@ -458,6 +484,7 @@ async fn oauth_callback(State(a): S, me: Me, ip: Ip, Path(p): Path<String>, Quer
         return finish_redirect(&a, &headers, Err(Error::BadRequest("the provider".into(), Some("provider"))), fallback.into(), false, "", &who).await;
     };
     let (done, back) = a.oauth_callback(p, &code, &state, [signin, visit]).await;
+    let done = confirm(&a, &me, done, p.as_str(), &who).await;
     let back = if done.is_err() && back == "/signin" { fallback.to_string() } else { back };
     finish_redirect(&a, &headers, done, back, false, p.as_str(), &who).await
 }
@@ -485,6 +512,9 @@ async fn finish_redirect(a: &Arc<Accounts>, headers: &HeaderMap, done: Result<Fi
         Err(_) if method.is_empty() => {}
         // A visitor isn't signing in to roll: nothing of an account's to record.
         _ if visit => {}
+        // A confirmation is recorded where it's made ([`confirm`]).
+        Ok(Finished::Confirmed { .. }) => {}
+        Err(e) if e.redirect_code() == "other_account" => {}
         // A signed-in person's flow that failed was a link of theirs.
         Err(e) if who.person.is_some() => link(false, crate::audit::status_of(e), Some(e.redirect_code())),
         Err(e) => a.record_sign_in(None, method, Some(e), false, who),
@@ -518,7 +548,7 @@ async fn finish_redirect(a: &Arc<Accounts>, headers: &HeaderMap, done: Result<Fi
         }
         Err(e) => fail(&back, e.redirect_code()),
         Ok(Finished::Visit { to }) => redirect(to, Vec::new()),
-        Ok(Finished::Linked { return_to }) => redirect(format!("{web}{return_to}"), Vec::new()),
+        Ok(Finished::Linked { return_to } | Finished::Confirmed { return_to, .. }) => redirect(format!("{web}{return_to}"), Vec::new()),
         Ok(Finished::SignIn { user, return_to, sid, grant, .. }) => {
             let ua = user_agent(headers);
             let (u2, m2, w2) = (user.clone(), method.to_string(), who.clone());
@@ -562,12 +592,8 @@ struct SsoStart {
 /// the signed-in person's account through the connection for their own email.
 async fn sso_start(State(a): S, me: Me, b: Bytes) -> Result<Response> {
     let SsoStart { email, intent, invite, return_to } = body(&b)?;
-    let link_user = match intent.as_deref().unwrap_or("signin") {
-        "signin" => None,
-        "link" => Some(signed_in(me)?.user),
-        other => return Err(Error::BadRequest(format!("intent is signin or link, not {other}"), None)),
-    };
-    let started = a.sso_start(&email, invite.as_deref(), return_to.as_deref(), link_user).await?;
+    let person = person_for(me, intent.as_deref())?;
+    let started = a.sso_start(&email, invite.as_deref(), return_to.as_deref(), person).await?;
     let resp = Json(json!({ "url": started.url })).into_response();
     Ok(with_cookies(resp, [cookie(&a, a.config.oauth_cookie(), &started.browser, 10 * 60_000)]))
 }
@@ -606,7 +632,7 @@ fn visit_email_page(request: &str, error: Option<&str>) -> Response {
 }
 
 async fn sso_callback(State(a): S, me: Me, ip: Ip, Path(id): Path<String>, Query(q): Query<Callback>, headers: HeaderMap) -> Response {
-    let who = Who::of(ip, &headers).person(me);
+    let who = Who::of(ip, &headers).person(me.clone());
     let method = format!("sso:{}", crate::audit::clean_id(&id));
     // A visitor's sign-in (its own cookie, and no sign-in to roll under way): its failures are
     // roll's page for them, and the visit's cookie is the browser's binding.
@@ -617,6 +643,7 @@ async fn sso_callback(State(a): S, me: Me, ip: Ip, Path(id): Path<String>, Query
         return finish_redirect(&a, &headers, Err(Error::BadRequest("the SSO provider".into(), Some("provider"))), back.into(), true, "", &who).await;
     };
     let done = a.sso_callback(&id, &code, &state, [signin, visit]).await;
+    let done = confirm(&a, &me, done, &method, &who).await;
     if let Err(e) = &done {
         tracing::info!(connection = %id, error = %e, "accounts: an SSO sign-in failed");
     }

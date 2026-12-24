@@ -1396,6 +1396,63 @@ async fn oauth_connects_an_mcp_client() {
     }
 }
 
+/// A website connects people with nothing to register (docs/mcp.md, "Connect your site"): its address
+/// is its client id, the consent screen shows the name and icon its own page has, and a code only ever
+/// goes back to that address, to a page made for it, with PKCE.
+#[tokio::test]
+async fn a_website_connects_with_its_own_address() {
+    let png = b"\x89PNG\r\n\x1a\nthe rest".to_vec();
+    let serve = async |page: &'static str| {
+        let png = png.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let site = Router::new()
+            .route("/", get(move || async move { axum::response::Html(page) }))
+            // Called a PNG by its server, and it isn't one.
+            .route("/fake.png", get(|| async { ([("content-type", "image/png")], "<svg onload=alert(1)>") }))
+            .route("/icon.png", get(move || async move { png }));
+        tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
+        base
+    };
+    let d = Daemon::new(50);
+    d.people.add("usr_alice", "alice");
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let site = serve("<head><meta property='og:site_name' content='Northwind'><link rel=apple-touch-icon href=/fake.png><link rel=icon href=/icon.png></head>").await;
+    let (s, c) = d.as_user("usr_alice", Method::GET, &format!("/v1/access/oauth/clients/{}", enc(&format!("{site}/"))), None).await;
+    assert_eq!((s, c["id"].as_str(), c["name"].as_str(), c["site"].as_bool()), (StatusCode::OK, Some(site.as_str()), Some("Northwind"), Some(true)), "{c}");
+    assert!(c["logo"].as_str().is_some_and(|l| l.starts_with("data:image/png;base64,")), "{c}");
+    // One that calls itself roll's is shown by its address, and roll itself is never a client.
+    let posing = serve("<meta property='og:site_name' content='roll CLI'>").await;
+    let (_, c) = d.as_user("usr_alice", Method::GET, &format!("/v1/access/oauth/clients/{}", enc(&posing)), None).await;
+    assert_eq!((c["name"].as_str(), c["logo"].as_str()), (posing.strip_prefix("http://"), None), "{c}");
+    assert_eq!(d.as_user("usr_alice", Method::GET, &format!("/v1/access/oauth/clients/{}", enc("http://localhost:3000")), None).await.0, StatusCode::BAD_REQUEST);
+
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = |redirect: &str, challenge: Option<&str>| {
+        let mut c = json!({ "client_id": format!("{site}/"), "redirect_uri": redirect, "state": "s", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] });
+        if let Some(ch) = challenge {
+            c["code_challenge"] = json!(ch);
+        }
+        c
+    };
+    let back = format!("{site}/api/roll/callback");
+    for (redirect, ch) in [(format!("{posing}/api/roll/callback"), Some(challenge)), (format!("{site}/blog"), Some(challenge)), (format!("{back}?next=x"), Some(challenge)), (back.clone(), None)] {
+        let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(&redirect, ch))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{redirect}: {e}");
+    }
+    let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(&back, Some(challenge)))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let redirect = out["redirect"].as_str().unwrap();
+    assert!(redirect.starts_with(&format!("{back}?code=")), "{redirect}");
+    let code = url::Url::parse(redirect).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    // The address with or without its slash is the same client.
+    let (s, tokens) = d.form("/v1/access/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &back), ("client_id", &format!("{site}/")), ("code_verifier", verifier)]).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+    let (s, again) = d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", tokens["refresh_token"].as_str().unwrap()), ("client_id", &site)]).await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(d.call(again["access_token"].as_str().unwrap(), Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+}
+
 /// Asking again when a client changes (docs/permissions.md, "When a client changes"): a
 /// connection remembers what its client said it was when its person consented. A metadata
 /// document read again unchanged changes nothing; once it says something else, the connection is

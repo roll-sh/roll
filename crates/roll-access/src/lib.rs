@@ -33,6 +33,7 @@ pub mod rate;
 pub mod reach;
 pub mod simulate;
 pub mod sinks;
+pub mod site;
 pub mod client_credentials;
 pub mod client_change;
 pub mod enterprise;

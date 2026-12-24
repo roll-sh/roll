@@ -3461,6 +3461,7 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 | protected resource metadata: the resource and its authorization server | `GET /.well-known/oauth-protected-resource[/v1/mcp]` | RFC 9728 |
 | authorization server metadata | `GET /.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` | RFC 8414 |
 | dynamic client registration (public clients only), or a client ID metadata document | `POST /v1/access/oauth/register`; the client's own URL | RFC 7591; MCP 2025-11-25 |
+| a website, with nothing to register ("Connect your site") | its own address as `client_id` | roll's own |
 | a registered client reads and updates its registration | `GET`, `PUT /v1/access/oauth/register/{client_id}` (its `registration_access_token`) | RFC 7592 |
 | authorization: the dashboard's consent screen | `GET <dashboard>/oauth/authorize` | OAuth 2.1 §4.1 |
 | tokens: `authorization_code` (PKCE `S256` required) and `refresh_token` | `POST /v1/access/oauth/token` | OAuth 2.1, RFC 7636, RFC 8707 |
@@ -3536,6 +3537,10 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   the one compared, and so is roll's own address). A document unreachable for a moment (a timeout,
   a 5xx) leaves roll's copy in use; one that's become invalid isn't. A loopback redirect matches on
   any port (RFC 8252), for registered clients too: a native app listens where it can.
+- A client's picture is its own: a document's `logo_uri`, fetched through the same guard, at most
+  96 KiB, a PNG, JPEG, WebP or ICO by its own bytes (never SVG), kept beside the client and sent to
+  the consent screen as a `data:` URL. A client that registered itself has none: nobody vouches for
+  what it says.
 - A connection is held when its client changes (Permit's agent interrogation; docs/permissions.md,
   "When a client changes"). roll compares what its person consented to with what the client says
   now: a metadata document's public fields (`client_name`, `redirect_uris`, `jwks_uri` or `jwks`,
@@ -3581,6 +3586,36 @@ not its reveals or writes, whatever the token names. A list goes on the token's 
 the gate. A create is listed on them too, though the gate holds one that names a project within
 the session (which project isn't known until the call, and a person's own search cluster, in no
 project, is theirs to make).
+
+### Connect your site
+
+A website lets its people connect roll with no app to make, nothing to register and no secret. The
+dashboard's **MCP & access → Connect a site** (`/dashboard/access/site`) shows what they'll see and
+gives the one file that does it; it saves nothing.
+
+- **The `client_id` is the site's address**: `https://acme.com`, with or without the slash (http on
+  `localhost` or a loopback address while you develop, on any port). An address with a path is a
+  client ID metadata document instead.
+- **People only go back to the site itself.** `redirect_uri` is on the same origin, its path has
+  `roll` and `callback` among its segments (`/api/roll/callback`, `/api/auth/callback/roll`), and it
+  has no query. Nobody registered it, so a link anyone writes can't have a code sent to a page that
+  forwards, or to one a host lets strangers write.
+- **PKCE (`S256`) is required**, as for every client. Exchange and refresh send the same `client_id`.
+  roll's token endpoint answers browsers only from roll's own dashboard, so do both on your server.
+- **Its name and icon are the ones it has.** roll reads the front page: `og:site_name`, else
+  `application-name`, else `apple-mobile-web-app-title`, else its host; and `apple-touch-icon`, else
+  `icon`, else `/apple-touch-icon.png` or `/favicon.ico` (https, at most 96 KiB, never SVG). Public
+  addresses only, no redirects, 4 seconds for the page and 4 for the icons, `<head>` only, at most
+  every five minutes. A site roll can't read connects under its host. A name that starts with "roll"
+  shows as the host. Localhost is never fetched.
+- The consent screen says **Not affiliated with roll**, and always names the address beside the name.
+- A connection remembers the address alone, so a new name or icon holds nobody's connection. An
+  organization's list of allowed clients takes the site by its host.
+
+```
+https://roll.sh/oauth/authorize?client_id=https://acme.com&redirect_uri=https://acme.com/api/roll/callback
+  &response_type=code&scope=agent&state=…&code_challenge=…&code_challenge_method=S256
+```
 
 ## Protocol
 

@@ -129,6 +129,10 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS oauth_client_logos (
+    client_id TEXT PRIMARY KEY,
+    logo TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS access_alerts (
     seq INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
@@ -3038,6 +3042,7 @@ impl Store {
                 "DELETE FROM oauth_clients WHERE COALESCE(last_used_at, created_at) < ? AND id NOT IN (SELECT client_id FROM grants WHERE client_id IS NOT NULL)",
                 [before],
             )?;
+            c.execute("DELETE FROM oauth_client_logos WHERE client_id NOT IN (SELECT id FROM oauth_clients)", ())?;
             Ok::<_, Error>(())
         })
     }
@@ -3163,6 +3168,11 @@ impl Store {
         Ok(self.db.read(|c| c.query("SELECT id FROM oauth_clients ORDER BY id", (), |r| r.get(0)))?)
     }
 
+    /// A client's picture as its own address serves it, for the consent screen.
+    pub fn client_logo(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT logo FROM oauth_client_logos WHERE client_id = ?", [id], |r| r.get(0)).optional())?)
+    }
+
     fn kept_client(&self, id: &str) -> Result<Option<Client>> {
         Ok(self.db.read(|c| {
             // A machine client is never an ordinary client: no consent or device flow may name it
@@ -3184,8 +3194,9 @@ impl Store {
 
     /// A client known by its metadata document (its id is the document's URL): stored or
     /// refreshed as fetched. Answers the live connections of it that are held now: its document
-    /// says something other than what their people consented to (`crate::client_change`).
-    pub fn put_metadata_client(&self, c: &Client) -> Result<Vec<String>> {
+    /// says something other than what their people consented to (`crate::client_change`). `logo` is
+    /// its picture (a `data:` URL), or `None` to leave the one it had.
+    pub fn put_metadata_client(&self, c: &Client, logo: Option<&str>) -> Result<Vec<String>> {
         let now = code_sql::now_ms();
         let uris = serde_json::to_string(&c.redirect_uris).unwrap_or_default();
         self.db.write(|db| {
@@ -3195,6 +3206,9 @@ impl Store {
                  ON CONFLICT (id) DO UPDATE SET name = excluded.name, uri = excluded.uri, redirect_uris = excluded.redirect_uris, created_at = excluded.created_at, facts = excluded.facts",
                 params![c.id, c.name, c.uri, uris, now, c.facts],
             )?;
+            if let Some(logo) = logo {
+                db.execute("INSERT INTO oauth_client_logos (client_id, logo) VALUES (?, ?) ON CONFLICT (client_id) DO UPDATE SET logo = excluded.logo", params![c.id, logo])?;
+            }
             held_by(db, &c.id, c.facts.as_deref(), now)
         })
     }

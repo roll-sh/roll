@@ -97,6 +97,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: s
   { label: "Your previews", href: "/dashboard/previews", also: "deployments my changes pull requests" },
   { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
+  { label: "Connect a site", href: "/dashboard/access/site", also: "oauth app authorization login with roll client id" },
   { label: "Approvals", href: "/dashboard/access/approvals" },
   { label: "Audit log", href: "/dashboard/access/audit" },
   { label: "Agents", href: "/dashboard/agents" },

@@ -2,7 +2,14 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Catalog, Me, OAuthClient, StepUp } from "@/lib/access-api";
-import { Consent } from "./consent";
+import { MarkStateProvider } from "../mark-state";
+import { Consent as Page } from "./consent";
+
+const Consent = (p: Parameters<typeof Page>[0]) => (
+  <MarkStateProvider>
+    <Page {...p} />
+  </MarkStateProvider>
+);
 
 const CLIENT: OAuthClient = { id: "https://claude.ai/oauth/claude-code", name: "Claude Code", redirect_uris: ["http://127.0.0.1:33418/callback"], created_at: 1, last_used_at: null };
 const ME: Me = { kind: "operator", user: { id: "usr_ada", handle: "ada" }, locked: true };
@@ -15,11 +22,12 @@ const CATALOG: Catalog = {
   api_url: "http://127.0.0.1:7070",
 };
 const proposal = (rule: StepUp["rule"]): StepUp => ({ id: "stp_abc", connection: { id: "tok_conn", name: "Claude Code on laptop", client_id: CLIENT.id }, rule, waits_for_admin: false });
+let client = CLIENT;
 let stepUp: () => Promise<StepUp> = async () => proposal({ product: "postgres", resources: [{ id: "pa" }], actions: { delete: "allow" } });
 const authorize = vi.fn(async (_c: unknown) => ({ redirect: "http://127.0.0.1:33418/callback?code=x" }));
 vi.mock("@/lib/access-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/access-api")>()),
-  accessApi: { me: async () => ME, catalog: async () => CATALOG, client: async () => CLIENT, stepUp: () => stepUp(), authorize: (c: unknown) => authorize(c) },
+  accessApi: { me: async () => ME, catalog: async () => CATALOG, client: async () => client, stepUp: () => stepUp(), authorize: (c: unknown) => authorize(c) },
 }));
 vi.mock("@/lib/code-token", async (orig) => ({ ...(await orig<typeof import("@/lib/code-token")>()), requestSignIn: () => {}, subscribeToken: () => () => {} }));
 vi.mock("../code/sign-in", () => ({ SignIn: () => null }));
@@ -28,6 +36,7 @@ const search = (scope: string) => ({ client_id: CLIENT.id, redirect_uri: CLIENT.
 
 beforeEach(() => {
   authorize.mockClear();
+  client = CLIENT;
   stepUp = async () => proposal({ product: "postgres", resources: [{ id: "pa" }], actions: { delete: "allow" } });
 });
 
@@ -57,5 +66,31 @@ describe("consent: step-up", () => {
     render(<Consent search={search("roll:step-up:stp_abc")} />);
     expect(await screen.findByRole("button", { name: /^Allow/ })).toBeTruthy();
     expect(screen.queryByText(/one more permission/)).toBeNull();
+  });
+});
+
+/** A website known by its address alone (docs/mcp.md, "Connect your site"). */
+describe("consent: a website", () => {
+  const site = (redirect: string) => ({ client_id: "https://northwind.dev", redirect_uri: redirect, response_type: "code", state: "s1", code_challenge: search("").code_challenge, code_challenge_method: "S256" });
+  beforeEach(() => {
+    client = { id: "https://northwind.dev", name: "Northwind", redirect_uris: ["https://northwind.dev"], created_at: 1, last_used_at: null, site: true };
+  });
+
+  it("says it isn't roll's and where it's from, and allows it", async () => {
+    render(<Consent search={site("https://northwind.dev/api/roll/callback")} />);
+    expect(await screen.findByText("Not affiliated with roll.")).toBeTruthy();
+    expect(screen.getByText(/is from northwind.dev/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Allow Northwind" }));
+    await waitFor(() => expect(authorize).toHaveBeenCalledTimes(1));
+    expect(authorize.mock.calls[0][0]).toMatchObject({ client_id: "https://northwind.dev", redirect_uri: "https://northwind.dev/api/roll/callback", state: "s1" });
+  });
+
+  it("never sends anyone anywhere but its own callback page", async () => {
+    for (const bad of ["https://evil.example/api/roll/callback", "https://northwind.dev/blog", "https://northwind.dev/api/roll/callback?next=x"]) {
+      const page = render(<Consent search={site(bad)} />);
+      expect(await screen.findByText(/has to send you back to its own site/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /Allow/ })).toBeNull();
+      page.unmount();
+    }
   });
 });
