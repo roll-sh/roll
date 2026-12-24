@@ -974,11 +974,12 @@ impl Session {
         Some((bq, None))
     }
 
-    /// Whether the ends of columns the binding kept for `sql` read haven't moved.
+    /// Whether what the binding kept for `sql` read, sizes and ends of columns, still reads the
+    /// same: another session may change either while the query is planned again to check it.
     #[cfg(debug_assertions)]
-    pub(super) fn param_ends_hold(&mut self, sql: &str, oids: &[u32]) -> bool {
-        let ends = self.param_entry(sql, oids).map(|e| e.reads.ends.clone());
-        ends.is_none_or(|e| self.ends_hold(&e, false))
+    pub(super) fn param_reads_same(&mut self, sql: &str, oids: &[u32]) -> bool {
+        let reads = self.param_entry(sql, oids).map(|e| e.reads.clone());
+        reads.is_none_or(|r| self.values_hold(&r.reads) && self.ends_hold(&r.ends, false))
     }
 
     /// Whether `param_learn` may note something of `p` (its text has generic bindings kept):
@@ -1122,12 +1123,75 @@ pub(super) fn same_plan(planned: &BoundQuery, generic: &BoundQuery, types: &[Dat
     if generic.hidden_rtes != planned.hidden_rtes || format!("{:?}", generic.cols) != format!("{:?}", planned.cols) {
         return false;
     }
-    let mut g = format!("{:?}", generic.plan);
+    let mut g = renumbered(&format!("{:?}", generic.plan));
     for (i, (t, v)) in types.iter().zip(vals).enumerate() {
         let param = format!("{:?}", Expr::Param(i, t.clone()));
         g = g.replace(&param, &format!("{:?}", Expr::Const(v.clone(), t.clone())));
     }
-    g == format!("{:?}", planned.plan)
+    g == renumbered(&format!("{:?}", planned.plan))
+}
+
+/// A plan's Debug text with the numbers each binding gives its sub-selects and CTEs
+/// (`Binder::fresh_id`) in the order they appear: the same query bound twice reads the same, and
+/// what refers to one still has to refer to the same one.
+fn renumbered(text: &str) -> String {
+    const MARKS: [&str; 3] = ["SUBQUERY#", "CteScan { id: ", "ctes: [("];
+    let mut ids: Vec<&str> = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    // (The CTE lists being read: the nesting each one's items are at.)
+    let (mut lists, mut depth): (Vec<usize>, usize) = (Vec::new(), 0);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut taken = c.len_utf8();
+        let mut numbered = false;
+        if let Some(m) = MARKS.iter().find(|m| rest.starts_with(**m)) {
+            taken = m.len();
+            numbered = true;
+            if *m == MARKS[2] {
+                lists.push(depth + 1);
+                depth += 2;
+            } else if *m == MARKS[1] {
+                depth += 1;
+            }
+        } else {
+            match c {
+                // (A string's brackets aren't the plan's.)
+                '"' => {
+                    let b = rest.as_bytes();
+                    let mut i = 1;
+                    while i < b.len() && b[i] != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    taken = (i + 1).min(rest.len());
+                }
+                '(' | '[' | '{' => {
+                    numbered = c == '(' && lists.last() == Some(&depth);
+                    depth += 1;
+                }
+                ')' | ']' | '}' => {
+                    if c == ']' && lists.last() == Some(&depth) {
+                        lists.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+        if numbered {
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if n > 0 {
+                let at = ids.iter().position(|i| *i == &rest[..n]).unwrap_or_else(|| {
+                    ids.push(&rest[..n]);
+                    ids.len() - 1
+                });
+                out.push_str(&at.to_string());
+                rest = &rest[n..];
+            }
+        }
+    }
+    out
 }
 
 /// The tables a planned statement reads or writes, each once, when all are plain (no rules,
@@ -1505,4 +1569,23 @@ fn unique_column(cat: &Cat, table: &Table, col: usize) -> bool {
                 && ix.columns.len() == 1
                 && matches!(ix.columns[0].key, crate::catalog::IndexKey::Column(c) if c == col)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::renumbered;
+
+    /// Numbers of one binding and of another read alike; what they link must be the same.
+    #[test]
+    fn bindings_numbers_are_told_by_what_they_link() {
+        let with = |a: u32, b: u32, x: u32, y: u32| {
+            format!("With {{ ctes: [({a}, Scan {{ f: [(1, 2)] }}), ({b}, Values {{ v: Text(\"])}}(\\\"9\") }})], body: Join {{ l: CteScan {{ id: {x}, ncols: 1 }}, q: SUBQUERY#{y}, r: 7 }} }}")
+        };
+        assert_eq!(renumbered(&with(11, 12, 12, 40)), renumbered(&with(86, 90, 90, 95)));
+        assert_ne!(renumbered(&with(11, 12, 12, 40)), renumbered(&with(86, 90, 86, 95)));
+        assert_ne!(renumbered(&with(11, 12, 12, 40)), renumbered(&with(11, 12, 12, 12)));
+        assert_ne!(renumbered(&with(11, 12, 12, 40)), renumbered(&with(11, 12, 12, 40).replace("r: 7", "r: 8")));
+        assert_ne!(renumbered(&with(11, 12, 12, 40)), renumbered(&with(11, 12, 12, 40).replace("(1, 2)", "(3, 2)")));
+        assert!(renumbered(&with(11, 12, 12, 40)).contains("(1, Values"));
+    }
 }

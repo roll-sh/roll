@@ -42168,6 +42168,9 @@ two that happen to be equal are one constant to an equivalence class, which join
 join; to get them back, keep which values were equal), for a virtual generated column, for a column an index
 expression with common values reads, or for a parameter that is also a LIMIT or OFFSET. The rows were right in
 all four, the plan wasn't 18.6's.
+Statements with a WITH or a sub-select whose Parse reads ends are kept now too, and the checked build's comparison
+took the numbers a binding gives those (`Binder::fresh_id`) for a difference (app_concurrency::job_queue_skip_locked).
+`same_plan` compares them by order of appearance; the check at a Parse also allows for a size another session changed.
 Not covered: joins whose column has common values, sub-selects, groupings. They still plan at 2.3 to 3 times
 18.6's cost. Older counter gap, not touched: 18.6 has read a hash join's first outer row when its inner is empty.
 

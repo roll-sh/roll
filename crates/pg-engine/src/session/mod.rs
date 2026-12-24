@@ -2963,7 +2963,7 @@ impl Session {
                 *p.bound.lock() = None;
                 let own = own.expect("a kept Parse binding binds again");
                 assert!(
-                    litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_ends_hold(sql, param_oids),
+                    litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_reads_same(sql, param_oids),
                     "kept Parse binding of {sql:?}"
                 );
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
