@@ -47965,8 +47965,13 @@ take in what others committed, look again. By-oid locks don't mind a rename.
 Recorded from 18.6: 5,964 ordered pairs of statements on relations. Same
 outcome before: 3,851, now 5,855; no pair of two successes ends in a state
 neither order gives. tests/ddl_pairs.rs keeps 635, tools/ddl-pairs.py runs all.
+Cost, 12 kinds of DDL x 1,000: wall -4..+6%, instructions +0.3% / 0.0% / -1.7%
+for the three that read slower (CREATE TABLE, INDEX, POLICY), so noise.
 Left: row locks of the catalogs (a364-51b): GRANT, ALTER STATISTICS, functions,
 types, schemas. An index's attname follows a column rename here, not in 18.6.
+Read, not reproduced (a364-49): with synchronous_commit or fsync off, a WAL write
+failing with an I/O error can leave a record that replays, if its unwritten tail
+is all zero bytes and the machine crashes before the next record.
 
 **A refused COMMIT PREPARED keeps the transaction** (a364-49, 2026-12-24).
 It lost the gid and the rows whenever the commit failed before its WAL record
