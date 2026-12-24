@@ -48724,3 +48724,19 @@ compaction trigger one file higher with the merge as it is (fewer L1 rewrites of
 measured with l0probe in the state each arm leaves, 313's `cycle.sh` needs ~100 rounds to reach a merge); (2) the
 merge only when L0's files hold versions of the same keys (a small hot table's), since a big table's random updates
 gain nothing from it. Measure each with the same `split.sh` window, B/N/N/B, against the bar above.
+
+**Two ALTERs of one table no longer scramble its columns** (a364-56, 2026-12-24). A transaction
+keeps the catalog of its first DDL, and its commit merged a table's columns as a set: of two
+sessions' ALTERs of one table, 57 of 84 pairs left a column twice or at the end, and later rows with
+it. `txn/catmerge.rs` now merges a list by what it is (`list_of`): columns by position, keyed items
+(constraints, ACLs, options, publications) one by one, sets as sets, any other list not at all. After
+every merge `check_tables` looks at the tables both sides touched: names, positions, the columns
+their indexes, constraints, triggers and statistics are of; rows rewritten beside a new column or
+index; columns renamed or retyped beside something that names them; a partition made beside a change
+of its parent. What fails is 40001 at the commit or PREPARE. A transaction that ran DDL also can't
+write (ROW EXCLUSIVE) a table others altered since: its UPDATE had put back a new column's default
+over committed values, its INSERT missed new indexes. (It goes on with the new table once a364-51c
+lands.) Also gone: a REVOKE from PUBLIC undone by another's GRANT on the same object, a function
+replaced beside ALTER FUNCTION ... SET keeping it. `tests/ddl_merge.rs` compares pairs and random
+runs with the same statements one after the other; `DDL_MERGE_ALL=1` runs all 3,400 (4 minutes).
+`tools/damaged-tables.sql` finds tables that are damaged already.
