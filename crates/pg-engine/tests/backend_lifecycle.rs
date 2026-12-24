@@ -59,6 +59,18 @@ fn connect_and_ask(e: &Arc<Engine>, pid: i32, db: &'static str, sql: &'static st
     got
 }
 
+/// Directory `from` copied as it is, a server writing to it: what a kill leaves.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(e.file_name());
+        match e.file_type().unwrap().is_dir() {
+            true => copy_dir(&e.path(), &to),
+            false => drop(std::fs::copy(e.path(), &to).unwrap()),
+        }
+    }
+}
+
 fn wait_held(what: &str) {
     let started = Instant::now();
     while pg_engine::engine::held_for_test() == 0 {
@@ -165,7 +177,7 @@ fn a_connection_waits_for_its_own_database_only() {
         let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), password: None, ..EngineOptions::default() }).unwrap();
         let mut admin = e.connect(1, "postgres", "postgres", "admin").unwrap();
         rows(&mut admin, "CREATE DATABASE held");
-        rows(&mut admin, "CREATE ROLE held_role");
+        rows(&mut admin, "CREATE ROLE held_role; CREATE ROLE other_role");
         // (Opening it brings it up to date: before the holds.)
         let open = e.connect(8, "held", "postgres", "t").unwrap();
         let held = |n: usize, what: &str| {
@@ -219,7 +231,34 @@ fn a_connection_waits_for_its_own_database_only() {
         tables(7, "made_1 made_2 made_3", "tables published after a role change that has one of them");
         // (A table so lost leaves its rows in the store: `roll-engine --find-lost-tables`.)
         assert_eq!(e.lost_tables().unwrap(), Vec::<String>::new());
-        drop(open);
+        // Killed once a role change is committed in its own database and nowhere else yet. The next
+        // one, of another database, takes the version that one had: both databases have it, and it
+        // outlives the first one's next. (The first passed for up to date by the number, and its
+        // next role change wrote the other's away in every database.)
+        pg_engine::engine::hold_for_test(Some("role change before the registry has it"));
+        let change = connect_and_ask(&e, 9, "held", "ALTER ROLE held_role CONNECTION LIMIT 9");
+        held(1, "the role change's commit");
+        let killed = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), killed.path());
+        pg_engine::engine::hold_for_test(None);
+        ended(change, "the role change");
+        drop((open, admin));
+        e.shutdown();
+        let e = Engine::open(EngineOptions { data_dir: killed.path().to_path_buf(), password: None, ..EngineOptions::default() }).unwrap();
+        let limits = "SELECT string_agg(rolconnlimit::text, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('held_role', 'other_role')";
+        for (n, (db, change, want)) in [
+            ("postgres", "ALTER ROLE other_role CONNECTION LIMIT 5", "8 5"),
+            ("held", "ALTER ROLE held_role CONNECTION LIMIT 6", "6 5"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = 10 * n as i32;
+            ended(connect_and_ask(&e, n + 10, db, change), change);
+            for (k, at) in ["held", "postgres"].into_iter().enumerate() {
+                started(connect_and_ask(&e, n + 11 + k as i32, at, limits), want, &format!("{at} after {change}"));
+            }
+        }
         e.shutdown();
     });
 }
