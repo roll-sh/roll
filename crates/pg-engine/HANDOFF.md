@@ -42148,6 +42148,24 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Key joins keep their plan (agent 365, cand/a365-24, 2026-12-24)
+
+A join by key costs its planning: 450 of 852 k cycles for two tables, and an EXPLAIN tree made to learn that a
+plan costing 9 has no Gather, 360 of 1,601 k for three. So the plans kept for a template (`session/litplan.rs`)
+now cover joins, by literal and by parameter: WHERE and ON of `column = value`, `column = column`, `column IS
+[NOT] NULL`, over plain tables, also under ORDER BY and LIMIT. Every column the conditions make equal to a
+compared one must be value-free (`Joined::value_free`). As before the query's own plan must equal the template's.
+- Ends of columns a plan read (get_actual_variable_range) are recorded (`SizeRead::End`), read again by each use
+  and counted once in pg_stat, as 18.6's planning does; one that moved plans the template again. A planning
+  18.6 doesn't make runs under `literals::uncounted`.
+- A Parse whose binding read ends was planned at the Parse and again at the Bind. It is kept now (`Procs::ends`).
+- `JoinMeta::bound`, numbered by each planning, is `BoundId`, outside the Debug text plans are compared by.
+- Fixed on the way: a kept plan ignored a partial index only some values imply, and a CHECK some contradict under
+  constraint_exclusion = on (pg_stat only, the rows were right). A USING column a side has twice is 42702.
+- Of ten faults the tests catch nine; two values in one class are also refused by the plan comparison.
+Not covered: joins whose column has common values, sub-selects, groupings. They still plan at 2.3 to 3 times
+18.6's cost. Older counter gap, not touched: 18.6 has read a hash join's first outer row when its inner is empty.
+
 ## A run reads its planned tree (agent 365, cand/a365-23, 2026-12-24)
 
 15 of the 22 TPC-H queries made EXPLAIN's tree at planning (`tree_total_gathers`) and the same tree again

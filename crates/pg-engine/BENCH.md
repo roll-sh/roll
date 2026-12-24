@@ -14081,6 +14081,28 @@ f5 5 format=2 colblocks=True l1: 0 files; dict (bottom form) 0 = 0.0 MB; no dict
 (format 4 268,503 / 285,894, format 5 290,173 / 280,712); TPC-B-like, all threads (the connection threads'
 exact counts -0.39% / +0.31%).
 
+## Joins by key (agent 365, cand/a365-24, 2026-12-24)
+
+Plain dist, -23 (516c4c7737) → the kept join plans on 61eef4af54, lane C at 2.993 GHz. pgbench, one warm
+connection, random keys, TPC-H SF 0.05: customer and nation, orders and customer and nation, orders. Means of two
+runs each of 8,000 (20,000 point selects) with the builds swapped. Unprepared with parameters is the extended
+protocol's unnamed statement, what most drivers send.
+
+| k instructions, k cycles, ms | PostgreSQL 18.6 | -23 | -24 |
+|---|---:|---:|---:|
+| Two tables by key. Unprepared, literals | 366, 366, 0.206 | 704, 837, 0.312 | 166, 149, 0.069 |
+| Two tables by key. Unprepared, parameters | 424, 445, 0.242 | 1318, 1509, 0.534 | 197, 192, 0.084 |
+| Two tables by key. Prepared | 87, 96, 0.081 | 144, 133, 0.063 | 144, 133, 0.062 |
+| Three tables by key. Unprepared, literals | 930, 745, 0.397 | 1671, 1590, 0.561 | 209, 164, 0.073 |
+| Three tables by key. Unprepared, parameters | 1033, 837, 0.421 | 2911, 2731, 0.946 | 249, 213, 0.091 |
+| Three tables by key. Prepared | 87, 79, 0.065 | 90, 85, 0.045 | 89, 84, 0.045 |
+| Point select. Unprepared, literals | 105, 127, 0.082 | 41, 40, 0.029 | 41, 39, 0.029 |
+| Point select. Unprepared, parameters | 134, 154, 0.091 | 59, 59, 0.036 | 59, 58, 0.036 |
+| Point select. Prepared | 41, 53, 0.052 | 40, 40, 0.029 | 40, 41, 0.029 |
+
+The 22 queries, 11 alternating executions each in two passes with the builds swapped, 0.06/0.05 foreign cores:
+4166.92 → 4167.33 M instructions (+0.01%), 2866.21 → 2864.84 M cycles (-0.05%), 566.45 → 566.70 ms (+0.04%).
+
 ## A run reads its planned tree, TPC-H SF 0.05 (agent 365, cand/a365-23, 2026-12-24)
 
 Plain dist, -22 (dc8ca9cb1a) → 516c4c7737 on c48ecd31d9, lane C at 2.993 GHz, format 4, workers 2/8. 11
