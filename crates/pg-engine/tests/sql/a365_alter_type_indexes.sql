@@ -46,5 +46,15 @@ ALTER TABLE pt ADD d int DEFAULT 5;
 UPDATE pt SET d = NULL WHERE id = 2;
 ALTER TABLE pt ALTER d TYPE int8 USING nn(o, d);
 SELECT * FROM pt ORDER BY id;
+-- Only a plain table keeps what rows from before a column was added show.
+SELECT attrelid::regclass, attname, atthasmissing, attmissingval FROM pg_attribute WHERE attrelid IN ('pt'::regclass, 'pt1'::regclass) AND attnum > 2 ORDER BY 1, attnum;
+CREATE FOREIGN DATA WRAPPER a365_dummy;
+CREATE SERVER a365_s0 FOREIGN DATA WRAPPER a365_dummy;
+CREATE FOREIGN TABLE ft (c1 int NOT NULL) SERVER a365_s0;
+ALTER FOREIGN TABLE ft ADD COLUMN c8 int DEFAULT 0;
+SELECT attname, atthasmissing, attmissingval FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0 ORDER BY attnum;
+ALTER FOREIGN TABLE ft ALTER COLUMN c8 TYPE char(10);
+SELECT attname, atthasmissing, attmissingval FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0 ORDER BY attnum;
 SET client_min_messages = warning;
+DROP FOREIGN DATA WRAPPER a365_dummy CASCADE;
 DROP SCHEMA a365_ati CASCADE;

@@ -6840,7 +6840,8 @@ impl Ddl<'_, '_> {
                 .table(self.cat.schema_name(t.schema), &t.name)
                 .column(&t.columns[idx].name));
             }
-            t.columns[idx].missing = if v.is_null() { None } else { Some(v) };
+            // (Only a plain table's: StoreAttrMissingVal. A partitioned one's partitions have theirs.)
+            t.columns[idx].missing = Some(v).filter(|v| !v.is_null() && t.partkey.is_none() && !t.is_foreign());
             return Ok(());
         }
         if has_rows {
@@ -7272,8 +7273,8 @@ impl Ddl<'_, '_> {
             self.rewrite_later(t.oid, 4);
         }
         // Without a rewrite, what rows stored before the column was added show stays too.
-        // (A partitioned table has no rows and keeps none, whatever USING makes of it.)
-        if let Some(m) = missing.filter(|_| t.partkey.is_none() && !self.rewrites.contains(&t.oid)) {
+        // (Of a plain table: older catalogs have one of a partitioned or foreign table too.)
+        if let Some(m) = missing.filter(|_| t.partkey.is_none() && !t.is_foreign() && !self.rewrites.contains(&t.oid)) {
             let mut row = vec![Value::Null; old.columns.len()];
             row[idx] = m;
             t.columns[idx].missing = Some(eval(&conv, &row, self.ctx)?);
