@@ -8602,6 +8602,9 @@ impl Ddl<'_, '_> {
         }
         // (Each table's statistics are reset below: `refresh_after_locks`.)
         let locked: Vec<u32> = tables.iter().map(|t| t.oid).collect();
+        for t in &locked {
+            self.ctx.txn.borrow().check_writable(*t)?;
+        }
         self.refresh_after_locks(&locked)?;
         let tables: Vec<Arc<Table>> =
             tables.into_iter().map(|t| self.cat.tables.get(&t.oid).cloned().unwrap_or(t)).collect();

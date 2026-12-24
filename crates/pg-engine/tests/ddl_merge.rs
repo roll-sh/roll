@@ -446,3 +446,61 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
     }
     engine.shutdown();
 }
+
+/// What another session committed since a transaction's first DDL, and what the transaction then
+/// writes or changes: refused, or right (the count is 0). None is in the changed table's own record.
+#[test]
+fn a_transaction_that_ran_ddl_misses_no_committed_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+    let (mut a, mut b) = (engine.connect(1, "postgres", "postgres", "t").unwrap(), engine.connect(2, "postgres", "postgres", "t").unwrap());
+    let cases = [
+        ("ALTER TABLE ch ADD c int; UPDATE ch SET c = 5", "UPDATE t SET id = 11 WHERE id = 1", "SELECT count(*) FROM ch WHERE c IS DISTINCT FROM 5"),
+        ("CREATE UNIQUE INDEX ci ON ch (tid)", "UPDATE t SET id = 11 WHERE id = 1", "SET enable_seqscan = off; SELECT 1 - count(*) FROM ch WHERE tid IN (SELECT min(id) + 9 FROM t WHERE id > 10) OR tid = 1; RESET enable_seqscan"),
+        ("CREATE TABLE p5 PARTITION OF p FOR VALUES IN (5)", "INSERT INTO p VALUES (5)", "SELECT count(*) FROM pd WHERE a = 5"),
+        ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES t", "DELETE FROM t WHERE id = 3", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM t)"),
+        ("ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES u", "TRUNCATE u", "SELECT count(*) FROM n WHERE tid NOT IN (SELECT id FROM u)"),
+        ("CREATE TRIGGER g BEFORE INSERT ON n FOR EACH ROW EXECUTE FUNCTION tf()", "INSERT INTO n VALUES (3, 'x')", "SELECT count(*) FROM n WHERE b = 'x'"),
+        ("ALTER TABLE u DROP CONSTRAINT u_pkey", "ALTER TABLE n ADD FOREIGN KEY (tid) REFERENCES u", "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND confrelid = 'u'::regclass"),
+        ("ALTER TABLE t ALTER id TYPE bigint", "ALTER TABLE ch DROP CONSTRAINT ch_tid_fkey", "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'ch'::regclass"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", "SELECT count(*) - 1 FROM pg_proc WHERE proname = 'f'"),
+        ("CREATE TYPE ty AS ENUM ('a')", "CREATE TYPE ty AS (i int)", "SELECT count(*) - 1 FROM pg_type WHERE typname = 'ty'"),
+    ];
+    let mut wrong = Vec::new();
+    let mut done = 0;
+    for (theirs, mine, count) in cases {
+        let all = |s: &mut pg_engine::session::Session, sql: &str| {
+            sql.split("; ").try_fold(String::new(), |_, q| s.query(q).map(|r| format!("{:?}", r.last().map(|r| &r.rows))))
+        };
+        for q in [
+            "DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET search_path = s",
+            "CREATE TABLE first (i int); CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)",
+            "CREATE TABLE ch (id int PRIMARY KEY, tid int REFERENCES t ON UPDATE CASCADE); INSERT INTO ch VALUES (1, 1), (2, 2)",
+            "CREATE TABLE u (id int PRIMARY KEY); INSERT INTO u VALUES (3); CREATE TABLE n (tid int, b text); INSERT INTO n VALUES (3, 'y')",
+            "CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE pd PARTITION OF p DEFAULT",
+        ] {
+            all(&mut a, q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        a.query("CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN new.b = ''t''; RETURN new; END'").unwrap();
+        all(&mut b, "SET search_path = s; BEGIN; COMMENT ON TABLE first IS 'x'").unwrap();
+        all(&mut a, theirs).unwrap_or_else(|e| panic!("{theirs}: {e:?}"));
+        let r = all(&mut b, mine).and_then(|_| all(&mut b, "COMMIT"));
+        let _ = b.query("ROLLBACK");
+        match r {
+            Err(e) if ["40001", "42P01", "42704", "42830", "42710", "42723"].contains(&e.code) => {}
+            Err(e) => wrong.push(format!("{theirs} / {mine}: {e:?}")),
+            // (The last SELECT's row, a RESET after it aside.)
+            Ok(_) => {
+                done += 1;
+                let of: String = count.split("; ").filter_map(|q| a.query(q).unwrap().last().map(|r| format!("{:?}", r.rows))).filter(|r| r != "[]").collect();
+                if of != "[[Int8(0)]]" {
+                    wrong.push(format!("{theirs} / {mine}: {of}"));
+                }
+            }
+        }
+    }
+    eprintln!("{done} of {} went through", cases.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    drop((a, b));
+    engine.shutdown();
+}

@@ -1,7 +1,8 @@
 //! What DDL does beside other sessions' DDL, step by step, as PostgreSQL 18.6 does it: a table
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
-//! the locks each command holds (`locks.txt`), and drops' cascades (`drops.txt`). The files, in `ddl_scenarios/`, each with its
+//! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`),
+//! and foreign keys' actions (`actions.txt`). The files, in `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
 //!     S: <sql>          before the first scenario: what every one starts from
@@ -279,7 +280,18 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 4] = ["locks", "names", "rights", "drops"];
+const FILES: [&str; 5] = ["locks", "names", "rights", "drops", "actions"];
+
+/// Refused with 40001 where 18.6 goes on: a transaction that ran DDL keeps the catalog it began with,
+/// and what another session did to the table's columns since can't be told from it (`catmerge`).
+/// Until its catalog moves forward: one that is as 18.6's again comes off the list.
+const REFUSED: [&str; 5] = [
+    "dropcol | pinned | ALTER TABLE t ADD CHECK (a < 100)",
+    "dropcol | pinned | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING",
+    "dropcol | pinned | ALTER POLICY po ON t USING (a > 1)",
+    "rencol | pinned | ALTER TABLE t ALTER a SET DEFAULT 5",
+    "addcol | pinned | UPDATE t SET a = 77",
+];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
@@ -352,7 +364,11 @@ fn ddl_beside_ddl_as_postgres_does() {
         let mut recorded = unpacked(&recorded);
         for (n, here) in &done {
             let there = recorded.remove(n).unwrap_or("not recorded\n".into());
-            if there == *here {
+            let refused = REFUSED.contains(&n.as_str());
+            if refused && there == *here {
+                wrong.push(format!("{name}: {n}: as 18.6 now, take it off REFUSED\n"));
+            }
+            if there == *here || refused && here.contains("ERR 40001 ") {
                 continue;
             }
             let (a, b): (Vec<&str>, Vec<&str>) = (there.lines().collect(), here.lines().collect());

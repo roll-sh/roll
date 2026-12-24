@@ -48740,3 +48740,13 @@ lands.) Also gone: a REVOKE from PUBLIC undone by another's GRANT on the same ob
 replaced beside ALTER FUNCTION ... SET keeping it. `tests/ddl_merge.rs` compares pairs and random
 runs with the same statements one after the other; `DDL_MERGE_ALL=1` runs all 3,400 (4 minutes).
 `tools/damaged-tables.sql` finds tables that are damaged already.
+From its review (-56b): a foreign key's action locks the referencing table and its partitions, as its
+query does in 18.6 (with no DDL in the writer at all, DDL on the child went by an open ON UPDATE
+CASCADE: every row twice after an ALTER TYPE, an index of the old keys, a TRUNCATE half undone);
+`catmerge::unwritable` also looks at what isn't in the table's own record (partitions beside a DEFAULT,
+foreign keys to it, an index that became ready, triggers, policies, rules, owner); a foreign key needs
+its unique index after the merge; a DROP beside what remakes the object, and one name made by both, fail.
+OPEN: COMMIT PREPARED is refused for good (the gid stays) beside another's change of the same enum,
+composite, function, domain or rights: 18.6 makes that wait (-51b). On the base too: ALTER OWNER beside
+GRANT leaves the new owner without rights; dropping what another session just began to use; a REVOKE,
+or columns altered since, not seen by a transaction that ran DDL (-51c); a new domain CHECK beside an INSERT.

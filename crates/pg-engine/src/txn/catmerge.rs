@@ -136,6 +136,7 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             }
         }
     }
+    same_names(base, mine, cur, &changed)?;
     class_order(mine, moved, &mut out);
     merge_comments(base, mine, &commented, &mut out);
     out.oids = mine.oids.clone();
@@ -157,6 +158,42 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
         }
     }
     Ok(out)
+}
+
+/// Objects other than relations (whose names `reindex_rels` checks) that both sides made under one
+/// name, and one that both dropped where a side made it again (ALTER COLUMN TYPE makes extended
+/// statistics anew): the other's DROP would be lost.
+fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32)]) -> Result<()> {
+    // (6, 7, 11, 12, 27 types, 13 functions, 16 triggers, 17 policies, 19 extended statistics,
+    // 20 operators, 37 publications, 47 rules.)
+    let named = |tag: u8| matches!(tag, 6 | 7 | 11..=13 | 16 | 17 | 19 | 20 | 37 | 47);
+    if !changed.iter().any(|(t, _)| named(*t)) {
+        return Ok(());
+    }
+    let name = |c: &Catalog, tag: u8, oid: u32| -> Result<Option<String>> {
+        let Some(v) = persist::record_json(c, tag, oid)? else { return Ok(None) };
+        let at = |k: &str| v.get(k).map(Value::to_string).unwrap_or_default();
+        let args: Vec<String> = v.get("args").and_then(Value::as_array).filter(|_| tag == 13).into_iter().flatten().filter_map(|a| a.get(1).map(Value::to_string)).collect();
+        let kind = if matches!(tag, 6 | 7 | 11 | 12) { 6 } else { tag };
+        Ok(Some(format!("{kind} {} {} {} {} {args:?}", at("schema"), at("table"), at("name"), if tag == 20 { at("left") + &at("right") } else { String::new() })))
+    };
+    let theirs = persist::changed_record_keys(base, cur);
+    let of = |side: &Catalog, keys: &[(u8, u32)], new: bool| -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        for &(tag, oid) in keys.iter().filter(|(t, _)| named(*t)) {
+            let (was, is) = (name(base, tag, oid)?, name(side, tag, oid)?);
+            match (new, was, is) {
+                (true, None, Some(n)) => _ = out.insert(n),
+                (false, Some(n), None) => _ = out.insert(n),
+                _ => {}
+            }
+        }
+        Ok(out)
+    };
+    let (made, gone) = (of(mine, changed, true)?, of(mine, changed, false)?);
+    let (made2, gone2) = (of(cur, &theirs, true)?, of(cur, &theirs, false)?);
+    let remade = gone.intersection(&gone2).any(|n| made.contains(n) || made2.contains(n));
+    if remade || made.intersection(&made2).next().is_some() { Err(conflict()) } else { Ok(()) }
 }
 
 /// The comments of the objects in `oids` (whose comment records this transaction changed
@@ -402,6 +439,16 @@ fn merge_items(b: &[Value], m: &[Value], c: &[Value], key: fn(&Value) -> Option<
     let bi: Items = bk.into_iter().zip(b).collect();
     let mi: Items = mk.iter().cloned().zip(m).collect();
     let ci: Items = ck.iter().cloned().zip(c).collect();
+    // (Gone on both sides, but one made it again under another key, as ALTER COLUMN TYPE does a
+    // constraint: the other's DROP or change of it would be lost.)
+    let name = |x: &Value| x.get("name").cloned();
+    for (_, old) in bi.iter().filter(|(k, _)| !mi.contains_key(*k) || !ci.contains_key(*k)) {
+        let Some(n) = name(old) else { continue };
+        let again = |l: &Items| l.iter().any(|(k, x)| !bi.contains_key(k) && name(x).as_ref() == Some(&n));
+        if again(&mi) != again(&ci) && (again(&mi) && !ci.values().any(|x| x == old) || again(&ci) && !mi.values().any(|x| x == old)) {
+            return Err(conflict());
+        }
+    }
     let mut out = Vec::with_capacity(c.len().max(m.len()));
     for k in ck.iter().chain(mk.iter().filter(|k| !ci.contains_key(*k))) {
         let (b, m, c) = (bi.get(k).copied(), mi.get(k).copied(), ci.get(k).copied());
@@ -512,7 +559,18 @@ fn check_tables(base: &Catalog, (mine, changed): (&Catalog, &[(u8, u32)]), cur: 
         if m.children && (c.shape || c.children && bt.partkey.is_some()) || c.children && m.shape {
             return Err(conflict());
         }
+        // Emptied beside a new foreign key that refers to it.
+        if m.rewritten && referrers(base, *oid) != referrers(cur, *oid) {
+            return Err(conflict());
+        }
         whole(*oid, [mine, cur], out)?;
+        // (A foreign key one side made is on the table that has it, which the other needn't have
+        // touched when it took the key or the type it refers to.)
+        let old = referrers(base, *oid);
+        for (t, k) in referrers(out, *oid).into_iter().filter(|r| !old.contains(r)) {
+            debug_assert!(k != 0 || t != 0);
+            whole(t, [mine, cur], out)?;
+        }
     }
     Ok(())
 }
@@ -615,6 +673,46 @@ pub fn outdated(was: &Table, now: &Table) -> bool {
     (&was.indexes, was.pkey_index) != (&now.indexes, now.pkey_index) || !alike(&was.columns, &now.columns) || kinds(was) != kinds(now)
 }
 
+/// The foreign keys that refer to table `rel`: (their table, their oid).
+fn referrers(c: &Catalog, rel: u32) -> Vec<(u32, u32)> {
+    c.referencing_fks(rel).into_iter().map(|(t, k)| (t.oid, k.oid)).collect()
+}
+
+/// Whether a statement planned over `base` would write table `rel` wrongly now that the catalog is
+/// `now`: the table itself (`outdated`), and what isn't in its own record: an index that became
+/// ready, a partition made beside it or under it (a row went to the DEFAULT one), a foreign key that
+/// refers to it, its triggers, policies and rules.
+pub fn unwritable(base: &Catalog, now: &Catalog, rel: u32) -> bool {
+    let Some(was) = base.tables.get(&rel) else { return false };
+    let Some(is) = now.tables.get(&rel) else { return true };
+    if !std::sync::Arc::ptr_eq(was, is)
+        && (outdated(was, is) || was.partbound != is.partbound || was.inherits != is.inherits || (was.rls, was.rls_force, was.owner) != (is.rls, is.rls_force, is.owner))
+    {
+        return true;
+    }
+    let ready = |c: &Catalog, i: &u32| c.indexes.get(i).map(|i| (i.valid, i.not_ready));
+    if is.indexes.iter().chain(&is.pkey_index).any(|i| ready(base, i) != ready(now, i)) || base.children(rel) != now.children(rel) || referrers(base, rel) != referrers(now, rel) {
+        return true;
+    }
+    let mut t = is;
+    while t.partbound.is_some()
+        && let Some(p) = t.inherits.first()
+    {
+        if base.children(*p) != now.children(*p) {
+            return true;
+        }
+        let Some(up) = now.tables.get(p) else { break };
+        t = up;
+    }
+    let of = |c: &Catalog| -> Vec<(u32, usize)> {
+        (c.triggers.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
+            .chain(c.policies.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
+            .chain(c.rules.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
+            .collect()
+    };
+    of(base) != of(now)
+}
+
 fn alike<T: serde::Serialize>(a: &T, b: &T) -> bool {
     matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -656,7 +754,17 @@ fn whole(oid: u32, sides: [&Catalog; 2], out: &Catalog) -> Result<()> {
                     Some((w, s.tables.get(ref_table)?))
                 });
                 made.zip(out.tables.get(ref_table)).is_some_and(|((from, to), now)| {
-                    columns.len() == ref_columns.len()
+                    let keys = |i: &crate::catalog::Index| {
+                        let mut of: Vec<Option<usize>> =
+                            i.columns.iter().map(|c| if let IndexKey::Column(n) = c.key { Some(n) } else { None }).collect();
+                        of.sort_unstable();
+                        of
+                    };
+                    let mut to_keys: Vec<Option<usize>> = ref_columns.iter().map(|c| Some(*c)).collect();
+                    to_keys.sort_unstable();
+                    (k.period.is_some()
+                        || now.indexes.iter().chain(&now.pkey_index).filter_map(|x| out.indexes.get(x)).any(|i| i.unique && i.predicate.is_none() && keys(i) == to_keys))
+                        && columns.len() == ref_columns.len()
                         && columns.iter().all(|&c| live(c) && from.columns.get(c).is_some_and(|w| w.ty == t.columns[c].ty))
                         && ref_columns.iter().all(|&c| {
                             now.columns.get(c).is_some_and(|n| !n.dropped && to.columns.get(c).is_some_and(|w| w.ty == n.ty))

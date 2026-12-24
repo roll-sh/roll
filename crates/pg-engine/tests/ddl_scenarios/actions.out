@@ -1,0 +1,112 @@
+== ON UPDATE CASCADE, then a rewrite of the child
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET id = id + 100
+  s1 <- ok
+s2: ALTER TABLE ch ALTER v TYPE text USING 'x' || v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1= 101|1 ; 102|2 ; 103|3
+F2= 1|101|x10 ; 2|102|x20
+F3= 1|NULL|10 ; 2|NULL|20
+F4= 101|1
+== ON UPDATE CASCADE, then an index on the child
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET id = id + 100
+  s1 <- ok
+s2: CREATE UNIQUE INDEX zi ON ch(tid)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F5= 1|101|10 ; 2|102|20
+F3
+F4
+F6= 1
+== ON UPDATE CASCADE, then TRUNCATE of the child
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET id = id + 100
+  s1 <- ok
+s2: TRUNCATE ch
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F7= ok
+F3
+F4
+== ON UPDATE CASCADE, then a column of the child
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET id = 101 WHERE id = 1
+  s1 <- ok
+s2: ALTER TABLE ch ADD c int DEFAULT 7
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F8= 2|2 ; 3|3 ; 101|1
+F9= 1|101|10|7 ; 2|2|20|7
+F10= 1|NULL|10 ; 2|2|20
+F4
+== ON DELETE SET NULL, then a rewrite of the child
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id = 1
+  s1 <- ok
+s2: ALTER TABLE sn ALTER v TYPE bigint
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F11= 2|2 ; 3|3
+F12= 2|2|20
+F10
+F7
+== ON DELETE CASCADE reaches a partition, then its rewrite
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id = 1
+  s1 <- ok
+s2: ALTER TABLE cp ALTER tid TYPE bigint
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F11
+F12
+F10
+F7
+== a change of the child is waited for by the action
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE ch ADD c int DEFAULT 7
+  s1 <- ok
+s2: UPDATE t SET id = 101 WHERE id = 1
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F8
+F9
+F10
+F4
+== a row that nothing refers to is waited for all the same
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id = 3
+  s1 <- ok
+s2: LOCK TABLE ONLY sn IN SHARE MODE
+  s2 <- ERR 25P01 LOCK TABLE can only be used in transaction blocks
+s1: ROLLBACK
+  s1 <- ok
+F13= 1|1 ; 2|2 ; 3|3
+F14= 1|1|10 ; 2|2|20
+F14
+F15= 1|1

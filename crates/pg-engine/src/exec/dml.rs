@@ -2760,6 +2760,21 @@ fn fk_parent_action(
     else {
         return Ok(());
     };
+    // (The action's own query locks the referencing table and its partitions as any other: DDL on
+    // them waits for this transaction, and this statement for theirs.)
+    let mode = match action {
+        FkAction::NoAction | FkAction::Restrict => crate::txn::locks::LockMode::RowShare,
+        _ => crate::txn::locks::LockMode::RowExclusive,
+    };
+    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
+    lock(child)?;
+    let now = ctx.catalog();
+    let child = now.tables.get(&child.oid).unwrap_or(child);
+    if child.partkey.is_some() {
+        for (leaf, _) in fk_leaves(child, columns, ctx) {
+            lock(&leaf)?;
+        }
+    }
     let cat = ctx.catalog();
     let oldvals: Vec<Value> = ref_columns.iter().map(|c| old[*c].clone()).collect();
     if con.is_period() {

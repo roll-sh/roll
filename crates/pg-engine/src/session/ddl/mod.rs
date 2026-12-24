@@ -989,7 +989,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
             };
             // (Dropped by another transaction meanwhile: committed before the wait, gone
             // after it. One this transaction made is in neither.)
-            if !exists(&now) && exists(&committed) {
+            // (Or before this transaction got here: still in its own, older catalog.)
+            if !exists(&now) && (exists(&committed) || self.ctx.txn.borrow().catalog_base().is_some_and(|b| exists(&b))) {
                 return Err(match class {
                     ROLE_CLASS => Error::new(
                         code::UNDEFINED_OBJECT,
