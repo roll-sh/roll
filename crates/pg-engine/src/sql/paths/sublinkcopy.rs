@@ -225,8 +225,7 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
                 {
                     f(x);
                 }
-                c.partition_by.iter_mut().for_each(&mut *f);
-                c.order_by.iter_mut().for_each(|k| f(&mut k.expr));
+                c.partition_by.iter_mut().chain(&mut c.order_by).for_each(|k| f(&mut k.expr));
             }
         }
         Plan::Limit { limit, offset, .. } => limit.iter_mut().chain(offset.iter_mut()).for_each(&mut *f),

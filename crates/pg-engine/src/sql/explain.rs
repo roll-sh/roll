@@ -1228,8 +1228,7 @@ pub(crate) fn node_exprs<'p>(p: &'p Plan, out: &mut Vec<&'p Expr>) {
                 if let WinFunc::Agg(a) = &c.func {
                     out.extend(a.filter.as_ref());
                 }
-                out.extend(&c.partition_by);
-                out.extend(c.order_by.iter().map(|k| &k.expr));
+                out.extend(c.key_exprs());
             }
         }
         Plan::Limit { limit, offset, .. } => out.extend(limit.iter().chain(offset)),
@@ -2078,8 +2077,7 @@ fn level_keys(p: &Plan, sorted: Option<usize>) -> Vec<bool> {
             out = level_keys(input, sorted);
             out.resize(w, false);
             for c in calls {
-                c.partition_by.iter().for_each(|e| mark(&mut out, e));
-                c.order_by.iter().for_each(|k| mark(&mut out, &k.expr));
+                c.key_exprs().for_each(|e| mark(&mut out, e));
             }
         }
         Plan::Scan(_) => {
@@ -2349,7 +2347,7 @@ fn window_junk(input: &Plan) -> bool {
             | Plan::Context { input, .. } => p = input,
             Plan::Window { calls, .. } => {
                 return calls.iter().any(|c| {
-                    c.partition_by.iter().chain(c.order_by.iter().map(|k| &k.expr)).any(|e| {
+                    c.key_exprs().any(|e| {
                         !super::binder::optimize::pseudo_constant(e)
                             && !over.is_some_and(|exprs| {
                                 exprs.iter().any(|x| x.same_as(e) || matches!((x, e), (Expr::Col(a, _), Expr::Col(b, _)) if a == b))
@@ -7853,7 +7851,7 @@ impl Builder<'_, '_> {
                     {
                         let iw = super::binder::plan_width(wi);
                         let mut keys: Vec<usize> = Vec::new();
-                        for k in calls.iter().flat_map(|w| w.partition_by.iter().chain(w.order_by.iter().map(|o| &o.expr))) {
+                        for k in calls.iter().flat_map(|w| w.key_exprs()) {
                             if let Expr::Col(j, _) = k
                                 && *j < iw
                                 && !keys.contains(j)
@@ -7988,8 +7986,8 @@ impl Builder<'_, '_> {
                             for e in call
                                 .order_by
                                 .iter()
+                                .chain(&call.partition_by)
                                 .map(|k| &k.expr)
-                                .chain(call.partition_by.iter())
                             {
                                 let shown = if let Expr::Col(j, _) = e
                                     && !exprs.iter().any(|x| matches!(x, Expr::Col(i, _) if i == j))
@@ -8323,35 +8321,6 @@ impl Builder<'_, '_> {
             Plan::Sort { input, keys } => {
                 // (A Merge Append's member sorts fully: make_sort_from_pathkeys.)
                 let member_sort = MERGE_MEMBERS.with(|m| m.get());
-                // (The ORDER BY over windows: its items are the first sort group references
-                // the windows are ordered by.)
-                let win_keys: Vec<String> = {
-                    // (Through a DISTINCT of the columns: its sort comes in that order.)
-                    let below = match &**input {
-                        Plan::Distinct { input: di, on: None, .. } => &**di,
-                        p => p,
-                    };
-                    let (exprs, win): (Option<&Vec<Expr>>, &Plan) = match below {
-                        Plan::Project { input: pin, exprs } => (Some(exprs), pin),
-                        p => (None, p),
-                    };
-                    match win {
-                        Plan::Window { input: wi, .. } => {
-                            let iw = super::binder::plan_width(wi);
-                            keys.iter()
-                                .filter_map(|k| {
-                                    let e = match (&k.expr, exprs) {
-                                        (Expr::Col(i, _), Some(ex)) => ex.get(*i)?.clone(),
-                                        (e, _) => e.clone(),
-                                    };
-                                    (e.columns().iter().all(|&c| c < iw)).then(|| format!("{e:?}"))
-                                })
-                                .collect()
-                        }
-                        _ => Vec::new(),
-                    }
-                };
-                WINDOW_ORDER.with(|w| *w.borrow_mut() = win_keys);
                 // An aggregation below may group in this order (its keys by position).
                 self.group_order = sort_group_order(input, keys);
                 self.group_named = sort_group_named(input, keys);
@@ -14286,9 +14255,7 @@ impl Builder<'_, '_> {
             return false;
         }
         calls.iter().all(|c| {
-            c.partition_by
-                .iter()
-                .chain(c.order_by.iter().map(|k| &k.expr))
+            c.key_exprs()
                 .all(|e| {
                     crate::sql::binder::optimize::pseudo_constant(e)
                         || exprs.iter().any(|x| {
@@ -16759,7 +16726,6 @@ impl Builder<'_, '_> {
             .collect();
         let calls = &owned[..];
         // (Taken before the input is converted: its own sorts set their own.)
-        let order_refs: Vec<String> = WINDOW_ORDER.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let tlist_cols: Vec<usize> = WINDOW_TLIST.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let input_sorted = matches!(&**input, Plan::Sort { .. });
         let classes = super::paths::column_classes(input);
@@ -16819,29 +16785,29 @@ impl Builder<'_, '_> {
                 }
             };
             // (A key a WHERE equality makes constant is redundant too: its pathkey goes.)
-            let part_exprs: Vec<&Expr> = call
+            let part_keys: Vec<&SortKey> = call
                 .partition_by
                 .iter()
-                .filter(|e| !crate::sql::binder::optimize::pseudo_constant(e))
-                .filter(|e| !matches!(e, Expr::Col(j, _) if classes.get(*j).is_some_and(|c| c.1)))
+                .filter(|k| !crate::sql::binder::optimize::pseudo_constant(&k.expr))
+                .filter(|k| !matches!(&k.expr, Expr::Col(j, _) if classes.get(*j).is_some_and(|c| c.1)))
                 .collect();
             // (A key carrying its column's collation is the column; its sort shows the
             // collation.)
-            let part: Vec<String> = part_exprs
+            let part: Vec<String> = part_keys
                 .iter()
-                .map(|e| match e {
+                .map(|k| match &k.expr {
                     Expr::Collate(x, _, -1) if matches!(&**x, Expr::Col(..)) => key(x),
                     e => key(e),
                 })
                 .collect();
-            let part_sort: Vec<String> = part_exprs
+            let part_sort: Vec<String> = part_keys
                 .iter()
                 .zip(&part)
-                .map(|(e, p)| match e {
+                .map(|(k, p)| match &k.expr {
                     Expr::Collate(x, n, -1) if matches!(&**x, Expr::Col(..)) => {
-                        format!("{p} COLLATE {}", quote_ident(n))
+                        format!("{p} COLLATE {}{}", quote_ident(n), sort_suffix(k))
                     }
-                    _ => p.clone(),
+                    _ => p.clone() + &sort_suffix(k),
                 })
                 .collect();
             let order: Vec<String> = call
@@ -16851,16 +16817,20 @@ impl Builder<'_, '_> {
                 .collect();
             let mut keys = part_sort.clone();
             keys.extend(order.iter().cloned());
-            let exprs = part_exprs
-                .into_iter()
-                .chain(call.order_by.iter().map(|k| &k.expr));
+            let exprs = part_keys.into_iter().chain(&call.order_by).map(|k| &k.expr);
             // (Keys an equivalence class makes redundant: a constant one, one equal to
             // an earlier key.)
             let mut seen: Vec<usize> = Vec::new();
+            let mut seen_exprs: Vec<&Expr> = Vec::new();
             let sort = keys
                 .iter()
                 .zip(exprs)
                 .filter(|(_, e)| !crate::sql::binder::optimize::pseudo_constant(e))
+                .filter(|&(_, e)| {
+                    let new = matches!(e, Expr::Col(..)) || !seen_exprs.iter().any(|s| s.same_as(e));
+                    seen_exprs.push(e);
+                    new
+                })
                 .filter(|(_, e)| match e {
                     Expr::Col(j, _) => match classes.get(*j) {
                         Some(&(r, konst)) => {
@@ -16899,56 +16869,7 @@ impl Builder<'_, '_> {
         // group references first; one that is a prefix of another after it), so windows
         // needing the same order are adjacent and the stronger order is sorted for first.
         // References go to ORDER BY items, then each window's ORDER BY and PARTITION BY.
-        let mut refs: Vec<String> = order_refs;
-        let mut ref_of = |e: &Expr| {
-            let k = format!("{e:?}");
-            match refs.iter().position(|r| *r == k) {
-                Some(i) => i,
-                None => {
-                    refs.push(k);
-                    refs.len() - 1
-                }
-            }
-        };
-        let mut unique_orders: Vec<Vec<(usize, bool, bool)>> = Vec::new();
-        for w in &wins {
-            let call = w.calls[0];
-            for k in &call.order_by {
-                ref_of(&k.expr);
-            }
-            for e in &call.partition_by {
-                ref_of(e);
-            }
-            let mut u: Vec<(usize, bool, bool)> = Vec::new();
-            for e in &call.partition_by {
-                let x = (ref_of(e), false, false);
-                if !u.contains(&x) {
-                    u.push(x);
-                }
-            }
-            for k in &call.order_by {
-                let x = (ref_of(&k.expr), k.desc, k.nulls_first);
-                if !u.contains(&x) {
-                    u.push(x);
-                }
-            }
-            unique_orders.push(u);
-        }
-        let mut sequence: Vec<usize> = (0..wins.len()).collect();
-        sequence.sort_by(|&a, &b| {
-            use std::cmp::Ordering;
-            for (x, y) in unique_orders[a].iter().zip(&unique_orders[b]) {
-                let o = y
-                    .0
-                    .cmp(&x.0)
-                    .then(x.1.cmp(&y.1).reverse())
-                    .then(x.2.cmp(&y.2).reverse());
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            unique_orders[b].len().cmp(&unique_orders[a].len())
-        });
+        let sequence = super::plan::window_sequence(&wins.iter().map(|w| w.calls[0]).collect::<Vec<_>>());
         // Windows are named by their WINDOW clause name, else w1, w2, … in the order
         // they are computed, skipping names in use (name_active_windows).
         let given: Vec<Option<String>> =
@@ -17098,7 +17019,7 @@ impl Builder<'_, '_> {
             let need = self.needed.get(&key);
             let mut read: Vec<usize> = Vec::new();
             for call in calls {
-                for e in call.partition_by.iter().chain(call.order_by.iter().map(|k| &k.expr)).chain(call.args.iter()) {
+                for e in call.key_exprs().chain(&call.args) {
                     read.extend(e.columns());
                 }
                 if let WinFunc::Agg(a) = &call.func {
@@ -17122,7 +17043,7 @@ impl Builder<'_, '_> {
             // list's order, then the resjunk ones — then the other columns read.)
             let mut keys: Vec<usize> = Vec::new();
             for call in calls {
-                for e in call.partition_by.iter().chain(call.order_by.iter().map(|k| &k.expr)) {
+                for e in call.key_exprs() {
                     if let Expr::Col(col, _) = e
                         && *col < ninput
                         && !keys.contains(col)
@@ -17149,12 +17070,7 @@ impl Builder<'_, '_> {
                 }
             }
             for call in calls {
-                for e in call
-                    .partition_by
-                    .iter()
-                    .chain(call.order_by.iter().map(|k| &k.expr))
-                    .chain(call.args.iter())
-                {
+                for e in call.key_exprs().chain(&call.args) {
                     for col in e.columns() {
                         if col < ninput && !order.contains(&col) {
                             order.push(col);
@@ -17178,7 +17094,7 @@ impl Builder<'_, '_> {
         if self.o.verbose {
             let mut seen: Vec<&Expr> = Vec::new();
             for call in calls {
-                for e in call.partition_by.iter().chain(call.order_by.iter().map(|k| &k.expr)) {
+                for e in call.key_exprs() {
                     if matches!(e, Expr::Col(..))
                         || crate::sql::binder::optimize::pseudo_constant(e)
                         || seen.iter().any(|x| x.same_as(e))
@@ -17300,7 +17216,7 @@ impl Builder<'_, '_> {
             let part_rows = if first.partition_by.is_empty() {
                 rows
             } else {
-                let cols: Vec<ColInfo> = first.partition_by.iter().map(col_of).collect();
+                let cols: Vec<ColInfo> = first.partition_by.iter().map(|k| col_of(&k.expr)).collect();
                 rows / self.num_groups(&cols, rows)
             };
             let peers = if first.order_by.is_empty() {
@@ -19632,7 +19548,6 @@ pub(crate) fn reset_scratch() {
     UNDER_LOCK_ROWS.set(0);
     RULE_RETURNING.with_borrow_mut(|r| *r = None);
     WINDOW_TLIST.with_borrow_mut(|w| w.clear());
-    WINDOW_ORDER.with_borrow_mut(|w| w.clear());
     INH_SCANS.with_borrow_mut(|m| m.clear());
     CTE_ESTIMATES.with_borrow_mut(|m| m.clear());
     CTE_ORDERS.with_borrow_mut(|m| m.clear());
@@ -19750,8 +19665,6 @@ pub(crate) fn cte_order(name: &str) -> Vec<SortKey> {
 thread_local! {
     /// The target list over the windows being converted: the input columns it reads.
     static WINDOW_TLIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The ORDER BY over the windows being converted, as expressions over their input.
-    static WINDOW_ORDER: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The CTEs of the WITH bodies being planned (`push_cte_estimates`).
     static CTE_ESTIMATES: std::cell::RefCell<Vec<(String, f64, Vec<ColInfo>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Beside each CTE_ESTIMATES entry: the CTE's output order (its query's pathkeys, which

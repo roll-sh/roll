@@ -985,7 +985,9 @@ pub enum WinFunc {
 pub struct WindowCall {
     pub func: WinFunc,
     pub args: Vec<Expr>,
-    pub partition_by: Vec<Expr>,
+    /// Sorted as the ORDER BY item of the same expression is, else ascending
+    /// (transformGroupClause).
+    pub partition_by: Vec<SortKey>,
     pub order_by: Vec<SortKey>,
     pub frame: Frame,
     pub ty: DataType,
@@ -1006,6 +1008,99 @@ pub struct WindowCall {
     /// the other entries read. The tuple the Sort below a WindowAgg holds, in this order
     /// (`exec::window::sort_tuple`).
     pub input_target: Option<Arc<[Expr]>>,
+    /// The sort group references (tleSortGroupRef) of its partition keys, then of its ORDER
+    /// BY keys: numbered over the level, its ORDER BY first, then GROUP BY, DISTINCT and the
+    /// windows (`window_sequence`). Empty when nothing set them.
+    pub sort_refs: Arc<[u32]>,
+}
+
+/// select_active_windows: the order the WindowAggs of `wins` (a call of each window) are
+/// computed in, bottom first: by their sort clauses (common_prefix_cmp: higher references
+/// first, one that is a prefix of another after it), so windows needing the same order are
+/// adjacent and the longer order is sorted for first.
+pub fn window_sequence(wins: &[&WindowCall]) -> Vec<usize> {
+    let set = wins.iter().all(|c| c.sort_refs.len() == c.partition_by.len() + c.order_by.len());
+    let refs: Vec<Vec<u32>> = if set { wins.iter().map(|c| c.sort_refs.to_vec()).collect() } else { sort_refs(wins, Vec::new()) };
+    let orders: Vec<Vec<(u32, bool, bool)>> = wins
+        .iter()
+        .zip(&refs)
+        .map(|(c, r)| {
+            let mut u: Vec<(u32, bool, bool)> = Vec::new();
+            for (k, &r) in c.partition_by.iter().chain(&c.order_by).zip(r) {
+                // (uniqueOrder: list_concat_unique.)
+                let x = (r, k.desc, k.nulls_first);
+                if !u.contains(&x) {
+                    u.push(x);
+                }
+            }
+            u
+        })
+        .collect();
+    let mut sequence: Vec<usize> = (0..wins.len()).collect();
+    sequence.sort_by(|&a, &b| {
+        for (x, y) in orders[a].iter().zip(&orders[b]) {
+            let o = y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(y.2.cmp(&x.2));
+            if o.is_ne() {
+                return o;
+            }
+        }
+        // (Equal keys: the WINDOW clause's windows come before those of OVER clauses.)
+        orders[b].len().cmp(&orders[a].len()).then(wins[b].name.is_some().cmp(&wins[a].name.is_some()))
+    });
+    sequence
+}
+
+/// The `sort_refs` of `wins`, windows in the order of the WINDOW clause: the references of
+/// the expressions in `before` come first, then each window's ORDER BY and PARTITION BY keys
+/// (transformWindowDefinitions).
+pub fn sort_refs(wins: &[&WindowCall], before: Vec<Expr>) -> Vec<Vec<u32>> {
+    fn bare(mut e: &Expr) -> &Expr {
+        while let Expr::Collate(x, ..) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        e
+    }
+    let mut refs = before;
+    let mut ref_of = |e: &Expr| match refs.iter().position(|r| bare(r).same_as(bare(e))) {
+        Some(i) => i as u32,
+        None => {
+            refs.push(e.clone());
+            refs.len() as u32 - 1
+        }
+    };
+    wins.iter()
+        .map(|c| {
+            let order: Vec<u32> = c.order_by.iter().map(|k| ref_of(&k.expr)).collect();
+            c.partition_by.iter().map(|k| ref_of(&k.expr)).collect::<Vec<_>>().into_iter().chain(order).collect()
+        })
+        .collect()
+}
+
+impl WindowCall {
+    /// Its partition keys' and ORDER BY keys' expressions.
+    pub fn key_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.partition_by.iter().chain(&self.order_by).map(|k| &k.expr)
+    }
+
+    /// Whether `other` is over the same partitions in the same order.
+    pub fn sorts_as(&self, other: &WindowCall) -> bool {
+        let same = |a: &[SortKey], b: &[SortKey]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.expr.same_as(&b.expr) && a.desc == b.desc && a.nulls_first == b.nulls_first)
+        };
+        same(&self.partition_by, &other.partition_by) && same(&self.order_by, &other.order_by)
+    }
+
+    /// What its input is sorted on: the partition keys, then the ORDER BY's, one of an
+    /// expression sorted on already being redundant (make_pathkeys_for_window).
+    pub fn sort_keys(&self) -> Vec<SortKey> {
+        let mut out: Vec<SortKey> = Vec::new();
+        for k in self.partition_by.iter().chain(&self.order_by) {
+            if !out.iter().any(|x| x.expr.same_as(&k.expr)) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]

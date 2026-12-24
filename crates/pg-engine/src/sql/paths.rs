@@ -5448,11 +5448,7 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
                 }
             }
             for c in calls {
-                c.args
-                    .iter()
-                    .chain(&c.partition_by)
-                    .for_each(|e| mark(&mut n, e));
-                c.order_by.iter().for_each(|k| mark(&mut n, &k.expr));
+                c.args.iter().chain(c.key_exprs()).for_each(|e| mark(&mut n, e));
                 if let crate::sql::plan::WinFunc::Agg(a) = &c.func {
                     a.filter.iter().for_each(|e| mark(&mut n, e));
                 }
@@ -5907,14 +5903,7 @@ impl Planner<'_, '_> {
         // pathkeys, which a GiST or SP-GiST scan's ordering operators may give.
         if let Plan::Window { calls, .. } = p
             && let Some(first) = calls.first()
-            && calls.iter().all(|c| {
-                c.partition_by.len() == first.partition_by.len()
-                    && c.order_by.len() == first.order_by.len()
-                    && c.partition_by.iter().zip(&first.partition_by).all(|(a, b)| a.same_as(b))
-                    && c.order_by.iter().zip(&first.order_by).all(|(a, b)| {
-                        a.expr.same_as(&b.expr) && a.desc == b.desc && a.nulls_first == b.nulls_first
-                    })
-            })
+            && calls.iter().all(|c| c.sorts_as(first))
             && first.partition_by.is_empty()
             && first
                 .order_by
@@ -5938,16 +5927,9 @@ impl Planner<'_, '_> {
         // (generate_orderedappend_paths for the window's pathkeys).
         if let Plan::Window { input, calls } = p
             && let Some(first) = calls.first()
-            && calls.iter().all(|c| {
-                c.partition_by.len() == first.partition_by.len()
-                    && c.order_by.len() == first.order_by.len()
-                    && c.partition_by.iter().zip(&first.partition_by).all(|(a, b)| a.same_as(b))
-                    && c.order_by.iter().zip(&first.order_by).all(|(a, b)| {
-                        a.expr.same_as(&b.expr) && a.desc == b.desc && a.nulls_first == b.nulls_first
-                    })
-            })
+            && calls.iter().all(|c| c.sorts_as(first))
             && !(first.partition_by.is_empty() && first.order_by.is_empty())
-            && first.order_by.iter().all(|k| k.using.is_none())
+            && first.partition_by.iter().chain(&first.order_by).all(|k| k.using.is_none())
             && {
                 let mut q: &Plan = input;
                 while let Plan::Project { input, .. } = q {
@@ -5956,23 +5938,7 @@ impl Planner<'_, '_> {
                 matches!(q, Plan::Append { inh: Some(_), .. })
             }
         {
-            let keys: Vec<SortKey> = first
-                .partition_by
-                .iter()
-                .map(|e| SortKey {
-                    expr: e.clone(),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                })
-                .chain(first.order_by.iter().cloned())
-                .fold(Vec::new(), |mut v: Vec<SortKey>, k| {
-                    // (A key already sorted on: redundant, as a pathkey.)
-                    if !v.iter().any(|x| x.expr.same_as(&k.expr)) {
-                        v.push(k);
-                    }
-                    v
-                });
+            let keys = first.sort_keys();
             let n = child_needs(p, needed).pop().unwrap_or_default();
             let Plan::Window { input, .. } = p else { unreachable!() };
             let mut tmp = Plan::Sort {
@@ -5991,16 +5957,9 @@ impl Planner<'_, '_> {
         // all (get_windowclause_startup_tuples).
         if let Plan::Window { input, calls } = p
             && let Some(first) = calls.first()
-            && calls.iter().all(|c| {
-                c.partition_by.len() == first.partition_by.len()
-                    && c.order_by.len() == first.order_by.len()
-                    && c.partition_by.iter().zip(&first.partition_by).all(|(a, b)| a.same_as(b))
-                    && c.order_by.iter().zip(&first.order_by).all(|(a, b)| {
-                        a.expr.same_as(&b.expr) && a.desc == b.desc && a.nulls_first == b.nulls_first
-                    })
-            })
+            && calls.iter().all(|c| c.sorts_as(first))
             && !(first.partition_by.is_empty() && first.order_by.is_empty())
-            && first.order_by.iter().all(|k| k.using.is_none())
+            && first.partition_by.iter().chain(&first.order_by).all(|k| k.using.is_none())
             && {
                 let mut q: &Plan = input;
                 while let Plan::Project { input, .. } = q {
@@ -6015,17 +5974,7 @@ impl Planner<'_, '_> {
                     crate::sql::plan::FrameBound::UnboundedFollowing | crate::sql::plan::FrameBound::Following(_)
                 )
             });
-            let keys: Vec<SortKey> = first
-                .partition_by
-                .iter()
-                .map(|e| SortKey {
-                    expr: e.clone(),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                })
-                .chain(first.order_by.iter().cloned())
-                .collect();
+            let keys = first.sort_keys();
             let n = child_needs(p, needed).pop().unwrap_or_default();
             let Plan::Window { input, .. } = p else { unreachable!() };
             let mut tmp = Plan::Sort {
@@ -6046,16 +5995,9 @@ impl Planner<'_, '_> {
         // pathkeys being the query's).
         if let Plan::Window { input, calls } = p
             && let Some(first) = calls.first()
-            && calls.iter().all(|c| {
-                c.partition_by.len() == first.partition_by.len()
-                    && c.order_by.len() == first.order_by.len()
-                    && c.partition_by.iter().zip(&first.partition_by).all(|(a, b)| a.same_as(b))
-                    && c.order_by.iter().zip(&first.order_by).all(|(a, b)| {
-                        a.expr.same_as(&b.expr) && a.desc == b.desc && a.nulls_first == b.nulls_first
-                    })
-            })
+            && calls.iter().all(|c| c.sorts_as(first))
             && !(first.partition_by.is_empty() && first.order_by.is_empty())
-            && first.order_by.iter().all(|k| k.using.is_none())
+            && first.partition_by.iter().chain(&first.order_by).all(|k| k.using.is_none())
             && {
                 let mut q: &Plan = input;
                 while let Plan::Project { input, .. } = q {
@@ -6070,23 +6012,7 @@ impl Planner<'_, '_> {
                     crate::sql::plan::FrameBound::UnboundedFollowing | crate::sql::plan::FrameBound::Following(_)
                 )
             });
-            let keys: Vec<SortKey> = first
-                .partition_by
-                .iter()
-                .map(|e| SortKey {
-                    expr: e.clone(),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                })
-                .chain(first.order_by.iter().cloned())
-                .fold(Vec::new(), |mut v: Vec<SortKey>, k| {
-                    // (A key already sorted on: redundant, as a pathkey.)
-                    if !v.iter().any(|x| x.expr.same_as(&k.expr)) {
-                        v.push(k);
-                    }
-                    v
-                });
+            let keys = first.sort_keys();
             let n = child_needs(p, needed).pop().unwrap_or_default();
             let Plan::Window { input, .. } = p else { unreachable!() };
             let mut tmp = Plan::Sort {

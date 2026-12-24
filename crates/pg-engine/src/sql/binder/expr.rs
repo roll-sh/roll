@@ -7255,7 +7255,7 @@ impl Binder<'_, '_> {
         let over = f.over.as_deref().unwrap();
         let (partition_by, order_by, frame) =
             self.in_clause(Clause::Window, |b| b.bind_window_def(over))?;
-        let partition_by = partition_by.iter().map(|e| self.collated_key(e)).collect();
+        let partition_by = partition_by.into_iter().map(|k| SortKey { expr: self.collated_key(&k.expr), ..k }).collect();
         Ok(WindowCall {
             func,
             args,
@@ -7272,6 +7272,7 @@ impl Binder<'_, '_> {
                     .then(|| w.name.clone())
             }),
             input_target: None,
+            sort_refs: Default::default(),
         })
     }
 
@@ -7279,127 +7280,33 @@ impl Binder<'_, '_> {
     pub(crate) fn bind_window_def(
         &mut self,
         w: &pb::WindowDef,
-    ) -> Result<(Vec<Expr>, Vec<SortKey>, Frame)> {
+    ) -> Result<(Vec<SortKey>, Vec<SortKey>, Frame)> {
         // PARTITION BY / ORDER BY may call set-returning functions (they run below the window).
         let saved = std::mem::replace(&mut self.level().st.in_window, false);
-        let r = self.bind_window_def_inner(w);
+        let r = self.bind_window_def_inner(w, usize::MAX);
         self.level().st.in_window = saved;
         r
     }
 
+    /// The named windows nothing is over are analysed too (transformWindowDefinitions).
+    pub(crate) fn check_unused_windows(&mut self) -> Result<()> {
+        for i in 0..self.level().st.named_windows.len() {
+            if !self.level().st.used_windows.contains(&i) {
+                let def = self.level().st.named_windows[i].1.clone();
+                self.in_clause(Clause::Window, |b| b.bind_window_def_inner(&def, i))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// (`seen`: `window_clauses`.)
     fn bind_window_def_inner(
         &mut self,
         w: &pb::WindowDef,
-    ) -> Result<(Vec<Expr>, Vec<SortKey>, Frame)> {
-        // `OVER w` / `OVER (w ...)`: start from the named window.
-        let base_name = if !w.name.is_empty()
-            && w.partition_clause.is_empty()
-            && w.order_clause.is_empty()
-            && w.refname.is_empty()
-        {
-            Some(w.name.clone())
-        } else if !w.refname.is_empty() {
-            Some(w.refname.clone())
-        } else {
-            None
-        };
-        let base = match &base_name {
-            Some(n) => match self
-                .levels
-                .last()
-                .unwrap()
-                .st
-                .named_windows
-                .iter()
-                .find(|(x, _)| x == n)
-            {
-                Some((_, d)) => Some(d.clone()),
-                None => {
-                    return Err(with_pos(
-                        Error::new(
-                            code::UNDEFINED_OBJECT,
-                            format!("window \"{n}\" does not exist"),
-                        ),
-                        w.location,
-                    ));
-                }
-            },
-            None => None,
-        };
-        let (pclause, oclause, frame_opts, start, end): (
-            Vec<Node>,
-            Vec<Node>,
-            i32,
-            Option<Box<Node>>,
-            Option<Box<Node>>,
-        ) = match &base {
-            Some(b) if w.refname.is_empty() => (
-                b.partition_clause.clone(),
-                b.order_clause.clone(),
-                b.frame_options,
-                b.start_offset.clone(),
-                b.end_offset.clone(),
-            ),
-            Some(b) => {
-                if !w.partition_clause.is_empty() {
-                    return Err(with_pos(
-                        Error::new(
-                            code::WINDOWING_ERROR,
-                            format!(
-                                "cannot override PARTITION BY clause of window \"{}\"",
-                                w.refname
-                            ),
-                        ),
-                        w.location,
-                    ));
-                }
-                if !w.order_clause.is_empty() && !b.order_clause.is_empty() {
-                    return Err(with_pos(
-                        Error::new(
-                            code::WINDOWING_ERROR,
-                            format!(
-                                "cannot override ORDER BY clause of window \"{}\"",
-                                w.refname
-                            ),
-                        ),
-                        w.location,
-                    ));
-                }
-                if b.frame_options & FRAMEOPTION_NONDEFAULT != 0 {
-                    return Err(with_pos(
-                        Error::new(
-                            code::WINDOWING_ERROR,
-                            format!(
-                                "cannot copy window \"{}\" because it has a frame clause",
-                                w.refname
-                            ),
-                        )
-                        .hint("Omit the parentheses in this OVER clause."),
-                        w.location,
-                    ));
-                }
-                let order = if w.order_clause.is_empty() {
-                    b.order_clause.clone()
-                } else {
-                    w.order_clause.clone()
-                };
-                (
-                    b.partition_clause.clone(),
-                    order,
-                    w.frame_options,
-                    w.start_offset.clone(),
-                    w.end_offset.clone(),
-                )
-            }
-            None => (
-                w.partition_clause.clone(),
-                w.order_clause.clone(),
-                w.frame_options,
-                w.start_offset.clone(),
-                w.end_offset.clone(),
-            ),
-        };
-        let partition = pclause
+        seen: usize,
+    ) -> Result<(Vec<SortKey>, Vec<SortKey>, Frame)> {
+        let WindowClauses { partition, own_order, order, frame_options, start, end } = self.window_clauses(w, seen)?;
+        let partition = partition
             .iter()
             .map(|p| {
                 let e = self.bind_expr(p)?;
@@ -7412,22 +7319,86 @@ impl Binder<'_, '_> {
             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "could not implement window PARTITION BY")
                 .detail("Window partitioning columns must be of sortable datatypes."));
         }
-        let mut order = Vec::new();
-        for o in &oclause {
+        let mut order_by = Vec::new();
+        for o in &order {
             let Some(NodeEnum::SortBy(sb)) = inner(o) else {
                 continue;
             };
             let e = self.bind_expr(sb.node.as_deref().unwrap())?;
-            order.push(self.sort_key_for(e, sb)?);
+            order_by.push(self.sort_key_for(e, sb)?);
         }
-        let frame = self.bind_frame(
-            frame_opts,
-            start.as_deref(),
-            end.as_deref(),
-            &order,
-            w.location,
-        )?;
-        Ok((partition, order, frame))
+        // transformGroupClause: a key once, sorted as the ORDER BY written beside it sorts it.
+        let mut partition_by: Vec<SortKey> = Vec::new();
+        for e in partition {
+            if partition_by.iter().any(|k| k.expr.same_as(&e)) {
+                continue;
+            }
+            let like = order_by.iter().find(|k| own_order && k.expr.same_as(&e));
+            partition_by.push(SortKey {
+                desc: like.is_some_and(|k| k.desc),
+                nulls_first: like.is_some_and(|k| k.nulls_first),
+                // (A collation is the expression's: `collated_key`.)
+                using: like.filter(|k| k.ordering_op().is_some()).and_then(|k| k.using.clone()),
+                expr: e,
+            });
+        }
+        let frame = self.bind_frame(frame_options, start.as_deref(), end.as_deref(), &order_by, w.location)?;
+        Ok((partition_by, order_by, frame))
+    }
+
+    /// The clauses `w` stands for, with those of the windows it names (transformWindowDefinitions,
+    /// findWindowClause: a definition sees the first `seen` named windows, those before it).
+    fn window_clauses(&mut self, w: &pb::WindowDef, seen: usize) -> Result<WindowClauses> {
+        let plain = !w.name.is_empty() && w.partition_clause.is_empty() && w.order_clause.is_empty() && w.refname.is_empty();
+        let name = match (plain && seen == usize::MAX, w.refname.is_empty()) {
+            (true, _) => &w.name,
+            (false, false) => &w.refname,
+            (false, true) => {
+                return Ok(WindowClauses {
+                    partition: w.partition_clause.clone(),
+                    own_order: true,
+                    order: w.order_clause.clone(),
+                    frame_options: w.frame_options,
+                    start: w.start_offset.clone(),
+                    end: w.end_offset.clone(),
+                });
+            }
+        };
+        let named = self.levels.last().unwrap().st.named_windows.iter().take(seen);
+        let Some((at, def)) = named.enumerate().find(|(_, (n, _))| n == name).map(|(i, (_, d))| (i, d.clone())) else {
+            return Err(with_pos(
+                Error::new(code::UNDEFINED_OBJECT, format!("window \"{name}\" does not exist")),
+                w.location,
+            ));
+        };
+        self.level().st.used_windows.push(at);
+        let base = self.window_clauses(&def, at)?;
+        if w.refname.is_empty() {
+            return Ok(base);
+        }
+        let refuse = |m: String| with_pos(Error::new(code::WINDOWING_ERROR, m), w.location);
+        if !w.partition_clause.is_empty() {
+            return Err(refuse(format!("cannot override PARTITION BY clause of window \"{name}\"")));
+        }
+        if !w.order_clause.is_empty() && !base.order.is_empty() {
+            return Err(refuse(format!("cannot override ORDER BY clause of window \"{name}\"")));
+        }
+        if base.frame_options & FRAMEOPTION_NONDEFAULT != 0 {
+            let e = Error::new(code::WINDOWING_ERROR, format!("cannot copy window \"{name}\" because it has a frame clause"));
+            // (A hint only for a plain `OVER (w)`.)
+            let bare = w.name.is_empty() && w.order_clause.is_empty() && w.frame_options & FRAMEOPTION_NONDEFAULT == 0;
+            return Err(with_pos(if bare { e.hint("Omit the parentheses in this OVER clause.") } else { e }, w.location));
+        }
+        // (The partition list was analysed with its own window's ORDER BY.)
+        let own_order = base.own_order && w.order_clause.is_empty();
+        Ok(WindowClauses {
+            partition: base.partition,
+            own_order,
+            order: if w.order_clause.is_empty() { base.order } else { w.order_clause.clone() },
+            frame_options: w.frame_options,
+            start: w.start_offset.clone(),
+            end: w.end_offset.clone(),
+        })
     }
 
     fn bind_frame(
@@ -10637,6 +10608,17 @@ fn is_arg_ref(e: &Expr) -> bool {
         Expr::Field(r, ..) => is_arg_ref(r),
         _ => false,
     }
+}
+
+/// A window's clauses as written, its named window's put in (`Binder::window_clauses`).
+struct WindowClauses {
+    partition: Vec<Node>,
+    /// `order` is the ORDER BY the partition list was written with.
+    own_order: bool,
+    order: Vec<Node>,
+    frame_options: i32,
+    start: Option<Box<Node>>,
+    end: Option<Box<Node>>,
 }
 
 /// A type without a default btree ordering (ORDER BY, a DISTINCT aggregate's input):

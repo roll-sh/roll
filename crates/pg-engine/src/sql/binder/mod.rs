@@ -631,6 +631,8 @@ pub(crate) struct SelectState {
     pub windows: Vec<WindowCall>,
     pub srfs: Vec<SrfCall>,
     pub named_windows: Vec<(String, pb::WindowDef)>,
+    /// Those of them a call or a used one is over, by index.
+    pub used_windows: Vec<usize>,
     /// Deparse mode: each window function call as written (its name and OVER), by index.
     pub window_defs: Vec<(String, pb::WindowDef)>,
     pub in_agg: bool,

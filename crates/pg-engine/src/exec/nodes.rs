@@ -696,7 +696,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let need = (|| {
                 let mut ex: Vec<&Expr> = Vec::new();
                 for c in calls {
-                    ex.extend(c.args.iter().chain(&c.partition_by).chain(nd::keys(&c.order_by)));
+                    ex.extend(c.args.iter().chain(c.key_exprs()));
                     if let crate::sql::plan::WinFunc::Agg(a) = &c.func {
                         ex.extend(nd::agg_exprs(a)?);
                     }

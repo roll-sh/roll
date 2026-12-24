@@ -1781,7 +1781,7 @@ pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
             };
             Some(
                 (0..width(input))
-                    .map(|j| !calls.iter().all(|w| w.partition_by.iter().any(|e| key(e, j))))
+                    .map(|j| !calls.iter().all(|w| w.partition_by.iter().any(|k| key(&k.expr, j))))
                     .chain(calls.iter().map(|_| true))
                     .collect(),
             )
@@ -1946,8 +1946,8 @@ fn window_pushable(p: &Expr, exprs: &[Expr], window: &Plan) -> bool {
     plain
         && cols.iter().all(|&c| match exprs.get(c) {
             Some(Expr::Col(j, _)) if *j < iw => calls.iter().all(|w| {
-                w.partition_by.iter().any(|e| {
-                    let mut e = e;
+                w.partition_by.iter().any(|k| {
+                    let mut e = &k.expr;
                     while let Expr::Relabel(x, _) = e {
                         e = x;
                     }

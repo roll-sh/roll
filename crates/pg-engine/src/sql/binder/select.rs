@@ -2244,6 +2244,7 @@ impl Binder<'_, '_> {
             }
         }
 
+        self.check_unused_windows()?;
         let mut st = std::mem::take(&mut self.level().st);
         // Per spec, aggregates can't appear in a recursive term (parseCheckAggregates).
         if st.self_ref && !st.aggs.is_empty() {
@@ -2419,11 +2420,7 @@ impl Binder<'_, '_> {
             on_exprs = on_exprs.into_iter().map(tx).collect::<Result<_>>()?;
             for w in &mut windows {
                 w.args = std::mem::take(&mut w.args).into_iter().map(tx).collect::<Result<_>>()?;
-                w.partition_by = std::mem::take(&mut w.partition_by)
-                    .into_iter()
-                    .map(tx)
-                    .collect::<Result<_>>()?;
-                for k in &mut w.order_by {
+                for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
                     k.expr = tx(k.expr.clone())?;
                 }
             }
@@ -2604,11 +2601,7 @@ impl Binder<'_, '_> {
                     .into_iter()
                     .map(tx)
                     .collect::<Result<_>>()?;
-                w.partition_by = std::mem::take(&mut w.partition_by)
-                    .into_iter()
-                    .map(tx_key)
-                    .collect::<Result<_>>()?;
-                for k in &mut w.order_by {
+                for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
                     k.expr = tx_key(k.expr.clone())?;
                 }
                 if let crate::sql::plan::WinFunc::Agg(a) = &mut w.func {
@@ -2679,8 +2672,7 @@ impl Binder<'_, '_> {
                 on_exprs = on_exprs.into_iter().map(renumber).collect();
                 for w in &mut windows {
                     w.args = std::mem::take(&mut w.args).into_iter().map(renumber).collect();
-                    w.partition_by = std::mem::take(&mut w.partition_by).into_iter().map(renumber).collect();
-                    for k in &mut w.order_by {
+                    for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
                         k.expr = renumber(k.expr.clone());
                     }
                     if let crate::sql::plan::WinFunc::Agg(a) = &mut w.func {
@@ -2776,7 +2768,7 @@ impl Binder<'_, '_> {
         };
         if !srfs.is_empty()
             && windows.iter().any(|w| {
-                w.partition_by.iter().any(srf_in) || w.order_by.iter().any(|k| srf_in(&k.expr))
+                w.key_exprs().any(srf_in)
             })
         {
             let (p, pos, _) = srf_stages(plan, std::mem::take(&mut srfs), true)?;
@@ -2798,11 +2790,7 @@ impl Binder<'_, '_> {
                     .into_iter()
                     .map(tx)
                     .collect::<Result<_>>()?;
-                w.partition_by = std::mem::take(&mut w.partition_by)
-                    .into_iter()
-                    .map(tx)
-                    .collect::<Result<_>>()?;
-                for k in &mut w.order_by {
+                for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
                     k.expr = tx(k.expr.clone())?;
                 }
             }
@@ -2828,6 +2816,19 @@ impl Binder<'_, '_> {
                     .into_iter()
                     .map(tx)
                     .collect::<Result<_>>()?;
+            }
+            // (The references of the level's clauses, in the order they are analysed.)
+            let mut before = order_exprs.clone();
+            if grouped {
+                before.extend(groups.iter().enumerate().map(|(i, g)| Expr::Col(i, g.ty())));
+            }
+            before.extend(if distinct_all { tgt_exprs.clone() } else { on_exprs.clone() });
+            let named: Vec<String> = self.level().st.named_windows.iter().map(|w| w.0.clone()).collect();
+            let mut at: Vec<usize> = (0..windows.len()).collect();
+            at.sort_by_key(|&i| windows[i].name.as_ref().and_then(|n| named.iter().position(|x| x == n)).unwrap_or(usize::MAX));
+            let refs = crate::sql::plan::sort_refs(&at.iter().map(|&i| &windows[i]).collect::<Vec<_>>(), before);
+            for (i, r) in at.into_iter().zip(refs) {
+                windows[i].sort_refs = r.into();
             }
             let target = window_input_target(&tgt_exprs, order_exprs.iter().chain(&on_exprs), &windows, nin);
             if let Some(w) = windows.first_mut() {
@@ -8692,7 +8693,7 @@ fn window_input_target<'a>(tgt: &'a [Expr], keys: impl Iterator<Item = &'a Expr>
         e
     }
     let mut tlist: Vec<&Expr> = tgt.iter().collect();
-    let window_keys = || windows.iter().flat_map(|w| w.order_by.iter().map(|k| &k.expr).chain(&w.partition_by));
+    let window_keys = || windows.iter().flat_map(|w| w.order_by.iter().chain(&w.partition_by).map(|k| &k.expr));
     for e in keys.chain(window_keys()) {
         if !tlist.iter().any(|t| bare(t).same_as(bare(e))) {
             tlist.push(e);

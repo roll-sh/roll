@@ -133,59 +133,15 @@ fn window_groups(calls: &[WindowCall]) -> Vec<Vec<usize>> {
     use crate::sql::binder::optimize::pseudo_constant;
     let mut wins: Vec<(String, Vec<usize>)> = Vec::new();
     for (ci, call) in calls.iter().enumerate() {
-        let part: Vec<String> = call.partition_by.iter().filter(|e| !pseudo_constant(e)).map(|e| key_repr(e, false, false)).collect();
-        let order: Vec<String> = call.order_by.iter().map(|k| key_repr(&k.expr, k.desc, k.nulls_first)).collect();
+        let part: Vec<String> = call.partition_by.iter().filter(|k| !pseudo_constant(&k.expr)).map(key_repr).collect();
+        let order: Vec<String> = call.order_by.iter().map(key_repr).collect();
         let spec = format!("{part:?}{order:?}{:?}", call.frame);
         match wins.iter_mut().find(|w| w.0 == spec) {
             Some(w) => w.1.push(ci),
             None => wins.push((spec, vec![ci])),
         }
     }
-    let mut refs: Vec<String> = Vec::new();
-    let mut ref_of = |e: &crate::sql::expr::Expr| {
-        let k = format!("{e:?}");
-        match refs.iter().position(|r| *r == k) {
-            Some(i) => i,
-            None => {
-                refs.push(k);
-                refs.len() - 1
-            }
-        }
-    };
-    let mut unique_orders: Vec<Vec<(usize, bool, bool)>> = Vec::new();
-    for (_, cs) in &wins {
-        let call = &calls[cs[0]];
-        for k in &call.order_by {
-            ref_of(&k.expr);
-        }
-        for e in &call.partition_by {
-            ref_of(e);
-        }
-        let mut u: Vec<(usize, bool, bool)> = Vec::new();
-        for e in &call.partition_by {
-            let x = (ref_of(e), false, false);
-            if !u.contains(&x) {
-                u.push(x);
-            }
-        }
-        for k in &call.order_by {
-            let x = (ref_of(&k.expr), k.desc, k.nulls_first);
-            if !u.contains(&x) {
-                u.push(x);
-            }
-        }
-        unique_orders.push(u);
-    }
-    let mut sequence: Vec<usize> = (0..wins.len()).collect();
-    sequence.sort_by(|&a, &b| {
-        for (x, y) in unique_orders[a].iter().zip(&unique_orders[b]) {
-            let o = y.0.cmp(&x.0).then(x.1.cmp(&y.1).reverse()).then(x.2.cmp(&y.2).reverse());
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        unique_orders[b].len().cmp(&unique_orders[a].len())
-    });
+    let sequence = crate::sql::plan::window_sequence(&wins.iter().map(|w| &calls[w.1[0]]).collect::<Vec<_>>());
     sequence.into_iter().map(|wi| std::mem::take(&mut wins[wi].1)).collect()
 }
 
@@ -194,31 +150,13 @@ fn window_groups(calls: &[WindowCall]) -> Vec<Vec<usize>> {
 /// its input is sorted on (partition keys, then order keys). None when a partition key
 /// compares under a nondeterministic collation.
 fn active_windows(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<(Vec<usize>, Vec<NeedKey>)>> {
-    use crate::sql::binder::optimize::pseudo_constant;
-    let mut out = Vec::new();
-    for calls_of in window_groups(calls) {
-        let call0 = &calls[calls_of[0]];
-        let part_exprs: Vec<crate::sql::expr::Expr> = call0.partition_by.iter().filter(|e| !pseudo_constant(e)).cloned().collect();
-        let colls = partition_collations(&part_exprs, ctx);
-        let mut need: Vec<NeedKey> = Vec::new();
-        for (e, coll) in part_exprs.into_iter().zip(colls) {
-            if coll.is_some() {
-                return None;
-            }
-            let repr = key_repr(&e, false, false);
-            if !need.iter().any(|k| k.repr == repr) {
-                need.push(NeedKey { key: SortKey { expr: e, desc: false, nulls_first: false, using: None }, coll: None, repr });
-            }
-        }
-        for k in call0.order_by.iter().filter(|k| !pseudo_constant(&k.expr)) {
-            let repr = key_repr(&k.expr, k.desc, k.nulls_first);
-            if !need.iter().any(|x| x.repr == repr) {
-                need.push(NeedKey { key: k.clone(), coll: None, repr });
-            }
-        }
-        out.push((calls_of, need));
-    }
-    Some(out)
+    window_groups(calls)
+        .into_iter()
+        .map(|calls_of| {
+            let (need, nparts) = need_keys(&calls[calls_of[0]], ctx);
+            need[..nparts].iter().all(|k| k.coll.is_none()).then_some((calls_of, need))
+        })
+        .collect()
 }
 
 /// The calls past work_mem as PostgreSQL's plan computes them: for each window (in
@@ -409,7 +347,7 @@ impl WindowNode {
     pub fn presorted(mut self, keys: &[SortKey]) -> Self {
         self.presorted = keys
             .iter()
-            .map(|k| key_repr(&k.expr, k.desc, k.nulls_first))
+            .map(key_repr)
             .collect();
         self
     }
@@ -685,19 +623,12 @@ fn record_streamed(st: &Stores, (disk, bytes): (bool, i64), sort: Option<&std::s
 /// would: the order of equal keys is tuplesort's, and EXPLAIN ANALYZE's Sort line its) and,
 /// with partition keys, reads it a partition at a time (`streamed_partitions`).
 pub(super) fn sort_keys_for(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<SortKey>> {
-    let keys = window_keys(calls, true, ctx)?.0;
+    window_keys(calls, true, ctx)?;
+    let keys = need_keys(&calls[0], ctx).0;
     if keys.iter().any(|k| k.coll.is_some()) {
         return None;
     }
-    let mut out: Vec<SortKey> = keys.into_iter().map(|k| k.key).collect();
-    let mut seen: Vec<String> = out.iter().map(|k| key_repr(&k.expr, k.desc, k.nulls_first)).collect();
-    for k in calls[0].order_by.iter().filter(|k| !crate::sql::binder::optimize::pseudo_constant(&k.expr)) {
-        let r = key_repr(&k.expr, k.desc, k.nulls_first);
-        if !seen.contains(&r) {
-            seen.push(r);
-            out.push(k.clone());
-        }
-    }
+    let out: Vec<SortKey> = keys.into_iter().map(|k| k.key).collect();
     (!out.is_empty()).then_some(out)
 }
 
@@ -763,7 +694,7 @@ pub(super) fn level_sort_tuple(input: &crate::sql::plan::Plan) -> Option<std::rc
     };
     let mut hidden: Vec<&Expr> = Vec::new();
     for c in calls {
-        for e in c.order_by.iter().map(|k| &k.expr).chain(&c.partition_by) {
+        for e in c.order_by.iter().chain(&c.partition_by).map(|k| &k.expr) {
             // (A constant key is an entry too, `ORDER BY 1`: findTargetlistEntrySQL99 adds
             // it, and only the pathkeys leave it out.)
             if !exprs.iter().any(|x| x.same_as(e)) && !hidden.iter().any(|h| h.same_as(e)) {
@@ -804,52 +735,46 @@ fn window_keys(calls: &[WindowCall], unpartitioned: bool, ctx: &ExecCtx) -> Opti
     use crate::sql::binder::optimize::pseudo_constant;
     let first = calls.first()?;
     let spec = |c: &WindowCall| {
-        let part: Vec<String> = c.partition_by.iter().filter(|e| !pseudo_constant(e)).map(|e| key_repr(e, false, false)).collect();
-        let order: Vec<String> = c.order_by.iter().map(|k| key_repr(&k.expr, k.desc, k.nulls_first)).collect();
+        let part: Vec<String> = c.partition_by.iter().filter(|k| !pseudo_constant(&k.expr)).map(key_repr).collect();
+        let order: Vec<String> = c.order_by.iter().map(key_repr).collect();
         format!("{part:?}{order:?}{:?}", c.frame)
     };
     let s0 = spec(first);
     if calls.iter().any(|c| spec(c) != s0) {
         return None;
     }
-    let part_exprs: Vec<crate::sql::expr::Expr> = first.partition_by.iter().filter(|e| !pseudo_constant(e)).cloned().collect();
-    if part_exprs.is_empty() && !unpartitioned {
+    let (mut keys, nparts) = need_keys(first, ctx);
+    if nparts == 0 && !unpartitioned {
         return None;
     }
-    let mut need: Vec<String> = Vec::new();
-    for e in &part_exprs {
-        let r = key_repr(e, false, false);
-        if !need.contains(&r) {
-            need.push(r);
-        }
-    }
-    let nparts = need.len();
-    for k in first.order_by.iter().filter(|k| !pseudo_constant(&k.expr)) {
-        let r = key_repr(&k.expr, k.desc, k.nulls_first);
-        if !need.contains(&r) {
-            need.push(r);
-        }
-    }
-    let colls = partition_collations(&part_exprs, ctx);
-    let mut keys: Vec<NeedKey> = Vec::new();
-    for (e, coll) in part_exprs.into_iter().zip(colls) {
-        let repr = key_repr(&e, false, false);
-        if keys.iter().any(|k| k.repr == repr) {
-            continue;
-        }
-        keys.push(NeedKey {
-            key: SortKey { expr: e, desc: false, nulls_first: false, using: None },
-            coll,
-            repr,
-        });
-    }
-    debug_assert_eq!(keys.len(), nparts);
+    let need = keys.iter().map(|k| k.repr.clone()).collect();
+    keys.truncate(nparts);
     Some((keys, need))
 }
 
+/// What a window's input is sorted on (`WindowCall::sort_keys`, without the constant ones):
+/// the partition keys, how many they are, then the ORDER BY's.
+fn need_keys(call: &WindowCall, ctx: &ExecCtx) -> (Vec<NeedKey>, usize) {
+    use crate::sql::binder::optimize::pseudo_constant;
+    let parts: Vec<&SortKey> = call.partition_by.iter().filter(|k| !pseudo_constant(&k.expr)).collect();
+    let colls = partition_collations(&parts, ctx);
+    let mut need: Vec<NeedKey> = Vec::new();
+    let mut add = |k: &SortKey, coll| {
+        if !need.iter().any(|x| x.key.expr.same_as(&k.expr)) {
+            need.push(NeedKey { key: k.clone(), coll, repr: key_repr(k) });
+        }
+        need.len()
+    };
+    let nparts = parts.into_iter().zip(colls).map(|(k, c)| add(k, c)).last().unwrap_or(0);
+    for k in call.order_by.iter().filter(|k| !pseudo_constant(&k.expr)) {
+        add(k, None);
+    }
+    (need, nparts)
+}
+
 /// A sort key as the window planning compares them.
-fn key_repr(e: &crate::sql::expr::Expr, desc: bool, nulls_first: bool) -> String {
-    format!("{e:?}/{desc}/{nulls_first}")
+fn key_repr(k: &SortKey) -> String {
+    format!("{:?}/{}/{}", k.expr, k.desc, k.nulls_first)
 }
 
 /// A key a window's sort needs: a partition key (compared under its collation when that
@@ -862,7 +787,10 @@ struct NeedKey {
 
 fn cmp_need(a: &Value, b: &Value, k: &NeedKey, ctx: &ExecCtx) -> Result<Ordering> {
     match (&k.coll, a.is_null() || b.is_null()) {
-        (Some(c), false) => Ok(crate::types::collation::cmp_values(c, a, b)),
+        (Some(c), false) => {
+            let o = crate::types::collation::cmp_values(c, a, b);
+            Ok(if k.key.desc { o.reverse() } else { o })
+        }
         _ => compare_values(a, b, &k.key, ctx),
     }
 }
@@ -957,7 +885,6 @@ fn run_windows(
     mut store: Option<&mut Stores>,
     ctx: &ExecCtx,
 ) -> Result<Vec<usize>> {
-    use crate::sql::binder::optimize::pseudo_constant;
     let n = rows.len();
     let mut order: Vec<usize> = (0..n).collect();
     let mut sorted: Vec<String> = presorted.to_vec();
@@ -967,41 +894,8 @@ fn run_windows(
     let mut done: Vec<usize> = Vec::new();
     for (si, calls_of) in window_groups(calls).into_iter().enumerate() {
         let call0 = &calls[calls_of[0]];
-        let part_exprs: Vec<&crate::sql::expr::Expr> = call0
-            .partition_by
-            .iter()
-            .filter(|e| !pseudo_constant(e))
-            .collect();
-        let colls = partition_collations(
-            &part_exprs.iter().map(|e| (*e).clone()).collect::<Vec<_>>(),
-            ctx,
-        );
-        let mut need: Vec<NeedKey> = Vec::new();
-        for (e, coll) in part_exprs.iter().zip(colls) {
-            let repr = key_repr(e, false, false);
-            if !need.iter().any(|k| k.repr == repr) {
-                need.push(NeedKey {
-                    key: SortKey {
-                        expr: (*e).clone(),
-                        desc: false,
-                        nulls_first: false,
-                        using: None,
-                    },
-                    coll,
-                    repr,
-                });
-            }
-        }
-        for k in call0.order_by.iter().filter(|k| !pseudo_constant(&k.expr)) {
-            let repr = key_repr(&k.expr, k.desc, k.nulls_first);
-            if !need.iter().any(|x| x.repr == repr) {
-                need.push(NeedKey {
-                    key: k.clone(),
-                    coll: None,
-                    repr,
-                });
-            }
-        }
+        let (need, npart) = need_keys(call0, ctx);
+        let part_exprs: Vec<&crate::sql::expr::Expr> = need[..npart].iter().map(|k| &k.key.expr).collect();
         let common = need
             .iter()
             .zip(&sorted)
@@ -1065,41 +959,20 @@ fn run_windows(
             sorted = need.iter().map(|k| k.repr.clone()).collect();
         }
         // Partitions: runs of rows whose partition keys are equal.
-        let npart = need
-            .iter()
-            .take_while(|k| part_exprs.iter().any(|e| key_repr(e, false, false) == k.repr))
-            .count();
         let pcols = plain_cols(&part_exprs, rows);
         let pvals: Vec<Value> = match pcols {
             Some(_) => Vec::new(),
             None => key_vals(&part_exprs, rows, |j| order[j], ctx)?,
         };
         let pw = part_exprs.len();
-        let pkeys: Vec<&NeedKey> = need.iter().take(npart).collect();
-        // (Each partition key's comparison, found once rather than per row.)
-        let pk: Vec<Option<&NeedKey>> = part_exprs
-            .iter()
-            .map(|e| {
-                let r = key_repr(e, false, false);
-                pkeys.iter().find(|k| k.repr == r).copied()
-            })
-            .collect();
         // (Rows at positions `a` and `b` of the order.)
         let same_part = |a: usize, b: usize| -> Result<bool> {
-            for (i, k) in pk.iter().enumerate() {
+            for (i, k) in need[..npart].iter().enumerate() {
                 let (x, y) = (
                     key_at(&pcols, rows, &pvals, pw, order[a], a, i),
                     key_at(&pcols, rows, &pvals, pw, order[b], b, i),
                 );
-                let o = match k {
-                    Some(k) => cmp_need(x, y, k, ctx)?,
-                    None => match (x, y) {
-                        (Value::Text(a), Value::Text(b)) if part_exprs[i].is_bpchar() => {
-                            crate::types::text::bpchar_trim(a).cmp(crate::types::text::bpchar_trim(b))
-                        }
-                        _ => x.cmp_total(y),
-                    },
-                };
+                let o = cmp_need(x, y, k, ctx)?;
                 if o != Ordering::Equal {
                     return Ok(false);
                 }
@@ -2378,12 +2251,12 @@ fn snapshot_result(
 
 /// The collations partitioning keys carry (as a COLLATE the binder put on them).
 fn partition_collations(
-    keys: &[crate::sql::expr::Expr],
+    keys: &[&SortKey],
     ctx: &ExecCtx,
 ) -> Vec<Option<std::sync::Arc<crate::types::collation::Collation>>> {
     let mut cat = None;
     keys.iter()
-        .map(|k| match k {
+        .map(|k| match &k.expr {
             crate::sql::expr::Expr::Collate(_, name, _) => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
                 crate::types::collation::by_name(cat, name).filter(|c| !c.bytewise())
