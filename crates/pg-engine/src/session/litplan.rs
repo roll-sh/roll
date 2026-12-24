@@ -1223,6 +1223,15 @@ pub(crate) fn candidates(stmt: &Node, cat: &Cat, tables: &[Arc<Table>]) -> Optio
                 from.quals(q)?;
             }
             s.where_clause.as_deref().map_or(Some(()), |w| from.quals(w))?;
+            // (A parameter that is a LIMIT's or OFFSET's too: the plan is made for that many rows.)
+            let limits = |p: i32| {
+                [&s.limit_count, &s.limit_offset].into_iter().filter_map(|n| n.as_deref()).any(|n| {
+                    crate::sql::nodewalk::any(n, &mut |x| matches!(&x.node, Some(NodeEnum::ParamRef(r)) if r.number == p))
+                })
+            };
+            if from.values.iter().any(|(_, v)| matches!(v, Slot::Param(p) if limits(*p))) {
+                return None;
+            }
         }
         _ => return None,
     }
@@ -1343,6 +1352,16 @@ impl<'a> Joined<'a> {
         if (0..self.tables.len()).any(|t| !self.rels.iter().any(|r| r.1 == t)) {
             return None;
         }
+        // (Two values of a join that are one constant are one equivalence class's
+        // (process_equivalence finds the constant already a member), which joins its
+        // relations or removes one, remove_useless_self_joins; two different ones aren't.)
+        if self.rels.len() > 1
+            && let Some((_, first)) = self.values.first()
+            && !self.values.iter().all(|(_, v)| matches!(v, Slot::Param(_)) && v == first)
+            && self.values.len() > 1
+        {
+            return None;
+        }
         let mut seen: Vec<(usize, usize)> = Vec::new();
         for (c, v) in &self.values {
             if seen.contains(c) {
@@ -1435,6 +1454,24 @@ fn value_free_column(cat: &Cat, table: &Table, col: usize) -> bool {
         })
     };
     if table.indexes.iter().filter_map(|o| cat.indexes.get(o)).any(implied) {
+        return false;
+    }
+    // (A virtual generated column is its expression, estimated from the columns that reads.)
+    if table.columns[col].virtual_gen {
+        return false;
+    }
+    // (Compared as another type the column is an expression, `(col)::numeric`, which an index
+    // on that expression has statistics for.)
+    let common = |ix: &Arc<crate::catalog::Index>| {
+        ix.columns.iter().enumerate().any(|(i, c)| match &c.key {
+            crate::catalog::IndexKey::Expr(e) => {
+                (e.contains(name.as_str()) || name.contains('"'))
+                    && crate::sql::costs::col_stats(cat, ix.oid, i).is_some_and(|s| s.slots.iter().any(|sl| sl.kind == 1))
+            }
+            _ => false,
+        })
+    };
+    if table.indexes.iter().filter_map(|o| cat.indexes.get(o)).any(common) {
         return false;
     }
     if unique_column(cat, table, col) {

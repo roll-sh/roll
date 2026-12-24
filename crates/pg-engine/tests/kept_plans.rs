@@ -1030,3 +1030,56 @@ fn each_bind_replaces_the_unnamed_portal() {
     a.sync().unwrap();
     a.query("COMMIT").unwrap();
 }
+
+/// A value compared with a virtual generated column or with a column cast to the value's type
+/// is estimated from another expression's statistics; one that is a LIMIT too decides how many
+/// rows the plan is made for.
+#[test]
+fn no_plan_is_kept_for_a_value_estimated_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "elsewhere");
+    for q in [
+        "SET max_parallel_workers_per_gather = 0",
+        "CREATE TABLE a (id int PRIMARY KEY, b int)",
+        "CREATE TABLE d (aid int, x int, v int GENERATED ALWAYS AS (aid) VIRTUAL)",
+        "CREATE TABLE e (aid int, x int)",
+        "CREATE TABLE l (aid bigint, x int)",
+        "ALTER TABLE e ALTER aid SET STATISTICS 0",
+        "ALTER TABLE l ALTER aid SET STATISTICS 0",
+        "INSERT INTO a SELECT g, g FROM generate_series(1, 30000) g",
+        "INSERT INTO d SELECT CASE WHEN g % 10 = 0 THEN 1 ELSE g END, g FROM generate_series(1, 30000) g",
+        "INSERT INTO e SELECT aid, x FROM d",
+        "INSERT INTO l SELECT 1 + g % 30, g FROM generate_series(1, 9000) g",
+        "CREATE INDEX d_aid ON d (aid)",
+        "CREATE INDEX e_num ON e ((aid::numeric))",
+        "CREATE INDEX l_aid ON l (aid)",
+        "CREATE INDEX l_x ON l (x)",
+        "VACUUM ANALYZE a",
+        "VACUUM ANALYZE d",
+        "VACUUM ANALYZE e",
+        "VACUUM ANALYZE l",
+        "SET plan_cache_mode = force_custom_plan",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let (kept, custom) = (s.kept_plan_uses(), s.generic_custom_uses());
+    let v = |v: &str| format!("SELECT count(a.b) FROM a JOIN d ON d.x = a.id WHERE d.v = {v}");
+    let e = |v: &str| format!("SELECT count(a.b) FROM a JOIN e ON e.x = a.id WHERE e.aid = {v}");
+    for k in [7, 8, 11, 1] {
+        let want = Some(Value::Int8(if k == 1 { 3001 } else { 1 }));
+        assert_eq!(one(&mut s, &v(&k.to_string())), want);
+        assert_eq!(one(&mut s, &e(&format!("{k}.0"))), want);
+        ext(&mut s, "", &v("$1"), &[Some(&k.to_string())]).unwrap();
+        ext(&mut s, "", &e("$1::numeric"), &[Some(&k.to_string())]).unwrap();
+    }
+    // (One key twice is one row: 18.6 removes the self join.)
+    for (i, j) in [(1, 2), (3, 4), (5, 6), (7, 7)] {
+        let q = |i: &str, j: &str| format!("SELECT p.b, q.b FROM a p JOIN a q ON p.b = q.b WHERE p.id = {i} AND q.id = {j}");
+        assert_eq!(s.query(&q(&i.to_string(), &j.to_string())).unwrap().last().unwrap().rows.len(), (i == j) as usize);
+        ext(&mut s, "", &q("$1", "$2"), &[Some(&i.to_string()), Some(&j.to_string())]).ok();
+    }
+    for k in ["2", "3", "3000"] {
+        ext(&mut s, "", "SELECT x FROM l WHERE aid = $1 ORDER BY x LIMIT $1", &[Some(k)]).unwrap();
+    }
+    assert_eq!((s.kept_plan_uses() - kept, s.generic_custom_uses() - custom), (0, 0));
+}
