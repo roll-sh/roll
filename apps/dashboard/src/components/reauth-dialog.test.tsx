@@ -28,3 +28,31 @@ it("a change that needs a fresh proof asks for it, runs again once confirmed, an
   expect(again).toHaveBeenCalledTimes(1);
   await waitFor(() => expect(screen.queryByText("Confirm it's you")).toBeNull());
 });
+
+it("somebody with only GitHub confirms by signing in with it again, and only as themselves", async () => {
+  vi.spyOn(accountsApi, "reauthInfo").mockResolvedValueOnce({ fresh_until: 0, methods: [] }).mockResolvedValue({ fresh_until: Date.now() + 60_000, methods: [] });
+  const me = vi.spyOn(accountsApi, "me").mockResolvedValue({ id: "usr_maya", identities: [{ provider: "github", login: "maya", email: "maya@acme.test" }] } as never);
+  const start = vi.spyOn(accountsApi, "oauthStart").mockResolvedValue({ url: "https://github.test/authorize" });
+  const popup = { location: { href: "" }, close: vi.fn() };
+  vi.spyOn(window, "open").mockReturnValue(popup as never);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ status: "anonymous" }))));
+  render(<ReauthDialog />);
+  const refused = Object.assign(new Error("reauth"), { code: "reauth_required" });
+
+  const change = vi.fn().mockRejectedValueOnce(refused).mockResolvedValueOnce("made");
+  let result: Promise<unknown> = Promise.resolve();
+  act(() => void (result = withReauth(change)));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm with GitHub" }));
+  await expect(result).resolves.toBe("made");
+  expect(start).toHaveBeenCalledWith("github", { return_to: "/signin?step=confirmed" });
+  expect(popup.location.href).toBe("https://github.test/authorize");
+  expect(popup.close).toHaveBeenCalled();
+
+  const theirs = vi.fn().mockRejectedValue(refused);
+  act(() => void withReauth(theirs).catch(() => {}));
+  const button = await screen.findByRole("button", { name: "Confirm with GitHub" });
+  me.mockResolvedValue({ id: "usr_sam", identities: [] } as never);
+  fireEvent.click(button);
+  await screen.findByText(/signed in somebody else/, undefined, { timeout: 4000 });
+  expect(theirs).toHaveBeenCalledTimes(1);
+});
