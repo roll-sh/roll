@@ -31,3 +31,5 @@ SELECT a.v, b.w FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.id IS NULL ORDER BY 
 SELECT a.v, count(b.id) FROM a LEFT JOIN b ON a.id = b.a_id GROUP BY a.v ORDER BY a.v;
 WITH x AS (SELECT * FROM a WHERE id < 3) SELECT x.v, b.w FROM x JOIN b ON x.id = b.a_id ORDER BY 1, 2;
 SELECT * FROM (a JOIN b ON a.id = b.a_id) j(i, vv, bid) ORDER BY bid;
+SELECT 1 FROM a JOIN b ON a.id = b.a_id JOIN a x USING (id);
+SELECT 1 FROM a x JOIN (a JOIN b ON a.id = b.a_id) USING (id);

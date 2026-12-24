@@ -6665,12 +6665,8 @@ impl Binder<'_, '_> {
                     ..Default::default()
                 };
                 for n in &using {
-                    let lcol = find_unique_col(&lscope, n).ok_or_else(|| {
-                        Error::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" specified in USING clause does not exist in left table"))
-                    })?;
-                    let rcol = find_unique_col(&rscope, n).ok_or_else(|| {
-                        Error::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" specified in USING clause does not exist in right table"))
-                    })?;
+                    let lcol = using_col(&lscope, n, "left")?;
+                    let rcol = using_col(&rscope, n, "right")?;
                     // Both sides' columns are read (markVarForSelectPriv).
                     self.note_col(lcol.table, lcol.attnum);
                     self.note_col(rcol.table, rcol.attnum);
@@ -7350,21 +7346,16 @@ fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<St
     Some(out)
 }
 
-fn find_unique_col(s: &Scope, name: &str) -> Option<ScopeCol> {
-    let found: Vec<&ScopeCol> = s
-        .rels
-        .iter()
-        .flat_map(|r| {
-            r.cols
-                .iter()
-                .filter(|c| !c.hidden && !c.merged && c.name == name)
-        })
-        .collect();
-    if found.len() == 1 {
-        Some(found[0].clone())
-    } else {
-        None
+/// The column of a USING clause in its `side` table (transformFromClauseItem).
+fn using_col(s: &Scope, name: &str, side: &str) -> Result<ScopeCol> {
+    let mut found = s.rels.iter().flat_map(|r| &r.cols).filter(|c| !c.hidden && !c.merged && c.name == name);
+    let col = found.next().ok_or_else(|| {
+        Error::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in {side} table"))
+    })?;
+    if found.next().is_some() {
+        return Err(Error::new(code::AMBIGUOUS_COLUMN, format!("common column name \"{name}\" appears more than once in {side} table")));
     }
+    Ok(col.clone())
 }
 
 fn mark_merged(s: &mut Scope, name: &str) {
