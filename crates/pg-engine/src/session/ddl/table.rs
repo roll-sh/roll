@@ -7272,7 +7272,8 @@ impl Ddl<'_, '_> {
             self.rewrite_later(t.oid, 4);
         }
         // Without a rewrite, what rows stored before the column was added show stays too.
-        if let Some(m) = missing.filter(|_| !self.rewrites.contains(&t.oid)) {
+        // (A partitioned table has no rows and keeps none, whatever USING makes of it.)
+        if let Some(m) = missing.filter(|_| t.partkey.is_none() && !self.rewrites.contains(&t.oid)) {
             let mut row = vec![Value::Null; old.columns.len()];
             row[idx] = m;
             t.columns[idx].missing = Some(eval(&conv, &row, self.ctx)?);
@@ -7407,8 +7408,16 @@ impl Ddl<'_, '_> {
                     && a.collation == b.collation
                     && (a.ty == b.ty || a.ty.oid() == b.ty.oid() && !a.ty.is_array() || matches!((&a.ty, &b.ty), (Text | Varchar(_), Text | Varchar(_))))
             })
+            // (An index with an expression or a predicate over a column is built again, as
+            // CheckIndexCompatible has it: `f(v)` can be another function for the new type,
+            // or one replaced since.)
             && old.indexes.iter().chain(&old.pkey_index).all(|i| {
-                self.cat.index(*i).is_some_and(|ix| ix.valid && !ix.not_ready && ix.check_xmin == 0)
+                self.cat.index(*i).is_some_and(|ix| {
+                    let uses = |e: &str| columns.iter().any(|&c| view_mentions(e, &old.columns[c].name));
+                    ix.valid && !ix.not_ready && ix.check_xmin == 0
+                        && !ix.predicate.as_deref().is_some_and(uses)
+                        && !ix.columns.iter().any(|c| matches!(&c.key, IndexKey::Expr(e) if uses(e)))
+                })
             })
     }
 

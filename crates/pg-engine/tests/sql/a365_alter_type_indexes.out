@@ -1,0 +1,169 @@
+> CREATE SCHEMA a365_ati
+-- CREATE SCHEMA
+
+> SET search_path = a365_ati
+-- SET
+
+> CREATE FUNCTION f(varchar) RETURNS text IMMUTABLE LANGUAGE sql AS $$ SELECT 'vc:' || $1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f(text) RETURNS text IMMUTABLE LANGUAGE sql AS $$ SELECT 'tx:' || $1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p(varchar) RETURNS bool IMMUTABLE LANGUAGE sql AS $$ SELECT $1 > 'a3' $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p(text) RETURNS bool IMMUTABLE LANGUAGE sql AS $$ SELECT $1 <= 'a3' $$
+-- CREATE FUNCTION
+
+> CREATE TABLE t (id int, v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, 'a' || g FROM generate_series(1, 9) g
+-- INSERT 0 9
+
+> CREATE INDEX i ON t (f(v))
+-- CREATE INDEX
+
+> CREATE INDEX j ON t (id) WHERE p(v)
+-- CREATE INDEX
+
+> ALTER TABLE t ALTER v TYPE text
+-- ALTER TABLE
+
+> SELECT pg_get_indexdef('i'::regclass), pg_get_indexdef('j'::regclass)
+pg_get_indexdef:text | pg_get_indexdef:text
+CREATE INDEX i ON a365_ati.t USING btree (f(v)) | CREATE INDEX j ON a365_ati.t USING btree (id) WHERE p(v)
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT id FROM t WHERE f(v) = 'tx:a7'
+id:int4
+7
+-- SELECT 1
+
+> SELECT id FROM t WHERE f(v) = 'vc:a7'
+id:int4
+-- SELECT 0
+
+> SELECT id FROM t WHERE p(v) ORDER BY id
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> CREATE FUNCTION g(int) RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT $1 $$
+-- CREATE FUNCTION
+
+> CREATE TABLE u (id int, v int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT g, g FROM generate_series(1, 9) g
+-- INSERT 0 9
+
+> CREATE UNIQUE INDEX k ON u (g(v))
+-- CREATE INDEX
+
+> CREATE OR REPLACE FUNCTION g(int) RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT -$1 $$
+-- CREATE FUNCTION
+
+> ALTER TABLE u ALTER v TYPE int
+-- ALTER TABLE
+
+> SELECT id FROM u WHERE g(v) = -7
+id:int4
+7
+-- SELECT 1
+
+> SELECT id FROM u WHERE g(v) = 7
+id:int4
+-- SELECT 0
+
+> CREATE OR REPLACE FUNCTION g(int) RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT 1 $$
+-- CREATE FUNCTION
+
+> DO $$ BEGIN ALTER TABLE u ALTER v TYPE int; EXCEPTION WHEN unique_violation THEN RAISE NOTICE '%', SQLERRM; END $$
+NOTICE 00000: could not create unique index "k"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE TABLE c (id int, v text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1, 'a'), (2, 'B'), (3, 'c'), (4, 'D'), (5, 'e')
+-- INSERT 0 5
+
+> CREATE INDEX ci ON c (v)
+-- CREATE INDEX
+
+> ALTER TABLE c ALTER v TYPE text COLLATE "C"
+-- ALTER TABLE
+
+> SELECT id, v FROM c ORDER BY v
+id:int4 | v:text
+2 | B
+4 | D
+1 | a
+3 | c
+5 | e
+-- SELECT 5
+
+> SELECT id, v FROM c WHERE v > 'C' ORDER BY v
+id:int4 | v:text
+4 | D
+1 | a
+3 | c
+5 | e
+-- SELECT 4
+
+> SELECT id FROM c WHERE v = 'B'
+id:int4
+2
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> CREATE TABLE pt (id int, o int NOT NULL) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100)
+-- CREATE TABLE
+
+> ALTER TABLE pt ADD c int DEFAULT 5
+-- ALTER TABLE
+
+> ALTER TABLE pt ALTER c TYPE int8 USING 1 / (c - 5)
+-- ALTER TABLE
+
+> CREATE FUNCTION nn(int, int8) RETURNS int8 LANGUAGE plpgsql AS $$ BEGIN IF $1 IS NULL THEN RAISE EXCEPTION 'null o'; END IF; RETURN $1 * $2; END $$
+-- CREATE FUNCTION
+
+> INSERT INTO pt SELECT g, g, 3 FROM generate_series(1, 3) g
+-- INSERT 0 3
+
+> ALTER TABLE pt ADD d int DEFAULT 5
+-- ALTER TABLE
+
+> UPDATE pt SET d = NULL WHERE id = 2
+-- UPDATE 1
+
+> ALTER TABLE pt ALTER d TYPE int8 USING nn(o, d)
+-- ALTER TABLE
+
+> SELECT * FROM pt ORDER BY id
+id:int4 | o:int4 | c:int8 | d:int8
+1 | 1 | 3 | 5
+2 | 2 | 3 | NULL
+3 | 3 | 3 | 15
+-- SELECT 3
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365_ati CASCADE
+-- DROP SCHEMA
+

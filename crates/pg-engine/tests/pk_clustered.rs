@@ -583,3 +583,27 @@ fn nondeterministic_duplicates() {
     assert_eq!(rows(&mut s, "SELECT v FROM pk WHERE s = 'aBc'"), ["[Int4(1)]"]);
     engine.shutdown();
 }
+
+/// A change of layout that rolls back leaves the table's pages as they were: rows written after it go
+/// where they go in a twin nobody altered.
+#[test]
+fn a_rolled_back_switch_keeps_the_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let ends = ["", "BEGIN;\nALTER TABLE k SET (roll_pk_clustered = true);\nROLLBACK", "BEGIN;\nSAVEPOINT a;\nALTER TABLE k SET (roll_pk_clustered = true);\nROLLBACK TO a;\nCOMMIT"];
+    let mut left = Vec::new();
+    for end in ends {
+        run(&mut s, "DROP TABLE IF EXISTS k;\nCREATE TABLE k (id int8 PRIMARY KEY, x int, w text);\n\
+            INSERT INTO k SELECT 301 - g, g, repeat('z', 100) FROM generate_series(1, 300) g;\n\
+            DELETE FROM k WHERE id % 4 = 0;\nUPDATE k SET x = 0 WHERE id % 3 = 0");
+        run(&mut s, end);
+        let mut now = rows(&mut s, "SELECT pg_relation_size('k')");
+        // (Which row takes which place goes by the scan's order, the old keys' after a rollback.)
+        now.extend(rows(&mut s, "WITH u AS (UPDATE k SET x = 9 WHERE id < 20 RETURNING ctid) SELECT ctid FROM u ORDER BY ctid"));
+        now.extend(rows(&mut s, "SELECT id, ctid FROM k WHERE id >= 20 ORDER BY id"));
+        left.push(now);
+    }
+    assert_eq!(left[1], left[0], "ROLLBACK");
+    assert_eq!(left[2], left[0], "ROLLBACK TO");
+}

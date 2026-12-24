@@ -42168,6 +42168,12 @@ Tests: golden `a365_ctid_kept`, `big_tables` `alters_without_a_rewrite_keep_the_
 UPDATE and CURRENT OF find rows by key, not ctid; the last two are in the golden with MERGE.
 `tools/full-suite.sh` runs `tools/random-joins.py` on each head: 5,000 queries, new seeds, about two minutes. What
 differs is in the result's first line and `random-joins.tsv`. It reverts nothing: a new seed finds old bugs too.
+From its review (cand/a365-27b; 145,580 random statements, no row or NULL lost): an index with an expression or a
+predicate over the column is built again (CheckIndexCompatible), and USING isn't evaluated for a partitioned table.
+The `stay` path (int4 to oid, ADD of a virtual column) takes 3 times as long as storing the rows anew did (no bulk
+sink), and a REPEATABLE READ transaction from before it gets 40001 on rows it leaves alone: 18.6 stores nothing there.
+After a rolled back SET (roll_pk_clustered) a scan reads the heap in the old keys' order, not by ctid. A duplicate found by
+an ALTER's index build is `Key (g(v))=`, 18.6 `Key (s.g(v))=` (it builds under an empty search_path).
 Open: past the model, a rolled back UPDATE leaves the row showing the aborted version's ctid (`EstHeap::moved` has no
 undo); `DROP TABLE pg_temp.x` without a temporary schema is 42P01 here, 3F000 in 18.6.
 
