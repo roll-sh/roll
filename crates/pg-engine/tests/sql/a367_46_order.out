@@ -1,0 +1,131 @@
+> create table a367_46o as select k i, case when k % 2 = 0 then chr(97 + (k * 5) % 4) else chr(65 + (k * 3) % 4) end c from generate_series(1, 20) k
+-- SELECT 20
+
+> select i, c, sum(i) over (order by c collate "und-x-icu", i), sum(i) over (order by c collate "C", i) from a367_46o
+i:int4 | c:text | sum:int8 | sum:int8
+4 | a | 4 | 104
+8 | a | 12 | 112
+12 | a | 24 | 124
+16 | a | 40 | 140
+20 | a | 60 | 160
+3 | B | 63 | 3
+7 | B | 70 | 10
+11 | B | 81 | 21
+15 | B | 96 | 36
+19 | B | 115 | 55
+2 | c | 117 | 162
+6 | c | 123 | 168
+10 | c | 133 | 178
+14 | c | 147 | 192
+18 | c | 165 | 210
+1 | D | 166 | 56
+5 | D | 171 | 61
+9 | D | 180 | 70
+13 | D | 193 | 83
+17 | D | 210 | 100
+-- SELECT 20
+
+> select i, c, sum(i) over (order by c collate "C", i), sum(i) over (order by c collate "und-x-icu", i) from a367_46o
+i:int4 | c:text | sum:int8 | sum:int8
+3 | B | 3 | 63
+7 | B | 10 | 70
+11 | B | 21 | 81
+15 | B | 36 | 96
+19 | B | 55 | 115
+1 | D | 56 | 166
+5 | D | 61 | 171
+9 | D | 70 | 180
+13 | D | 83 | 193
+17 | D | 100 | 210
+4 | a | 104 | 4
+8 | a | 112 | 12
+12 | a | 124 | 24
+16 | a | 140 | 40
+20 | a | 160 | 60
+2 | c | 162 | 117
+6 | c | 168 | 123
+10 | c | 178 | 133
+14 | c | 192 | 147
+18 | c | 210 | 165
+-- SELECT 20
+
+> select i, c, rank() over w1, rank() over w2 from a367_46o window w2 as (order by c collate "C" desc, i), w1 as (order by i % 7, i)
+i:int4 | c:text | rank:int8 | rank:int8
+2 | c | 6 | 1
+6 | c | 18 | 2
+10 | c | 10 | 3
+14 | c | 2 | 4
+18 | c | 14 | 5
+4 | a | 12 | 6
+8 | a | 4 | 7
+12 | a | 16 | 8
+16 | a | 8 | 9
+20 | a | 20 | 10
+1 | D | 3 | 11
+5 | D | 15 | 12
+9 | D | 7 | 13
+13 | D | 19 | 14
+17 | D | 11 | 15
+3 | B | 9 | 16
+7 | B | 1 | 17
+11 | B | 13 | 18
+15 | B | 5 | 19
+19 | B | 17 | 20
+-- SELECT 20
+
+> explain (costs off) select rank() over w1, rank() over w2 from a367_46o window w2 as (order by c), w1 as (order by i)
+QUERY PLAN:text
+WindowAgg
+  Window: w2 AS (ORDER BY c ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: c
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY i ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: i
+                    ->  Seq Scan on a367_46o
+-- EXPLAIN
+
+> explain (costs off) select rank() over (order by i, i desc) from a367_46o
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (ORDER BY i ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: i
+        ->  Seq Scan on a367_46o
+-- EXPLAIN
+
+> select i from a367_46o where i < 3 window w as (order by i rows between 1.5 preceding and current row) order by i
+i:int4
+1
+2
+-- SELECT 2
+
+> select i, sum(i) over (order by i rows between 1.5 preceding and current row) from a367_46o where i < 5
+i:int4 | sum:int8
+1 | 1
+2 | 3
+3 | 6
+4 | 9
+-- SELECT 4
+
+> select i, sum(i) over (order by i groups between 0.4::float8 preceding and 1.6::real following) from a367_46o where i < 5
+i:int4 | sum:int8
+1 | 6
+2 | 9
+3 | 7
+4 | 4
+-- SELECT 4
+
+> select i, sum(i) over (order by i rows between null::numeric preceding and current row) from a367_46o where i < 5
+ERROR 22004: frame starting offset must not be null
+
+> select i, sum(i) over (order by i rows between 'x'::text preceding and current row) from a367_46o where i < 5
+ERROR 42804: argument of ROWS must be type bigint, not type text (at 48)
+
+> select i from a367_46o window w as (order by i groups between true preceding and current row)
+ERROR 42804: argument of GROUPS must be type bigint, not type boolean (at 63)
+
+> drop table a367_46o
+-- DROP TABLE
+

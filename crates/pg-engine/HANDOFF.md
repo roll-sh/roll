@@ -14041,6 +14041,15 @@ end by letting a CREATE TABLE AS that must fail succeed. Of 6,853 fuzz queries w
 
 Don't take it up again without a new idea for telling which calls have effects.
 
+From its review (cand/a367-46e): keys that differ by a COLLATE as written are two sort references; a frame past work_mem
+is fed with the states out of the partition (it cost 30-47% more CPU than before, now about 15% less); ROWS and GROUPS
+offsets are coerced as LIMIT's; a repeated ORDER BY key is dropped; the WINDOW clause's order counts. The unit
+tests sample a partition's size every 4 rows: at 256 their small partitions never streamed.
+
+Open, also before this: EXPLAIN shows a window's key under a written COLLATE as `(c)` and leaves COLLATE "C" out (18.6:
+`((c)::text) COLLATE "C"`, ORDER BY's own is right); an ungrouped column in an unused window is accepted (18.6: 42803) and such a window's ORDER BY
+is never run; an unnamed window equal to a named one doesn't take its place; array_agg(.. ORDER BY ..) OVER () is accepted.
+
 Open: an unused window column of a FROM subquery is still computed, so it can fail the query; the executor sorts again for
 an ORDER BY the last window's sort gives (other ties under a LIMIT); equal windows of different names show as one;
 GROUP BY keys aren't reordered for the ORDER BY above windows; a backward index scan for NULLS FIRST isn't tried.

@@ -744,23 +744,33 @@ impl Part {
                     }
                 }
             }
-            while !stands && self.upto < e {
-                ctx.check()?;
-                let p = self.upto;
-                self.upto += 1;
-                if self.excluded(spec, p) {
-                    continue;
-                }
-                self.at(SCAN, p)?;
-                let row = match &self.disk {
-                    Some(d) => &d.cursors[SCAN].row,
-                    None => &self.rows[p - self.deleted],
-                };
-                for ((f, c), st) in spec.funcs.iter().zip(calls).zip(self.states.iter_mut()) {
-                    if let (Func::Agg(AggMode::Restart), WinFunc::Agg(agg), Some(st)) = (f, &c.func, st) {
+            if !stands && self.upto < e {
+                // (Out of the partition while they are fed: the rows are read from it.)
+                let mut states = std::mem::take(&mut self.states);
+                let mut fed: Vec<_> = spec
+                    .funcs
+                    .iter()
+                    .zip(calls)
+                    .zip(states.iter_mut())
+                    .filter_map(|((f, c), st)| match (f, &c.func, st) {
+                        (Func::Agg(AggMode::Restart), WinFunc::Agg(agg), Some(st)) => Some((agg, st)),
+                        _ => None,
+                    })
+                    .collect();
+                for p in self.upto..e {
+                    if p.is_multiple_of(256) {
+                        ctx.check_now()?;
+                    }
+                    if self.excluded(spec, p) {
+                        continue;
+                    }
+                    let row = self.at(SCAN, p)?;
+                    for (agg, st) in &mut fed {
                         feed(agg, st, row, ctx)?;
                     }
                 }
+                self.states = states;
+                self.upto = e;
             }
         }
         for (ci, (f, c)) in spec.funcs.iter().zip(calls).enumerate() {

@@ -2823,9 +2823,9 @@ impl Binder<'_, '_> {
                 before.extend(groups.iter().enumerate().map(|(i, g)| Expr::Col(i, g.ty())));
             }
             before.extend(if distinct_all { tgt_exprs.clone() } else { on_exprs.clone() });
-            let named: Vec<String> = self.level().st.named_windows.iter().map(|w| w.0.clone()).collect();
+            let named: Vec<&String> = st.named_windows.iter().map(|w| &w.0).collect();
             let mut at: Vec<usize> = (0..windows.len()).collect();
-            at.sort_by_key(|&i| windows[i].name.as_ref().and_then(|n| named.iter().position(|x| x == n)).unwrap_or(usize::MAX));
+            at.sort_by_key(|&i| windows[i].name.as_ref().and_then(|n| named.iter().position(|x| *x == n)).unwrap_or(usize::MAX));
             let refs = crate::sql::plan::sort_refs(&at.iter().map(|&i| &windows[i]).collect::<Vec<_>>(), before);
             for (i, r) in at.into_iter().zip(refs) {
                 windows[i].sort_refs = r.into();

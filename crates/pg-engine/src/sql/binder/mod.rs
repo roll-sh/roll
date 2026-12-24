@@ -2908,7 +2908,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     /// `coerce_to_specific_type`: an assignment coercion, or "argument of X must be type …".
-    fn coerce_specific(&mut self, e: Expr, to: &DataType, what: &str, n: &pb::Node) -> Result<Expr> {
+    pub(crate) fn coerce_specific(&mut self, e: Expr, to: &DataType, what: &str, n: &pb::Node) -> Result<Expr> {
         self.coerce_with(e, to, CastContext::Assignment, &|from| {
             Error::new(
                 code::DATATYPE_MISMATCH,

@@ -7325,7 +7325,11 @@ impl Binder<'_, '_> {
                 continue;
             };
             let e = self.bind_expr(sb.node.as_deref().unwrap())?;
-            order_by.push(self.sort_key_for(e, sb)?);
+            // (A key once: addTargetToSortList.)
+            let key = self.sort_key_for(e, sb)?;
+            if !order_by.iter().any(|k: &SortKey| k.expr.same_as(&key.expr)) {
+                order_by.push(key);
+            }
         }
         // transformGroupClause: a key once, sorted as the ORDER BY written beside it sorts it.
         let mut partition_by: Vec<SortKey> = Vec::new();
@@ -7438,8 +7442,8 @@ impl Binder<'_, '_> {
             let e = b.in_clause(Clause::WindowFrame(name), |b| b.bind_expr(n))?;
             let at = super::ast::location(n);
             let (e, construct) = match unit {
-                FrameUnit::Rows => (b.coerce_implicit(e, &DataType::Int8)?, "ROWS"),
-                FrameUnit::Groups => (b.coerce_implicit(e, &DataType::Int8)?, "GROUPS"),
+                FrameUnit::Rows => (b.coerce_specific(e, &DataType::Int8, "ROWS", n)?, "ROWS"),
+                FrameUnit::Groups => (b.coerce_specific(e, &DataType::Int8, "GROUPS", n)?, "GROUPS"),
                 FrameUnit::Range => {
                     if order.len() != 1 {
                         return Err(with_pos(

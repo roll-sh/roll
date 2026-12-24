@@ -57,8 +57,8 @@ struct Big {
 }
 
 /// (One tuple's size a sample: a size every 16th row cost a window that fits 0.5% of its
-/// instructions.)
-const SAMPLE: usize = 256;
+/// instructions. The unit tests' partitions are small.)
+const SAMPLE: usize = if cfg!(test) { 4 } else { 256 };
 
 impl Big {
     /// The partition's `n`th row, `row`, is read: whether it is past work_mem by now.

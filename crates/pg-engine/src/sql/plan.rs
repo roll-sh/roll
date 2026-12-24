@@ -1054,8 +1054,10 @@ pub fn window_sequence(wins: &[&WindowCall]) -> Vec<usize> {
 /// the expressions in `before` come first, then each window's ORDER BY and PARTITION BY keys
 /// (transformWindowDefinitions).
 pub fn sort_refs(wins: &[&WindowCall], before: Vec<Expr>) -> Vec<Vec<u32>> {
+    // (A COLLATE as written makes another target list entry; one the binder added, at a
+    // location below 0, doesn't.)
     fn bare(mut e: &Expr) -> &Expr {
-        while let Expr::Collate(x, ..) | Expr::Relabel(x, _) = e {
+        while let Expr::Collate(x, _, i32::MIN..0) | Expr::Relabel(x, _) = e {
             e = x;
         }
         e
