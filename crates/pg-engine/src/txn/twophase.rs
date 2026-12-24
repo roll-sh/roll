@@ -1010,6 +1010,28 @@ mod tests {
         e.shutdown();
     }
 
+    /// The statistics a prepared ANALYZE wrote, or ALTER TYPE dropped, are its COMMIT PREPARED's
+    /// after a restart too, also when others' DDL committed since.
+    #[test]
+    fn recovered_statistics_are_the_prepared_ones() {
+        for (mine, want) in [("UPDATE a SET i = 7; ANALYZE a", "1"), ("ALTER TABLE a ALTER i TYPE text", "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut s = connect(&e, 1);
+            s.query("CREATE TABLE a (i int); INSERT INTO a SELECT generate_series(1, 100); ANALYZE a").unwrap();
+            s.query(&format!("BEGIN; {mine}; PREPARE TRANSACTION 'p'")).unwrap();
+            s.query("CREATE TABLE other (i int)").unwrap();
+            drop(s);
+            e.shutdown();
+            let e = open(dir.path());
+            let mut s = connect(&e, 1);
+            s.query("COMMIT PREPARED 'p'").unwrap();
+            assert_eq!(get(&mut s, "SELECT n_distinct::int FROM pg_stats WHERE tablename = 'a'"), want, "{mine}");
+            drop(s);
+            e.shutdown();
+        }
+    }
+
     /// A state record from before it had what its catalog changes started from.
     #[test]
     fn a_state_record_without_its_base_still_commits() {

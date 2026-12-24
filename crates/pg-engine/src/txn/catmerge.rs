@@ -193,7 +193,16 @@ pub fn recovered(
         c.reindex();
         Ok(c)
     };
-    let base = make(cur, hb, was.unwrap_or_default())?;
+    // (A record nobody changed since stays `cur`'s own entry: `merge` compares entries by
+    // pointer, and would take one read again for another's change, whose statistics win.)
+    let mut since = Vec::new();
+    for (tag, oid, v) in was.unwrap_or_default() {
+        let old = v.as_deref().map(serde_json::from_slice::<Value>).transpose().map_err(|e| crate::error::internal(e.to_string()))?;
+        if persist::record_json(cur, tag, oid)? != old {
+            since.push((tag, oid, v));
+        }
+    }
+    let base = make(cur, hb, since)?;
     let mine = make(&base, hm, changes)?;
     Ok((base, mine))
 }

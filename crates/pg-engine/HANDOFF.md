@@ -47944,6 +47944,10 @@ header lists kept the database from opening. Older records: as before.
 Refused at six steps, spilled or not, finished both ways, also after a restart.
 Not solved: a real catalog conflict is refused on every try, so its rows can only
 be rolled back. Locks on catalog rows as 18.6 takes them come next (a364-51).
+From its review (-49b): a recovered transaction's base keeps the current catalog's own
+records where nothing changed since, or merge, which compares statistics by pointer, dropped
+what the prepared ANALYZE wrote (18.6 keeps it). The review refused at 14 steps, with real
+full disks, failed syncs under a group leader and power cuts: nothing lost or applied twice.
 
 **The lock behind a sequence's new file** (a364-47b, 2026-12-23, after review).
 new_seq_file fails unless the transaction holds the sequence's lock: ALTER
