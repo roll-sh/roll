@@ -633,3 +633,12 @@ SELECT count(*) FROM v | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t 
 SELECT count(*) FROM v | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
 SELECT count(*) FROM v | CREATE VIEW v2 AS SELECT a FROM v | ok
 SELECT count(*) FROM v | GRANT SELECT ON v TO ro1 | ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | waits, ok
+CREATE POLICY p2 ON t USING (false) | CREATE POLICY p2 ON t USING (false) | waits, ERR 42710 policy "p2" for table "t" already exists
+CREATE STATISTICS ns ON a, b FROM t | CREATE STATISTICS ns ON a, b FROM t | waits, ERR 42710 statistics object "ns" already exists
+CREATE TABLE lk (LIKE t INCLUDING ALL) | CREATE TABLE lk (LIKE t INCLUDING ALL) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE TABLE tc1() INHERITS (t) | CREATE TABLE tc1() INHERITS (t) | waits, ERR 42P07 relation "tc1" already exists
+CREATE VIEW nv AS SELECT a FROM t | CREATE VIEW nv AS SELECT a FROM t | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
+CREATE VIEW v2 AS SELECT a FROM v | CREATE VIEW v2 AS SELECT a FROM v | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"

@@ -8,6 +8,7 @@ setup
   CREATE TABLE drl (a int, b int);
   CREATE TABLE drl_u (a int, b int);
   CREATE INDEX drl_i ON drl (a);
+  CREATE TABLE drl_p (a int PRIMARY KEY);
   CREATE FUNCTION drl_f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
   CREATE TRIGGER drl_g BEFORE INSERT ON drl FOR EACH ROW EXECUTE FUNCTION drl_f();
   CREATE VIEW drl_v AS SELECT a FROM drl_u;
@@ -18,7 +19,7 @@ teardown
 {
   DROP SCHEMA drl_s CASCADE;
   DROP VIEW IF EXISTS drl_v;
-  DROP TABLE IF EXISTS drl, drl_u, drl_old, drl_kid CASCADE;
+  DROP TABLE IF EXISTS drl, drl_u, drl_old, drl_kid, drl_p CASCADE;
   DROP FUNCTION drl_f() CASCADE;
 }
 
@@ -39,6 +40,8 @@ step rb1	{ ROLLBACK TO s; }
 step pol1	{ CREATE POLICY p1 ON drl USING (true); }
 step rule1	{ CREATE RULE r1 AS ON DELETE TO drl DO INSTEAD NOTHING; }
 step upol1	{ CREATE POLICY p1 ON drl_u USING (true); }
+step lock1	{ LOCK TABLE drl_p; }
+step kid1	{ CREATE TABLE drl_kid (x int); }
 teardown	{ DROP VIEW IF EXISTS drl_w; }
 
 session s2
@@ -49,6 +52,7 @@ step stat2	{ CREATE STATISTICS drl_st ON a, b FROM drl; }
 step ren2	{ ALTER TABLE drl RENAME a TO y; }
 step mv2	{ ALTER TABLE drl SET SCHEMA drl_s; }
 step kid2	{ CREATE TABLE drl_kid () INHERITS (drl); }
+step fk2	{ CREATE TABLE drl_kid (a int REFERENCES drl_p); }
 step view2	{ CREATE VIEW drl_v2 AS SELECT * FROM drl; }
 step vrep2	{ CREATE OR REPLACE VIEW drl_v AS SELECT b, a FROM drl_u; }
 step trig2	{ ALTER TRIGGER drl_g ON drl RENAME TO drl_h; }
@@ -102,6 +106,9 @@ permutation b1 vswap1 vrep2 c1 show3
 # The lock on the one that had it is let go.
 permutation b1 swap1 b2 pol2 c1 old3 c2
 permutation b1 swap1 b2 sp2 trig2 c1 rb2 old3 c2
+# The name a statement gives is taken while it waits for a lock.
+permutation b1 read1 kid1 kid2 c1 show3
+permutation b1 lock1 kid1 fk2 c1 show3
 # None has.
 permutation b1 drop1 pol2 c1 show3
 permutation b1 drop1 dtab2 c1 show3
