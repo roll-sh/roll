@@ -47931,6 +47931,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**A refused COMMIT PREPARED keeps the transaction** (a364-49, 2026-12-24).
+It lost the gid and the rows whenever the commit failed before its WAL record
+(a catalog conflict, a full disk). commit_in now returns there without ending
+the ids or locks of a prepared transaction, and finish_prepared puts back what
+the commit took, the writes from the state record. ROLLBACK PREPARED likewise.
+A failure whose outcome is unknown (failed sync) still stops the server.
+The state record also holds the catalog records its DDL started from. Recovery
+rebuilds both catalogs and leaves the merge to the commit. Before, a restart put
+the prepared version over what others had committed since, and a conflict in the
+header lists kept the database from opening. Older records: as before.
+Refused at six steps, spilled or not, finished both ways, also after a restart.
+Not solved: a real catalog conflict is refused on every try, so its rows can only
+be rolled back. Locks on catalog rows as 18.6 takes them come next (a364-51).
+
 **The lock behind a sequence's new file** (a364-47b, 2026-12-23, after review).
 new_seq_file fails unless the transaction holds the sequence's lock: ALTER
 SEQUENCE ... SET LOGGED took none, and its commit put its copy over others'
