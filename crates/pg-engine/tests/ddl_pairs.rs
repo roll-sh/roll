@@ -4,7 +4,7 @@
 //!
 //!     <first> | <second> | ok, waits, ok, ERR <code> <message> or waits, ERR ...
 //!
-//! They are the pairs that differed before DDL locked what it names as 18.6 does, and every
+//! They are pairs that differed before DDL locked what it names as 18.6 does, and every
 //! statement of `tools/ddl-pairs.py` at least once first and once second; that script runs all
 //! 10,655 pairs of its groups against any server. Record them again from a reference:
 //!
