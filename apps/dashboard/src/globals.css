@@ -1717,10 +1717,50 @@ body {
   display: none;
 }
 
-/* Many machines on one canvas: one with nothing on it keeps its name, state, size and price (and
-   anything that needs doing), so all of them read on one screen. */
-[data-fleet] [data-card] [data-spare] {
+/* Many machines on one canvas (docs/code/agents.md, "A fleet"): a machine's card keeps its name,
+   state, size, price and what it's using (and anything that needs doing), and everything on it
+   stacks under it in one frame, so all of them read on one screen. */
+[data-card][data-tiled] :is([data-spare], [data-body]:not(:has(> :not([data-spare])))) {
   display: none;
+}
+[data-card][data-tiled] [data-head]:not(:has(+ [data-body] > :not([data-spare]))) {
+  border-bottom-color: transparent;
+  border-radius: 11px;
+}
+[data-fleet]:not([data-phone]) [data-card][data-tiled]:is([data-kind="request"], [data-kind="subagent"]) [data-drag] {
+  width: 272px !important;
+}
+[data-card][data-framed]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: -7px;
+  left: -7px;
+  width: calc(var(--frame-w) + 14px);
+  height: calc(var(--frame-h) + 14px);
+  border: 1px solid var(--line-2);
+  border-radius: 17px;
+  background: color-mix(in oklab, var(--panel) 55%, var(--canvas));
+  pointer-events: none;
+}
+/* Pointing at a gateway's card: the machines that don't go through it step back. */
+[data-fleet] [data-card] {
+  transition: opacity 180ms ease-out 80ms;
+}
+[data-fleet] [data-card][data-aside] {
+  opacity: 0.28;
+}
+/* Zoomed out, a machine's meters are what's left to read on it: thicker, as the identity edges are. */
+[data-brief] [data-card] [data-meter],
+[data-brief] [data-card] [data-meter] * {
+  visibility: visible;
+}
+[data-brief] [data-meter] {
+  scale: 1 2;
+  transform-origin: bottom;
+}
+[data-greek] [data-meter] {
+  scale: 1 5;
 }
 
 @media (prefers-reduced-motion: reduce) {

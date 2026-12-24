@@ -202,12 +202,14 @@ One WebSocket per daemon, `GET /v1/code/agents/connect` with `Authorization: Bea
 
 ```
 daemon → relay   hello {protocol, info}                 first frame
-relay  → daemon  welcome {machine, owner, resume_from}
+relay  → daemon  welcome {machine, owner, resume_from, usage_every?}
 daemon → relay   entities {items: [{seq, entity}]}     batched, ordered by seq
 relay  → daemon  ack {seq}                              relay has persisted up to seq
 relay  → daemon  notice {message}                       for the user (records over the quota);
                                                         `roll agent up` prints it
 daemon → relay   delta {delta}                          ephemeral
+daemon → relay   usage {usage}                          ephemeral; every `usage_every` seconds,
+                                                        never to a relay that didn't ask
 relay  → daemon  command {id, by, command, grant?}      by: who sent it (owner / agent name);
                                                         grant: git access for this command
                                                         ("Agents in roll code")
@@ -228,6 +230,14 @@ each `open` from what's stored, and closes a stream when either link drops. Only
 `forward.listen {forward, target, endpoint?}` (a loopback port on the machine, kept across
 restarts; answers `forward`) and `forward.close {forward}`; the commands route refuses them, like
 `pool.*`.
+
+**Usage.** While it's connected, a daemon says what its machine is using every `usage_every` seconds
+(3): its CPU since the last one, memory, and the disk its home is on (`agent_proto::MachineUsage`,
+`agent-host/src/usage.rs`). In a container with limits of its own (cgroup v2) it's the container's,
+of its limits; else the machine's. The relay bounds the numbers and passes them to the owner's event
+streams (`usage`, no cursor): it stores nothing, and they never count as activity, so an idle sandbox
+still falls asleep. A machine's card shows them (`components/agents/machine-usage.tsx`) once its
+daemon names `machine.usage` among its features; an older one shows none until it's updated.
 
 **The mirror's quota.** The relay keeps at most 250,000 records and 512 MB of record JSON per
 machine, and 2 GB over all of an owner's machines (`store::QUOTA`; counted from the records
@@ -2416,16 +2426,20 @@ The surface has three views:
     ripple or busy sweep there, the sweep fading out over 220 px as it nears it, and none over the
     canvas's controls.
   - **A fleet.** With more than five machines (`FLEET`; an agent rents sandboxes to build and test
-    on) one column of them is a strip nobody can read, so they wrap (`CanvasShape.fleet`). Machines
-    with projects are laid out as ever, in more than one column if that shows more. The rest are
-    tiles in columns, in the room beside and under them (`Wraps.tiles`): name, state, size and
-    price, with anything that needs doing (a sign-in, an error); what's `data-spare` is left to
-    machine settings. A terminal is a short card under its machine, what it runs, how it ended (a
-    failed one is red) and its last line, which follows the output; a click opens it to type in, and
-    "Fold the terminal" puts it back. Only a machine that's up is asked for its output. The lines to
-    the access cards show for the card last pointed at, and always while one is joining or failed: all
-    of them at once covered the machines. A fleet's pan and zoom are remembered apart.
-    `?demo=fleet` shows one.
+    on), a machine as a tree is a row three cards wide, and 25 of them a strip nobody can read. So
+    each is a tile (`CanvasShape.tile`, `data-tiled`): its card, its projects as labels, its agents in
+    two lines each and its terminals stacked close under it, in one frame (`Placement.frames`), and the
+    tiles fill the room in columns (`Wraps.tiles`). Its card keeps the name, state, size, price and
+    what it's using, with anything that needs doing (a sign-in, an error); what's `data-spare` is left
+    to machine settings. A machine with more than three projects (`TILE_PROJECTS`), or one that shares
+    a project with another machine, keeps its tree, the tiles beside and under it. A terminal says what it
+    runs, how it ended (a failed one is red) and its last line, which follows the output; a click opens
+    it to type in, and "Fold the terminal" puts it back. Only a machine that's up is asked for its output.
+    A tile's header has the icon of each access card it goes through (`ViaMarks`; red when it couldn't
+    join). Pointing at a machine draws its lines; pointing at an access card dims the machines that don't
+    go through it, as a line to each covered them; one that's joining or failed always shows its line.
+    A fleet's pan and zoom are remembered apart. Zoomed out, the meters thicken, so where the work is
+    still reads. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many.
   - **Sections.** In a project's space each status group is a section: its header row (dot, name
     at a title's size, count, a hairline as wide as its cards) with its cards in a grid under it,
     flush left; no edge from the header to each card, and an edge into it meets its label, never

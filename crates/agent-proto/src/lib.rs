@@ -1314,8 +1314,10 @@ pub mod feature {
     /// first. The relay sends an agent's fork, message or edit of a `full_access` thread only to a
     /// daemon that names it.
     pub const AGENT_CEILING: &str = "thread.agent_ceiling";
+    /// It says what the machine is using (`DaemonFrame::Usage`).
+    pub const USAGE: &str = "machine.usage";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, USAGE];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -3123,6 +3125,37 @@ pub enum Delta {
     Terminal { terminal: TerminalId, data: String },
 }
 
+/// What a machine is using right now (docs/code/agents.md, "Usage"): sent every few seconds while
+/// it's connected, shown live and never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineUsage {
+    /// Percent of all its CPUs since the last one (0 to 100).
+    pub cpu: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Gauge>,
+    /// The disk its home is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<Gauge>,
+}
+
+/// Bytes used, of how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gauge {
+    pub used: u64,
+    pub total: u64,
+}
+
+impl MachineUsage {
+    /// Within its bounds, whatever the daemon said.
+    pub fn bounded(mut self) -> Self {
+        self.cpu = self.cpu.min(100);
+        for g in [&mut self.memory, &mut self.disk].into_iter().flatten() {
+            g.used = g.used.min(g.total);
+        }
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Relay protocol
 // ---------------------------------------------------------------------------------------------
@@ -3141,6 +3174,8 @@ pub enum DaemonFrame {
     Hello { protocol: u32, info: MachineInfo },
     Entities { items: Vec<Stamped> },
     Delta { delta: Delta },
+    /// Only to a relay whose welcome asked for it (`usage_every`).
+    Usage { usage: MachineUsage },
     Reply { id: String, result: Reply },
     Pong,
 }
@@ -3154,6 +3189,10 @@ pub enum RelayFrame {
         owner: String,
         /// The newest `seq` the relay holds for this machine; replay what's after it.
         resume_from: u64,
+        /// How often to send what the machine is using ([`DaemonFrame::Usage`]), in seconds.
+        /// Unset (an older relay, which can't read it): never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_every: Option<u32>,
     },
     Ack { seq: u64 },
     /// Something the daemon's user should know about the link (the relay didn't keep records
@@ -3398,6 +3437,8 @@ pub enum StreamEvent {
     MachineRemoved { cursor: u64, machine: MachineId },
     /// Ephemeral (no SSE `id:`).
     Delta { machine: MachineId, delta: Delta },
+    /// What a machine is using now: ephemeral (no SSE `id:`), the newest wins.
+    Usage { machine: MachineId, usage: MachineUsage },
     /// The owner's canvas was saved (SSE `id:` is its cursor): a device showing an older
     /// `revision` loads it again (`GET /v1/code/agents/{owner}/canvas`).
     Canvas { cursor: u64, revision: u64, updated_at: Millis },

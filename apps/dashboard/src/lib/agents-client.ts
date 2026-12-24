@@ -15,7 +15,7 @@ import {
   streamEventD,
   type AgentsApi,
   type Command,
-  type MachineId,
+  type MachineId, type MachineUsage,
   type Reply,
   type State,
   type StreamEvent,
@@ -95,6 +95,8 @@ export class AgentsClient {
   private followTimer: ReturnType<typeof setTimeout> | null = null;
   private generation = 0;
   private terminals = new Map<TerminalId, { chunks: string[]; size: number; listeners: Set<(b64: string) => void> }>();
+  private usages = new Map<MachineId, MachineUsage>();
+  private usageListeners = new Map<MachineId, Set<() => void>>();
   private automationListeners = new Set<(ev: AutomationEvent) => void>();
   private botListeners = new Set<(ev: BotStreamEvent) => void>();
 
@@ -270,6 +272,12 @@ export class AgentsClient {
       this.terminalBytes(ev.delta.terminal, ev.delta.data);
       return;
     }
+    // What a machine uses changes every few seconds: only its own meters hear of it, not every card.
+    if (ev.type === "usage") {
+      this.usages.set(ev.machine, ev.usage);
+      for (const l of this.usageListeners.get(ev.machine) ?? []) l();
+      return;
+    }
     this.queue.push(ev);
     if (this.flushing) return;
     this.flushing = true;
@@ -300,6 +308,18 @@ export class AgentsClient {
   onBot(fn: (ev: BotStreamEvent) => void): () => void {
     this.botListeners.add(fn);
     return () => void this.botListeners.delete(fn);
+  }
+
+  /** What a machine said it's using last, if it did since this page opened. */
+  usageOf(machine: MachineId): MachineUsage | undefined {
+    return this.usages.get(machine);
+  }
+
+  onUsage(machine: MachineId, fn: () => void): () => void {
+    const set = this.usageListeners.get(machine) ?? new Set();
+    this.usageListeners.set(machine, set);
+    set.add(fn);
+    return () => void set.delete(fn);
   }
 
   /** Terminal output as it arrives (base64). Returns what was kept so far and the unsubscribe. */

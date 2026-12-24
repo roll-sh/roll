@@ -498,7 +498,7 @@ export function MachinePort({ machine }: { machine: Machine }) {
       aria-hidden
       className={cn(
         // Small and quiet; a wider invisible ring keeps it easy to grab. The accent only under the pointer.
-        "absolute top-[max(50%,52px)] -left-[3.5px] z-[1] size-[7px] -translate-y-1/2 cursor-crosshair rounded-full border transition-[scale,background-color,border-color] duration-150 before:absolute before:-inset-[5px] before:content-[''] hover:scale-150 hover:border-accent motion-reduce:hover:scale-100 [[data-greek]_&]:hidden",
+        "absolute top-[min(max(50%,52px),calc(100%-14px))] -left-[3.5px] z-[1] size-[7px] -translate-y-1/2 cursor-crosshair rounded-full border transition-[scale,background-color,border-color] duration-150 before:absolute before:-inset-[5px] before:content-[''] hover:scale-150 hover:border-accent motion-reduce:hover:scale-100 [[data-greek]_&]:hidden",
         on ? "border-subtle bg-subtle" : "border-line-3 bg-panel",
       )}
     />
@@ -523,6 +523,38 @@ export function ViaChips({ machine }: { machine: Machine }) {
         );
       })}
     </ul>
+  );
+}
+
+/** In a tile, what a machine's agents reach models through: the access cards' own icons in its header; a click shows the card. */
+export function ViaMarks({ machine }: { machine: Machine }) {
+  const a = useCanvasAccess();
+  const { focus } = useAgents();
+  const via = (a?.linksOf(machine.id) ?? []).filter((l) => l.kind === "uses");
+  if (!a || !via.length) return null;
+  return (
+    <span className="flex shrink-0 items-center gap-0.5">
+      {via.map((l) => {
+        const c = a.cards.get(l.card);
+        if (!c) return null;
+        const Icon = KIND_ICON[c.kind];
+        const says = l.state === "failed" ? `Couldn't join ${c.name}${l.error ? `: ${l.error}` : ""}` : l.state === "pending" ? `Connecting to ${c.name}…` : `${carries(l.providers)} through ${c.name}`;
+        return (
+          <button
+            key={l.key}
+            type="button"
+            data-nodrag
+            data-chips
+            onClick={() => focus(l.card)}
+            aria-label={says}
+            title={says}
+            className={cn("grid size-[18px] place-items-center rounded-[5px] outline-none transition-colors hover:bg-fg/[0.08] focus-visible:ring-1 focus-visible:ring-accent/50", l.state === "failed" ? "text-danger" : l.state === "on" ? "text-muted hover:text-fg" : "pulse-dot text-accent")}
+          >
+            <Icon className="size-3" strokeWidth={1.75} />
+          </button>
+        );
+      })}
+    </span>
   );
 }
 

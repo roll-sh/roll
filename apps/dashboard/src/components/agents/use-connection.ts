@@ -33,7 +33,7 @@ function loadDemo() {
     const many = Math.min(5000, Math.max(0, Number(variant) || 0));
     // `&still`: no new runs once the first ones end (frozen data, for the canvas checker's shots).
     const still = params.has("still");
-    const owner = new DemoOwner(1, !still, variant === "empty", variant === "busy", many, still, variant === "fleet");
+    const owner = new DemoOwner(1, !still, variant === "empty", variant === "busy", many, still, variant === "fleet", params.has("agents"), Math.min(500, Number(params.get("machines"))) || undefined);
     return { client: clientFor(DEMO_OWNER, () => owner), services: owner.services() };
   });
   return demo;

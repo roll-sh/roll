@@ -2320,6 +2320,10 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: machine          id: <cursor>   data: {type: "machine", cursor, machine: Machine}
        event: machine_removed  id: <cursor>   data: {type: "machine_removed", cursor, machine: mch_…}
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
+       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?}}
+                                              (what the machine is using now: `cpu` percent of all its
+                                              CPUs, `memory` and `disk` {used, total} in bytes; every few
+                                              seconds while it's connected, the newest wins)
        event: canvas           id: <cursor>   data: {type: "canvas", cursor, revision, updated_at}
        event: settings         id: <cursor>   data: {type: "settings", cursor, revision, updated_at}
        event: bot_session      (no id)        data: {type: "bot_session", session: Session /* whole, as an admin sees it (Bots) */}

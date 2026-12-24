@@ -156,6 +156,8 @@ percent-encoding = "2"
 urlencoding = "2"
 tempfile = "3"
 libc = "0.2"
+# What a machine uses, off Linux (agent-host's `usage.rs`).
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 rustix = "1"
 # roll-cli on Windows: the console, file ACLs and the local agent as a service (already in the
 # lock through tokio and others).
