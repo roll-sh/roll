@@ -25,22 +25,25 @@ fn not_supported_detail(r: &Relation) -> String {
 
 impl Ddl<'_, '_> {
     /// The relation a rule statement names: a table or a view (`what` for errors).
-    fn rule_relation(&self, rv: &pb::RangeVar) -> Result<Relation> {
-        let rel = self.lookup(rv)?.ok_or_else(|| {
-            crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)
-        })?;
-        match &rel {
-            Relation::Table(_) => {}
-            Relation::View(v) if !v.materialized => {}
-            r => {
-                return Err(Error::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!("relation \"{}\" cannot have rules", rv.relname),
-                )
-                .detail(not_supported_detail(r)));
+    /// Locked once it is one the current user may rename rules of (RangeVarCallbackForRenameRule).
+    fn rule_relation(&mut self, rv: &pb::RangeVar) -> Result<Relation> {
+        let check = |d: &Self, r: &Relation| {
+            match r {
+                Relation::Table(_) => {}
+                Relation::View(v) if !v.materialized => {}
+                r => {
+                    return Err(Error::new(
+                        code::WRONG_OBJECT_TYPE,
+                        format!("relation \"{}\" cannot have rules", rv.relname),
+                    )
+                    .detail(not_supported_detail(r)));
+                }
             }
-        }
-        Ok(rel)
+            d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)
+        };
+        self.open_locked(rv, |_| super::table::lockmode::ACCESS_EXCLUSIVE, check)?.ok_or_else(|| {
+            crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)
+        })
     }
 
     /// The rule `name` on relation `oid` (a view's `_RETURN` is `Err(())`).
@@ -61,7 +64,8 @@ impl Ddl<'_, '_> {
             .relation
             .as_ref()
             .ok_or_else(|| crate::error::internal("rule without relation"))?;
-        let rel = self.lookup(rv)?.ok_or_else(|| {
+        // (transformRuleStmt locks it before it looks at anything else.)
+        let rel = self.open_rel_locked(rv, super::table::lockmode::ACCESS_EXCLUSIVE)?.ok_or_else(|| {
             crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)
         })?;
         if let Relation::View(v) = &rel
@@ -271,7 +275,6 @@ impl Ddl<'_, '_> {
             Relation::View(v) => (v.oid, v.name.clone()),
             _ => unreachable!(),
         };
-        self.require_rel_owner(oid, rel.kind_name(), &rv.relname)?;
         let newname = crate::catalog::truncate_ident(&s.newname);
         let Some(found) = self.find_rule(oid, &s.subname) else {
             return Err(Error::new(
@@ -312,18 +315,8 @@ impl Ddl<'_, '_> {
         if missing_ok && self.skip_missing_relation(relp) {
             return Ok(None);
         }
-        let rv = pb::RangeVar {
-            schemaname: if relp.len() > 1 {
-                relp[0].clone()
-            } else {
-                String::new()
-            },
-            relname: relp.last().cloned().unwrap_or_default(),
-            inh: true,
-            relpersistence: "p".into(),
-            ..Default::default()
-        };
-        let rel = self.lookup(&rv)?.ok_or_else(|| {
+        let rv = Self::name_rv(relp);
+        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_EXCLUSIVE)?.ok_or_else(|| {
             crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)
         })?;
         let (oid, owner, rname) = match &rel {

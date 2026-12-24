@@ -23,24 +23,18 @@ fn policy_cmd(name: &str) -> char {
 
 impl Ddl<'_, '_> {
     /// The table a policy statement names; its owner may manage policies.
-    fn policy_table(&self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
-        let t = match self.lookup(rv)? {
-            Some(crate::catalog::Relation::Table(t)) => t,
-            Some(_) => {
-                return Err(Error::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!("\"{}\" is not a table", rv.relname),
-                ));
-            }
-            None => {
-                return Err(crate::catalog::no_such_relation(
-                    Self::rv_schema(rv),
-                    &rv.relname,
-                ));
-            }
+    fn policy_table(&mut self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
+        let check = |d: &Self, r: &crate::catalog::Relation| match r {
+            crate::catalog::Relation::Table(t) => d.require_owner(t.owner, "table", &t.name),
+            _ => Err(Error::new(
+                code::WRONG_OBJECT_TYPE,
+                format!("\"{}\" is not a table", rv.relname),
+            )),
         };
-        self.require_owner(t.owner, "table", &t.name)?;
-        Ok(t)
+        match self.open_locked(rv, |_| super::table::lockmode::ACCESS_EXCLUSIVE, check)? {
+            Some(crate::catalog::Relation::Table(t)) => Ok(t),
+            _ => Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)),
+        }
     }
 
     /// Policy roles: PUBLIC alone if it's listed (with a warning if others are too).
@@ -235,21 +229,11 @@ impl Ddl<'_, '_> {
     ) -> Result<Option<u32>> {
         let name = parts.last().cloned().unwrap_or_default();
         let rel = &parts[..parts.len().saturating_sub(1)];
-        let rv = pb::RangeVar {
-            schemaname: if rel.len() > 1 {
-                rel[0].clone()
-            } else {
-                String::new()
-            },
-            relname: rel.last().cloned().unwrap_or_default(),
-            inh: true,
-            relpersistence: "p".into(),
-            ..Default::default()
-        };
+        let rv = Self::name_rv(rel);
         if missing_ok && self.skip_missing_relation(rel) {
             return Ok(None);
         }
-        let t = match self.lookup(&rv)? {
+        let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_EXCLUSIVE)? {
             Some(crate::catalog::Relation::Table(t)) => t,
             Some(_) => {
                 return Err(Error::new(

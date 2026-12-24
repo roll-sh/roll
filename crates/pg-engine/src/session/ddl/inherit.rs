@@ -19,13 +19,14 @@ pub(super) struct Inherited {
 
 impl Ddl<'_, '_> {
     /// The INHERITS list, checked: tables only, each once, owned by the current user.
-    pub(super) fn inherit_parents(&self, list: &[pb::Node], temp: bool) -> Result<Vec<Arc<Table>>> {
+    pub(super) fn inherit_parents(&mut self, list: &[pb::Node], temp: bool) -> Result<Vec<Arc<Table>>> {
         let mut out: Vec<Arc<Table>> = Vec::new();
         for n in list {
             let Some(pg_query::NodeEnum::RangeVar(rv)) = crate::sql::binder::ast::inner(n) else {
                 continue;
             };
-            let t = match self.lookup(rv)? {
+            // (DefineRelation's parentLockmode.)
+            let t = match self.open_rel_locked(rv, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)? {
                 Some(Relation::Table(t)) if !self.cat.views.contains_key(&t.oid) => t,
                 Some(_) => {
                     return Err(Error::new(

@@ -32,7 +32,8 @@ impl Ddl<'_, '_> {
             )
             .detail(format!("This operation is not supported for {what}."))
         };
-        let looked = self.lookup(rv)?;
+        // (Locked before its kind and owner are looked at.)
+        let looked = self.open_rel_locked(rv, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
         // A composite type's or TOAST table's relation (not ANALYZE's kinds).
         if looked.is_none() {
             let sc = match Self::rv_schema(rv) {

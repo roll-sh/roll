@@ -542,6 +542,23 @@ impl Ddl<'_, '_> {
         }
         let mut pending = Vec::new();
         let mut seqs = Vec::new();
+        // (Parse analysis locks the relations LIKE names, before the parents; `like_clause`
+        // reads them and reports what is wrong with one.)
+        for e in &s.table_elts {
+            if let Some(NodeEnum::TableLikeClause(l)) = inner(e)
+                && let Some(rv) = &l.relation
+            {
+                const INDEXES: u32 = 1 << 6;
+                if self.lookup(rv).is_ok()
+                    && let Some(Relation::Table(src)) = self.open_rel_locked(rv, lockmode::ACCESS_SHARE)?
+                    && l.options & INDEXES != 0
+                {
+                    for i in src.indexes.iter().chain(&src.pkey_index) {
+                        self.note_lock(*i, lockmode::ACCESS_SHARE)?;
+                    }
+                }
+            }
+        }
         // PARTITION OF: the parent's columns, and a bound against its key.
         let mut bound = None;
         let parents = match &s.partbound {
@@ -550,6 +567,7 @@ impl Ddl<'_, '_> {
                     return Err(crate::error::internal("partition without parent"));
                 };
                 let parent = self.partitioned_parent(prv)?;
+                self.name_free(schema, &name)?;
                 if t.temporary && !parent.temporary {
                     return Err(Error::new(
                         code::WRONG_OBJECT_TYPE,
@@ -570,11 +588,20 @@ impl Ddl<'_, '_> {
                 }
                 self.require_owner(parent.owner, "table", &parent.name)?;
                 self.not_in_use(parent.oid, "CREATE TABLE .. PARTITION OF", &parent.name)?;
+                // (Its rows' partition constraint changes with every new partition.)
+                let default = self.cat.partitions(parent.oid).into_iter().find(|p| {
+                    let b = self.cat.table(*p).and_then(|p| p.partbound.as_ref());
+                    b.is_some_and(crate::catalog::partition::PartBound::is_default)
+                });
+                if let Some(d) = default {
+                    self.note_lock(d, lockmode::ACCESS_EXCLUSIVE)?;
+                }
                 bound = Some((self.partition_bound(&parent, spec)?, spec, parent.clone()));
                 vec![parent]
             }
             None => self.inherit_parents(&s.inh_relations, t.temporary)?,
         };
+        self.name_free(schema, &name)?;
         // A partitioned table's `roll_pk_clustered` passes to its new partitions (unless
         // the partition's own WITH names it).
         if bound.is_some()
@@ -5127,6 +5154,15 @@ impl Ddl<'_, '_> {
         Ok((written, laid, live))
     }
 
+    /// heap_create_with_catalog's look for the name, once CREATE TABLE holds its parents' locks:
+    /// another transaction may have taken it while they were waited for.
+    fn name_free(&self, schema: u32, name: &str) -> Result<()> {
+        if self.cat.relation_entry(schema, name).is_some() {
+            return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
+        }
+        Ok(())
+    }
+
     // ── ALTER TABLE ──
 
     pub(super) fn alter_table(&mut self, s: &pb::AlterTableStmt) -> Result<String> {
@@ -5141,7 +5177,18 @@ impl Ddl<'_, '_> {
             pb::ObjectType::ObjectType => return self.alter_composite(s),
             _ => {}
         }
-        let t = match self.lookup(rv)? {
+        // AlterTableLookupRelation: the strongest lock its subcommands need, once the table is
+        // known to be the current user's. (A view or an index: the commands for those, below.)
+        let level = alter_level(&s.cmds);
+        let found = self.open_locked(
+            rv,
+            |r| if matches!(r, Relation::Table(_)) { level } else { 0 },
+            |d, r| match r {
+                Relation::Table(t) => d.require_owner(t.owner, if t.is_foreign() { "foreign table" } else { "table" }, &t.name),
+                _ => Ok(()),
+            },
+        )?;
+        let t = match found {
             Some(Relation::Table(t)) => t,
             None if s.missing_ok => {
                 self.notice(format!(
@@ -5286,7 +5333,7 @@ impl Ddl<'_, '_> {
             ));
         }
         self.not_in_use(t.oid, "ALTER TABLE", &t.name)?;
-        self.note_alter_locks(&t, &s.cmds)?;
+        self.note_alter_locks(&t, &s.cmds, rv.inh)?;
         // The table as others left it once its locks are held (`lock_and_reread`).
         let t = self.reread(t.oid)?;
         let mut t = (*t).clone();
@@ -6552,7 +6599,14 @@ impl Ddl<'_, '_> {
                         "cannot change inheritance of partitioned table",
                     ));
                 }
-                let parent = self.table(prv)?;
+                // (ATExecAddInherit / ATExecDropInherit: the parent in the table's place, SHARE
+                // UPDATE EXCLUSIVE or ACCESS SHARE.)
+                let mode = match A::try_from(cmd.subtype) {
+                    Ok(A::AtAddInherit) => lockmode::SHARE_UPDATE_EXCLUSIVE,
+                    _ => lockmode::ACCESS_SHARE,
+                };
+                let found = self.open_rel_locked(prv, mode)?;
+                let parent = self.as_table(prv, found)?;
                 if A::try_from(cmd.subtype) == Ok(A::AtAddInherit) {
                     if parent.partkey.is_some() {
                         return Err(Error::new(
@@ -7479,7 +7533,17 @@ impl Ddl<'_, '_> {
             | O::ObjectIndex
             | O::ObjectForeignTable => {
                 let rv = s.relation.as_ref().unwrap();
-                let Some(rel) = self.lookup(rv)? else {
+                let check = |d: &Self, r: &Relation| {
+                    d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)?;
+                    foreign_kind_check(r, kind, s.relation_type, &rv.relname)
+                };
+                // RenameRelation's lock: an index renamed by ALTER INDEX takes SHARE UPDATE
+                // EXCLUSIVE.
+                let mode = |r: &Relation| match r {
+                    Relation::Index(_) if kind == O::ObjectIndex => lockmode::SHARE_UPDATE_EXCLUSIVE,
+                    _ => lockmode::ACCESS_EXCLUSIVE,
+                };
+                let Some(rel) = self.open_locked(rv, mode, check)? else {
                     if let Some((t, index)) =
                         self.cat.find_toast(Self::rv_schema(rv), &rv.relname, self.search_path())
                     {
@@ -7497,8 +7561,6 @@ impl Ddl<'_, '_> {
                         &rv.relname,
                     ));
                 };
-                self.require_rel_owner(rel.oid(), rel.kind_name(), &rv.relname)?;
-                foreign_kind_check(&rel, kind, s.relation_type, &rv.relname)?;
                 let schema = match &rel {
                     Relation::Table(t) => t.schema,
                     Relation::View(v) => v.schema,
@@ -7515,16 +7577,6 @@ impl Ddl<'_, '_> {
                         format!("relation \"{newname}\" already exists"),
                     ));
                 }
-                // RenameRelation's lock: an index renamed by ALTER INDEX takes SHARE UPDATE
-                // EXCLUSIVE.
-                self.note_lock(
-                    rel.oid(),
-                    if kind == O::ObjectIndex && matches!(rel, Relation::Index(_)) {
-                        lockmode::SHARE_UPDATE_EXCLUSIVE
-                    } else {
-                        lockmode::ACCESS_EXCLUSIVE
-                    },
-                )?;
                 let before = Arc::new(self.cat.clone());
                 let renamed = (!matches!(rel, Relation::Index(_))).then(|| rel.oid());
                 match rel {
@@ -7629,7 +7681,11 @@ impl Ddl<'_, '_> {
                     "ALTER {}",
                     super::object_type_word(O::try_from(s.relation_type).unwrap_or(O::ObjectTable))
                 );
-                let Some(rel) = self.lookup(rv)? else {
+                let check = |d: &Self, r: &Relation| {
+                    d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)?;
+                    foreign_kind_check(r, kind, s.relation_type, &rv.relname)
+                };
+                let Some(rel) = self.open_locked(rv, |_| lockmode::ACCESS_EXCLUSIVE, check)? else {
                     if s.missing_ok {
                         self.notice(format!(
                             "relation \"{}\" does not exist, skipping",
@@ -7642,8 +7698,10 @@ impl Ddl<'_, '_> {
                         &rv.relname,
                     ));
                 };
-                self.require_rel_owner(rel.oid(), rel.kind_name(), &rv.relname)?;
-                foreign_kind_check(&rel, kind, s.relation_type, &rv.relname)?;
+                // (renameatt_internal: the children are renamed with it.)
+                if rv.inh && matches!(rel, Relation::Table(_)) {
+                    self.lock_inheritors(rel.oid(), lockmode::ACCESS_EXCLUSIVE)?;
+                }
                 match rel {
                     Relation::Table(t) => {
                         if t.of_type != 0 && !self.typed_cascade {
@@ -7750,14 +7808,15 @@ impl Ddl<'_, '_> {
             }
             O::ObjectTabconstraint => {
                 let rv = s.relation.as_ref().unwrap();
-                if s.missing_ok && self.lookup(rv)?.is_none() {
+                let found = self.open_rel_locked(rv, lockmode::ACCESS_EXCLUSIVE)?;
+                if s.missing_ok && found.is_none() {
                     self.notice(format!(
                         "relation \"{}\" does not exist, skipping",
                         rv.relname
                     ));
                     return Ok("ALTER TABLE".into());
                 }
-                let mut t = (*self.table(rv)?).clone();
+                let mut t = (*self.as_table(rv, found)?).clone();
                 let Some(i) = t.constraints.iter().position(|c| c.name == s.subname) else {
                     return Err(Error::new(
                         code::UNDEFINED_OBJECT,
@@ -7780,6 +7839,9 @@ impl Ddl<'_, '_> {
                             code::INVALID_TABLE_DEFINITION,
                             format!("cannot rename inherited constraint \"{}\"", s.subname),
                         ));
+                    }
+                    if rv.inh {
+                        self.lock_inheritors(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
                     }
                     let all = self.cat.inheritors(t.oid);
                     if all.len() > 1 && !rv.inh {
@@ -8086,7 +8148,11 @@ impl Ddl<'_, '_> {
             | O::ObjectSequence
             | O::ObjectForeignTable => {
                 let rv = s.relation.as_ref().unwrap();
-                let Some(rel) = self.lookup(rv)? else {
+                let check = |d: &Self, r: &Relation| {
+                    d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)?;
+                    foreign_kind_check(r, kind, s.object_type, &rv.relname)
+                };
+                let Some(rel) = self.open_locked(rv, |_| lockmode::ACCESS_EXCLUSIVE, check)? else {
                     if s.missing_ok {
                         self.notice(format!(
                             "relation \"{}\" does not exist, skipping",
@@ -8100,8 +8166,6 @@ impl Ddl<'_, '_> {
                     ));
                 };
                 let name = rv.relname.clone();
-                self.require_rel_owner(rel.oid(), rel.kind_name(), &name)?;
-                foreign_kind_check(&rel, kind, s.object_type, &name)?;
                 // An owned sequence moves only with its table.
                 if let Relation::Sequence(q) = &rel
                     && let Some(t) = q.owned_by.and_then(|o| self.cat.tables.get(&o.0))
@@ -8165,6 +8229,8 @@ impl Ddl<'_, '_> {
                             .cloned()
                             .collect();
                         for q in owned {
+                            // (AlterSeqNamespaces, in the table's mode.)
+                            self.note_lock(q.oid, lockmode::ACCESS_EXCLUSIVE)?;
                             let mut q = (*q).clone();
                             self.cat.remove_name(q.schema, &q.name);
                             q.schema = new_schema;
@@ -8388,29 +8454,27 @@ impl Ddl<'_, '_> {
             let Some(NodeEnum::RangeVar(rv)) = inner(r) else {
                 continue;
             };
-            let t = match self.lookup(rv)? {
-                Some(Relation::Table(t)) => t,
-                Some(_) => {
-                    return Err(Error::new(
-                        code::WRONG_OBJECT_TYPE,
-                        format!("\"{}\" is not a table", rv.relname),
-                    ));
-                }
-                None => {
-                    return Err(crate::catalog::no_such_relation(
-                        Self::rv_schema(rv),
-                        &rv.relname,
-                    ));
-                }
+            // (RangeVarCallbackForTruncate.)
+            let check = |d: &Self, r: &Relation| match r {
+                Relation::Table(t) => d.require_rel_priv(t.oid, crate::catalog::acl::TRUNCATE, false),
+                _ => Err(Error::new(
+                    code::WRONG_OBJECT_TYPE,
+                    format!("\"{}\" is not a table", rv.relname),
+                )),
             };
-            self.require_rel_priv(t.oid, crate::catalog::acl::TRUNCATE, false)?;
-            self.note_lock(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
+            let Some(Relation::Table(t)) = self.open_locked(rv, |_| lockmode::ACCESS_EXCLUSIVE, check)? else {
+                return Err(crate::catalog::no_such_relation(
+                    Self::rv_schema(rv),
+                    &rv.relname,
+                ));
+            };
             if !rv.inh && t.partkey.is_some() {
                 return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
                     .hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
             }
             // Without ONLY, the inheritance children too.
             let all = if rv.inh {
+                self.lock_inheritors(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.cat.inheritors(t.oid)
             } else {
                 vec![t.oid]
@@ -8428,7 +8492,6 @@ impl Ddl<'_, '_> {
                     continue;
                 }
                 // (Inherited TRUNCATE checks the parent's privileges only.)
-                self.note_lock(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.not_in_use(t.oid, "TRUNCATE", &t.name)?;
                 // truncate_check_rel: a foreign table's wrapper would do it.
                 if let Some(e) = self.cat.fdw_modify_error(&t, "truncate") {
@@ -8518,6 +8581,12 @@ impl Ddl<'_, '_> {
                 self.note_lock(t.toast, lockmode::ACCESS_EXCLUSIVE)?;
                 self.note_lock(t.toast + 1, lockmode::ACCESS_EXCLUSIVE)?;
             }
+            // (reindex_relation, or RelationTruncateIndexes.)
+            if t.partkey.is_none() {
+                for i in t.indexes.iter().chain(&t.pkey_index) {
+                    self.note_lock(*i, lockmode::ACCESS_EXCLUSIVE)?;
+                }
+            }
             if t.partkey.is_none() && !self.ctx.txn.borrow().storage_new_here(t.oid) {
                 crate::exec::sizing::estkeep::before_truncate(t, self.ctx);
             }
@@ -8604,7 +8673,34 @@ impl Ddl<'_, '_> {
             let Some(NodeEnum::RangeVar(rv)) = inner(r) else {
                 continue;
             };
-            let Some(rel) = self.lookup(rv)? else {
+            // RangeVarCallbackForLockTable: tables and views only.
+            let check = |d: &Self, rel: &Relation| {
+                let kind = match rel {
+                    Relation::Table(t) => t.relkind(),
+                    Relation::View(v) if v.materialized => 'm',
+                    Relation::View(_) => 'v',
+                    Relation::Sequence(_) => 'S',
+                    Relation::Index(i) => {
+                        if d.cat.tables.get(&i.table).is_some_and(|t| t.partkey.is_some()) {
+                            'I'
+                        } else {
+                            'i'
+                        }
+                    }
+                };
+                if !matches!(kind, 'r' | 'p' | 'v') {
+                    return Err(Error::new(
+                        code::WRONG_OBJECT_TYPE,
+                        format!("cannot lock relation \"{}\"", rv.relname),
+                    )
+                    .detail(format!(
+                        "This operation is not supported for {}.",
+                        super::foreign::relkind_plural(kind)
+                    )));
+                }
+                d.require_rel_priv(rel.oid(), lock_acl_mask(s.mode), true)
+            };
+            let Some(rel) = self.open_locked(rv, |_| s.mode, check)? else {
                 // A system catalog or view (pg_dump --schema=pg_catalog locks them all).
                 if let Some(t) =
                     system::SysTable::lookup(Self::rv_schema(rv), &rv.relname, self.search_path())
@@ -8618,38 +8714,10 @@ impl Ddl<'_, '_> {
                     &rv.relname,
                 ));
             };
-            // RangeVarCallbackForLockTable: tables and views only.
-            let kind = match &rel {
-                Relation::Table(t) => t.relkind(),
-                Relation::View(v) if v.materialized => 'm',
-                Relation::View(_) => 'v',
-                Relation::Sequence(_) => 'S',
-                Relation::Index(i) => {
-                    if self.cat.tables.get(&i.table).is_some_and(|t| t.partkey.is_some()) {
-                        'I'
-                    } else {
-                        'i'
-                    }
-                }
-            };
-            if !matches!(kind, 'r' | 'p' | 'v') {
-                return Err(Error::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!("cannot lock relation \"{}\"", rv.relname),
-                )
-                .detail(format!(
-                    "This operation is not supported for {}.",
-                    super::foreign::relkind_plural(kind)
-                )));
-            }
-            self.require_rel_priv(rel.oid(), lock_acl_mask(s.mode), true)?;
-            self.note_lock(rel.oid(), s.mode)?;
             match &rel {
                 Relation::View(v) => self.lock_view(v, s.mode, &mut vec![v.oid])?,
                 _ if rv.inh => {
-                    for c in self.cat.inheritors(rel.oid()).into_iter().skip(1) {
-                        self.note_lock(c, s.mode)?;
-                    }
+                    self.lock_inheritors(rel.oid(), s.mode)?;
                 }
                 _ => {}
             }
@@ -8748,7 +8816,7 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn note_lock(&self, oid: u32, mode: i32) -> Result<()> {
-        if !self.note_lock_ok(oid, mode)? {
+        if !self.lock_seen(oid, mode, false)? {
             let rel = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
             return Err(crate::catalog::no_such_relation(None, &rel));
         }
@@ -8759,6 +8827,13 @@ impl Ddl<'_, '_> {
     /// dropped it while its lock was waited for): for a command that skips such a relation,
     /// as vacuum_open_relation's caller and ReindexMultipleInternal (REINDEXOPT_MISSING_OK) do.
     pub(super) fn note_lock_ok(&self, oid: u32, mode: i32) -> Result<bool> {
+        self.lock_seen(oid, mode, false)
+    }
+
+    /// Lock relation `oid` in `mode`, true when it is still there once the lock is held: under
+    /// the name it had if the command found it by that (`named`), under any if by its oid (a
+    /// child, a partition, an index: relation_open doesn't look at names).
+    pub(super) fn lock_seen(&self, oid: u32, mode: i32, named: bool) -> Result<bool> {
         const MODES: [&str; 9] = [
             "",
             "AccessShareLock",
@@ -8799,7 +8874,7 @@ impl Ddl<'_, '_> {
             let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
             let (was, was_name) = crate::sql::binder::perms::rel_word(&from, oid);
             let (word, name) = crate::sql::binder::perms::rel_word(&now, oid);
-            if was != "relation" && (word == "relation" || name != was_name) {
+            if was != "relation" && (word == "relation" || named && name != was_name) {
                 return Ok(false);
             }
         }
@@ -9088,8 +9163,9 @@ impl Ddl<'_, '_> {
 
     /// The relation locks an ALTER TABLE takes (for pg_locks): the table at the strongest
     /// level its subcommands need, and what they open besides.
-    fn note_alter_locks(&self, t: &Table, cmds: &[pb::Node]) -> Result<()> {
+    fn note_alter_locks(&mut self, t: &Table, cmds: &[pb::Node], recurse: bool) -> Result<()> {
         use pb::AlterTableType as A;
+        let level = alter_level(cmds);
         let cmds: Vec<&pb::AlterTableCmd> = cmds
             .iter()
             .filter_map(|c| match inner(c) {
@@ -9097,17 +9173,55 @@ impl Ddl<'_, '_> {
                 _ => None,
             })
             .collect();
-        let Some(level) = cmds.iter().map(|c| alter_cmd_lock(c)).max() else {
-            return Ok(());
-        };
-        self.note_lock(t.oid, level)?;
         let indexes = |tb: &Table| -> Vec<u32> {
             let mut v: Vec<u32> = tb.indexes.clone();
             v.extend(tb.pkey_index);
             v
         };
         for c in cmds {
+            // What recurses locks the descendants as the table (find_all_inheritors).
+            let recurses = match A::try_from(c.subtype).unwrap_or(A::Undefined) {
+                A::AtAddColumn
+                | A::AtDropColumn
+                | A::AtColumnDefault
+                | A::AtAddIdentity
+                | A::AtSetIdentity
+                | A::AtDropIdentity
+                | A::AtSetNotNull
+                | A::AtDropNotNull
+                | A::AtSetExpression
+                | A::AtDropExpression
+                | A::AtSetStatistics
+                | A::AtSetStorage
+                | A::AtAlterColumnType
+                | A::AtAddConstraint
+                | A::AtDropConstraint
+                | A::AtAlterConstraint => true,
+                A::AtValidateConstraint => {
+                    let k = t.constraints.iter().find(|k| k.name == c.name);
+                    t.partkey.is_some() || !matches!(k.map(|k| &k.kind), Some(ConstraintKind::ForeignKey { .. }))
+                }
+                A::AtEnableTrig
+                | A::AtEnableAlwaysTrig
+                | A::AtEnableReplicaTrig
+                | A::AtEnableTrigAll
+                | A::AtEnableTrigUser
+                | A::AtDisableTrig
+                | A::AtDisableTrigAll
+                | A::AtDisableTrigUser => t.partkey.is_some(),
+                _ => false,
+            };
+            if recurse && recurses {
+                self.lock_inheritors(t.oid, level)?;
+            }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {
+                // ATExecChangeOwner goes on to the indexes, the TOAST table and the sequences
+                // the table owns, in the same mode.
+                A::AtChangeOwner => {
+                    for i in indexes(t).into_iter().chain((t.toast != 0).then_some(t.toast)).chain(self.owned_seqs(t.oid)) {
+                        self.note_lock(i, level)?;
+                    }
+                }
                 // check_index_is_clusterable opens the index.
                 A::AtClusterOn => {
                     if let Some(ix) = indexes(t)
@@ -9175,6 +9289,15 @@ impl Ddl<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// AlterTableGetLockLevel: the strongest lock ALTER TABLE's subcommands need (0: none).
+pub(super) fn alter_level(cmds: &[pb::Node]) -> i32 {
+    let level = |c| match inner(c) {
+        Some(NodeEnum::AlterTableCmd(c)) => Some(alter_cmd_lock(c)),
+        _ => None,
+    };
+    cmds.iter().filter_map(level).max().unwrap_or(0)
 }
 
 /// transformColumnNameList: a key column that isn't there (a system column can't be one).

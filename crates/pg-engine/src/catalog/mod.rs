@@ -3264,6 +3264,21 @@ impl Catalog {
         self.names.get(&(schema, name.to_string())).cloned()
     }
 
+    /// The schema and name relation `oid` has.
+    pub fn relation_place(&self, oid: u32) -> Option<(u32, &str)> {
+        if let Some(t) = self.tables.get(&oid) {
+            return Some((t.schema, &t.name));
+        }
+        if let Some(v) = self.views.get(&oid) {
+            return Some((v.schema, &v.name));
+        }
+        if let Some(q) = self.sequences.get(&oid) {
+            return Some((q.schema, &q.name));
+        }
+        let i = self.indexes.get(&oid)?;
+        Some((self.index_table(i.table)?.schema, &i.name))
+    }
+
     pub fn name_taken(&self, schema: u32, name: &str) -> bool {
         self.names.contains_key(&(schema, name.to_string()))
             || self

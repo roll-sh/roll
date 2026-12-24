@@ -779,40 +779,47 @@ impl<'c, 'a> Ddl<'c, 'a> {
         // build then failed on pg_type_typname_nsp_index once the other session had made
         // the name again).
         let before = self.ctx.txn.borrow().changed_catalog().unwrap_or_else(|| self.base.clone());
-        // (index, namespace, name, whether a row type comes with it)
-        let mut names: Vec<(u32, u32, String)> = Vec::new();
+        // (index, namespace, name, the object given it)
+        let mut names: Vec<(u32, u32, String, u32)> = Vec::new();
         for (oid, s) in &self.cat.schemas {
             if before.schemas.get(oid).is_none_or(|b| b.name != s.name) {
-                names.push((NSPNAME, 0, s.name.clone()));
+                names.push((NSPNAME, 0, s.name.clone(), *oid));
             }
         }
-        let rel = |names: &mut Vec<(u32, u32, String)>, schema: u32, name: &str, rowtype: bool| {
+        let rel = |names: &mut Vec<(u32, u32, String, u32)>, oid: u32, schema: u32, name: &str, rowtype: bool| {
             if rowtype {
-                names.push((TYPNAME, schema, name.to_string()));
+                names.push((TYPNAME, schema, name.to_string(), oid));
             }
-            names.push((RELNAME, schema, name.to_string()));
+            names.push((RELNAME, schema, name.to_string(), oid));
         };
         for (_, was, now) in before.tables.changes(&self.cat.tables) {
             if let Some(t) = now.filter(|t| !t.temporary && was.is_none_or(|w| w.name != t.name || w.schema != t.schema)) {
-                rel(&mut names, t.schema, &t.name, t.rowtype != 0);
+                rel(&mut names, t.oid, t.schema, &t.name, t.rowtype != 0);
             }
         }
         for (_, was, now) in before.views.changes(&self.cat.views) {
             if let Some(v) = now.filter(|v| was.is_none_or(|w| w.name != v.name || w.schema != v.schema)) {
-                rel(&mut names, v.schema, &v.name, true);
+                rel(&mut names, v.oid, v.schema, &v.name, true);
             }
         }
         for (_, was, now) in before.sequences.changes(&self.cat.sequences) {
             if let Some(s) = now.filter(|s| was.is_none_or(|w| w.name != s.name || w.schema != s.schema)) {
-                rel(&mut names, s.schema, &s.name, false);
+                rel(&mut names, s.oid, s.schema, &s.name, false);
+            }
+        }
+        for (_, was, now) in before.indexes.changes(&self.cat.indexes) {
+            if let Some(i) = now.filter(|i| was.is_none_or(|w| w.name != i.name))
+                && let Some(t) = self.cat.index_table(i.table).filter(|t| !t.temporary)
+            {
+                rel(&mut names, i.oid, t.schema, &i.name, false);
             }
         }
         if names.is_empty() {
             return Ok(());
         }
         let temp = |s: u32| self.cat.schemas.get(&s).is_some_and(|x| x.name.starts_with("pg_temp"));
-        names.retain(|(_, s, _)| !temp(*s));
-        for (index, ns, name) in &names {
+        names.retain(|(_, s, ..)| !temp(*s));
+        for (index, ns, name, _) in &names {
             let key = crate::txn::locks::catalog_name_key(*index, *ns, name);
             let what = || format!("the name \"{name}\"");
             self.ctx
@@ -834,12 +841,15 @@ impl<'c, 'a> Ddl<'c, 'a> {
                     || c.indexes.contains_key(&oid)
             })
         };
-        for (index, ns, name) in &names {
+        for (index, ns, name, mine) in &names {
             let taken = match *index {
                 NSPNAME => now.schema_by_name(name).is_some_and(|s| !known(s.oid)),
                 _ => now.relation_entry(*ns, name).is_some_and(|(kind, oid)| {
                     let rowtype = !matches!(kind, RelKind::Sequence | RelKind::Index);
-                    !known(oid) && (*index == RELNAME || rowtype)
+                    // (Or one this command read only after it had looked for the name, once it
+                    // had waited for a lock: still there under it here.)
+                    let beside = || *mine != oid && self.cat.relation_place(oid) == Some((*ns, name.as_str()));
+                    (!known(oid) || beside()) && (*index == RELNAME || rowtype)
                 }),
             };
             if taken {
@@ -1585,9 +1595,89 @@ impl<'c, 'a> Ddl<'c, 'a> {
             .lookup(Self::rv_schema(rv), &rv.relname, self.search_path())
     }
 
+    /// RangeVarGetRelidExtended: the relation `rv` names, locked until the transaction ends in the
+    /// mode (a lockdefs.h number) `mode` gives for it, as the catalog has it once the lock is held.
+    /// `check` is the command's callback: what it refuses doesn't wait for the lock. The name is
+    /// looked up again after the lock: one that another transaction's DDL gave another relation
+    /// meanwhile is let go and that one locked, one it dropped or renamed is None.
+    fn open_locked(
+        &mut self,
+        rv: &pb::RangeVar,
+        mode: impl Fn(&Relation) -> i32,
+        check: impl Fn(&Self, &Relation) -> Result<()>,
+    ) -> Result<Option<Relation>> {
+        let mut last: Option<(u32, Option<crate::txn::locks::LockMode>)> = None;
+        loop {
+            let found = self.lookup(rv)?;
+            if let Some((oid, taken)) = last {
+                if found.as_ref().is_some_and(|r| r.oid() == oid) {
+                    return Ok(found);
+                }
+                if let Some(m) = taken {
+                    let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
+                    self.ctx.txn.borrow_mut().unlock(&key, m);
+                }
+            }
+            let Some(r) = found else {
+                return Ok(None);
+            };
+            check(self, &r)?;
+            let (oid, mode) = (r.oid(), mode(&r));
+            let taken = crate::txn::locks::LockMode::from_number(mode).filter(|&m| {
+                let key = crate::txn::locks::relation_key_bytes(self.ctx.sess.db.oid, oid);
+                !self.ctx.txn.borrow().holds_lock_mode(&key, m)
+            });
+            let named = self.lock_seen(oid, mode, true)?;
+            // (`refresh_catalog` leaves a transaction the catalog it changed itself.)
+            if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
+                return Ok(None);
+            }
+            self.refresh_catalog()?;
+            last = Some((oid, taken));
+        }
+    }
+
+    /// `open_locked` in `mode` with no check before the lock (relation_openrv).
+    fn open_rel_locked(&mut self, rv: &pb::RangeVar, mode: i32) -> Result<Option<Relation>> {
+        self.open_locked(rv, |_| mode, |_, _| Ok(()))
+    }
+
+    /// Whether others committed DDL since this command's catalog, which `refresh_catalog` would
+    /// take in (after a lock that may have been waited for).
+    fn moved_on(&self) -> bool {
+        let txn = self.ctx.txn.borrow();
+        txn.changed_catalog().is_none() && txn.catalog().version != self.base.version
+    }
+
+    /// find_all_inheritors(oid, mode): `oid`'s descendants, each locked. One dropped while its
+    /// lock was waited for is left out.
+    fn lock_inheritors(&mut self, oid: u32, mode: i32) -> Result<()> {
+        for c in self.cat.inheritors(oid).into_iter().skip(1) {
+            self.note_lock_ok(c, mode)?;
+        }
+        self.refresh_catalog()
+    }
+
+    /// A RangeVar of a dotted name.
+    fn name_rv(parts: &[String]) -> pb::RangeVar {
+        pb::RangeVar {
+            schemaname: if parts.len() > 1 { parts[parts.len() - 2].clone() } else { String::new() },
+            relname: parts.last().cloned().unwrap_or_default(),
+            inh: true,
+            relpersistence: "p".into(),
+            ..Default::default()
+        }
+    }
+
     /// The table named by `rv`, or an error naming what it is instead.
     fn table(&self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
-        match self.lookup(rv)? {
+        let r = self.lookup(rv)?;
+        self.as_table(rv, r)
+    }
+
+    /// `table`, of what `rv` was found to name.
+    fn as_table(&self, rv: &pb::RangeVar, found: Option<Relation>) -> Result<Arc<Table>> {
+        match found {
             Some(Relation::Table(t)) => Ok(t),
             Some(r) => {
                 let e = Error::new(

@@ -268,7 +268,25 @@ impl Ddl<'_, '_> {
             super::prevent_in_block("CREATE INDEX CONCURRENTLY")?;
         }
         let rv = s.relation.as_ref().unwrap();
-        let (t, word) = match self.lookup(rv)? {
+        // DefineIndex: SHARE (CONCURRENTLY: SHARE UPDATE EXCLUSIVE) on the table once it is the
+        // current user's (RangeVarCallbackOwnsRelation), then on its partitions.
+        let mode = if s.concurrent {
+            super::table::lockmode::SHARE_UPDATE_EXCLUSIVE
+        } else {
+            super::table::lockmode::SHARE
+        };
+        let takes = |r: &Relation| match r {
+            Relation::Table(t) => !t.is_foreign(),
+            Relation::View(v) => v.materialized,
+            _ => false,
+        };
+        let found = self.open_locked(rv, |r| if takes(r) { mode } else { 0 }, |d, r| match r {
+            r if !takes(r) => Ok(()),
+            Relation::View(v) => d.require_owner(v.owner, "materialized view", &v.name),
+            Relation::Table(t) => d.require_owner(t.owner, "table", &t.name),
+            _ => Ok(()),
+        })?;
+        let (t, word) = match found {
             Some(Relation::Table(t)) if t.is_foreign() => {
                 return Err(Error::new(
                     code::WRONG_OBJECT_TYPE,
@@ -298,18 +316,8 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(t.owner, word, &t.name)?;
-        // DefineIndex: SHARE (CONCURRENTLY: SHARE UPDATE EXCLUSIVE) on the table.
-        self.note_lock(
-            t.oid,
-            if s.concurrent {
-                super::table::lockmode::SHARE_UPDATE_EXCLUSIVE
-            } else {
-                super::table::lockmode::SHARE
-            },
-        )?;
-        // (The build writes the table's statistics: `refresh_after_locks`.)
-        if word == "table" {
-            self.refresh_after_locks(&[t.oid])?;
+        if rv.inh && t.partkey.is_some() {
+            self.lock_inheritors(t.oid, mode)?;
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
@@ -944,25 +952,22 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_index(&mut self, s: &pb::AlterTableStmt) -> Result<String> {
         let rv = s.relation.as_ref().unwrap();
-        match self.lookup(rv)? {
+        // AlterTableGetLockLevel: the index, at the strongest level its subcommands need.
+        let level = super::table::alter_level(&s.cmds);
+        let found = self.open_locked(
+            rv,
+            |r| if matches!(r, Relation::Index(_)) { level } else { 0 },
+            |d, r| match r {
+                Relation::Index(ix) => match d.cat.index_table(ix.table) {
+                    Some(t) => d.require_owner(t.owner, "index", &ix.name),
+                    None => Ok(()),
+                },
+                _ => Ok(()),
+            },
+        )?;
+        match found {
             Some(Relation::Index(ix)) => {
                 use pb::AlterTableType as A;
-                if let Some(t) = self.cat.index_table(ix.table) {
-                    self.require_owner(t.owner, "index", &ix.name)?;
-                }
-                // AlterTableGetLockLevel: the index, at the strongest level its subcommands
-                // need (it took none: two sessions' ALTER INDEX ran at once), then read again
-                // as others left it (`lock_and_reread`; each subcommand reads it from `cat`).
-                if let Some(level) = (s.cmds.iter())
-                    .filter_map(|c| match inner(c) {
-                        Some(NodeEnum::AlterTableCmd(c)) => Some(super::table::alter_cmd_lock(c)),
-                        _ => None,
-                    })
-                    .max()
-                {
-                    self.note_lock(ix.oid, level)?;
-                    self.refresh_catalog()?;
-                }
                 for c in &s.cmds {
                     let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
                         continue;
@@ -1133,7 +1138,18 @@ impl Ddl<'_, '_> {
         let mut b = self.binder();
         b.unplanned = true;
         b.persistent = true;
-        let bq = b.bind_statement(q)?;
+        let mut bq = b.bind_statement(q)?;
+        // Parse analysis locks the relations the query names. What was committed while one was
+        // waited for is the view's to read.
+        crate::sql::binder::perms::lock_named_relations(&bq.perms, self.ctx)?;
+        if self.moved_on() {
+            drop(b);
+            self.refresh_catalog()?;
+            b = self.binder();
+            b.unplanned = true;
+            b.persistent = true;
+            bq = b.bind_statement(q)?;
+        }
         // A view over a temporary relation is temporary itself (DefineView).
         let mut rv = s.view.clone().unwrap();
         if rv.relpersistence != "t"
@@ -1152,7 +1168,20 @@ impl Ddl<'_, '_> {
             self.notice(format!("view \"{}\" will be a temporary view", rv.relname));
         }
         let rv = &rv;
-        let (schema, name) = self.create_target(rv)?;
+        let (mut schema, mut name) = self.create_target(rv)?;
+        // OR REPLACE: the relation it replaces, once it is known to be the current user's
+        // (RangeVarGetAndCheckCreationNamespace), and the name again once it is locked.
+        while s.replace
+            && let Some(old) = self.cat.relation_in(schema, &name)
+        {
+            self.require_rel_owner(old.oid(), old.kind_name(), &name)?;
+            self.note_lock_ok(old.oid(), super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            if !self.moved_on() {
+                break;
+            }
+            self.refresh_catalog()?;
+            (schema, name) = self.create_target(rv)?;
+        }
         let aliases = names(&s.aliases);
         if aliases.len() > bq.cols.len() {
             return Err(Error::new(
@@ -1357,25 +1386,19 @@ impl Ddl<'_, '_> {
     ) -> Result<String> {
         let rv = s.relation.as_ref().unwrap();
         let tag = format!("ALTER {}", object_type_word(kind));
-        match self.lookup(rv)? {
+        let word = |v: &ViewDef| if v.materialized { "materialized view" } else { "view" };
+        let level = super::table::alter_level(&s.cmds);
+        let found = self.open_locked(
+            rv,
+            |r| if matches!(r, Relation::View(_)) { level } else { 0 },
+            |d, r| match r {
+                Relation::View(v) => d.require_owner(v.owner, word(v), &v.name),
+                _ => Ok(()),
+            },
+        )?;
+        match found {
             Some(Relation::View(v)) => {
-                let word = if v.materialized {
-                    "materialized view"
-                } else {
-                    "view"
-                };
-                self.require_owner(v.owner, word, &v.name)?;
-                if let Some(level) = s
-                    .cmds
-                    .iter()
-                    .filter_map(|c| match inner(c) {
-                        Some(NodeEnum::AlterTableCmd(c)) => Some(super::table::alter_cmd_lock(c)),
-                        _ => None,
-                    })
-                    .max()
-                {
-                    self.note_lock(v.oid, level)?;
-                }
+                let word = word(&v);
                 let mut nv = (*v).clone();
                 for c in &s.cmds {
                     let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
@@ -1550,7 +1573,23 @@ impl Ddl<'_, '_> {
 
     pub(super) fn refresh_matview(&mut self, s: &pb::RefreshMatViewStmt) -> Result<String> {
         let rv = s.relation.as_ref().unwrap();
-        let v = match self.lookup(rv)? {
+        // ExecRefreshMatView: ACCESS EXCLUSIVE (CONCURRENTLY: EXCLUSIVE). The query reads the
+        // statement's snapshot, taken before a wait for the lock (refresh_matview_datafill's
+        // active snapshot), not a newer one.
+        let kept = self.ctx.txn.borrow().keep_snapshot();
+        let mode = if s.concurrent {
+            super::table::lockmode::EXCLUSIVE
+        } else {
+            super::table::lockmode::ACCESS_EXCLUSIVE
+        };
+        // (A REFRESH that held the lock committed the view's new heap meanwhile: this one
+        // starts from it, as the relcache entry its lock's invalidations rebuilt.)
+        let found = self.open_locked(rv, |r| if matches!(r, Relation::View(v) if v.materialized) { mode } else { 0 }, |d, r| match r {
+            Relation::View(v) if v.materialized => d.require_rel_priv(v.oid, crate::catalog::acl::MAINTAIN, false),
+            _ => Ok(()),
+        })?;
+        self.ctx.txn.borrow_mut().restore_snapshot(kept);
+        let v = match found {
             Some(Relation::View(v)) if v.materialized => v,
             Some(_) => {
                 return Err(Error::new(
@@ -1565,25 +1604,6 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
-        self.require_rel_priv(v.oid, crate::catalog::acl::MAINTAIN, false)?;
-        // ExecRefreshMatView: ACCESS EXCLUSIVE (CONCURRENTLY: EXCLUSIVE). The query reads the
-        // statement's snapshot, taken before a wait for the lock (refresh_matview_datafill's
-        // active snapshot), not a newer one.
-        let kept = self.ctx.txn.borrow().keep_snapshot();
-        self.note_lock(
-            v.oid,
-            if s.concurrent {
-                super::table::lockmode::EXCLUSIVE
-            } else {
-                super::table::lockmode::ACCESS_EXCLUSIVE
-            },
-        )?;
-        self.ctx.txn.borrow_mut().restore_snapshot(kept);
-        // (A REFRESH that held the lock committed the view's new heap meanwhile: this one
-        // starts from it, as the relcache entry its lock's invalidations rebuilt. It started
-        // from the old one, and its commit failed as a concurrent schema change.)
-        self.refresh_catalog()?;
-        let v = self.cat.views.get(&v.oid).cloned().unwrap_or(v);
         let storage = v
             .storage
             .clone()
@@ -1689,8 +1709,16 @@ impl Ddl<'_, '_> {
             Vec::new()
         } else {
             let node = ast::parse_stmt(&v.query)?;
-            let mut b = self.binder();
-            let bq = b.bind_statement(&node)?;
+            let mut bq = self.binder().bind_statement(&node)?;
+            // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
+            // before the wait, over the tables as they are now.)
+            let kept = self.ctx.txn.borrow().keep_snapshot();
+            crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
+            self.ctx.txn.borrow_mut().restore_snapshot(kept);
+            if self.moved_on() {
+                self.refresh_catalog()?;
+                bq = self.binder().bind_statement(&node)?;
+            }
             self.run_query(&bq)?
                 .into_iter()
                 .map(|mut r| {
@@ -1976,7 +2004,16 @@ impl Ddl<'_, '_> {
     /// ALTER SEQUENCE … OWNER TO (and other ALTER TABLE-style commands on sequences).
     pub(super) fn alter_sequence_cmds(&mut self, s: &pb::AlterTableStmt) -> Result<String> {
         let rv = s.relation.as_ref().unwrap();
-        let q = match self.lookup(rv)? {
+        // AlterTableGetLockLevel: SET LOGGED / UNLOGGED and OWNER TO take ACCESS EXCLUSIVE.
+        let found = self.open_locked(
+            rv,
+            |r| if matches!(r, Relation::Sequence(_)) { super::table::lockmode::ACCESS_EXCLUSIVE } else { 0 },
+            |d, r| match r {
+                Relation::Sequence(q) => d.require_owner(q.owner, "sequence", &q.name),
+                _ => Ok(()),
+            },
+        )?;
+        let q = match found {
             Some(Relation::Sequence(q)) => q,
             None if s.missing_ok => {
                 self.notice(format!(
@@ -1998,8 +2035,6 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
-        self.require_owner(q.owner, "sequence", &q.name)?;
-        // AlterTableGetLockLevel: SET LOGGED / UNLOGGED and OWNER TO take ACCESS EXCLUSIVE.
         let q = self.lock_sequence(q.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         let mut nq = (*q).clone();
         for c in &s.cmds {
@@ -2037,7 +2072,7 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_sequence(&mut self, s: &pb::AlterSeqStmt) -> Result<String> {
         let rv = s.sequence.as_ref().unwrap();
-        let sq = match self.lookup(rv)? {
+        let sq = match self.open_rel_locked(rv, super::table::lockmode::SHARE_ROW_EXCLUSIVE)? {
             Some(Relation::Sequence(q)) => q,
             None if s.missing_ok => {
                 self.notice(format!(
@@ -4922,22 +4957,12 @@ impl Ddl<'_, '_> {
             Some(NodeEnum::String(st)) => vec![st.sval.clone()],
             _ => Vec::new(),
         };
-        let rel = |d: &Self, parts: &[String]| -> Result<Relation> {
-            let name = parts.last().cloned().unwrap_or_default();
-            let schema = if parts.len() > 1 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            d.cat
-                .lookup(schema, &name, d.search_path())?
-                .ok_or_else(|| crate::catalog::no_such_relation(schema, &name))
-                // CommentObject's get_object_address: the relation (of a column, constraint,
-                // trigger, policy) locked SHARE UPDATE EXCLUSIVE.
-                .and_then(|r| {
-                    d.note_lock(r.oid(), super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
-                    Ok(r)
-                })
+        // CommentObject's get_object_address: the relation (of a column, constraint, trigger,
+        // policy) locked SHARE UPDATE EXCLUSIVE.
+        let rel = |d: &mut Self, parts: &[String]| -> Result<Relation> {
+            let rv = Self::name_rv(parts);
+            d.open_rel_locked(&rv, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?
+                .ok_or_else(|| crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname))
         };
         if kind == O::ObjectLargeobject {
             let oid = super::privs::node_oid(obj, self.ctx.fmt())?;
@@ -5505,7 +5530,12 @@ impl Ddl<'_, '_> {
                 | O::ObjectIndex
                 | O::ObjectSequence
                 | O::ObjectForeignTable => {
-                    let r = self.relation_to_drop(kind, &list(o), s.missing_ok)?;
+                    let mode = if s.concurrent {
+                        super::table::lockmode::SHARE_UPDATE_EXCLUSIVE
+                    } else {
+                        super::table::lockmode::ACCESS_EXCLUSIVE
+                    };
+                    let r = self.relation_to_drop(kind, &list(o), s.missing_ok, mode)?;
                     // (RangeVarCallbackForDropRelation.)
                     if s.concurrent
                         && let Some(oid) = r
@@ -5523,27 +5553,9 @@ impl Ddl<'_, '_> {
                     }
                     // RangeVarCallbackForDropRelation: an index's table first, then the
                     // relation itself; ACCESS EXCLUSIVE (CONCURRENTLY: SHARE UPDATE EXCLUSIVE).
+                    // (`relation_to_drop` took them.)
                     if let Some(oid) = r {
-                        let mode = if s.concurrent {
-                            super::table::lockmode::SHARE_UPDATE_EXCLUSIVE
-                        } else {
-                            super::table::lockmode::ACCESS_EXCLUSIVE
-                        };
                         let heap = self.cat.indexes.get(&oid).map(|ix| ix.table);
-                        if let Some(heap) = heap {
-                            self.note_lock(heap, mode)?;
-                        }
-                        // A partition's parent before it (queries lock the parent first),
-                        // AccessExclusive: queries planned with the partition in wait.
-                        let part_parent = match self.cat.tables.get(&oid) {
-                            Some(t) if t.partbound.is_some() => t.inherits.first().copied(),
-                            Some(_) => None,
-                            None => self.cat.indexes.get(&oid).map(|ix| ix.parent).filter(|p| *p != 0),
-                        };
-                        if let Some(pp) = part_parent {
-                            self.note_lock(pp, super::table::lockmode::ACCESS_EXCLUSIVE)?;
-                        }
-                        self.note_lock(oid, mode)?;
                         // index_drop's concurrent phases wait out every transaction using
                         // the table (WaitForLockers with AccessExclusiveLock).
                         if s.concurrent
@@ -5835,6 +5847,12 @@ impl Ddl<'_, '_> {
                 self.lock_object(super::TYPE_CLASS, array, crate::txn::locks::LockMode::AccessExclusive)?;
             }
         }
+        // (RemoveStatisticsById locks the table as CREATE STATISTICS does.)
+        for r in roots.iter().filter(|r| r.0 == STATEXT) {
+            if let Some(t) = self.cat.statistics.get(&r.1).map(|s| s.table) {
+                self.note_lock_ok(t, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
+            }
+        }
         // The relations were locked above: what others committed while those locks were
         // waited for (an autovacuum worker's statistics of the table) is seen too, as
         // AcceptInvalidationMessages does at every lock, or the commit merged from before it
@@ -5897,6 +5915,47 @@ impl Ddl<'_, '_> {
         kind: pb::ObjectType,
         parts: &[String],
         missing_ok: bool,
+        mode: i32,
+    ) -> Result<Option<u32>> {
+        let mut last = None;
+        loop {
+            let found = self.find_to_drop(kind, parts, missing_ok, false)?;
+            if found.is_none() || found == last {
+                return Ok(found);
+            }
+            let Some(oid) = found else { return Ok(None) };
+            let heap = self.cat.indexes.get(&oid).map(|ix| ix.table);
+            if let Some(heap) = heap {
+                self.note_lock_ok(heap, mode)?;
+            }
+            // A partition's parent before it (queries lock the parent first), AccessExclusive:
+            // queries planned with the partition in wait.
+            let part_parent = match self.cat.tables.get(&oid) {
+                Some(t) if t.partbound.is_some() => t.inherits.first().copied(),
+                Some(_) => None,
+                None => self.cat.indexes.get(&oid).map(|ix| ix.parent).filter(|p| *p != 0),
+            };
+            if let Some(pp) = part_parent {
+                self.note_lock_ok(pp, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            }
+            // (The name looked up again once the locks are held: `open_locked`.)
+            let named = self.lock_seen(oid, mode, true)?;
+            if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
+                return self.find_to_drop(kind, parts, missing_ok, true);
+            }
+            self.refresh_catalog()?;
+            last = found;
+        }
+    }
+
+    /// The relation a DROP names, of its kind and the current user's to drop. None: missing
+    /// (`gone`: as another transaction left it), IF EXISTS.
+    fn find_to_drop(
+        &mut self,
+        kind: pb::ObjectType,
+        parts: &[String],
+        missing_ok: bool,
+        gone: bool,
     ) -> Result<Option<u32>> {
         use pb::ObjectType as O;
         let name = parts.last().cloned().unwrap_or_default();
@@ -5925,7 +5984,7 @@ impl Ddl<'_, '_> {
                 format!("schema \"{s}\" does not exist"),
             ));
         }
-        let Some(rel) = self.cat.lookup(schema, &name, self.search_path())? else {
+        let Some(rel) = self.cat.lookup(schema, &name, self.search_path())?.filter(|_| !gone) else {
             if missing_ok {
                 self.notice(format!("{what} \"{name}\" does not exist, skipping"));
                 return Ok(None);

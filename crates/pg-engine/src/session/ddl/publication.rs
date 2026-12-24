@@ -324,11 +324,19 @@ impl Ddl<'_, '_> {
 
     /// OpenTableList: the named relations and (without ONLY) their inheritance children,
     /// each once, refusing a second WHERE clause or column list for one.
-    fn open_table_list(&self, tables: &[pb::PublicationTable]) -> Result<Vec<OpenRel>> {
+    fn open_table_list(&mut self, tables: &[pb::PublicationTable]) -> Result<Vec<OpenRel>> {
         let mut out: Vec<OpenRel> = Vec::new();
         let (mut with_rf, mut with_cols): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         for t in tables {
             let Some(rv) = &t.relation else { continue };
+            const SUE: i32 = super::table::lockmode::SHARE_UPDATE_EXCLUSIVE;
+            // (The locks come first; `open_rel` then reads what is left, and knows the catalogs.)
+            if let Some(r) = self.open_rel_locked(rv, SUE)?
+                && rv.inh
+                && matches!(&r, Relation::Table(t) if t.partkey.is_none())
+            {
+                self.lock_inheritors(r.oid(), SUE)?;
+            }
             let rel = self.open_rel(rv)?;
             let oid = rel.oid();
             let cols: Vec<String> = names(&t.columns);
@@ -951,6 +959,18 @@ impl Ddl<'_, '_> {
         if !tables.is_empty() && p.all_tables {
             return Err(all("Tables"));
         }
+        // Its row is locked before its tables are (AlterPublication), and read again.
+        self.lock_object(crate::catalog::depend::PUBLICATION, p.oid, crate::txn::locks::LockMode::AccessExclusive)?;
+        self.refresh_catalog()?;
+        p = match self.cat.publications.get(&p.oid) {
+            Some(p) => (**p).clone(),
+            None => {
+                return Err(Error::new(
+                    code::UNDEFINED_OBJECT,
+                    format!("publication \"{}\" does not exist", s.pubname),
+                ));
+            }
+        };
         // AlterPublicationTables.
         if !tables.is_empty() || action == A::ApSetObjects {
             let mut rels = self.open_table_list(&tables)?;
