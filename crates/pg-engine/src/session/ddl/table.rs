@@ -8511,6 +8511,7 @@ impl Ddl<'_, '_> {
                 }
                 // (Another session's temporary child is left alone.)
                 if t.temporary && Some(t.schema) != my_temp {
+                    self.unlock_relation(oid, lockmode::ACCESS_EXCLUSIVE);
                     continue;
                 }
                 // (Inherited TRUNCATE checks the parent's privileges only.)

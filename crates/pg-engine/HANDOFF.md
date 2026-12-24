@@ -47957,6 +47957,20 @@ checks the memtable identity before queuing behind the sync leader.
 Injected EIO covers both directory syncs and the file sync, plus
 reopen and logical decoding. No format or grouping policy change.
 
+**DDL locks its relations as 18.6 does** (a364-51a, 2026-12-24).
+CREATE / ALTER / DROP POLICY, RULE and TRIGGER, RENAME, SET SCHEMA, CREATE OR
+REPLACE VIEW, INHERITS, PARTITION OF, LIKE, CREATE STATISTICS, publications,
+GRANT and what a drop cascades to took no lock on the relation or one after
+reading it. Changes were lost with both sides told they succeeded (RENAME
+COLUMN beside SET STATISTICS left the table with both names). Names are now
+looked up in Ddl::open_locked, RangeVarGetRelidExtended's loop: check, lock,
+take in what others committed, look again. By-oid locks don't mind a rename.
+Recorded from 18.6: 5,964 ordered pairs of statements on relations. Same
+outcome before: 3,851, now 5,855; no pair of two successes ends in a state
+neither order gives. tests/ddl_pairs.rs keeps 635, tools/ddl-pairs.py runs all.
+Left: row locks of the catalogs (a364-51b): GRANT, ALTER STATISTICS, functions,
+types, schemas. An index's attname follows a column rename here, not in 18.6.
+
 **A refused COMMIT PREPARED keeps the transaction** (a364-49, 2026-12-24).
 It lost the gid and the rows whenever the commit failed before its WAL record
 (a catalog conflict, a full disk). commit_in now returns there without ending
