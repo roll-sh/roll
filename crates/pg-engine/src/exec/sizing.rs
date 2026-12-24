@@ -2615,7 +2615,16 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
     // The xmax kept for its versions (`multixact::XMAX_PREFIX`: a lock's, outliving its
     // transaction), each for the version at a TID.
     let xmaxes = if heap_missing { kept_xmaxes(db, t.oid)? } else { Vec::new() };
+    if !heap_missing {
+        crate::engine::hold_at(|| format!("index models {}", t.name));
+    }
     let mut rf = db.relfiles.of(t.oid).write();
+    // (The heap there was, for which only indexes were missing, dropped while the rows were read:
+    // another session's TRUNCATE, rewrite or rollback. Laid out again, from the start.)
+    if !heap_missing && !rf.heaps.contains_key(&t.oid) {
+        drop(rf);
+        return ensure(t, indexes, ctx);
+    }
     let rf = &mut *rf;
     if heap_missing && exts.iter().any(|(_, e)| !e.is_empty()) {
         mark_tracked(db.instance, t.oid);
@@ -5128,6 +5137,16 @@ impl Drop for Kills {
             self.queue(r);
         }
         self.flush();
+    }
+}
+
+/// Forget the models of table `rel`'s indexes, not its heap's: for tests.
+#[doc(hidden)]
+pub fn forget_index_models(rel: u32, db: &Database) {
+    let cat = db.catalog();
+    let mut rf = db.relfiles.of(rel).write();
+    for i in cat.tables.get(&rel).into_iter().flat_map(|t| t.indexes.iter().chain(&t.pkey_index)) {
+        rf.btrees.remove(i);
     }
 }
 

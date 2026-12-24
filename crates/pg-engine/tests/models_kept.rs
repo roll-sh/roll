@@ -432,3 +432,40 @@ fn insertion_target_forgotten_when_another_sessions_ddl_commits() {
         }
     }
 }
+
+/// A table's heap model dropped (a rolled-back TRUNCATE's or rewrite's) while another session
+/// reads the rows for the models of its indexes: that session lays both out again. It failed with
+/// "internal engine error: no entry found for key".
+#[test]
+fn a_heap_model_dropped_while_index_models_are_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    exec(&mut s, "CREATE TABLE hm (id int PRIMARY KEY, a int); INSERT INTO hm SELECT g, g FROM generate_series(1, 500) g");
+    let pg_engine::types::Value::Oid(oid) = s.query("SELECT 'hm'::regclass::oid").unwrap().last().unwrap().rows[0][0] else { panic!("an oid") };
+    let db = s.state.db.clone();
+    // (Its rows are modelled, its new index isn't yet.)
+    exec(&mut s, "ANALYZE hm");
+    pg_engine::exec::sizing::forget_index_models(oid, &db);
+    pg_engine::engine::hold_for_test(Some("index models hm"));
+    let other = {
+        let eng = eng.clone();
+        std::thread::spawn(move || {
+            let mut b = eng.connect(2, "postgres", "postgres", "t").unwrap();
+            let r = rows(&mut b, "DELETE FROM hm WHERE id = 35 RETURNING a");
+            (r, rows(&mut b, "SELECT count(*), pg_relation_size('hm_pkey') FROM hm"))
+        })
+    };
+    let waited = std::time::Instant::now();
+    while pg_engine::engine::held_for_test() == 0 && waited.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pg_engine::engine::held_for_test(), 1, "the DELETE reads the rows for the index's model");
+    pg_engine::exec::sizing::storage_rolled_back(oid, &db);
+    pg_engine::engine::hold_for_test(None);
+    let (deleted, after) = other.join().expect("no panic");
+    assert_eq!(deleted, ["[Int4(35)]"]);
+    assert_eq!(after, ["[Int8(499), Int8(32768)]"]);
+    drop(s);
+    eng.shutdown();
+}

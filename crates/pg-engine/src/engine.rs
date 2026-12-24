@@ -320,7 +320,8 @@ impl Drop for Opening<'_> {
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
 /// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
 /// that lock mode (`ShareUpdateExclusiveLock`, ...),
-/// `Ddl::note_lock`), and how many threads wait there now.
+/// `Ddl::note_lock`; "index models <table>": a modelled table's rows read for the models of
+/// indexes it lacks, `sizing::ensure`), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 
 /// Hold every thread that comes to `point` there, until this is called again (None: hold
