@@ -172,7 +172,6 @@ impl Session {
                 t.pgstat = stats;
                 return Err(self.still_prepared(&info, t, None, r.unwrap_err()));
             }
-            super::undo_database_changes(&*self.state.cluster, &mut t);
             t.rollback();
             if let (Ok(_), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);

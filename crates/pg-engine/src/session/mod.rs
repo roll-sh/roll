@@ -290,17 +290,6 @@ impl Prepared {
     }
 }
 
-/// A transaction that rolls back puts back the owners and options it gave databases, where no other
-/// session changed them since.
-fn undo_database_changes(cluster: &dyn state::Cluster, t: &mut Txn) {
-    for (name, was, owner) in std::mem::take(&mut t.db_owner_undo).into_iter().rev() {
-        let _ = cluster.set_database_owner(&name, Some(&owner), &was);
-    }
-    for (name, was, new) in std::mem::take(&mut t.db_options_undo).into_iter().rev() {
-        let _ = cluster.change_database_options(&name, new, was, true);
-    }
-}
-
 /// Capture SET LOCAL before transaction cleanup. Only the leader needs
 /// the sibling count, taken at flush time.
 fn commit_settings(state: &SessionState, txn: &mut Txn) {
@@ -1153,7 +1142,6 @@ impl Session {
             Some(t) => {
                 let mut t = t.into_inner();
                 stats = std::mem::take(&mut t.pgstat);
-                undo_database_changes(&*self.state.cluster, &mut t);
                 t.rollback();
                 committed_notify(&self.state, false, &[]);
                 Ok(())
@@ -4401,9 +4389,9 @@ impl Session {
                 // It must be valid, and one not marked datistemplate may be copied only by
                 // its owner.
                 if let Some((src_oid, _, src_owner)) =
-                    cluster.databases().into_iter().find(|d| d.1 == tname)
+                    self.state.databases(&cat).into_iter().find(|d| d.1 == tname)
                 {
-                    let src_options = cluster.database_options(src_oid);
+                    let src_options = self.state.database_options(&cat, src_oid);
                     if src_options.is_invalid() {
                         return Err(Error::new(
                             code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -4438,14 +4426,13 @@ impl Session {
                 );
                 let cat = self.state.db.catalog();
                 let me = self.state.current_role(&cat);
-                if let Some(owner) = cluster.database_owner(&d.dbname) {
-                    let owner = cat.role_by_name(&owner).map_or(0, |r| r.oid);
-                    if !cat.has_privs_of_role(me, owner, self.state.db_owner(&cat)) {
-                        return Err(Error::new(
-                            code::INSUFFICIENT_PRIVILEGE,
-                            format!("must be owner of database {}", d.dbname),
-                        ));
-                    }
+                if let Some((_, _, owner)) = self.state.databases(&cat).into_iter().find(|x| x.1 == d.dbname)
+                    && !cat.has_privs_of_role(me, owner, self.state.db_owner(&cat))
+                {
+                    return Err(Error::new(
+                        code::INSUFFICIENT_PRIVILEGE,
+                        format!("must be owner of database {}", d.dbname),
+                    ));
                 }
                 if !cluster.drop_database(&d.dbname, d.missing_ok, force, &self.state.database)? {
                     self.raise_notice(notice(format!(
@@ -4738,7 +4725,6 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         committed_notify(ctx.sess, r.is_ok(), &notes);
         r
     } else {
-        undo_database_changes(&*ctx.sess.cluster, &mut old);
         old.rollback();
         committed_notify(ctx.sess, false, &[]);
         Ok(None)

@@ -540,8 +540,7 @@ impl Ddl<'_, '_> {
                 format!("database \"{db}\" does not exist"),
             ));
         };
-        if let Some(owner) = cluster.database_owner(db) {
-            let owner = self.cat.role_by_name(&owner).map_or(0, |r| r.oid);
+        if let Some((_, _, owner)) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == db) {
             self.require_owner(owner, "database", db)?;
         }
         match (&l.collversion, l.actual_version()?) {

@@ -1,9 +1,11 @@
 //! A database's own options (dbcommands.c): `CREATE DATABASE` / `ALTER DATABASE ...
 //! IS_TEMPLATE / ALLOW_CONNECTIONS / CONNECTION LIMIT`, and a superuser's `UPDATE pg_database
-//! SET datistemplate / datallowconn / datconnlimit` (`catalog_dml.rs`). They are kept with
-//! the cluster's list of databases (`engine.rs` `DbEntry`, pg_database's columns), checked
-//! when a session connects (`Engine::connect`, `Session::login`) and when a database is
-//! copied or dropped; a transaction that rolls back puts them back (`Txn::db_options_undo`).
+//! SET datistemplate / datallowconn / datconnlimit` (`catalog_dml.rs`). What
+//! CREATE DATABASE gave is in the cluster's list of databases (`engine.rs` `DbEntry`); what
+//! changed since, the owner too, is in the cluster-wide catalogs (`shared::DatabaseAttrs`), which
+//! commit and roll back with the transaction and bring the list's entry up to date
+//! (`Engine::register`). That is checked when a session connects (`Engine::connect`,
+//! `Session::login`) and when a database is dropped.
 
 use super::Ddl;
 use crate::error::{Error, Result, code};
@@ -135,27 +137,27 @@ pub(crate) fn apply_values(mut base: DbOptions, v: DbOptionValues) -> DbOptions 
 impl Ddl<'_, '_> {
     /// (oid, owner, options) of database `name`.
     pub(super) fn database_entry(&self, name: &str) -> Option<(u32, u32, DbOptions)> {
-        let cluster = &self.ctx.sess.cluster;
-        let (oid, _, owner) = cluster.databases().into_iter().find(|d| d.1 == name)?;
-        Some((oid, owner, cluster.database_options(oid)))
+        let sess = self.ctx.sess;
+        let (oid, _, owner) = sess.databases(&self.cat).into_iter().find(|d| d.1 == name)?;
+        Some((oid, owner, sess.database_options(&self.cat, oid)))
     }
 
-    /// Changes database `name`'s options, put back if the transaction rolls back.
-    pub(super) fn set_database_options(
-        &mut self,
-        name: &str,
-        old: DbOptions,
-        new: DbOptions,
-    ) -> Result<()> {
+    /// Database `oid`'s options, `old`, are now `new`: what differs, in the catalog (`save`s with
+    /// the command's).
+    pub(super) fn set_database_options(&mut self, oid: u32, old: DbOptions, new: DbOptions) {
         if old == new {
-            return Ok(());
+            return;
         }
-        self.ctx
-            .txn
-            .borrow_mut()
-            .db_options_undo
-            .push((name.to_string(), old, new));
-        self.ctx.sess.cluster.change_database_options(name, old, new, false)
+        let a = self.cat.databases.entry(oid).or_default();
+        if old.is_template != new.is_template {
+            a.is_template = Some(new.is_template);
+        }
+        if old.allow_connections != new.allow_connections {
+            a.allow_connections = Some(new.allow_connections);
+        }
+        if old.conn_limit != new.conn_limit {
+            a.conn_limit = Some(new.conn_limit);
+        }
     }
 
     /// ALTER DATABASE name [WITH] option ... (AlterDatabase).
@@ -220,7 +222,8 @@ impl Ddl<'_, '_> {
                 "cannot disallow connections for current database",
             ));
         }
-        self.set_database_options(&s.dbname, old, apply_values(old, values))?;
+        self.set_database_options(oid, old, apply_values(old, values));
+        self.save()?;
         Ok("ALTER DATABASE".into())
     }
 }

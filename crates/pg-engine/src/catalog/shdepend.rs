@@ -46,6 +46,7 @@ impl Catalog {
             PROC => self.functions.get(&oid).map(|f| f.owner),
             TYPE => self.obj_owner(ObjKind::Type, oid, db_owner),
             DATABASE => Some(db_owner),
+            TABLESPACE => self.tablespaces.get(&oid).map(|t| t.owner),
             super::depend::FDW => self.fdws.get(&oid).map(|f| f.owner),
             super::depend::SERVER => self.servers.get(&oid).map(|f| f.owner),
             super::depend::LANGUAGE => self.languages.get(&oid).map(|f| f.owner),
@@ -275,9 +276,8 @@ impl Catalog {
 }
 
 /// The cluster's databases: (oid, owner).
-pub fn databases(sess: &crate::session::state::SessionState) -> Vec<(u32, u32)> {
-    sess.cluster
-        .databases()
+pub fn databases(sess: &crate::session::state::SessionState, cat: &super::Catalog) -> Vec<(u32, u32)> {
+    sess.databases(cat)
         .into_iter()
         .map(|d| (d.0, d.2))
         .collect()

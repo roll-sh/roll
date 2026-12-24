@@ -2246,6 +2246,9 @@ pub struct Catalog {
     /// VACUUM clears it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub had_triggers: std::collections::BTreeSet<u32>,
+    /// What ALTER DATABASE gave the cluster's databases, by oid (cluster-wide: see `shared`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub databases: BTreeMap<u32, shared::DatabaseAttrs>,
     /// (version, hash) of the cluster-wide catalogs this copy holds (see `shared`).
     #[serde(default)]
     pub shared_stamp: (u64, u64),

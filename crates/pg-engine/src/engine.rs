@@ -1075,6 +1075,20 @@ impl Engine {
                 }
             }
         }
+        // (What ALTER DATABASE changed is in their entries too: for connections, which read no
+        // catalog, and older builds.)
+        for (oid, a) in &new.databases {
+            let Some(d) = r.databases.iter_mut().find(|d| d.oid == *oid) else { continue };
+            if let Some(owner) = a.owner.and_then(|o| new.roles.get(&o)) {
+                d.owner = owner.name.clone();
+            }
+            let was = d.options();
+            d.set_options(DbOptions {
+                is_template: a.is_template.unwrap_or(was.is_template),
+                allow_connections: a.allow_connections.unwrap_or(was.allow_connections),
+                conn_limit: a.conn_limit.unwrap_or(was.conn_limit),
+            });
+        }
         let new = Arc::new(new);
         r.shared = Some(new.clone());
         r.shared_version += 1;
@@ -2764,14 +2778,6 @@ impl Cluster for Engine {
             .map(|d| d.owner.clone())
     }
 
-    fn set_database_owner(&self, name: &str, was: Option<&str>, owner: &str) -> Result<()> {
-        let mut r = self.registry.lock();
-        if let Some(d) = r.databases.iter_mut().find(|d| d.name == name && was.is_none_or(|w| d.owner == w)) {
-            d.owner = owner.to_string();
-        }
-        self.save(&r)
-    }
-
     fn database_options(&self, oid: u32) -> DbOptions {
         self.registry
             .lock()
@@ -2801,16 +2807,6 @@ impl Cluster for Engine {
     fn others_min_mxid_bound(&self, oid: u32) -> Option<u64> {
         let r = self.registry.lock();
         r.databases.iter().filter(|d| d.oid != oid).map(|d| d.min_mxid.map_or(0, |m| m.bound)).min()
-    }
-
-    fn change_database_options(&self, name: &str, from: DbOptions, to: DbOptions, undo: bool) -> Result<()> {
-        let mut r = self.registry.lock();
-        if let Some(d) = r.databases.iter_mut().find(|d| d.name == name) {
-            let mut now = d.options();
-            now.change(from, to, undo);
-            d.set_options(now);
-        }
-        self.save(&r)
     }
 
     fn databases(&self) -> Vec<(u32, String, u32)> {
@@ -3044,7 +3040,7 @@ impl Cluster for Engine {
             s.comments.retain(|c| c.0 != entry.oid);
             s.acls.retain(|a| !(a.class == 1262 && a.oid == entry.oid));
             s.role_settings.retain(|x| x.database.as_deref() != Some(name));
-            n != s.comments.len() + s.acls.len() + s.role_settings.len()
+            s.databases.remove(&entry.oid).is_some() || n != s.comments.len() + s.acls.len() + s.role_settings.len()
         };
         let shared = self.registry.lock().shared.as_deref().cloned();
         if shared.is_some_and(|mut s| forget(&mut s)) {

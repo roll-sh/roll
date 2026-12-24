@@ -611,8 +611,7 @@ impl Ddl<'_, '_> {
         let Some((_, _, owner)) = self
             .ctx
             .sess
-            .cluster
-            .databases()
+            .databases(&self.cat)
             .into_iter()
             .find(|d| d.1 == s.dbname)
         else {
@@ -794,7 +793,7 @@ impl Ddl<'_, '_> {
             .iter()
             .map(|(o, m)| (*o, m.owner, m.acl.as_ref()))
             .collect();
-        let dbs = self.ctx.sess.cluster.databases();
+        let dbs = self.ctx.sess.databases(&self.cat);
         let pairs: Vec<(u32, u32)> = dbs.iter().map(|d| (d.0, d.2)).collect();
         let mut deps: Vec<shdepend::ShDep> = self
             .cat
@@ -1810,26 +1809,12 @@ impl Ddl<'_, '_> {
                 }
                 (O::ObjectDatabase, _) => {
                     let name = const_str(n).unwrap_or_default();
-                    let Some((oid, _, _)) = self
-                        .ctx
-                        .sess
-                        .cluster
-                        .databases()
-                        .into_iter()
-                        .find(|d| d.1 == name)
-                    else {
+                    let Some((oid, _, owner)) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == name) else {
                         return Err(Error::new(
                             code::UNDEFINED_DATABASE,
                             format!("database \"{name}\" does not exist"),
                         ));
                     };
-                    let owner = self
-                        .ctx
-                        .sess
-                        .cluster
-                        .database_owner(&name)
-                        .and_then(|o| self.cat.role_by_name(&o).map(|r| r.oid))
-                        .unwrap_or(BOOTSTRAP_SUPERUSER_OID);
                     out.push(Target {
                         kind: ObjKind::Database,
                         oid,
@@ -2799,6 +2784,11 @@ impl Ddl<'_, '_> {
         }
     }
 
+    fn set_database_owner(&mut self, oid: u32, old: u32, new: u32) {
+        self.reown_acls(ObjKind::Database, oid, old, new);
+        self.cat.databases.entry(oid).or_default().owner = Some(new);
+    }
+
     /// ALTER <object> OWNER TO for everything but tables (ALTER TABLE handles those).
     pub(super) fn alter_owner(&mut self, s: &pb::AlterOwnerStmt) -> Result<String> {
         use pb::ObjectType as O;
@@ -3028,26 +3018,12 @@ impl Ddl<'_, '_> {
             }
             O::ObjectDatabase => {
                 let name = obj.and_then(const_str).unwrap_or_default();
-                if !self
-                    .ctx
-                    .sess
-                    .cluster
-                    .databases()
-                    .iter()
-                    .any(|d| d.1 == name)
-                {
+                let Some((oid, _, owner)) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == name) else {
                     return Err(Error::new(
                         code::UNDEFINED_DATABASE,
                         format!("database \"{name}\" does not exist"),
                     ));
-                }
-                let owner = self
-                    .ctx
-                    .sess
-                    .cluster
-                    .database_owner(&name)
-                    .and_then(|o| self.cat.role_by_name(&o).map(|r| r.oid))
-                    .unwrap_or(BOOTSTRAP_SUPERUSER_OID);
+                };
                 if owner != new {
                     self.require_owner(owner, "database", &name)?;
                     self.check_new_owner(new, None)?;
@@ -3059,15 +3035,7 @@ impl Ddl<'_, '_> {
                             "permission denied to change owner of database",
                         ));
                     }
-                    let new_name = self.role_name(new);
-                    if let Some(old) = self.ctx.sess.cluster.database_owner(&name) {
-                        self.ctx
-                            .txn
-                            .borrow_mut()
-                            .db_owner_undo
-                            .push((name.to_string(), old, new_name.clone()));
-                    }
-                    self.ctx.sess.cluster.set_database_owner(&name, None, &new_name)?;
+                    self.set_database_owner(oid, owner, new);
                 }
             }
             _ => {}
@@ -3186,7 +3154,12 @@ impl Ddl<'_, '_> {
             x.owner = new;
             self.cat.fdws.insert(x.oid, Arc::new(x));
         }
-        // Tablespaces, subscriptions (shared) and publications.
+        // Databases, tablespaces, subscriptions (shared) and publications.
+        for (oid, _, owner) in self.ctx.sess.databases(&self.cat) {
+            if old.contains(&owner) {
+                self.set_database_owner(oid, owner, new);
+            }
+        }
         let spcs: Vec<u32> = self
             .cat
             .tablespaces
@@ -3387,16 +3360,21 @@ impl Ddl<'_, '_> {
 
     fn drop_owned_inner(&mut self, roles: &[u32], cascade: bool) -> Result<String> {
         // Privileges granted to them go (REVOKE ALL ... CASCADE: with the grants resting on
-        // their grant options).
-        let db_owner = self.db_owner();
+        // their grant options), but for the owner's on what it owns: that is dropped below, or, a
+        // database or a tablespace, stays.
+        let dbs = self.ctx.sess.databases(&self.cat);
         let owners: Vec<Option<u32>> = self
             .cat
             .acls
             .iter()
-            .map(|a| self.cat.owner_by_class(a.class, a.oid, db_owner))
+            .map(|a| {
+                let database = dbs.iter().find(|d| d.0 == a.oid).map_or(BOOTSTRAP_SUPERUSER_OID, |d| d.2);
+                self.cat.owner_by_class(a.class, a.oid, database)
+            })
             .collect();
         for (a, owner) in self.cat.acls.iter_mut().zip(owners) {
-            revoke_roles_cascade(&mut a.acl, roles, owner);
+            let others: Vec<u32> = roles.iter().copied().filter(|r| Some(*r) != owner).collect();
+            revoke_roles_cascade(&mut a.acl, &others, owner);
         }
         // Large objects they own go; the others lose their privileges.
         for (oid, mut m) in self.large_objects()? {

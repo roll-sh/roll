@@ -166,6 +166,12 @@ fn a_connection_waits_for_its_own_database_only() {
         rows(&mut other, "ALTER DATABASE held_open CONNECTION LIMIT 8");
         rows(&mut admin, "ROLLBACK");
         assert_eq!(rows(&mut other, options), ["8 true true"]);
+        // Each in the transaction alone until it commits, and undone by ROLLBACK TO. (They were in the
+        // cluster's list of databases at once, for good if the server was killed.)
+        rows(&mut admin, "BEGIN; ALTER DATABASE held_open CONNECTION LIMIT 9; SAVEPOINT s; ALTER DATABASE held_open IS_TEMPLATE false CONNECTION LIMIT 10; ALTER DATABASE held_open OWNER TO held_role; ROLLBACK TO s");
+        assert_eq!((rows(&mut admin, options), rows(&mut other, options)), (vec!["9 true true".to_string()], vec!["8 true true".to_string()]));
+        rows(&mut admin, "COMMIT");
+        assert_eq!(rows(&mut other, options), ["9 true true"]);
         drop(other);
         e.shutdown();
         drop(admin);
@@ -251,7 +257,8 @@ fn a_connection_waits_for_its_own_database_only() {
         // change wrote the other's away in every database).
         let copies = tempfile::tempdir().unwrap();
         pg_engine::engine::hold_for_test(Some("role change its database hasn't committed"));
-        let change = connect_and_ask(&e, 9, "held", "BEGIN; CREATE ROLE new_role CONNECTION LIMIT 9; CREATE TABLE owned(a int); ALTER TABLE owned OWNER TO new_role; COMMIT");
+        let database = "SELECT pg_get_userbyid(datdba) || ' ' || datconnlimit FROM pg_database WHERE datname = 'old_name'";
+        let change = connect_and_ask(&e, 9, "held", "BEGIN; CREATE ROLE new_role CONNECTION LIMIT 9; CREATE TABLE owned(a int); ALTER TABLE owned OWNER TO new_role; ALTER DATABASE old_name OWNER TO new_role; ALTER DATABASE old_name CONNECTION LIMIT 7; COMMIT");
         held(1, "the role change");
         copy_dir(dir.path(), &copies.path().join("before"));
         pg_engine::engine::hold_for_test(Some("role change before the registry has it"));
@@ -271,6 +278,7 @@ fn a_connection_waits_for_its_own_database_only() {
         ended(gone, "DROP DATABASE");
         ended(renamed, "ALTER DATABASE");
         assert_eq!(rows(&mut admin, "SELECT string_agg(datname, ' ') FROM pg_database WHERE datname IN ('doomed', 'old_name', 'new_name')"), ["new_name"]);
+        assert_eq!(rows(&mut admin, &database.replace("old_name", "new_name")), ["new_role 7"]);
         drop((open, admin));
         e.shutdown();
         // (Noted before anything of it is committed.)
@@ -356,9 +364,12 @@ fn a_connection_waits_for_its_own_database_only() {
         started(connect_and_ask(&e, 3, "postgres", roles), "held_role new_role other_role", "roles of another database then");
         assert!(noted("tried").is_null());
         e.shutdown();
-        for (copy, limit, table) in [("before", "", "none"), ("noted", "9 ", "new_role"), ("unnoted", "", "unknown")] {
+        for (copy, limit, table, owner) in [("before", "", "none", "postgres -1"), ("noted", "9 ", "new_role", "new_role 7"), ("unnoted", "", "unknown", "postgres -1")] {
             let e = Engine::open(EngineOptions { data_dir: copies.path().join(copy), password: None, ..EngineOptions::default() }).unwrap();
             let limits = "SELECT string_agg(rolconnlimit::text, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('held_role', 'new_role', 'other_role')";
+            for (n, db) in ["held", "postgres"].into_iter().enumerate() {
+                started(connect_and_ask(&e, 2 + n as i32, db, database), owner, &format!("{copy}: the database's owner and limit in {db}"));
+            }
             let owner = "SELECT coalesce((SELECT coalesce((SELECT rolname::text FROM pg_roles r WHERE r.oid = relowner), 'unknown') FROM pg_class WHERE relname = 'owned'), 'none')";
             started(connect_and_ask(&e, 1, "held", owner), table, &format!("{copy}: the table's owner"));
             let changes = [("postgres", "ALTER ROLE other_role CONNECTION LIMIT 5", format!("8 {limit}5")), ("held", "ALTER ROLE held_role CONNECTION LIMIT 6", format!("6 {limit}5"))];

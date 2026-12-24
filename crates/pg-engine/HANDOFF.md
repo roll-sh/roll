@@ -48825,3 +48825,15 @@ what changes the cluster-wide catalogs fails as 55000 with the database's name; 
 it, for the databases open beside it too, and so does dropping it. An older build ignores the note.
 `SstReader::open` takes lengths and places from a file's footer and index, which have no checksum, only if
 the file has them: a flipped bit asked for 2^49 bytes, which ended the server.
+
+**What ALTER DATABASE gives a database commits with its transaction** (a364-60, 2026-12-24). The owner and
+IS_TEMPLATE / ALLOW_CONNECTIONS / CONNECTION LIMIT were written to the registry by the statement and put
+back by a rollback: `BEGIN; CREATE ROLE ghost; ALTER DATABASE d OWNER TO ghost` and a kill left d with an
+owner that is no role, and whoever made a role of that name later owned it. ROLLBACK TO undid nothing,
+nor ROLLBACK PREPARED after a restart, and other sessions saw them before the commit. They are in the
+cluster-wide catalogs now (`shared::DatabaseAttrs`, by oid, what was changed only) and go the way of a role
+(-59, above); `Engine::register` brings the list's entry up to date, which connections and older builds
+read. REASSIGN OWNED takes databases along (it left them), and a new owner gets the old one's place in
+datacl. DROP OWNED leaves the ACL of a database or tablespace its role owns. Open: two sessions changing one option of one database: the second commit fails as 40001 where
+18.6 waits (object locks, -51b), and so does an ALTER DATABASE OWNER whose new owner another session
+drops, or that DROP ROLE, whichever commits last; ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.

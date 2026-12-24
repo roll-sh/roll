@@ -536,6 +536,7 @@ stored_fields! {
         depend_edits,
         rel_oid_edits,
         parameters,
+        databases,
         shared_stamp,
         class_tick,
     ],

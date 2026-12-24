@@ -59,10 +59,6 @@ pub trait Cluster: Send + Sync {
     fn database_owner(&self, _name: &str) -> Option<String> {
         None
     }
-    /// Database `name`'s owner is now `owner`, if it is `was` (when given: what a rollback puts back).
-    fn set_database_owner(&self, _name: &str, _was: Option<&str>, _owner: &str) -> Result<()> {
-        Err(crate::error::unsupported("ALTER DATABASE OWNER"))
-    }
     /// pg_database.datminmxid of database `oid` in its own MultiXactIds, with the bound it puts
     /// on the members the cluster keeps (`multixact::MinMxid`); None: initdb's, FirstMultiXactId.
     fn database_min_mxid(&self, _oid: u32) -> Option<crate::txn::multixact::MinMxid> {
@@ -81,11 +77,6 @@ pub trait Cluster: Send + Sync {
     /// pg_database's datistemplate / datallowconn / datconnlimit of database `oid`.
     fn database_options(&self, _oid: u32) -> DbOptions {
         DbOptions::default()
-    }
-    /// The options that differ between `from` and `to` are now `to`'s, not the others, which another
-    /// session may have changed since `from` was read (`DbOptions::change`).
-    fn change_database_options(&self, _name: &str, _from: DbOptions, _to: DbOptions, _undo: bool) -> Result<()> {
-        Err(crate::error::unsupported("ALTER DATABASE"))
     }
     /// Commit `txn`; the engine also takes changes to the cluster-wide catalogs (roles,
     /// memberships, …) to every other database.
@@ -183,21 +174,6 @@ pub struct DbOptions {
     pub allow_connections: bool,
     /// DATCONNLIMIT_UNLIMITED, a limit, or DATCONNLIMIT_INVALID_DB.
     pub conn_limit: i32,
-}
-
-impl DbOptions {
-    /// What differs between `from` and `to`, made as `to` has it; with `undo`, only what is still
-    /// as `from` has it.
-    pub fn change(&mut self, from: DbOptions, to: DbOptions, undo: bool) {
-        fn set<T: PartialEq>(now: &mut T, from: T, to: T, undo: bool) {
-            if from != to && (!undo || *now == from) {
-                *now = to;
-            }
-        }
-        set(&mut self.is_template, from.is_template, to.is_template, undo);
-        set(&mut self.allow_connections, from.allow_connections, to.allow_connections, undo);
-        set(&mut self.conn_limit, from.conn_limit, to.conn_limit, undo);
-    }
 }
 
 /// datconnlimit's "no limit".
@@ -819,10 +795,35 @@ impl SessionState {
 
     /// The current database's owner.
     pub fn db_owner(&self, cat: &crate::catalog::Catalog) -> u32 {
+        if let Some(owner) = cat.databases.get(&self.db.oid).and_then(|d| d.owner) {
+            return owner;
+        }
         self.cluster
             .database_owner(&self.database)
             .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
             .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+    }
+
+    /// The cluster's databases as `cat` has them: (oid, name, owner).
+    pub fn databases(&self, cat: &crate::catalog::Catalog) -> Vec<(u32, String, u32)> {
+        let mut all = self.cluster.databases();
+        for d in &mut all {
+            if let Some(owner) = cat.databases.get(&d.0).and_then(|a| a.owner) {
+                d.2 = owner;
+            }
+        }
+        all
+    }
+
+    /// Database `oid`'s options as `cat` has them.
+    pub fn database_options(&self, cat: &crate::catalog::Catalog, oid: u32) -> DbOptions {
+        let o = self.cluster.database_options(oid);
+        let Some(a) = cat.databases.get(&oid) else { return o };
+        DbOptions {
+            is_template: a.is_template.unwrap_or(o.is_template),
+            allow_connections: a.allow_connections.unwrap_or(o.allow_connections),
+            conn_limit: a.conn_limit.unwrap_or(o.conn_limit),
+        }
     }
 
     /// Whether the current user has the privileges of pg_read_all_settings (superusers do):

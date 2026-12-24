@@ -766,8 +766,6 @@ impl Database {
             seq_new: Default::default(),
             seq_drops: Vec::new(),
             pgstat: Default::default(),
-            db_owner_undo: Vec::new(),
-            db_options_undo: Vec::new(),
             exported: false,
             prepared: false,
             log: None,
@@ -1415,12 +1413,6 @@ pub struct TxnState {
     pub seq_drops: Vec<u32>,
     /// The transactional statistics counts (`exec::pgstat`).
     pub pgstat: crate::exec::pgstat::XactStats,
-    /// Databases whose owner this transaction changed: (name, the previous owner, the new one),
-    /// put back when it rolls back.
-    pub db_owner_undo: Vec<(String, String, String)>,
-    /// Databases whose options (datistemplate, datallowconn, datconnlimit) this transaction
-    /// changed: (name, the previous options, the new ones), put back when it rolls back.
-    pub db_options_undo: Vec<(String, crate::session::state::DbOptions, crate::session::state::DbOptions)>,
     /// It exported snapshots (pg_export_snapshot), which go when it ends.
     exported: bool,
     /// A prepared transaction (PREPARE TRANSACTION): its commit checks ran when it prepared.

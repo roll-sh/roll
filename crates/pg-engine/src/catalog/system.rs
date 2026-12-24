@@ -5019,7 +5019,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
         PgDatabase => {
             // (Postgres's heap order after initdb: postgres, template1, template0; then the
             // databases made since. tokio-postgres reads the first row.)
-            let mut dbs = ctx.sess.cluster.databases();
+            let mut dbs = ctx.sess.databases(cat);
             dbs.sort_by_key(|d| match d.0 {
                 5 => 0,
                 1 => 1,
@@ -5027,19 +5027,13 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 o => o,
             });
             for (oid, name, owner) in dbs {
-                let owner = ctx
-                    .sess
-                    .cluster
-                    .database_owner(&name)
-                    .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
-                    .unwrap_or(owner);
                 let datacl = acl_value(cat, cat.acl(ObjKind::Database, oid, 0));
                 // dathasloginevt: this database's login event triggers.
                 let login = name == ctx.sess.database
                     && cat.event_triggers.values().any(|e| e.event == "login");
                 let l = ctx.sess.cluster.database_locale(&name).unwrap_or_default();
                 let topt = |v: &Option<String>| v.as_deref().map_or(N, nm);
-                let opts = ctx.sess.cluster.database_options(oid);
+                let opts = ctx.sess.database_options(cat, oid);
                 out.push(vec![
                     o(oid),
                     nm(name),
@@ -5338,7 +5332,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     c(d.deptype),
                 ]
             };
-            for d in cat.shdepends(&crate::catalog::shdepend::databases(ctx.sess), &los) {
+            for d in cat.shdepends(&crate::catalog::shdepend::databases(ctx.sess, cat), &los) {
                 out.push(row(db, &d));
             }
             for (oid, _, deps) in crate::catalog::shdepend::remote(ctx.sess) {

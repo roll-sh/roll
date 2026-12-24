@@ -233,7 +233,8 @@ fn prepared_index_and_older_snapshots_after_a_restart() {
 
 /// A prepared transaction that changed the cluster-wide catalog (roles) finishes after a
 /// restart, also when other transactions changed roles and databases meanwhile: committed,
-/// its roles are there with what it gave them; rolled back, they aren't.
+/// its roles are there with what it gave them; rolled back, they aren't. What it gave a database
+/// is so too.
 #[test]
 fn prepared_role_changes_finish_after_a_restart() {
     on_thread(|| {
@@ -243,10 +244,11 @@ fn prepared_role_changes_finish_after_a_restart() {
             let mut a = e.connect(1, "postgres", "postgres", "t").unwrap();
             let out = run(
                 &mut a,
-                "CREATE ROLE regress_tp_w;
+                "CREATE ROLE regress_tp_w; CREATE DATABASE regress_tp_d;
                  BEGIN; CREATE ROLE regress_tp_q LOGIN; ALTER ROLE regress_tp_w CONNECTION LIMIT 3;
+                 ALTER DATABASE regress_tp_d CONNECTION LIMIT 4;
                  CREATE TABLE tp (i int); PREPARE TRANSACTION 'r1';
-                 BEGIN; CREATE ROLE regress_tp_gone; PREPARE TRANSACTION 'r2';
+                 BEGIN; CREATE ROLE regress_tp_gone; ALTER DATABASE regress_tp_d OWNER TO regress_tp_gone; PREPARE TRANSACTION 'r2';
                  CREATE ROLE regress_tp_z; CREATE DATABASE regress_tp_db; DROP DATABASE regress_tp_db;",
             );
             assert!(!out.contains("ERROR"), "{out}");
@@ -255,14 +257,17 @@ fn prepared_role_changes_finish_after_a_restart() {
         }
         let e = engine(dir.path(), 5);
         let mut a = e.connect(1, "postgres", "postgres", "t").unwrap();
+        let database = "SELECT pg_get_userbyid(datdba), datconnlimit FROM pg_database WHERE datname = 'regress_tp_d'";
+        assert_eq!(rows(&mut a, database), ["postgres | -1"]);
         let out = run(&mut a, "COMMIT PREPARED 'r1'; ROLLBACK PREPARED 'r2'");
         assert!(!out.contains("ERROR"), "{out}");
+        assert_eq!(rows(&mut a, database), ["postgres | 4"]);
         assert_eq!(
             rows(&mut a, "SELECT rolname, rolcanlogin, rolconnlimit FROM pg_roles WHERE rolname LIKE 'regress_tp%' ORDER BY 1"),
             ["regress_tp_q | t | -1", "regress_tp_w | f | 3", "regress_tp_z | f | -1"]
         );
         assert_eq!(rows(&mut a, "SELECT count(*) FROM tp"), ["0"]);
-        run(&mut a, "DROP TABLE tp; DROP ROLE regress_tp_q; DROP ROLE regress_tp_w; DROP ROLE regress_tp_z");
+        run(&mut a, "DROP TABLE tp; DROP DATABASE regress_tp_d; DROP ROLE regress_tp_q; DROP ROLE regress_tp_w; DROP ROLE regress_tp_z");
         drop(a);
         e.shutdown();
     });

@@ -62,6 +62,40 @@ pub struct Subscription {
     pub origin: String,
 }
 
+/// What ALTER DATABASE gave a database (pg_database's datdba, datistemplate, datallowconn,
+/// datconnlimit), changed with the transaction as a role is; None: as CREATE DATABASE left it, which
+/// the cluster's registry has.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DatabaseAttrs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_template: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_connections: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_limit: Option<i32>,
+}
+
+impl DatabaseAttrs {
+    /// `SharedCatalog::merge` of one database's: each by itself.
+    fn merge(base: &DatabaseAttrs, mine: &DatabaseAttrs, theirs: &DatabaseAttrs) -> Option<DatabaseAttrs> {
+        fn one<T: PartialEq + Copy>(b: Option<T>, m: Option<T>, t: Option<T>) -> Option<Option<T>> {
+            match (m == b, t == b || t == m) {
+                (true, _) => Some(t),
+                (_, true) => Some(m),
+                _ => None,
+            }
+        }
+        Some(DatabaseAttrs {
+            owner: one(base.owner, mine.owner, theirs.owner)?,
+            is_template: one(base.is_template, mine.is_template, theirs.is_template)?,
+            allow_connections: one(base.allow_connections, mine.allow_connections, theirs.allow_connections)?,
+            conn_limit: one(base.conn_limit, mine.conn_limit, theirs.conn_limit)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SharedCatalog {
     pub roles: BTreeMap<u32, Role>,
@@ -79,6 +113,9 @@ pub struct SharedCatalog {
     /// Every database's subscriptions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subscriptions: BTreeMap<u32, Subscription>,
+    /// What ALTER DATABASE gave databases, by oid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub databases: BTreeMap<u32, DatabaseAttrs>,
 }
 
 impl SharedCatalog {
@@ -107,6 +144,7 @@ impl SharedCatalog {
             parameters: c.parameters.clone(),
             tablespaces: c.tablespaces.clone(),
             subscriptions: c.subscriptions.clone(),
+            databases: c.databases.clone(),
         }
     }
 
@@ -142,6 +180,7 @@ impl SharedCatalog {
         c.parameters = self.parameters.clone();
         c.tablespaces = self.tablespaces.clone();
         c.subscriptions = self.subscriptions.clone();
+        c.databases = self.databases.clone();
         c.shared_stamp = (version, self.hash());
     }
 
@@ -154,7 +193,7 @@ impl SharedCatalog {
     ) -> Option<SharedCatalog> {
         let pairs =
             |m: &BTreeMap<u32, Role>| m.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>();
-        let roles = merge_keyed(
+        let roles: BTreeMap<u32, Role> = merge_keyed(
             &pairs(&base.roles),
             &pairs(&mine.roles),
             &pairs(&theirs.roles),
@@ -201,7 +240,23 @@ impl SharedCatalog {
         )?
         .into_iter()
         .collect();
+        let mut databases = BTreeMap::new();
+        let all: BTreeSet<u32> = base.databases.keys().chain(mine.databases.keys()).chain(theirs.databases.keys()).copied().collect();
+        for oid in all {
+            let of = |s: &SharedCatalog| s.databases.get(&oid).cloned().unwrap_or_default();
+            // (Dropped by the other: gone.)
+            if base.databases.contains_key(&oid) && !theirs.databases.contains_key(&oid) {
+                continue;
+            }
+            let d = DatabaseAttrs::merge(&of(base), &of(mine), &of(theirs))?;
+            // (A new owner one side gave it and the other dropped.)
+            if d.owner.is_some_and(|o| !roles.contains_key(&o) && (mine.roles.contains_key(&o) || theirs.roles.contains_key(&o))) {
+                return None;
+            }
+            databases.insert(oid, d);
+        }
         Some(SharedCatalog {
+            databases,
             roles,
             members,
             role_settings,

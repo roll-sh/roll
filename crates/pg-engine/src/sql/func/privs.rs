@@ -336,7 +336,7 @@ fn has_schema_privilege(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn has_database_privilege(a: &[Value], c: &FnCtx) -> Result<Value> {
     let (role, a) = split_args(a, c, 2)?;
     let cat = c.exec.catalog();
-    let dbs = c.exec.sess.cluster.databases();
+    let dbs = c.exec.sess.databases(&cat);
     let db = if is_oid(&a[0]) {
         let oid = a[0].as_i64().unwrap_or(0) as u32;
         match dbs.iter().find(|d| d.0 == oid) {
@@ -353,15 +353,8 @@ fn has_database_privilege(a: &[Value], c: &FnCtx) -> Result<Value> {
         })?
     };
     let want = parse_modes(&str_of(&a[1]), DATABASE_MODES)?;
-    let owner = c
-        .exec
-        .sess
-        .cluster
-        .database_owner(&db.1)
-        .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
-        .unwrap_or(db.2);
     Ok(Value::Bool(any_of(
-        cat.obj_mask(ObjKind::Database, db.0, role, owner),
+        cat.obj_mask(ObjKind::Database, db.0, role, db.2),
         want,
     )))
 }

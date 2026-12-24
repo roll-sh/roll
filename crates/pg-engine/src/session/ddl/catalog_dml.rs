@@ -634,15 +634,7 @@ impl Ddl<'_, '_> {
         };
         for r in &rows {
             let Value::Oid(oid) = r[0] else { continue };
-            let name = self
-                .ctx
-                .sess
-                .cluster
-                .databases()
-                .into_iter()
-                .find(|d| d.0 == oid)
-                .map(|d| d.1);
-            let old = self.ctx.sess.cluster.database_options(oid);
+            let old = self.ctx.sess.database_options(&self.cat, oid);
             let mut new = old;
             for (col, v) in cols.iter().zip(&r[1..]) {
                 match (*col, v) {
@@ -681,9 +673,7 @@ impl Ddl<'_, '_> {
                 self.cat
                     .set_acl(crate::catalog::acl::ObjKind::Database, oid, 0, acl);
             }
-            if let Some(name) = name {
-                self.set_database_options(&name, old, new)?;
-            }
+            self.set_database_options(oid, old, new);
         }
         self.save()?;
         Ok(format!("UPDATE {}", rows.len()))
