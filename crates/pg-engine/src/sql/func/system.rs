@@ -450,10 +450,10 @@ fn lock_sequence(
     )?;
     // (Looked up again only when the lock let another catalog in than `seen`, the one `seq`
     // was looked up in: ALTER SEQUENCE's new increment. Or when `seq` comes from one that
-    // doesn't follow those: a catalog scan's, or that of a transaction that did DDL. Every
-    // INSERT with a serial column asks: no catalog is read.)
-    if (seen == CatalogSeen::Own || seen != txn.catalog_seen() || c.exec.has_catalog_snapshot())
-        && let Some(fresh) = txn.sequence_now(seq.oid)
+    // doesn't follow those: a catalog scan's. Every INSERT with a serial column asks: no
+    // catalog is read.)
+    if (seen != txn.catalog_seen() || c.exec.has_catalog_snapshot())
+        && let Some(fresh) = txn.with_catalog(|cat| cat.sequences.get(&seq.oid).cloned())
     {
         return Ok(fresh);
     }

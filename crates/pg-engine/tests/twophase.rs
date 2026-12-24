@@ -721,8 +721,8 @@ fn decoding_reports_only_the_committed_prepared_writes() {
     });
 }
 
-/// A catalog change that conflicts with one committed since the transaction's own first DDL
-/// fails PREPARE, not COMMIT PREPARED: nothing is left prepared that can't be finished.
+/// A catalog change that conflicts with one another transaction committed since fails PREPARE at
+/// the latest, not COMMIT PREPARED: nothing is left prepared that can't be finished.
 #[test]
 fn a_catalog_conflict_fails_at_prepare() {
     on_thread(|| {
@@ -732,11 +732,11 @@ fn a_catalog_conflict_fails_at_prepare() {
         let mut o = e.connect(2, "postgres", "postgres", "t").unwrap();
         let f = |n: i32| format!("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {n}'");
         run(&mut s, &format!("CREATE TABLE t (i int); {}", f(1)));
-        let out = run(&mut s, "BEGIN; INSERT INTO t VALUES (1); CREATE TABLE z (i int)");
+        let out = run(&mut s, &format!("BEGIN; INSERT INTO t VALUES (1); {}", f(3)));
         assert!(!out.contains("ERROR"), "{out}");
         let out = run(&mut o, &f(2));
         assert!(!out.contains("ERROR"), "{out}");
-        let out = run(&mut s, &format!("{}; PREPARE TRANSACTION 'x'", f(3)));
+        let out = run(&mut s, "PREPARE TRANSACTION 'x'");
         assert!(out.contains("40001"), "{out}");
         assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_prepared_xacts; SELECT f(); SELECT count(*) FROM t"), ["0", "2", "0"]);
         drop((s, o));

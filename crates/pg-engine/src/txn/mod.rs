@@ -126,8 +126,9 @@ pub enum CatalogSeen {
     Statement(*const Catalog),
     /// The committed one as it moves on, by its generation.
     Committed(u64),
-    /// The transaction's own, which follows none.
-    Own,
+    /// The transaction's own, by its version: a new one with each DDL statement, and once a lock
+    /// or a statement's start let others' changes in.
+    Own(u64),
 }
 
 fn new_file_id() -> u64 {
@@ -1072,7 +1073,8 @@ pub struct UtilitySnapshot {
 struct Savepoint {
     name: String,
     journal_len: usize,
-    catalog: Option<Arc<Catalog>>,
+    /// The transaction's own catalog, and the one it was made from then.
+    catalog: Option<(Arc<Catalog>, Arc<Catalog>)>,
     /// Heavyweight locks taken before it (`Txn::lock_journal`).
     lock_journal_len: usize,
     /// The subtransaction's lock id (its row locks' holder, its transaction lock).
@@ -1828,7 +1830,9 @@ impl TxnState {
         // (A load the statement didn't finish: a failed COPY.)
         self.loading = None;
         self.held = None;
-        if self.catalog.is_none() {
+        if self.catalog.is_some() {
+            self.follow()?;
+        } else {
             // (Unchanged since the last statement, as it mostly is: no new references to it,
             // counts every session's statements write.)
             let rc = &self.read_catalog;
@@ -2237,30 +2241,24 @@ impl TxnState {
     }
 
     pub fn catalog(&self) -> Arc<Catalog> {
-        match &self.catalog {
-            Some(c) => c.clone(),
-            None => {
-                // The catalog as the statement began (or as it was when the statement last
-                // took a lock, AcceptInvalidationMessages): every read of one statement sees
-                // one version, however other sessions' DDL commits meanwhile (a scan of
-                // pg_class and one of pg_attribute read different versions).
-                let base = self.read_catalog.clone().unwrap_or_else(|| self.db.catalog());
-                if !self.stmt_snapshot || !base.has_detach_pending() {
-                    return base;
-                }
-                self.db.detach_view(base, self.snapshot_ts, self.isolation.txn_snapshot())
-            }
+        // The catalog as the statement began (or as it was when the statement last took a lock,
+        // AcceptInvalidationMessages): every read of one statement sees one version, however
+        // other sessions' DDL commits meanwhile (a scan of pg_class and one of pg_attribute read
+        // different versions). The transaction's own once it changed it, which moves on alike.
+        let base = self.catalog.as_ref().or(self.read_catalog.as_ref()).cloned().unwrap_or_else(|| self.db.catalog());
+        if !self.stmt_snapshot || !base.has_detach_pending() {
+            return base;
         }
+        self.db.detach_view(base, self.snapshot_ts, self.isolation.txn_snapshot())
     }
 
     /// `f` of `catalog()`, without taking a reference to it (a count every session's
     /// statements share) unless a detach-pending view has to be made. (`f` may run under
     /// the database's catalog lock: it must not publish a catalog.)
     pub fn with_catalog<R>(&self, f: impl FnOnce(&Arc<Catalog>) -> R) -> R {
-        match (&self.catalog, &self.read_catalog) {
-            (Some(c), _) => f(c),
-            (None, Some(c)) if !self.stmt_snapshot || !c.has_detach_pending() => f(c),
-            (None, None) => {
+        match self.catalog.as_ref().or(self.read_catalog.as_ref()) {
+            Some(c) if !self.stmt_snapshot || !c.has_detach_pending() => f(c),
+            None => {
                 let mut f = Some(f);
                 if let Some(r) = self.db.with_catalog(|c| (!self.stmt_snapshot || !c.has_detach_pending()).then(|| (f.take().unwrap())(c))) {
                     return r;
@@ -2280,41 +2278,24 @@ impl TxnState {
     /// against a partitioned table plans with (ri_PerformCheck's latest snapshot, under
     /// which a partition whose detach is pending is left out).
     pub fn catalog_latest(&self) -> Arc<Catalog> {
-        match &self.catalog {
-            Some(c) => c.clone(),
-            None => {
-                let base = self.db.catalog();
-                if !base.has_detach_pending() {
-                    return base;
-                }
-                self.db.detach_view(base, u64::MAX - 1, false)
-            }
+        let base = self.catalog.clone().unwrap_or_else(|| self.db.catalog());
+        if !base.has_detach_pending() {
+            return base;
         }
+        self.db.detach_view(base, u64::MAX - 1, false)
     }
 
     pub fn has_writes(&self) -> bool {
         self.wrote
     }
 
-    /// Replace the catalog (DDL), made from `from` (the catalog the command started from):
-    /// a first change records it as the base a commit merges from when other DDL committed
-    /// meanwhile (which may have happened while the command ran). It's written at commit.
-    /// (There is no way to set one without what it was made from: with the database's catalog of
-    /// that moment for its base, a role change on its way into another database took a table
-    /// committed there since it had read the catalog for one it had dropped.)
-    pub fn set_catalog_from(&mut self, mut c: Catalog, from: &Arc<Catalog>) -> Result<()> {
-        let from = &from.with_detached();
-        if self.read_only {
-            bail!(
-                READ_ONLY_SQL_TRANSACTION,
-                "cannot execute DDL in a read-only transaction"
-            );
-        }
-        if self.catalog_base.is_none() {
-            self.catalog_base = Some(from.version);
-            self.catalog_base_cat = Some(from.clone());
-        }
-        c.unview();
+    /// Replace the catalog (DDL) by `c`, made from `from` (the catalog the command started
+    /// from): a first change records it as the base a commit merges from when other DDL committed
+    /// meanwhile (which may have happened while the command ran). What the transaction's own
+    /// catalog took in since `from` (`follow`) stays in it: `changed_catalog` is then a merge of
+    /// that and `c`. It's written at commit.
+    pub fn set_catalog_from(&mut self, c: Catalog, from: &Arc<Catalog>) -> Result<()> {
+        let mut c = self.onto_own(c, from)?;
         // The tables this change invalidates the relcache entries of: this session forgets its
         // insertion targets for them now (its command's end), every session at commit.
         if let Some(prev) = self.catalog.clone().or_else(|| self.catalog_base_cat.clone()) {
@@ -2333,21 +2314,55 @@ impl TxnState {
         Ok(())
     }
 
-    /// Replace the catalog by in-place updates (plain VACUUM's statistics), which give the
-    /// transaction no id.
-    pub fn set_catalog_inplace(&mut self, mut c: Catalog, from: &Arc<Catalog>) -> Result<()> {
-        let from = &from.with_detached();
-        c.unview();
+    /// `c`, made from `from`, as a change of the transaction's catalog as it is now.
+    fn onto_own(&mut self, mut c: Catalog, from: &Arc<Catalog>) -> Result<Catalog> {
         if self.read_only {
             bail!(
                 READ_ONLY_SQL_TRANSACTION,
                 "cannot execute DDL in a read-only transaction"
             );
         }
-        if self.catalog_base.is_none() {
-            self.catalog_base = Some(from.version);
-            self.catalog_base_cat = Some(from.clone());
+        let from = from.with_detached();
+        c.unview();
+        match &self.catalog {
+            Some(own) if own.version != from.version => return catmerge::merge(&from, &c, own),
+            None if self.catalog_base.is_none() => {
+                self.catalog_base = Some(from.version);
+                self.catalog_base_cat = Some(from);
+            }
+            _ => {}
         }
+        Ok(c)
+    }
+
+    /// The transaction's own catalog takes in what others committed since it last did
+    /// (AcceptInvalidationMessages): at each statement's start and each lock, as `read_catalog`
+    /// moves on in a transaction that has none of its own. If theirs and its own changes can't
+    /// go together, both catalogs stay as they were and it is an error, now and at every later
+    /// statement and lock: going on without theirs would write to a table that had the name.
+    // (Only with a catalog of its own: kept out of what every statement and lock runs.)
+    #[cold]
+    #[inline(never)]
+    fn follow(&mut self) -> Result<()> {
+        let (Some(own), Some(at), Some(base)) = (&self.catalog, self.catalog_base, &self.catalog_base_cat) else {
+            return Ok(());
+        };
+        let Some(cur) = self.db.with_catalog(|now| (now.version != at).then(|| now.clone())) else {
+            return Ok(());
+        };
+        let mut next = catmerge::advance(base, own, &cur)?;
+        next.bump();
+        next.freeze();
+        self.catalog = Some(Arc::new(next));
+        self.catalog_base = Some(cur.version);
+        self.catalog_base_cat = Some(cur);
+        Ok(())
+    }
+
+    /// Replace the catalog by in-place updates (plain VACUUM's statistics), which give the
+    /// transaction no id.
+    pub fn set_catalog_inplace(&mut self, c: Catalog, from: &Arc<Catalog>) -> Result<()> {
+        let mut c = self.onto_own(c, from)?;
         c.bump();
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
         self.wrote = true;
@@ -2362,11 +2377,11 @@ impl TxnState {
     }
 
     /// Which catalog `catalog` is: equal before a lookup and after a lock, what was looked up
-    /// is current (but `Own`). Reads no catalog.
+    /// is current. Reads no catalog but its own.
     #[inline]
     pub fn catalog_seen(&self) -> CatalogSeen {
         match (&self.catalog, &self.read_catalog) {
-            (Some(_), _) => CatalogSeen::Own,
+            (Some(c), _) => CatalogSeen::Own(c.version),
             (None, Some(c)) => CatalogSeen::Statement(Arc::as_ptr(c)),
             (None, None) => CatalogSeen::Committed(self.db.catalog_generation()),
         }
@@ -2855,18 +2870,6 @@ impl TxnState {
         use LockMode::*;
         let key = locks::relation_key_bytes(self.db.oid, oid);
         [RowExclusive, ShareRowExclusive, Exclusive, AccessExclusive].iter().any(|&m| m >= least && self.holds_lock_mode(&key, m))
-    }
-
-    /// Its sequence `oid` as it is now, the lock held: its own if it changed the sequence,
-    /// else the committed one, which a transaction whose DDL pinned its catalog lacks.
-    pub(crate) fn sequence_now(&self, oid: u32) -> Option<Arc<Sequence>> {
-        let own = self.with_catalog(|c| c.sequences.get(&oid).cloned());
-        match (&self.catalog, &self.catalog_base_cat, &own) {
-            (Some(_), Some(base), Some(q)) if base.sequences.get(&oid).is_some_and(|b| Arc::ptr_eq(b, q)) => {
-                self.db.catalog().sequences.get(&oid).cloned()
-            }
-            _ => own,
-        }
     }
 
     /// The file `nextval` would draw from (`SeqState::file`).
@@ -4589,9 +4592,10 @@ impl TxnState {
             self.locks_held.insert((LockKey::from_slice(key), mode), self.savepoints.len());
             // A new lock may have waited for DDL that then committed: the statement reads the
             // catalog as it is now (LockRelationOid's AcceptInvalidationMessages).
-            self.accept_catalog();
+            let accepted = self.accept_catalog();
             // Its own lock (the virtual transaction id's), which waiting for it waits on.
             self.hold_own_xact_lock();
+            accepted?;
         }
         Ok(got)
     }
@@ -4606,8 +4610,7 @@ impl TxnState {
             self.db.locks.acquire(&k, self.id, proc, LockMode::Share, &self.waits(WaitPolicy::Block), &String::new)?;
             self.db.locks.release(&k, self.id, LockMode::Share);
         }
-        self.accept_catalog();
-        Ok(())
+        self.accept_catalog()
     }
 
     /// WaitForOlderSnapshots: wait for every other transaction holding a snapshot as old as
@@ -4701,8 +4704,7 @@ impl TxnState {
             )?;
             let Some(&holder) = self.db.locks.row_conflicts(&key, self.id, RowLockMode::NoKeyUpdate).first() else {
                 self.db.locks.release(&tuple, self.id, LockMode::Exclusive);
-                self.accept_catalog();
-                return Ok(());
+                return self.accept_catalog();
             };
             let r = self.wait_for_xact(holder);
             self.db.locks.release(&tuple, self.id, LockMode::Exclusive);
@@ -4914,16 +4916,18 @@ impl TxnState {
             .acquire(k, self.id, proc, LockMode::Share, &self.waits(WaitPolicy::Block), &String::new)?;
         self.db.locks.release(k, self.id, LockMode::Share);
         // (What the transaction waited for may have committed DDL.)
-        self.accept_catalog();
-        Ok(())
+        self.accept_catalog()
     }
 
     /// The running statement reads the database's catalog as it is now, after a lock or a
-    /// wait (AcceptInvalidationMessages): `catalog`'s `read_catalog`.
-    pub fn accept_catalog(&mut self) {
-        if let Some(own) = &self.catalog {
-            self.locked_at = own.version;
-        } else if let Some(rc) = &self.read_catalog {
+    /// wait (AcceptInvalidationMessages): `catalog`'s `read_catalog`, or its own (`follow`).
+    pub fn accept_catalog(&mut self) -> Result<()> {
+        if self.catalog.is_some() {
+            self.follow()?;
+            self.locked_at = self.catalog_version();
+            return Ok(());
+        }
+        if let Some(rc) = &self.read_catalog {
             // (Unchanged, as it mostly is: no new reference to it.)
             match self.db.with_catalog(|now| (!Arc::ptr_eq(rc, now)).then(|| now.clone())) {
                 Some(now) => {
@@ -4933,6 +4937,7 @@ impl TxnState {
                 None => self.locked_at = rc.version,
             }
         }
+        Ok(())
     }
 
     /// The version of the catalog as the transaction was last granted a lock.
@@ -5046,9 +5051,6 @@ impl TxnState {
         if got && mode >= self.refresh_from {
             self.refresh_after_lock(mode);
         }
-        if got && mode == LockMode::RowExclusive && self.catalog.is_some() {
-            self.check_writable(rel)?;
-        }
         Ok(got)
     }
 
@@ -5058,17 +5060,6 @@ impl TxnState {
             let key = locks::relation_key_bytes(self.db.oid, *rel);
             self.holds_lock_mode(&key, *mode) || LockMode::ALL.iter().any(|m| m > mode && self.holds_lock_mode(&key, *m))
         })
-    }
-
-    /// A transaction that ran DDL goes on with the catalog of its first: it can't write the rows of
-    /// a table others altered since. (An UPDATE wrote them without the column that had been added,
-    /// whose committed values were gone; a unique index took what it already had.)
-    pub fn check_writable(&self, rel: u32) -> Result<()> {
-        if self.catalog.is_none() {
-            return Ok(());
-        }
-        let Some(base) = &self.catalog_base_cat else { return Ok(()) };
-        if self.db.with_catalog(|now| now.version != base.version && catmerge::unwritable(base, now, rel)) { Err(catmerge::conflict()) } else { Ok(()) }
     }
 
     /// The lock id of the running (sub)transaction (whose transaction lock its row locks
@@ -5121,7 +5112,7 @@ impl TxnState {
         }
         // (A row lock may have waited for a transaction that committed DDL: a catalog row's
         // updater.)
-        self.accept_catalog();
+        self.accept_catalog()?;
         Ok(got)
     }
 
@@ -5163,7 +5154,7 @@ impl TxnState {
         self.savepoints.push(Savepoint {
             name: name.to_string(),
             journal_len: self.position(),
-            catalog: self.catalog.clone(),
+            catalog: self.catalog.clone().zip(self.catalog_base_cat.clone()),
             lock_journal_len: self.lock_journal.len(),
             lock_id: self.db.next_txn.fetch_add(1, Ordering::Relaxed),
             lock_ids: Vec::new(),
@@ -5265,11 +5256,9 @@ impl TxnState {
                 r.set_rdels(&self.rdels);
             }
         }
-        self.catalog = catalog;
-        if self.catalog.is_none() {
-            self.catalog_base = None;
-            self.catalog_base_cat = None;
-        }
+        // (With the catalog it was made from, which moved on since.)
+        self.catalog_base = catalog.as_ref().map(|c| c.1.version);
+        (self.catalog, self.catalog_base_cat) = catalog.unzip();
         // (Its versions are older ones again.)
         self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
@@ -5316,6 +5305,9 @@ impl TxnState {
         if let Some(kept) = aborted_log {
             crate::repl::log::keep_aborted(self, kept)?;
         }
+        // What others changed meanwhile isn't undone with it: an exception handler's statements
+        // go on with it. (An error is the next statement's.)
+        let _ = self.accept_catalog();
         Ok(())
     }
 
@@ -5394,11 +5386,10 @@ impl TxnState {
         if self.new_storage.get(&rel).is_some_and(|s| s.newest_valid && s.depths.last() == Some(&self.savepoints.len())) {
             return true;
         }
-        let base = match self.savepoints.last() {
-            Some(sp) => sp.catalog.clone().unwrap_or_else(|| self.db.catalog()),
-            None => self.db.catalog(),
-        };
-        !base.tables.contains_key(&rel) && !base.views.contains_key(&rel)
+        let has = |c: &Catalog| c.tables.contains_key(&rel) || c.views.contains_key(&rel);
+        // (One another session made since the savepoint is in the committed catalog alone.)
+        let before = self.savepoints.last().and_then(|sp| sp.catalog.as_ref());
+        !before.is_some_and(|c| has(&c.0)) && !has(&self.db.catalog())
     }
 
     /// Whether `rel` was created, or given new storage, anywhere in this transaction
