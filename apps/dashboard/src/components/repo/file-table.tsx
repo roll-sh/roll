@@ -4,6 +4,7 @@ import type { Tree } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import { ago } from "@/lib/time";
 import { byKindThenName, EntryIcon } from "./entry-icon";
+import { MessageTitle } from "./message-text";
 import { blobHref, changesetHref, treeHref } from "./paths";
 
 /**
@@ -66,13 +67,13 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
                 </td>
                 <td className={`truncate text-muted ${cell}`}>
                   {e.last_change && (
-                    <Link
+                    <MessageTitle
+                      text={firstLine(e.last_change.message) || "(no message)"}
+                      repo={repo}
                       href={changesetHref(repo, e.last_change.changeset)}
-                      className="block truncate leading-6 hover:text-fg"
+                      className="leading-6 hover:text-fg"
                       title={`${shortId(e.last_change.changeset)} — ${firstLine(e.last_change.message)}`}
-                    >
-                      {firstLine(e.last_change.message) || "(no message)"}
-                    </Link>
+                    />
                   )}
                 </td>
                 <td className={`text-right text-[12px] whitespace-nowrap text-subtle tabular-nums ${cell}`}>

@@ -1,6 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { GitBranch, Link2, Tag } from "lucide-react";
+import { HostIcon } from "@/components/code/host-mark";
 import { Link } from "@/components/link";
+import { Portrait } from "@/components/repo/avatar";
 import { LatestLandings, LivePanel } from "@/components/repo/live";
 import { Topic } from "@/components/owner/topic";
 import { Languages, Sparkline } from "@/components/repo/meta";
@@ -75,7 +77,12 @@ function Rail({ repo, landings, release, now }: { repo: Repo; landings: Changese
     <aside className="min-w-0 space-y-9 text-[13px]">
       <section>
         <h2 className={h2}>About</h2>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">{repo.description ?? <span className="text-subtle">No description.</span>}</p>
+        {/* Whose it is: the header names them, their picture is here. */}
+        <Link href={`/${repo.owner}`} className="mt-3 flex w-fit max-w-full items-center gap-2.5 text-[14px] font-medium transition-colors duration-150 hover:text-accent">
+          <Portrait name={repo.owner} size={28} org={repo.owner_kind === "org"} />
+          <span className="truncate">{repo.owner}</span>
+        </Link>
+        <p className="mt-3 text-[14px] leading-relaxed text-muted">{repo.description ?? <span className="text-subtle">No description.</span>}</p>
         {(repo.topics?.length ?? 0) > 0 && (
           <div className="mt-3 flex flex-wrap gap-1.5">
             {repo.topics?.map((t) => (
@@ -83,16 +90,16 @@ function Rail({ repo, landings, release, now }: { repo: Repo; landings: Changese
             ))}
           </div>
         )}
-        <p className="mt-3 flex items-center gap-1.5 font-mono text-[11.5px] text-subtle">
-          <Link2 className="size-3.5" />
+        <div className="mt-3 flex items-center gap-1.5 font-mono text-[11.5px] text-subtle">
+          {repo.remote ? <HostIcon kind={repo.remote.kind} className="size-3.5 shrink-0" /> : <Link2 className="size-3.5 shrink-0" />}
           {repo.remote ? (
-            <a href={repo.remote.web_url} target="_blank" rel="noreferrer" className="truncate hover:text-fg">
+            <a href={repo.remote.web_url} target="_blank" rel="noreferrer" className="truncate text-accent hover:underline">
               {repo.remote.web_url.replace(/^https?:\/\//, "")}
             </a>
           ) : (
             <span>native on roll · since {formatDate(repo.created_at)}</span>
           )}
-        </p>
+        </div>
       </section>
       <section>
         <h2 className={h2}>
@@ -134,8 +141,8 @@ function Rail({ repo, landings, release, now }: { repo: Repo; landings: Changese
           Activity <span className="font-mono text-[11px] font-normal text-subtle">30 days</span>
         </h2>
         {s.merges_daily && s.merges_daily.length > 1 && (
-          <div className="mt-3 text-fg">
-            <Sparkline values={s.merges_daily} width={300} height={40} />
+          <div className="mt-3 text-(--family-data)">
+            <Sparkline filled values={s.merges_daily} width={300} height={40} />
           </div>
         )}
         <dl className="mt-2 divide-y divide-line">

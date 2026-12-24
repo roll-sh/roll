@@ -24,7 +24,7 @@ export const byKindThenName = (a: TreeEntry, b: TreeEntry) => Number(b.kind === 
 export function EntryIcon({ kind, name, open = false }: { kind: EntryKind; name: string; open?: boolean }) {
   if (kind === "dir") {
     const Dir = open ? FolderOpen : Folder;
-    return <Dir className="size-4 shrink-0 text-muted" fill="currentColor" fillOpacity={0.12} />;
+    return <Dir className="size-4 shrink-0 text-(--folder)" fill="currentColor" fillOpacity={open ? 0.3 : 1} />;
   }
   const Icon = kind === "symlink" ? FileSymlink : kind === "submodule" ? FolderGit2 : fileIcon(name);
   return <Icon className="size-4 shrink-0 text-subtle" />;

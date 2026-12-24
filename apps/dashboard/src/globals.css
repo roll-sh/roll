@@ -694,6 +694,33 @@ body {
   --family-messaging: oklch(var(--lang-l) 0.145 301);
   --family-platform: oklch(var(--lang-l) 0.14 350);
 }
+/*
+ * A repository's pages (`PublicShell repo`): the neutral ladder a step up from the page's black, so
+ * the file list stands off it, and colour on what means something: folders, links, the activity
+ * chart, a landing, a person's portrait. No tint in the greys. Light mode keeps its own ladder.
+ */
+:root { --folder: oklch(var(--lang-l) 0.12 255); }
+[data-repo-page] {
+  background: var(--bg);
+  color: var(--fg);
+}
+@media not (prefers-color-scheme: light) {
+  [data-repo-page] {
+    --bg: #0c0c0c;
+    --fg: #f2f2f2;
+    --muted: #b0b0b0;
+    --subtle: #949494;
+    --panel: #151515;
+    --panel-2: #1f1f1f;
+    --line: #2a2a2a;
+    --line-2: #3a3a3a;
+  }
+}
+[data-repo-page] [data-portrait="person"] {
+  color: var(--who);
+  border-color: color-mix(in oklab, var(--who) 34%, var(--panel));
+  background: color-mix(in oklab, var(--who) 16%, var(--panel));
+}
 [data-family="data"] { --family: var(--family-data); }
 [data-family="build"] { --family: var(--family-build); }
 [data-family="messaging"] { --family: var(--family-messaging); }
