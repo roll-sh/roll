@@ -912,7 +912,7 @@ pub fn api_host(p: P) -> &'static str {
 /// streams): its stream is read whole and its last response kept. `session`: the client's
 /// session (affinity), which Antigravity and Devin keep a conversation id for.
 #[allow(clippy::too_many_arguments)]
-pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut body: Value, stream: bool, fwd: &Forward, session: Option<&str>) -> Result<(Outgoing, bool), String> {
+pub fn request(hosts: &Hosts, p: P, spec: &agent_proto::UpstreamSpec, tokens: &Tokens, format: WireFormat, mut body: Value, stream: bool, fwd: &Forward, session: Option<&str>) -> Result<(Outgoing, bool), String> {
     let mut headers = vec![("user-agent".to_string(), fwd.user_agent.clone()), ("content-type".to_string(), "application/json".to_string())];
     let mut bearer = format!("Bearer {}", tokens.access.as_str());
     let mut collect = false;
@@ -940,6 +940,7 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
         (P::Claude, WireFormat::Messages) => {
             anthropic(&mut headers, true);
             client(&["x-app"], &mut headers);
+            crate::cloak::claude_request(spec, &mut body, &mut headers, fwd, session, true, true);
             hosts.url(CLAUDE_API)?
         }
         (P::Codex, WireFormat::Responses) => {
@@ -971,6 +972,7 @@ pub fn request(hosts: &Hosts, p: P, tokens: &Tokens, format: WireFormat, mut bod
                 headers.push(("chatgpt-account-id".into(), a.clone()));
             }
             client(&["originator", "version", "session_id"], &mut headers);
+            crate::cloak::codex_request(spec, &mut headers, fwd);
             hosts.url(CODEX_API)?
         }
         (P::Copilot, f) => {

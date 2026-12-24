@@ -5,9 +5,10 @@
 //! on while that one is healthy.
 //!
 //! Failover is between upstreams on errors and outages (a connection failure, a timeout, 5xx,
-//! Anthropic's 529 overloaded) before the first byte reaches the client. A 429 cools that
-//! upstream down for its `retry-after` and only an upstream of another provider (another
-//! kind, or another host) may take over: never another key of the same provider.
+//! Anthropic's 529 overloaded) before the first byte reaches the client. A 429 cools only that
+//! credential (upstream or subscription account) for its `retry-after`; the next credential in
+//! the owner's order may take over, including another key of the same provider (CLIProxyAPI's
+//! credential pool). A refused key still bars its provider whole in the server.
 //!
 //! - **Circuits** ([`Health`]): an upstream opens after [`OPEN_AFTER`] failures in a row, for
 //!   [`OPEN_FIRST`], doubling each time it opens again up to [`OPEN_MAX`]. Once that passes it
@@ -20,8 +21,8 @@
 //!   host or key (two Anthropic keys, two Azure resources, two Bedrock regions are one
 //!   provider); a compatible upstream is the provider at its host; two upstreams at one host
 //!   are one provider whatever their kinds. A subscription upstream is the provider at its API's
-//!   host (a Claude plan and an Anthropic key are one provider; the subscription/key split in
-//!   `server.rs` lets a paired plan and API key take over from each other).
+//!   host (a Claude plan and an Anthropic key are one provider); a 429 cools only the credential
+//!   that answered it, and only a refused key bars its provider whole.
 //! - **Affinity** ([`session_id`]): explicit session ids only, ported from CLIProxyAPI's
 //!   `sdk/cliproxy/auth/selector.go` `extractSessionIDs` / `sdk/cliproxy/session/info.go`
 //!   (MIT) without its message hashing: Claude Code's `X-Claude-Code-Session-Id`, Codex's
@@ -110,15 +111,14 @@ pub fn host_of(spec: &UpstreamSpec) -> String {
     }
 }
 
-/// Whether two upstreams are one provider (a 429 from one never fails over to the other, except
-/// a paired plan and API key in `server.rs`'s subscription/key split).
+/// Whether two upstreams are one provider (a refused key bars its whole provider; a 429 cools
+/// only the credential that answered it, as CLIProxyAPI pools them).
 pub fn same_provider(a: &UpstreamSpec, b: &UpstreamSpec) -> bool {
     if a.kind == UpstreamKind::Subscription && b.kind == UpstreamKind::Subscription {
         return a.provider == b.provider;
     }
     // A subscription is its provider's API host: a Claude plan and an Anthropic key are one
-    // provider, and (outside the subscription/key split in `server.rs`) a plan's limits are never
-    // got around with the owner's key of it (or the other way).
+    // provider. A refused key bars the whole provider; a 429 cools only that credential.
     let named = |k: UpstreamKind| !matches!(k, UpstreamKind::AnthropicCompatible | UpstreamKind::OpenaiCompatible | UpstreamKind::Subscription);
     (named(a.kind) && a.kind == b.kind) || host_of(a) == host_of(b)
 }

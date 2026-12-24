@@ -1223,6 +1223,7 @@ fn gateway_settings() -> GatewaySettings {
         key_ref: None,
         disabled: false,
         provider: None,
+        cloak: None,
     };
     GatewaySettings {
         enabled: true,

@@ -410,6 +410,164 @@ impl UpstreamKind {
     }
 }
 
+/// How a request that isn't already from a provider's own client is presented upstream
+/// (the "cloaking" CLIProxyAPI does): `auto` and `always` cloak non-native requests, `never` keeps
+/// the caller's shape, `uncloak` strips Claude Code's identity from non-native Claude requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloakMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+    Uncloak,
+}
+
+/// A literal or RE2-style regex replacement in a cloaked request's text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloakPatternReplace {
+    pub pattern: String,
+    #[serde(default)]
+    pub replacement: String,
+}
+
+/// Per-upstream request cloaking (CLIProxyAPI's cloak controls): how non-native clients are
+/// presented as the provider's own client, and what is rewritten in their bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloakSpec {
+    #[serde(default)]
+    pub mode: CloakMode,
+    /// Drop the caller's system prompt; keep only the provider client's identity blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_mode: bool,
+    /// Claude: `cli` (default) or `sdk-cli` (the non-interactive SDK's identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
+    /// Extra system text inserted after the identity blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_prefix: Option<String>,
+    /// Put the caller's system prompt in the first user message as a `<system-reminder>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caller_system_as_reminder: bool,
+    /// Claude: `5m`, `1h`, or unset (the CLI default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
+    /// Claude: `claude-code-cli` gives an API key the Claude Code CLI fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_words_replace: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensitive_patterns_replace: Vec<CloakPatternReplace>,
+    /// The client identity presented upstream (unset: the provider's tested baseline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Codex's `originator` header when cloaked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originator: Option<String>,
+    /// Claude: the timezone for the injected currentDate (`Asia/Singapore`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Claude: add the CLI's `diagnostics` body field and `cache-diagnosis` beta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_diagnostics: Option<bool>,
+}
+
+impl Default for CloakSpec {
+    fn default() -> Self {
+        CloakSpec {
+            mode: CloakMode::Auto,
+            strict_mode: false,
+            entrypoint: None,
+            system_prompt_prefix: None,
+            caller_system_as_reminder: false,
+            cache_ttl: None,
+            fingerprint_profile: None,
+            sensitive_words: Vec::new(),
+            sensitive_words_replace: Vec::new(),
+            sensitive_patterns_replace: Vec::new(),
+            user_agent: None,
+            originator: None,
+            timezone: None,
+            inject_diagnostics: None,
+        }
+    }
+}
+
+impl CloakSpec {
+    fn check(mut self) -> Result<CloakSpec, String> {
+        let text = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let one_line = |v: &str, what: &str, max: usize| {
+            if v.len() > max || v.chars().any(|c| c.is_control()) {
+                Err(format!("{what} is one line of at most {max} bytes"))
+            } else {
+                Ok(())
+            }
+        };
+        self.entrypoint = text(self.entrypoint);
+        if let Some(e) = &self.entrypoint {
+            one_line(e, "cloak entrypoint", 64)?;
+            if e != "cli" && e != "sdk-cli" {
+                return Err("cloak entrypoint is cli or sdk-cli".into());
+            }
+        }
+        self.cache_ttl = text(self.cache_ttl);
+        if let Some(t) = &self.cache_ttl
+            && t != "5m"
+            && t != "1h"
+        {
+            return Err("cloak cache_ttl is 5m or 1h".into());
+        }
+        self.fingerprint_profile = text(self.fingerprint_profile);
+        if let Some(f) = &self.fingerprint_profile
+            && f != "claude-code-cli"
+            && f != "oauth-cli"
+        {
+            return Err("cloak fingerprint_profile is claude-code-cli".into());
+        }
+        if self.system_prompt_prefix.as_ref().is_some_and(|v| v.len() > 64 * 1024 || v.contains('\0')) {
+            return Err("cloak system_prompt_prefix is at most 64 KiB of text".into());
+        }
+        self.system_prompt_prefix = self.system_prompt_prefix.take().filter(|v| !v.trim().is_empty());
+        for (k, v) in [
+            ("user_agent", self.user_agent.take()),
+            ("originator", self.originator.take()),
+            ("timezone", self.timezone.take()),
+        ] {
+            let v = text(v);
+            if let Some(v) = &v {
+                one_line(v, &format!("cloak {k}"), 256)?;
+            }
+            match k {
+                "user_agent" => self.user_agent = v,
+                "originator" => self.originator = v,
+                _ => self.timezone = v,
+            }
+        }
+        if self.sensitive_words.len() > 64 || self.sensitive_words_replace.len() > 64 || self.sensitive_patterns_replace.len() > 64 {
+            return Err("cloak replacements are at most 64 each".into());
+        }
+        for w in self.sensitive_words.iter_mut().chain(self.sensitive_words_replace.iter_mut().flat_map(|(a, b)| [a, b])) {
+            *w = w.trim().to_string();
+            if w.len() > 256 || w.chars().any(|c| c.is_control()) {
+                return Err("a cloak sensitive word is one line of at most 256 bytes".into());
+            }
+        }
+        for r in &mut self.sensitive_patterns_replace {
+            r.pattern = r.pattern.trim().to_string();
+            if r.pattern.is_empty() || r.pattern.len() > 512 || r.pattern.chars().any(|c| c.is_control()) {
+                return Err("a cloak replacement pattern is one line of 1 to 512 bytes".into());
+            }
+            if r.replacement.len() > 1024 || r.replacement.chars().any(|c| c.is_control()) {
+                return Err("a cloak replacement is one line of at most 1024 bytes".into());
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// An upstream as the owner sets it: everything but its key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamSpec {
@@ -452,6 +610,11 @@ pub struct UpstreamSpec {
     /// `subscription`: whose sign-ins it uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<SubscriptionProvider>,
+    /// How non-native clients are presented upstream (CLIProxyAPI's cloak settings). Unset:
+    /// subscriptions cloak by default (Claude Code for Claude, Codex for Codex, the IDE for
+    /// Antigravity, `devin-cli` for Devin); API keys stay caller-owned unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloak: Option<CloakSpec>,
 }
 
 /// One step of a route: an upstream, and the model name to ask it for (unset: the client's).
@@ -714,6 +877,7 @@ impl UpstreamSpec {
         {
             return Err("a key reference is a 1Password one (op://vault/item/field) or roll secrets' (roll://ENV/KEY)".into());
         }
+        self.cloak = self.cloak.take().map(CloakSpec::check).transpose()?;
         Ok(self)
     }
 
@@ -1471,6 +1635,44 @@ mod tests {
             key_ref: None,
             disabled: false,
             provider: None,
+            cloak: None,
+        }
+    }
+
+    #[test]
+    fn cloak_settings_are_checked_and_keep_their_defaults() {
+        let mut u = upstream(UpstreamKind::Anthropic);
+        assert!(u.clone().check().unwrap().cloak.is_none(), "unset stays omitted");
+        u.cloak = Some(CloakSpec {
+            mode: CloakMode::Always,
+            strict_mode: true,
+            entrypoint: Some(" sdk-cli ".into()),
+            system_prompt_prefix: Some(" extra ".into()),
+            caller_system_as_reminder: true,
+            cache_ttl: Some("1h".into()),
+            fingerprint_profile: Some("claude-code-cli".into()),
+            sensitive_words: vec![" secret ".into()],
+            sensitive_words_replace: vec![("from".into(), "to".into())],
+            sensitive_patterns_replace: vec![CloakPatternReplace { pattern: "x+".into(), replacement: "y".into() }],
+            user_agent: Some(" claude-cli/2.1.354 (external, cli) ".into()),
+            originator: Some(" codex-tui ".into()),
+            timezone: Some(" Asia/Singapore ".into()),
+            inject_diagnostics: Some(false),
+        });
+        let checked = u.check().unwrap();
+        let c = checked.cloak.as_ref().unwrap();
+        assert_eq!((c.entrypoint.as_deref(), c.cache_ttl.as_deref(), c.user_agent.as_deref()), (Some("sdk-cli"), Some("1h"), Some("claude-cli/2.1.354 (external, cli)")));
+        let v = serde_json::to_value(&checked).unwrap();
+        assert_eq!((v["cloak"]["mode"].as_str(), v["cloak"]["entrypoint"].as_str()), (Some("always"), Some("sdk-cli")));
+        assert_eq!(serde_json::from_value::<UpstreamSpec>(v).unwrap(), checked);
+        for (field, bad) in [
+            ("entrypoint", CloakSpec { entrypoint: Some("wat".into()), ..Default::default() }),
+            ("cache_ttl", CloakSpec { cache_ttl: Some("2h".into()), ..Default::default() }),
+            ("fingerprint_profile", CloakSpec { fingerprint_profile: Some("other".into()), ..Default::default() }),
+            ("pattern", CloakSpec { sensitive_patterns_replace: vec![CloakPatternReplace { pattern: "".into(), replacement: String::new() }], ..Default::default() }),
+        ] {
+            let bad = UpstreamSpec { cloak: Some(bad), ..upstream(UpstreamKind::Anthropic) }.check().unwrap_err();
+            assert!(!bad.is_empty(), "{field}: {bad}");
         }
     }
 

@@ -99,6 +99,7 @@ fn settings(upstream: &str, port: u16) -> GatewaySettings {
             key_ref: None,
             disabled: false,
             provider: None,
+            cloak: None,
         }],
         ..GatewaySettings::default()
     }

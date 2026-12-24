@@ -44,12 +44,9 @@
 //! upstream as for a key. Only when every account is cooling does the upstream itself cool down.
 //! Codex's backend only streams: a client that didn't ask for a stream gets its last response.
 //!
-//! **The subscription/key split.** When both a supported subscription and its provider's API key
-//! serve a model (a Claude plan and an Anthropic key; a ChatGPT/Codex plan and an OpenAI key),
-//! the provider's own client's requests (Claude Code, Codex; [`native_providers`]) go to the
-//! subscription first and fall to the key when the plan is rate limited; every other client's
-//! requests go to the key, never the plan. The two lanes don't bar each other as one provider
-//! ([`paired_lane`]).
+//! **Cloaking.** Non-native clients on a subscription are presented as the provider's own client
+//! by default (Claude Code for Claude, Codex for Codex; [`crate::cloak`]), configured per upstream
+//! by `UpstreamSpec::cloak`. A request's client identity is read from its own headers only.
 //!
 //! **Pass-through.** When the upstream speaks the client's API the body goes up with only
 //! `model` changed (and reasoning another provider signed dropped: `drop_foreign_reasoning`),
@@ -72,7 +69,7 @@ use crate::upstream::{Ctx, FORWARDED, Forward, Framing, Upstream};
 use crate::wire::{self, StreamTranslator, UsageTap};
 use crate::budget::{self, Reserved};
 use crate::{ClientRef, Gateway, Listing, Live, Record, Usage, now_ms};
-use agent_proto::{Attempt, GatewayRun, GatewaySettings, SubscriptionProvider, UpstreamKind, UpstreamSpec, WireFormat};
+use agent_proto::{Attempt, GatewayRun, GatewaySettings, UpstreamKind, UpstreamSpec, WireFormat};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -471,75 +468,6 @@ async fn authenticate(gw: &Gateway, headers: &HeaderMap, format: WireFormat) -> 
     }
 }
 
-/// The subscriptions with an API-key lane of their own for the subscription/key split.
-const SPLIT_PROVIDERS: [SubscriptionProvider; 2] = [SubscriptionProvider::Claude, SubscriptionProvider::Codex];
-
-/// The API-key upstream kind paired with `p`'s subscription.
-fn provider_key_kind(p: SubscriptionProvider) -> Option<UpstreamKind> {
-    match p {
-        SubscriptionProvider::Claude => Some(UpstreamKind::Anthropic),
-        SubscriptionProvider::Codex => Some(UpstreamKind::Openai),
-        _ => None,
-    }
-}
-
-/// Whether `spec` is `p`'s subscription upstream (the plan sign-ins).
-fn is_plan_for(spec: &UpstreamSpec, p: SubscriptionProvider) -> bool {
-    spec.kind == UpstreamKind::Subscription && spec.provider == Some(p)
-}
-
-/// Whether `spec` is the API-key lane paired with `p`'s subscription.
-fn is_key_for(spec: &UpstreamSpec, p: SubscriptionProvider) -> bool {
-    provider_key_kind(p) == Some(spec.kind)
-}
-
-/// Whether two upstreams are a paired subscription's two lanes. They never bar each other: the
-/// key takes over from a spent plan for that provider's own client, and the plan stays out of
-/// other clients.
-fn paired_lane(a: &UpstreamSpec, b: &UpstreamSpec, paired: &[SubscriptionProvider]) -> bool {
-    paired.iter().any(|&p| (is_plan_for(a, p) && is_key_for(b, p)) || (is_plan_for(b, p) && is_key_for(a, p)))
-}
-
-/// Whether a request came from Claude Code, by the headers Claude Code itself sends (`claude-cli`
-/// or `claude-code` in its user agent, its `x-app: cli`, its session id). Nothing is guessed or
-/// made up: another tool that doesn't send them is treated as another tool.
-fn is_claude_code(headers: &HeaderMap) -> bool {
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
-    if ua.contains("claude-cli") || ua.contains("claude-code") {
-        return true;
-    }
-    let x_app = headers.get("x-app").and_then(|v| v.to_str().ok()).map(str::trim);
-    if x_app.is_some_and(|v| v.eq_ignore_ascii_case("cli") || v.eq_ignore_ascii_case("claude-code") || v.eq_ignore_ascii_case("claude-cli")) {
-        return true;
-    }
-    headers.contains_key("x-claude-code-session-id")
-}
-
-/// Whether a request came from a Codex client, by the headers Codex sends (ported from
-/// CLIProxyAPI's `IsCodexClientUserAgent` and `isCodexResponsesClientRequest`, MIT): its user
-/// agents, its `originator` (also `originator/…`), or a Codex-only request header.
-fn is_codex_client(headers: &HeaderMap) -> bool {
-    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
-    if ["codex-desktop", "codex desktop", "codex-rs", "codex_cli_rs", "codex-tui", "codex_exec", "codex-acp", "codex_acp"].iter().any(|n| ua.contains(n)) {
-        return true;
-    }
-    let originator = headers.get("originator").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or_default().to_ascii_lowercase();
-    let origin = |base: &str| originator == base || originator.starts_with(&format!("{base}/"));
-    if origin("codex desktop") || origin("codex-tui") || origin("codex_cli_rs") {
-        return true;
-    }
-    headers.contains_key("x-codex-window-id") || headers.contains_key("x-codex-turn-metadata")
-}
-
-/// The subscription providers whose own client sent this request, for the subscription/key split.
-fn native_providers(headers: &HeaderMap) -> Vec<SubscriptionProvider> {
-    SPLIT_PROVIDERS.into_iter().filter(|&p| match p {
-        SubscriptionProvider::Claude => is_claude_code(headers),
-        SubscriptionProvider::Codex => is_codex_client(headers),
-        _ => false,
-    }).collect()
-}
-
 /// The tool a request came from, by its user agent: a key's list says where it's used.
 fn tool_of(ua: &str) -> Option<&'static str> {
     let ua = ua.to_ascii_lowercase();
@@ -621,6 +549,10 @@ fn forward(headers: &HeaderMap) -> Forward {
         anthropic_version: clean("anthropic-version", 64),
         anthropic_beta: clean("anthropic-beta", 2048),
         client: FORWARDED.iter().filter_map(|n| clean(n, 256).map(|v| (n.to_string(), v))).collect(),
+        client_user_agent: clean("user-agent", 200),
+        claude_code: crate::cloak::is_claude_code(headers),
+        codex_client: crate::cloak::is_codex_client(headers),
+        claude_session_id: clean("x-claude-code-session-id", 256),
     }
 }
 
@@ -663,8 +595,6 @@ struct Req {
     attempts: Vec<Attempt>,
     session: Option<String>,
     fwd: Forward,
-    /// The subscription providers whose own client sent the request (for the split).
-    native: Vec<SubscriptionProvider>,
     /// The key's daily tokens this request holds, settled by its record.
     reserved: std::sync::Mutex<Option<Reserved>>,
 }
@@ -758,7 +688,6 @@ async fn generate(gw: Gateway, format: WireFormat, headers: HeaderMap, body: Bod
         attempts: Vec::new(),
         session,
         fwd: forward(&headers),
-        native: native_providers(&headers),
         reserved: std::sync::Mutex::new(reserved),
     };
     proxy(req, permit).await
@@ -777,24 +706,6 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     if targets.is_empty() {
         return not_allowed(req.format, &req.model);
     }
-    // The owner's subscription/key split (docs/code/gateway.md, "Routing"): when both a supported
-    // subscription and its provider's API key serve the model, that provider's own client goes to
-    // the plan first (and to the key when the plan is rate limited), and every other client goes
-    // to the key.
-    let is_plan = |t: &Target, p: SubscriptionProvider| live.upstreams.get(&t.upstream).is_some_and(|u| is_plan_for(&u.spec, p));
-    let is_key = |t: &Target, p: SubscriptionProvider| live.upstreams.get(&t.upstream).is_some_and(|u| is_key_for(&u.spec, p));
-    let paired: Vec<SubscriptionProvider> = SPLIT_PROVIDERS.into_iter().filter(|&p| targets.iter().any(|t| is_plan(t, p)) && targets.iter().any(|t| is_key(t, p))).collect();
-    let mut targets = targets;
-    for p in &paired {
-        if req.native.contains(p) {
-            let (mut plan, rest): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| is_plan(t, *p));
-            plan.extend(rest);
-            targets = plan;
-        } else {
-            targets.retain(|t| !is_plan(t, *p));
-        }
-    }
-    let bars = |a: &UpstreamSpec, b: &UpstreamSpec| !paired_lane(a, b, &paired) && route::same_provider(a, b);
     let order = match gw.inner.health.order(targets, req.session.as_deref(), now_ms()) {
         Ok(o) => o,
         Err(Unavailable::Cooling { until }) => {
@@ -806,8 +717,9 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
         Err(Unavailable::Open) => return req.fail(503, &format!("every upstream for {} is failing; the gateway tries them again shortly", req.model)),
     };
     let mut permit = Some(permit);
-    // A provider that answered 429 (now, or still cooling from before) is barred whole: never
-    // another key of it while it asks to wait.
+    // An upstream that answered 429 (now, or still cooling from before) is skipped until it's
+    // free; another credential of the same provider (an API key or another account) may serve,
+    // as CLIProxyAPI pools them.
     let now = now_ms();
     let mut barred: Vec<(UpstreamSpec, u64)> =
         live.upstreams.values().filter_map(|u| cooling_until(&gw, &u.spec, &req.model, now).map(|until| (u.spec.clone(), until))).collect();
@@ -820,12 +732,12 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     };
     for t in order {
         let Some(up) = live.upstreams.get(&t.upstream).cloned() else { continue };
-        if let Some((b, why)) = refused.iter().find(|(b, _)| bars(b, &up.spec)) {
+        if let Some((b, why)) = refused.iter().find(|(b, _)| route::same_provider(b, &up.spec)) {
             let error = format!("{}: {}'s key can't be used ({why}), and no other key of its provider is tried", up.spec.name, b.name);
             last = Some(Failure { account: false, status: 0, error, rate_limited: false, retry_after: None, body: None });
             continue;
         }
-        if let Some(until) = barred.iter().filter(|(b, _)| bars(b, &up.spec)).map(|(_, u)| *u).min() {
+        if let Some(until) = barred.iter().filter(|(b, _)| b.id == up.spec.id).map(|(_, u)| *u).min() {
             waited = Some(waited.map_or(until, |w| w.min(until)));
             continue;
         }
@@ -1118,7 +1030,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
                     return Step::Next(Failure { account: true, status: 0, error, rate_limited: false, retry_after: None, body: None });
                 }
             };
-            providers::request(&hosts, p, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
+            providers::request(&hosts, p, &up.spec, &tokens, upfmt, body, req.stream, &req.fwd, req.session.as_deref()).and_then(|(out, c)| {
                 collect = c;
                 let framing = out.framing;
                 crate::upstream::send_on(net, out, hosts.allow_private()).map(|r| (r, framing))
@@ -1345,7 +1257,6 @@ fn placeholder(req: &Req) -> Req {
         attempts: Vec::new(),
         session: None,
         fwd: Forward::default(),
-        native: req.native.clone(),
         reserved: std::sync::Mutex::new(None),
     }
 }

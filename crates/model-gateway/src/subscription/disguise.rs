@@ -1,10 +1,6 @@
-//! Every value with which the gateway presents itself as another client, all in this file.
-//!
-//! Only two providers get this treatment, at the owner's request (docs/code/gateway.md,
-//! "Subscriptions"; AGENTS.md, "The gateway"): Antigravity and Devin work only as their own
-//! clients, the Antigravity IDE and `devin-cli`. Every other provider goes out as
-//! `roll-gateway/<version>`. Nothing outside this file may present roll as another client, and
-//! nothing here may be used for any other provider.
+//! Antigravity and Devin's own-client presentation: the Antigravity IDE and `devin-cli`, which
+//! work only as their own clients (docs/code/gateway.md, "Subscriptions"). Claude Code and Codex
+//! cloaking (also the owner's request, matching CLIProxyAPI) lives in `crate::cloak`.
 //!
 //! The values come from CLIProxyAPI v8.1.20 (MIT), which names its sources, and age as those
 //! clients release: when a provider starts refusing requests, the version below is the first thing

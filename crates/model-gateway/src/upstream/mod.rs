@@ -22,6 +22,7 @@
 //!
 //! A `base_url` set on Bedrock or Vertex replaces the regional host (a VPC endpoint, or a mock
 //! in tests). Nothing here reads the client's headers beyond what [`Forward`] carries.
+//! Cloaking (CLIProxyAPI's client presentation) is [`crate::cloak`].
 //!
 //! The proxy helper owns this module.
 
@@ -51,8 +52,16 @@ pub struct Forward {
     pub anthropic_beta: Option<String>,
     /// Headers the client itself sent that a subscription's provider reads (Claude Code's
     /// `x-app`, Codex's `originator`, `version` and `session_id`), passed on as they came and
-    /// only when they came: the gateway never makes one up ([`FORWARDED`]).
+    /// only when they came ([`FORWARDED`]).
     pub client: Vec<(String, String)>,
+    /// The client's own `User-Agent`, as sent (for native Claude Code passthrough).
+    pub client_user_agent: Option<String>,
+    /// The request came from Claude Code (its own headers: [`crate::cloak::is_claude_code`]).
+    pub claude_code: bool,
+    /// The request came from a Codex client ([`crate::cloak::is_codex_client`]).
+    pub codex_client: bool,
+    /// Claude Code's own session header, when it sent one.
+    pub claude_session_id: Option<String>,
 }
 
 /// The client's own headers [`Forward::client`] may carry.
@@ -273,6 +282,10 @@ impl Upstream {
                 headers.push(("anthropic-version".into(), fwd.anthropic_version.clone().unwrap_or_else(|| ANTHROPIC_VERSION.into())));
                 if let Some(b) = &fwd.anthropic_beta {
                     headers.push(("anthropic-beta".into(), b.clone()));
+                }
+                if self.spec.kind == UpstreamKind::Anthropic {
+                    let first_party = self.spec.base_url.as_deref().is_none_or(|u| u.starts_with("https://api.anthropic.com"));
+                    crate::cloak::claude_request(&self.spec, &mut body, &mut headers, fwd, None, first_party, false);
                 }
                 self.url("/v1/messages")?
             }

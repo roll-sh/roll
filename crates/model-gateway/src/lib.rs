@@ -15,14 +15,12 @@
 //! them is the owner's call: a subscription upstream's accounts take turns, and one that answered
 //! 429 cools down while the request moves to the next.
 //!
-//! **What it never does** (docs/code/gateway.md, "Limits"): present one client as another
-//! (requests go out as the gateway, `roll-gateway/<version>` with the client's own user agent
-//! after it; no spoofed headers, user agents, device profiles or system prompts; the one
-//! exception, at the owner's request, is Antigravity and Devin, `subscription::disguise`), or move
-//! between API keys of one provider to get around its rate limits (a 429 cools that upstream down
-//! and only an upstream of another provider may take over; the subscription/key split is the
-//! owner's exception between their plan and its API key: a Claude plan and an Anthropic key, or a
-//! ChatGPT/Codex plan and an OpenAI key).
+//! **Cloaking and credential pools** (docs/code/gateway.md, "Limits" and "Cloaking", the owner's
+//! request to match CLIProxyAPI): subscriptions present non-native clients as the provider's own
+//! client by default (Claude Code for Claude, Codex for Codex, Antigravity and Devin as their own
+//! clients), configurable per upstream by `UpstreamSpec::cloak` ([`cloak`]); API keys stay
+//! caller-owned unless configured. A 429 cools only the credential that answered it and the next
+//! credential in the owner's order (including another key of the same provider) may take over.
 //!
 //! Layout:
 //! - [`wire`]: the three APIs, the translation between them (requests, responses and streams)
@@ -43,6 +41,7 @@
 //! - [`config`]: the standalone config file and its hot reload.
 
 pub mod budget;
+pub mod cloak;
 pub mod config;
 pub mod moving;
 pub mod net;

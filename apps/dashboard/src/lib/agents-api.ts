@@ -933,6 +933,34 @@ export interface GatewayAccount {
   added_by?: string;
 }
 
+/** How a non-native client is presented upstream (CLIProxyAPI's request cloaking). */
+export type CloakMode = "auto" | "always" | "never" | "uncloak";
+export const CLOAK_MODES: readonly CloakMode[] = ["auto", "always", "never", "uncloak"];
+
+/** A literal or regex replacement for a cloaked request's text. */
+export interface CloakPatternReplace {
+  pattern: string;
+  replacement: string;
+}
+
+/** Per-upstream request cloaking (agent-proto `CloakSpec`). */
+export interface CloakSpec {
+  mode: CloakMode;
+  strict_mode?: boolean;
+  entrypoint?: string;
+  system_prompt_prefix?: string;
+  caller_system_as_reminder?: boolean;
+  cache_ttl?: string;
+  fingerprint_profile?: string;
+  sensitive_words?: string[];
+  sensitive_words_replace?: [string, string][];
+  sensitive_patterns_replace?: CloakPatternReplace[];
+  user_agent?: string;
+  originator?: string;
+  timezone?: string;
+  inject_diagnostics?: boolean;
+}
+
 /** An upstream as the owner sets it: everything but its key. */
 export interface UpstreamSpec {
   /** `[a-z0-9_-]`, at most 64; its sealed key is bound to it. */
@@ -957,6 +985,8 @@ export interface UpstreamSpec {
   disabled?: boolean;
   /** `subscription`: whose plan (no base URL, key or private address). */
   provider?: SubscriptionProvider;
+  /** How non-native clients are presented upstream (unset: the provider's default). */
+  cloak?: CloakSpec;
 }
 
 export interface RouteTarget {
@@ -2757,6 +2787,24 @@ const pairD: Decoder<[string, string]> = (v, p, ctx) => {
   return [str(v[0], `${p}[0]`, ctx), str(v[1], `${p}[1]`, ctx)];
 };
 const upstreamKindD = literal(...UPSTREAM_KINDS);
+const cloakModeD = literal(...CLOAK_MODES);
+const cloakPatternReplaceD = obj<CloakPatternReplace>({ pattern: str, replacement: withDefault(str, () => "") });
+const cloakSpecD = obj<CloakSpec>({
+  mode: withDefault(cloakModeD, () => "auto" as const),
+  strict_mode: optional(bool),
+  entrypoint: optional(str),
+  system_prompt_prefix: optional(str),
+  caller_system_as_reminder: optional(bool),
+  cache_ttl: optional(str),
+  fingerprint_profile: optional(str),
+  sensitive_words: optional(array(str)),
+  sensitive_words_replace: optional(array(pairD)),
+  sensitive_patterns_replace: optional(array(cloakPatternReplaceD)),
+  user_agent: optional(str),
+  originator: optional(str),
+  timezone: optional(str),
+  inject_diagnostics: optional(bool),
+});
 const subscriptionProviderD = literal(...SUBSCRIPTION_PROVIDERS);
 const signinFlowD = literal("device", "browser");
 const accountStateD = literal("ready", "refreshing", "cooling", "failed", "signed_out", "paused");
@@ -2793,6 +2841,7 @@ const upstreamSpecD = obj<UpstreamSpec>({
   key_ref: optional(str),
   disabled: optional(bool),
   provider: optional(subscriptionProviderD),
+  cloak: optional(cloakSpecD),
 });
 const routeSpecD = obj<RouteSpec>({ model: str, targets: array(obj<RouteTarget>({ upstream: str, model: optional(str) })) });
 const modelPriceD = obj<ModelPrice>({ model: str, input: int, output: int, cache_read: withDefault(int, () => 0), cache_write: withDefault(int, () => 0) });

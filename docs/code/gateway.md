@@ -32,7 +32,7 @@ and inside roll:
 
 ## Limits
 
-These are the user's and roll's rules, not settings:
+These are the user's and roll's rules:
 
 - **Subscriptions are the owner's call.** The gateway signs the owner's plans in and uses them
   ("Subscriptions"). Several accounts per provider may be pooled and rotated after a 429. The gateway
@@ -43,27 +43,23 @@ These are the user's and roll's rules, not settings:
     sealed to each member as before.
   - A machine may still log its agents in on that machine itself ("Logging providers in",
     agents.md).
-- **No disguised clients.** Requests go out as `roll-gateway/<version>`, followed by the client's
-  own user agent. The gateway never presents a request as Claude Code or Codex, the "cloaking"
-  CLIProxyAPI does by default.
-  - **The one exception: Antigravity and Devin** (the owner's request). Neither works as anything
-    but its own client, so those two subscriptions go out as the Antigravity IDE and as
-    `devin-cli`, as CLIProxyAPI sends them. Every faked value is in
-    `model-gateway/src/subscription/disguise.rs`, one block per provider, to update when those
-    clients change version. No other provider, and nothing else, is presented as another client.
-- **No working around rate limits with keys.** A 429 cools that upstream down for its
-  `retry-after`, and only an upstream of another provider may take over. The gateway never tries
-  another API key of the same provider to get around that provider's limits (OpenAI's Terms: no
-  circumventing rate limits). A subscription's accounts are the exception the owner chose: a 429
-  moves the request to the upstream's next account, and only when every account cools does the
-  provider's rule above apply.
-  Failover between providers the owner pays for, on errors and outages, is what LiteLLM and
-  OpenRouter do.
-  - **The subscription/key split** is the exception for a provider's plan and the owner's own API
-    key: a Claude plan with an Anthropic key, or a ChatGPT/Codex plan with an OpenAI key. When
-    both serve a model, that provider's own client's requests (Claude Code; Codex) go to the plan
-    first and fall to the key when the plan is rate limited, and every other tool's requests go
-    to the key (never the plan). Several API keys still obey the rule above with each other.
+- **Cloaking, CLIProxyAPI-style (the owner's request).** Subscriptions present a client that isn't
+  the provider's own as the provider's own client by default:
+  - Claude OAuth requests from non-Claude-Code clients are presented as Claude Code (CLI headers,
+    betas, billing/identity system blocks, fake `metadata.user_id`, caller system prompt moved
+    out of the top-level slot); Claude Code itself passes through as it came.
+  - Codex OAuth requests carry the Codex CLI `User-Agent` and `Originator` unless turned off.
+  - Antigravity and Devin go out as the Antigravity IDE and `devin-cli` (`subscription/disguise.rs`).
+  - Anthropic API-key upstreams stay caller-owned unless `fingerprint_profile: claude-code-cli`
+    or `cloak` is set.
+  Every part is customizable per upstream by `UpstreamSpec.cloak` (see "Subscriptions" below) —
+  the owner accepted the provider-terms and account risk to match CLIProxyAPI.
+- **Credential pools.** A 429 cools only the credential that answered it (an upstream, or a
+  subscription account) for its `retry-after`, and the next credential in the owner's order —
+  another account, the next upstream, or another API key of the same provider — may take over, as
+  CLIProxyAPI pools them. When every eligible credential cools, the client hears the 429 and its
+  wait. A refused `roll://` key still bars its provider whole (another key of that provider is
+  never used in its place).
 - **No management API.** The gateway has no management HTTP API. It is managed through daemon
   commands over the relay, and none of them returns a key, so no route exists to download one.
 
@@ -606,14 +602,6 @@ For a request asking for model `m`:
      that renames the model.
    - **No route**: every enabled upstream that serves `m` (its `models` patterns, or what its
      `/models` listed), in the settings' order (priority).
-   - **Subscription/key split**: when both a subscription and its provider's API key are
-     candidates, that provider's own client's requests put the subscription first and keep the
-     rest in order; every other client's drop the subscription and keep the rest in order. A
-     request from another tool never goes to the plan while its provider's key serves the model.
-     The pairs are Claude (Claude Code, identified by `claude-cli` or `claude-code` in its user
-     agent, `x-app: cli`, or `x-claude-code-session-id`) with an Anthropic key, and ChatGPT/Codex
-     (Codex, identified by its user agents, `originator`, `x-codex-window-id` or
-     `x-codex-turn-metadata`) with an OpenAI key.
 2. **Health.**
    - An open circuit skips the upstream until it half-opens: 5 failures in a row open it for 30 s,
      doubling up to 5 minutes; one request then tries it, and a success closes it.
@@ -631,9 +619,10 @@ For a request asking for model `m`:
    - A 429 moves only to an upstream of another provider, and while it cools down every upstream
      of its provider is skipped. The named kinds are one provider each, whatever their host or
      key (two Anthropic keys, two Azure resources, two Bedrock regions); a compatible upstream is
-     the provider at its host; two upstreams at one host are one provider. A split's two lanes
-     (a paired plan and its API key) don't bar each other: a plan's 429 lets that provider's own
-     client take the key, and a cooling plan doesn't bar the key for anything else.
+     the provider at its host; two upstreams at one host are one provider. A 429 cools only the
+     credential that answered it: the request moves to the next candidate in the order, even
+     another key of the same provider (the pool the owner configured, as CLIProxyAPI), and a
+     cooling credential is skipped until its wait passes.
    - A subscription upstream tries its accounts first: a 429 or 401/403 moves to its next account
      ("Subscriptions"), and only once all of them cool does the upstream.
    - Every upstream tried is in the log entry's `attempts`.
@@ -743,29 +732,37 @@ ported from, MIT: v8.1.4, unchanged in v8.1.20, and CLIProxyAPI's own Gemini CLI
   - A 401/403 renews that account before its next use and moves on.
   - An outage or 5xx goes to the next upstream, as for a key. Three in a row rest that account for
     a minute.
-  - Only when every account cools does the upstream cool. Then, as for a key, no upstream of its
-    provider takes over (a Claude plan and an Anthropic key are one provider: the API's host),
-    except the subscription/key split ("Routing"): the provider's own client goes on to its API
-    key, and the plan's cool-down doesn't bar the key. (A Codex plan and an OpenAI key are paired
-    by the split too, though their hosts already differ.)
+  - Only when every account cools does the upstream cool; then the next upstream in the owner's
+    order takes over, including an API key of the same provider (a Claude plan and an Anthropic
+    key are one provider by host, but the pool moves between them as CLIProxyAPI does).
   - `attempts[].account` names the account tried. Usage is counted by upstream, as for a key.
 - **Hosts.** Every URL is a constant on the provider's own host. A provider's answer that names a
   host (xAI's discovery, Copilot's API, Meta's base URL) is kept only when it's `https` on that
   provider's hosts. Auth calls read at most 256 KiB, take at most 30 s and follow no redirect.
   Tests point every provider at one mock (`set_provider_base_for_tests`), and only then may an
   address be private.
-- **Honest identity** (see Limits). Requests go out as `roll-gateway/<version> (<client's user
-  agent>)`, with the provider's documented auth (bearer, Claude's `oauth-2025-04-20` beta, Codex's
-  `chatgpt-account-id`, Copilot's API version, Kimi's `X-Msh-Platform: roll-gateway` and a device
-  id roll made per account, Code Assist's project in its envelope).
-  - A client's own identifying headers (Claude Code's `x-app`; Codex's `originator`, `version` and
-    `session_id`) go on only when that client sent them.
-  - Nothing CLIProxyAPI adds to present a request as another client is ported: user agents
-    (Gemini CLI's `GeminiCLI/<version>/<model>` too), SDK headers (the Node SDK's
-    `X-Goog-Api-Client`), editor and integration ids, device profiles, system prompts.
-  - A provider that refuses an honest request refuses it.
-  - **Except Antigravity and Devin** (Limits): their requests carry the IDE's and `devin-cli`'s
-    identity from `subscription/disguise.rs` and nothing else does.
+- **Cloaking** (`model-gateway/src/cloak.rs`, ported from CLIProxyAPI v8.1.20, MIT). Each
+  upstream may set `UpstreamSpec.cloak` (the dashboard editor exposes it):
+  - `mode`: `auto` (default on Claude and Codex subscriptions: cloak non-native clients; native
+    clients pass through), `always` (cloak every non-native client), `never` (keep the caller's
+    shape — `roll-gateway/<version> (<client's user agent>)` for subscriptions), `uncloak` (strip
+    Claude Code identity from non-native requests).
+  - Claude: `entrypoint` (`cli` or `sdk-cli`), `strict_mode`, `system_prompt_prefix`,
+    `caller_system_as_reminder`, `cache_ttl` (`5m`/`1h`), `fingerprint_profile`
+    (`claude-code-cli` for API keys), `timezone`, `inject_diagnostics`, and sensitive word
+    replacements (`sensitive_words`, `sensitive_words_replace`, `sensitive_patterns_replace`).
+  - Codex: `user_agent`, `originator` (default `codex-tui/0.154.0 …` and `codex-tui`).
+  - Claude Code is recognized by `claude-cli`/`claude-code` in the user agent, `x-app: cli`, or
+    `x-claude-code-session-id`; Codex by its user agents, `originator`, `x-codex-window-id` or
+    `x-codex-turn-metadata` (ported from CLIProxyAPI).
+  - Claude OAuth defaults follow CLIProxyAPI: Claude Code identity and billing blocks in `system`,
+    caller system prompts moved to a mid-conversation system message (or a `<system-reminder>` on
+    legacy models or with `caller_system_as_reminder`), a fake `metadata.user_id`, the CLI's
+    headers and betas, and `diagnostics`. API-key upstreams keep the caller's shape unless set.
+  - Antigravity and Devin keep their own-client presentation in `subscription/disguise.rs`.
+  - Other subscription providers carry roll's documented identity (`X-Msh-Platform: roll-gateway`
+    for Kimi, the provider's own auth headers, Code Assist's project in its envelope). Their
+    client headers are not hidden.
 - **Models.** `GET /v1/models` answers what each provider lists for the signed-in accounts
   (`providers::list`, all their plans together), asked every 10 minutes and by the background sweep,
   so a new model shows on its own. Gemini CLI and Devin have no list; for them, and while a
