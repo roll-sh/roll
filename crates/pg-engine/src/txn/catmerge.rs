@@ -170,55 +170,32 @@ fn newer_stamp(m: Option<&Value>, c: Option<&Value>) -> Option<Value> {
     if version(m) >= version(c) { m.or(c).cloned() } else { c.cloned() }
 }
 
-/// A prepared transaction's catalog changes, kept in its state record (`hb` / `hm`: the
-/// header fields of the catalog its DDL started from and of its own; `changes`: its records
-/// that differ from that base's, `persist::record_changes`), carried onto `cur` when it is
-/// recovered. The objects it changed were locked since it prepared, so its records go in as
-/// they are; header fields merge as in `merge`.
-pub fn reapply(
+/// A prepared transaction's catalog and the one its DDL started from, made again from its state
+/// record when the database opens with `cur`: `hb` / `hm` are their header fields, `changes`
+/// the records of its own that differ, `was` those records in the base. Everything else is as
+/// `cur` has it, which its commit's `merge` leaves alone. So what others changed too since
+/// conflicts at COMMIT PREPARED as it did before the restart: it neither goes over their
+/// change nor keeps the database from opening.
+/// (`was` is None in a record from before it was kept: its records go over the current ones.)
+pub fn recovered(
     cur: &Catalog,
     hb: &Map<String, Value>,
     hm: &Map<String, Value>,
     changes: Vec<(u8, u32, Option<Bytes>)>,
-) -> Result<Catalog> {
-    let mut out = cur.clone();
-    let hc = persist::header_fields(cur)?;
-    let mut head = Map::new();
-    let keys: BTreeSet<&String> = hb.keys().chain(hm.keys()).chain(hc.keys()).collect();
-    for k in keys {
-        let (bv, mv, cv) = (hb.get(k), hm.get(k), hc.get(k));
-        let v = match k.as_str() {
-            "version" | "catalog_format" | "class_tick" => continue,
-            "next_oid" | "comment_tick" => Some(max_num(mv, cv)),
-            "shared_stamp" => newer_stamp(mv, cv),
-            _ => merge_opt(bv, mv, cv)?,
-        };
-        if let Some(v) = v {
-            head.insert(k.clone(), v);
+    was: Option<Vec<(u8, u32, Option<Bytes>)>>,
+) -> Result<(Catalog, Catalog)> {
+    let make = |from: &Catalog, head: &Map<String, Value>, records: Vec<(u8, u32, Option<Bytes>)>| -> Result<Catalog> {
+        let mut c = from.clone();
+        persist::set_header(&mut c, head)?;
+        for (tag, oid, v) in records {
+            persist::apply_record(&mut c, tag, oid, v.as_deref())?;
         }
-    }
-    persist::set_header(&mut out, &head)?;
-    let mut set = Vec::new();
-    for (tag, oid, v) in changes {
-        if tag == persist::CLASS_ORDER_TAG {
-            match v {
-                None => {
-                    out.class_order.remove(&oid);
-                }
-                Some(b) => set.push((serde_json::from_slice::<u64>(&b).unwrap_or(0), oid)),
-            }
-            continue;
-        }
-        persist::apply_record(&mut out, tag, oid, v.as_deref())?;
-    }
-    set.sort();
-    for (_, oid) in set {
-        out.class_tick += 1;
-        out.class_order.insert(oid, out.class_tick);
-    }
-    out.catalog_format = cur.catalog_format;
-    out.reindex();
-    Ok(out)
+        c.reindex();
+        Ok(c)
+    };
+    let base = make(cur, hb, was.unwrap_or_default())?;
+    let mine = make(&base, hm, changes)?;
+    Ok((base, mine))
 }
 
 /// A value that may be absent on any side (absent: not there, or a default skipped).

@@ -630,6 +630,19 @@ impl crate::txn::TxnState {
         let fresh = self.ddl_reads.as_ref().map_or(&[][..], |d| &d.fresh[..]);
         e.u64(fresh.len() as u64);
         fresh.iter().for_each(|&(oid, _)| e.u32(oid));
+        // The records its catalog changes started from, so that a conflict with what others
+        // commit is one after a restart too. (Likewise last.)
+        if let (Some(base), Some(mine)) = (&self.catalog_base_cat, &self.catalog)
+            && all.contains_key(super::CATALOG_KEY)
+        {
+            let was = persist::record_changes(mine, base)?;
+            e.u64(was.len() as u64);
+            for (tag, oid, v) in was {
+                e.u8(tag);
+                e.u32(oid);
+                e.opt_bytes(v.as_deref());
+            }
+        }
         Ok(e.0)
     }
 
@@ -780,26 +793,14 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         db.locks.set_key_holder(&k, id, super::locks::KeyHolder { holder: id, xid, token: None, row: None, row_key: None });
     }
     db.locks.transfer(id, id);
+    let mut ddl = None;
     if d.u8()? != 0 {
         let map = |b: &[u8]| -> Result<serde_json::Map<String, serde_json::Value>> {
             serde_json::from_slice(b).map_err(|_| corrupt())
         };
         let hb = map(d.bytes()?)?;
         let hm = map(d.bytes()?)?;
-        let mut changes = Vec::new();
-        for _ in 0..d.u64()? {
-            let tag = d.u8()?;
-            let oid = d.u32()?;
-            changes.push((tag, oid, d.opt_bytes()?.map(Bytes::copy_from_slice)));
-        }
-        let cur = db.catalog();
-        let mut mine = super::catmerge::reapply(&cur, &hb, &hm, changes)?;
-        mine.bump();
-        mine.freeze();
-        t.catalog = Some(Arc::new(mine));
-        t.catalog_base = Some(cur.version);
-        t.catalog_base_cat = Some(cur);
-        t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+        ddl = Some((hb, hm, catalog_records(&mut d)?));
     }
     if d.u8()? != 0 {
         let mut locks = Vec::new();
@@ -826,5 +827,22 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
             t.ddl_reads = Some(Box::new(super::DdlReads { fresh, ..Default::default() }));
         }
     }
+    if let Some((hb, hm, changes)) = ddl {
+        let was = if d.done() { None } else { Some(catalog_records(&mut d)?) };
+        let (mut base, mut mine) = super::catmerge::recovered(&db.catalog(), &hb, &hm, changes, was)?;
+        base.freeze();
+        mine.bump();
+        mine.freeze();
+        t.catalog_base = Some(base.version);
+        t.catalog_base_cat = Some(Arc::new(base));
+        t.catalog = Some(Arc::new(mine));
+        t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+    }
     Ok(t)
+}
+
+/// Catalog records of a state record: (tag, oid, the record or None).
+#[allow(clippy::type_complexity)]
+fn catalog_records(d: &mut Dec<'_>) -> Result<Vec<(u8, u32, Option<Bytes>)>> {
+    (0..d.u64()?).map(|_| Ok((d.u8()?, d.u32()?, d.opt_bytes()?.map(Bytes::copy_from_slice)))).collect()
 }
