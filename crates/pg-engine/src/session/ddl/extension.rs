@@ -656,8 +656,8 @@ impl Ddl<'_, '_> {
         Ok("ALTER EXTENSION".into())
     }
 
-    /// The object ALTER EXTENSION ADD / DROP names (`get_object_address`): (class, oid).
-    fn object_address(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>) -> Result<(u32, u32)> {
+    /// The object of `kind` that `obj` names (`get_object_address`): (class, oid).
+    pub(super) fn object_address(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>) -> Result<(u32, u32)> {
         use pb::ObjectType as O;
         let list = || match obj.and_then(inner) {
             Some(NodeEnum::List(l)) => names(&l.items),
@@ -681,10 +681,13 @@ impl Ddl<'_, '_> {
                 (NAMESPACE, self.cat.schema_oid(&n)?)
             }
             O::ObjectType | O::ObjectDomain => {
-                let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {
-                    return Err(unsupported());
+                let names = match obj.and_then(inner) {
+                    Some(NodeEnum::TypeName(tn)) => &tn.names,
+                    // (GRANT's.)
+                    Some(NodeEnum::List(l)) => &l.items,
+                    _ => return Err(unsupported()),
                 };
-                (TYPE, self.type_oid(&tn.names)?)
+                (TYPE, self.type_oid(names)?)
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
@@ -735,6 +738,25 @@ impl Ddl<'_, '_> {
                     self.extension_oid(&n)
                         .ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("extension \"{n}\" does not exist")))?,
                 )
+            }
+            O::ObjectCollation => (crate::catalog::depend::COLLATION, self.collation_object(&list(), false)?.ok_or_else(unsupported)?.oid),
+            O::ObjectStatisticExt => (crate::catalog::depend::STATEXT, self.statistics_object(&list(), false)?.ok_or_else(unsupported)?.oid),
+            O::ObjectPublication => (crate::catalog::depend::PUBLICATION, self.publication_named(&list().pop().unwrap_or_default())?.oid),
+            O::ObjectSubscription => (crate::catalog::depend::SUBSCRIPTION, self.subscription_named(&list().pop().unwrap_or_default())?.oid),
+            O::ObjectFdw => (crate::catalog::depend::FDW, self.fdw_named(&list().pop().unwrap_or_default())?.oid),
+            O::ObjectForeignServer => (crate::catalog::depend::SERVER, self.server_named(&list().pop().unwrap_or_default())?.oid),
+            O::ObjectTablespace => (crate::catalog::shdepend::TABLESPACE, self.tablespace_named(&list().pop().unwrap_or_default())?),
+            O::ObjectEventTrigger => {
+                let n = list().pop().unwrap_or_default();
+                (crate::catalog::depend::EVENT_TRIGGER, self.cat.event_triggers.values().find(|e| e.name == n).ok_or_else(unsupported)?.oid)
+            }
+            O::ObjectRole => {
+                let n = list().pop().unwrap_or_default();
+                (super::ROLE_CLASS, self.cat.role_by_name(&n).ok_or_else(unsupported)?.oid)
+            }
+            O::ObjectDatabase => {
+                let n = list().pop().unwrap_or_default();
+                (crate::catalog::shdepend::DATABASE, self.database_entry(&n).ok_or_else(unsupported)?.0)
             }
             _ => return Err(unsupported()),
         })

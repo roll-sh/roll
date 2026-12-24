@@ -4642,13 +4642,18 @@ impl TxnState {
     /// transaction ends (heap_lock_tuple, or heap_update / heap_delete of the row when
     /// `modifies`: others' in-place updates of it then wait for us).
     pub fn lock_catalog_row(&mut self, class: u32, oid: u32, mode: RowLockMode, modifies: bool) -> Result<()> {
+        self.lock_catalog_row_or(class, oid, mode, modifies, WaitPolicy::Block).map(drop)
+    }
+
+    /// `lock_catalog_row` with a wait or none (SkipLocked: false when another transaction has it).
+    pub fn lock_catalog_row_or(&mut self, class: u32, oid: u32, mode: RowLockMode, modifies: bool, policy: WaitPolicy) -> Result<bool> {
         let key = locks::catalog_row_key(class, oid);
         let name = catalog_name(class);
-        self.lock_row(class, &key, mode, WaitPolicy::Block, &|| name.to_string(), &|| None)?;
-        if modifies {
+        let got = self.lock_row(class, &key, mode, policy, &|| name.to_string(), &|| None)?;
+        if got && modifies {
             self.row_modified(&key);
         }
-        Ok(())
+        Ok(got)
     }
 
     /// heap_inplace_lock of the row of object `oid` in system catalog `class` (an in-place

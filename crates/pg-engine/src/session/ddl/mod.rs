@@ -6,6 +6,7 @@ mod am_measure;
 mod composite;
 mod inherit;
 mod objects;
+mod objlock;
 mod partition;
 mod privs;
 pub(crate) use objects::EXTENSIONS;
@@ -478,6 +479,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         {
             self.temp_schema()?;
         }
+        self.lock_named(node)?;
         Ok(match node {
             N::CreateStmt(s) => {
                 let rv = s.relation.as_ref().unwrap();
@@ -757,6 +759,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
 
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
+        self.lock_rows()?;
         self.reserve_names()?;
         self.lock_references()?;
         self.prepare_save();
@@ -780,14 +783,19 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(())
     }
 
+    /// The database whose objects of `class` are locked as its own (0: the cluster's).
+    fn object_database(&self, class: u32) -> u32 {
+        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100 | 6243) { 0 } else { self.ctx.sess.db.oid }
+    }
+
     /// Lock database object (`class`, `oid`) in `mode` (LockDatabaseObject; a role's
     /// is a shared object's, LockSharedObject) until the transaction ends.
     pub(super) fn lock_object(&self, class: u32, oid: u32, mode: crate::txn::locks::LockMode) -> Result<()> {
-        if matches!(class, ROLE_CLASS | AUTH_MEMBERS_CLASS | 1262 | 1213 | 6100) {
-            let key = crate::txn::locks::object_key(0, class, oid, 0);
+        let db = self.object_database(class);
+        let key = crate::txn::locks::object_key(db, class, oid, 0);
+        if db == 0 {
             return self.ctx.sess.cluster.lock_shared(&mut self.ctx.txn.borrow_mut(), &key, mode);
         }
-        let key = crate::txn::locks::object_key(self.ctx.sess.db.oid, class, oid, 0);
         self.ctx
             .txn
             .borrow_mut()

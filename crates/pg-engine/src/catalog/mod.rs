@@ -27,6 +27,7 @@ pub mod partition;
 pub mod pubsub;
 pub mod relsize;
 pub mod shared;
+pub mod rows;
 pub mod shdepend;
 pub mod split_rows;
 pub mod static_rows;
