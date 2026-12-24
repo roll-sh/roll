@@ -723,3 +723,57 @@ s1: COMMIT
 F47= g pk pk_pkey q t u w x x_a_idx
 F3
 F6
+== it reads a table another altered
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t DROP b; ALTER TABLE t ADD b int DEFAULT 5; ALTER TABLE t ADD c text DEFAULT 'c'
+  s1 <- ok
+s2: SELECT * FROM t ORDER BY 1
+  s2 <- 1|5|c ; 2|5|c
+s1: ALTER TABLE t ALTER a TYPE text USING 'v' || a; ALTER TABLE t DROP c
+  s1 waits
+s2: SELECT * FROM t ORDER BY 1
+  s2 <- 1|5|c ; 2|5|c
+s2: CREATE TABLE cp AS SELECT * FROM t
+  s2 <- ok
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F48= cp g pk pk_pkey q t u w z
+F49= v1|5 ; v2|5
+F6
+F50= 1|5|c ; 2|5|c
+== it uses what another dropped
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s0: CREATE SCHEMA sc
+  s0 <- ok
+s1: DROP SCHEMA sc; DROP TYPE e; DROP FUNCTION f(); DROP SEQUENCE q
+  s1 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: CREATE TABLE sc.n(i int)
+  s2 <- ERR 3F000 schema "sc" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ADD x e
+  s2 <- ERR 42704 type "e" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ALTER b SET DEFAULT f()
+  s2 <- ERR 42883 function f() does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ALTER b SET DEFAULT nextval('q')
+  s2 <- ERR 42P01 relation "q" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F37
+F3
+F6

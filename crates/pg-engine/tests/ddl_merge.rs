@@ -217,6 +217,8 @@ struct Case {
     ours: Vec<String>,
     /// This transaction's first statement on the table waits for the other's end.
     wait: bool,
+    /// It ends with PREPARE TRANSACTION, then COMMIT PREPARED, which must do it.
+    prepared: bool,
 }
 
 struct Server(String);
@@ -284,10 +286,16 @@ fn check(srv: &Server, ctl: &mut PgClient, worker: usize, case: &Case, alone: &M
         run(&mut b, "COMMIT");
     }
     if ours.is_ok() {
-        ours = all(&mut a, rest).and_then(|()| match ask(&mut a, "COMMIT") {
+        let gid = format!("{db}_{}", case.prepared as u8);
+        let last = if case.prepared { format!("PREPARE TRANSACTION '{gid}'") } else { "COMMIT".into() };
+        ours = all(&mut a, rest).and_then(|()| match ask(&mut a, &last) {
             r if r.contains("ERR ") => Err(r),
             _ => Ok(()),
         });
+        if case.prepared && ours.is_ok() {
+            let r = ask(&mut b, &format!("COMMIT PREPARED '{gid}'"));
+            assert!(r.is_empty(), "{}: prepared, then {r}", case.name);
+        }
     }
     let shown = |c: &mut PgClient| match case.others {
         true => OBJECTS.iter().map(|q| ask(c, q)).collect::<Vec<_>>().join("\n  "),
@@ -355,6 +363,7 @@ fn open(dir: &std::path::Path) -> (std::sync::Arc<Engine>, Server) {
         sync: false,
         idle_close: Duration::from_secs(60),
         superuser: "postgres".into(),
+        max_prepared_transactions: 20,
         password: Some("pw".into()),
         settings: vec![("autovacuum".into(), "off".into())],
         ..Default::default()
@@ -391,7 +400,9 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
                     if whole && (!wait || (i + j) % 3 == 0) || (i + 2 * j) % part == 0 || always && !wait {
                         let name = format!("{theirs} | {ours}{}", if wait { " | waits" } else { "" });
                         if name != OPEN {
-                            cases.push(Case { name, others, theirs: split(theirs, 1), ours: split(ours, 2), wait });
+                            let prepared = (i + j) % 4 == 1;
+                            let name = if prepared { name + " | prepared" } else { name };
+                            cases.push(Case { name, others, theirs: split(theirs, 1), ours: split(ours, 2), wait, prepared });
                         }
                     }
                 }
@@ -406,7 +417,7 @@ fn concurrent_changes_of_one_table_go_together_or_fail() {
         };
         let (theirs, ours) = (some(3, 1), some(3, 5));
         let name = format!("random {seed}/{k}: {} | {}", theirs.join("; "), ours.join("; "));
-        cases.push(Case { name, others: false, theirs, ours, wait: k % 2 == 1 });
+        cases.push(Case { name, others: false, theirs, ours, wait: k % 2 == 1, prepared: k % 3 == 1 });
     }
 
     let (next, wrong, ends) = (AtomicUsize::new(0), Mutex::new(Vec::new()), Mutex::new(BTreeMap::<String, usize>::new()));
