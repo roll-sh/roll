@@ -22840,6 +22840,7 @@ fn tree_total_gathers(
     // considers no partial paths, is its tree. (Not under debug_parallel_query.)
     if let Some(setup) = b.par.as_ref().map(|p| p.setup_cost)
         && !crate::sql::paths::parallel::debug_parallel_query(ctx)
+        && scans_cost(plan) < setup
     {
         b.par = None;
         #[cfg(debug_assertions)]
@@ -22875,6 +22876,28 @@ fn tree_total_gathers(
     let mut out = Vec::new();
     gather_nodes(&n, crate::sql::paths::parallel::ParCfg::read(ctx).leader, &mut out);
     (n.total_cost, out)
+}
+
+/// About the least a plan costs by the costs its scans were chosen with: the dearest scan, or a
+/// nested loop's outer scan and its inner one for each row. Only whether the serial tree above
+/// is worth making is decided by it: too low or too high, the plan found is the same.
+fn scans_cost(p: &Plan) -> f64 {
+    let scan = |p: &Plan| match p {
+        Plan::Scan(s) => s.est.0.map(|(_, total)| (total, s.est.1)),
+        _ => None,
+    };
+    match p {
+        Plan::Scan(_) => scan(p).map_or(0.0, |s| s.0),
+        Plan::Join { left, right, params, meta, .. } => {
+            let runs = match (scan(left), scan(right)) {
+                (Some((outer, rows)), Some((inner, _))) if !params.is_empty() && meta.memoize.is_none() => outer + rows * inner,
+                _ => 0.0,
+            };
+            runs.max(scans_cost(left)).max(scans_cost(right))
+        }
+        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Agg { input, .. } => scans_cost(input),
+        _ => 0.0,
+    }
 }
 
 /// The highest total cost of any node of `n`'s tree.
