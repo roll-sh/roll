@@ -48776,9 +48776,17 @@ stores without a catalog entry.
 - A role change killed between its database's commit and the registry's write kept the version the next
   one, of another database, took: the number alone passed for up to date, and that acknowledged change
   was gone everywhere (26 of 51 kills). The stamp is compared whole, and a database that opens ahead of
-  the registry, or beside it, takes the registry's (`Engine::drop_unregistered`). OPEN (a364-59): what the
-  same transaction made for a role it created is then without its owner.
+  the registry, or beside it, takes the registry's (`Engine::drop_unregistered`). (Such a change is kept
+  since a364-59, below.)
 - A second roll-engine on a live data directory (another server, `--find-lost-tables`) recovered it and
   took its WAL files: 403,200 of 484,100 rows left. The binary holds `roll-engine.lock` (flock: goes with
   the process, holds between containers on one machine; a file system without locks gets a warning).
   Engine::open itself takes none: tests open one directory twice.
+
+**A role change and what its transaction made for it are durable together** (a364-59, 2026-12-24). The
+role was in the registry only after its database's commit: a kill between the two left a table whose
+owner is no role (6 of 54 kills; now 0 of 55), and a registry that couldn't be written lost an
+acknowledged change at the next kill. The registry now notes the database and the version before the
+commit (`Registry::changing`, one more durable write a role change); at a start `Engine::settle_change`
+opens that database first and takes its roles if it has that version, else drops the note. A commit
+whose outcome isn't known keeps the note: no role changes until a restart. An older build ignores it.

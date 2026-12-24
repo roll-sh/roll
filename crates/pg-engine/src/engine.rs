@@ -162,6 +162,11 @@ struct Registry {
     shared: Option<Arc<SharedCatalog>>,
     #[serde(default)]
     shared_version: u64,
+    /// The database (its oid) whose commit is making the cluster-wide catalogs' next version, with
+    /// that version: written before the commit, gone with the version it made. Found at a start, the
+    /// database's copy says whether it committed (`Engine::settle_shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changing: Option<(u32, u64)>,
     /// Transaction ids below this may have been handed out.
     #[serde(default)]
     next_xid: u64,
@@ -733,6 +738,7 @@ impl Engine {
                 autovacuum: Arc::new(crate::autovacuum::Launcher::new(me.clone())),
             }
         });
+        engine.settle_change()?;
         engine.init_shared()?;
         if let Some(s) = &saved_stats {
             crate::sql::func::pubsub::restore_subscription_stats(&engine.oids, &s.subscriptions);
@@ -940,31 +946,83 @@ impl Engine {
         }
         let _opening = Opening { engine: self, oid: entry.oid };
         let db = self.open_closed(entry)?;
-        self.drop_unregistered(&db)?;
+        self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
         self.open.lock().dbs.insert(entry.oid, db.clone());
         Ok(db)
     }
 
-    /// A role change killed between its database's commit and the registry's write is in that
-    /// database alone, stamped with the version the next change, made in another database, then
-    /// takes too. By the number alone this copy then passed for up to date: it never took that
-    /// change in, and its own next role change wrote it away everywhere. A database just opened
-    /// has no commit under way, so a copy ahead of the registry's, or another of its version, is
-    /// such a one: brought back to the registry's. (Under `shared_lock`, with the database still
-    /// `opening`: nothing that holds that lock opens a database.)
-    fn drop_unregistered(&self, db: &Arc<Database>) -> Result<()> {
-        let stamp = db.catalog().shared_stamp;
+    /// The role change the last server was committing when it ended (`Registry::changing`) is taken
+    /// into the registry, if its database has it, before anything else uses the registry's.
+    fn settle_change(&self) -> Result<()> {
+        let Some((oid, _)) = self.registry.lock().changing else { return Ok(()) };
+        let entry = self.registry.lock().databases.iter().find(|d| d.oid == oid).cloned();
+        if let Some(entry) = entry {
+            self.open_db(&entry)?;
+        }
+        let mut r = self.registry.lock();
+        r.changing = None;
+        self.save(&r)
+    }
+
+    /// A database just opened, which has no commit under way, with a copy of the cluster-wide
+    /// catalogs ahead of the registry's, or another of the same version. It has a role change whose
+    /// server ended before the registry had it.
+    /// - The one the registry says was being made: the registry takes it. What else the transaction
+    ///   made, a table of the role it created, is in the database.
+    /// - Another (of a build that didn't say): the copy is brought back to the registry's. The next
+    ///   change, made in another database, took the version this one has. By the number alone this copy
+    ///   then passed for up to date: it never took that change in, and its own next role change wrote
+    ///   it away everywhere.
+    ///
+    /// (Under `shared_lock`, with the database still `opening`: nothing that holds that lock opens a
+    /// database.)
+    fn settle_shared(&self, db: &Arc<Database>) -> Result<()> {
+        let cat = db.catalog();
+        let stamp = cat.shared_stamp;
         {
-            let r = self.registry.lock();
-            let Some(shared) = r.shared.as_ref() else { return Ok(()) };
+            let mut r = self.registry.lock();
+            let Some(shared) = r.shared.clone() else { return Ok(()) };
             if stamp.0 < r.shared_version || stamp == (r.shared_version, shared.hash()) {
                 return Ok(());
+            }
+            if r.changing == Some((db.oid, stamp.0)) && stamp.0 == r.shared_version + 1 {
+                let dbs = r.databases.iter().map(|d| d.oid).collect();
+                self.register(&mut r, &shared, SharedCatalog::extract(&cat, &dbs));
+                return self.save(&r);
             }
         }
         let _g = self.shared_lock.lock();
         self.sync_locked(db)
+    }
+
+    /// The registry's cluster-wide catalogs, `was`, are now `new`, their next version: the one
+    /// `changing` told of.
+    fn register(&self, r: &mut Registry, was: &SharedCatalog, new: SharedCatalog) {
+        // Databases record their owner by name.
+        for (oid, role) in &new.roles {
+            if let Some(old) = was.roles.get(oid).filter(|o| o.name != role.name) {
+                for d in r.databases.iter_mut().filter(|d| d.owner == old.name) {
+                    d.owner = role.name.clone();
+                }
+            }
+        }
+        let new = Arc::new(new);
+        r.shared = Some(new.clone());
+        r.shared_version += 1;
+        r.changing = None;
+        self.remember(r.shared_version, new);
+    }
+
+    /// Whether the cluster-wide catalogs can change: not while it isn't known if the last change
+    /// is in its database's WAL, whose store takes no commit any more either.
+    fn may_change(r: &Registry) -> Result<()> {
+        match r.changing {
+            None => Ok(()),
+            Some(_) => Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot change roles while the outcome of the last change is unknown")
+                .hint("Restart the server.")),
+        }
     }
 
     /// `open_db`'s open of a database nobody has open (`OpenDbs::opening` says this thread
@@ -1162,6 +1220,7 @@ impl Engine {
         let _g = self.shared_lock.lock();
         {
             let mut r = self.registry.lock();
+            Self::may_change(&r)?;
             let mut s = r.shared.as_deref().cloned().unwrap_or_default();
             if !f(&mut s) {
                 return Ok(());
@@ -3077,22 +3136,31 @@ impl Cluster for Engine {
         mine.apply(&mut c, &dbs, version + 1);
         txn.replace_catalog(c, stale)?;
         let db = txn.db.oid;
-        let ts = txn.commit_in()?;
+        // The registry says what is coming before the database commits it: killed in between, the
+        // next start asks the database. (A role was lost there, and a table made with it was
+        // left to an owner that isn't one.)
+        let noted = {
+            let mut r = self.registry.lock();
+            Self::may_change(&r).and_then(|()| {
+                r.changing = Some((db, version + 1));
+                self.save(&r).inspect_err(|_| r.changing = None)
+            })
+        };
+        if let Err(e) = noted {
+            txn.refused();
+            return Err(e);
+        }
+        hold_at(|| "role change its database hasn't committed".into());
+        let ts = txn.commit_in().inspect_err(|e| {
+            if e.uncertain_ts == 0 {
+                self.registry.lock().changing = None;
+            }
+        })?;
         hold_at(|| "role change before the registry has it".into());
         {
             let mut r = self.registry.lock();
-            // Databases record their owner by name.
-            for (oid, role) in &mine.roles {
-                if let Some(old) = shared.roles.get(oid).filter(|o| o.name != role.name) {
-                    for d in r.databases.iter_mut().filter(|d| d.owner == old.name) {
-                        d.owner = role.name.clone();
-                    }
-                }
-            }
-            let mine = Arc::new(mine);
-            r.shared = Some(mine.clone());
-            r.shared_version = version + 1;
-            self.remember(version + 1, mine);
+            self.register(&mut r, &shared, mine);
+            // (Not written, the next start finds it as it was noted.)
             if let Err(e) = self.save(&r) {
                 warn!(error = %e, "saving shared catalogs failed");
             }

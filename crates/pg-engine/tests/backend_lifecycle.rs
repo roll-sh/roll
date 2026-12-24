@@ -231,35 +231,58 @@ fn a_connection_waits_for_its_own_database_only() {
         tables(7, "made_1 made_2 made_3", "tables published after a role change that has one of them");
         // (A table so lost leaves its rows in the store: `roll-engine --find-lost-tables`.)
         assert_eq!(e.lost_tables().unwrap(), Vec::<String>::new());
-        // Killed once a role change is committed in its own database and nowhere else yet. The next
-        // one, of another database, takes the version that one had: both databases have it, and it
-        // outlives the first one's next. (The first passed for up to date by the number, and its
-        // next role change wrote the other's away in every database.)
+        // A commit that is refused takes its role change with it, and the next one goes on.
+        let f = |n: i32| format!("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {n}'");
+        let mut refused = e.connect(20, "held", "postgres", "t").unwrap();
+        rows(&mut refused, &format!("{}; BEGIN; {}; CREATE ROLE refused_role", f(1), f(2)));
+        let mut other = e.connect(21, "held", "postgres", "t").unwrap();
+        rows(&mut other, &f(3));
+        assert!(refused.query("COMMIT").is_err_and(|e| e.code == "40001"));
+        rows(&mut other, "ALTER ROLE held_role CONNECTION LIMIT 8");
+        assert_eq!(rows(&mut other, "SELECT count(*) FROM pg_roles WHERE rolname = 'refused_role'"), ["0"]);
+        drop((refused, other));
+        // Killed while a role change is under way. Committed in its own database, it is in all of them
+        // at the next start, as what the same transaction made there is (`noted`); not committed, in
+        // none. A build that didn't note it lost it, and must not take the next change with it, which
+        // had the same version (that one passed for up to date by the number, and its next role
+        // change wrote the other's away in every database).
+        let copies = tempfile::tempdir().unwrap();
+        pg_engine::engine::hold_for_test(Some("role change its database hasn't committed"));
+        let change = connect_and_ask(&e, 9, "held", "BEGIN; CREATE ROLE new_role CONNECTION LIMIT 9; CREATE TABLE owned(a int); ALTER TABLE owned OWNER TO new_role; COMMIT");
+        held(1, "the role change");
+        copy_dir(dir.path(), &copies.path().join("before"));
         pg_engine::engine::hold_for_test(Some("role change before the registry has it"));
-        let change = connect_and_ask(&e, 9, "held", "ALTER ROLE held_role CONNECTION LIMIT 9");
+        let mut open = open;
+        while rows(&mut open, "SELECT count(*) FROM pg_class WHERE relname = 'owned'") != ["1"] {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         held(1, "the role change's commit");
-        let killed = tempfile::tempdir().unwrap();
-        copy_dir(dir.path(), killed.path());
+        copy_dir(dir.path(), &copies.path().join("noted"));
         pg_engine::engine::hold_for_test(None);
         ended(change, "the role change");
         drop((open, admin));
         e.shutdown();
-        let e = Engine::open(EngineOptions { data_dir: killed.path().to_path_buf(), password: None, ..EngineOptions::default() }).unwrap();
-        let limits = "SELECT string_agg(rolconnlimit::text, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('held_role', 'other_role')";
-        for (n, (db, change, want)) in [
-            ("postgres", "ALTER ROLE other_role CONNECTION LIMIT 5", "8 5"),
-            ("held", "ALTER ROLE held_role CONNECTION LIMIT 6", "6 5"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let n = 10 * n as i32;
-            ended(connect_and_ask(&e, n + 10, db, change), change);
-            for (k, at) in ["held", "postgres"].into_iter().enumerate() {
-                started(connect_and_ask(&e, n + 11 + k as i32, at, limits), want, &format!("{at} after {change}"));
+        let unnoted = copies.path().join("unnoted");
+        copy_dir(&copies.path().join("noted"), &unnoted);
+        let registry = unnoted.join("databases.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("changing").is_some());
+        std::fs::write(&registry, serde_json::to_vec(&json).unwrap()).unwrap();
+        for (copy, limit, table) in [("before", "", "none"), ("noted", "9 ", "new_role"), ("unnoted", "", "unknown")] {
+            let e = Engine::open(EngineOptions { data_dir: copies.path().join(copy), password: None, ..EngineOptions::default() }).unwrap();
+            let limits = "SELECT string_agg(rolconnlimit::text, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('held_role', 'new_role', 'other_role')";
+            let owner = "SELECT coalesce((SELECT coalesce((SELECT rolname::text FROM pg_roles r WHERE r.oid = relowner), 'unknown') FROM pg_class WHERE relname = 'owned'), 'none')";
+            started(connect_and_ask(&e, 1, "held", owner), table, &format!("{copy}: the table's owner"));
+            let changes = [("postgres", "ALTER ROLE other_role CONNECTION LIMIT 5", format!("8 {limit}5")), ("held", "ALTER ROLE held_role CONNECTION LIMIT 6", format!("6 {limit}5"))];
+            for (n, (db, change, want)) in changes.into_iter().enumerate() {
+                let n = 10 * n as i32;
+                ended(connect_and_ask(&e, n + 10, db, change), change);
+                for (k, at) in ["held", "postgres"].into_iter().enumerate() {
+                    started(connect_and_ask(&e, n + 11 + k as i32, at, limits), &want, &format!("{copy}: {at} after {change}"));
+                }
             }
+            e.shutdown();
         }
-        e.shutdown();
     });
 }
 
