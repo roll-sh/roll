@@ -549,6 +549,8 @@ fn commands() -> Vec<Command> {
         Command::TerminalResize { terminal: trm(), cols: 100, rows: 30 },
         Command::TerminalClose { terminal: trm() },
         Command::ProviderRefresh {},
+        Command::DiskLook {},
+        Command::DiskClear { paths: vec!["/home/roll/app/target".into()] },
         Command::MachineConfigure { settings: Box::new(settings()) },
         Command::EndpointSet { endpoint: endpoint_spec(), key: KeyChange::Set { sealed: sealed() } },
         Command::EndpointSet { endpoint: EndpointSpec { providers: vec![ProviderId::claude()], ..endpoint_spec() }, key: KeyChange::Keep },
@@ -665,6 +667,8 @@ fn covered_command(c: &Command) {
         | Command::TerminalResize { .. }
         | Command::TerminalClose { .. }
         | Command::ProviderRefresh {}
+        | Command::DiskLook {}
+        | Command::DiskClear { .. }
         | Command::MachineConfigure { .. }
         | Command::EndpointSet { .. }
         | Command::EndpointRemove { .. }
@@ -746,6 +750,15 @@ fn replies() -> Vec<Reply> {
         }),
         Reply::Pulled(PullResult { at: T, outcome: PullOutcome::Failed { message: "fetching origin failed: could not resolve host".into() } }),
         Reply::Written { path: "docs/plans/fix-the-queue.md".into() },
+        Reply::DiskFound {
+            items: vec![
+                DiskItem { path: "/home/roll/app/target".into(), kind: DiskKind::Build, bytes: 12_884_901_888, in_use: true },
+                DiskItem { path: "/home/roll/app/node_modules".into(), kind: DiskKind::Packages, bytes: 734_003_200, in_use: false },
+                DiskItem { path: "/home/roll/.npm/_cacache".into(), kind: DiskKind::Downloads, bytes: 419_430_400, in_use: false },
+            ],
+            partial: true,
+        },
+        Reply::DiskCleared { freed: 419_430_400, kept: vec!["/home/roll/app/target".into()], more: true },
         Reply::Cleaned(CleanupReport {
             removed: vec![thr()],
             kept: [
@@ -936,6 +949,8 @@ fn covered_reply(r: &Reply) {
         | Reply::Pulled(_)
         | Reply::Written { .. }
         | Reply::Cleaned(_)
+        | Reply::DiskFound { .. }
+        | Reply::DiskCleared { .. }
         | Reply::Scrollback { .. }
         | Reply::EndpointChecked(_)
         | Reply::GatewayClient(_)
@@ -1781,8 +1796,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 84, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 30, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 86, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 32, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

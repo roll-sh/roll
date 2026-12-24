@@ -155,6 +155,8 @@ describe("agent-proto fixtures", () => {
       "terminal.resize": true,
       "terminal.close": true,
       "provider.refresh": true,
+      "disk.look": true,
+      "disk.clear": true,
       "machine.configure": true,
       "endpoint.set": true,
       "endpoint.remove": true,

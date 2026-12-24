@@ -203,9 +203,11 @@ fn freeze_then_kill(mut scan: impl FnMut() -> std::io::Result<Vec<i32>>, signal:
 }
 
 /// What this daemon's `hello` names ([`agent_proto::feature`]): every feature of this build,
-/// and [`agent_proto::feature::ISOLATED`] when agents run as their own user.
+/// [`agent_proto::feature::DISK`] where it's built (Linux), and [`agent_proto::feature::ISOLATED`] when agents run as their own user.
 pub fn features() -> Vec<String> {
     let mut all = agent_proto::feature::all();
+    #[cfg(target_os = "linux")]
+    all.push(agent_proto::feature::DISK.into());
     if agent().is_some() {
         all.push(agent_proto::feature::ISOLATED.into());
     }

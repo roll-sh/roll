@@ -239,6 +239,21 @@ streams (`usage`, no cursor): it stores nothing, and they never count as activit
 still falls asleep. A machine's card shows them (`components/agents/machine-usage.tsx`) once its
 daemon names `machine.usage` among its features; an older one shows none until it's updated.
 
+**Room on the disk.** From 80% of its disk a machine's card says so ("Disk filling up, 5.2 GB
+left"; from 90% in red, "Disk almost full"), with "Free up space" beside it, also in the machine's
+"…". It lists what tools make again by themselves (`disk.look`, `agent-host/src/disk.rs`): build
+output, installed packages and package managers' downloads, each with its size and what clearing it
+costs. Build output and downloads are ticked; installed packages are the owner's to tick, as a
+project doesn't run without them. The daemon decides what's on the list: a folder its tool tagged
+as a cache (`CACHEDIR.TAG`), or one of the few known names where git ignores it; never one git
+tracks a file in, one with a repository or a project inside, packages outside a repository (an
+installed program's own), and nothing else in a checkout, so work that isn't committed stays. One in use (a running build, a process in it, a change in the
+last 10 minutes) is listed and can't be picked. `disk.clear {paths}` looks again and clears only
+what the new look still finds and isn't in use; the rest comes back in `kept`. Both run with the
+agents' own rights, follow no symlink, are the owner's alone (agents' tokens can't), and need
+`machine.disk` among the daemon's features (Linux only); an older daemon's card shows the warning
+without the button.
+
 **The mirror's quota.** The relay keeps at most 250,000 records and 512 MB of record JSON per
 machine, and 2 GB over all of an owner's machines (`store::QUOTA`; counted from the records
 again at every `hello`). A batch that would go past it is still acked, but its new and growing

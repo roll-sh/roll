@@ -10,6 +10,8 @@ use tokio::sync::broadcast;
 
 pub mod config;
 pub mod copied;
+#[cfg(target_os = "linux")]
+mod disk;
 pub mod endpoints;
 pub mod fs;
 pub mod gateway;

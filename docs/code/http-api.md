@@ -2554,7 +2554,10 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `diff.get`, `git.status`, and `fs.list`/`fs.read` in a project. The rest (`terminal.*`,
        `fs.write`, `fs.list` without a project, `request.respond`, `project.add`, `project.remove`,
        `project.update`, `project.pull`, `thread.delete`, `checkpoint.rollback`, `provider.refresh`,
-       `machine.configure`, `endpoint.*`, `gateway.*`) needs Code::manages.
+       `disk.*`, `machine.configure`, `endpoint.*`, `gateway.*`) needs Code::manages.
+       `disk.look` → `disk_found {items: [{path, kind: build|packages|downloads, bytes, in_use}],
+       partial}` is what the machine can make again; `disk.clear {paths}` → `disk_cleared {freed, kept,
+       more}` clears those of it (`more`: still going when the reply was due).
        `run.interrupt {thread, run?}` stops the active run and its delegated tasks. If `run` is set
        and no longer active on this thread, the daemon returns `ok` and leaves the thread and its tasks alone.
        `machine.configure {settings: MachineSettings}` replaces the machine's settings whole

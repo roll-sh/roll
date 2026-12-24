@@ -485,6 +485,22 @@ pub async fn toplevel(dir: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
+/// Whether git tracks `name` in `dir`, or anything under it.
+pub(crate) async fn tracks_any(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    Ok(!git(dir, &["ls-files", "-z", "--"]).arg(literal(name)).cap(256).text().await?.is_empty())
+}
+
+/// Whether git ignores the folder `name` in `dir`.
+pub(crate) async fn ignores(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    let ignored = git(dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"]).arg(literal(name)).cap(4096);
+    Ok(ignored.text().await?.split('\0').any(|p| p.trim_end_matches('/') == name))
+}
+
+/// A path as it's written, never a pattern.
+fn literal(name: &str) -> String {
+    format!(":(literal){name}")
+}
+
 /// Whether the work tree at `dir` holds anything a removal would lose: changes to tracked files
 /// and untracked files, and with `ignored` ignored files too. Reads only (`GIT_OPTIONAL_LOCKS=0`:
 /// the index isn't refreshed).

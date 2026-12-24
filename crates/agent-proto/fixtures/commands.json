@@ -334,6 +334,15 @@
     "type": "provider.refresh"
   },
   {
+    "type": "disk.look"
+  },
+  {
+    "type": "disk.clear",
+    "paths": [
+      "/home/roll/app/target"
+    ]
+  },
+  {
     "type": "machine.configure",
     "settings": {
       "providers": {

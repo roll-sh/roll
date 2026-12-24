@@ -1,6 +1,7 @@
 /**
  * Which project dialog is open (docs/code/agents.md, "Projects"): adding a project to a machine,
- * putting a repo on a machine or a new sandbox, renaming a machine, or copying a sandbox. Page state, opened from
+ * putting a repo on a machine or a new sandbox, renaming a machine, copying a sandbox, or freeing up
+ * space on one. Page state, opened from
  * wherever a project or machine shows (its card, the folded rows, the sidebar, ⌘K, the empty
  * states, a workspace project's Agents) and shown by one host.
  */
@@ -16,7 +17,9 @@ export type ProjectDialog =
   /** A machine's new name. */
   | { kind: "rename"; machine: string }
   /** Copies of a sandbox (its machine). */
-  | { kind: "copy"; machine: string };
+  | { kind: "copy"; machine: string }
+  /** What takes room on a sandbox's disk and can be made again (its machine). */
+  | { kind: "space"; machine: string };
 
 let current: ProjectDialog | null = null;
 const subs = new Set<() => void>();
