@@ -1224,6 +1224,9 @@ fn gateway_settings() -> GatewaySettings {
         disabled: false,
         provider: None,
         cloak: None,
+        priority: None,
+        weight: None,
+        disable_cooling: None,
     };
     GatewaySettings {
         enabled: true,
@@ -1266,6 +1269,9 @@ fn gateway_settings() -> GatewaySettings {
         log_bodies: true,
         affinity: false,
         retention_days: 90,
+        routing_strategy: None,
+        affinity_ttl_minutes: None,
+        disable_cooling: false,
     }
 }
 

@@ -65,6 +65,33 @@ fn providers_are_kinds_or_hosts() {
 }
 
 #[test]
+fn priority_orders_candidates_and_strategies_take_turns() {
+    use agent_proto::RoutingStrategy;
+    let mut a = upstream("a", UpstreamKind::Anthropic, "https://api.anthropic.com");
+    a.priority = Some(0);
+    let mut b = upstream("b", UpstreamKind::Anthropic, "https://api.anthropic.com");
+    b.priority = Some(10);
+    let s = GatewaySettings { upstreams: vec![a, b], ..Default::default() }.check().unwrap();
+    assert_eq!(route::targets(&s, "claude-x", |_, _| None), vec![t("b", "claude-x"), t("a", "claude-x")]);
+
+    let h = Health::new();
+    let now = 1_000_000;
+    let both = || vec![t("a", "m"), t("b", "m")];
+    let rr = |i: u64| h.order_with(both(), None, now + i * 1000, RoutingStrategy::RoundRobin, |_| 1).unwrap();
+    assert_eq!((rr(0), rr(1), rr(2)), (both(), vec![t("b", "m"), t("a", "m")], both()));
+
+    // Smooth weighted round robin gives b 3 turns for a's 1.
+    let w = Health::new();
+    let mut seen = std::collections::HashMap::new();
+    for i in 0..4 {
+        let first = w.order_with(both(), None, now + i * 1000, RoutingStrategy::WeightedRoundRobin, |id| if id == "b" { 3 } else { 1 }).unwrap()[0].upstream.clone();
+        *seen.entry(first).or_insert(0) += 1;
+    }
+    assert_eq!(seen.get("a").copied(), Some(1));
+    assert_eq!(seen.get("b").copied(), Some(3));
+}
+
+#[test]
 fn a_circuit_opens_half_opens_and_closes() {
     let h = Health::new();
     let ms = |d: Duration| d.as_millis() as u64;

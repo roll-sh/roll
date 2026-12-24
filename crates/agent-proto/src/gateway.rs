@@ -568,6 +568,19 @@ impl CloakSpec {
     }
 }
 
+/// How several eligible credentials are chosen for a request (CLIProxyAPI's routing strategies).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    /// In the owner's order (priority, then settings order): the first healthy one serves.
+    #[default]
+    Priority,
+    /// Take turns among the eligible credentials.
+    RoundRobin,
+    /// Take turns in proportion to each upstream's weight (0 excludes it).
+    WeightedRoundRobin,
+}
+
 /// An upstream as the owner sets it: everything but its key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamSpec {
@@ -615,6 +628,17 @@ pub struct UpstreamSpec {
     /// Antigravity, `devin-cli` for Devin); API keys stay caller-owned unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloak: Option<CloakSpec>,
+    /// Higher priority credentials are preferred (`-1000` to `1000`; unset: 0). Ties keep the
+    /// settings order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    /// Share in `weighted_round_robin` routing (`0` to `1_000_000`; unset: 1; 0 excludes it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    /// Don't cool this credential down after a 429 (per-upstream override of the gateway's
+    /// setting; CLIProxyAPI's `disable-cooling`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_cooling: Option<bool>,
 }
 
 /// One step of a route: an upstream, and the model name to ask it for (unset: the client's).
@@ -694,6 +718,15 @@ pub struct GatewaySettings {
     /// Days of usage history kept (the request log keeps 7).
     #[serde(default = "default_retention", skip_serializing_if = "is_default_retention")]
     pub retention_days: u16,
+    /// How eligible upstreams are chosen (unset: priority order, then settings order).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_strategy: Option<RoutingStrategy>,
+    /// How long a session stays on its upstream (minutes; unset: 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_ttl_minutes: Option<u32>,
+    /// Don't cool credentials down after a 429 (unset: cool them; per-upstream can override).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_cooling: bool,
 }
 
 fn default_retention() -> u16 {
@@ -716,6 +749,9 @@ impl Default for GatewaySettings {
             log_bodies: false,
             affinity: true,
             retention_days: default_retention(),
+            routing_strategy: None,
+            affinity_ttl_minutes: None,
+            disable_cooling: false,
         }
     }
 }
@@ -785,6 +821,11 @@ impl GatewaySettings {
         }
         if self.retention_days == 0 || self.retention_days > 3650 {
             return Err("usage is kept 1 to 3650 days".into());
+        }
+        if let Some(t) = self.affinity_ttl_minutes
+            && !(1..=10_080).contains(&t)
+        {
+            return Err("session affinity TTL is 1 to 10080 minutes".into());
         }
         Ok(self)
     }
@@ -878,6 +919,16 @@ impl UpstreamSpec {
             return Err("a key reference is a 1Password one (op://vault/item/field) or roll secrets' (roll://ENV/KEY)".into());
         }
         self.cloak = self.cloak.take().map(CloakSpec::check).transpose()?;
+        if let Some(p) = self.priority
+            && !(-1000..=1000).contains(&p)
+        {
+            return Err("a priority is -1000 to 1000".into());
+        }
+        if let Some(w) = self.weight
+            && w > 1_000_000
+        {
+            return Err("a weight is 0 to 1,000,000".into());
+        }
         Ok(self)
     }
 
@@ -1636,7 +1687,26 @@ mod tests {
             disabled: false,
             provider: None,
             cloak: None,
+            priority: None,
+            weight: None,
+            disable_cooling: None,
         }
+    }
+
+    #[test]
+    fn routing_settings_are_checked() {
+        let mut u = upstream(UpstreamKind::Anthropic);
+        u.priority = Some(-1000);
+        u.weight = Some(1_000_000);
+        u.disable_cooling = Some(true);
+        assert!(u.clone().check().is_ok());
+        assert!(UpstreamSpec { priority: Some(1001), ..upstream(UpstreamKind::Anthropic) }.check().unwrap_err().contains("priority"));
+        assert!(UpstreamSpec { weight: Some(1_000_001), ..upstream(UpstreamKind::Anthropic) }.check().unwrap_err().contains("weight"));
+        let s = GatewaySettings { routing_strategy: Some(RoutingStrategy::WeightedRoundRobin), affinity_ttl_minutes: Some(60), disable_cooling: true, ..Default::default() }.check().unwrap();
+        assert_eq!(s.routing_strategy, Some(RoutingStrategy::WeightedRoundRobin));
+        assert!(GatewaySettings { affinity_ttl_minutes: Some(0), ..Default::default() }.check().unwrap_err().contains("affinity"));
+        assert!(GatewaySettings { affinity_ttl_minutes: Some(10_081), ..Default::default() }.check().unwrap_err().contains("affinity"));
+        assert_eq!(serde_json::to_value(RoutingStrategy::WeightedRoundRobin).unwrap(), "weighted_round_robin");
     }
 
     #[test]

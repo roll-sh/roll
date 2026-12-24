@@ -126,6 +126,9 @@ pub fn upstream(id: &str, kind: UpstreamKind, base_url: &str) -> UpstreamSpec {
         disabled: false,
         provider: None,
         cloak: None,
+        priority: None,
+        weight: None,
+        disable_cooling: None,
     }
 }
 

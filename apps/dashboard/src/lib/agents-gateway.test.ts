@@ -97,6 +97,35 @@ describe("settings, checked as the daemon checks them", () => {
     expect(err({ sensitive_patterns_replace: [{ pattern: "[", replacement: "" }] })).toMatch(/regular expression/);
   });
 
+  it("checks priority, weight and routing settings", () => {
+    const r = checkSettings({
+      enabled: true,
+      port: 8790,
+      routing_strategy: "weighted_round_robin",
+      affinity_ttl_minutes: 30,
+      disable_cooling: true,
+      upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 10, weight: 0, disable_cooling: false }],
+    });
+    expect(r).toEqual({
+      settings: {
+        enabled: true,
+        port: 8790,
+        routing_strategy: "weighted_round_robin",
+        affinity_ttl_minutes: 30,
+        disable_cooling: true,
+        upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 10, weight: 0, disable_cooling: false }],
+      },
+    });
+    const err = (s: Partial<GatewaySettings>) => {
+      const res = checkSettings({ ...base, ...s });
+      return "error" in res ? res.error : "";
+    };
+    expect(err({ upstreams: [{ id: "a", name: "A", kind: "anthropic", priority: 1001 }] })).toMatch(/priority/);
+    expect(err({ upstreams: [{ id: "a", name: "A", kind: "anthropic", weight: -1 }] })).toMatch(/weight/);
+    expect(err({ routing_strategy: "bad" as never })).toMatch(/routing strategy/);
+    expect(err({ affinity_ttl_minutes: 0 })).toMatch(/affinity TTL/);
+  });
+
   it("knows IP literals", () => {
     expect(isIPv6("fd7a:115c:a1e0::1")).toBe(true);
     expect(isIPv6("::1")).toBe(true);

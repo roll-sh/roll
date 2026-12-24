@@ -100,6 +100,9 @@ fn settings(upstream: &str, port: u16) -> GatewaySettings {
             disabled: false,
             provider: None,
             cloak: None,
+            priority: None,
+            weight: None,
+            disable_cooling: None,
         }],
         ..GatewaySettings::default()
     }

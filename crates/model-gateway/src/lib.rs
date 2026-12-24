@@ -245,6 +245,7 @@ impl Gateway {
         }
         let ids: Vec<&str> = settings.upstreams.iter().map(|u| u.id.as_str()).collect();
         self.inner.health.retain(&ids);
+        self.inner.health.set_affinity_ttl(Duration::from_secs(u64::from(settings.affinity_ttl_minutes.unwrap_or(60)) * 60));
         self.inner.stats.lock().unwrap().retain(|k, _| ids.contains(&k.as_str()));
         self.inner.retention.store(settings.retention_days, Ordering::Relaxed);
         let want = if settings.enabled { server::addresses(&settings) } else { Vec::new() };

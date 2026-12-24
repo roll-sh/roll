@@ -706,7 +706,9 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     if targets.is_empty() {
         return not_allowed(req.format, &req.model);
     }
-    let order = match gw.inner.health.order(targets, req.session.as_deref(), now_ms()) {
+    let strategy = live.settings.routing_strategy.unwrap_or_default();
+    let weight = |id: &str| live.settings.upstream(id).and_then(|u| u.weight).unwrap_or(1);
+    let order = match gw.inner.health.order_with(targets, req.session.as_deref(), now_ms(), strategy, weight) {
         Ok(o) => o,
         Err(Unavailable::Cooling { until }) => {
             let secs = until.saturating_sub(now_ms()).div_ceil(1000).max(1);
@@ -785,6 +787,11 @@ async fn proxy(mut req: Req, permit: OwnedSemaphorePermit) -> Response {
     }
     req.record(r.status().as_u16(), Usage::default(), Some(f.error), None, f.body.as_ref().map(|(_, b)| b.as_slice()).unwrap_or_default());
     r
+}
+
+/// Whether a 429 cools a credential down at all.
+fn cooling_disabled(settings: &GatewaySettings, spec: &UpstreamSpec) -> bool {
+    spec.disable_cooling.unwrap_or(settings.disable_cooling)
 }
 
 /// Until when `spec` takes nothing for `model` after a 429: its own cool-down, or (a
@@ -1068,13 +1075,20 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
         let body = (!matches!(framing, Framing::Gemini | Framing::Devin)).then_some((upfmt, body));
         let mut failure = Failure { account: false, status, error: why.clone(), rate_limited: status == 429, retry_after: wait, body };
         if status == 429 {
+            let cooling = !cooling_disabled(&req.live.settings, &up.spec);
             match account {
                 // The account cools; the next one may serve.
                 Some(a) => {
-                    gw.inner.accounts.rate_limited(a, &t.model, limit, wait, now_ms());
+                    if cooling {
+                        gw.inner.accounts.rate_limited(a, &t.model, limit, wait, now_ms());
+                    }
                     failure.account = true;
                 }
-                None => gw.inner.health.rate_limited(&t.upstream, wait, now_ms()),
+                None => {
+                    if cooling {
+                        gw.inner.health.rate_limited(&t.upstream, wait, now_ms());
+                    }
+                }
             }
             gw.note_attempt(&t.upstream, at, None);
             tried(req, status, Some(why.clone()));
@@ -1216,9 +1230,22 @@ fn failed(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnM
 /// A rate limit said in a stream's first event (or a collected one's): as a 429.
 #[allow(clippy::too_many_arguments)]
 fn rate_limited_early(req: &mut Req, gw: &Gateway, t: &Target, at: u64, tried: &mut impl FnMut(&mut Req, u16, Option<String>), account: Option<&Arc<Account>>, wait: Option<Duration>, error: String) -> Step {
+    let cooling = !req
+        .live
+        .settings
+        .upstream(&t.upstream)
+        .is_some_and(|spec| cooling_disabled(&req.live.settings, spec));
     match account {
-        Some(a) => gw.inner.accounts.rate_limited(a, &t.model, Limit::Account, wait, now_ms()),
-        None => gw.inner.health.rate_limited(&t.upstream, wait, now_ms()),
+        Some(a) => {
+            if cooling {
+                gw.inner.accounts.rate_limited(a, &t.model, Limit::Account, wait, now_ms());
+            }
+        }
+        None => {
+            if cooling {
+                gw.inner.health.rate_limited(&t.upstream, wait, now_ms());
+            }
+        }
     }
     gw.note_attempt(&t.upstream, at, None);
     tried(req, 429, Some(error.clone()));
@@ -1508,7 +1535,9 @@ async fn count_tokens(State(gw): State<Gateway>, headers: HeaderMap, body: Body)
     }
     let fwd = forward(&headers);
     let token_uri = gw.inner.vertex_token_uri.lock().unwrap().clone();
-    for t in gw.inner.health.order(targets, None, now_ms()).unwrap_or_default() {
+    let strategy = live.settings.routing_strategy.unwrap_or_default();
+    let weight = |id: &str| live.settings.upstream(id).and_then(|u| u.weight).unwrap_or(1);
+    for t in gw.inner.health.order_with(targets, None, now_ms(), strategy, weight).unwrap_or_default() {
         let Some(up) = live.upstreams.get(&t.upstream).filter(|u| u.counts_tokens()) else { continue };
         let mut b = body.clone();
         b["model"] = Value::from(t.model.as_str());

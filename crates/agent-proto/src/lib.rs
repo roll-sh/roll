@@ -80,7 +80,7 @@ pub use gateway::{
     AccountState, Attempt, BotGateway, CircuitState, ClientSeen, CloakMode, CloakPatternReplace, CloakSpec, GatewayAccount, GatewayAccountSet, GatewayClient, GatewayImported, GatewayInfo, GatewayJoin, GatewayMe, GatewayMeUsage,
     GatewayMember, GatewayMove, GatewayMoved, GatewayRole, GatewaySigninNew, GatewaySigninPaste, SharedAccount, UsageShare, GatewayConnect, GatewayKeyMade, GatewayKeyNew, GatewayPlan, GatewayPublic, GatewayPublicSet, GatewayRun, GatewaySettings, GatewaySignin, GatewaySigninStatus, GatewayStatus, GatewayUrl, IssuedClient, KeyLimits, LogBody, LogEntry, ModelPrice, MoveLeft,
     RouteSpec, RouteTarget, SigninFlow, SigninState,
-    SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
+    RoutingStrategy, SubscriptionProvider, UpstreamCheck, UpstreamHealth, UpstreamKey, UpstreamKind, UpstreamSpec, UsageBucket, UsageBy, UsageReport, UsageRow, WireFormat,
     gateway_limits,
 };
 pub use identity::{IdentityColor, MachineAppearance, MachineColor, MachineKind, MachineLifetime, MachineRole, ProjectIcon, ProjectLogo, Temporary};

@@ -1344,6 +1344,9 @@ async fn a_gateway_upstreams_roll_key_reaches_the_host_sealed_while_its_maker_ma
         disabled: false,
         provider: None,
         cloak: None,
+        priority: None,
+        weight: None,
+        disable_cooling: None,
     };
     let configure = |cid: &str, r: &str| {
         let settings = agent_proto::GatewaySettings { upstreams: vec![upstream(r)], ..Default::default() };

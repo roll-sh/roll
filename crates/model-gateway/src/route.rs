@@ -36,7 +36,7 @@
 //! The proxy helper owns this module.
 
 use agent_proto::gateway::pattern_matches;
-use agent_proto::{CircuitState, GatewaySettings, UpstreamHealth, UpstreamKind, UpstreamSpec};
+use agent_proto::{CircuitState, GatewaySettings, RoutingStrategy, UpstreamHealth, UpstreamKind, UpstreamSpec};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -72,6 +72,8 @@ pub struct Target {
 /// tried).
 pub fn targets(settings: &GatewaySettings, model: &str, lists: impl Fn(&str, &str) -> Option<bool>) -> Vec<Target> {
     let enabled = |id: &str| settings.upstream(id).is_some_and(|u| !u.disabled);
+    let weighted = settings.routing_strategy == Some(RoutingStrategy::WeightedRoundRobin);
+    let serve = |id: &str| settings.upstream(id).is_some_and(|u| !u.disabled && !(weighted && u.weight == Some(0)));
     let route = settings.routes.iter().find(|r| r.model == model).or_else(|| {
         settings
             .routes
@@ -79,21 +81,24 @@ pub fn targets(settings: &GatewaySettings, model: &str, lists: impl Fn(&str, &st
             .filter(|r| r.model.ends_with('*') && pattern_matches(&r.model, model))
             .max_by_key(|r| r.model.len())
     });
-    if let Some(r) = route {
-        return r
-            .targets
+    let mut out: Vec<Target> = if let Some(r) = route {
+        r.targets
             .iter()
             .filter(|t| enabled(&t.upstream))
             .map(|t| Target { upstream: t.upstream.clone(), model: t.model.clone().unwrap_or_else(|| model.to_string()) })
-            .collect();
-    }
-    settings
-        .upstreams
-        .iter()
-        .filter(|u| !u.disabled)
-        .filter(|u| if u.models.is_empty() { lists(&u.id, model).unwrap_or(true) } else { u.serves(model) })
-        .map(|u| Target { upstream: u.id.clone(), model: model.to_string() })
-        .collect()
+            .collect()
+    } else {
+        settings
+            .upstreams
+            .iter()
+            .filter(|u| serve(&u.id))
+            .filter(|u| if u.models.is_empty() { lists(&u.id, model).unwrap_or(true) } else { u.serves(model) })
+            .map(|u| Target { upstream: u.id.clone(), model: model.to_string() })
+            .collect()
+    };
+    // Higher priority first; equal priorities keep the settings (or route's) order.
+    out.sort_by_key(|t| std::cmp::Reverse(settings.upstream(&t.upstream).and_then(|u| u.priority).unwrap_or(0)));
+    out
 }
 
 /// The host an upstream's requests go to (lowercased), from its base URL or its kind's.
@@ -200,10 +205,26 @@ pub enum Unavailable {
 
 /// Every upstream's circuit and cool-down, and the session map. Kept across
 /// [`crate::Gateway::apply`] (by upstream id).
-#[derive(Default)]
 pub struct Health {
     states: Mutex<HashMap<String, State>>,
     affinity: Mutex<HashMap<String, (String, u64)>>,
+    /// Session affinity lifetime in milliseconds.
+    affinity_ttl: Mutex<u64>,
+    /// Round-robin turn and weighted round-robin current weights.
+    turn: Mutex<u64>,
+    current: Mutex<HashMap<String, i64>>,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Health {
+            states: Mutex::new(HashMap::new()),
+            affinity: Mutex::new(HashMap::new()),
+            affinity_ttl: Mutex::new(ms(AFFINITY_TTL)),
+            turn: Mutex::new(0),
+            current: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl Health {
@@ -211,9 +232,26 @@ impl Health {
         Health::default()
     }
 
-    /// `targets` that may be tried now, in order: the session's upstream first when it's one of
-    /// them and available. Empty: why.
+    /// Sets how long a session stays on its upstream (minutes, kept across apply).
+    pub fn set_affinity_ttl(&self, ttl: Duration) {
+        *self.affinity_ttl.lock().unwrap() = ms(ttl);
+    }
+
+    /// `targets` that may be tried now, in the priority order. Empty: why.
     pub fn order(&self, targets: Vec<Target>, session: Option<&str>, now: u64) -> Result<Vec<Target>, Unavailable> {
+        self.order_with(targets, session, now, RoutingStrategy::Priority, |_| 1)
+    }
+
+    /// `targets` that may be tried now, in order: the session's upstream first when it's one of
+    /// them and available; otherwise the routing strategy picks among the healthy credentials.
+    pub fn order_with(
+        &self,
+        targets: Vec<Target>,
+        session: Option<&str>,
+        now: u64,
+        strategy: RoutingStrategy,
+        weight: impl Fn(&str) -> u32,
+    ) -> Result<Vec<Target>, Unavailable> {
         let states = self.states.lock().unwrap();
         let state = |id: &str| states.get(id).cloned().unwrap_or_default();
         let mut open: Vec<Target> = targets.iter().filter(|t| state(&t.upstream).available(now)).cloned().collect();
@@ -226,6 +264,36 @@ impl Health {
             });
         }
         drop(states);
+        match strategy {
+            RoutingStrategy::Priority => {}
+            RoutingStrategy::RoundRobin => {
+                let mut turn = self.turn.lock().unwrap();
+                let start = (*turn as usize) % open.len();
+                *turn = turn.wrapping_add(1);
+                open.rotate_left(start);
+            }
+            RoutingStrategy::WeightedRoundRobin => {
+                let weights: Vec<u32> = open.iter().map(|t| weight(&t.upstream)).collect();
+                let total: i64 = weights.iter().map(|w| i64::from(*w)).sum();
+                if total > 0 {
+                    let mut current = self.current.lock().unwrap();
+                    let mut best = 0usize;
+                    let mut best_weight = i64::MIN;
+                    for (i, (t, w)) in open.iter().zip(&weights).enumerate() {
+                        let c = current.entry(t.upstream.clone()).or_insert(0);
+                        *c += i64::from(*w);
+                        if *c > best_weight {
+                            best = i;
+                            best_weight = *c;
+                        }
+                    }
+                    if let Some(c) = current.get_mut(&open[best].upstream) {
+                        *c -= total;
+                    }
+                    open.rotate_left(best);
+                }
+            }
+        }
         if let Some(upstream) = session.and_then(|s| self.session(s, now))
             && let Some(i) = open.iter().position(|t| t.upstream == upstream)
         {
@@ -295,9 +363,10 @@ impl Health {
 
     /// Keeps `session` on `upstream`.
     pub fn bind(&self, session: &str, upstream: &str, now: u64) {
+        let ttl = *self.affinity_ttl.lock().unwrap();
         let mut map = self.affinity.lock().unwrap();
         if map.len() >= AFFINITY_MAX && !map.contains_key(session) {
-            map.retain(|_, (_, at)| now.saturating_sub(*at) < ms(AFFINITY_TTL));
+            map.retain(|_, (_, at)| now.saturating_sub(*at) < ttl);
             if map.len() >= AFFINITY_MAX {
                 // Still full of live sessions: forget the oldest tenth.
                 let mut ats: Vec<u64> = map.values().map(|(_, at)| *at).collect();
@@ -311,8 +380,9 @@ impl Health {
 
     /// The upstream `session` is on, if it's still remembered.
     pub fn session(&self, session: &str, now: u64) -> Option<String> {
+        let ttl = *self.affinity_ttl.lock().unwrap();
         let map = self.affinity.lock().unwrap();
-        map.get(session).filter(|(_, at)| now.saturating_sub(*at) < ms(AFFINITY_TTL)).map(|(u, _)| u.clone())
+        map.get(session).filter(|(_, at)| now.saturating_sub(*at) < ttl).map(|(u, _)| u.clone())
     }
 
     pub fn sessions(&self) -> usize {
@@ -323,6 +393,7 @@ impl Health {
     pub fn retain(&self, ids: &[&str]) {
         self.states.lock().unwrap().retain(|k, _| ids.contains(&k.as_str()));
         self.affinity.lock().unwrap().retain(|_, (u, _)| ids.contains(&u.as_str()));
+        self.current.lock().unwrap().retain(|k, _| ids.contains(&k.as_str()));
     }
 
     /// `upstream`'s health now (`requests_hour` and `p50_ms` are filled in by the caller).

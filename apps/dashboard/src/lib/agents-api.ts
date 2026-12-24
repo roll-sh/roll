@@ -961,6 +961,10 @@ export interface CloakSpec {
   inject_diagnostics?: boolean;
 }
 
+/** How eligible credentials are chosen (CLIProxyAPI's routing strategies). */
+export type RoutingStrategy = "priority" | "round_robin" | "weighted_round_robin";
+export const ROUTING_STRATEGIES: readonly RoutingStrategy[] = ["priority", "round_robin", "weighted_round_robin"];
+
 /** An upstream as the owner sets it: everything but its key. */
 export interface UpstreamSpec {
   /** `[a-z0-9_-]`, at most 64; its sealed key is bound to it. */
@@ -987,6 +991,12 @@ export interface UpstreamSpec {
   provider?: SubscriptionProvider;
   /** How non-native clients are presented upstream (unset: the provider's default). */
   cloak?: CloakSpec;
+  /** Higher priority credentials are preferred (-1000 to 1000; unset: 0). */
+  priority?: number;
+  /** Share in weighted round robin (0 to 1,000,000; unset: 1; 0 excludes it). */
+  weight?: number;
+  /** Override the gateway's 429 cool-down setting for this upstream. */
+  disable_cooling?: boolean;
 }
 
 export interface RouteTarget {
@@ -1027,6 +1037,12 @@ export interface GatewaySettings {
   affinity?: boolean;
   /** Days of usage kept; unset: 400. */
   retention_days?: number;
+  /** How eligible credentials are chosen; unset: priority. */
+  routing_strategy?: RoutingStrategy;
+  /** Minutes a session stays on its upstream; unset: 60. */
+  affinity_ttl_minutes?: number;
+  /** Don't cool credentials down after a 429; unset: off. */
+  disable_cooling?: boolean;
 }
 
 export const GATEWAY_PORT = 8790;
@@ -2788,6 +2804,7 @@ const pairD: Decoder<[string, string]> = (v, p, ctx) => {
 };
 const upstreamKindD = literal(...UPSTREAM_KINDS);
 const cloakModeD = literal(...CLOAK_MODES);
+const routingStrategyD = literal(...ROUTING_STRATEGIES);
 const cloakPatternReplaceD = obj<CloakPatternReplace>({ pattern: str, replacement: withDefault(str, () => "") });
 const cloakSpecD = obj<CloakSpec>({
   mode: withDefault(cloakModeD, () => "auto" as const),
@@ -2842,6 +2859,9 @@ const upstreamSpecD = obj<UpstreamSpec>({
   disabled: optional(bool),
   provider: optional(subscriptionProviderD),
   cloak: optional(cloakSpecD),
+  priority: optional(int),
+  weight: optional(int),
+  disable_cooling: optional(bool),
 });
 const routeSpecD = obj<RouteSpec>({ model: str, targets: array(obj<RouteTarget>({ upstream: str, model: optional(str) })) });
 const modelPriceD = obj<ModelPrice>({ model: str, input: int, output: int, cache_read: withDefault(int, () => 0), cache_write: withDefault(int, () => 0) });
@@ -2855,6 +2875,9 @@ export const gatewaySettingsD = obj<GatewaySettings>({
   log_bodies: optional(bool),
   affinity: optional(bool),
   retention_days: optional(int),
+  routing_strategy: optional(routingStrategyD),
+  affinity_ttl_minutes: optional(int),
+  disable_cooling: optional(bool),
 });
 const gatewayRunD: Decoder<GatewayRun> = withDefault(
   tagged("state", {

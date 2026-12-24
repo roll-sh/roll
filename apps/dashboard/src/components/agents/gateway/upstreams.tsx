@@ -94,6 +94,9 @@ export function UpstreamEditor({
   const [cloakWords, setCloakWords] = useState((initial?.cloak?.sensitive_words ?? []).join(", "));
   const [cloakReplace, setCloakReplace] = useState((initial?.cloak?.sensitive_words_replace ?? []).map(([a, b]) => `${a} => ${b}`).join("\n"));
   const [cloakPatterns, setCloakPatterns] = useState((initial?.cloak?.sensitive_patterns_replace ?? []).map((r) => `${r.pattern} => ${r.replacement}`).join("\n"));
+  const [priority, setPriority] = useState(initial?.priority === undefined ? "" : String(initial.priority));
+  const [weight, setWeight] = useState(initial?.weight === undefined ? "" : String(initial.weight));
+  const [disableCooling, setDisableCooling] = useState(initial?.disable_cooling === true);
   const cloakShown = kind === "anthropic" || (kind === "subscription" && (initial?.provider === "claude" || initial?.provider === "codex")) || initial?.cloak !== undefined;
   // Nothing to authenticate with, for a kind that needs it: said before it's saved.
   const keyless = !preset.key.optional && !fromOp && !(sealed && !clearKey) && !key.trim();
@@ -161,6 +164,9 @@ export function UpstreamEditor({
       ...(initial?.disabled ? { disabled: true } : {}),
       ...(initial?.provider ? { provider: initial.provider } : {}),
       ...(cloak ? { cloak } : {}),
+      ...(priority.trim() !== "" ? { priority: Number(priority) } : {}),
+      ...(weight.trim() !== "" ? { weight: Number(weight) } : {}),
+      ...(disableCooling ? { disable_cooling: true } : {}),
     };
     if (fromOp && !ref.trim()) return setProblem("Enter the op:// or roll:// reference, or turn off From a reference.");
     const checked = checkUpstream(spec);
@@ -262,6 +268,18 @@ export function UpstreamEditor({
         <label className="flex items-center gap-2" title="A model server on your own network (private, loopback or tailnet addresses). Off: such addresses are refused.">
           <Switch size="sm" checked={priv} onCheckedChange={setPriv} aria-label="Allow a private address" />
           On my network
+        </label>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        <Labeled label="Priority" hint="Higher is preferred; ties follow the list order.">
+          <input aria-label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)} placeholder="0" inputMode="numeric" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+        </Labeled>
+        <Labeled label="Weight" hint="Share under weighted round robin; 0 excludes this upstream there.">
+          <input aria-label="Weight" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder="1" inputMode="numeric" spellCheck={false} className={cn(field, "w-full font-mono text-[12px]")} />
+        </Labeled>
+        <label className="flex items-end gap-2 pb-2 text-[12px] text-muted">
+          <Switch size="sm" checked={disableCooling} onCheckedChange={setDisableCooling} aria-label="Don't cool this upstream down after a 429" />
+          No 429 cool-down
         </label>
       </div>
       {cloakShown && (

@@ -601,17 +601,26 @@ For a request asking for model `m`:
      its targets in order, each an upstream and the model name to ask it for. An alias is a route
      that renames the model.
    - **No route**: every enabled upstream that serves `m` (its `models` patterns, or what its
-     `/models` listed), in the settings' order (priority).
+     `/models` listed). Higher `priority` comes first (`-1000` to `1000`; unset 0); ties keep the
+     settings' order. A route's targets are sorted the same way by their upstreams' priority.
 2. **Health.**
    - An open circuit skips the upstream until it half-opens: 5 failures in a row open it for 30 s,
      doubling up to 5 minutes; one request then tries it, and a success closes it.
-   - A cooling upstream is skipped until its 429's `retry-after` (at most 10 minutes).
-3. **Affinity** (`affinity`, on by default). A session goes back to the upstream it started on
+   - A cooling upstream is skipped until its 429's `retry-after` (at most 10 minutes), unless
+     cooling is disabled (`disable_cooling` on the gateway, or on that upstream to override it).
+3. **Choosing among healthy credentials** (`routing_strategy`; unset `priority`):
+   - `priority`: in the order above.
+   - `round_robin`: take turns starting at each healthy credential.
+   - `weighted_round_robin`: smooth weighted turns by each upstream's `weight` (`0` excludes it
+     under this strategy; unset 1; at most 1,000,000).
+   - A session goes back to the upstream it started on while that one is healthy, overriding the
+     turn order for prompt-cache hits.
+4. **Affinity** (`affinity`, on by default). A session goes back to the upstream it started on
    while that one is healthy, so prompt caches keep hitting.
    - Session ids come from Claude Code's and Codex's session headers, then `prompt_cache_key` or
      `metadata.user_id`.
-   - At most 10,000 sessions are remembered, each for an hour.
-4. **Failover.**
+   - At most 10,000 sessions are remembered, each for `affinity_ttl_minutes` (unset: 60 minutes).
+5. **Failover.**
    - A connection error, a timeout, a 5xx, Anthropic's 529, a 401 or 403 (the owner's key is
      wrong) or an error event before a stream's first event moves to the next candidate, but only
      before the first byte reaches the client. A 404 moves on too, without counting against the

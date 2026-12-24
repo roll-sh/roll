@@ -266,6 +266,20 @@ async fn a_429_cools_only_that_credential_and_the_next_takes_over() {
     assert_eq!((limited.count(), second.count(), other_provider.count()), (2, 2, 0));
 }
 
+/// A 429 normally rests an upstream; `disable_cooling` (global or per upstream) keeps trying it.
+#[tokio::test]
+async fn disabled_cooling_tries_a_429_upstream_again() {
+    let limited = Mock::start(|_| status(429)).await;
+    let mut up = upstream("a", UpstreamKind::Anthropic, &limited.url(""));
+    up.disable_cooling = Some(true);
+    let g = Gw::start(vec![up], vec![], &[("a", "k")]).await;
+    assert_eq!(g.post("/v1/messages", &messages("claude-x", false)).await.status(), 429);
+    assert_eq!(g.post("/v1/messages", &messages("claude-x", false)).await.status(), 429);
+    assert_eq!(limited.count(), 2, "cooling was disabled so it was asked again");
+    let h = g.gw.status().await.upstreams.into_iter().find(|h| h.upstream == "a").unwrap();
+    assert!(h.cooling_until.is_none());
+}
+
 #[tokio::test]
 async fn an_open_circuit_is_skipped_without_trying_it() {
     let broken = Mock::start(|_| status(503)).await;

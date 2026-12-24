@@ -33,6 +33,9 @@ fn sub(p: P) -> UpstreamSpec {
         disabled: false,
         provider: Some(p),
         cloak: None,
+        priority: None,
+        weight: None,
+        disable_cooling: None,
     }
 }
 

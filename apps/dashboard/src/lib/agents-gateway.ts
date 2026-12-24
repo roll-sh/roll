@@ -33,6 +33,8 @@ import {
   type CloakPatternReplace,
   type CloakSpec,
   CLOAK_MODES,
+  ROUTING_STRATEGIES,
+  type RoutingStrategy,
   type RouteSpec,
   type SubscriptionProvider,
   type UpstreamKind,
@@ -404,6 +406,10 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
     if ("error" in cc) return cc;
     cloak = cc.cloak;
   }
+  const priority = u.priority;
+  if (priority !== undefined && (!Number.isInteger(priority) || priority < -1000 || priority > 1000)) return { error: "a priority is -1000 to 1000" };
+  const weight = u.weight;
+  if (weight !== undefined && (!Number.isInteger(weight) || weight < 0 || weight > 1_000_000)) return { error: "a weight is 0 to 1,000,000" };
   const out: UpstreamSpec = { id: u.id, name, kind: u.kind };
   if (base_url) out.base_url = base_url;
   if (region) out.region = region;
@@ -416,6 +422,9 @@ export function checkUpstream(u: UpstreamSpec): { upstream: UpstreamSpec } | { e
   if (u.disabled) out.disabled = true;
   if (u.provider) out.provider = u.provider;
   if (cloak) out.cloak = cloak;
+  if (priority !== undefined) out.priority = priority;
+  if (weight !== undefined) out.weight = weight;
+  if (u.disable_cooling !== undefined) out.disable_cooling = u.disable_cooling;
   return { upstream: out };
 }
 
@@ -470,6 +479,10 @@ export function checkSettings(s: GatewaySettings): { settings: GatewaySettings }
   }
   const retention = s.retention_days ?? GATEWAY_RETENTION;
   if (!Number.isInteger(retention) || retention < 1 || retention > 3650) return { error: "usage is kept 1 to 3650 days" };
+  if (s.routing_strategy !== undefined && !ROUTING_STRATEGIES.includes(s.routing_strategy)) return { error: "routing strategy is priority, round_robin or weighted_round_robin" };
+  if (s.affinity_ttl_minutes !== undefined && (!Number.isInteger(s.affinity_ttl_minutes) || s.affinity_ttl_minutes < 1 || s.affinity_ttl_minutes > 10_080)) {
+    return { error: "session affinity TTL is 1 to 10080 minutes" };
+  }
   const out: GatewaySettings = { enabled: s.enabled, port: s.port };
   if (listen.length) out.listen = listen;
   if (upstreams.length) out.upstreams = upstreams;
@@ -478,6 +491,9 @@ export function checkSettings(s: GatewaySettings): { settings: GatewaySettings }
   if (s.log_bodies) out.log_bodies = true;
   if (s.affinity === false) out.affinity = false;
   if (retention !== GATEWAY_RETENTION) out.retention_days = retention;
+  if (s.routing_strategy) out.routing_strategy = s.routing_strategy;
+  if (s.affinity_ttl_minutes !== undefined) out.affinity_ttl_minutes = s.affinity_ttl_minutes;
+  if (s.disable_cooling) out.disable_cooling = true;
   return { settings: out };
 }
 
