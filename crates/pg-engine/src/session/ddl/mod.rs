@@ -907,6 +907,25 @@ impl<'c, 'a> Ddl<'c, 'a> {
             add(NAMESPACE_CLASS, d.schema);
             add(TYPE_CLASS, d.parent.or(d.base_domain).unwrap_or_else(|| ty(&d.base)));
         }
+        // The functions and relations (a sequence, by its name's regclass) a new default calls.
+        // (A constant, and a serial column's own sequence made with it, refer to nothing.)
+        let mut cat = None;
+        for (_, was, t) in before.tables.changes(&self.cat.tables) {
+            let Some(t) = t.filter(|t| !t.temporary) else { continue };
+            for (i, c) in t.live_columns() {
+                let sql = c.default.as_ref().or(c.generated.as_ref());
+                let old = was.and_then(|w| w.columns.get(i)).and_then(|c| c.default.as_ref().or(c.generated.as_ref()));
+                if sql == old || !sql.is_some_and(|s| s.contains('(')) || was.is_none() && c.seq.is_some() {
+                    continue;
+                }
+                let cat = cat.get_or_insert_with(|| Arc::new(self.cat.clone()));
+                for (class, o, _) in crate::catalog::depend::default_refs(self.ctx, cat, t, i) {
+                    if class == PROC_CLASS || class == crate::catalog::depend::REL && before.relation_place(o).is_some() {
+                        add(class, o);
+                    }
+                }
+            }
+        }
         for (oid, _, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
             // (A table's columns: only one this command made.)
@@ -939,13 +958,18 @@ impl<'c, 'a> Ddl<'c, 'a> {
             self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
         }
         for (class, oid) in refs {
-            self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
+            if class == crate::catalog::depend::REL {
+                self.lock_relation_oid(oid, table::lockmode::ACCESS_SHARE)?;
+            } else {
+                self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
+            }
             let now = self.ctx.sess.db.catalog();
             let exists = |c: &Catalog| match class {
                 NAMESPACE_CLASS => c.schemas.contains_key(&oid),
                 TYPE_CLASS => before_has_type(c, oid),
                 PROC_CLASS => c.functions.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
+                crate::catalog::depend::REL => c.relation_place(oid).is_some(),
                 ROLE_CLASS => c.roles.contains_key(&oid),
                 _ => true,
             };
@@ -965,6 +989,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                                 NAMESPACE_CLASS => "schema",
                                 TYPE_CLASS => "type",
                                 PROC_CLASS => "function",
+                                crate::catalog::depend::REL => "relation",
                                 _ => "foreign-data wrapper",
                             }
                         ),

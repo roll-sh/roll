@@ -1,0 +1,635 @@
+ALTER INDEX i1 RENAME TO i9 | ALTER TABLE t ALTER a TYPE bigint | ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER INDEX i1 RENAME TO i9 | ALTER TABLE t ENABLE ROW LEVEL SECURITY | ok
+ALTER INDEX i1 RENAME TO i9 | ALTER TABLE t RENAME TO tt | ok
+ALTER INDEX i1 RENAME TO i9 | ALTER TABLE t REPLICA IDENTITY FULL | ok
+ALTER INDEX i1 RENAME TO i9 | ALTER TRIGGER tg ON t RENAME TO tz | ok
+ALTER INDEX i1 RENAME TO i9 | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | ok
+ALTER INDEX i1 RENAME TO i9 | DROP INDEX i1 | waits, ERR 42704 index "i1" does not exist
+ALTER INDEX i1 RENAME TO i9 | DROP RULE ru ON t | ok
+ALTER INDEX i1 RENAME TO i9 | REINDEX TABLE t | waits, ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER POLICY po ON t USING (false) | ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER PUBLICATION pb ADD TABLE t | ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER TABLE t ALTER a SET NOT NULL | ok
+ALTER INDEX i1 SET (fillfactor=60) | ALTER TABLE t ALTER a TYPE bigint | ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER INDEX i1 SET (fillfactor=60) | ALTER TABLE t OWNER TO ro1 | waits, ok
+ALTER INDEX i1 SET (fillfactor=60) | DROP RULE ru ON t | ok
+ALTER POLICY po ON t USING (false) | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+ALTER POLICY po ON t USING (false) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER POLICY po ON t USING (false) | ALTER TABLE t OWNER TO ro1 | waits, ok
+ALTER POLICY po ON t USING (false) | CREATE INDEX n2 ON t(b) | waits, ok
+ALTER POLICY po ON t USING (false) | DROP STATISTICS st | waits, ok
+ALTER PUBLICATION pb ADD TABLE t | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER PUBLICATION pb ADD TABLE t | ALTER TABLE t CLUSTER ON i1 | waits, ok
+ALTER PUBLICATION pb ADD TABLE t | ALTER TABLE t SET UNLOGGED | waits, ERR 55000 cannot change table "t" to unlogged because it is part of a publication
+ALTER PUBLICATION pb ADD TABLE t | ALTER TABLE t VALIDATE CONSTRAINT ck | waits, ok
+ALTER PUBLICATION pb ADD TABLE t | COMMENT ON TABLE t IS 'c' | waits, ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t ALTER a TYPE bigint | ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t ALTER b SET DEFAULT 'y' | ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t DROP CONSTRAINT ck | ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t OWNER TO ro1 | ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t RENAME a TO aa | ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t SET (fillfactor=50) | ok
+ALTER STATISTICS st SET STATISTICS 7 | ALTER TABLE t SET UNLOGGED | ok
+ALTER STATISTICS st SET STATISTICS 7 | CREATE INDEX n2 ON t(b) | ok
+ALTER STATISTICS st SET STATISTICS 7 | CREATE POLICY p2 ON t USING (false) | ok
+ALTER STATISTICS st SET STATISTICS 7 | DROP INDEX i1 | ok
+ALTER STATISTICS st SET STATISTICS 7 | DROP RULE ru ON t | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | waits, ERR 42710 constraint "kk" for relation "k" already exists
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | waits, ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE t ADD CHECK (a < 99) NOT VALID | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE t ADD c1 int | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE t ALTER a TYPE bigint | ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE t DROP b CASCADE | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ALTER TABLE t SET SCHEMA s1 | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | CLUSTER t USING i1 | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | DROP POLICY po ON t | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | DROP RULE ru ON t | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | DROP TABLE t CASCADE | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | DROP TRIGGER tg ON t | ok
+ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | TRUNCATE t | ok
+ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | waits, ok
+ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | CREATE TABLE tc1() INHERITS (t) | waits, ok
+ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | SELECT count(*) FROM t | ok
+ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | TRUNCATE t | waits, ERR 0A000 cannot truncate a table referenced in a foreign key constraint
+ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ok
+ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | GRANT SELECT ON t TO ro1 | ok
+ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | TRUNCATE t | waits, ERR 0A000 cannot truncate a table referenced in a foreign key constraint
+ALTER TABLE t ADD CHECK (a < 99) NOT VALID | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t ADD CHECK (a < 99) NOT VALID | ALTER PUBLICATION pb ADD TABLE t | waits, ok
+ALTER TABLE t ADD CHECK (a < 99) NOT VALID | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ADD CHECK (a < 99) NOT VALID | CREATE TABLE tc1() INHERITS (t) | waits, ok
+ALTER TABLE t ADD CHECK (a < 99) NOT VALID | GRANT SELECT ON t TO ro1 | waits, ok
+ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | DROP TRIGGER tg ON t | waits, ok
+ALTER TABLE t ADD c1 int | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TABLE t ADD c1 int | ALTER TABLE t ADD c1 int | waits, ERR 42701 column "c1" of relation "t" already exists
+ALTER TABLE t ADD c1 int | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | waits, ok
+ALTER TABLE t ALTER a SET (n_distinct=5) | ALTER PUBLICATION pb ADD TABLE t | waits, ok
+ALTER TABLE t ALTER a SET (n_distinct=5) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER a SET (n_distinct=5) | CREATE TABLE lk (LIKE t INCLUDING ALL) | ok
+ALTER TABLE t ALTER a SET (n_distinct=5) | DROP POLICY po ON t | waits, ok
+ALTER TABLE t ALTER a SET NOT NULL | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TABLE t ALTER a SET NOT NULL | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER a SET NOT NULL | CREATE TABLE lk (LIKE t INCLUDING ALL) | waits, ok
+ALTER TABLE t ALTER a SET STATISTICS 10 | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TABLE t ALTER a SET STATISTICS 10 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER a SET STATISTICS 10 | CREATE TABLE tc2() INHERITS (t) | waits, ok
+ALTER TABLE t ALTER b SET DEFAULT 'y' | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+ALTER TABLE t ALTER b SET DEFAULT 'y' | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER b SET DEFAULT 'y' | GRANT INSERT ON t TO ro2 | waits, ok
+ALTER TABLE t ALTER b SET STATISTICS 11 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER b SET STATISTICS 11 | ALTER TABLE t RENAME a TO aa | waits, ok
+ALTER TABLE t ALTER b SET STATISTICS 11 | CREATE TABLE lk (LIKE t INCLUDING ALL) | ok
+ALTER TABLE t CLUSTER ON i1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t CLUSTER ON i1 | DROP TRIGGER tg ON t | waits, ok
+ALTER TABLE t CLUSTER ON i1 | REFRESH MATERIALIZED VIEW mv | ok
+ALTER TABLE t DISABLE TRIGGER tg | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t DISABLE TRIGGER tg | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t DISABLE TRIGGER tg | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ok
+ALTER TABLE t DROP CONSTRAINT ck | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t DROP CONSTRAINT ck | ALTER TABLE t DROP CONSTRAINT ck | waits, ERR 42704 constraint "ck" of relation "t" does not exist
+ALTER TABLE t DROP CONSTRAINT ck | CREATE STATISTICS ns ON a, b FROM t | waits, ok
+ALTER TABLE t DROP b CASCADE | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t DROP b CASCADE | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | waits, ERR 42703 column "b" does not exist
+ALTER TABLE t DROP b CASCADE | CREATE TABLE tc2() INHERITS (t) | waits, ok
+ALTER TABLE t DROP b CASCADE | GRANT SELECT(a) ON t TO ro1 | waits, ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ENABLE ROW LEVEL SECURITY | CREATE TABLE tc2() INHERITS (t) | waits, ok
+ALTER TABLE t OWNER TO ro1 | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+ALTER TABLE t OWNER TO ro1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t OWNER TO ro1 | CREATE STATISTICS ns ON a, b FROM t | waits, ok
+ALTER TABLE t RENAME TO tt | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t RENAME TO tt | ALTER TABLE t RENAME a TO aa | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t RENAME TO tt | ANALYZE t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t RENAME TO tt | CREATE TABLE tc2() INHERITS (t) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t RENAME TO tt | DROP INDEX i1 | waits, ok
+ALTER TABLE t RENAME TO tt | DROP TABLE t CASCADE | waits, ERR 42P01 table "t" does not exist
+ALTER TABLE t RENAME TO tt | DROP TRIGGER tg ON t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t RENAME a TO aa | ALTER INDEX i1 RENAME TO i9 | ok
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ADD CHECK (a < 99) NOT VALID | waits, ERR 42703 column "a" does not exist
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | waits, ERR 42703 column "a" referenced in foreign key constraint does not exist
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ADD c1 int | waits, ok
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ALTER a SET (n_distinct=5) | waits, ERR 42703 column "a" of relation "t" does not exist
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ALTER a SET STATISTICS 10 | waits, ERR 42703 column "a" of relation "t" does not exist
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t ALTER b SET STATISTICS 11 | waits, ok
+ALTER TABLE t RENAME a TO aa | ALTER TABLE t SET (fillfactor=50) | waits, ok
+ALTER TABLE t RENAME a TO aa | CREATE STATISTICS ns ON a, b FROM t | waits, ERR 42703 column "a" does not exist
+ALTER TABLE t RENAME a TO aa | GRANT SELECT(a) ON t TO ro1 | waits, ERR 42703 column "a" of relation "t" does not exist
+ALTER TABLE t REPLICA IDENTITY FULL | ALTER INDEX i1 SET (fillfactor=60) | ok
+ALTER TABLE t REPLICA IDENTITY FULL | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t REPLICA IDENTITY FULL | CREATE POLICY p2 ON t USING (false) | waits, ok
+ALTER TABLE t SET (fillfactor=50) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t SET (fillfactor=50) | CREATE POLICY p2 ON t USING (false) | waits, ok
+ALTER TABLE t SET (fillfactor=50) | GRANT SELECT(a) ON t TO ro1 | ok
+ALTER TABLE t SET SCHEMA s1 | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t ADD c1 int | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t ALTER a SET NOT NULL | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t ALTER b SET DEFAULT 'y' | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t ALTER b SET STATISTICS 11 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t CLUSTER ON i1 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t DROP CONSTRAINT ck | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t DROP b CASCADE | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t ENABLE ROW LEVEL SECURITY | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t OWNER TO ro1 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t RENAME TO tt | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t REPLICA IDENTITY FULL | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t SET (fillfactor=50) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t SET SCHEMA s1 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | ALTER TABLE t VALIDATE CONSTRAINT ck | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CLUSTER t USING i1 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | COMMENT ON COLUMN t.a IS 'c' | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | COMMENT ON TABLE t IS 'c' | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE INDEX n1 ON t(a) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE INDEX n2 ON t(b) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE POLICY p2 ON t USING (false) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE TABLE tc1() INHERITS (t) | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | CREATE VIEW nv AS SELECT a FROM t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | GRANT SELECT ON t TO ro1 | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | INSERT INTO t VALUES (99, 9, 'z') | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | REFRESH MATERIALIZED VIEW mv | waits, ok
+ALTER TABLE t SET SCHEMA s1 | REINDEX INDEX i1 | waits, ERR 42P01 relation "i1" does not exist
+ALTER TABLE t SET SCHEMA s1 | REINDEX TABLE t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | SELECT count(*) FROM t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET SCHEMA s1 | TRUNCATE t | waits, ERR 42P01 relation "t" does not exist
+ALTER TABLE t SET UNLOGGED | ALTER INDEX i1 RENAME TO i9 | waits, ok
+ALTER TABLE t SET UNLOGGED | ALTER PUBLICATION pb ADD TABLE t | waits, ERR 22023 cannot add relation "t" to publication
+ALTER TABLE t SET UNLOGGED | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+ALTER TABLE t SET UNLOGGED | ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | waits, ERR 42P16 constraints on permanent tables may reference only permanent tables
+ALTER TABLE t SET UNLOGGED | DROP STATISTICS st | waits, ok
+ALTER TABLE t VALIDATE CONSTRAINT ck | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t VALIDATE CONSTRAINT ck | ALTER TABLE t RENAME a TO aa | waits, ok
+ALTER TABLE t VALIDATE CONSTRAINT ck | GRANT SELECT ON t TO ro1 | ok
+ALTER TABLE t VALIDATE CONSTRAINT ck | REFRESH MATERIALIZED VIEW mv | ok
+ALTER TRIGGER tg ON t RENAME TO tz | ALTER STATISTICS st SET STATISTICS 7 | ok
+ALTER TRIGGER tg ON t RENAME TO tz | ALTER TABLE t ALTER a SET (n_distinct=5) | waits, ok
+ALTER TRIGGER tg ON t RENAME TO tz | ALTER TRIGGER tg ON t RENAME TO tz | waits, ERR 42704 trigger "tg" for table "t" does not exist
+ALTER TRIGGER tg ON t RENAME TO tz | CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | waits, ok
+ALTER TRIGGER tg ON t RENAME TO tz | CREATE VIEW nv AS SELECT a FROM t | waits, ok
+ANALYZE t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+ANALYZE t | ALTER TRIGGER tg ON t RENAME TO tz | waits, ok
+ANALYZE t | CREATE VIEW nv AS SELECT a FROM t | ok
+CLUSTER t USING i1 | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+CLUSTER t USING i1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CLUSTER t USING i1 | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ok
+COMMENT ON COLUMN t.a IS 'c' | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+COMMENT ON COLUMN t.a IS 'c' | ALTER TRIGGER tg ON t RENAME TO tz | waits, ok
+COMMENT ON COLUMN t.a IS 'c' | CREATE TABLE lk (LIKE t INCLUDING ALL) | ok
+COMMENT ON TABLE t IS 'c' | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+COMMENT ON TABLE t IS 'c' | CREATE TABLE tc2() INHERITS (t) | waits, ok
+COMMENT ON TABLE t IS 'c' | REFRESH MATERIALIZED VIEW mv | ok
+CREATE INDEX n1 ON t(a) | CREATE INDEX n1 ON t(a) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE INDEX n1 ON t(a) | DROP RULE ru ON t | waits, ok
+CREATE INDEX n1 ON t(a) | REINDEX INDEX i1 | ok
+CREATE INDEX n2 ON t(b) | CREATE INDEX n2 ON t(b) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE INDEX n2 ON t(b) | CREATE TABLE tc2() INHERITS (t) | waits, ok
+CREATE INDEX n2 ON t(b) | SELECT count(*) FROM t | ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | ALTER TABLE t REPLICA IDENTITY FULL | waits, ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | CREATE TABLE lk (LIKE t INCLUDING ALL) | ok
+CREATE POLICY p2 ON t USING (false) | ALTER INDEX i1 RENAME TO i9 | ok
+CREATE POLICY p2 ON t USING (false) | ALTER TABLE t ADD CHECK (a < 99) NOT VALID | waits, ok
+CREATE POLICY p2 ON t USING (false) | ALTER TABLE t ALTER a SET STATISTICS 10 | waits, ok
+CREATE POLICY p2 ON t USING (false) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE POLICY p2 ON t USING (false) | REINDEX INDEX i1 | waits, ok
+CREATE POLICY p2 ON t USING (false) | SELECT count(*) FROM t | waits, ok
+CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | ALTER INDEX i1 RENAME TO i9 | ok
+CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ERR 42710 rule "r2" for relation "t" already exists
+CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | DROP TABLE t CASCADE | waits, ok
+CREATE STATISTICS ns ON a, b FROM t | ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | waits, ok
+CREATE STATISTICS ns ON a, b FROM t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE STATISTICS ns ON a, b FROM t | CREATE VIEW nv AS SELECT a FROM t | ok
+CREATE TABLE lk (LIKE t INCLUDING ALL) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE TABLE lk (LIKE t INCLUDING ALL) | ANALYZE t | ok
+CREATE TABLE lk (LIKE t INCLUDING ALL) | CLUSTER t USING i1 | waits, ok
+CREATE TABLE lk (LIKE t INCLUDING ALL) | COMMENT ON TABLE t IS 'c' | ok
+CREATE TABLE lk (LIKE t INCLUDING ALL) | REINDEX TABLE t | ok
+CREATE TABLE tc1() INHERITS (t) | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE TABLE tc1() INHERITS (t) | ALTER TABLE t OWNER TO ro1 | waits, ok
+CREATE TABLE tc1() INHERITS (t) | SELECT count(*) FROM t | ok
+CREATE TABLE tc2() INHERITS (t) | ALTER POLICY po ON t USING (false) | waits, ok
+CREATE TABLE tc2() INHERITS (t) | ALTER TABLE k2 ADD FOREIGN KEY (x) REFERENCES t | waits, ok
+CREATE TABLE tc2() INHERITS (t) | ALTER TABLE t DISABLE TRIGGER tg | waits, ok
+CREATE TABLE tc2() INHERITS (t) | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | ok
+CREATE TABLE tc2() INHERITS (t) | CREATE TABLE tc2() INHERITS (t) | waits, ERR 42P07 relation "tc2" already exists
+CREATE TABLE tc2() INHERITS (t) | GRANT SELECT(a) ON t TO ro1 | ok
+CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | ALTER POLICY po ON t USING (false) | waits, ok
+CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42710 trigger "g1" for relation "t" already exists
+CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | CREATE VIEW nv AS SELECT a FROM t | ok
+CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TABLE tc2() INHERITS (t) | waits, ok
+CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42710 trigger "g2" for relation "t" already exists
+CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | GRANT SELECT ON t TO ro1 | ok
+CREATE VIEW nv AS SELECT a FROM t | ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES t | ok
+CREATE VIEW nv AS SELECT a FROM t | ALTER TABLE t ALTER a SET NOT NULL | waits, ok
+CREATE VIEW nv AS SELECT a FROM t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+CREATE VIEW nv AS SELECT a FROM t | ALTER TABLE t CLUSTER ON i1 | ok
+CREATE VIEW nv AS SELECT a FROM t | ALTER TABLE t RENAME a TO aa | waits, ok
+CREATE VIEW nv AS SELECT a FROM t | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | ok
+DROP INDEX i1 | ALTER STATISTICS st SET STATISTICS 7 | ok
+DROP INDEX i1 | ALTER TRIGGER tg ON t RENAME TO tz | waits, ok
+DROP INDEX i1 | REINDEX INDEX i1 | waits, ERR 42P01 relation "i1" does not exist
+DROP POLICY po ON t | ALTER INDEX i1 SET (fillfactor=60) | ok
+DROP POLICY po ON t | ALTER POLICY po ON t USING (false) | waits, ERR 42704 policy "po" for table "t" does not exist
+DROP POLICY po ON t | ALTER TABLE t ALTER b SET DEFAULT 'y' | waits, ok
+DROP POLICY po ON t | ALTER TABLE t OWNER TO ro1 | waits, ok
+DROP POLICY po ON t | ALTER TABLE t SET SCHEMA s1 | waits, ok
+DROP POLICY po ON t | CREATE INDEX n1 ON t(a) | waits, ok
+DROP POLICY po ON t | DROP POLICY po ON t | waits, ERR 42704 policy "po" for table "t" does not exist
+DROP POLICY po ON t | INSERT INTO t VALUES (99, 9, 'z') | waits, ok
+DROP RULE ru ON t | ALTER INDEX i1 RENAME TO i9 | ok
+DROP RULE ru ON t | ALTER INDEX i1 SET (fillfactor=60) | ok
+DROP RULE ru ON t | ALTER STATISTICS st SET STATISTICS 7 | ok
+DROP RULE ru ON t | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+DROP RULE ru ON t | ALTER TABLE t DROP b CASCADE | waits, ok
+DROP RULE ru ON t | COMMENT ON COLUMN t.a IS 'c' | waits, ok
+DROP RULE ru ON t | CREATE TRIGGER g2 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | waits, ok
+DROP RULE ru ON t | DROP RULE ru ON t | waits, ERR 42704 rule "ru" for relation "t" does not exist
+DROP STATISTICS st | ALTER TABLE t ADD CHECK (a < 99) NOT VALID | waits, ok
+DROP STATISTICS st | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+DROP STATISTICS st | INSERT INTO t VALUES (99, 9, 'z') | ok
+DROP TABLE t CASCADE | ALTER INDEX i1 RENAME TO i9 | waits, ERR 42P01 relation "i1" does not exist
+DROP TABLE t CASCADE | ALTER INDEX i1 SET (fillfactor=60) | waits, ERR 42P01 relation "i1" does not exist
+DROP TABLE t CASCADE | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+DROP TABLE t CASCADE | CREATE TABLE lk (LIKE t INCLUDING ALL) | waits, ERR 42P01 relation "t" does not exist
+DROP TABLE t CASCADE | DROP INDEX i1 | waits, ERR 42704 index "i1" does not exist
+DROP TABLE t CASCADE | GRANT INSERT ON t TO ro2 | waits, ERR 42P01 relation "t" does not exist
+DROP TABLE t CASCADE | GRANT SELECT(b) ON t TO ro1 | waits, ERR 42P01 relation "t" does not exist
+DROP TABLE t CASCADE | REFRESH MATERIALIZED VIEW mv | waits, ERR 42P01 relation "mv" does not exist
+DROP TRIGGER tg ON t | ALTER INDEX i1 RENAME TO i9 | ok
+DROP TRIGGER tg ON t | ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t | waits, ok
+DROP TRIGGER tg ON t | ALTER TABLE t ADD CHECK (a < 99) NOT VALID | waits, ok
+DROP TRIGGER tg ON t | ALTER TABLE t DISABLE TRIGGER tg | waits, ERR 42704 trigger "tg" for table "t" does not exist
+DROP TRIGGER tg ON t | ALTER TABLE t ENABLE ROW LEVEL SECURITY | waits, ok
+DROP TRIGGER tg ON t | ALTER TABLE t SET UNLOGGED | waits, ok
+DROP TRIGGER tg ON t | ANALYZE t | waits, ok
+GRANT INSERT ON t TO ro2 | ALTER TABLE t ALTER a SET (n_distinct=5) | ok
+GRANT INSERT ON t TO ro2 | ALTER TABLE t ALTER a SET STATISTICS 10 | ok
+GRANT INSERT ON t TO ro2 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+GRANT INSERT ON t TO ro2 | ALTER TABLE t OWNER TO ro1 | waits, ok
+GRANT INSERT ON t TO ro2 | ALTER TABLE t RENAME TO tt | waits, ok
+GRANT INSERT ON t TO ro2 | CREATE TRIGGER g1 AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf() | ok
+GRANT INSERT ON t TO ro2 | DROP INDEX i1 | waits, ok
+GRANT SELECT ON t TO ro1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+GRANT SELECT ON t TO ro1 | ALTER TABLE t DISABLE TRIGGER tg | ok
+GRANT SELECT ON t TO ro1 | ALTER TABLE t DROP CONSTRAINT ck | waits, ok
+GRANT SELECT ON t TO ro1 | ALTER TABLE t RENAME a TO aa | waits, ok
+GRANT SELECT(a) ON t TO ro1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+GRANT SELECT(a) ON t TO ro1 | ALTER TABLE t REPLICA IDENTITY FULL | waits, ok
+GRANT SELECT(a) ON t TO ro1 | COMMENT ON COLUMN t.a IS 'c' | ok
+GRANT SELECT(a) ON t TO ro1 | CREATE TABLE tc2() INHERITS (t) | ok
+GRANT SELECT(b) ON t TO ro1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+GRANT SELECT(b) ON t TO ro1 | ALTER TRIGGER tg ON t RENAME TO tz | waits, ok
+GRANT SELECT(b) ON t TO ro1 | CREATE STATISTICS ns ON a, b FROM t | ok
+GRANT SELECT(b) ON t TO ro1 | CREATE TABLE tc1() INHERITS (t) | ok
+GRANT SELECT(b) ON t TO ro1 | INSERT INTO t VALUES (99, 9, 'z') | ok
+INSERT INTO t VALUES (99, 9, 'z') | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+INSERT INTO t VALUES (99, 9, 'z') | CREATE POLICY p2 ON t USING (false) | waits, ok
+INSERT INTO t VALUES (99, 9, 'z') | GRANT INSERT ON t TO ro2 | ok
+REFRESH MATERIALIZED VIEW mv | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+REFRESH MATERIALIZED VIEW mv | ALTER TABLE t ALTER b SET STATISTICS 11 | ok
+REFRESH MATERIALIZED VIEW mv | ALTER TABLE t VALIDATE CONSTRAINT ck | ok
+REFRESH MATERIALIZED VIEW mv | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING | waits, ok
+REFRESH MATERIALIZED VIEW mv | GRANT SELECT ON t TO ro1 | ok
+REFRESH MATERIALIZED VIEW mv | GRANT SELECT(b) ON t TO ro1 | ok
+REFRESH MATERIALIZED VIEW mv | TRUNCATE t | waits, ok
+REINDEX INDEX i1 | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+REINDEX INDEX i1 | ALTER TABLE t RENAME a TO aa | waits, ok
+REINDEX INDEX i1 | CREATE INDEX n2 ON t(b) | ok
+REINDEX TABLE t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+REINDEX TABLE t | CREATE OR REPLACE VIEW v AS SELECT a, b, id FROM t | ok
+REINDEX TABLE t | CREATE TABLE tc2() INHERITS (t) | waits, ok
+SELECT count(*) FROM t | ALTER INDEX i1 RENAME TO i9 | ok
+SELECT count(*) FROM t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+SELECT count(*) FROM t | CREATE INDEX n1 ON t(a) | ok
+SELECT count(*) FROM t | CREATE POLICY p2 ON t USING (false) | waits, ok
+SELECT count(*) FROM t | DROP STATISTICS st | ok
+TRUNCATE t | ALTER INDEX i1 SET (fillfactor=60) | waits, ok
+TRUNCATE t | ALTER TABLE k ADD CONSTRAINT kk CHECK (x > 0) | ok
+TRUNCATE t | ALTER TABLE t ALTER a TYPE bigint | waits, ERR 0A000 cannot alter type of a column used by a view or rule
+TRUNCATE t | GRANT SELECT(b) ON t TO ro1 | waits, ok
+ALTER TABLE ct ADD c int | ALTER TABLE ct ADD c int | waits, ERR 42701 column "c" of relation "ct" already exists
+ALTER TABLE ct ADD c int | ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | waits, ERR 42804 table "ct" contains column "c" not found in parent "p"
+ALTER TABLE ct ADD c int | CREATE TABLE p4 PARTITION OF p DEFAULT | ok
+ALTER TABLE ct ADD c int | CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | ok
+ALTER TABLE ih ADD w int | ALTER TABLE ih ADD w int | waits, ERR 42701 column "w" of relation "ih" already exists
+ALTER TABLE ih ADD w int | ALTER TABLE ihc NO INHERIT ih | waits, ok
+ALTER TABLE ih ADD w int | ALTER TABLE ihd INHERIT ih | waits, ERR 42804 child table is missing column "w"
+ALTER TABLE ih ADD w int | ALTER TABLE p ADD c int | ok
+ALTER TABLE ih ADD w int | CREATE TABLE ihe() INHERITS (ih) | waits, ok
+ALTER TABLE ih ADD w int | DROP TABLE ihc | waits, ok
+ALTER TABLE ihc NO INHERIT ih | ALTER TABLE ih ADD w int | waits, ok
+ALTER TABLE ihc NO INHERIT ih | ALTER TABLE ihc NO INHERIT ih | waits, ERR 42P01 relation "ih" is not a parent of relation "ihc"
+ALTER TABLE ihc NO INHERIT ih | ALTER TABLE p DETACH PARTITION p1 | ok
+ALTER TABLE ihc NO INHERIT ih | COMMENT ON TABLE p IS 'c' | ok
+ALTER TABLE ihd INHERIT ih | ALTER TABLE ct ADD c int | ok
+ALTER TABLE ihd INHERIT ih | ALTER TABLE ihd INHERIT ih | waits, ERR 42P07 relation "ih" would be inherited from more than once
+ALTER TABLE ihd INHERIT ih | ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | ok
+ALTER TABLE ihd INHERIT ih | CREATE TABLE ihe() INHERITS (ih) | waits, ok
+ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES t | ALTER TABLE ct ADD c int | ok
+ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES t | CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | waits, ok
+ALTER TABLE p ADD c int | ALTER TABLE ihc NO INHERIT ih | ok
+ALTER TABLE p ADD c int | ALTER TABLE p ADD c int | waits, ERR 42701 column "c" of relation "p" already exists
+ALTER TABLE p ADD c int | ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | waits, ERR 42804 child table is missing column "c"
+ALTER TABLE p ADD c int | ALTER TABLE p1 RENAME TO p9 | waits, ok
+ALTER TABLE p ADD c int | GRANT SELECT ON p TO ro1 | waits, ok
+ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | waits, ERR 42809 "ct" is already a partition
+ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | GRANT SELECT ON p1 TO ro1 | ok
+ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | waits, ERR 42809 "ct2" is already a partition
+ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | ALTER TABLE p1 RENAME TO p9 | ok
+ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | CREATE INDEX n2 ON p1(a) | ok
+ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | waits, ok
+ALTER TABLE p DETACH PARTITION p1 | ALTER TABLE p DETACH PARTITION p1 | waits, ERR 42P01 relation "p1" is not a partition of relation "p"
+ALTER TABLE p DETACH PARTITION p1 | CREATE TABLE ihe() INHERITS (ih) | ok
+ALTER TABLE p DETACH PARTITION p1 | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+ALTER TABLE p DETACH PARTITION p1 | GRANT SELECT ON p1 TO ro1 | waits, ok
+ALTER TABLE p OWNER TO ro1 | ALTER TABLE ih ADD w int | ok
+ALTER TABLE p OWNER TO ro1 | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | waits, ok
+ALTER TABLE p1 RENAME TO p9 | ALTER TABLE p1 RENAME TO p9 | waits, ERR 42P01 relation "p1" does not exist
+ALTER TABLE p1 RENAME TO p9 | ANALYZE p | waits, ok
+ALTER TABLE p1 RENAME TO p9 | ANALYZE p1 | waits, ERR 42P01 relation "p1" does not exist
+ALTER TABLE p1 RENAME TO p9 | CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | waits, ok
+ALTER TABLE p1 RENAME TO p9 | DROP TABLE ihc | ok
+ANALYZE p | ALTER TABLE ihd INHERIT ih | ok
+ANALYZE p | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | waits, ok
+ANALYZE p1 | ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES t | waits, ok
+ANALYZE p1 | CREATE INDEX n1 ON p(a) | waits, ok
+ANALYZE p1 | CREATE INDEX n3 ON ONLY p(b) | ok
+COMMENT ON TABLE p IS 'c' | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+COMMENT ON TABLE p IS 'c' | GRANT SELECT ON p1 TO ro1 | ok
+CREATE INDEX n1 ON p(a) | ANALYZE p1 | waits, ok
+CREATE INDEX n1 ON p(a) | CREATE INDEX n1 ON p(a) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE INDEX n1 ON p(a) | CREATE INDEX n2 ON p1(a) | ok
+CREATE INDEX n2 ON p1(a) | ALTER TABLE ct ADD c int | ok
+CREATE INDEX n2 ON p1(a) | ALTER TABLE p ADD c int | waits, ok
+CREATE INDEX n2 ON p1(a) | CREATE INDEX n2 ON p1(a) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE INDEX n3 ON ONLY p(b) | ANALYZE p1 | ok
+CREATE INDEX n3 ON ONLY p(b) | CREATE INDEX n1 ON p(a) | ok
+CREATE INDEX n3 ON ONLY p(b) | CREATE INDEX n3 ON ONLY p(b) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE INDEX n3 ON ONLY p(b) | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | waits, ok
+CREATE INDEX n3 ON ONLY p(b) | GRANT SELECT ON p TO ro1 | ok
+CREATE TABLE ihe() INHERITS (ih) | ALTER TABLE ihd INHERIT ih | waits, ok
+CREATE TABLE ihe() INHERITS (ih) | ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | ok
+CREATE TABLE ihe() INHERITS (ih) | CREATE INDEX n3 ON ONLY p(b) | ok
+CREATE TABLE ihe() INHERITS (ih) | CREATE TABLE ihe() INHERITS (ih) | waits, ERR 42P07 relation "ihe" already exists
+CREATE TABLE ihe() INHERITS (ih) | CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | ok
+CREATE TABLE ihe() INHERITS (ih) | DROP TABLE p2 | ok
+CREATE TABLE ihe() INHERITS (ih) | TRUNCATE p | ok
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | ALTER TABLE ih ADD w int | ok
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | ALTER TABLE p OWNER TO ro1 | waits, ok
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | COMMENT ON TABLE p IS 'c' | waits, ok
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | waits, ERR 42P07 relation "p3" already exists
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | DROP TABLE p2 | waits, ok
+CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | TRUNCATE p | waits, ok
+CREATE TABLE p4 PARTITION OF p DEFAULT | ALTER TABLE ihd INHERIT ih | ok
+CREATE TABLE p4 PARTITION OF p DEFAULT | ALTER TABLE p ATTACH PARTITION ct FOR VALUES FROM (20) TO (30) | waits, ok
+CREATE TABLE p4 PARTITION OF p DEFAULT | ALTER TABLE p ATTACH PARTITION ct2 FOR VALUES FROM (30) TO (40) | waits, ok
+CREATE TABLE p4 PARTITION OF p DEFAULT | CREATE INDEX n3 ON ONLY p(b) | waits, ok
+CREATE TABLE p4 PARTITION OF p DEFAULT | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ERR 42P07 relation "p4" already exists
+CREATE TABLE p4 PARTITION OF p DEFAULT | INSERT INTO p VALUES (1,1) | waits, ok
+CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | ALTER TABLE ihd INHERIT ih | ok
+CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | CREATE INDEX n2 ON p1(a) | waits, ok
+CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TRIGGER g1 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42710 trigger "g1" for relation "p" already exists
+CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | ALTER TABLE ihd INHERIT ih | ok
+CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | CREATE INDEX n1 ON p(a) | waits, ok
+CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TABLE p3 PARTITION OF p FOR VALUES FROM (40) TO (50) | ok
+CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | waits, ERR 42710 trigger "g2" for relation "p1" already exists
+DROP TABLE ihc | ALTER TABLE ih ADD w int | waits, ok
+DROP TABLE ihc | ALTER TABLE ihc NO INHERIT ih | waits, ERR 42P01 relation "ihc" does not exist
+DROP TABLE ihc | ALTER TABLE p ADD FOREIGN KEY (a) REFERENCES t | ok
+DROP TABLE ihc | ALTER TABLE p OWNER TO ro1 | ok
+DROP TABLE ihc | ANALYZE p | ok
+DROP TABLE ihc | DROP TABLE ihc | waits, ERR 42P01 table "ihc" does not exist
+DROP TABLE ihc | DROP TABLE p1 | ok
+DROP TABLE p1 | ALTER TABLE ct ADD c int | ok
+DROP TABLE p1 | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+DROP TABLE p1 | DROP TABLE p1 | waits, ERR 42P01 table "p1" does not exist
+DROP TABLE p1 | GRANT SELECT ON p1 TO ro1 | waits, ERR 42P01 relation "p1" does not exist
+DROP TABLE p1 | INSERT INTO p VALUES (1,1) | waits, ERR 23514 no partition of relation "p" found for row
+DROP TABLE p2 | CREATE INDEX n2 ON p1(a) | ok
+DROP TABLE p2 | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+DROP TABLE p2 | DROP TABLE p2 | waits, ERR 42P01 table "p2" does not exist
+GRANT SELECT ON p TO ro1 | ALTER TABLE p DETACH PARTITION p1 | waits, ok
+GRANT SELECT ON p TO ro1 | CREATE TABLE ihe() INHERITS (ih) | ok
+GRANT SELECT ON p TO ro1 | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+GRANT SELECT ON p TO ro1 | CREATE TRIGGER g2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf() | ok
+GRANT SELECT ON p1 TO ro1 | ALTER TABLE ihc NO INHERIT ih | ok
+GRANT SELECT ON p1 TO ro1 | ALTER TABLE p DETACH PARTITION p1 | waits, ok
+GRANT SELECT ON p1 TO ro1 | DROP TABLE p1 | waits, ok
+GRANT SELECT ON p1 TO ro1 | INSERT INTO p VALUES (1,1) | ok
+INSERT INTO p VALUES (1,1) | ANALYZE p | ok
+INSERT INTO p VALUES (1,1) | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+TRUNCATE p | CREATE TABLE p4 PARTITION OF p DEFAULT | waits, ok
+TRUNCATE p | DROP TABLE ihc | ok
+ALTER SEQUENCE idt_id_seq INCREMENT 7 | ALTER SEQUENCE q RENAME TO qq | ok
+ALTER SEQUENCE idt_id_seq INCREMENT 7 | ALTER SEQUENCE q SET UNLOGGED | ok
+ALTER SEQUENCE idt_id_seq INCREMENT 7 | ALTER TABLE idt OWNER TO ro1 | waits, ok
+ALTER SEQUENCE idt_id_seq RENAME TO zz | ALTER SEQUENCE idt_id_seq INCREMENT 7 | waits, ERR 42P01 relation "idt_id_seq" does not exist
+ALTER SEQUENCE idt_id_seq RENAME TO zz | ALTER TABLE idt ALTER id DROP IDENTITY | waits, ok
+ALTER SEQUENCE idt_id_seq RENAME TO zz | SELECT nextval('q') | ok
+ALTER SEQUENCE idt_id_seq RENAME TO zz | TRUNCATE idt RESTART IDENTITY | waits, ok
+ALTER SEQUENCE q CACHE 5 | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+ALTER SEQUENCE q CACHE 5 | ALTER TABLE idt ALTER id RESTART 5 | ok
+ALTER SEQUENCE q CACHE 5 | COMMENT ON SEQUENCE q IS 'c' | waits, ok
+ALTER SEQUENCE q INCREMENT 2 | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+ALTER SEQUENCE q INCREMENT 2 | ALTER TABLE idt ALTER id RESTART 5 | ok
+ALTER SEQUENCE q OWNED BY k.x | ALTER SEQUENCE q RESTART 50 | waits, ok
+ALTER SEQUENCE q OWNED BY k.x | ALTER SEQUENCE q SET SCHEMA s1 | waits, ERR 0A000 cannot move an owned sequence into another schema
+ALTER SEQUENCE q OWNED BY k.x | ALTER TABLE idt OWNER TO ro1 | ok
+ALTER SEQUENCE q OWNED BY k.x | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | waits, ok
+ALTER SEQUENCE q OWNER TO ro1 | ALTER SEQUENCE q OWNED BY k.x | waits, ERR 55000 sequence must have same owner as table it is linked to
+ALTER SEQUENCE q OWNER TO ro1 | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | waits, ok
+ALTER SEQUENCE q OWNER TO ro1 | GRANT USAGE ON SEQUENCE q TO ro1 | waits, ok
+ALTER SEQUENCE q OWNER TO ro1 | REASSIGN OWNED BY ro2 TO ro1 | ok
+ALTER SEQUENCE q RENAME TO qq | ALTER SEQUENCE q SET SCHEMA s1 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q RENAME TO qq | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | waits, ok
+ALTER SEQUENCE q RENAME TO qq | DROP SEQUENCE q | waits, ERR 42P01 sequence "q" does not exist
+ALTER SEQUENCE q RENAME TO qq | TRUNCATE idt RESTART IDENTITY | ok
+ALTER SEQUENCE q RESTART 50 | ALTER SEQUENCE q CACHE 5 | waits, ok
+ALTER SEQUENCE q RESTART 50 | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+ALTER SEQUENCE q RESTART 50 | ALTER TABLE idt ALTER id SET INCREMENT 3 | ok
+ALTER SEQUENCE q RESTART 50 | TRUNCATE idt RESTART IDENTITY | ok
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q CACHE 5 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q INCREMENT 2 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q OWNED BY k.x | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q OWNER TO ro1 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q RENAME TO qq | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q RESTART 50 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER SEQUENCE q SET UNLOGGED | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | ALTER TABLE idt ALTER id DROP IDENTITY | ok
+ALTER SEQUENCE q SET SCHEMA s1 | COMMENT ON SEQUENCE q IS 'c' | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | DROP SEQUENCE q | waits, ERR 42P01 sequence "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | GRANT USAGE ON SEQUENCE q TO ro1 | waits, ERR 42P01 relation "q" does not exist
+ALTER SEQUENCE q SET SCHEMA s1 | SELECT nextval('q') | waits, ok
+ALTER SEQUENCE q SET SCHEMA s1 | SELECT setval('q', 9) | waits, ok
+ALTER SEQUENCE q SET UNLOGGED | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+ALTER SEQUENCE q SET UNLOGGED | ALTER TABLE idt ALTER id SET INCREMENT 3 | ok
+ALTER SEQUENCE q SET UNLOGGED | GRANT SELECT ON SEQUENCE q TO ro2 | waits, ok
+ALTER TABLE idt ALTER id DROP IDENTITY | ALTER SEQUENCE idt_id_seq INCREMENT 7 | waits, ERR 42P01 relation "idt_id_seq" does not exist
+ALTER TABLE idt ALTER id DROP IDENTITY | ALTER SEQUENCE idt_id_seq RENAME TO zz | waits, ERR 42P01 relation "idt_id_seq" does not exist
+ALTER TABLE idt ALTER id DROP IDENTITY | ALTER SEQUENCE q OWNED BY k.x | ok
+ALTER TABLE idt ALTER id DROP IDENTITY | ALTER TABLE idt SET SCHEMA s1 | waits, ok
+ALTER TABLE idt ALTER id RESTART 5 | ALTER SEQUENCE q INCREMENT 2 | ok
+ALTER TABLE idt ALTER id RESTART 5 | ALTER TABLE idt SET SCHEMA s1 | waits, ok
+ALTER TABLE idt ALTER id RESTART 5 | COMMENT ON SEQUENCE q IS 'c' | ok
+ALTER TABLE idt ALTER id RESTART 5 | DROP SEQUENCE q | ok
+ALTER TABLE idt ALTER id SET INCREMENT 3 | ALTER SEQUENCE q RESTART 50 | ok
+ALTER TABLE idt ALTER id SET INCREMENT 3 | ALTER TABLE idt ALTER id SET INCREMENT 3 | waits, ok
+ALTER TABLE idt ALTER id SET INCREMENT 3 | ALTER TABLE idt SET SCHEMA s1 | waits, ok
+ALTER TABLE idt OWNER TO ro1 | ALTER SEQUENCE idt_id_seq INCREMENT 7 | waits, ok
+ALTER TABLE idt OWNER TO ro1 | ALTER SEQUENCE idt_id_seq RENAME TO zz | waits, ok
+ALTER TABLE idt OWNER TO ro1 | GRANT USAGE ON SEQUENCE q TO ro1 | ok
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE idt ALTER id DROP IDENTITY | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE idt ALTER id RESTART 5 | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE idt ALTER id SET INCREMENT 3 | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE idt OWNER TO ro1 | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE idt SET SCHEMA s1 | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ok
+ALTER TABLE idt SET SCHEMA s1 | GRANT SELECT ON SEQUENCE q TO ro2 | ok
+ALTER TABLE idt SET SCHEMA s1 | INSERT INTO idt(x) VALUES (1) | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE idt SET SCHEMA s1 | TRUNCATE idt RESTART IDENTITY | waits, ERR 42P01 relation "idt" does not exist
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ALTER SEQUENCE q CACHE 5 | ok
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ALTER SEQUENCE q OWNED BY k.x | waits, ok
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ALTER SEQUENCE q RESTART 50 | ok
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ALTER TABLE idt ALTER id RESTART 5 | ok
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ALTER TABLE idt OWNER TO ro1 | ok
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | DROP SEQUENCE q | waits, ERR 2BP01 cannot drop sequence q because other objects depend on it
+ALTER TABLE k ALTER y SET DEFAULT nextval('q') | INSERT INTO idt(x) VALUES (1) | ok
+COMMENT ON SEQUENCE q IS 'c' | ALTER SEQUENCE idt_id_seq INCREMENT 7 | ok
+COMMENT ON SEQUENCE q IS 'c' | ALTER SEQUENCE q INCREMENT 2 | waits, ok
+COMMENT ON SEQUENCE q IS 'c' | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+COMMENT ON SEQUENCE q IS 'c' | ALTER TABLE idt SET SCHEMA s1 | ok
+COMMENT ON SEQUENCE q IS 'c' | GRANT USAGE ON SEQUENCE q TO ro1 | ok
+DROP SEQUENCE q | ALTER TABLE idt ALTER id SET INCREMENT 3 | ok
+DROP SEQUENCE q | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | waits, ERR 42704 referenced relation was concurrently dropped
+DROP SEQUENCE q | DROP SEQUENCE q | waits, ERR 42P01 sequence "q" does not exist
+DROP SEQUENCE q | GRANT SELECT ON SEQUENCE q TO ro2 | waits, ERR 42P01 relation "q" does not exist
+GRANT SELECT ON SEQUENCE q TO ro2 | ALTER SEQUENCE idt_id_seq RENAME TO zz | ok
+GRANT SELECT ON SEQUENCE q TO ro2 | ALTER SEQUENCE q RENAME TO qq | waits, ok
+GRANT SELECT ON SEQUENCE q TO ro2 | SELECT nextval('q') | ok
+GRANT USAGE ON SEQUENCE q TO ro1 | ALTER SEQUENCE q OWNER TO ro1 | waits, ok
+GRANT USAGE ON SEQUENCE q TO ro1 | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+GRANT USAGE ON SEQUENCE q TO ro1 | ALTER SEQUENCE q SET UNLOGGED | waits, ok
+GRANT USAGE ON SEQUENCE q TO ro1 | ALTER TABLE idt OWNER TO ro1 | ok
+GRANT USAGE ON SEQUENCE q TO ro1 | DROP SEQUENCE q | waits, ok
+INSERT INTO idt(x) VALUES (1) | ALTER SEQUENCE q SET SCHEMA s1 | ok
+INSERT INTO idt(x) VALUES (1) | ALTER TABLE idt SET SCHEMA s1 | waits, ok
+INSERT INTO idt(x) VALUES (1) | SELECT setval('q', 9) | ok
+REASSIGN OWNED BY ro2 TO ro1 | ALTER SEQUENCE q OWNER TO ro1 | ok
+REASSIGN OWNED BY ro2 TO ro1 | TRUNCATE idt RESTART IDENTITY | ok
+SELECT nextval('q') | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+SELECT nextval('q') | REASSIGN OWNED BY ro2 TO ro1 | ok
+SELECT nextval('q') | SELECT nextval('q') | ok
+SELECT setval('q', 9) | ALTER SEQUENCE q SET SCHEMA s1 | waits, ok
+SELECT setval('q', 9) | ALTER TABLE k ALTER y SET DEFAULT nextval('q') | ok
+TRUNCATE idt RESTART IDENTITY | ALTER SEQUENCE q OWNED BY k.x | ok
+TRUNCATE idt RESTART IDENTITY | ALTER TABLE idt ALTER id RESTART 5 | waits, ok
+TRUNCATE idt RESTART IDENTITY | ALTER TABLE idt SET SCHEMA s1 | waits, ok
+TRUNCATE idt RESTART IDENTITY | INSERT INTO idt(x) VALUES (1) | waits, ok
+ALTER MATERIALIZED VIEW mv OWNER TO ro1 | GRANT SELECT ON mv TO ro1 | waits, ok
+ALTER MATERIALIZED VIEW mv OWNER TO ro1 | REFRESH MATERIALIZED VIEW CONCURRENTLY mv | waits, ERR 42501 permission denied for table t
+ALTER MATERIALIZED VIEW mv OWNER TO ro1 | REFRESH MATERIALIZED VIEW mv | waits, ERR 42501 permission denied for table t
+ALTER MATERIALIZED VIEW mv OWNER TO ro1 | SELECT count(*) FROM v | ok
+ALTER MATERIALIZED VIEW mv RENAME TO mw | ALTER MATERIALIZED VIEW mv OWNER TO ro1 | waits, ERR 42P01 relation "mv" does not exist
+ALTER MATERIALIZED VIEW mv RENAME TO mw | ANALYZE mv | waits, ERR 42P01 relation "mv" does not exist
+ALTER MATERIALIZED VIEW mv RENAME TO mw | COMMENT ON MATERIALIZED VIEW mv IS 'c' | waits, ERR 42P01 relation "mv" does not exist
+ALTER MATERIALIZED VIEW mv RENAME TO mw | GRANT SELECT ON v TO ro1 | ok
+ALTER VIEW v ALTER a SET DEFAULT 3 | ALTER VIEW v SET SCHEMA s1 | waits, ok
+ALTER VIEW v ALTER a SET DEFAULT 3 | CREATE INDEX n1 ON mv(a) | ok
+ALTER VIEW v ALTER a SET DEFAULT 3 | REFRESH MATERIALIZED VIEW CONCURRENTLY mv | ok
+ALTER VIEW v OWNER TO ro1 | ALTER VIEW v RENAME a TO aa | waits, ok
+ALTER VIEW v OWNER TO ro1 | CREATE INDEX n1 ON mv(a) | ok
+ALTER VIEW v OWNER TO ro1 | GRANT INSERT ON v TO ro2 | waits, ok
+ALTER VIEW v OWNER TO ro1 | SELECT count(*) FROM v | waits, ERR 42501 permission denied for table t
+ALTER VIEW v RENAME TO vv | ALTER VIEW v RENAME a TO aa | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v RENAME TO vv | ALTER VIEW v SET SCHEMA s1 | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v RENAME TO vv | COMMENT ON MATERIALIZED VIEW mv IS 'c' | ok
+ALTER VIEW v RENAME TO vv | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
+ALTER VIEW v RENAME TO vv | CREATE VIEW v2 AS SELECT a FROM v | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v RENAME TO vv | DROP MATERIALIZED VIEW mv | ok
+ALTER VIEW v RENAME TO vv | GRANT SELECT ON v TO ro1 | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v RENAME a TO aa | ALTER VIEW v OWNER TO ro1 | waits, ok
+ALTER VIEW v RENAME a TO aa | ALTER VIEW v RENAME a TO aa | waits, ERR 42703 column "a" does not exist
+ALTER VIEW v RENAME a TO aa | ALTER VIEW v SET SCHEMA s1 | waits, ok
+ALTER VIEW v RENAME a TO aa | ANALYZE mv | ok
+ALTER VIEW v RENAME a TO aa | COMMENT ON VIEW v IS 'c' | waits, ok
+ALTER VIEW v RENAME a TO aa | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ERR 42P16 cannot change name of view column "aa" to "a"
+ALTER VIEW v RENAME a TO aa | GRANT SELECT ON v TO ro1 | waits, ok
+ALTER VIEW v RENAME a TO aa | SELECT count(*) FROM v | waits, ok
+ALTER VIEW v SET (security_barrier=true) | CREATE VIEW v2 AS SELECT a FROM v | waits, ok
+ALTER VIEW v SET (security_barrier=true) | REFRESH MATERIALIZED VIEW mv | ok
+ALTER VIEW v SET SCHEMA s1 | ALTER MATERIALIZED VIEW mv OWNER TO ro1 | ok
+ALTER VIEW v SET SCHEMA s1 | ALTER VIEW v ALTER a SET DEFAULT 3 | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | ALTER VIEW v OWNER TO ro1 | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | ALTER VIEW v RENAME TO vv | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | ALTER VIEW v SET (security_barrier=true) | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | COMMENT ON VIEW v IS 'c' | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ok
+ALTER VIEW v SET SCHEMA s1 | DROP VIEW v | waits, ERR 42P01 view "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | GRANT INSERT ON v TO ro2 | waits, ERR 42P01 relation "v" does not exist
+ALTER VIEW v SET SCHEMA s1 | SELECT count(*) FROM v | waits, ERR 42P01 relation "v" does not exist
+ANALYZE mv | ALTER MATERIALIZED VIEW mv OWNER TO ro1 | waits, ok
+ANALYZE mv | ALTER VIEW v SET SCHEMA s1 | ok
+ANALYZE mv | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | ok
+COMMENT ON MATERIALIZED VIEW mv IS 'c' | ALTER MATERIALIZED VIEW mv OWNER TO ro1 | waits, ok
+COMMENT ON MATERIALIZED VIEW mv IS 'c' | DROP VIEW v | ok
+COMMENT ON MATERIALIZED VIEW mv IS 'c' | GRANT INSERT ON v TO ro2 | ok
+COMMENT ON MATERIALIZED VIEW mv IS 'c' | REFRESH MATERIALIZED VIEW mv | waits, ok
+COMMENT ON VIEW v IS 'c' | ALTER VIEW v RENAME a TO aa | waits, ok
+COMMENT ON VIEW v IS 'c' | ANALYZE mv | ok
+CREATE INDEX n1 ON mv(a) | ALTER MATERIALIZED VIEW mv RENAME TO mw | waits, ok
+CREATE INDEX n1 ON mv(a) | ALTER VIEW v RENAME a TO aa | ok
+CREATE INDEX n1 ON mv(a) | ALTER VIEW v SET (security_barrier=true) | ok
+CREATE INDEX n1 ON mv(a) | CREATE INDEX n1 ON mv(a) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | ALTER VIEW v RENAME TO vv | waits, ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | ALTER VIEW v SET (security_barrier=true) | waits, ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ERR 42P16 cannot change name of view column "c" to "d"
+CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | GRANT SELECT ON mv TO ro1 | ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ERR 42P16 cannot change name of view column "d" to "c"
+CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | DROP VIEW v | waits, ok
+CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | REFRESH MATERIALIZED VIEW mv | ok
+CREATE VIEW v2 AS SELECT a FROM v | ALTER MATERIALIZED VIEW mv RENAME TO mw | ok
+CREATE VIEW v2 AS SELECT a FROM v | ALTER VIEW v ALTER a SET DEFAULT 3 | waits, ok
+CREATE VIEW v2 AS SELECT a FROM v | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
+CREATE VIEW v2 AS SELECT a FROM v | DROP VIEW v | waits, ERR 2BP01 cannot drop view v because other objects depend on it
+CREATE VIEW v2 AS SELECT a FROM v | SELECT count(*) FROM v | ok
+DROP MATERIALIZED VIEW mv | ALTER MATERIALIZED VIEW mv RENAME TO mw | waits, ERR 42P01 relation "mv" does not exist
+DROP MATERIALIZED VIEW mv | ALTER VIEW v ALTER a SET DEFAULT 3 | ok
+DROP MATERIALIZED VIEW mv | ALTER VIEW v OWNER TO ro1 | ok
+DROP MATERIALIZED VIEW mv | ALTER VIEW v RENAME TO vv | ok
+DROP MATERIALIZED VIEW mv | ANALYZE mv | waits, ERR 42P01 relation "mv" does not exist
+DROP MATERIALIZED VIEW mv | DROP MATERIALIZED VIEW mv | waits, ERR 42P01 materialized view "mv" does not exist
+DROP MATERIALIZED VIEW mv | GRANT SELECT ON mv TO ro1 | waits, ERR 42P01 relation "mv" does not exist
+DROP VIEW v | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
+DROP VIEW v | DROP MATERIALIZED VIEW mv | ok
+DROP VIEW v | GRANT INSERT ON v TO ro2 | waits, ERR 42P01 relation "v" does not exist
+GRANT INSERT ON v TO ro2 | DROP VIEW v | waits, ok
+GRANT INSERT ON v TO ro2 | GRANT SELECT ON mv TO ro1 | ok
+GRANT SELECT ON mv TO ro1 | ALTER MATERIALIZED VIEW mv OWNER TO ro1 | waits, ok
+GRANT SELECT ON mv TO ro1 | ALTER MATERIALIZED VIEW mv RENAME TO mw | waits, ok
+GRANT SELECT ON mv TO ro1 | ALTER VIEW v ALTER a SET DEFAULT 3 | ok
+GRANT SELECT ON mv TO ro1 | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | ok
+GRANT SELECT ON mv TO ro1 | DROP MATERIALIZED VIEW mv | waits, ok
+GRANT SELECT ON mv TO ro1 | GRANT INSERT ON v TO ro2 | ok
+GRANT SELECT ON v TO ro1 | ALTER VIEW v RENAME a TO aa | waits, ok
+GRANT SELECT ON v TO ro1 | GRANT SELECT ON mv TO ro1 | ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | ok
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv | REFRESH MATERIALIZED VIEW CONCURRENTLY mv | waits, ok
+REFRESH MATERIALIZED VIEW mv | ALTER VIEW v ALTER a SET DEFAULT 3 | ok
+REFRESH MATERIALIZED VIEW mv | ANALYZE mv | waits, ok
+REFRESH MATERIALIZED VIEW mv | COMMENT ON MATERIALIZED VIEW mv IS 'c' | waits, ok
+REFRESH MATERIALIZED VIEW mv | COMMENT ON VIEW v IS 'c' | ok
+REFRESH MATERIALIZED VIEW mv | CREATE INDEX n1 ON mv(a) | waits, ok
+REFRESH MATERIALIZED VIEW mv | GRANT SELECT ON mv TO ro1 | waits, ok
+SELECT count(*) FROM v | ALTER VIEW v SET SCHEMA s1 | waits, ok
+SELECT count(*) FROM v | CREATE OR REPLACE VIEW v AS SELECT a, b, 1 AS c FROM t | waits, ok
+SELECT count(*) FROM v | CREATE OR REPLACE VIEW v AS SELECT a, b, 2 AS d FROM t | waits, ok
+SELECT count(*) FROM v | CREATE VIEW v2 AS SELECT a FROM v | ok
+SELECT count(*) FROM v | GRANT SELECT ON v TO ro1 | ok

@@ -181,7 +181,15 @@ impl Ddl<'_, '_> {
         let mut catalogs_vacuumed: Vec<u32> = Vec::new();
         for r in &rels {
             let Some(rv) = &r.relation else { continue };
-            let t = match self.lookup(rv)? {
+            // expand_vacuum_rel: found under ACCESS SHARE, let go again before the relation is
+            // opened (SKIP_LOCKED doesn't wait for it here either).
+            let mark = self.ctx.txn.borrow().lock_mark();
+            let found = match skip_locked {
+                true => self.lookup(rv)?,
+                false => self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)?,
+            };
+            self.ctx.txn.borrow_mut().release_locks_since(mark);
+            let t = match found {
                 // A foreign table isn't vacuumed; its wrapper would analyze it.
                 Some(Relation::Table(t)) if t.is_foreign() => {
                     if vacuum {
@@ -1362,7 +1370,17 @@ impl Ddl<'_, '_> {
             self.save()?;
             return Ok("CLUSTER".into());
         };
-        let t = match self.lookup(rv)? {
+        // cluster: ACCESS EXCLUSIVE once the table is one the user may maintain.
+        let takes = |r: &Relation| match r {
+            Relation::Table(_) => true,
+            Relation::View(v) => v.materialized,
+            _ => false,
+        };
+        let found = self.open_locked(rv, |r| if takes(r) { super::table::lockmode::ACCESS_EXCLUSIVE } else { 0 }, |d, r| match takes(r) {
+            true => d.require_rel_priv(r.oid(), crate::catalog::acl::MAINTAIN, false),
+            false => Ok(()),
+        })?;
+        let t = match found {
             Some(Relation::Table(t)) => t,
             Some(Relation::View(v)) if v.materialized => v
                 .storage
@@ -1399,7 +1417,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)?;
-        let t = self.lock_and_reread(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        let t = self.lock_to_rewrite(t.oid)?;
         let ix = if s.indexname.is_empty() {
             self.clustered_index(&t).ok_or_else(|| {
                 Error::new(
@@ -1433,7 +1451,7 @@ impl Ddl<'_, '_> {
                     ));
                     continue;
                 }
-                let leaf = self.lock_and_reread(leaf.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+                let leaf = self.lock_to_rewrite(leaf.oid)?;
                 let Some(lix) = self.cat.indexes.get(&lix.oid).cloned() else {
                     continue;
                 };

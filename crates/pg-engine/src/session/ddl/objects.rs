@@ -1717,8 +1717,16 @@ impl Ddl<'_, '_> {
             self.ctx.txn.borrow_mut().restore_snapshot(kept);
             if self.moved_on() {
                 self.refresh_catalog()?;
+                // (Its text too: a column or table it reads may have another name by now.)
+                let node = match self.cat.views.get(&v.oid) {
+                    Some(v) => ast::parse_stmt(&v.query)?,
+                    None => node,
+                };
                 bq = self.binder().bind_statement(&node)?;
             }
+            // (As the view's owner: the rights on what it reads are theirs.)
+            crate::sql::binder::perms::check(&bq.perms, self.ctx)?;
+            crate::sql::binder::perms::check_row_security(&bq.perms, self.ctx)?;
             self.run_query(&bq)?
                 .into_iter()
                 .map(|mut r| {
@@ -2295,7 +2303,9 @@ impl Ddl<'_, '_> {
                         } else {
                             None
                         };
-                        let t = match self.cat.lookup(schema, tname, self.search_path())? {
+                        // (process_owned_by keeps the table's lock.)
+                        let rv = Self::name_rv(&parts[..parts.len() - 1]);
+                        let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)? {
                             Some(Relation::Table(t)) => t,
                             Some(_) => {
                                 return Err(Error::new(
@@ -2324,6 +2334,12 @@ impl Ddl<'_, '_> {
                                 return Err(crate::catalog::no_such_relation(schema, tname));
                             }
                         };
+                        if t.owner != sq.owner {
+                            return Err(Error::new(
+                                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                "sequence must have same owner as table it is linked to",
+                            ));
+                        }
                         if t.schema != sq.schema {
                             return Err(Error::new(
                                 code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -6472,6 +6488,15 @@ impl Ddl<'_, '_> {
             }
             .map_err(required)?
         };
+        // AcquireDeletionLock of each relation the walk found (the roots are locked already), then
+        // the walk again if others committed DDL while one was waited for.
+        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0 && !roots.contains(&t.obj)) {
+            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        }
+        if self.moved_on() {
+            self.refresh_catalog()?;
+            return self.drop_objects(roots, cascade);
+        }
         let more = |n: usize| match n {
             0 => String::new(),
             1 => "\nand 1 other object (see server log for list)".to_string(),

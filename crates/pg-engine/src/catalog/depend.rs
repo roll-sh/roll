@@ -1590,6 +1590,16 @@ fn ts_depends(cat: &Catalog, out: &mut Out) {
     }
 }
 
+/// What the default or generation expression of `t`'s column `i` depends on.
+pub fn default_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, i: usize) -> Vec<Addr> {
+    let c = &t.columns[i];
+    let clause = if c.generated.is_some() { Clause::Generated } else { Clause::Default };
+    match c.default.as_ref().or(c.generated.as_ref()) {
+        Some(sql) => table_expr_refs(ctx, cat, t, sql, clause, Some((&c.ty, c.domain))),
+        None => Vec::new(),
+    }
+}
+
 fn table_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, t: &Arc<Table>, out: &mut Out) {
     let me = (REL, t.oid, 0);
     out.add(me, (NAMESPACE, t.schema, 0), 'n');
