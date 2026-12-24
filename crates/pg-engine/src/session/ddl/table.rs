@@ -553,9 +553,12 @@ impl Ddl<'_, '_> {
                     && let Some(Relation::Table(src)) = self.open_rel_locked(rv, lockmode::ACCESS_SHARE)?
                     && l.options & INDEXES != 0
                 {
+                    // (Each opened and let go again: index_close with its lock.)
+                    let mark = self.ctx.txn.borrow().lock_mark();
                     for i in src.indexes.iter().chain(&src.pkey_index) {
                         self.note_lock(*i, lockmode::ACCESS_SHARE)?;
                     }
+                    self.ctx.txn.borrow_mut().release_locks_since(mark);
                 }
             }
         }
@@ -3073,11 +3076,15 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
-        if parent.temporary && !t.temporary {
-            return Err(Error::new(
-                code::INVALID_TABLE_DEFINITION,
-                "constraints on permanent tables may reference only permanent tables",
-            ));
+        let refused = if t.temporary {
+            (!parent.temporary).then_some("constraints on temporary tables may reference only temporary tables")
+        } else if t.unlogged {
+            parent.temporary.then_some("constraints on unlogged tables may reference only permanent or unlogged tables")
+        } else {
+            (parent.temporary || parent.unlogged).then_some("constraints on permanent tables may reference only permanent tables")
+        };
+        if let Some(m) = refused {
+            return Err(Error::new(code::INVALID_TABLE_DEFINITION, m));
         }
         // validateFkOnDeleteSetColumns: the SET NULL / DEFAULT columns must be the key's.
         let mut del_set_cols: Vec<usize> = Vec::new();
@@ -5410,6 +5417,12 @@ impl Ddl<'_, '_> {
         }
         for oid in std::mem::take(&mut self.rewrites) {
             self.fire_table_rewrite(oid)?;
+            // (finish_heap_swap builds its indexes again: reindex_relation.)
+            if let Some(r) = self.cat.tables.get(&oid).cloned() {
+                for i in r.indexes.iter().chain(&r.pkey_index) {
+                    self.note_lock(*i, lockmode::ACCESS_EXCLUSIVE)?;
+                }
+            }
             self.ctx.txn.borrow_mut().mark_new_storage(oid);
             let xmin = self.recent_xmin();
             if oid == t.oid {
@@ -6102,10 +6115,12 @@ impl Ddl<'_, '_> {
                     ));
                 }
                 t.columns[idx].identity = None;
-                if let Some(s) = t.columns[idx].seq.take()
-                    && let Some(seq) = self.cat.sequences.remove(&s)
-                {
-                    self.cat.remove_name(seq.schema, &seq.name);
+                if let Some(s) = t.columns[idx].seq.take() {
+                    self.note_lock_ok(s, lockmode::ACCESS_EXCLUSIVE)?;
+                    self.refresh_catalog()?;
+                    if let Some(seq) = self.cat.sequences.remove(&s) {
+                        self.cat.remove_name(seq.schema, &seq.name);
+                    }
                 }
                 self.identity_to_partitions(&t);
             }
@@ -6345,6 +6360,13 @@ impl Ddl<'_, '_> {
             }
             A::AtSetUnLogged => {
                 if !t.unlogged {
+                    if self.cat.publications.values().any(|p| p.rels.iter().any(|r| r.rel == t.oid)) {
+                        return Err(Error::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("cannot change table \"{}\" to unlogged because it is part of a publication", t.name),
+                        )
+                        .detail("Unlogged relations cannot be replicated."));
+                    }
                     // ... nor can a permanent table referencing this one stay so.
                     let mut refs: Vec<(u32, String, String)> = self
                         .cat
@@ -8792,6 +8814,16 @@ impl Ddl<'_, '_> {
         self.reread(oid)
     }
 
+    /// `lock_and_reread` of a table the command rewrites, ACCESS EXCLUSIVE, with its indexes, which
+    /// it builds again (finish_heap_swap's reindex_relation).
+    pub(super) fn lock_to_rewrite(&mut self, oid: u32) -> Result<Arc<Table>> {
+        let t = self.lock_and_reread(oid, lockmode::ACCESS_EXCLUSIVE)?;
+        for i in t.indexes.iter().chain(&t.pkey_index) {
+            self.note_lock(*i, lockmode::ACCESS_EXCLUSIVE)?;
+        }
+        self.reread(oid)
+    }
+
     /// The table `oid` read again once the command's locks are held (`lock_and_reread`).
     pub(super) fn reread(&mut self, oid: u32) -> Result<Arc<Table>> {
         let name = crate::sql::binder::perms::rel_word(&self.cat, oid).1;
@@ -9985,6 +10017,13 @@ impl Ddl<'_, '_> {
                 None => Ok(()),
             }
         };
+        // reindex_index / ReindexRelationConcurrently: SHARE on the table and ACCESS EXCLUSIVE on
+        // its indexes (CONCURRENTLY: SHARE UPDATE EXCLUSIVE on both).
+        let (heap_mode, index_mode) = if concurrently {
+            (lockmode::SHARE_UPDATE_EXCLUSIVE, lockmode::SHARE_UPDATE_EXCLUSIVE)
+        } else {
+            (lockmode::SHARE, lockmode::ACCESS_EXCLUSIVE)
+        };
         // (table, its indexes to rebuild, with its TOAST index).
         let mut work: Vec<(u32, Vec<u32>, bool)> = Vec::new();
         // (ReindexMultipleTables / ReindexPartitions: each relation in a transaction of its own.)
@@ -10004,7 +10043,24 @@ impl Ddl<'_, '_> {
         match K::try_from(s.kind).unwrap_or(K::Undefined) {
             K::ReindexObjectIndex => {
                 let rv = s.relation.as_ref().unwrap();
-                let ix = match self.lookup(rv)? {
+                // RangeVarCallbackForReindexIndex: the table's lock comes before the index's.
+                let found = self.open_locked(
+                    rv,
+                    |r| if matches!(r, Relation::Index(_)) { index_mode } else { 0 },
+                    |d, r| match r {
+                        Relation::Index(ix) => {
+                            if d.require_rel_priv(ix.table, crate::catalog::acl::MAINTAIN, false).is_err() {
+                                return Err(Error::new(
+                                    code::INSUFFICIENT_PRIVILEGE,
+                                    format!("permission denied for index {}", ix.name),
+                                ));
+                            }
+                            d.note_lock_ok(ix.table, heap_mode).map(|_| ())
+                        }
+                        _ => Ok(()),
+                    },
+                )?;
+                let ix = match found {
                     Some(Relation::Index(ix)) => ix,
                     Some(_) => {
                         return Err(Error::new(
@@ -10050,16 +10106,6 @@ impl Ddl<'_, '_> {
                 let Some(t) = self.cat.index_table(ix.table) else {
                     return Ok("REINDEX".into());
                 };
-                // RangeVarCallbackForReindexIndex: MAINTAIN on the table.
-                if self
-                    .require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)
-                    .is_err()
-                {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for index {}", ix.name),
-                    ));
-                }
                 // (index_concurrently_create_copy: no exclusion constraints.)
                 if concurrently
                     && !t.temporary
@@ -10104,7 +10150,17 @@ impl Ddl<'_, '_> {
             }
             K::ReindexObjectTable => {
                 let rv = s.relation.as_ref().unwrap();
-                let t = match self.lookup(rv)? {
+                // (RangeVarCallbackMaintainsTable.)
+                let takes = |r: &Relation| match r {
+                    Relation::Table(t) => t.foreign.is_none(),
+                    Relation::View(v) => v.storage.is_some(),
+                    _ => false,
+                };
+                let found = self.open_locked(rv, |r| if takes(r) { heap_mode } else { 0 }, |d, r| match takes(r) {
+                    true => d.require_rel_priv(r.oid(), crate::catalog::acl::MAINTAIN, false),
+                    false => Ok(()),
+                })?;
+                let t = match found {
                     // (A foreign table has no storage to reindex.)
                     Some(Relation::Table(t)) if t.foreign.is_none() => (*t).clone(),
                     Some(Relation::View(v)) if v.storage.is_some() => {
@@ -10321,13 +10377,6 @@ impl Ddl<'_, '_> {
             if multi {
                 self.next_phase(&[])?;
             }
-            // reindex_index / ReindexRelationConcurrently: SHARE on the table and ACCESS
-            // EXCLUSIVE on its indexes (CONCURRENTLY: SHARE UPDATE EXCLUSIVE on both).
-            let (heap_mode, index_mode) = if concurrently {
-                (lockmode::SHARE_UPDATE_EXCLUSIVE, lockmode::SHARE_UPDATE_EXCLUSIVE)
-            } else {
-                (lockmode::SHARE, lockmode::ACCESS_EXCLUSIVE)
-            };
             // (ReindexMultipleInternal's REINDEXOPT_MISSING_OK: a relation dropped while its lock
             // was waited for is skipped. One named alone was locked as it was looked up.)
             if !self.note_lock_ok(table, heap_mode)? {

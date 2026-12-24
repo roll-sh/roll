@@ -1371,7 +1371,7 @@ impl Ddl<'_, '_> {
         let mut locked = false;
         for t in &targets {
             let class = match t.kind {
-                ObjKind::Table => 1259,
+                ObjKind::Table | ObjKind::Sequence => 1259,
                 ObjKind::Database => 1262,
                 _ => continue,
             };
