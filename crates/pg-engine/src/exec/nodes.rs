@@ -1057,8 +1057,12 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 ctx.temp_cleanup.register_cte(&state);
                 ctx.ctes.borrow_mut().insert(*id, state);
             }
-            if dml.is_empty() {
+            if dml.is_empty() && !ctes.iter().any(|(_, c)| super::reads_enclosing(c, 0)) {
                 open(body, ctx)?
+            } else if dml.is_empty() {
+                // (A CTE that reads a value of the row outside is computed again for the next
+                // one: the body can't be rescanned alone, and `WithNode` never is.)
+                Box::new(WithNode { body: open(body, ctx)?, dml, queues: false })
             } else {
                 // The AFTER triggers of all its statements fire at its end, in the order
                 // their events were queued (AfterTriggerEndQuery).
@@ -9687,7 +9691,9 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
 fn comes_sorted(p: &Plan, ctx: &ExecCtx) -> bool {
     match p {
         Plan::Sort { .. } => true,
-        Plan::Scan(s) => matches!(s.access, crate::sql::plan::Access::Index { ordered: true, .. }),
+        // (`ordered` says a Sort was left out for it: the join search's own index scans have it
+        // false, and come in their index's order as well.)
+        Plan::Scan(s) => matches!(s.access, crate::sql::plan::Access::Index { .. }),
         Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => comes_sorted(input, ctx),
         Plan::SysScan { path, .. } => path.as_ref().is_some_and(|p| p.ordered),
         Plan::Join { left, .. } => comes_sorted(left, ctx),
@@ -9990,21 +9996,33 @@ impl HashJoinNode {
     /// ends it having read that row: a null first key sorting last (MJEVAL_ENDOFJOIN), or
     /// keys past every inner row that can match (the inner side runs out, MJ_ENDINNER).
     /// The outer rows after it are never read.
-    /// (Only where the inputs are sorted for sure, `comes_sorted`: one whose order is only the
-    /// planner's word is read to its end, which costs its rows and loses none. Under EXPLAIN
-    /// ANALYZE the walk is PostgreSQL's, for its figures.)
+    /// (The outer side is sorted either way, `sorted_for`; an inner side whose order is only the
+    /// planner's word is asked for its greatest key, not its last. The same under EXPLAIN
+    /// ANALYZE, whose statement may write what it reads.)
     fn merge_passed(&mut self, k: &[Value], ctx: &ExecCtx) -> Result<bool> {
-        if self.merge_end.is_none() && !ctx.instrumented() && !(comes_sorted(&self.left_plan, ctx) && comes_sorted(&self.right_plan, ctx)) {
-            self.merge_end = Some(None);
-        }
         if self.merge_end.is_none() {
             let keys = self.merge_keys();
             let t = self.table.as_ref().unwrap();
-            let mut last = None;
+            let sorted = comes_sorted(&self.right_plan, ctx);
+            let mut last: Option<Vec<Value>> = None;
             for j in (0..t.rows.len()).rev() {
                 let ik = normed(eval_all(&self.rkeys, &t.inner(j).to_row(), ctx)?, &self.rnorm);
-                if !ik.iter().any(Value::is_null) {
+                if ik.iter().any(Value::is_null) {
+                    continue;
+                }
+                let mut order = Ordering::Greater;
+                if let Some(l) = &last {
+                    for (i, k) in keys.iter().enumerate() {
+                        order = compare_values(&ik[i], &l[i], k, ctx)?;
+                        if order != Ordering::Equal {
+                            break;
+                        }
+                    }
+                }
+                if order == Ordering::Greater {
                     last = Some(ik);
+                }
+                if sorted {
                     break;
                 }
             }

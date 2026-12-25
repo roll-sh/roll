@@ -1257,6 +1257,12 @@ pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool 
             return true;
         }
     }
+    // (A WITH's CTEs, which `plan_inputs` leaves out.)
+    if let crate::sql::plan::Plan::With { ctes, .. } = p
+        && ctes.iter().any(|(_, c)| reads_enclosing(c, depth))
+    {
+        return true;
+    }
     es.iter().any(|e| expr(e, depth))
         || crate::sql::explain::plan_inputs(p).into_iter().any(|c| reads_enclosing(c, depth))
 }

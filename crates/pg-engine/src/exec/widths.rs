@@ -84,6 +84,7 @@ pub(super) fn passed_as_named(plan: &Arc<Plan>, params: &[Expr], ctx: &ExecCtx) 
                 go(left, depth, params);
                 go(right, depth + usize::from(!own.is_empty()), params);
             }
+            Plan::With { ctes, body, .. } => ctes.iter().map(|(_, c)| c).chain([body]).for_each(|c| go(c, depth, params)),
             _ => crate::sql::explain::plan_inputs(p).into_iter().for_each(|c| go(c, depth, params)),
         }
     }

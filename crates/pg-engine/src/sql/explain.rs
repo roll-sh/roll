@@ -1194,83 +1194,7 @@ fn scan_addr(s: &ScanPlan) -> usize {
     s as *const ScanPlan as usize
 }
 
-/// Every expression a plan node evaluates itself (not its inputs').
-pub(crate) fn node_exprs<'p>(p: &'p Plan, out: &mut Vec<&'p Expr>) {
-    match p {
-        Plan::Values { rows, .. } => out.extend(rows.iter().flatten()),
-        Plan::Scan(s) => {
-            out.extend(s.filter.as_ref());
-            if let Some(ts) = &s.sample {
-                out.push(&ts.percent);
-                out.extend(ts.repeatable.as_ref());
-            }
-        }
-        Plan::SysScan { filter, .. } => out.extend(filter.as_ref()),
-        Plan::FunctionScan { calls, .. } => out.extend(calls.iter().flat_map(|c| &c.args)),
-        Plan::PlCall { args, .. } => out.extend(args),
-        Plan::Filter { pred, .. } => out.push(pred),
-        Plan::Project { exprs, .. } => out.extend(exprs),
-        Plan::ProjectSet { exprs, srfs, .. } => {
-            out.extend(exprs);
-            out.extend(srfs.iter().flat_map(|c| &c.args));
-        }
-        Plan::Agg { groups, aggs, .. } => {
-            out.extend(groups);
-            for a in aggs {
-                out.extend(&a.args);
-                out.extend(a.filter.as_ref());
-            }
-        }
-        Plan::Sort { keys, .. } => out.extend(keys.iter().map(|k| &k.expr)),
-        Plan::Window { calls, .. } => {
-            for c in calls {
-                out.extend(&c.args);
-                if let WinFunc::Agg(a) = &c.func {
-                    out.extend(a.filter.as_ref());
-                }
-                out.extend(c.key_exprs());
-            }
-        }
-        Plan::Limit { limit, offset, .. } => out.extend(limit.iter().chain(offset)),
-        Plan::Join {
-            cond, hash, params, ..
-        } => {
-            out.extend(cond.as_ref());
-            if let Some((l, r)) = hash {
-                out.extend(l.iter().chain(r));
-            }
-            out.extend(params);
-        }
-        Plan::Insert(p) => {
-            if let Some(super::plan::OnConflict {
-                action: ConflictAction::Update { sets, filter, .. },
-                ..
-            }) = &p.on_conflict
-            {
-                out.extend(sets.iter().map(|s| &s.1));
-                out.extend(filter.as_ref());
-            }
-            out.extend(&p.returning);
-        }
-        Plan::Update(p) => {
-            out.extend(p.sets.iter().map(|s| &s.1));
-            out.extend(&p.returning);
-        }
-        Plan::Delete(p) => out.extend(&p.returning),
-        Plan::Merge(p) => {
-            for a in &p.actions {
-                out.extend(a.cond.as_ref());
-                match &a.cmd {
-                    MergeCmd::Update { sets, .. } => out.extend(sets.iter().map(|s| &s.1)),
-                    MergeCmd::Insert { values, .. } => out.extend(values),
-                    _ => {}
-                }
-            }
-            out.extend(&p.returning);
-        }
-        _ => {}
-    }
-}
+pub(crate) use super::nodeexprs::node_exprs;
 
 /// `plan_inputs`, mutably (a WITH's CTEs too).
 pub(crate) fn plan_inputs_mut(p: &mut Plan) -> Vec<&mut Arc<Plan>> {
@@ -19546,10 +19470,29 @@ impl CtePlan {
     }
 }
 
-/// The estimate of the running WITH's CTE `id`, made once.
+type KeptCte = (std::sync::Weak<Plan>, u64, std::rc::Rc<CteEstimate>);
+
+thread_local! {
+    /// The estimates the planner made of the last CTEs, for the runs of their plans: by the
+    /// plan (one changed since is another, its `Weak` dead) and the settings then.
+    static KEPT_CTES: std::cell::RefCell<std::collections::VecDeque<KeptCte>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+const KEPT_CTES_MAX: usize = 8;
+
+/// The estimate of the running WITH's CTE `id`: the planner's when it is known still, else
+/// made once a run.
 fn cte_estimate(id: usize, ctx: &ExecCtx) -> Option<std::rc::Rc<CteEstimate>> {
     let cte = ctx.cte_plans.borrow().get(&id).cloned()?;
-    Some(cte.1.get_or_init(|| std::rc::Rc::new(CteEstimate::of(&cte.0, ctx))).clone())
+    let make = || {
+        let settings = ctx.sess.settings.borrow().generation();
+        KEPT_CTES
+            .with_borrow(|m| {
+                let known = |k: &&KeptCte| k.1 == settings && std::ptr::eq(k.0.as_ptr(), Arc::as_ptr(&cte.0));
+                m.iter().find(known).map(|k| k.2.clone())
+            })
+            .unwrap_or_else(|| std::rc::Rc::new(CteEstimate::of(&cte.0, ctx)))
+    };
+    Some(cte.1.get_or_init(make).clone())
 }
 
 /// The planner planning a WITH's body: its CTEs' estimated rows and columns, for the CTE
@@ -19558,8 +19501,16 @@ pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], 
     let mut n = 0;
     for ((_, cte), name) in ctes.iter().zip(names) {
         let e = CteEstimate::of(cte, ctx);
-        cte_push(name.clone(), e.rows, e.cols, e.order);
+        cte_push(name.clone(), e.rows, e.cols.clone(), e.order.clone());
         n += 1;
+        let kept = (Arc::downgrade(cte), ctx.sess.settings.borrow().generation(), std::rc::Rc::new(e));
+        KEPT_CTES.with_borrow_mut(|m| {
+            m.retain(|k| k.0.strong_count() > 0);
+            if m.len() == KEPT_CTES_MAX {
+                m.pop_front();
+            }
+            m.push_back(kept);
+        });
     }
     n
 }

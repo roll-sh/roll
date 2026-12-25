@@ -13,6 +13,7 @@ pub mod literals;
 pub mod nodewalk;
 pub mod parse;
 pub mod plan;
+mod nodeexprs;
 pub mod nodetree;
 pub mod ruleutils;
 pub mod scs;

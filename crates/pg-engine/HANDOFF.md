@@ -42175,13 +42175,28 @@ eight campaigns (588,000 queries) found twelve more. All are fixed; `tests/sql/a
   aliases (the suite's XX000 on 5d13717780); `ORDER BY 1` and `bool = $1` are no values of a kept analysis.
 **Checks** (checked builds, `exec/widths.rs`): the rows of a merge join's inputs, an Incremental Sort's, and of any node
 that claims an order come in it; a value passed into a join or a sub-select is there and of the type its reader names.
-Every build: a merge join ends early only where a Sort or an index makes the order, and sorts an input that isn't.
+Every build: a merge join sorts an outer side whose order nothing makes, and asks such an inner side for its greatest
+key; it ends early at the same row under EXPLAIN ANALYZE.
 **Tools**: `random-queries.py` (the reviewer's generator) and `random-joins.py --shapes wide` in the full suite.
 Open: EXISTS over a set operation or DISTINCT ON is 100 times slower than 18.6 per outer row; MERGE and a FULL JOIN across
 date and timestamp run where 18.6 says 0A000; a join clause with a value of the query around isn't moved into a LATERAL
 item (18.6 does); two values of one type, one level apart, pass the check; a query of the generator spins past
 statement_timeout (constructs seed 180904000, query 84; old). TPC-H 22 at SF 0.05, plain dist against -26, both
-orders: instructions +0.06% / +0.07%, cycles -0.11% / +0.28%, q15 +2.9% instructions (not profiled).
+orders: instructions +0.06% / +0.07%, cycles -0.11% / +0.28%, q15 +2.9% instructions (fixed below).
+
+From its review (cand/a365-26c):
+- **A window frame's offset that reads the query around was missed**: 1620, 1620, 1620 for 80, 120, 160. The walker that
+  shifts such values and the one the checks read were two lists of fields, both short. They are one now
+  (`sql/nodeexprs.rs`, `node_walker!`) and take every plan node apart without `..`: a new field doesn't compile
+  until it is listed there. That also added an ordered-set aggregate's direct arguments and ORDER BY, DISTINCT ON's keys
+  and WITH TIES' to what EXPLAIN and the checks walk. The nodes that write (INSERT, MERGE..) are still by hand.
+- `SELECT x, (WITH w AS (SELECT o.x) SELECT min(w.x) FROM w) FROM o` gave 1, 1, 1 (old): a body over a CTE that reads
+  the row outside was rescanned with the first row's CTE.
+- -26b's merge joins over index scans read to their end (lines JOIN ord 14.8 -> 184.7 ms); as fast as -26 again.
+- The planner's estimate of a CTE goes along to the run (`KEPT_CTES`): q15 +0.03% instructions against -26.
+TPC-H 22 at SF 0.05 against -26, plain dist: instructions +0.04%, cycles -0.51%.
+Open, next: a partitionwise join below an outer join loses the clause of a class whose other member is outside it (extra
+rows, enable_partitionwise_join only); a CTE in a LATERAL item isn't counted as reading the items beside it.
 
 ## Rows an ALTER leaves alone (agent 365, cand/a365-27, 2026-12-24)
 

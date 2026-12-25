@@ -3493,8 +3493,321 @@ count:int8
 2
 -- SELECT 1
 
+> CREATE TABLE cr_g_o (x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g_o VALUES (1, 100), (2, 200), (3, 300)
+-- INSERT 0 3
+
+> CREATE TABLE cr_g_a (k int, g int, v int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g_a SELECT i, i % 5, 1000 + i FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE INDEX ON cr_g_a (k)
+-- CREATE INDEX
+
+> CREATE INDEX ON cr_g_a (g)
+-- CREATE INDEX
+
+> CREATE TABLE cr_g_b (k int, g int, v int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g_b SELECT i, i % 4, 2000 + i FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE INDEX ON cr_g_b (k)
+-- CREATE INDEX
+
+> CREATE INDEX ON cr_g_b (g)
+-- CREATE INDEX
+
+> CREATE TABLE cr_g_p (k int, g int, v int) PARTITION BY LIST (g)
+-- CREATE TABLE
+
+> CREATE TABLE cr_g_p0 PARTITION OF cr_g_p FOR VALUES IN (0, 1)
+-- CREATE TABLE
+
+> CREATE TABLE cr_g_p2 PARTITION OF cr_g_p FOR VALUES IN (2, 3)
+-- CREATE TABLE
+
+> CREATE TABLE cr_g_pd PARTITION OF cr_g_p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO cr_g_p SELECT i, i % 6, 3000 + i FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE INDEX ON cr_g_p (k)
+-- CREATE INDEX
+
+> ANALYZE cr_g_o
+-- ANALYZE
+
+> ANALYZE cr_g_a
+-- ANALYZE
+
+> ANALYZE cr_g_b
+-- ANALYZE
+
+> ANALYZE cr_g_p
+-- ANALYZE
+
+> SELECT 'R1 minimal', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k AND a.v > o.y) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R1 minimal | 1 | 1600
+R1 minimal | 2 | 2341
+R1 minimal | 3 | 3044
+-- SELECT 3
+
+> SELECT 'R2 lateral word', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN LATERAL (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k JOIN cr_g_b b ON b.k = a.k WHERE a.v > o.y) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R2 lateral word | 1 | 1600
+R2 lateral word | 2 | 2341
+R2 lateral word | 3 | 3044
+-- SELECT 3
+
+> SELECT 'R3 one value only', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON a.k = b.k JOIN (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS o.x PRECEDING) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R3 one value only | 1 | 1600
+R3 one value only | 2 | 2341
+R3 one value only | 3 | 3044
+-- SELECT 3
+
+> SELECT 'R4 following', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN CURRENT ROW AND o.x FOLLOWING) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R4 following | 1 | 80
+R4 following | 2 | 120
+R4 following | 3 | 160
+-- SELECT 3
+
+> SELECT 'R5 range', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k RANGE BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R5 range | 1 | 79
+R5 range | 2 | 117
+R5 range | 3 | 154
+-- SELECT 3
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SELECT 'R6 loop', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p WHERE p.k < 10) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R6 loop | 1 | 17
+R6 loop | 2 | 24
+R6 loop | 3 | 30
+-- SELECT 3
+
+> SELECT 'R7 index loop inside', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN LATERAL (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p, cr_g_b b WHERE b.k = p.k) l ON l.k = a.k AND a.v > o.y) FROM cr_g_o o ORDER BY 2
+?column?:text | x:int4 | sum:numeric
+R7 index loop inside | 1 | 79
+R7 index loop inside | 2 | 117
+R7 index loop inside | 3 | 154
+-- SELECT 3
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_material
+-- RESET
+
+> SELECT o.x, (WITH w AS (SELECT o.x) SELECT min(w.x) FROM w) FROM cr_g_o o ORDER BY 1
+x:int4 | min:int4
+1 | 1
+2 | 2
+3 | 3
+-- SELECT 3
+
+> SELECT o.x, (WITH w AS MATERIALIZED (SELECT a.k, o.x FROM cr_g_a a WHERE a.k <= o.x) SELECT sum(w.x) + sum(v.k) FROM w JOIN w v ON v.k = w.k) FROM cr_g_o o ORDER BY 1
+x:int4 | ?column?:int8
+1 | 2
+2 | 7
+3 | 15
+-- SELECT 3
+
+> SELECT o.x, l.* FROM cr_g_o o, LATERAL (WITH w AS MATERIALIZED (SELECT sum(a.k) s FROM cr_g_a a WHERE a.g = o.x), c AS MATERIALIZED (SELECT count(*) n FROM cr_g_b) SELECT w.s, c.n FROM w, c) l ORDER BY 1
+x:int4 | s:int8 | n:int8
+1 | 148 | 40
+2 | 156 | 40
+3 | 164 | 40
+-- SELECT 3
+
+> SELECT o.x, (WITH RECURSIVE r(n) AS (SELECT o.x UNION ALL SELECT n + 1 FROM r WHERE n < o.x * 2) SELECT sum(n) FROM r) FROM cr_g_o o ORDER BY 1
+x:int4 | sum:int8
+1 | 3
+2 | 9
+3 | 18
+-- SELECT 3
+
+> CREATE TABLE cr_mb (id int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> INSERT INTO cr_mb SELECT g, g FROM generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> CREATE TABLE cr_ms (id int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO cr_ms SELECT g FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> VACUUM ANALYZE cr_mb
+-- VACUUM
+
+> VACUUM ANALYZE cr_ms
+-- VACUUM
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0
+QUERY PLAN:text
+Aggregate
+  ->  Merge Join
+        Merge Cond: (b.id = s.id)
+        ->  Index Scan using cr_mb_pkey on cr_mb b
+              Filter: ((1 / (v - 3000)) <= 0)
+        ->  Index Only Scan using cr_ms_pkey on cr_ms s
+-- EXPLAIN
+
+> SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM cr_mb b WHERE 1 / (b.v - 3000) <= 0 AND EXISTS (SELECT 1 FROM cr_ms s WHERE s.id = b.id)
+count:int8
+40
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Merge Join (actual rows=40.00 loops=1)
+        Merge Cond: (b.id = s.id)
+        ->  Index Scan using cr_mb_pkey on cr_mb b (actual rows=41.00 loops=1)
+              Filter: ((1 / (v - 3000)) <= 0)
+              Index Searches: 1
+        ->  Index Only Scan using cr_ms_pkey on cr_ms s (actual rows=40.00 loops=1)
+              Heap Fetches: 0
+              Index Searches: 1
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_sort
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM cr_r_2 LEFT JOIN cr_r_5 ON cr_r_5.n = cr_r_2.id LEFT JOIN (SELECT cr_r_8.s FROM cr_r_7 LEFT JOIN cr_r_8 ON cr_r_7.d = cr_r_8.d WHERE EXISTS (SELECT 1 FROM cr_r_9 WHERE cr_r_9.n = cr_r_7.id % 10)) s6 ON s6.s = cr_r_5.s
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop Left Join
+        ->  Hash Right Join
+              Hash Cond: (cr_r_5.n = cr_r_2.id)
+              ->  Seq Scan on cr_r_5
+              ->  Hash
+                    ->  Seq Scan on cr_r_2
+        ->  Hash Semi Join
+              Hash Cond: ((cr_r_7.id % 10) = cr_r_9.n)
+              ->  Hash Join
+                    Hash Cond: (cr_r_7.d = cr_r_8.d)
+                    ->  Seq Scan on cr_r_7
+                    ->  Hash
+                          ->  Index Scan using cr_r_8_s_key on cr_r_8
+                                Index Cond: (s = cr_r_5.s)
+              ->  Hash
+                    ->  Seq Scan on cr_r_9
+-- EXPLAIN
+
+> CREATE TABLE cr_g4 (id int, a int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g4 SELECT i, i * 7 % 12, i * 5 % 11, i * 7 % 13 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE cr_g0 (b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g0 SELECT i % 7, i % 8 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE cr_g1 (id int, a int, c int)
+-- CREATE TABLE
+
+> INSERT INTO cr_g1 SELECT i, i * 3 % 4, i * 7 % 4 FROM generate_series(1, 25) i
+-- INSERT 0 25
+
+> ANALYZE cr_g4
+-- ANALYZE
+
+> ANALYZE cr_g0
+-- ANALYZE
+
+> ANALYZE cr_g1
+-- ANALYZE
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SELECT count(*), count(r1.id) FROM cr_g4 r1 JOIN cr_g0 r2 ON true RIGHT JOIN cr_g1 r4 JOIN cr_g1 r6 RIGHT JOIN cr_g4 r7 ON r6.a = r7.a ON true ON r2.c = r7.b AND r1.a = r6.c AND r1.id = r4.c
+count:int8 | count:int8
+2988 | 360
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
 > DROP SCHEMA a365c CASCADE
-NOTICE 00000: drop cascades to 125 other objects
+NOTICE 00000: drop cascades to 134 other objects
 DETAIL: drop cascades to table f2
 DETAIL: drop cascades to table f0
 DETAIL: drop cascades to table tm
@@ -3595,6 +3908,6 @@ DETAIL: drop cascades to table cr_k
 DETAIL: drop cascades to table cr_w4
 DETAIL: drop cascades to table cr_w1
 DETAIL: drop cascades to table cr_w2
-DETAIL: and 25 other objects (see server log for list)
+DETAIL: and 34 other objects (see server log for list)
 -- DROP SCHEMA
 

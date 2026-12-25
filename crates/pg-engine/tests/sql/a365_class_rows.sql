@@ -499,4 +499,40 @@ SELECT count(*) FROM cr_mr4t r4 JOIN LATERAL (SELECT r6.n3 AS n1 FROM cr_mr6t r6
 SELECT count(*) FROM cr_mr4t r4 JOIN LATERAL (SELECT r6.n3 AS n1 FROM cr_mr6t r6 LEFT JOIN cr_mr7t r7 ON r7.s1 = r4.s1) l5 ON r4.n3 > l5.n1;
 SELECT count(*) FROM (VALUES (1, 'k2'::text), (50, 'k1')) s3(n1, s1), LATERAL (SELECT r6.n3 AS n1 FROM cr_mr6t r6 LEFT JOIN cr_mr7t r7 ON r7.s1 = s3.s1) l5 WHERE s3.n1 > l5.n1;
 SELECT count(*) FROM (VALUES (50, 'k2'::text)) s3(n1, s1), LATERAL (SELECT r6.n3 AS n1 FROM cr_mr6t r6 LEFT JOIN cr_mr7t r7 ON r7.s1 = s3.s1) l5 WHERE s3.n1 > l5.n1;
+-- A window frame's offset that is a value of the query around.
+CREATE TABLE cr_g_o (x int, y int); INSERT INTO cr_g_o VALUES (1, 100), (2, 200), (3, 300);
+CREATE TABLE cr_g_a (k int, g int, v int); INSERT INTO cr_g_a SELECT i, i % 5, 1000 + i FROM generate_series(1, 40) i; CREATE INDEX ON cr_g_a (k); CREATE INDEX ON cr_g_a (g);
+CREATE TABLE cr_g_b (k int, g int, v int); INSERT INTO cr_g_b SELECT i, i % 4, 2000 + i FROM generate_series(1, 40) i; CREATE INDEX ON cr_g_b (k); CREATE INDEX ON cr_g_b (g);
+CREATE TABLE cr_g_p (k int, g int, v int) PARTITION BY LIST (g); CREATE TABLE cr_g_p0 PARTITION OF cr_g_p FOR VALUES IN (0, 1); CREATE TABLE cr_g_p2 PARTITION OF cr_g_p FOR VALUES IN (2, 3); CREATE TABLE cr_g_pd PARTITION OF cr_g_p DEFAULT; INSERT INTO cr_g_p SELECT i, i % 6, 3000 + i FROM generate_series(1, 60) i; CREATE INDEX ON cr_g_p (k);
+ANALYZE cr_g_o; ANALYZE cr_g_a; ANALYZE cr_g_b; ANALYZE cr_g_p;
+SELECT 'R1 minimal', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k AND a.v > o.y) FROM cr_g_o o ORDER BY 2;
+SELECT 'R2 lateral word', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN LATERAL (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k JOIN cr_g_b b ON b.k = a.k WHERE a.v > o.y) FROM cr_g_o o ORDER BY 2;
+SELECT 'R3 one value only', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON a.k = b.k JOIN (SELECT p.k, sum(p.k) OVER (ORDER BY p.k ROWS o.x PRECEDING) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2;
+SELECT 'R4 following', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN CURRENT ROW AND o.x FOLLOWING) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2;
+SELECT 'R5 range', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k RANGE BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2;
+SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off;
+SELECT 'R6 loop', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN cr_g_b b ON b.k = a.k AND b.v > o.y JOIN (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p WHERE p.k < 10) l ON l.k = a.k) FROM cr_g_o o ORDER BY 2;
+SELECT 'R7 index loop inside', o.x, (SELECT sum(l.s) FROM cr_g_a a JOIN LATERAL (SELECT p.k, count(*) OVER (ORDER BY p.k ROWS BETWEEN o.x PRECEDING AND CURRENT ROW) s FROM cr_g_p p, cr_g_b b WHERE b.k = p.k) l ON l.k = a.k AND a.v > o.y) FROM cr_g_o o ORDER BY 2;
+RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_material;
+-- A CTE that reads a value of the query around, for each row of it.
+SELECT o.x, (WITH w AS (SELECT o.x) SELECT min(w.x) FROM w) FROM cr_g_o o ORDER BY 1;
+SELECT o.x, (WITH w AS MATERIALIZED (SELECT a.k, o.x FROM cr_g_a a WHERE a.k <= o.x) SELECT sum(w.x) + sum(v.k) FROM w JOIN w v ON v.k = w.k) FROM cr_g_o o ORDER BY 1;
+SELECT o.x, l.* FROM cr_g_o o, LATERAL (WITH w AS MATERIALIZED (SELECT sum(a.k) s FROM cr_g_a a WHERE a.g = o.x), c AS MATERIALIZED (SELECT count(*) n FROM cr_g_b) SELECT w.s, c.n FROM w, c) l ORDER BY 1;
+SELECT o.x, (WITH RECURSIVE r(n) AS (SELECT o.x UNION ALL SELECT n + 1 FROM r WHERE n < o.x * 2) SELECT sum(n) FROM r) FROM cr_g_o o ORDER BY 1;
+-- A merge join over index scans ends at the first row past the other side, as it runs too: it never gets to the row that
+-- would divide by zero.
+CREATE TABLE cr_mb (id int PRIMARY KEY, v int); INSERT INTO cr_mb SELECT g, g FROM generate_series(1, 5000) g; CREATE TABLE cr_ms (id int PRIMARY KEY); INSERT INTO cr_ms SELECT g FROM generate_series(1, 40) g; VACUUM ANALYZE cr_mb; VACUUM ANALYZE cr_ms;
+SET enable_hashjoin = off; SET enable_nestloop = off; SET enable_sort = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0;
+SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0;
+SELECT count(*) FROM cr_mb b WHERE 1 / (b.v - 3000) <= 0 AND EXISTS (SELECT 1 FROM cr_ms s WHERE s.id = b.id);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM cr_mb b JOIN cr_ms s ON s.id = b.id WHERE 1 / (b.v - 3000) <= 0;
+RESET enable_hashjoin; RESET enable_nestloop; RESET enable_sort; RESET enable_seqscan; RESET enable_bitmapscan;
+-- The outer join in the sub-select above is an inner one in the plan.
+EXPLAIN (COSTS OFF) SELECT count(*) FROM cr_r_2 LEFT JOIN cr_r_5 ON cr_r_5.n = cr_r_2.id LEFT JOIN (SELECT cr_r_8.s FROM cr_r_7 LEFT JOIN cr_r_8 ON cr_r_7.d = cr_r_8.d WHERE EXISTS (SELECT 1 FROM cr_r_9 WHERE cr_r_9.n = cr_r_7.id % 10)) s6 ON s6.s = cr_r_5.s;
+-- An order only the parallel plan's input has, below a Gather Merge the engine doesn't run: the sort above it sorts whole.
+CREATE TABLE cr_g4 (id int, a int, b int, c int); INSERT INTO cr_g4 SELECT i, i * 7 % 12, i * 5 % 11, i * 7 % 13 FROM generate_series(1, 40) i; CREATE TABLE cr_g0 (b int, c int); INSERT INTO cr_g0 SELECT i % 7, i % 8 FROM generate_series(1, 40) i; CREATE TABLE cr_g1 (id int, a int, c int); INSERT INTO cr_g1 SELECT i, i * 3 % 4, i * 7 % 4 FROM generate_series(1, 25) i; ANALYZE cr_g4; ANALYZE cr_g0; ANALYZE cr_g1;
+SET enable_hashjoin = off; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0;
+SELECT count(*), count(r1.id) FROM cr_g4 r1 JOIN cr_g0 r2 ON true RIGHT JOIN cr_g1 r4 JOIN cr_g1 r6 RIGHT JOIN cr_g4 r7 ON r6.a = r7.a ON true ON r2.c = r7.b AND r1.a = r6.c AND r1.id = r4.c;
+RESET enable_hashjoin; RESET parallel_setup_cost; RESET parallel_tuple_cost; RESET min_parallel_table_scan_size;
 DROP SCHEMA a365c CASCADE;
