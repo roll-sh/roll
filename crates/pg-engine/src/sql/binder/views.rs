@@ -3,6 +3,7 @@
 //! columns as expressions over the base row and its WHERE added as a filter.
 
 use super::ast::{self, inner};
+use super::perms::Perms;
 use super::{Binder, Level, Scope, ScopeRel, derived_rel, table_rel};
 use crate::catalog::{Relation, Table, ViewDef};
 use crate::error::Result;
@@ -20,6 +21,9 @@ pub struct ViewCol {
     pub base: Option<usize>,
     /// Why it can't be written (when `base` is None).
     pub why: &'static str,
+    /// What reading it needs besides the relation under the view: its sub-selects' relations, as
+    /// the view's owner, and the functions it calls.
+    pub needs: Arc<Perms>,
 }
 
 /// An automatically updatable view resolved down to its base table.
@@ -31,6 +35,8 @@ pub struct ViewBase {
     /// Every view layer's WHERE over the base row, innermost first: (view, condition, whether
     /// a check option makes new rows satisfy it).
     pub conds: Vec<(String, Expr, bool)>,
+    /// What each of `conds` needs, as `ViewCol::needs`.
+    pub cond_needs: Vec<Perms>,
     /// The views written through, outermost first, each with its columns' places in the
     /// relation under it (and why a column has none).
     pub layers: Vec<(Arc<ViewDef>, Vec<Option<usize>>, Vec<&'static str>)>,
@@ -332,9 +338,10 @@ impl Binder<'_, '_> {
                 pos += 1;
             }
         }
-        // Bind the view's select list and WHERE over the base row, as the view owner, without
-        // the column reads counting as SELECTs.
-        let saved_perms = self.perms.clone();
+        // Bind the view's select list and WHERE over the base row, as the view owner. The column
+        // reads don't count as SELECTs here (`require_view_reads`); what else each output and the
+        // WHERE need is kept for the statement (`require_view_bodies`).
+        let saved_perms = std::mem::take(&mut self.perms);
         let saved_as = self.check_as;
         self.check_as = if v.option("security_invoker") {
             self.definer
@@ -347,14 +354,20 @@ impl Binder<'_, '_> {
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
         let r = (|| -> Result<_> {
-            let targets =
-                self.in_clause(super::Clause::Select, |b| b.bind_targets(&targets_list))?;
+            let mut targets = Vec::new();
+            for item in &targets_list {
+                let (bound, needs) = self.needing(inner_view.as_ref(), |b| {
+                    b.in_clause(super::Clause::Select, |b| b.bind_targets(std::slice::from_ref(item)))
+                })?;
+                let needs = Arc::new(needs);
+                targets.extend(bound.into_iter().map(|t| (t, needs.clone())));
+            }
             let st = std::mem::take(&mut self.level().st);
             let cond = match s.where_clause.as_deref() {
-                Some(w) => {
-                    let e = self.in_clause(super::Clause::Where, |b| b.bind_expr(w))?;
-                    Some(self.coerce_bool(e, "WHERE")?)
-                }
+                Some(w) => Some(self.needing(inner_view.as_ref(), |b| {
+                    let e = b.in_clause(super::Clause::Where, |b| b.bind_expr(w))?;
+                    b.coerce_bool(e, "WHERE")
+                })?),
                 None => None,
             };
             Ok((targets, st, cond))
@@ -380,7 +393,7 @@ impl Binder<'_, '_> {
         let under: Vec<Option<usize>> = targets
             .iter()
             .enumerate()
-            .map(|(k, t)| match &inner_view {
+            .map(|(k, (t, _))| match &inner_view {
                 _ if sys_cols.contains(&k) => None,
                 Some(_) => names_under.get(k).copied().flatten(),
                 None => match &t.expr {
@@ -393,13 +406,14 @@ impl Binder<'_, '_> {
             .into_iter()
             .zip(&v.columns)
             .enumerate()
-            .map(|(k, (t, (name, ty)))| {
+            .map(|(k, ((t, needs), (name, ty)))| {
                 if sys_cols.contains(&k) {
                     return ViewCol {
                         name: name.clone(),
                         expr: Expr::null(ty.clone()),
                         base: None,
                         why: SYSTEM_COLUMN,
+                        needs,
                     };
                 }
                 let base_col = match &t.expr {
@@ -411,6 +425,7 @@ impl Binder<'_, '_> {
                     expr: t.expr,
                     base: base_col,
                     why: NON_COLUMN,
+                    needs,
                 }
             })
             .collect();
@@ -422,23 +437,69 @@ impl Binder<'_, '_> {
             .map(|k| if sys_cols.contains(&k) { SYSTEM_COLUMN } else { NON_COLUMN })
             .collect();
         let mut layers = vec![(v.clone(), under, whys)];
-        let mut conds = match inner_view {
+        let (mut conds, mut cond_needs) = match inner_view {
             Some(iv) => {
                 layers.extend(iv.layers);
-                iv.conds
+                (iv.conds, iv.cond_needs)
             }
-            None => Vec::new(),
+            None => Default::default(),
         };
-        if let Some(c) = cond {
+        if let Some((c, needs)) = cond {
             conds.push((v.name.clone(), c, cascaded || v.check_option.is_some()));
+            cond_needs.push(needs);
         }
         Ok(Ok(ViewBase {
             view: v.clone(),
             base,
             cols: cols_out,
             conds,
+            cond_needs,
             layers,
         }))
+    }
+
+    /// Binds a part of a view's query over the relation under it, with what it needs besides that
+    /// relation. Under it is the view `under`, if any: what each column of that needs which is read,
+    /// too. (Of a relation nothing is noted unless it is required: that view's columns are noted at an
+    /// entry of its own.)
+    fn needing<R>(&mut self, under: Option<&ViewBase>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
+        let outer = std::mem::take(&mut self.perms);
+        if let Some(u) = under {
+            self.require_rel(u.view.oid, 0);
+        }
+        let r = f(self);
+        if let Some(u) = under {
+            self.require_view_outputs(u);
+            self.perms.rels.retain(|p| p.privs != 0);
+        }
+        let needs = std::mem::replace(&mut self.perms, outer);
+        Ok((r?, needs))
+    }
+
+    /// What the outputs of `vb` need that the statement read (`note_col`).
+    fn require_view_outputs(&mut self, vb: &ViewBase) {
+        let as_user = self.check_as;
+        let Some(read) = self.perms.rels.iter().find(|p| p.oid == vb.view.oid && p.as_user == as_user).map(|p| p.select_cols.clone()) else {
+            return;
+        };
+        for (k, c) in vb.cols.iter().enumerate() {
+            if read.contains(&(k as i16 + 1)) {
+                self.perms.add(&c.needs);
+            }
+        }
+    }
+
+    /// What a write through updatable view `vb`, all of it bound, needs of the views' queries, whose
+    /// range tables come with what the rewriter takes from them (rewriteTargetView): of each output
+    /// read, and of the views' conditions, an INSERT's only where a check option has them
+    /// (`insert`).
+    pub(crate) fn require_view_bodies(&mut self, vb: &ViewBase, insert: bool) {
+        self.require_view_outputs(vb);
+        for (c, needs) in vb.conds.iter().zip(&vb.cond_needs) {
+            if c.2 || !insert {
+                self.perms.add(needs);
+            }
+        }
     }
 }
 

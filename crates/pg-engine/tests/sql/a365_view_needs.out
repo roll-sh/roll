@@ -1,0 +1,374 @@
+> CREATE ROLE a365p_a
+-- CREATE ROLE
+
+> CREATE ROLE a365p_b
+-- CREATE ROLE
+
+> CREATE SCHEMA a365v AUTHORIZATION a365p_a
+-- CREATE SCHEMA
+
+> CREATE SCHEMA a365x
+-- CREATE SCHEMA
+
+> SET search_path = a365x
+-- SET
+
+> GRANT ALL ON SCHEMA a365x TO a365p_a, a365p_b
+-- GRANT
+
+> GRANT ALL ON SCHEMA a365v TO a365p_b
+-- GRANT
+
+> CREATE TABLE pub (id int PRIMARY KEY, b int)
+-- CREATE TABLE
+
+> INSERT INTO pub VALUES (1,1),(2,2)
+-- INSERT 0 2
+
+> GRANT ALL ON pub TO PUBLIC
+-- GRANT
+
+> CREATE TABLE secret (k int, w int)
+-- CREATE TABLE
+
+> INSERT INTO secret VALUES (1,11),(2,22)
+-- INSERT 0 2
+
+> CREATE FUNCTION hushv(int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN $1 + 100; END'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION hushv FROM PUBLIC
+-- REVOKE
+
+> SET ROLE a365p_a
+-- SET
+
+> CREATE VIEW a365v.vj AS SELECT id, b, (SELECT w FROM secret WHERE k = pub.b) w FROM pub
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vf AS SELECT id, b, hushv(b) h FROM pub
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vw AS SELECT id, b FROM pub WHERE EXISTS (SELECT FROM secret WHERE k = b)
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vc AS SELECT id, b FROM pub WHERE EXISTS (SELECT FROM secret WHERE k = b) WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vfw AS SELECT id, b FROM pub WHERE hushv(b) > 0
+-- CREATE VIEW
+
+> CREATE VIEW a365v.v2 AS SELECT id, b, w AS ww, 1 AS one FROM a365v.vj
+-- CREATE VIEW
+
+> CREATE VIEW a365v.v3 AS SELECT id, b, ww + 1 AS w3 FROM a365v.v2
+-- CREATE VIEW
+
+> CREATE VIEW a365v.v4 AS SELECT id, b FROM a365v.vw WHERE b > 0
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vi WITH (security_invoker) AS SELECT id, b, (SELECT w FROM secret WHERE k = pub.b) w FROM pub
+-- CREATE VIEW
+
+> CREATE VIEW a365v.vq AS SELECT id, b FROM pub WHERE id IN (SELECT k FROM secret)
+-- CREATE VIEW
+
+> GRANT ALL ON ALL TABLES IN SCHEMA a365v TO a365p_b
+-- GRANT
+
+> UPDATE a365v.vj SET id = id RETURNING w
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vj SET id = id RETURNING id
+id:int4
+1
+2
+-- UPDATE 2
+
+> UPDATE a365v.vj SET id = id RETURNING *
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vj SET id = id RETURNING vj
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vj SET id = id RETURNING old.w, new.w
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vj SET id = id WHERE w = 11
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vj SET b = w
+ERROR 42501: permission denied for table secret
+
+> DELETE FROM a365v.vj WHERE id = 77
+-- DELETE 0
+
+> DELETE FROM a365v.vj WHERE id = 77 AND w = 1
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vj (id, b) VALUES (3, 3)
+-- INSERT 0 1
+
+> INSERT INTO a365v.vj (id, b) VALUES (4, 1) RETURNING w
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vj (id, b) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = excluded.w
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vj (id, b) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = vj.w
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vj (id, b) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 1
+-- INSERT 0 1
+
+> MERGE INTO a365v.vj USING (VALUES (1)) s(k) ON vj.id = s.k WHEN MATCHED THEN UPDATE SET b = 1
+-- MERGE 1
+
+> MERGE INTO a365v.vj USING (VALUES (1)) s(k) ON vj.id = s.k WHEN MATCHED THEN UPDATE SET b = 1 RETURNING w
+ERROR 42501: permission denied for table secret
+
+> MERGE INTO a365v.vj USING (VALUES (1)) s(k) ON vj.w = s.k WHEN MATCHED THEN DELETE
+ERROR 42501: permission denied for table secret
+
+> WITH x AS (UPDATE a365v.vj SET id = id RETURNING w) SELECT * FROM x
+ERROR 42501: permission denied for table secret
+
+> EXPLAIN (COSTS OFF) UPDATE a365v.vj SET id = id RETURNING w
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vf SET id = id RETURNING h
+ERROR 42501: permission denied for function hushv
+
+> UPDATE a365v.vf SET id = id RETURNING id
+id:int4
+1
+2
+3
+-- UPDATE 3
+
+> UPDATE a365v.vfw SET id = id
+ERROR 42501: permission denied for function hushv
+
+> INSERT INTO a365v.vfw VALUES (10, 10)
+-- INSERT 0 1
+
+> UPDATE a365v.vw SET b = b
+ERROR 42501: permission denied for table secret
+
+> DELETE FROM a365v.vw WHERE id = 77
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vw VALUES (5, 1)
+-- INSERT 0 1
+
+> MERGE INTO a365v.vw USING (VALUES (1)) s(k) ON vw.id = s.k WHEN MATCHED THEN UPDATE SET b = 1
+ERROR 42501: permission denied for table secret
+
+> MERGE INTO a365v.vw USING (VALUES (1)) s(k) ON vw.id = s.k WHEN NOT MATCHED THEN INSERT VALUES (6, 1)
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vw VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 1
+-- INSERT 0 1
+
+> INSERT INTO a365v.vw VALUES (1, 1) ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> UPDATE a365v.vc SET b = 1
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vc VALUES (7, 1)
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.vc VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vq SET b = b
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.v4 SET b = b
+ERROR 42501: permission denied for table secret
+
+> INSERT INTO a365v.v4 VALUES (8, 1)
+-- INSERT 0 1
+
+> UPDATE a365v.v2 SET id = id RETURNING id
+id:int4
+1
+10
+2
+3
+5
+8
+-- UPDATE 6
+
+> UPDATE a365v.v2 SET id = id RETURNING one
+one:int4
+1
+1
+1
+1
+1
+1
+-- UPDATE 6
+
+> UPDATE a365v.v2 SET id = id RETURNING ww
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.v3 SET id = id RETURNING id
+id:int4
+1
+10
+2
+3
+5
+8
+-- UPDATE 6
+
+> UPDATE a365v.v3 SET id = id RETURNING w3
+ERROR 42501: permission denied for table secret
+
+> RESET ROLE
+-- RESET
+
+> GRANT SELECT ON secret TO a365p_b
+-- GRANT
+
+> GRANT EXECUTE ON FUNCTION hushv TO a365p_b
+-- GRANT
+
+> SET ROLE a365p_b
+-- SET
+
+> UPDATE a365v.vj SET id = id RETURNING w
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vi SET id = id RETURNING w
+w:int4
+11
+11
+11
+22
+NULL
+NULL
+-- UPDATE 6
+
+> UPDATE a365v.vf SET id = id RETURNING h
+h:int4
+101
+101
+101
+102
+103
+110
+-- UPDATE 6
+
+> UPDATE a365v.vw SET b = b
+ERROR 42501: permission denied for table secret
+
+> SET ROLE a365p_a
+-- SET
+
+> UPDATE a365v.vi SET id = id RETURNING w
+ERROR 42501: permission denied for table secret
+
+> RESET ROLE
+-- RESET
+
+> REVOKE ALL ON secret FROM a365p_b
+-- REVOKE
+
+> REVOKE ALL ON FUNCTION hushv FROM a365p_b
+-- REVOKE
+
+> GRANT SELECT ON secret TO a365p_a
+-- GRANT
+
+> GRANT EXECUTE ON FUNCTION hushv TO a365p_a
+-- GRANT
+
+> SET ROLE a365p_b
+-- SET
+
+> UPDATE a365v.vj SET id = id WHERE id < 3 RETURNING w
+w:int4
+11
+22
+-- UPDATE 2
+
+> UPDATE a365v.vi SET id = id WHERE id < 3 RETURNING w
+ERROR 42501: permission denied for table secret
+
+> UPDATE a365v.vf SET id = id WHERE id < 3 RETURNING h
+ERROR 42501: permission denied for function hushv
+
+> UPDATE a365v.vw SET b = b WHERE id < 3
+-- UPDATE 2
+
+> UPDATE a365v.v3 SET b = b WHERE id < 3 RETURNING w3
+w3:int4
+12
+23
+-- UPDATE 2
+
+> PREPARE p AS UPDATE a365v.vj SET id = id WHERE id < 3 RETURNING w
+-- PREPARE
+
+> EXECUTE p
+w:int4
+11
+22
+-- UPDATE 2
+
+> RESET ROLE
+-- RESET
+
+> REVOKE SELECT ON secret FROM a365p_a
+-- REVOKE
+
+> SET ROLE a365p_b
+-- SET
+
+> EXECUTE p
+ERROR 42501: permission denied for table secret
+
+> RESET ROLE
+-- RESET
+
+> GRANT SELECT (k) ON secret TO a365p_a
+-- GRANT
+
+> SET ROLE a365p_b
+-- SET
+
+> UPDATE a365v.vw SET b = b WHERE id < 3
+-- UPDATE 2
+
+> UPDATE a365v.vj SET b = b WHERE id < 3 RETURNING w
+ERROR 42501: permission denied for table secret
+
+> RESET ROLE
+-- RESET
+
+> SET search_path = public
+-- SET
+
+> DROP SCHEMA a365x, a365v CASCADE
+NOTICE 00000: drop cascades to 13 other objects
+DETAIL: drop cascades to table a365x.pub
+DETAIL: drop cascades to table a365x.secret
+DETAIL: drop cascades to view a365v.vj
+DETAIL: drop cascades to view a365v.v2
+DETAIL: drop cascades to view a365v.v3
+DETAIL: drop cascades to view a365v.vw
+DETAIL: drop cascades to view a365v.v4
+DETAIL: drop cascades to view a365v.vc
+DETAIL: drop cascades to view a365v.vi
+DETAIL: drop cascades to view a365v.vq
+DETAIL: drop cascades to function a365x.hushv(integer)
+DETAIL: drop cascades to view a365v.vf
+DETAIL: drop cascades to view a365v.vfw
+-- DROP SCHEMA
+
+> DROP ROLE a365p_a, a365p_b
+-- DROP ROLE
+

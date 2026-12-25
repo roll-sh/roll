@@ -1108,6 +1108,9 @@ impl Binder<'_, '_> {
             }
             Ok(())
         })?;
+        if let Some(v) = &view {
+            self.require_view_bodies(v, true);
+        }
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
             rules,
@@ -3109,6 +3112,9 @@ impl Binder<'_, '_> {
         );
         self.merge_action = saved_action;
         let (returning, cols, old_new) = r?;
+        if let Some(v) = view {
+            self.require_view_bodies(v, false);
+        }
         let mut members = Vec::new();
         if inh {
             let my_temp = self.cat.schema_by_name("pg_temp").map(|s| s.oid);
@@ -3366,6 +3372,9 @@ impl Binder<'_, '_> {
             let width = super::optimize::width(&source);
             let (returning, cols, old_new) =
                 self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;
+            if let Some(v) = &view {
+                self.require_view_bodies(v, false);
+            }
             let mut rules = self.table_rules(&t)?;
             if let Some(v) = &view {
                 rules.view_checks = v.checks();
@@ -3506,6 +3515,9 @@ impl Binder<'_, '_> {
             let width = super::optimize::width(&source);
             let (returning, cols, old_new) =
                 self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;
+            if let Some(v) = &view {
+                self.require_view_bodies(v, false);
+            }
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.target_read;

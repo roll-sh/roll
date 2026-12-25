@@ -42173,6 +42173,18 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## What a view's query reads is asked for when something is written through it (agent 365, cand/a365-34, 2026-12-25)
+
+**A write through an automatically updatable view read any table.** `CREATE VIEW mine.v AS SELECT id, (SELECT w FROM secret WHERE k = pub.b) w FROM pub;
+UPDATE mine.v SET id = id RETURNING w` gave secret's rows to a role with no right to them: `view_update_layer` binds the view's outputs and WHERE as the
+view's owner and put the privileges it noted back, sub-selects and functions with them. 18.6 keeps each relation of the view with the statement, checked as
+the view's owner (the caller with security_invoker). Now each output and each WHERE keeps what it needs (`ViewCol::needs`, `ViewBase::cond_needs`), and
+`require_view_bodies` adds it once the statement is bound:
+- an output's, where the statement reads it (`note_col` of the view says so): RETURNING, WHERE, SET, EXCLUDED, a MERGE's ON and actions, a view above;
+- a WHERE's, for UPDATE, DELETE and MERGE; for an INSERT only with a check option. Functions as whoever runs the statement.
+Golden a365_view_needs. A plain SELECT of a view, INSTEAD OF triggers and rules were right (they bind the view's query whole). Different still: 18.6 doesn't
+ask for an output with a sub-select that a SELECT doesn't read; we refuse the statement.
+
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 
 `tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
