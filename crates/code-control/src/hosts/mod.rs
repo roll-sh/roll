@@ -119,7 +119,8 @@ pub struct Remote {
     /// Where git reaches it, without credentials.
     pub clone_url: String,
     pub mirror: MirrorView,
-    /// The host's default branch as last seen (resumes the mirror after a restart).
+    /// The host's commit on the default branch that roll's last contained (resumes the mirror after
+    /// a restart). The host may be past it, and an older rolld kept whatever a delivery named.
     #[serde(default)]
     pub remote_head: Option<String>,
     /// `false` once roll lost access (the connection was removed, the repository deleted).

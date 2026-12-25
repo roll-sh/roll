@@ -549,6 +549,10 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     fast-forward to it.
   - When both sides changed the same file, or history was rewritten, the mirror pauses with
     the paths in `mirror.error` until someone reconciles.
+  - The mirror pushes only what contains GitHub's commit. It reads that right before each push,
+    and looks at GitHub first when it starts with something to push (a restart, another node,
+    another default branch). When roll can't read its own history, or doesn't have GitHub's commit
+    yet, it waits and asks again.
   - roll's own mirror pushes coming back (`<slug>[bot]`) are ignored.
 - **Outbound** (`github/notify.rs`, sent from the durable delivery queue, once each):
   - Landing a change from a PR comments with the landed commit and closes the PR. It's closed,

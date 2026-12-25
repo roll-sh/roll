@@ -80,7 +80,8 @@ The rules are the same for every host. They are described in
   the default branch counts as landed history. It fast-forwards when roll has nothing newer.
   When both sides moved, roll makes a merge whose first parent is roll's head. When both sides
   changed the same file, or history was rewritten, the mirror pauses and `remote.mirror.error`
-  lists the paths.
+  lists the paths. The mirror never pushes over a commit roll's default branch doesn't contain,
+  after a restart either.
 - **Webhooks, then polling.** Where the host has webhooks, roll makes one on the repository that
   points at `/v1/code/hosts/hooks/<repo id>`, with a secret of its own. Each delivery is verified,
   recorded by the host's delivery id, and then handled, so a delivery sent twice is handled once.

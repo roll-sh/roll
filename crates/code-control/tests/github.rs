@@ -1145,6 +1145,185 @@ async fn push_to_github_main_is_ingested_and_merged() {
     .await;
 }
 
+/// roll with a connected acme/app, and someone who pushes to GitHub.
+struct Apart {
+    /// What roll runs by itself (the import, the mirror) runs here, so a restart ends it.
+    rt: Option<tokio::runtime::Runtime>,
+    g: GitHub,
+    a: App,
+    repo_id: String,
+    tmp: tempfile::TempDir,
+    w: std::path::PathBuf,
+}
+
+impl Apart {
+    /// With a quiet `mirror`, both sides can move apart.
+    async fn new(mirror: MirrorConfig) -> Self {
+        let g = github_mock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let w = seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let connected = rt.spawn(async move {
+            let a = app(None);
+            enable(&a, &g, mirror);
+            let repo_id = connect(&a).await;
+            (g, a, repo_id)
+        });
+        let (g, a, repo_id) = connected.await.unwrap();
+        Apart { rt: Some(rt), g, a, repo_id, tmp, w }
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git(self.tmp.path(), &self.w, args)
+    }
+
+    /// Someone commits `file` to `branch` on GitHub: the branch's commits before and after.
+    fn on_github(&self, branch: &str, file: &str, text: &str) -> (String, String) {
+        self.git(&["checkout", "-q", branch]);
+        let before = rev(self.tmp.path(), &self.w, branch);
+        write(&self.w, file, text);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "on github"]);
+        self.git(&["push", "-q", "origin", branch]);
+        (before, rev(self.tmp.path(), &self.w, branch))
+    }
+
+    /// GitHub tells `roll` of a push to its main.
+    async fn heard(&self, roll: &App, before: &str, after: &str) -> StatusCode {
+        let push = json!({
+            "ref": "refs/heads/main", "before": before, "after": after,
+            "repository": repo_json(&self.g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
+        });
+        hook(roll, "push", after, &push, SECRET).await
+    }
+
+    /// Where a branch is on GitHub.
+    fn github_has(&self, branch: &str) -> String {
+        self.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")]).split_whitespace().next().unwrap_or("").to_string()
+    }
+
+    fn pushes(&self) -> usize {
+        self.g.mock.receive_packs.load(Ordering::SeqCst)
+    }
+
+    /// What the repo's link keeps of GitHub's main, as an older rolld kept it: whatever a push
+    /// delivery named, brought in or not.
+    fn kept_by_an_older_rolld(&self, sha: &str) {
+        let sql = self.a.code.db.sql();
+        let link: String = sql.query_row("SELECT github FROM repos WHERE id = ?", [&self.repo_id], |r| r.get(0)).unwrap();
+        let mut link: Value = serde_json::from_str(&link).unwrap();
+        link["remote_head"] = json!(sha);
+        sql.execute("UPDATE repos SET github = ? WHERE id = ?", code_sql::params![link.to_string(), self.repo_id]).unwrap();
+    }
+
+    /// roll restarts (or the repo's next owner takes it), with a mirror that pushes at once.
+    fn restarted(&mut self) -> App {
+        self.rt.take().unwrap().shutdown_background();
+        let code = common::open_in(self.a.dir.path(), |_| {});
+        let b = App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() };
+        enable(&b, &self.g, fast_mirror());
+        b
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+async fn land_file(a: &App, file: &str, text: &str) {
+    a.ok("POST", "/v1/code/repos/acme/app/land", Some(json!({ "message": "roll side", "files": { file: { "content": text } } }))).await;
+}
+
+/// A mirror paused over a file both sides changed stays paused through a restart, saying why, and
+/// roll never pushes over GitHub's commit, however much lands. GitHub would take such a push (the
+/// mirror names the commit it replaces), so what counts is that none is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_mirror_never_pushes_over_githubs_commit_after_a_restart() {
+    let mut t = Apart::new(quiet_mirror()).await;
+    land_file(&t.a, "README.md", "# app (roll)\n").await;
+    let (before, theirs) = t.on_github("main", "README.md", "# app (github)\n");
+    assert!(t.heard(&t.a, &before, &theirs).await.is_success());
+    let paused = |v: Value| {
+        let m = &v["github"]["mirror"];
+        m["state"] == "paused" && m["error"].as_str().is_some_and(|e| e.contains("README.md"))
+    };
+    until("mirror paused", || async { paused(t.a.ok("GET", "/v1/code/repos/acme/app", None).await) }).await;
+    t.kept_by_an_older_rolld(&theirs);
+
+    let sent = t.pushes();
+    let b = t.restarted();
+    for i in 0..3 {
+        land_file(&b, &format!("more/{i}.txt"), "more\n").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!((t.pushes(), t.github_has("main")), (sent, theirs.clone()));
+        assert!(paused(b.ok("GET", "/v1/code/repos/acme/app", None).await));
+    }
+    // Nor would whoever starts next, an older rolld too: the link no longer says to replace it.
+    let kept = t.a.code.repo_by_id(&t.repo_id).unwrap().github.unwrap();
+    assert_ne!(kept["remote_head"], theirs.as_str());
+
+    // The way out: someone merges roll's main into GitHub's, and both go on from there.
+    t.git(&["fetch", "-q", &format!("{}/git/acme/app.git", b.serve().await), "main"]);
+    t.git(&["merge", "-q", "-X", "ours", "FETCH_HEAD", "-m", "both readmes"]);
+    t.git(&["push", "-q", "origin", "main"]);
+    let both = rev(t.tmp.path(), &t.w, "main");
+    assert!(t.heard(&b, &theirs, &both).await.is_success());
+    until("both go on", || async { b.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"] == both.as_str() }).await;
+    until("mirror ok", || async { mirror_state(&b.ok("GET", "/v1/code/repos/acme/app", None).await) == "ok" }).await;
+    assert_eq!(t.github_has("main"), both);
+}
+
+/// GitHub's push was heard and couldn't be brought in before roll restarted: nothing is pushed
+/// while roll doesn't have the commit. Once it's merged in, the mirror goes on with both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_heard_but_not_brought_in_is_kept_through_a_restart() {
+    let mut t = Apart::new(quiet_mirror()).await;
+    t.g.mock.fail_fetches.store(true, Ordering::SeqCst);
+    let (before, theirs) = t.on_github("main", "docs/theirs.md", "theirs\n");
+    assert_ne!(t.heard(&t.a, &before, &theirs).await, StatusCode::OK);
+    land_file(&t.a, "roll.txt", "roll\n").await;
+    t.kept_by_an_older_rolld(&theirs);
+
+    let sent = t.pushes();
+    let b = t.restarted();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(t.pushes(), sent, "nothing is pushed while roll doesn't have GitHub's commit");
+
+    t.g.mock.fail_fetches.store(false, Ordering::SeqCst);
+    assert_eq!(t.github_has("main"), theirs);
+    b.code.github_reconcile_now(&t.repo_id).await.unwrap();
+    let head = b.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].as_str().unwrap().to_string();
+    until("GitHub has both sides", || async { t.github_has("main") == head }).await;
+    t.git(&["pull", "-q", "origin", "main"]);
+    for (file, text) in [("docs/theirs.md", "theirs\n"), ("roll.txt", "roll\n")] {
+        assert_eq!(std::fs::read_to_string(t.w.join(file)).unwrap(), text);
+    }
+    until("mirror ok", || async { mirror_state(&b.ok("GET", "/v1/code/repos/acme/app", None).await) == "ok" }).await;
+}
+
+/// Another default branch is mirrored from where GitHub has *it*: not from where GitHub had the old
+/// one, and not over a commit roll never heard of. The old one stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_default_branch_is_mirrored_from_where_github_has_it() {
+    let t = Apart::new(fast_mirror()).await;
+    let main = t.github_has("main");
+    let (_, theirs) = t.on_github("feature", "docs/theirs.md", "theirs\n");
+    let sent = t.pushes();
+    t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
+    land_file(&t.a, "roll.txt", "roll\n").await;
+    until("the mirror stops", || async { mirror_state(&t.a.ok("GET", "/v1/code/repos/acme/app", None).await) == "paused" }).await;
+    assert_eq!((t.pushes(), t.github_has("feature")), (sent, theirs));
+
+    t.a.code.github_reconcile_now(&t.repo_id).await.unwrap();
+    let head = t.a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].as_str().unwrap().to_string();
+    until("GitHub has both sides", || async { t.github_has("feature") == head }).await;
+    assert_eq!(t.github_has("main"), main);
+}
+
 /// Reviews both ways: GitHub reviews and inline comments (CodeRabbit, Greptile, people) become the
 /// change's reviews and threads; reviews and comments made in roll go to the pull request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -119,7 +119,8 @@ pub struct Link {
     pub url: String,
     pub default_branch_protected: Option<bool>,
     pub mirror: MirrorView,
-    /// GitHub's default branch as last seen (resumes the mirror after a restart).
+    /// GitHub's commit on the default branch that roll's last contained (resumes the mirror after
+    /// a restart). GitHub may be past it, and an older rolld kept whatever a delivery named.
     #[serde(default)]
     pub remote_head: Option<String>,
     /// `false` once the App lost access (uninstalled, suspended, repo removed).

@@ -7,6 +7,7 @@ use crate::Code;
 use crate::hosts::MirrorView;
 use crate::hosts::ingest::Endpoint;
 use crate::hosts::mirror::{PushError, Target, push, start_in};
+use crate::model::RepoRow;
 use code_forge::{HostKind, MirrorConfig};
 use code_git::Credentials;
 use std::sync::Arc;
@@ -30,9 +31,8 @@ impl Target for GitHubTarget {
         self.0.git.clone()
     }
 
-    fn link(&self, code: &Code, repo: &str) -> Option<(Option<String>, bool)> {
-        let r = code.db.repo_by_id(repo).ok().flatten()?;
-        link_of(&r).map(|l| (l.remote_head, l.connected))
+    fn remote_head(&self, r: &RepoRow) -> Option<Option<String>> {
+        link_of(r).map(|l| l.remote_head)
     }
 
     async fn endpoint(&self, code: &Code, repo: &str) -> Result<Endpoint, String> {
@@ -74,6 +74,11 @@ pub(crate) fn observed(code: &Code, repo_id: &str, sha: Option<String>) {
 /// Push commit `to` as branch `branch` of a connected repo's GitHub side (a change opened as a
 /// pull request: `chatops::github`'s `github.pr`), over whatever the branch is there now.
 /// `Err((transient, why))`.
+///
+/// This can replace someone's commits: a change made from a branch pushed to GitHub keeps that
+/// branch's name, so a commit pushed there that roll hasn't brought in yet is replaced by the
+/// change's head. It's never the default branch, and a change that has its pull request already
+/// never gets here.
 pub(crate) async fn push_branch(code: &Code, repo: &str, branch: &str, to: &str) -> Result<(), (bool, String)> {
     let hub = code.github_hub().ok_or((false, "the GitHub App isn't configured".to_string()))?;
     let name = format!("refs/heads/{branch}");

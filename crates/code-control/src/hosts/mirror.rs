@@ -1,11 +1,20 @@
 //! roll → a host: the default branch, pushed as one fast-forward that carries every landing
 //! since the last push. `code_forge::Mirror` decides when; [`run`] does the pushing, for every
 //! host (GitHub's App through its own [`Target`]).
+//!
+//! It never pushes over commits roll doesn't have. Whatever the link says about the host is from
+//! before (a restart, another node, another default branch), so the first push of a run waits for a
+//! look at the host's branch, and `Mirror::poll` answers a push only once roll's head is read to
+//! contain the host's commit. The link keeps the host's commit only once roll's head contains it,
+//! so whoever starts from it next (an older rolld too) names one the host refuses to replace when
+//! it has moved on.
 
 use super::ingest::Endpoint;
 use super::{MirrorView, remote_of, update_remote};
 use crate::Code;
 use crate::db::now;
+use crate::model::RepoRow;
+use code_forge::mirror::Unknown;
 use code_forge::{BlockedKind, HostKind, Mirror, MirrorAction, MirrorConfig, PushFailure};
 use code_git::{Object, ObjectId, RefUpdate};
 use code_store::Oid;
@@ -25,8 +34,8 @@ pub(crate) trait Target: Send + Sync + 'static {
     fn kind(&self) -> HostKind;
     fn config(&self) -> MirrorConfig;
     fn git(&self) -> code_git::Client;
-    /// The link's remote head and whether it's connected; `None`: the repo has no link.
-    fn link(&self, code: &Code, repo: &str) -> Option<(Option<String>, bool)>;
+    /// The host's commit the repo's link keeps; `None`: the repo has no link.
+    fn remote_head(&self, r: &RepoRow) -> Option<Option<String>>;
     /// Where to push, with fresh credentials; `Err` (why) while it can't.
     async fn endpoint(&self, code: &Code, repo: &str) -> Result<Endpoint, String>;
     /// Read-modify-write the link's mirror view and remote head (`f` gets whether it's still
@@ -55,110 +64,204 @@ pub(crate) fn start_in(code: &Arc<Code>, target: Arc<dyn Target>, mirrors: &park
     code.track(repo_id, task.abort_handle());
 }
 
-/// "Is `a` an ancestor of `d`?" over roll's history, by git commit id.
-fn ancestry<'a>(code: &'a Code, repo: &'a str) -> impl Fn(&str, &str) -> bool + 'a {
+/// "Is `a` an ancestor of `d`?" over roll's history, by git commit id. A read that failed and a
+/// commit roll doesn't have are no answer, never a "no".
+fn ancestry<'a>(code: &'a Code, repo: &'a str) -> impl Fn(&str, &str) -> Result<bool, Unknown> + 'a {
     move |a, d| {
-        let cs = |s: &str| ObjectId::from_hex(s.as_bytes()).and_then(|o| code.store.changeset_of_git(repo, &Oid(o.0)).ok().flatten());
-        match (cs(a), cs(d)) {
-            (Some(a), Some(d)) => code.store.is_ancestor(repo, &a, &d).unwrap_or(false),
-            _ => false,
-        }
+        let unread = |e: anyhow::Error| {
+            tracing::warn!(repo = %repo, error = %format!("{e:#}"), "reading history for the mirror; trying again");
+            Unknown::Unread
+        };
+        let cs = |s: &str| {
+            let oid = ObjectId::from_hex(s.as_bytes()).ok_or(Unknown::Missing)?;
+            code.store.changeset_of_git(repo, &Oid(oid.0)).map_err(unread)?.ok_or(Unknown::Missing)
+        };
+        code.store.is_ancestor(repo, &cs(a)?, &cs(d)?).map_err(unread)
     }
 }
 
+/// What a run starts from.
+struct Start {
+    default_ref: String,
+    /// roll's head of it, as a git commit id.
+    head: Option<String>,
+    /// The host's commit the link keeps.
+    host: Option<String>,
+}
+
+/// `Ok(None)`: the repo is gone, or has no link. `Err`: it couldn't be read.
+fn start_of(code: &Code, target: &dyn Target, repo: &str) -> anyhow::Result<Option<Start>> {
+    let Some(r) = code.db.repo_by_id(repo)? else { return Ok(None) };
+    let Some(host) = target.remote_head(&r) else { return Ok(None) };
+    let head = match code.head(&r)? {
+        Some(h) => Some(code.store.derive_git(repo, &h)?.0.hex()),
+        None => None,
+    };
+    Ok(Some(Start { default_ref: code_store::full_ref(&r.default_branch), head, host }))
+}
+
+/// Where the host's `ref_name` is right now (`None`: it isn't there).
+async fn look(code: &Code, target: &dyn Target, git: &code_git::Client, repo: &str, ref_name: &str) -> Result<Option<String>, String> {
+    let ep = target.endpoint(code, repo).await?;
+    let refs = git.ls_refs(&ep.url, ep.creds.as_ref()).await.map_err(|e| e.to_string())?;
+    Ok(refs.get(ref_name).map(|r| r.oid.to_hex()))
+}
+
 pub(crate) enum PushError {
-    /// Not a fast-forward: where the host's ref is now, if it could be read.
+    /// Not a fast-forward: where the host's ref is now (`None`: it isn't there).
     Rejected(Option<String>),
     Transient(String),
 }
 
 async fn run(code: Arc<Code>, target: Arc<dyn Target>, repo_id: String, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-    let Ok(r) = code.repo_by_id(&repo_id) else { return };
-    let Some((remote_head, _)) = target.link(&code, &repo_id) else { return };
-    let mut default_ref = code_store::full_ref(&r.default_branch);
+    // From before the first read, so no landing falls between the two.
     let mut landed = code.store.subscribe(&repo_id);
-    let mut m = Mirror::new(target.config(), remote_head);
     let anc = ancestry(&code, &repo_id);
-    // Whatever landed while nobody was pushing (during the import, or before a restart).
-    if let Ok(Some(h)) = code.head(&r)
-        && let Ok((commit, _)) = code.store.derive_git(&repo_id, &h)
-    {
-        m.landed(commit.hex(), Instant::now());
-        m.resolve(&anc);
-    }
     let git = target.git();
+    let config = target.config();
     let mut status = Status::default();
-    loop {
+    let mut unread = 0u32;
+    // Every pass starts from what's stored: the first, and one after the default branch was renamed.
+    let mut renamed = false;
+    'start: loop {
         // The repo moved to another node: its mirror runs there now.
-        if !code.owns_repo(&repo_id) {
+        if !code.owns_repo(&repo_id) || rx.is_closed() {
             return;
         }
-        let wait = match m.poll(Instant::now()) {
-            MirrorAction::Idle | MirrorAction::Blocked(_) => None,
-            MirrorAction::Wait(d) => Some(d),
-            MirrorAction::Push { from, to } => {
-                let pushed = match target.endpoint(&code, &repo_id).await {
-                    Ok(ep) => push(&code, &git, &ep, &repo_id, &default_ref, from.as_deref(), &to).await,
-                    Err(e) => Err(PushError::Transient(e)),
-                };
-                match pushed {
-                    Ok(()) => {
-                        m.push_succeeded(&to, Instant::now());
-                        let t = now();
-                        target.update(&code, &repo_id, &mut |view, head, _| {
-                            *head = Some(to.clone());
-                            view.last_push_at = Some(t);
-                        });
-                    }
-                    Err(PushError::Rejected(remote)) => m.push_failed(PushFailure::Rejected { remote }, Instant::now(), &anc),
-                    Err(PushError::Transient(e)) => {
-                        tracing::warn!(repo = %repo_id, error = %e, "mirroring to {}", target.kind().display());
-                        m.push_failed(PushFailure::Transient(e), Instant::now(), &anc)
-                    }
-                }
-                // The default branch may have been renamed.
-                if let Ok(r) = code.repo_by_id(&repo_id) {
-                    default_ref = code_store::full_ref(&r.default_branch);
-                }
-                status.write(&code, &*target, &repo_id, &m, false);
+        let start = match start_of(&code, &*target, &repo_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(repo = %repo_id, error = %format!("{e:#}"), "starting the mirror; trying again");
+                tokio::time::sleep(config.backoff_initial.saturating_mul(1 << unread.min(20)).min(config.backoff_max)).await;
+                unread += 1;
                 continue;
             }
         };
-        status.write(&code, &*target, &repo_id, &m, false);
-        tokio::select! {
-            ev = landed.recv() => match ev {
-                Ok(l) if l.ref_name == default_ref => {
-                    m.landed(l.git_commit.hex(), Instant::now());
-                    m.resolve(&anc);
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok(r) = code.repo_by_id(&repo_id)
-                        && let Ok(Some(h)) = code.head(&r)
-                        && let Ok((commit, _)) = code.store.derive_git(&repo_id, &h)
-                    {
-                        m.landed(commit.hex(), Instant::now());
-                        m.resolve(&anc);
+        unread = 0;
+        let default_ref = start.default_ref;
+        // What the link says about the host is from before. With something to push, the host is asked
+        // first, so nothing is said or pushed on an old word.
+        let mut looked = !renamed && start.head == start.host;
+        let mut kept = start.host.clone();
+        let mut m = Mirror::new(config.clone(), start.host);
+        // Whatever landed while nobody was pushing (during the import, or before a restart).
+        if let Some(head) = start.head {
+            m.landed(head, Instant::now());
+        }
+        loop {
+            if !code.owns_repo(&repo_id) {
+                return;
+            }
+            if !looked && m.status(Instant::now()).retry_in.is_none_or(|d| d.is_zero()) {
+                match look(&code, &*target, &git, &repo_id, &default_ref).await {
+                    Ok(host) => {
+                        m.remote_observed(host.as_deref(), &anc);
+                        looked = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(repo = %repo_id, error = %e, "looking at {} before mirroring", target.kind().display());
+                        m.push_failed(PushFailure::Transient(e), Instant::now(), &anc);
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            cmd = rx.recv() => match cmd {
-                Some(Cmd::Observed(sha)) => {
-                    m.remote_observed(sha.as_deref(), &anc);
-                    target.update(&code, &repo_id, &mut |_, head, _| *head = sha.clone());
+            }
+            let action = match looked {
+                true => m.poll(Instant::now(), &anc),
+                false => MirrorAction::Wait(m.status(Instant::now()).retry_in.unwrap_or_default()),
+            };
+            // The host's commit goes in the link only once roll's head contains it.
+            let mirrored = m.status(Instant::now()).mirrored;
+            if looked && mirrored != kept {
+                target.update(&code, &repo_id, &mut |_, head, _| *head = mirrored.clone());
+                kept = mirrored;
+            }
+            let wait = match action {
+                MirrorAction::Idle | MirrorAction::Blocked(_) => None,
+                MirrorAction::Wait(d) => Some(d),
+                MirrorAction::Push { from, to } => {
+                    // The default branch may have been renamed: `from` is about the old one.
+                    let pushed = match code.db.repo_by_id(&repo_id) {
+                        Ok(None) => return,
+                        Ok(Some(r)) if code_store::full_ref(&r.default_branch) != default_ref => {
+                            renamed = true;
+                            continue 'start;
+                        }
+                        Ok(Some(_)) => match target.endpoint(&code, &repo_id).await {
+                            Ok(ep) => push(&code, &git, &ep, &repo_id, &default_ref, from.as_deref(), &to).await,
+                            Err(e) => Err(PushError::Transient(e)),
+                        },
+                        Err(e) => Err(PushError::Transient(e.to_string())),
+                    };
+                    match pushed {
+                        Ok(()) => {
+                            m.push_succeeded(&to, Instant::now());
+                            let t = now();
+                            target.update(&code, &repo_id, &mut |view, head, _| {
+                                *head = Some(to.clone());
+                                view.last_push_at = Some(t);
+                            });
+                            kept = Some(to);
+                        }
+                        Err(PushError::Rejected(remote)) => m.push_failed(PushFailure::Rejected { remote }, Instant::now(), &anc),
+                        Err(PushError::Transient(e)) => {
+                            tracing::warn!(repo = %repo_id, error = %e, "mirroring to {}", target.kind().display());
+                            m.push_failed(PushFailure::Transient(e), Instant::now(), &anc)
+                        }
+                    }
+                    status.write(&code, &*target, &repo_id, &m, looked, false);
+                    continue;
                 }
-                None => break,
-            },
-            _ = tokio::time::sleep(wait.unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(if code.cluster().is_some() { 1 } else { 3600 }))) => {}
+            };
+            status.write(&code, &*target, &repo_id, &m, looked, false);
+            tokio::select! {
+                ev = landed.recv() => match ev {
+                    Ok(l) if l.ref_name == default_ref => {
+                        m.landed(l.git_commit.hex(), Instant::now());
+                        m.resolve(&anc);
+                    }
+                    // Another branch: after a rename it's the default one, and mirrored from here.
+                    Ok(l) => match code.db.repo_by_id(&repo_id) {
+                        Ok(Some(r)) if code_store::full_ref(&r.default_branch) == l.ref_name => {
+                            renamed = true;
+                            continue 'start;
+                        }
+                        Ok(_) => {}
+                        Err(_) => continue 'start,
+                    },
+                    // Landings were missed: roll's head is read again.
+                    Err(broadcast::error::RecvError::Lagged(_)) => match start_of(&code, &*target, &repo_id) {
+                        Ok(Some(s)) if s.default_ref == default_ref => {
+                            if let Some(head) = s.head {
+                                m.landed(head, Instant::now());
+                                m.resolve(&anc);
+                            }
+                        }
+                        Ok(Some(_)) => {
+                            renamed = true;
+                            continue 'start;
+                        }
+                        Ok(None) => return,
+                        Err(_) => continue 'start,
+                    },
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Observed(sha)) => m.remote_observed(sha.as_deref(), &anc),
+                    None => break,
+                },
+                _ = tokio::time::sleep(wait.unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(if code.cluster().is_some() { 1 } else { 3600 }))) => {}
+            }
         }
-    }
-    if code.owns_repo(&repo_id) {
-        status.write(&code, &*target, &repo_id, &m, true);
+        if code.owns_repo(&repo_id) {
+            status.write(&code, &*target, &repo_id, &m, looked, true);
+        }
+        return;
     }
 }
 
-/// Push `to` over `from` (the host's expected value) with every object the host doesn't have.
+/// Push `to` over `from` (the host's expected value) with every object the host doesn't have. The
+/// host drops whatever `from` has and `to` doesn't, so the default branch goes through [`run`]
+/// only, with what `Mirror::poll` answered.
 pub(crate) async fn push(code: &Code, git: &code_git::Client, ep: &Endpoint, repo: &str, ref_name: &str, from: Option<&str>, to: &str) -> Result<(), PushError> {
     let t = |e: &dyn std::fmt::Display| PushError::Transient(e.to_string());
     let new = ObjectId::from_hex(to.as_bytes()).ok_or_else(|| PushError::Transient(format!("bad commit {to}")))?;
@@ -187,9 +290,10 @@ pub(crate) async fn push(code: &Code, git: &code_git::Client, ep: &Endpoint, rep
         .unwrap_or_else(|| "push failed".into());
     let stale = ["non-fast-forward", "fetch first", "stale", "cannot lock ref", "failed to update ref", "already exists"];
     if stale.iter().any(|s| reason.contains(s)) {
-        // Where the host really is, so the mirror can tell a lost response from a real fork.
-        let remote = git.ls_refs(&ep.url, ep.creds.as_ref()).await.ok().and_then(|refs| refs.get(ref_name).map(|r| r.oid.to_hex()));
-        return Err(PushError::Rejected(remote));
+        // Where the host really is, so the mirror can tell a lost response from a real fork. A
+        // look that failed says nothing (never that the ref is gone).
+        let refs = git.ls_refs(&ep.url, ep.creds.as_ref()).await.map_err(|e| t(&e))?;
+        return Err(PushError::Rejected(refs.get(ref_name).map(|r| r.oid.to_hex())));
     }
     Err(PushError::Transient(reason))
 }
@@ -212,11 +316,12 @@ struct Status {
 }
 
 impl Status {
-    fn write(&mut self, code: &Code, target: &dyn Target, repo: &str, m: &Mirror, force: bool) {
+    /// `looked`: the host was asked since the run started (else what `m` says of it is from before).
+    fn write(&mut self, code: &Code, target: &dyn Target, repo: &str, m: &Mirror, looked: bool, force: bool) {
         let s = m.status(Instant::now());
         let behind = match (&s.head, &s.mirrored) {
             (Some(h), _) if s.mirrored.as_ref() == Some(h) => 0,
-            (Some(h), m) => {
+            (Some(h), mirrored) => {
                 let generation = |sha: &str| {
                     ObjectId::from_hex(sha.as_bytes())
                         .and_then(|o| code.store.changeset_of_git(repo, &Oid(o.0)).ok().flatten())
@@ -224,7 +329,8 @@ impl Status {
                         .map(|meta| meta.generation)
                 };
                 let head = generation(h).unwrap_or(0);
-                match m.as_deref().and_then(generation) {
+                let host = mirrored.as_deref().or(s.blocked.as_ref().map(|b| b.remote.as_str()));
+                match host.and_then(generation) {
                     Some(g) => head.saturating_sub(g),
                     None => head + 1,
                 }
@@ -232,12 +338,16 @@ impl Status {
             (None, _) => 0,
         };
         let host = target.kind().display();
+        let mut unsure = !looked;
         let (state, error) = if let Some(b) = &s.blocked {
-            let why = match b.kind {
-                BlockedKind::RemoteAhead => format!("{host} has commits roll hasn't ingested yet"),
-                BlockedKind::Diverged => format!("{host} and roll diverged"),
-            };
-            ("paused", Some(why))
+            match b.kind {
+                BlockedKind::RemoteAhead | BlockedKind::Missing => ("paused", Some(format!("{host} has commits roll hasn't ingested yet"))),
+                BlockedKind::Diverged => ("paused", Some(format!("{host} and roll diverged"))),
+                BlockedKind::Unread => {
+                    unsure = true;
+                    ("error", Some("roll couldn't read its own history just now; it tries again by itself".into()))
+                }
+            }
         } else if s.failures > 0 {
             ("error", s.last_error.clone())
         } else if behind > 0 {
@@ -258,13 +368,17 @@ impl Status {
             if !connected {
                 return;
             }
+            mirror.behind = view.behind;
+            // A pause holds until roll knows it's over, not until roll can't tell.
+            if unsure && mirror.state == "paused" && mirror.error.is_some() {
+                return;
+            }
             // A block the webhook side explained (which files overlap) keeps its explanation.
             let explained = view.state == "paused" && mirror.state == "paused" && mirror.error.is_some();
             if !explained {
                 mirror.error = view.error.clone();
             }
             mirror.state = view.state.clone();
-            mirror.behind = view.behind;
         });
         self.last = Some(view);
         self.written_at = Some(Instant::now());
@@ -294,9 +408,8 @@ impl Target for RemoteTarget {
         self.git.clone()
     }
 
-    fn link(&self, code: &Code, repo: &str) -> Option<(Option<String>, bool)> {
-        let r = code.db.repo_by_id(repo).ok().flatten()?;
-        remote_of(&r).map(|rm| (rm.remote_head, rm.connected))
+    fn remote_head(&self, r: &RepoRow) -> Option<Option<String>> {
+        remote_of(r).map(|rm| rm.remote_head)
     }
 
     async fn endpoint(&self, code: &Code, repo: &str) -> Result<Endpoint, String> {
