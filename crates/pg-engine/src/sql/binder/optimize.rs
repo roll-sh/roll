@@ -713,6 +713,12 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 (&lcoll, &rcoll),
                 &mut rewrites,
             );
+            // (Into a LATERAL right side, whose join's values enclose it: a constant that is a
+            // value of the query around is read one level further out there. The clauses pushed
+            // as written read none, `right_pushable`.)
+            if !params.is_empty() {
+                rpush = rpush.into_iter().map(enclosed).collect();
+            }
             // (A left join's key a constant replaced, reconsider_outer_join_clause's
             // constant TRUE: its nullable side's columns are an ON clause's still, which
             // reduce_outer_joins, run on the clauses as written, sees strict.)
@@ -831,7 +837,12 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     None => *h = Some((hl, hr)),
                 }
             }
-            let above = if kind == JoinKind::Left { oj_class_clauses(above, nleft, &all_parts) } else { above };
+            let (above, below) = if kind == JoinKind::Left { oj_class_clauses(above, nleft, &all_parts) } else { (above, Vec::new()) };
+            // (What the classes equate among the outer side's own columns.)
+            if let (Some(p), Plan::Join { left, .. }) = (and_all(below), &mut j) {
+                let l = std::mem::replace(Arc::make_mut(left), Plan::One);
+                *left = Arc::new(add_filter(cat, l, p));
+            }
             match and_all(above) {
                 Some(p) => Plan::Filter {
                     input: Arc::new(j),
@@ -2490,14 +2501,15 @@ fn nondet_pair(e: &Expr, nleft: usize) -> Option<(Expr, Expr)> {
 /// of their members (all the WHERE's equalities, in their order: process_equivalence),
 /// whose clauses Postgres derives at the join (generate_join_implied_equalities_normal): the
 /// members only the join computes equated in turn, the last with the first member of the
-/// outer side's (those among themselves go below), each clause reusing a written one over
+/// outer side's (those among themselves go below: the second list, of the outer side's row,
+/// where no written clause equates two of them), each clause reusing a written one over
 /// the same two members as it was written. Only classes of three or more members of one
 /// btree family without constants, and not when a qual is strict for the nullable side (the
 /// join is an inner one then); the derived clauses go after the other quals (the join's
 /// restrictions list them after its own clauses).
-fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> Vec<Expr> {
+fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
     if QUERY_RLS.with(|f| f.get()) || crate::sql::paths::strict_cols(all).iter().any(|&c| c >= nleft) {
-        return above;
+        return (above, Vec::new());
     }
     let member = |e: &Expr| {
         let mut ok = !e.columns().is_empty() && !e.is_volatile();
@@ -2543,7 +2555,7 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> Vec<Expr> {
     }
     let outer = |e: &Expr| e.columns().iter().all(|&c| c < nleft);
     let mut used = vec![false; above.len()];
-    let mut derived: Vec<Expr> = Vec::new();
+    let (mut derived, mut below): (Vec<Expr>, Vec<Expr>) = Default::default();
     for (ms, cs) in &classes {
         let olds: Vec<&Expr> = ms.iter().filter(|m| outer(m)).collect();
         let Some(f0) = ms.first().map(|m| fam(&m.ty())) else { continue };
@@ -2559,14 +2571,22 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> Vec<Expr> {
         }
         let mut chain: Vec<&Expr> = ms.iter().filter(|m| !outer(m)).collect();
         chain.extend(olds.first().copied());
+        // (The outer side's members in turn, after the join's own.)
+        let own = chain.len().saturating_sub(1);
+        chain.extend(olds.iter().copied().skip(1));
         let mut made = Vec::new();
-        for w in chain.windows(2) {
+        for (n, w) in chain.windows(2).enumerate() {
             let (a, b) = (w[0], w[1]);
             let written = cs.iter().find_map(|&i| {
                 let (x, y) = pair(&all[i])?;
                 ((x.same_as(a) && y.same_as(b)) || (x.same_as(b) && y.same_as(a))).then(|| all[i].clone())
             });
             let e = match written {
+                // (Below already, as written.)
+                Some(_) if n >= own => {
+                    made.push(None);
+                    continue;
+                }
                 Some(e) => e,
                 None => match crate::sql::func::resolve_binop("=", &a.ty(), &b.ty()) {
                     // (An operator taking the members as they are: no coercion.)
@@ -2580,22 +2600,24 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> Vec<Expr> {
                     _ => break,
                 },
             };
-            made.push(e);
+            made.push(Some(e));
         }
         if made.len() + 1 != chain.len() {
             continue;
         }
-        derived.extend(made);
+        let mut made = made.into_iter();
+        derived.extend(made.by_ref().take(own).flatten());
+        below.extend(made.flatten());
         for k in mine {
             used[k] = true;
         }
     }
     if derived.is_empty() {
-        return above;
+        return (above, Vec::new());
     }
     let mut out: Vec<Expr> = above.into_iter().enumerate().filter(|(i, _)| !used[*i]).map(|(_, e)| e).collect();
     out.extend(derived);
-    out
+    (out, below)
 }
 
 /// The restrictions an inner join's input already applies to its rows, over its output
@@ -3785,6 +3807,12 @@ fn push_lateral_union(cat: &Catalog, right: Plan, parts: &[Expr], nonnull: &[boo
         1 => Arc::try_unwrap(out.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
         _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None },
     })
+}
+
+/// Clause `e` of a join moved into its LATERAL right side: the values of the queries around
+/// are one level further out there.
+pub(crate) fn enclosed(e: Expr) -> Expr {
+    crate::sql::paths::deepen::expr(e)
 }
 
 fn right_pushable(e: &Expr, params: &[Expr]) -> bool {

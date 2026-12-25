@@ -42148,6 +42148,41 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Rows a claim of the planner lost (agent 365, cand/a365-26b, 2026-12-24)
+
+A fuzz review of -26 found eleven more causes of silently wrong rows, ten of them old. The checks below and
+eight campaigns (588,000 queries) found twelve more. All are fixed; `tests/sql/a365_class_rows.sql` has a query or more for each.
+- **A value of the query around read as another row's** (`paths/deepen.rs`, `Outer(l, k)`). A nested loop that passes
+  values in puts its row between, and a clause left at its level read the loop's value. Correlated `LEFT JOIN t ON
+  t.n = j.n AND t.d = o.d` under a BitmapAnd summed 19059 for 404415 (`Rel::own_param`); so did a filter below a loop
+  passing values into a join, a clause moved into a LATERAL item (`enclosed`), a LATERAL item over partitions or a UNION
+  ALL, and a bitmap scan inside `x <> ANY (SELECT .. LIMIT 1)` (`params_in_place` left `ScanPlan::access` alone).
+- **A CTE in order joined to a grouping of it gave 8 rows of 41**, default settings: planned sorted, run hashed, as the
+  run's estimate didn't know the CTE (`ExecCtx::cte_plans`).
+- A class's members aren't equal in a group with outer joins: such groups derive their inner joins' equalities
+  (`derive_equalities`), an expression side has a class of its own (`OWN_CLASS`), and two merge clauses never read two
+  columns of one class (`sorted_apart`). A self-join's sub-select clause was checked below an outer join.
+- **LEFT JOIN of a sub-select with an outer join and an EXISTS in it: 169 rows for 16**, default settings. The tree
+  brought back as bound wasn't reduced again (`plan_joins_with`), and an outer join's clause moved into a relation nulled
+  below it (`nulled_within`).
+- **`n NOT IN ($1, 1)` or `NOT IN (x, 1)` in a sub-select over partitions: 2 rows for 19.** Pruned with the list's `=`
+  (`partprune.rs`, since the first version), in a generic plan or for each outer row; constants were right.
+- An Incremental Sort counted on a Gather Merge that isn't run, or on a catalog's index scan in no order.
+- GROUP BY over two aliases of a table dropped a key (`relation_of`); IN / EXISTS in ON below a RIGHT JOIN widened the
+  row (`pull_up_parts`, `nested`); a whole row over USING; `oj_class_clauses`; IN under a nondeterministic collation.
+- A sub-select took the collation of a value passed into it (42P22, or another order). Plans, rows right: no Sort for
+  GROUP BY of a domain's column over a merge join on it; EXPLAIN and the run take the same sorted tree whatever its
+  aliases (the suite's XX000 on 5d13717780); `ORDER BY 1` and `bool = $1` are no values of a kept analysis.
+**Checks** (checked builds, `exec/widths.rs`): the rows of a merge join's inputs, an Incremental Sort's, and of any node
+that claims an order come in it; a value passed into a join or a sub-select is there and of the type its reader names.
+Every build: a merge join ends early only where a Sort or an index makes the order, and sorts an input that isn't.
+**Tools**: `random-queries.py` (the reviewer's generator) and `random-joins.py --shapes wide` in the full suite.
+Open: EXISTS over a set operation or DISTINCT ON is 100 times slower than 18.6 per outer row; MERGE and a FULL JOIN across
+date and timestamp run where 18.6 says 0A000; a join clause with a value of the query around isn't moved into a LATERAL
+item (18.6 does); two values of one type, one level apart, pass the check; a query of the generator spins past
+statement_timeout (constructs seed 180904000, query 84; old). TPC-H 22 at SF 0.05, plain dist against -26, both
+orders: instructions +0.06% / +0.07%, cycles -0.11% / +0.28%, q15 +2.9% instructions (not profiled).
+
 ## Rows an ALTER leaves alone (agent 365, cand/a365-27, 2026-12-24)
 
 An UPDATE by ctid changed 0 rows after ALTER TYPE. An ALTER 18.6 makes without a rewrite (the same type, a longer

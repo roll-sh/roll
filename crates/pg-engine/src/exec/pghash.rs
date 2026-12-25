@@ -1105,7 +1105,12 @@ pub fn presorted_keys(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super
     if let Some(r) = PRESORTED.with_borrow(|m| m.get(&key).map(|e| e.1)) {
         return r;
     }
-    let r = crate::sql::explain::run_estimate(plan, ctx).presorted;
+    let mut r = crate::sql::explain::run_estimate(plan, ctx).presorted;
+    // (Below a Gather Merge that isn't run, the engine reads the input as its serial plan does:
+    // only the order that one has.)
+    if r > 0 && crate::sql::paths::parallel::ParCfg::read(ctx).enabled().is_some() {
+        r = r.min(crate::sql::explain::estimate_serial(plan, ctx).presorted);
+    }
     PRESORTED.with_borrow_mut(|m| {
         if m.len() >= PRESORTED_MAX {
             m.retain(|_, (w, _)| w.strong_count() > 0);

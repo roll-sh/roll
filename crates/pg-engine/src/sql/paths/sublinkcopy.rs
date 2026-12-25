@@ -142,6 +142,14 @@ fn copy_ids(s: &mut crate::sql::expr::Subquery, fresh: &mut std::collections::Ha
 
 /// Every expression of a plan tree (not of its sub-selects' plans), mutably.
 pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
+    node_exprs_mut(p, f);
+    for c in crate::sql::explain::plan_inputs_mut(p) {
+        plan_exprs_mut(Arc::make_mut(c), f);
+    }
+}
+
+/// The expressions of plan node `p` itself.
+pub(crate) fn node_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
     use crate::sql::plan::{Access, BitmapQual, ConflictAction, IndexBounds, OnConflict};
     fn bounds(b: &mut IndexBounds, f: &mut dyn FnMut(&mut Expr)) {
         b.eq.iter_mut().for_each(&mut *f);
@@ -182,6 +190,10 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
             if let Some(x) = &mut s.current_of {
                 f(x);
             }
+            if let Some(t) = &mut s.sample {
+                f(&mut t.percent);
+                t.repeatable.iter_mut().for_each(&mut *f);
+            }
             if let Some((_, b)) = &mut s.index {
                 bounds(b, f);
             }
@@ -198,7 +210,16 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
                 _ => {}
             }
         }
-        Plan::SysScan { filter: Some(x), .. } => f(x),
+        Plan::SysScan { filter, path, .. } => {
+            filter.iter_mut().for_each(&mut *f);
+            if let Some(p) = path {
+                let mut scan = Plan::Scan(Box::new(p.scan.clone()));
+                node_exprs_mut(&mut scan, f);
+                if let Plan::Scan(s) = scan {
+                    Arc::make_mut(p).scan = *s;
+                }
+            }
+        }
         Plan::FunctionScan { calls, .. } => calls.iter_mut().flat_map(|c| c.args.iter_mut()).for_each(&mut *f),
         Plan::PlCall { args, .. } => args.iter_mut().for_each(&mut *f),
         Plan::Filter { pred, .. } => f(pred),
@@ -210,7 +231,7 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
         Plan::Agg { groups, aggs, .. } => {
             groups.iter_mut().for_each(&mut *f);
             for a in aggs {
-                a.args.iter_mut().for_each(&mut *f);
+                a.args.iter_mut().chain(&mut a.direct).chain(a.order_by.iter_mut().map(|k| &mut k.expr)).for_each(&mut *f);
                 if let Some(x) = &mut a.filter {
                     f(x);
                 }
@@ -228,7 +249,11 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
                 c.partition_by.iter_mut().chain(&mut c.order_by).for_each(|k| f(&mut k.expr));
             }
         }
-        Plan::Limit { limit, offset, .. } => limit.iter_mut().chain(offset.iter_mut()).for_each(&mut *f),
+        Plan::Limit { limit, offset, with_ties, .. } => {
+            let ties = with_ties.iter_mut().flatten().map(|k| &mut k.expr);
+            limit.iter_mut().chain(offset.iter_mut()).chain(ties).for_each(&mut *f);
+        }
+        Plan::Distinct { on: Some(on), .. } => on.iter_mut().for_each(&mut *f),
         Plan::Join { cond, hash, params, .. } => {
             if let Some(c) = cond {
                 f(c);
@@ -248,9 +273,6 @@ pub(crate) fn plan_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
             i.returning.iter_mut().for_each(&mut *f);
         }
         _ => {}
-    }
-    for c in crate::sql::explain::plan_inputs_mut(p) {
-        plan_exprs_mut(Arc::make_mut(c), f);
     }
 }
 

@@ -757,9 +757,17 @@ impl Gen<'_> {
                         }
                         return Match::Contradict;
                     }
-                    clauses.push(Expr::Call(f.clone(), vec![(**x).clone(), v.clone()], DataType::Bool));
+                    // (The elements' operators are the list's `=`, NOT IN's as well, which is
+                    // `x <> a AND x <> b`: only the name is read here.)
+                    let mut op = f.clone();
+                    if *neg {
+                        if op.name != "=" {
+                            return Match::Unsupported;
+                        }
+                        std::sync::Arc::make_mut(&mut op).name = "<>";
+                    }
+                    clauses.push(Expr::Call(op, vec![(**x).clone(), v.clone()], DataType::Bool));
                 }
-                // (NOT IN compares with `<>`: the element functions already are.)
                 self.elem_steps(clauses, !*neg)
             }
             Expr::IsNull(x, not) => {

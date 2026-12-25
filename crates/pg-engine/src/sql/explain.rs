@@ -5061,7 +5061,9 @@ impl Builder<'_, '_> {
         };
         let common = |k: usize| sets.is_none_or(|ss| ss.iter().all(|s| s.contains(&k)));
         let mut out = unique_key_redundant(&self.ctx.catalog(), groups.len(), &|k| {
-            var(k).filter(|_| common(k)).map(|v| (v.table.clone(), v.col))
+            let v = var(k).filter(|_| common(k))?;
+            let Expr::Col(j, _) = &groups[k] else { return None };
+            Some((v.table.clone(), v.col, relation_of(input, *j)?))
         });
         // (A key fixed to a constant by an equality: a redundant pathkey, out of
         // processed_groupClause.)
@@ -10437,6 +10439,13 @@ impl Builder<'_, '_> {
                     Plan::WorkScan { id, .. } => Some(format!("\u{1}{id}")),
                     _ => None,
                 };
+                // (Of a plan being run: the CTE's own, `CtePlan`.)
+                let run = match &**p {
+                    Plan::CteScan { id, .. } if !self.ctes.contains_key(name) && !CTE_ESTIMATES.with(|m| m.borrow().iter().any(|x| x.0 == *name)) => {
+                        cte_estimate(*id, self.ctx)
+                    }
+                    _ => None,
+                };
                 let known = match &work_key {
                     Some(k) => CTE_ESTIMATES.with(|m| {
                         m.borrow().iter().rev().find(|x| x.0 == *k).map(|x| (x.1, x.2.clone()))
@@ -10446,7 +10455,8 @@ impl Builder<'_, '_> {
                             m.borrow().iter().rev().find(|x| x.0 == *name).map(|x| (x.1, x.2.clone()))
                         })
                     }),
-                };
+                }
+                .or_else(|| run.as_ref().map(|r| (r.rows, r.cols.clone())));
                 match known.as_ref() {
                     Some((rows, ccols)) => {
                         n.rows = *rows;
@@ -10483,7 +10493,10 @@ impl Builder<'_, '_> {
                     .collect();
                 self.whole_vars.insert(quote_ident(&refname), cols.len());
                 if matches!(&**p, Plan::CteScan { .. }) {
-                    n.order = cte_order(name)
+                    let own = cte_order(name);
+                    n.order = run
+                        .as_ref()
+                        .map_or(&own, |r| &r.order)
                         .iter()
                         .map(|k| self.show(&k.expr, &names, Cx::Upper) + &sort_suffix(k))
                         .collect();
@@ -18409,6 +18422,20 @@ impl Builder<'_, '_> {
             if method == JoinMethod::Hash && self.pending.len() > before {
                 hash_subplans.extend(self.pending.drain(before..));
             }
+            // (A column of a domain is written with a cast in the condition, `(t.d)::text`; an
+            // order names it as it is, and a grouping by it too. Not `name = text`'s: the two
+            // sort under other collations.)
+            if let (ka @ Expr::Col(i, _), kb @ Expr::Col(j, _)) = (oa, ib)
+                && matches!(ka.ty(), DataType::Name) == matches!(kb.ty(), DataType::Name)
+                && let (Some(x), Some(y)) = (outer_names.get(*i), inner_names.get(*j))
+                && (x.domain != 0 || y.domain != 0)
+            {
+                let own = (self.pick(x, Cx::Upper), self.pick(y, Cx::Upper));
+                let cast = |shown: &str, own: &str| shown == own || shown.strip_prefix('(').and_then(|s| s.strip_prefix(own)).is_some_and(|s| s.starts_with(")::"));
+                if cast(&a, &own.0) && cast(&b, &own.1) {
+                    merge_names.push(own);
+                }
+            }
             merge_names.push((a.clone(), b.clone()));
             // (The built-in `=`, qualified when a user `=` of the same types comes first on
             // the search path: generate_operator_name.)
@@ -19476,15 +19503,19 @@ pub(crate) fn sys_rel_size(table: crate::catalog::system::SysTable, ctx: &ExecCt
     size
 }
 
-/// The planner planning a WITH's body: its CTEs' estimated rows and columns, for the CTE
-/// Scans it estimates.
-pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], ctx: &ExecCtx) -> usize {
-    let mut n = 0;
-    for ((_, cte), name) in ctes.iter().zip(names) {
+/// A CTE Scan's estimate: the CTE's rows, columns and output order.
+pub struct CteEstimate {
+    rows: f64,
+    cols: Vec<ColInfo>,
+    order: Vec<SortKey>,
+}
+
+impl CteEstimate {
+    fn of(cte: &Arc<Plan>, ctx: &ExecCtx) -> CteEstimate {
         let e = estimate(cte, ctx);
         let grouped = cte_grouped(cte);
         let types = cte_col_types(cte);
-        let cols: Vec<ColInfo> = e
+        let cols = e
             .cols
             .iter()
             .zip(&types)
@@ -19496,7 +19527,38 @@ pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], 
                 groups: None,
             })
             .collect();
-        cte_push(name.clone(), e.rows, cols, plan_output_order(cte, ctx));
+        CteEstimate { rows: e.rows, cols, order: plan_output_order(cte, ctx) }
+    }
+}
+
+/// A CTE of a WITH being run. A node of its body estimated as it runs (a grouping: sorted or
+/// hashed) sees the CTE as the planner did, or it runs in another form than its plan has: a
+/// merge join over a grouping planned sorted, for the CTE's order, read it hashed.
+pub struct CtePlan(Arc<Plan>, std::cell::OnceCell<std::rc::Rc<CteEstimate>>);
+
+impl CtePlan {
+    pub fn of(cte: &Arc<Plan>) -> CtePlan {
+        CtePlan(cte.clone(), Default::default())
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.0
+    }
+}
+
+/// The estimate of the running WITH's CTE `id`, made once.
+fn cte_estimate(id: usize, ctx: &ExecCtx) -> Option<std::rc::Rc<CteEstimate>> {
+    let cte = ctx.cte_plans.borrow().get(&id).cloned()?;
+    Some(cte.1.get_or_init(|| std::rc::Rc::new(CteEstimate::of(&cte.0, ctx))).clone())
+}
+
+/// The planner planning a WITH's body: its CTEs' estimated rows and columns, for the CTE
+/// Scans it estimates.
+pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], ctx: &ExecCtx) -> usize {
+    let mut n = 0;
+    for ((_, cte), name) in ctes.iter().zip(names) {
+        let e = CteEstimate::of(cte, ctx);
+        cte_push(name.clone(), e.rows, e.cols, e.order);
         n += 1;
     }
     n
@@ -22199,28 +22261,55 @@ pub fn set_group_estimates(
         .collect()
 }
 
+/// Which relation of join tree `p` output column `c` is of: the way down to it, a turn a join
+/// (true: the inner side). None: a column of no relation (computed, or a subquery's planned
+/// apart, whose columns are no Vars of a table).
+pub(crate) fn relation_of(p: &Plan, c: usize) -> Option<Vec<bool>> {
+    let (mut p, mut c, mut way) = (p, c, Vec::new());
+    loop {
+        match p {
+            Plan::Project { input, exprs } => {
+                let mut e = exprs.get(c)?;
+                while let Expr::Relabel(x, _) = e {
+                    e = x;
+                }
+                let Expr::Col(j, _) = e else { return None };
+                (p, c) = (input, *j);
+            }
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::LockRows { input, .. } | Plan::Context { input, .. } => p = input,
+            Plan::Join { left, right, nleft, .. } => {
+                way.push(c >= *nleft);
+                (p, c) = if c < *nleft { (left, c) } else { (right, c - nleft) };
+            }
+            Plan::Scan(_) | Plan::Empty { .. } | Plan::Append { inh: Some(_), .. } => return Some(way),
+            _ => return None,
+        }
+    }
+}
+
 /// remove_useless_groupby_columns over a grouping's keys: of a table whose primary key, or
 /// a unique index of NOT NULL columns, it groups by all of, its other keys group nothing
-/// more. `var(k)`: the table and column key `k` is (None: an expression, or a key not in
-/// every grouping set).
+/// more. `var(k)`: the table and column key `k` is, and which of the query's relations
+/// it is of (`relation_of`: two aliases of one table are two) (None: an expression, or a key
+/// not in every grouping set).
 pub(crate) fn unique_key_redundant(
     cat: &crate::catalog::Catalog,
     n: usize,
-    var: &dyn Fn(usize) -> Option<(Arc<crate::catalog::Table>, usize)>,
+    var: &dyn Fn(usize) -> Option<(Arc<crate::catalog::Table>, usize, Vec<bool>)>,
 ) -> Vec<bool> {
     let mut out = vec![false; n];
     if n < 2 {
         return out;
     }
-    let vars: Vec<Option<(Arc<crate::catalog::Table>, usize)>> = (0..n).map(var).collect();
-    let mut done: Vec<u32> = Vec::new();
-    for (t, _) in vars.iter().flatten() {
-        if done.contains(&t.oid) {
+    let vars: Vec<Option<(Arc<crate::catalog::Table>, usize, Vec<bool>)>> = (0..n).map(var).collect();
+    let mut done: Vec<&Vec<bool>> = Vec::new();
+    for (t, _, rel) in vars.iter().flatten() {
+        if done.contains(&rel) {
             continue;
         }
-        done.push(t.oid);
+        done.push(rel);
         // (The table's grouped columns.)
-        let grouped: Vec<usize> = vars.iter().flatten().filter(|w| w.0.oid == t.oid).map(|w| w.1).collect();
+        let grouped: Vec<usize> = vars.iter().flatten().filter(|w| w.2 == *rel).map(|w| w.1).collect();
         // (The primary key first, then the indexes.)
         let pk_deferrable = t
             .constraints
@@ -22258,7 +22347,7 @@ pub(crate) fn unique_key_redundant(
         }
         if let Some(b) = best {
             for (k, o) in out.iter_mut().enumerate() {
-                if vars[k].as_ref().is_some_and(|w| w.0.oid == t.oid && !b.contains(&w.1)) {
+                if vars[k].as_ref().is_some_and(|w| w.2 == *rel && !b.contains(&w.1)) {
                     *o = true;
                 }
             }
@@ -22943,7 +23032,12 @@ pub fn estimate_subquery(plan: &Arc<Plan>, ctx: &ExecCtx) -> SubqueryEstimate {
     let settings = ctx.sess.settings.borrow().generation();
     let kept = ctx.subquery_estimates.borrow().iter().find(|(p, g, _)| *g == settings && std::ptr::eq(p.as_ptr(), Arc::as_ptr(plan))).map(|(.., e)| *e);
     if let Some(e) = kept {
-        debug_assert_eq!(e, make(), "a sub-select's estimate changed within a statement");
+        #[cfg(debug_assertions)]
+        {
+            // (A CTE's plan is known where its WITH runs, `ExecCtx::cte_plans`, and not outside.)
+            let now = make();
+            assert!(e == now || format!("{plan:?}").contains("CteScan"), "a sub-select's estimate changed within a statement: {e:?} {now:?}");
+        }
         return e;
     }
     let e = make();

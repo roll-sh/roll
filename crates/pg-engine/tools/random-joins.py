@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random joins on PostgreSQL 18.6 and an engine: the same rows, or it says which not.
 
-    tools/random-joins.py <roll-engine binary> [<seed>[-<seed>]] [--n <queries a seed>] [--cpus <list>]
+    tools/random-joins.py <roll-engine binary> [<seed>[-<seed>]] [--n <queries a seed>] [--cpus <list>] [--shapes wide]
 
 Each query joins two to five small tables: inner, outer, LATERAL, semi and anti joins, views,
 sub-selects, a partitioned table, constants on keys (some as parameters), under random planner
@@ -9,6 +9,11 @@ settings, parallel plans among them. Most select none of the columns they join o
 that has them hides a column read from the wrong place, and comparison sets written by hand
 nearly always have them. Rows are compared as multisets, errors by SQLSTATE. A query over 1.5 s
 on either side is left out and counted.
+
+--shapes wide: other tables besides (partitioned, inherited, numeric, domain and collated keys, expression and
+partial indexes) and other queries: groupings, DISTINCT, windows and set operations over joins, sub-selects in the
+select list, CTEs, statements prepared and run with several values, and changes by a join (UPDATE FROM, DELETE USING,
+MERGE, INSERT SELECT), each with the table after it. Rows are compared in order where the query asks for one.
 
 Both servers run in containers of their own (removed at the end) with autovacuum off. Exit
 status 1 when some query differs; each is printed with its settings, to run by hand.
@@ -120,21 +125,255 @@ class Q:
         return q
 
 
-def script(seed, n):
-    """The queries of a seed: the schema, and per query its settings and its text (psql's)."""
+# The other shapes (`--shapes wide`): more tables, of the same five columns in other types, orders,
+# collations, partitions and children, and what stands above, beside and inside a join.
+#   x1  int keys against numeric, a domain, a C-collated text; expression and partial indexes
+#   x2  a numeric key, a float8 u, an ICU-collated varchar
+#   pr  range partitions of id, one of them hash partitioned by u; pl  list partitions of k
+#   (NULL and a default among them); ph  hash partitions of id, joined partition by partition to
+#   pr2  range partitions with pr's bounds; ih  a table with two children, one with its columns in
+#   another order
+WIDE = {"x1": 150, "x2": 120, "pr": 240, "pr2": 180, "pl": 160, "ph": 200, "ih": 150}
+
+
+def wide_schema():
+    row = lambda i, c, cast="": f"SELECT g{cast}, CASE WHEN g % 6 <> 0 THEN (g * {3 + i}) % {max(5, c // 6)} END, (g * 41) % {c} + 1, 'v' || g % 11, g * 10 + {i} FROM generate_series(1, {c}) g"
+    o = ["CREATE DOMAIN dpos AS int CHECK (value >= 0);", "CREATE DOMAIN dtext AS text;"]
+    for i, (t, c) in enumerate(WIDE.items()):
+        cols = {
+            "x1": 'id int PRIMARY KEY, k numeric(8), u dpos, v text COLLATE "C", w int',
+            "x2": 'id numeric(8) PRIMARY KEY, k bigint, u float8, v varchar(12) COLLATE "und-x-icu", w int',
+        }.get(t, "id int NOT NULL, k int, u int, v dtext, w int")
+        by = {"pr": "RANGE (id)", "pr2": "RANGE (id)", "pl": "LIST (k)", "ph": "HASH (id)"}.get(t)
+        o.append(f"CREATE TABLE {t} ({cols})" + (f" PARTITION BY {by};" if by else ";"))
+        if t in ("pr", "pr2"):
+            o += [f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (MINVALUE) TO (60);",
+                  f"CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (60) TO (130)" + (" PARTITION BY HASH (u);" if t == "pr" else ";"),
+                  f"CREATE TABLE {t}_3 PARTITION OF {t} FOR VALUES FROM (130) TO (200);", f"CREATE TABLE {t}_d PARTITION OF {t} DEFAULT;"]
+            if t == "pr":
+                o += [f"CREATE TABLE pr_2{m} PARTITION OF pr_2 FOR VALUES WITH (MODULUS 2, REMAINDER {m});" for m in (0, 1)]
+        if t == "pl":
+            o += ["CREATE TABLE pl_a PARTITION OF pl FOR VALUES IN (0, 1, 2, 3, 4, 5);", "CREATE TABLE pl_n PARTITION OF pl FOR VALUES IN (NULL, 6, 7);",
+                  "CREATE TABLE pl_d PARTITION OF pl DEFAULT;"]
+        if t == "ph":
+            o += [f"CREATE TABLE ph_{m} PARTITION OF ph FOR VALUES WITH (MODULUS 3, REMAINDER {m});" for m in range(3)]
+        if t == "ih":
+            o += ["CREATE TABLE ih_1 () INHERITS (ih);", "CREATE TABLE ih_2 (w int, v dtext, extra int DEFAULT 7, u int, k int, id int NOT NULL);", "ALTER TABLE ih_2 INHERIT ih;"]
+            o += [f"INSERT INTO {ch} (id, k, u, v, w) SELECT * FROM ({row(i, c)}) s(id, k, u, v, w) WHERE id % 3 = {m};" for m, ch in enumerate(("ih", "ih_1", "ih_2"))]
+        else:
+            o.append(f"INSERT INTO {t} {row(i, c)};")
+    o += ["CREATE INDEX ON x1 ((k + 1));", "CREATE INDEX ON x1 (lower(v));", "CREATE INDEX ON x1 (u) WHERE k IS NOT NULL;", "CREATE UNIQUE INDEX ON x1 (u) WHERE w > 700;", "CREATE INDEX ON x1 (v, u);",
+          "CREATE INDEX ON x2 (v);", "CREATE INDEX ON x2 (k) WHERE id < 60;", "CREATE INDEX ON x2 ((u::int));", "ALTER TABLE pr ADD PRIMARY KEY (id, u);", "CREATE INDEX ON pr2 (id);", "ALTER TABLE ph ADD PRIMARY KEY (id);",
+          "CREATE INDEX ON pl (u);", "CREATE INDEX ON pl (k, id);", "CREATE INDEX ON ih (id);", "CREATE INDEX ON ih_1 (id);", "CREATE UNIQUE INDEX ON ih_2 (id);",
+          "DELETE FROM pr WHERE id % 40 = 0;", "UPDATE x1 SET w = w WHERE id % 9 = 0;"]
+    return o + [f"VACUUM ANALYZE {t};" for t in WIDE]
+
+
+WIDE_SETS = ["enable_partitionwise_join", "enable_partitionwise_aggregate"]
+MORE_SETS = ["enable_sort", "enable_incremental_sort", "enable_partition_pruning", "enable_group_by_reordering", "enable_distinct_reordering",
+             "enable_self_join_elimination", "enable_presorted_aggregate", "enable_parallel_hash", "enable_parallel_append", "enable_gathermerge"]
+
+
+class W(Q):
+    """A query of the wide shapes; `ordered`: its rows have one order."""
+
+    def __init__(s):
+        super().__init__()
+        s.ordered = s.par = False
+
+    def rel(s, depth):
+        t = R.choice([*WIDE] * 2 + ["t0", "t1", "t2", "p0", "n0"])
+        a = f"r{s.n}"
+        s.n += 1
+        x = R.random()
+        if x < .84:
+            return f"{t} {a}", [a]
+        num = "id::int id, k::int k, u::int u, v::text v, w"
+        if x < .88:
+            return f"(SELECT DISTINCT {num} FROM {t}{s.where_one()}) {a}", [a]
+        if x < .92:
+            return f"(SELECT max(id)::int id, k::int k, count(*)::int u, min(v::text COLLATE \"C\") v, sum(w)::int w FROM {t} GROUP BY k) {a}", [a]
+        if x < .95:
+            return f"(SELECT {num} FROM {t} ORDER BY id LIMIT {R.randint(1, 60)}) {a}", [a]
+        if x < .98:
+            op = R.choice(["UNION ALL", "UNION ALL", "UNION", "EXCEPT", "INTERSECT"])
+            return f"(SELECT {num} FROM {t}{s.where_one()} {op} SELECT {num} FROM {R.choice([*WIDE])}{s.where_one()}) {a}", [a]
+        return f"(SELECT id::int id, k::int k, u::int u, v::text v, (sum(w) OVER (PARTITION BY k))::int w FROM {t}) {a}", [a]
+
+    def where_one(s):
+        return "" if R.random() < .4 else " WHERE " + R.choice([f"id < {R.randint(5, 200)}", f"k = {R.randint(0, 9)}", "k IS NULL", f"u BETWEEN {R.randint(1, 50)} AND {R.randint(40, 200)}", f"v::text = 'v{R.randint(0, 11)}'"])
+
+    def col(s, A, of=("w", "id", "k", "u")):
+        return f"{R.choice(A)}.{R.choice(of)}"
+
+    def num(s, A):
+        """A number of one display: int columns, and the others made one."""
+        return s.col(A, ("w", "w", "id", "k", "u")) + "::int"
+
+    def text(s, A):
+        return R.choice([f"{R.choice(A)}.v::text COLLATE \"C\"", f"lower({R.choice(A)}.v::text) COLLATE \"C\"", f"{s.num(A)}::text"])
+
+    def qual(s, A):
+        a, b, x = R.choice(A), R.choice(A), R.randint(0, 120)
+        return R.choice([
+            f"{a}.id = {x}", f"{a}.k = {x % 20}", f"{a}.u = {x}", f"{a}.id = {x}.0", f"{a}.k + 1 = {x % 20}", f"lower({a}.v) = 'v{x % 12}'", f"{a}.v = 'v{x % 12}'", f"{a}.v LIKE 'v1%'",
+            f"{a}.id IN ({x}, {x + 7}, {x + 60})", f"{a}.k = ANY ('{{{x % 9}, NULL, {x % 7}}}')", f"{a}.id BETWEEN {x} AND {x + 70}", f"{a}.k IS NULL", f"{a}.k IS NOT NULL", f"{a}.w > 700",
+            f"({a}.k = {x % 9} OR {a}.id = {x})", f"({a}.k = {x % 9} OR {b}.u = {x})", f"({a}.id, {a}.u) > ({x}, {x})", f"{a}.k IS DISTINCT FROM {b}.k", f"coalesce({a}.k, {x % 9}) = {x % 9}",
+            f"NOT ({a}.id < {x} AND {b}.id < {x})", f"({a}.k, {a}.u) = ({b}.k, {b}.u)", f"{a}.k = {b}.u", f"{a}.id = {b}.id", f"CASE WHEN {a}.k > 3 THEN {b}.id ELSE 1 END < {x}", f"{a}.id < 60",
+            f"nullif({a}.k, {x % 9}) IS NULL", f"{a}.u > (SELECT avg(u::int) FROM {R.choice([*WIDE])})", f"{a}.id = (SELECT max(id) FROM {R.choice([*WIDE])} z WHERE z.k = {b}.k)",
+            f"{a}.id NOT IN (SELECT id FROM {R.choice([*WIDE])} z WHERE z.u < {x})", f"{a}.k NOT IN (SELECT k FROM {R.choice([*WIDE])} z WHERE z.id < {x % 9})", f"{a}.u < ALL (SELECT u FROM {R.choice([*WIDE])} z WHERE z.k = {b}.k)",
+            f"EXISTS (SELECT 1 FROM {R.choice([*WIDE])} z WHERE z.id = {a}.id AND z.u > {b}.k)", f"NOT EXISTS (SELECT 1 FROM {R.choice([*WIDE])} z JOIN x1 y ON y.id = z.u WHERE z.k = {a}.k)",
+            f"({a}.id, {a}.k) IN (SELECT id, k FROM {R.choice([*WIDE])})", f"{a}.v = (SELECT min(v) FROM {R.choice(['x1', 'pr', 'pl'])} z WHERE z.id = {a}.u)"])
+
+    def scalar(s, A):
+        a, z = R.choice(A), R.choice([*WIDE])
+        k = s.key()
+        return R.choice([
+            f"(SELECT count(*) FROM {z} z WHERE z.{s.key()} = {a}.{k})", f"(SELECT max(z.w) FROM {z} z WHERE z.{s.key()} = {a}.{k})", f"(SELECT sum(z.w) + min({a}.w) FROM {z} z WHERE z.{s.key()} = {a}.{k})",
+            f"(SELECT z.w FROM {z} z WHERE z.id = {a}.{k} ORDER BY z.w LIMIT 1)", f"EXISTS (SELECT 1 FROM {z} z WHERE z.{s.key()} = {a}.{k})", f"{a}.{k} IN (SELECT z.{s.key()} FROM {z} z)", f"{a}.{k} IN (SELECT z.{s.key()} FROM {z} z WHERE z.k IS NOT NULL AND z.u IS NOT NULL)",
+            f"ARRAY(SELECT z.w FROM {z} z WHERE z.{s.key()} = {a}.{k} ORDER BY 1)", f"(SELECT count(*) FROM {z} z LEFT JOIN x1 y ON y.id = z.k WHERE z.id = {a}.{k} AND y.u IS NULL)", f"{a}.{k} > ANY (SELECT z.{s.key()} FROM {z} z WHERE z.id < 9)"])
+
+    def source(s):
+        m = R.choices([1, 2, 3, 4], [16, 46, 28, 10])[0]
+        if R.random() < .1 and m > 1:
+            parts = [s.rel(0) for _ in range(m)]
+            f, A = ", ".join(p[0] for p in parts), [p[1][0] for p in parts]
+            w = [f"{A[i]}.{s.key()} = {A[R.randrange(i)]}.{s.key()}" for i in range(1, m)]
+        else:
+            f, A = s.tree(m)
+            w = []
+        w += [s.qual(A) for _ in range(R.choice([0, 1, 1, 1, 2]))]
+        return f, A, (" WHERE " + " AND ".join(w)) if w else ""
+
+    def agg(s, A):
+        x, y = s.num(A), s.num(A)
+        g = R.choice(["count(*)", f"count({x})", f"sum({x})", f"max({x})", f"min({s.text(A)})", f"count(DISTINCT {x})", f"sum(DISTINCT {x})", f"array_agg(DISTINCT {x})", f"array_agg({x} ORDER BY {x})",
+                      f"max({s.text(A)})", f"bool_or({x} > 50)", f"avg({x})", f"count(({x}, {y}))", f"max({x} + {y})", f"percentile_disc(0.5) WITHIN GROUP (ORDER BY {x})", f"every({x} IS NULL)"])
+        return g + (f" FILTER (WHERE {s.num(A)} % 3 = 1)" if R.random() < .15 else "")
+
+    def plain(s):
+        """A query of one int and one text column."""
+        f, A, w = s.source()
+        return f"SELECT {s.num(A)} AS a, {s.text(A)} AS b FROM {f}{w}"
+
+    def select(s):
+        f, A, w = s.source()
+        x = R.random()
+        if x < .22:
+            g = [s.num(A) if R.random() < .7 else s.text(A) for _ in range(R.choice([1, 1, 2, 3]))]
+            o = R.random()
+            by = ", ".join(g)
+            if o < .15: by = f"ROLLUP ({by})"
+            elif o < .22: by = f"CUBE ({by})"
+            elif o < .30: by = f"GROUPING SETS (({by}), ({g[0]}), ())"
+            q = f"SELECT {', '.join(R.sample(g, R.randint(0, len(g))) + [s.agg(A) for _ in range(R.choice([1, 1, 2, 3]))])} FROM {f}{w} GROUP BY {by}"
+            if R.random() < .3: q += " HAVING " + R.choice(["count(*) > 1", f"max({s.num(A)}) > 40", f"{g[0]} IS NOT NULL", f"count(*) = (SELECT count(*) FROM x1 WHERE id < {R.randint(1, 5)})"])
+            return q
+        if x < .30:
+            return f"SELECT {', '.join(s.agg(A) for _ in range(R.choice([1, 2, 3])))} FROM {f}{w}"
+        if x < .40:
+            c = [s.num(A), s.text(A), s.num(A)][: R.choice([1, 2, 3])]
+            if R.random() < .35:
+                s.ordered = True
+                return f"SELECT DISTINCT ON ({c[0]}) {', '.join(c)} FROM {f}{w} ORDER BY {', '.join(str(i + 1) for i in range(len(c)))}"
+            return f"SELECT DISTINCT {', '.join(c)} FROM {f}{w}"
+        if x < .52:
+            p, o = s.num(A), s.num(A)
+            over = R.choice([f"(PARTITION BY {p} ORDER BY {o})", f"(ORDER BY {o})", f"(PARTITION BY {p})", f"(PARTITION BY {p} ORDER BY {o} RANGE BETWEEN 5 PRECEDING AND CURRENT ROW)", f"(ORDER BY {o} DESC NULLS LAST GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"])
+            fn = ["count(*)", f"sum({s.num(A)})", f"max({s.num(A)})"] + ([] if "ORDER" not in over else ["rank()", "dense_rank()", "cume_dist()"])
+            q = f"SELECT {p} AS a, {o} AS o, {R.choice(fn)} OVER {over} AS x, {R.choice(fn)} OVER {over} AS y FROM {f}{w}"
+            return q if R.random() < .6 else f"SELECT a, x FROM ({q}) s WHERE {R.choice(['x = 1', 'a = 3', 'x > 2 AND o < 90', 'a IS NULL'])}"
+        if x < .66:
+            c = [s.scalar(A) for _ in range(R.choice([1, 1, 2]))] + [s.num(A)] * R.choice([0, 1])
+            return f"SELECT {', '.join(c)} FROM {f}{w}"
+        if x < .74:
+            s.ordered = True
+            c = [s.num(A), s.text(A), s.num(A)]
+            return f"SELECT {', '.join(c)} FROM {f}{w} ORDER BY {R.choice(['1, 2, 3', '3 DESC, 1, 2', '2, 1 DESC, 3', '1 NULLS FIRST, 3, 2'])}" + R.choice(["", "", f" LIMIT {R.randint(1, 20)}", f" OFFSET {R.randint(0, 9)} LIMIT {R.randint(1, 20)}"])
+        if x < .82:
+            m = R.choice(["", " MATERIALIZED", " NOT MATERIALIZED"])
+            j = R.choice(["JOIN", "LEFT JOIN", "FULL JOIN"])
+            return f"WITH c AS{m} (SELECT {s.num(A)} AS a, {s.text(A)} AS b FROM {f}{w}) SELECT p.a, q.b, count(*) FROM c p {j} (SELECT a, min(b) b FROM c GROUP BY a) q ON p.a = q.a{R.choice(['', ' WHERE p.a < 60', ' WHERE q.b IS NULL'])} GROUP BY 1, 2"
+        c = [s.num(A), s.text(A), f"{R.choice(A)}.v::text"][: R.choice([1, 2, 3])]
+        return f"SELECT {', '.join(c)} FROM {f}{w}"
+
+    def setop(s):
+        q = [s.plain() for _ in range(R.choice([2, 2, 3]))]
+        op = lambda: R.choice(["UNION", "UNION", "UNION ALL", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"])
+        t = f"{q[0]} {op()} {q[1]}"
+        if len(q) > 2: t = f"({t}) {op()} {q[2]}" if R.random() < .5 else f"{q[2]} {op()} ({t})"
+        x = R.random()
+        if x < .3:
+            s.ordered = True
+            return f"{t} ORDER BY {R.choice(['1, 2', '2 DESC, 1'])}" + R.choice(["", f" LIMIT {R.randint(1, 20)}"])
+        if x < .55: return f"SELECT a, count(*), max(b) FROM ({t}) s{R.choice(['', ' WHERE a < 40', ' WHERE a = 7', ' WHERE b IS NOT NULL'])} GROUP BY a"
+        if x < .75: return f"SELECT s.a, z.w FROM ({t}) s {R.choice(['JOIN', 'LEFT JOIN'])} {R.choice([*WIDE])} z ON z.id = s.a{R.choice(['', ' WHERE s.a = 9', ' WHERE s.a < 30'])}"
+        return t
+
+    def dml(s):
+        """A change by a join: what it changed, and the table after it; rolled back."""
+        t = R.choice(["x1", "x2", "pr", "pl", "ph", "ih", "t0", "t2"])
+        f, A, w = s.source()
+        on = f"d.{s.key()} = {R.choice(A)}.{s.key()}"
+        w = f"{w} AND {on}" if w else f" WHERE {on}"
+        if R.random() < .3: w += " AND " + s.qual(["d"] + A)
+        after = f"SELECT count(*), sum(w), sum(k), sum(id), count(v) FROM {t}"
+        x = R.random()
+        if x < .32: q = f"UPDATE {t} d SET w = d.w + 1, {R.choice(['k = d.k', 'k = d.u', 'k = NULL', 'v = d.v'])} FROM {f}{w} RETURNING d.id, old.w, new.w"
+        elif x < .42: q = f"UPDATE {t} d SET w = (SELECT count(*) FROM {f}{w}) WHERE {s.qual(['d'])} RETURNING d.id, d.w"
+        elif x < .66: q = f"DELETE FROM {t} d USING {f}{w} RETURNING d.id, d.w"
+        elif x < .74: q = f"DELETE FROM {t} d WHERE {s.qual(['d'])} AND {s.qual(['d'])} RETURNING d.id, d.k"
+        elif x < .92:
+            k = R.choice(["id", "u"])
+            src = f"(SELECT {R.choice(A)}.{k}::int AS a, max({s.num(A)}) AS b FROM {f} GROUP BY 1) q"
+            acts = R.sample([f"WHEN MATCHED AND q.b > {R.randint(1, 900)} THEN UPDATE SET w = q.b", "WHEN MATCHED THEN DELETE", "WHEN NOT MATCHED BY SOURCE AND d.w > 500 THEN DELETE", "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET w = -1",
+                             "WHEN NOT MATCHED AND q.a IS NOT NULL THEN INSERT (id, k, u, v, w) VALUES (q.a + 1000, 1, q.a, 'new', q.b)", "WHEN MATCHED THEN DO NOTHING"], R.choice([1, 2, 3]))
+            acts.sort(key=lambda a: "AND" not in a.split("THEN")[0].replace("BY SOURCE AND", "AND"))
+            q = f"MERGE INTO {t} d USING {src} ON d.{k} = q.a {' '.join(acts)} RETURNING merge_action(), d.id, d.w"
+        else: q = f"INSERT INTO {t} SELECT {R.choice(A)}.id::int + 5000, min({s.num(A)}), 1, 'i', count(*) FROM {f}{w.replace('d.', A[0] + '.')} GROUP BY 1 RETURNING id, k, w"
+        return f"BEGIN; {q}; {after}; ROLLBACK"
+
+    def prepared(s):
+        """One statement kept and run with several values."""
+        f, A, w = s.source()
+        a = R.choice(A)
+        ty = R.choice(["int", "int", "bigint", "numeric"])
+        w += (" AND " if w else " WHERE ") + f"{a}.{s.key()} {R.choice(['=', '=', '=', '<'])} $1" + (f" AND {R.choice(A)}.{s.key()} = $1" if R.random() < .2 else "") + (f" AND ($2 IS NULL OR {R.choice(A)}.k = $2)" if R.random() < .3 else "")
+        q = R.choice([f"SELECT {s.num(A)}, {s.text(A)} FROM {f}{w}", f"SELECT {s.agg(A)} FROM {f}{w}", f"SELECT {s.num(A)}, {s.agg(A)} FROM {f}{w} GROUP BY 1"])
+        two = "$2" in q
+        val = lambda: R.choice([str(R.randint(0, 90)), str(R.randint(0, 9)), "NULL"] if R.random() < .3 else [str(R.randint(0, 90))])
+        runs = "; ".join(f"EXECUTE p({', '.join(val() for _ in range(1 + two))})" for _ in range(R.choice([2, 3, 7])))
+        return f"PREPARE p({ty}{', int' if two else ''}) AS {q}; {runs}; DEALLOCATE p"
+
+    def make(s):
+        x = R.random()
+        return s.select() if x < .62 else s.setop() if x < .76 else s.dml() if x < .90 else s.prepared()
+
+
+def script(seed, n, shapes="joins"):
+    """The queries of a seed: the schema, and per query its settings, its text (psql's) and
+    whether its rows have one order."""
     global R
     R = random.Random(seed)
     out, now = [], []
     while len(out) < n:
         if len(out) % 25 == 0:
             now = settings()
+            if shapes == "wide":
+                now += [f"SET {s} = on;" for s in WIDE_SETS if R.random() < .4] + [f"SET {s} = off;" for s in MORE_SETS if R.random() < .1]
+                now += R.choice([[], [], ["SET plan_cache_mode = force_generic_plan;"], ["SET plan_cache_mode = force_custom_plan;"]])
+        if shapes == "wide":
+            q = W()
+            text = q.make()
+            out.append((list(now), text + ";", q.ordered))
+            continue
         q = Q()
         text = q.make()
         if any(f"${i + 1}" not in text for i in range(len(q.params))):
             continue
-        out.append((list(now), text + (" \\bind " + " ".join(map(str, q.params)) + " \\g" if q.params else ";")))
-    lines, last = schema(), None
-    for i, (s, q) in enumerate(out):
+        out.append((list(now), text + (" \\bind " + " ".join(map(str, q.params)) + " \\g" if q.params else ";"), False))
+    lines, last = schema() + (wide_schema() if shapes == "wide" else []), None
+    for i, (s, q, _) in enumerate(out):
         if s != last:
             lines += s
             last = s
@@ -190,7 +429,7 @@ def answers(binary, text, cpus):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--n": "2500", "--cpus": "0-5,18-23"}
+    opts = {"--n": "2500", "--cpus": "0-5,18-23", "--shapes": "joins"}
     for o in opts:
         if o in args:
             i = args.index(o)
@@ -201,11 +440,12 @@ def main():
     lo, _, hi = (args[1] if len(args) > 1 else str(int(time.time()) % 1000000)).partition("-")
     different = 0
     for seed in range(int(lo), int(hi or lo) + 1):
-        queries, text = script(seed, int(opts["--n"]))
+        queries, text = script(seed, int(opts["--n"]), opts["--shapes"])
         want = answers(None, text, opts["--cpus"])
         got = answers(os.path.realpath(args[0]), text, opts["--cpus"])
         slow = {i for i in range(len(queries)) if any("57014" in x for x in want.get(i, []) + got.get(i, []))}
-        bad = [i for i in range(len(queries)) if i not in slow and sorted(want.get(i, ["none"])) != sorted(got.get(i, ["none"]))]
+        same = lambda i, a, b: a == b if queries[i][2] else sorted(a) == sorted(b)
+        bad = [i for i in range(len(queries)) if i not in slow and not same(i, want.get(i, ["none"]), got.get(i, ["none"]))]
         rows = sum(bool(want.get(i)) for i in range(len(queries)))
         print(f"seed {seed}: {len(queries)} queries, {rows} with rows, {len(slow)} left out as slow, {len(bad)} different", flush=True)
         for i in bad:

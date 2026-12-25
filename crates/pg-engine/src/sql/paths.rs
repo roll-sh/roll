@@ -28,6 +28,7 @@ pub(crate) use joinpath::user_eq_props;
 pub(crate) use joinpath::lateral_pullable;
 mod pullup;
 mod pathkeys;
+pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
 pub mod parallel;
@@ -6827,7 +6828,7 @@ impl Planner<'_, '_> {
         // grouping sets. One that is an aggregate's sort key is that still, below.)
         let (merge, merge_coll): (Vec<Expr>, Vec<Option<String>>) = if plain_group {
             let redundant = crate::sql::explain::unique_key_redundant(&self.cat, merge.len(), &|k| match &merge[k] {
-                Expr::Col(i, _) => Some((s.table.clone(), *i)),
+                Expr::Col(i, _) => Some((s.table.clone(), *i, Vec::new())),
                 _ => None,
             });
             merge.into_iter().zip(merge_coll).zip(redundant).filter(|(_, r)| !*r).map(|(e, _)| e).unzip()

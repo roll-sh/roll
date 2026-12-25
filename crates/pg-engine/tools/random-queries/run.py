@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""One shard: run.py <engine port> <area> <first seed> <seconds> <out.jsonl> [<queries a schema>]
+
+Each seed is a schema in databases of its own on 18.6 (port RANDOM_QUERIES_PG) and on the engine; a query runs once on
+18.6 (twice with two sets of parameters) and three or more ways on the engine. A difference goes
+to <out.jsonl> with everything to repeat it, in a bucket:
+  rows     other rows (18.6 gives the same under other plans)      order    same rows, wrong order
+  error    one side fails, or with another SQLSTATE                 crash    connection lost
+  repr     the same up to equal values' spelling                    vague    18.6 itself varies by plan
+  slow     the engine passes 2.5 s where 18.6 answers
+"""
+import collections, json, os, random, re, sys, time
+from gen import G, Schema, settings, quote
+from pgc import Conn, Gone
+
+PG = int(os.environ["RANDOM_QUERIES_PG"])
+NUM = re.compile(r"-?\d+\.\d*?0*$")
+PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
+          "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
+
+
+def norm(v):
+    if v is None:
+        return "\0"
+    if re.fullmatch(r"-?\d+\.\d+", v):
+        v = v.rstrip("0").rstrip(".")
+    return re.sub(r"(\.\d*?)0+(?=\D|$)", r"\1", v).casefold().rstrip()
+
+
+def key(rows, n=False):
+    return sorted(tuple(norm(x) if n else ("\0" if x is None else "=" + x) for x in r) for r in rows)
+
+
+def answer(res):
+    """(sqlstate or None, rows of all statements)."""
+    for t, rows, code, msg in res:
+        if code:
+            return code, [], msg
+    return None, [r for x in res for r in x[1]], ""
+
+
+def judge(want, got, ordered):
+    if want[0] or got[0]:
+        return None if want[0] == got[0] else "error"
+    if ordered:
+        if want[1] == got[1]:
+            return None
+        if [tuple(norm(x) for x in r) for r in want[1]] == [tuple(norm(x) for x in r) for r in got[1]]:
+            return "repr"
+        return "order" if key(want[1], True) == key(got[1], True) else "rows"
+    if key(want[1]) == key(got[1]):
+        return None
+    return "repr" if key(want[1], True) == key(got[1], True) else "rows"
+
+
+def ask(c, sql, setup=None):
+    """Runs a simple query (after `setup`, a message of its own)."""
+    if setup:
+        c.simple(setup)
+    return answer(c.simple(sql))
+
+
+def modes(q, r):
+    """The ways the engine runs `q`: (name, settings, [(message, which parameters)])."""
+    d = "RESET ALL; SET max_parallel_workers_per_gather = 0"
+    s = "; ".join(settings(r))
+    if q.dml:
+        w = lambda k: f"BEGIN; {q.render(k)}; {q.dml}; ROLLBACK"
+        return [("simple", d, [(w(0), 0)]), ("simple", s, [(w(0), 0)])]
+    out = [("simple", d, [(q.render(0), 0)]), ("simple", s, [(q.render(0), 0)] + ([(q.render(1), 1), (q.render(0), 0)] if q.params else []))]
+    s2 = "; ".join(settings(r))
+    x = r.random()
+    if q.params:
+        text, used = q.prepared()
+        ex = lambda k: "EXECUTE s1" + (" (" + ", ".join(quote(q.params[i][1][k]) for i in used) + ")" if used else "")
+        for m in r.sample(["force_generic_plan", "force_custom_plan", "auto", "ext"], 2):
+            if m == "ext":
+                out.append(("ext", s2, [((text, [q.params[i][1][k] for i in used]), k) for k in (0, 1, 0, 1)]))
+            else:
+                out.append((m, s2 + f"; SET plan_cache_mode = {m}; DEALLOCATE ALL; PREPARE s1 AS {text}", [(ex(k), k) for k in (0, 1, 0)]))
+    elif x < .4:
+        sc = r.random() < .3
+        n = r.choice([1, 3, 10])
+        f = f"BEGIN; DECLARE c {'SCROLL ' if sc else ''}CURSOR FOR {q.render(0)}; "
+        f += f"FETCH {n} FROM c; MOVE BACKWARD ALL FROM c; FETCH ALL FROM c; ROLLBACK" if sc else f"FETCH {n} FROM c; FETCH ALL FROM c; ROLLBACK"
+        out.append((f"cursor{'+scroll' if sc else ''} {n}", s2, [(f, 0)]))
+    elif x < .55:
+        out.append(("force_generic_plan", s2 + f"; SET plan_cache_mode = force_generic_plan; DEALLOCATE ALL; PREPARE s1 AS {q.render(0)}", [("EXECUTE s1", 0)] * 2))
+    else:
+        out.append(("simple", s2, [(q.render(0), 0)] * 2))
+    return out
+
+
+class Side:
+    """A server's connection to one seed's database."""
+
+    def __init__(s, port, db, tz, fresh=None):
+        s.port, s.db, s.tz = port, db, tz
+        if fresh is not None:
+            a = Conn(port)
+            a.simple(f"DROP DATABASE IF EXISTS {db}")
+            r = a.simple(f"CREATE DATABASE {db}")
+            assert not r[0][2], r
+            a.close()
+        s.open()
+
+    def open(s):
+        s.c = Conn(s.port, s.db)
+        s.c.simple(f"ALTER DATABASE {s.db} SET timezone = '{s.tz}'; ALTER DATABASE {s.db} SET statement_timeout = {400 if s.port == PG else 2500}")
+        s.c.close()
+        s.c = Conn(s.port, s.db)
+
+    def drop(s):
+        s.c.close()
+        try:
+            a = Conn(s.port)
+            a.simple(f"DROP DATABASE IF EXISTS {s.db}")
+            a.close()
+        except Gone:
+            pass
+
+
+def got_of(e, mode, msg):
+    try:
+        if mode == "ext":
+            r = answer(e.c.ext(msg[0], msg[1], "x1"))
+            if r[0]:
+                e.c.named.discard("x1")
+                e.c.simple("DEALLOCATE ALL")
+        else:
+            r = answer(e.c.simple(msg))
+            if msg.startswith("BEGIN") and r[0]:
+                e.c.simple("ROLLBACK")
+            if mode.startswith("cursor+scroll") and not r[0]:
+                n = int(mode.split()[1])
+                all_ = r[1]
+                # (The first FETCH's rows come again in the whole.)
+                r = (None, all_[min(n, len(all_) - 0):] if len(all_) >= 2 * n else all_[len(all_) // 2:], "") if all_ else r
+        return r
+    except Gone as x:
+        e.open()
+        return "GONE", [], str(x)
+
+
+def main():
+    port, area, seed, secs, path = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
+    per = int(sys.argv[6]) if len(sys.argv) > 6 else 250
+    end = time.time() + secs
+    n = collections.Counter()
+    tags = collections.Counter()
+    out = open(path, "a")
+    while time.time() < end:
+        r = random.Random(f"{area}-{seed}")
+        sc = Schema(r)
+        db = f"rv_{area}_{seed}"
+        pg, en = Side(PG, db, sc.tz, 1), Side(port, db + "e", sc.tz, 1)
+        pg.c.simple("SET statement_timeout = 0")
+        en.c.simple("SET statement_timeout = 0")
+        ddl = sc.ddl()
+        for q in ddl:
+            a, b = answer(pg.c.simple(q)), answer(en.c.simple(q))
+            if a[0] != b[0]:
+                n["ddl"] += 1
+                out.write(json.dumps(dict(bucket="ddl", area=area, seed=seed, sql=q[:400], want=a, got=b)) + "\n")
+        pg.open(), en.open()
+        g = G(r, sc)
+        for i in range(per):
+            if time.time() > end:
+                break
+            q = g.query(area)
+            rm = random.Random(f"{area}-{seed}-{i}")
+            if q.dml:
+                want = [ask(pg.c, f"BEGIN; {q.render(0)}; {q.dml}; ROLLBACK")]
+                if want[0][0]:
+                    pg.c.simple("ROLLBACK")
+            else:
+                want = [ask(pg.c, q.render(k)) for k in ((0, 1) if q.params else (0,))]
+            n["queries"] += 1
+            if want[0][0] == "57014" or want[-1][0] == "57014":
+                n["pg-slow"] += 1
+                continue
+            if any(len(w[1]) > 20000 for w in want):
+                n["big"] += 1
+                continue
+            n["with-rows"] += bool(want[0][1])
+            n["pg-errors"] += bool(want[0][0])
+            tags.update(q.tags)
+            seen = set()
+            for mode, st, msgs in modes(q, rm):
+                try:
+                    pre = answer(en.c.simple(st))
+                    if mode == "ext":
+                        en.c.named.discard("x1")
+                        en.c.simple("DEALLOCATE ALL")
+                except Gone as x:
+                    pre = ("GONE", [], str(x))
+                    en.open()
+                for k, (msg, which) in enumerate(msgs):
+                    n["runs"] += 1
+                    got = pre if pre[0] else got_of(en, mode, msg)
+                    b = "crash" if got[0] == "GONE" else "slow" if got[0] == "57014" else judge(want[which], got, q.ordered)
+                    if b in ("rows", "order", "error") and b not in seen:
+                        # Does 18.6 itself give other rows under other plans?
+                        for ps in PGSETS:
+                            w = f"BEGIN; {q.render(which)}; {q.dml}; ROLLBACK" if q.dml else q.render(which)
+                            o = ask(pg.c, w, "RESET ALL; " + ps)
+                            if o[0]:
+                                pg.c.simple("ROLLBACK")
+                            if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):
+                                b = "vague"
+                                break
+                        pg.c.simple("RESET ALL")
+                    if b and b not in seen:
+                        seen.add(b)
+                        n[b] += 1
+                        out.write(json.dumps(dict(bucket=b, area=area, seed=seed, i=i, mode=mode, settings=st.split("; DEALLOCATE ALL")[0], step=k, which=which, raw=q.text, params=q.params, sql=q.render(which), dml=q.dml, ordered=q.ordered, tags=sorted(q.tags),
+                                                  want=[want[which][0], want[which][1][:40], want[which][2], len(want[which][1])], got=[got[0], got[1][:40], got[2], len(got[1])])) + "\n")
+                        out.flush()
+        pg.drop(), en.drop()
+        seed += 1
+    print(json.dumps(dict(area=area, next=seed, counts=n, tags=tags)))
+
+
+if __name__ == "__main__":
+    main()

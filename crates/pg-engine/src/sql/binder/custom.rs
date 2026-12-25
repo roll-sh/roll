@@ -174,6 +174,18 @@ impl Analyzed {
         {
             return Err(Bail::Never);
         }
+        // (`b = true` is b as the binder leaves it, simplify_boolean_equality: another clause.)
+        if self.params.contains(&DataType::Bool) {
+            let mut compared = false;
+            site.pred.walk(&mut |x| {
+                if let Expr::Call(d, args, _) = x {
+                    compared |= matches!(d.name, "=" | "<>") && args.iter().any(|a| matches!(a, Expr::Param(_, DataType::Bool)));
+                }
+            });
+            if compared {
+                return Err(Bail::Never);
+            }
+        }
         if vals.iter().any(Value::is_null) {
             return Err(Bail::Rebind);
         }

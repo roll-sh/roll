@@ -7,8 +7,15 @@
 //! everything and checks each row it hands up, against what its reader agreed with it where one
 //! asked for other rows (`project_columns`, `compute_in_workers`). Rows handed up another way (stored, flat, parts of a parallel scan) aren't
 //! rows of values yet.
+//!
+//! And rows come in the order their reader counts on, or their node claims. A merge join ends at
+//! the first outer row past the inner side's last, and an Incremental Sort sorts within runs: an
+//! input the planner took for sorted that isn't lost rows (a grouping planned sorted and run
+//! hashed). A reader notes the order it needs (`expect`) before it opens its input.
 
 use super::*;
+use crate::sql::plan::SortKey;
+use std::cmp::Ordering;
 
 pub(super) struct Width {
     inner: BoxNode,
@@ -17,29 +24,158 @@ pub(super) struct Width {
     /// all or none.
     extra: usize,
     plan: Arc<Plan>,
+    /// The orders its rows must have: its reader's (`expect`), and, from its first row, the one
+    /// it claims (`Node::output_order`).
+    orders: Vec<Order>,
+    claims: bool,
+    /// The columns its reader reads (None: all): the others may be NULL.
+    need: Option<Rc<[bool]>>,
+}
+
+/// An order rows must come in: the keys, how each key's values are compared, the row before's.
+#[derive(Clone)]
+pub struct Order {
+    whose: &'static str,
+    keys: Vec<SortKey>,
+    norms: Vec<pipe::Norm>,
+    last: Option<Vec<Value>>,
+}
+
+/// The rows of `plan`, opened next, must come sorted by `keys` (their values compared as
+/// `norms` make them).
+pub(super) fn expect(plan: &Arc<Plan>, whose: &'static str, keys: Vec<SortKey>, norms: &[pipe::Norm], ctx: &ExecCtx) {
+    if cfg!(debug_assertions) && !keys.is_empty() {
+        let order = Order { whose, keys, norms: norms.to_vec(), last: None };
+        ctx.expected.borrow_mut().insert(Arc::as_ptr(plan) as usize, order);
+    }
+}
+
+/// Checked builds: each value `plan` reads of the row outside it (an index condition's
+/// parameter, a LATERAL item's or a sub-select's value, `Outer(1, k)`) is one of `params`, and
+/// of the type it names. A clause moved a level further in reads another relation's column.
+#[track_caller]
+pub(super) fn passed_as_named(plan: &Arc<Plan>, params: &[Expr], ctx: &ExecCtx) {
+    #[track_caller]
+    fn exprs(e: &Expr, depth: usize, params: &[Expr]) {
+        e.walk(&mut |x| match x {
+            Expr::Outer(l, k, t) if *l == depth => {
+                let p = params.get(*k);
+                assert!(p.is_some_and(|p| Expr::stands_for(p, t)), "value {k} ({t:?}) of the row outside is {p:?} ({:?}): {e:?} of {params:?}", p.map(Expr::ty));
+            }
+            Expr::Subquery(s) => go(&s.plan, depth + usize::from(!s.params.is_empty()), params),
+            _ => {}
+        });
+    }
+    #[track_caller]
+    fn go(p: &Plan, depth: usize, params: &[Expr]) {
+        let mut es = Vec::new();
+        crate::sql::explain::node_exprs(p, &mut es);
+        if let Plan::Scan(s) = p {
+            if let Some((_, b)) = &s.index {
+                es.extend(b.eq.iter().chain(&b.any).chain(b.lower.iter().chain(&b.upper).map(|x| &x.0)));
+            }
+            if let crate::sql::plan::Access::Index { quals, .. } = &s.access {
+                es.extend(quals.iter().map(|q| &q.expr));
+            }
+        }
+        es.into_iter().for_each(|e| exprs(e, depth, params));
+        match p {
+            Plan::Join { left, right, params: own, .. } => {
+                go(left, depth, params);
+                go(right, depth + usize::from(!own.is_empty()), params);
+            }
+            _ => crate::sql::explain::plan_inputs(p).into_iter().for_each(|c| go(c, depth, params)),
+        }
+    }
+    if cfg!(debug_assertions) && !params.is_empty() && ctx.named.borrow_mut().insert(Arc::as_ptr(plan) as usize, ()).is_none() {
+        go(plan, 1, params);
+    }
+}
+
+impl Order {
+    #[track_caller]
+    fn check(&mut self, row: &Row, plan: &Plan, ctx: &ExecCtx) -> Result<()> {
+        let vals = self.keys.iter().enumerate().map(|(i, k)| {
+            let v = eval(&k.expr, row, ctx)?;
+            Ok(self.norms.get(i).map_or(v.clone(), |n| pipe::norm(v, *n)))
+        });
+        let vals = vals.collect::<Result<Vec<_>>>()?;
+        if let Some(last) = &self.last {
+            for (i, k) in self.keys.iter().enumerate() {
+                match nodes::compare_values(&last[i], &vals[i], k, ctx)? {
+                    Ordering::Less => break,
+                    Ordering::Equal => {}
+                    Ordering::Greater => panic!("{}: {vals:?} after {last:?}, not sorted by {:?}: {plan:?}", self.whose, self.keys),
+                }
+            }
+        }
+        self.last = Some(vals);
+        Ok(())
+    }
 }
 
 impl Width {
     /// `node`, opened for `plan`, checked: unless it is a data-modifying statement's (its rows
     /// are its RETURNING's).
-    pub(super) fn wrap(node: BoxNode, plan: &Arc<Plan>) -> BoxNode {
+    pub(super) fn wrap(node: BoxNode, plan: &Arc<Plan>, need: Option<Rc<[bool]>>, ctx: &ExecCtx) -> BoxNode {
         if plan.writes() {
             return node;
         }
-        Box::new(Width { inner: node, width: crate::sql::binder::plan_width(plan), extra: 0, plan: plan.clone() })
+        if let Plan::Join { right, params, .. } = &**plan {
+            passed_as_named(right, params, ctx);
+        }
+        let orders = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned().into_iter().collect();
+        Box::new(Width { inner: node, width: crate::sql::binder::plan_width(plan), extra: 0, plan: plan.clone(), orders, claims: true, need })
     }
 
     #[track_caller]
     fn check(&self, n: usize) {
         assert!(n == self.width || n == self.width + self.extra, "a row of {n} columns from a plan of {}: {:?}", self.width, self.plan);
     }
+
+    /// Before its first row: the order it claims, over its plain columns that are read and
+    /// compare as their values do.
+    fn claim(&mut self, ctx: &ExecCtx) {
+        if !std::mem::take(&mut self.claims) {
+            return;
+        }
+        let Some(order) = self.inner.output_order(ctx) else { return };
+        let types = crate::sql::paths::analyzejoins::col_types(&self.plan);
+        let keys: Vec<SortKey> = order
+            .into_iter()
+            .map_while(|(c, desc, nulls_first)| {
+                let read = self.need.as_ref().is_none_or(|n| n.get(c).copied().unwrap_or(false));
+                let ty = types.get(c)?.clone();
+                use crate::types::DataType as T;
+                let bytes = match &ty {
+                    T::Text | T::Varchar(_) => crate::sql::binder::optimize::output_collation(&self.plan, c).is_none_or(|k| k == "C"),
+                    t => matches!(t, T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Float4 | T::Float8 | T::Numeric(_) | T::Bool | T::Date | T::Timestamp(_) | T::Timestamptz(_)),
+                };
+                (read && bytes).then_some(SortKey { expr: Expr::Col(c, ty), desc, nulls_first, using: None })
+            })
+            .collect();
+        if !keys.is_empty() {
+            self.orders.push(Order { whose: "a node's rows aren't in the order it claims", keys, norms: Vec::new(), last: None });
+        }
+    }
+
+    #[track_caller]
+    fn ordered(&mut self, r: &Row, ctx: &ExecCtx) -> Result<()> {
+        self.check(r.len());
+        self.orders.iter_mut().try_for_each(|o| o.check(r, &self.plan, ctx))
+    }
+
+    fn again(&mut self) {
+        self.orders.iter_mut().for_each(|o| o.last = None);
+    }
 }
 
 impl Node for Width {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        self.claim(ctx);
         let r = self.inner.next(ctx)?;
         if let Some(r) = &r {
-            self.check(r.len());
+            self.ordered(r, ctx)?;
         }
         Ok(r)
     }
@@ -49,9 +185,10 @@ impl Node for Width {
     }
 
     fn next_run(&mut self, out: &mut Vec<Row>, ctx: &ExecCtx) -> Result<bool> {
+        self.claim(ctx);
         let had = out.len();
         let more = self.inner.next_run(out, ctx)?;
-        out[had..].iter().for_each(|r| self.check(r.len()));
+        out[had..].iter().try_for_each(|r| self.ordered(r, ctx))?;
         Ok(more)
     }
 
@@ -80,6 +217,7 @@ impl Node for Width {
     }
 
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        self.again();
         self.inner.rescan(ctx)
     }
 
@@ -96,6 +234,7 @@ impl Node for Width {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
+        self.again();
         self.inner.restart(ctx)
     }
 
@@ -140,6 +279,9 @@ impl Node for Width {
         let took = self.inner.compute_in_workers(c, ctx)?;
         if let Some(n) = took {
             (self.width, self.extra) = (n, extra);
+            // (Its columns are others now.)
+            self.claims = false;
+            self.orders.clear();
         }
         Ok(took)
     }
@@ -181,10 +323,11 @@ impl Node for Width {
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<pipe::Item>> {
+        self.claim(ctx);
         let r = self.inner.next_item(ctx)?;
         // (Of a parallel pipeline: a row its workers joined already, of a level above.)
         if let Some(pipe::Item::Row(r, pipe::ALL)) = &r {
-            self.check(r.len());
+            self.ordered(r, ctx)?;
         }
         Ok(r)
     }
@@ -205,6 +348,8 @@ impl Node for Width {
         let took = self.inner.project_columns(cols, ctx);
         if took {
             self.width = cols.len();
+            self.claims = false;
+            self.orders.clear();
         }
         took
     }

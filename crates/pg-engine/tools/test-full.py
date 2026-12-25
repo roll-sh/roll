@@ -24,7 +24,7 @@ checked once only while marks/flaky is.
 - FS_DRY=1: nothing pushed;
 - origin moves while the suite runs: the revert is made again on the new head and pushed;
 - one at a time: with the lock held by a live process it leaves word and goes;
-- random joins: run once a head on its checked build, with new seeds; some that differ are in
+- random queries: both generators run once a head on its checked build, with new seeds; some that differ are in
   the result's first line and the report, and revert nothing;
 - measurements: the train is told to wait for them before crash and power stages
   (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head (also while a batch
@@ -224,25 +224,31 @@ def check(script):
     expect((s.run(), len(s.passes())), (0, 1), 'the same head again: no pass')
     assert not (s.root / 'systemctl').exists(), 'something was asked of the unit without a "fullweight" line'
     s.close()
-    # Random joins: on the head's checked build; none that differ says nothing, some are in the
-    # result and the report, and the head stays green (nothing reverted, no second pass).
+    # Random queries: both generators on the head's checked build; none that differs says nothing, some
+    # are in the result and the report, and the head stays green (nothing reverted, no second pass).
     for differ in (0, 3):
         s = Scratch(script, {'c1': [DOCS]})
         (s.root / 'joins.py').write_text(f'''import os, sys
 open(os.environ['STUB_ROOT'] + '/joins', 'a').write(' '.join(sys.argv[1:]) + '\\n')
-print('seed 1: 2500 queries, 9 with rows, 0 left out as slow, {differ} different')
-if {differ}: print('-- query 7\\nSELECT the_query;')
-sys.exit({int(differ > 0)})
+n = {differ} if '--shapes' not in sys.argv else 0
+print(f'seed 1: 2500 queries, 9 with rows, 0 left out as slow, {{n}} different')
+if n: print('-- query 7\\nSELECT the_query;')
+sys.exit(n > 0)
 ''')
+        (s.root / 'queries.py').write_text((s.root / 'joins.py').read_text().replace('the_query', 'another_query'))
         head = s.origin()
-        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'))
+        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'), FS_RANDOM_QUERIES_TOOL=str(s.root / 'queries.py'))
         ran = [l.split() for l in (s.root / 'joins').read_text().splitlines()]
         lo, hi = map(int, ran[0][1].split('-'))
-        expect((code, len(ran), ran[0][0], hi - lo, ran[0][2:4]), (0, 1, str(s.bt / 'full/wt/target/verify-checked/roll-engine'), 1, ['--n', '2500']), 'random joins: one run, its build, two seeds')
-        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi})' if differ else '')
-        expect((s.result()[0], s.green(), len(s.passes()), s.origin()), (first, head[0], 1, head), 'random joins: the result, the head green, one pass, nothing pushed')
-        expect('SELECT the_query;' in '\n'.join(s.result()), bool(differ), 'random joins: the queries in the report')
-        expect((s.bt / 'random-joins.tsv').read_text().split('\t')[2:], [f'{lo}-{hi}', f'{differ} differ\n'], 'random joins: the ledger')
+        engine = str(s.bt / 'full/wt/target/verify-checked/roll-engine')
+        expect((code, [r[0] for r in ran], hi - lo, ran[0][2:4], ran[1][1:6], ran[2][1:5]),
+               (0, [engine] * 3, 1, ['--n', '2500'], [str(lo), '--n', '2500', '--shapes', 'wide'], ['--seed', str(lo), '--seconds', '120']), 'random queries: three runs, their build, new seeds')
+        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi}); random queries: {differ} differ (seeds {lo})' if differ else '')
+        expect((s.result()[0], s.green(), len(s.passes()), s.origin()), (first, head[0], 1, head), 'random queries: the result, the head green, one pass, nothing pushed')
+        text = '\n'.join(s.result())
+        expect(('SELECT the_query;' in text, 'SELECT another_query;' in text), (bool(differ),) * 2, 'random queries: the queries in the report')
+        expect([l.split('\t')[2:] for l in (s.bt / 'random-joins.tsv').read_text().splitlines()],
+               [[f'{lo}-{hi}', f'{differ} differ', 'random joins'], [str(lo), '0 differ', 'wide joins'], [str(lo), f'{differ} differ', 'random queries']], 'random queries: the ledger')
         s.close()
     # A fetch that fails twice (another fetch held a lock): the suite tries again and judges the head.
     s = Scratch(script, {'c1': [DOCS]})

@@ -46,6 +46,10 @@ pub(super) use outerjoins::absorbable;
 pub(crate) use lift::lateral_pullable;
 pub(super) use partitionwise::{PwJoin, whole_rows};
 
+/// Classes from here to `usize::MAX / 2` are an expression's alone (`Search::side_ec`); those past
+/// them are of expressions only (`XMember`).
+const OWN_CLASS: usize = usize::MAX / 4;
+
 /// At most this many FROM items in a group: the relation sets are bits of a `u32`.
 const MAX_ITEMS: usize = 31;
 
@@ -414,6 +418,8 @@ enum JNode {
         /// Expressions (over the group's columns) it is also made unique on, sorted: every
         /// key is one then, and `cols` all pass through (semi_rhs_exprs that aren't Vars).
         exprs: Vec<Expr>,
+        /// Per key, the nondeterministic collation it is made unique under (empty: none).
+        nondet: Vec<Option<String>>,
     },
     /// A Foreign Scan of a join its wrapper runs remotely; in a level with row marks, the
     /// local join path EvalPlanQual rechecks with (fdw_outerpath).
@@ -1577,6 +1583,13 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         if let Some(m) = self.xm.iter().find(|m| m.expr.same_as(key_operand(e)) && m.ec >= usize::MAX / 2) {
             return Some(m.ec);
         }
+        // (With outer joins in the group: a class of its own, as each side of an outer join's
+        // clause has. The class of the column a clause equates it with is that column's, whose
+        // order isn't the expression's once an outer join has nulled one of the two.)
+        if !self.classes_hold() {
+            let sides = self.clauses.iter().filter(|c| c.mergeable).filter_map(|c| c.eq.as_ref());
+            return sides.flat_map(|(a, b, _, _)| [a, b]).position(|x| x.same_as(e)).map(|k| OWN_CLASS + k);
+        }
         let ec = self.clauses.iter().filter(|c| c.mergeable).find_map(|c| {
             let (a, b, _, _) = c.eq.as_ref()?;
             // (Only an expression side can be `e`, which is no column: a side the same as it
@@ -1599,6 +1612,11 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// An expression member of class `ec` computable over the columns `layout` has: the
     /// expression side of a mergeable clause whose column side is in the class.
     fn ec_expr_in(&self, ec: usize, layout: &[usize]) -> Option<Expr> {
+        if (OWN_CLASS..usize::MAX / 2).contains(&ec) {
+            let sides = self.clauses.iter().filter(|c| c.mergeable).filter_map(|c| c.eq.as_ref());
+            let e = sides.flat_map(|(a, b, _, _)| [a, b]).nth(ec - OWN_CLASS)?;
+            return e.columns().iter().all(|g| layout.contains(g)).then(|| e.clone());
+        }
         self.clauses.iter().filter(|c| c.mergeable).find_map(|c| {
             let (a, b, _, _) = c.eq.as_ref()?;
             for (x, y) in [(a, b), (b, a)] {
@@ -2264,27 +2282,13 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 })
                 .collect()
         };
-        // (What follows chooses among these. In a group with outer joins: of a class's
-        // equalities between the same two items one, each item's members of the class being
-        // equal there, its restriction.)
-        if self.general && !self.semi_classes() {
-            let mut out: Vec<usize> = Vec::with_capacity(all.len());
-            for i in all {
-                let c = &self.clauses[i];
-                let same = |j: &usize| {
-                    let d = &self.clauses[*j];
-                    d.leaves == c.leaves && self.classed(d) && self.clause_ec(d) == self.clause_ec(c)
-                };
-                if !(self.classed(c) && self.clause_ec(c).is_some() && out.iter().any(same)) {
-                    out.push(i);
-                }
-            }
-            return out;
-        }
         if all.is_empty() {
             return all;
         }
-        if !matches!(self.kind, JoinKind::Inner | JoinKind::Semi) && !self.clauses.iter().any(|c| c.derived) {
+        // (What follows chooses among these. In a group with outer joins their own clauses and
+        // what waits for them are checked as written, the inner joins' equalities a class each.)
+        let mixed = self.general && !self.semi_classes();
+        if !mixed && !matches!(self.kind, JoinKind::Inner | JoinKind::Semi) && !self.clauses.iter().any(|c| c.derived) {
             return all;
         }
         let members = self.ec_members();
@@ -2292,7 +2296,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         let mut out = Vec::new();
         for &i in &all {
             let c = &self.clauses[i];
-            let Some(e) = self.clause_ec(c) else {
+            let Some(e) = self.clause_ec(c).filter(|_| !mixed || self.classed(c)) else {
                 if !c.derived {
                     out.push(i);
                 }
@@ -2304,7 +2308,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
             // generate_join_implied_equalities_normal: the first members on each side.
             let first = |s: u32| self.first_member(&members, e, s);
             let pick = match (first(a), first(b)) {
-                (Some(x), Some(y)) => all.iter().copied().find(|&j| self.equates(&self.clauses[j], x, y)),
+                (Some(x), Some(y)) => all.iter().copied().find(|&j| self.equates(&self.clauses[j], x, y) && (!mixed || self.classed(&self.clauses[j]))),
                 _ => None,
             };
             match pick {
@@ -2318,7 +2322,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                     chosen.push((e, i));
                     for &j in &all {
                         let cj = &self.clauses[j];
-                        if !cj.derived && self.clause_ec(cj) == Some(e) && !out.contains(&j) {
+                        if !cj.derived && self.clause_ec(cj) == Some(e) && (!mixed || self.classed(cj)) && !out.contains(&j) {
                             out.push(j);
                         }
                     }
@@ -3034,7 +3038,8 @@ impl Search<'_, '_, '_> {
         if self.ec_name_text(ec) && !self.c_ordered(g) {
             return self.ec.len() + g;
         }
-        if let (Some(c), Some(o)) = (self.ec_coll[ec].as_deref(), coll)
+        // (A class an expression made, `n + 0 = m`, is past the columns'.)
+        if let (Some(c), Some(o)) = (self.ec_coll.get(ec).and_then(Option::as_deref), coll)
             && c != o
         {
             return self.ec.len() + g;
@@ -3502,6 +3507,8 @@ impl Search<'_, '_, '_> {
             // with this parameterization and the restriction ones, under a bitmap heap
             // scan (when it uses a parameterized clause).
             let mut bits: Vec<BPath> = Vec::new();
+            let own = r.own_param();
+            let own: &Rel = own.as_ref().unwrap_or(r);
             for (ix, ii) in prel.indexes.iter().enumerate() {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
@@ -3514,15 +3521,15 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 // (The index on the restriction clauses alone.)
-                let cs = match_quals(ii, &r.quals, None, r.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
-                    let ip = self.pl.index_path(r, ix, cs, Vec::new(), false, false);
+                    let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
                         bits.push(BPath::Index(ip));
                     }
                 }
             }
-            bits.extend(self.pl.bitmap_or_paths(r, &r.quals, &[]));
+            bits.extend(self.pl.bitmap_or_paths(own, &own.quals, &[]));
             if bits.iter().any(|b| b.uses_from(nrq)) {
                 let b = self.pl.choose_bitmap_and(&prel, bits);
                 if b.uses_from(nrq) {
@@ -3766,8 +3773,10 @@ impl Search<'_, '_, '_> {
                     bits.push(BPath::Index(ip));
                 }
             }
+            let own = r.own_param();
+            let own: &Rel = own.as_ref().unwrap_or(r);
             if bits.is_empty() {
-                bits = self.pl.bitmap_or_paths(&prel, std::slice::from_ref(&q), &r.quals);
+                bits = self.pl.bitmap_or_paths(&prel, std::slice::from_ref(&q), &own.quals);
             }
             if !bits.iter().any(|b| b.uses_from(nrq)) {
                 if let Some(b) = cheapest_param(&best) {
@@ -3775,13 +3784,13 @@ impl Search<'_, '_, '_> {
                 }
                 continue;
             }
-            for (ix, ii) in r.indexes.iter().enumerate() {
-                if !ii.pred.is_empty() && !implied_by(&ii.pred, &r.quals) {
+            for (ix, ii) in own.indexes.iter().enumerate() {
+                if !ii.pred.is_empty() && !implied_by(&ii.pred, &own.quals) {
                     continue;
                 }
-                let cs = match_quals(ii, &r.quals, None, r.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
-                    let ip = self.pl.index_path(r, ix, cs, Vec::new(), false, false);
+                    let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
                         bits.push(BPath::Index(ip));
                     }
@@ -4212,6 +4221,8 @@ impl Search<'_, '_, '_> {
                 // bitjoinpaths, as for a plain relation: `param_paths`), a path of the
                 // member's list get_cheapest_parameterized_child_path picks from too.
                 let mut bits: Vec<BPath> = Vec::new();
+                let own = m.rel.own_param();
+                let own: &Rel = own.as_ref().unwrap_or(&m.rel);
                 for (ix, ii) in prel.indexes.iter().enumerate() {
                     if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                         continue;
@@ -4223,16 +4234,16 @@ impl Search<'_, '_, '_> {
                             bits.push(BPath::Index(ip));
                         }
                     }
-                    let cs = match_quals(ii, &m.rel.quals, None, m.rel.booleq.as_ref(), self.pl);
+                    let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
                     if !cs.is_empty() {
-                        let ip = self.pl.index_path(&m.rel, ix, cs, Vec::new(), false, false);
+                        let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                         if ip.index_sel < 1.0 {
                             bits.push(BPath::Index(ip));
                         }
                     }
                 }
                 if bits.iter().any(|b| b.uses_from(nrq)) {
-                    bits.extend(self.pl.bitmap_or_paths(&m.rel, &m.rel.quals, &[]));
+                    bits.extend(self.pl.bitmap_or_paths(own, &own.quals, &[]));
                     let b = self.pl.choose_bitmap_and(&prel, bits);
                     if b.uses_from(nrq) {
                         let (st, tot, _, _) = self.pl.bitmap_heap(&prel, &b);
@@ -4430,6 +4441,14 @@ impl Rel {
         r.quals = self.quals.iter().map(deepen_outer).collect::<Option<_>>()?;
         Some(r)
     }
+
+    /// The relation with its own clauses alone, for the paths over them that are ANDed with a
+    /// parameterized one's (`shallow_param`, which has been made): None when it is as it is.
+    /// (Left as they were, `d2 = x.d2` of the query around became the index condition
+    /// `d2 = r6.n1`, the nested loop's first value.)
+    fn own_param(&self) -> Option<Rel> {
+        self.quals.iter().any(|q| q.has_outer_refs()).then(|| self.shallow_param()).flatten()
+    }
 }
 
 /// `e` read one frame further in (see `Rel::shallow_param`); None when a sub-select in it
@@ -4444,14 +4463,7 @@ pub(super) fn deepen_outer(e: &Expr) -> Option<Expr> {
     if !ok {
         return None;
     }
-    e.clone()
-        .transform(&mut |x| {
-            Ok(match x {
-                Expr::Outer(d, k, t) => Expr::Outer(d + 1, k, t),
-                x => x,
-            })
-        })
-        .ok()
+    Some(super::deepen::expr(e.clone()))
 }
 
 // ── join relations ──
@@ -4795,6 +4807,9 @@ impl Search<'_, '_, '_> {
         let in_side = |g: usize| self.leaf_of.get(g).is_some_and(|&l| rset >> l & 1 == 1);
         let mut cols = Vec::new();
         let mut exprs: Vec<Expr> = Vec::new();
+        // (Per key, the nondeterministic collation its clause compares under: rows it finds
+        // equal are the same one. A key two clauses compare differently isn't one of these.)
+        let (mut col_coll, mut expr_coll) = (Vec::new(), Vec::new());
         let (mut can_btree, mut can_hash) = (true, true);
         for &c in restrict {
             let cl = &self.clauses[c];
@@ -4808,6 +4823,10 @@ impl Search<'_, '_, '_> {
             };
             can_btree &= cl.mergeable;
             can_hash &= cl.hashable;
+            let coll = match &cl.expr {
+                Expr::Call(d, ..) => d.coll.as_ref().filter(|k| !k.deterministic).map(|k| k.name.clone()),
+                _ => None,
+            };
             // (An expression of the side's columns: unique-ified on it, by sorting or
             // hashing on its value.)
             // (compute_semijoin_info's semi_rhs_exprs are the right-hand operands of the
@@ -4821,8 +4840,13 @@ impl Search<'_, '_, '_> {
                 if !ok {
                     return None;
                 }
-                if !exprs.iter().any(|x| x.same_as(rhs)) {
-                    exprs.push(rhs.clone());
+                match exprs.iter().position(|x| x.same_as(rhs)) {
+                    Some(k) if expr_coll[k] != coll => return None,
+                    Some(_) => {}
+                    None => {
+                        exprs.push(rhs.clone());
+                        expr_coll.push(coll);
+                    }
                 }
                 continue;
             };
@@ -4832,12 +4856,22 @@ impl Search<'_, '_, '_> {
                 Some((_, rel)) => rel.quals.iter().any(|q| const_equality(q, g - self.leaves[gl].off)),
                 None => false,
             };
-            if !constant && !cols.contains(&g) {
-                cols.push(g);
+            match cols.iter().position(|&x| x == g) {
+                _ if constant && coll.is_none() => {}
+                Some(k) if col_coll[k] != coll => return None,
+                Some(_) => {}
+                None => {
+                    cols.push(g);
+                    col_coll.push(coll);
+                }
             }
         }
         if (cols.is_empty() && exprs.is_empty()) || !(can_btree || can_hash) {
             return None;
+        }
+        let mut nondet: Vec<Option<String>> = col_coll.into_iter().chain(expr_coll).collect();
+        if nondet.iter().all(Option::is_none) {
+            nondet.clear();
         }
         // (With an expression among the keys, every key is one: the plain columns too.)
         if !exprs.is_empty() {
@@ -4934,6 +4968,7 @@ impl Search<'_, '_, '_> {
                 node: JNode::Unique {
                     input,
                     hashed,
+                    nondet,
                     cols: out_cols,
                     nkeys,
                     exprs,
@@ -5167,9 +5202,9 @@ impl Search<'_, '_, '_> {
             let reducible = sj.kind == JoinKind::Semi
                 && sj.min_r.count_ones() == 1
                 && sj.syn_r == sj.min_r
-                && !own.is_empty()
                 && own.iter().all(|&c| self.clauses[c].nullable == 0)
-                && self.inner_unique(sj.min_r, &own);
+                // (One row: whatever its clauses, which may all be in the LATERAL item.)
+                && (!own.is_empty() && self.inner_unique(sj.min_r, &own) || one_row_any(&self.leaves[sj.min_r.trailing_zeros() as usize].plan));
             if !reducible {
                 t += 1;
                 continue;
@@ -5468,7 +5503,7 @@ impl Search<'_, '_, '_> {
             .iter()
             .filter_map(|&c| {
                 let cl = &self.clauses[c];
-                if jt.is_outer() && !cl.on {
+                if jt.is_outer() && (!cl.on || self.others_semi(jt, cl)) {
                     return None;
                 }
                 let (_, _, al, bl) = cl.eq.as_ref()?;
@@ -5502,6 +5537,28 @@ impl Search<'_, '_, '_> {
 impl Jt {
     fn is_outer(self) -> bool {
         matches!(self, Jt::Left | Jt::Right | Jt::Full | Jt::Anti | Jt::RightAnti)
+    }
+}
+
+/// Item `p` is an IN's correlated sub-select of an aggregate that became an InitPlan's MIN or MAX
+/// (`ANY_subquery` of no FROM): one row, a semi join with it an inner one.
+fn one_row_any(mut p: &Plan) -> bool {
+    while let Plan::Filter { input, .. } = p {
+        p = input;
+    }
+    let Plan::Barrier { input, alias, .. } = p else { return false };
+    let mut p: &Plan = input;
+    while let Plan::Project { input, .. } = p {
+        p = input;
+    }
+    alias == "ANY_subquery" && matches!(p, Plan::One)
+}
+
+/// Key `k` of a unique path, compared under its nondeterministic collation if it has one.
+fn under(nondet: &[Option<String>], k: usize, e: Expr) -> Expr {
+    match nondet.get(k) {
+        Some(Some(name)) => Expr::Collate(Box::new(e), name.clone(), -1),
+        _ => e,
     }
 }
 
@@ -5597,6 +5654,9 @@ impl Search<'_, '_, '_> {
             let mut found = false;
             for &(c, oa) in merge {
                 if self.clause_ecs(c, oa).0 == Some(k.ec) && !out.contains(&(c, oa)) {
+                    if !self.classes_hold() && out.iter().any(|&d| self.sorted_apart((c, oa), d)) {
+                        continue;
+                    }
                     out.push((c, oa));
                     found = true;
                 }
@@ -5606,6 +5666,28 @@ impl Search<'_, '_, '_> {
             }
         }
         out
+    }
+
+    /// Whether two merge clauses read two members of one class on a side: each side is sorted
+    /// by a class once, on one of them. Where the group's classes don't make its members equal
+    /// in every row of the side (a group with outer joins: they hold where their clauses are
+    /// checked), the other isn't sorted by, and its clause can be no merge clause besides the
+    /// first: the join's filter.
+    fn sorted_apart(&self, (c, ca): (usize, bool), (d, da): (usize, bool)) -> bool {
+        let sides = |c: usize, oa: bool| {
+            let (a, b, _, _) = self.clauses[c].eq.as_ref()?;
+            Some(if oa { (key_operand(a), key_operand(b)) } else { (key_operand(b), key_operand(a)) })
+        };
+        let (Some((co, ci)), Some((dn, di))) = (sides(c, ca), sides(d, da)) else { return true };
+        let ((coe, cie), (doe, die)) = (self.clause_ecs(c, ca), self.clause_ecs(d, da));
+        (coe == doe && !co.same_as(dn)) || (cie == die && !ci.same_as(di))
+    }
+
+    /// Whether clause `c`, checked at outer join `jt`, is a semi join's own: that join's
+    /// filter (RINFO_IS_PUSHED_DOWN), never its join clause.
+    fn others_semi(&self, jt: Jt, c: &Clause) -> bool {
+        matches!(jt, Jt::Left | Jt::Right | Jt::Full)
+            && c.sj.is_some_and(|t| self.sjs.get(t).is_some_and(|j| j.kind == JoinKind::Semi))
     }
 
     /// make_inner_pathkeys_for_merge: per clause its inner side's class, in the direction
@@ -6801,6 +6883,10 @@ impl Search<'_, '_, '_> {
         if clauses.is_empty() {
             return;
         }
+        // (A clause's inner side in no class: nothing says what order the input needs.)
+        if clauses.iter().any(|&(c, oa)| self.clause_ecs(c, oa).1.is_none()) {
+            return;
+        }
         // Skip a sort the input's order already gives.
         let mut presorted = 0;
         let outer_sort = outer_sort.filter(|k| {
@@ -6900,6 +6986,12 @@ impl Search<'_, '_, '_> {
     /// outer joins are all semi joins (`semi_classes`).
     fn ec_mode(&self) -> bool {
         !self.general || self.semi_classes()
+    }
+
+    /// The class of a clause's side is one every member of is equal to: not an outer join's,
+    /// each side of which is a class of its own (a group of two items' too).
+    fn classes_hold(&self) -> bool {
+        self.ec_mode() && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
     }
 
     /// standard_join_search's levels (join_search_one_level).
@@ -7252,7 +7344,8 @@ impl Search<'_, '_, '_> {
         }
         let l = self.leaf_of[g];
         let leaf = &self.leaves[l];
-        leaf.cols.get(g - leaf.off).map_or(0, |c| c.0)
+        // (A removed relation's column: no leaf's.)
+        g.checked_sub(leaf.off).and_then(|i| leaf.cols.get(i)).map_or(0, |c| c.0)
     }
 }
 
@@ -7323,7 +7416,8 @@ impl Search<'_, '_, '_> {
     }
 
     /// A parameter (over the group row) as a nested loop over `layout` evaluates it: its
-    /// outer row's column, or a value an enclosing nested loop passed in.
+    /// outer row's column, or a value an enclosing nested loop passed in (`deepen::OWN`, until
+    /// that loop is built).
     fn param_ref(&self, e: &Expr, layout: &[usize]) -> Expr {
         let pos = |g: usize| layout.iter().position(|&x| x == g);
         if e.columns().iter().all(|&g| pos(g).is_some()) {
@@ -7339,7 +7433,7 @@ impl Search<'_, '_, '_> {
                         None => match top.and_then(|ps| {
                             ps.iter().position(|y| matches!(y, Expr::Col(h, _) if *h == g))
                         }) {
-                            Some(j) => Expr::Outer(1, j, t),
+                            Some(j) => Expr::Outer(1, super::deepen::OWN + j, t),
                             None => Expr::Col(self.misplaced(g), t),
                         },
                     },
@@ -7347,6 +7441,13 @@ impl Search<'_, '_, '_> {
                 })
             })
             .unwrap_or_else(|_| e.clone())
+    }
+
+    /// The select list `exprs` of a scan read with `params`, whose loop's row is between it and
+    /// the queries around.
+    fn computed_under(&self, exprs: &[Expr], params: &[Expr]) -> Vec<Expr> {
+        let deeper = |e: &Expr| if params.is_empty() { e.clone() } else { super::deepen::expr(e.clone()) };
+        exprs.iter().map(deeper).collect()
     }
 
     fn build(&self, p: &JP) -> (Plan, Vec<usize>) {
@@ -7549,7 +7650,7 @@ impl Search<'_, '_, '_> {
                 let plan = match &l.proj {
                     Some(exprs) => Plan::Project {
                         input: Arc::new(scan),
-                        exprs: exprs.clone(),
+                        exprs: self.computed_under(exprs, params),
                     },
                     None => scan,
                 };
@@ -7590,7 +7691,7 @@ impl Search<'_, '_, '_> {
                     let scan = Plan::Scan(Box::new(s));
                     inputs[m.input] = Arc::new(match &*inputs[m.input] {
                         Plan::Project { exprs, .. } => Plan::Project {
-                            exprs: exprs.clone(),
+                            exprs: self.computed_under(exprs, params),
                             input: Arc::new(scan),
                         },
                         _ => scan,
@@ -7602,7 +7703,7 @@ impl Search<'_, '_, '_> {
                     let Plan::Project { exprs, .. } = &*inputs[*i] else { continue };
                     let pred = if quals.len() == 1 { quals[0].clone() } else { Expr::And(quals.clone()) };
                     inputs[*i] = Arc::new(Plan::Project {
-                        exprs: exprs.clone(),
+                        exprs: self.computed_under(exprs, params),
                         input: Arc::new(Plan::Filter { input: Arc::new(Plan::One), pred }),
                     });
                 }
@@ -7622,6 +7723,7 @@ impl Search<'_, '_, '_> {
                 hashed,
                 cols,
                 exprs: keyx,
+                nondet,
                 ..
             } if !keyx.is_empty() => {
                 // (Sorted on the expressions too, a Unique on them all, then the columns;
@@ -7637,7 +7739,7 @@ impl Search<'_, '_, '_> {
                     let at = |g: usize| cols.iter().position(|&c| c == g).unwrap_or_else(|| self.misplaced(g));
                     let plan = Plan::Distinct {
                         input: Arc::new(proj),
-                        on: Some(keyx.iter().map(|e| e.clone().remap_cols(&at)).collect()),
+                        on: Some(keyx.iter().enumerate().map(|(k, e)| under(nondet, k, e.clone().remap_cols(&at))).collect()),
                         order: 0,
                         hashed: true,
                         nondet: Vec::new(),
@@ -7661,7 +7763,7 @@ impl Search<'_, '_, '_> {
                 let keys: Vec<SortKey> = key_pos
                     .iter()
                     .map(|&i| SortKey {
-                        expr: Expr::Col(i, ty(i)),
+                        expr: under(nondet, i - ncols, Expr::Col(i, ty(i))),
                         desc: false,
                         nulls_first: false,
                         using: None,
@@ -7689,6 +7791,7 @@ impl Search<'_, '_, '_> {
                 hashed,
                 cols,
                 nkeys,
+                nondet,
                 ..
             } => {
                 let (p, layout) = self.build(input);
@@ -7707,13 +7810,13 @@ impl Search<'_, '_, '_> {
                         on: None,
                         order: 0,
                         hashed: false,
-                        nondet: Vec::new(),
+                        nondet: nondet.clone(),
                     }
                 } else if *hashed {
                     // (Grouped on the keys, the other columns passed through.)
                     Plan::Distinct {
                         input: Arc::new(proj),
-                        on: Some((0..*nkeys).map(|i| Expr::Col(i, self.col_type(cols[i]))).collect()),
+                        on: Some((0..*nkeys).map(|i| under(nondet, i, Expr::Col(i, self.col_type(cols[i])))).collect()),
                         order: 0,
                         hashed: true,
                         nondet: Vec::new(),
@@ -7723,7 +7826,7 @@ impl Search<'_, '_, '_> {
                         .iter()
                         .enumerate()
                         .map(|(i, &g)| SortKey {
-                            expr: Expr::Col(i, self.col_type(g)),
+                            expr: under(nondet, i, Expr::Col(i, self.col_type(g))),
                             desc: false,
                             nulls_first: false,
                             using: None,
@@ -7885,6 +7988,11 @@ impl Search<'_, '_, '_> {
                 self.lateral_supplied.set(false);
                 if join_params.is_some() || !phv_extra.is_empty() {
                     self.param_stack.borrow_mut().pop();
+                    // (This loop's row is between the inner side and the queries around. An
+                    // item with parameters of its own has been read so already.)
+                    let item = join_params.is_none() && !item_params.is_empty();
+                    let passes = !phv_extra.is_empty() || join_params.as_ref().is_some_and(|p| !p.is_empty());
+                    super::deepen::plan(&mut rp, passes && !item);
                 }
                 let (ol, il) = if swapped { (&rl, &ll) } else { (&ll, &rl) };
                 let quals = &self.returned_members(quals, outer.set, inner.set, ol, il);
@@ -7963,7 +8071,7 @@ impl Search<'_, '_, '_> {
                     self.general
                         && *jt != Jt::Inner
                         && !(self.semi_classes() && matches!(jt, Jt::Semi | Jt::RightSemi))
-                        && (cl.sj.is_none() || (cl.req | cl.leaves) & !p.set != 0)
+                        && (cl.sj.is_none() || self.others_semi(*jt, cl) || (cl.req | cl.leaves) & !p.set != 0)
                 };
                 let post: Vec<usize> = quals.iter().copied().filter(|&c| post_join(c)).collect();
                 let mut cond: Vec<Expr> = quals
@@ -8005,7 +8113,7 @@ impl Search<'_, '_, '_> {
                         let mut ps = lparams.clone();
                         let mut moved = Vec::new();
                         for &c in &movable {
-                            let e = self.clauses[c].expr.clone().transform(&mut |x| {
+                            let e = crate::sql::binder::optimize::enclosed(self.clauses[c].expr.clone()).transform(&mut |x| {
                                 Ok(match x {
                                     Expr::Col(g, t) if g >= lf.off && g < lf.off + lf.ncols => {
                                         Expr::Col(g - lf.off, t)
@@ -8981,7 +9089,7 @@ impl Planner<'_, '_> {
         // (group_pathkeys after remove_useless_groupby_columns: no key a table's unique key
         // among them determines.)
         let redundant = crate::sql::explain::unique_key_redundant(&self.cat, key_exprs.len(), &|k| match super::key_operand(&key_exprs[k]) {
-            Expr::Col(g, _) => group_col_table(cur, *g),
+            Expr::Col(g, _) => group_col_table(cur, *g).and_then(|(t, c)| Some((t, c, crate::sql::explain::relation_of(cur, *g)?))),
             _ => None,
         });
         let mut okeys = Vec::new();
@@ -9503,7 +9611,10 @@ impl Planner<'_, '_> {
         } else {
             None
         };
-        if let Some(l) = lifted {
+        if let Some(mut l) = lifted {
+            // (A subquery's tree is back as its level had it, before the clauses over it were
+            // seen: `s6.s = r5.s` makes `r7 LEFT JOIN r8` in it an inner join.)
+            self.reduce_outer_joins(&mut l.plan);
             return self.plan_lifted(p, l, needed, order, sort_exprs);
         }
         // (A LATERAL subquery left to be pulled up that wasn't: planned apart, the group
@@ -9511,8 +9622,9 @@ impl Planner<'_, '_> {
         if self.settle_laterals(p)
             && !done
             && self.lifting.get() != p as *const Plan as usize
-            && let Some(l) = lift::lift_group(p, &self.ctx.bound_trees.borrow(), Limits::read(self.ctx).lowered())
+            && let Some(mut l) = lift::lift_group(p, &self.ctx.bound_trees.borrow(), Limits::read(self.ctx).lowered())
         {
+            self.reduce_outer_joins(&mut l.plan);
             return self.plan_lifted(p, l, needed, order, sort_exprs);
         }
         let Plan::Join { params, .. } = &*p else {
@@ -9652,6 +9764,19 @@ impl Planner<'_, '_> {
                 (Vec::new(), Vec::new(), false)
             }
         };
+        // (An item whose values are all of the queries around is no LATERAL one.)
+        laterals.retain(|(li, ps)| {
+            let around = |e: &Expr| {
+                let mut fine = !crate::sql::explain::expr_volatile_deep(e);
+                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)));
+                fine
+            };
+            let lateral = ps.is_empty() || !ps.iter().all(around);
+            if !lateral {
+                super::deepen::without(&mut raw_leaves[*li].0, ps);
+            }
+            lateral
+        });
         if raw_leaves.len() < 2 || raw_leaves.len() > MAX_ITEMS {
             return None;
         }
@@ -9730,7 +9855,11 @@ impl Planner<'_, '_> {
                 match own {
                     Some(l) if movable => {
                         let off = raw_leaves[l].1;
-                        let q = e.clone().shift_cols(-(off as isize));
+                        let mut q = e.clone().shift_cols(-(off as isize));
+                        // (Into a LATERAL item, which its join's values enclose.)
+                        if laterals.iter().any(|(li, _)| *li == l) {
+                            q = crate::sql::binder::optimize::enclosed(q);
+                        }
                         let lp = std::mem::replace(&mut raw_leaves[l].0, Plan::One);
                         raw_leaves[l].0 = crate::sql::binder::optimize::add_filter(&self.cat, lp, q);
                         raw_clauses.remove(i);
@@ -10434,6 +10563,10 @@ impl Planner<'_, '_> {
                     if or_sel > 0.9 {
                         continue;
                     }
+                    let local = match laterals.iter().any(|(li, _)| *li == i) {
+                        true => crate::sql::binder::optimize::enclosed(local),
+                        false => local,
+                    };
                     if !has_qual(&plan, &local) {
                         plan = crate::sql::binder::optimize::add_filter(&self.cat, plan, local);
                     }
@@ -10444,7 +10577,7 @@ impl Planner<'_, '_> {
             }
             let mut proj = None;
             let mut sys = None;
-            // (A LATERAL item's scan with clauses of its own over the values it is passed, which
+            // (A LATERAL item's scan, or an append relation, with clauses of its own over the values it is passed, which
             // `lift` couldn't make the join's: an item planned apart, in their scope. The
             // group's paths of a scan pass it what the clauses moved into them read, only.)
             let own_lateral = laterals.iter().any(|(li, _)| *li == i) && lift::reads_outer(&plan);
@@ -10494,7 +10627,7 @@ impl Planner<'_, '_> {
                 }
             }
             let members = match (&scan, &plan) {
-                (None, Plan::Append { inputs, .. }) => self.members(inputs, &lneed),
+                (None, Plan::Append { inputs, .. }) if !own_lateral => self.members(inputs, &lneed),
                 _ => None,
             };
             let est = match &scan {
@@ -10728,7 +10861,7 @@ impl Planner<'_, '_> {
                         e.clone()
                             .transform(&mut |x| {
                                 Ok(match x {
-                                    Expr::Outer(1, k, t) => ps.get(k).cloned().unwrap_or(Expr::Outer(1, k, t)),
+                                    Expr::Outer(1, k, t) => Expr::passed(ps, k, &t).unwrap_or(Expr::Outer(1, k, t)),
                                     Expr::Col(c, t) => Expr::Col(c + off, t),
                                     x => x,
                                 })
@@ -10835,7 +10968,11 @@ impl Planner<'_, '_> {
         // above as items of its group, a FROM subquery's join, passes them on.)
         let (pairs, planned_written) = s.written_pairs(p, &alias);
         s.ec_written.extend(pairs);
-        let classes = s.kind == JoinKind::Inner && (!s.general || s.semi_classes());
+        // (In a group with outer joins the inner joins' own: a join checks one equality a class,
+        // so whatever is joined has the class's members equal, and an order of one is an order
+        // of the class. Without them `r4 x r2` of `r4.k = r1.u AND r2.u = r1.u` had r4.k's order
+        // taken for r2.u's.)
+        let classes = s.kind == JoinKind::Inner;
         if classes && s.leaves.len() >= 3 {
             s.derive_equalities();
         }
@@ -10846,7 +10983,7 @@ impl Planner<'_, '_> {
         // per row is an inner join.
         if s.kind == JoinKind::Semi && s.leaves.len() == 2 {
             let all: Vec<usize> = (0..s.clauses.len()).collect();
-            if s.inner_unique(2, &all) {
+            if s.inner_unique(2, &all) || one_row_any(&s.leaves[1].plan) {
                 s.kind = JoinKind::Inner;
             }
         }
@@ -11135,9 +11272,11 @@ impl Planner<'_, '_> {
                     let g = alias[g];
                     let ty = match &s.leaves[s.leaf_of[g]].scan {
                         _ if s.phv(g).is_some() => s.col_type(g),
-                        Some((sp, _)) if g - s.leaves[s.leaf_of[g]].off < sp.table.columns.len() => {
-                            sp.table.columns[g - s.leaves[s.leaf_of[g]].off].ty.clone()
-                        }
+                        // (A column of no item, a removed relation's: `leaf_of` says nothing of it.)
+                        Some((sp, _)) => match g.checked_sub(s.leaves[s.leaf_of[g]].off).and_then(|c| sp.table.columns.get(c)) {
+                            Some(c) => c.ty.clone(),
+                            None => DataType::Unknown,
+                        },
                         _ => DataType::Unknown,
                     };
                     match layout.iter().position(|&x| x == g) {

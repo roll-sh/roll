@@ -376,7 +376,10 @@ impl Planner<'_, '_> {
         let mut s = stand_in_scan(rel.table.clone(), filter.clone());
         s.written = rel.written.as_ref().clone();
         apply(&rel, &mut s, &chosen);
-        *path = Some(Arc::new(crate::sql::plan::SysPath { scan: s, ordered: false }));
+        // (An index scan's rows come in its index's order, which a Sort above may count on: an
+        // Incremental Sort over a join of it.)
+        let ordered = matches!(s.access, Access::Index { .. });
+        *path = Some(Arc::new(crate::sql::plan::SysPath { scan: s, ordered }));
         true
     }
 
@@ -445,7 +448,9 @@ impl Planner<'_, '_> {
         if let Access::Index { ordered: o, .. } = &mut s.access {
             *o = ordered;
         }
-        *path = Some(Arc::new(crate::sql::plan::SysPath { scan: s, ordered }));
+        // (Its rows in its index's order too where a Sort stays: an Incremental one.)
+        let in_order = ordered || matches!(s.access, Access::Index { .. });
+        *path = Some(Arc::new(crate::sql::plan::SysPath { scan: s, ordered: in_order }));
         if ordered {
             let Plan::Sort { input, .. } = std::mem::replace(p, Plan::One) else {
                 unreachable!()

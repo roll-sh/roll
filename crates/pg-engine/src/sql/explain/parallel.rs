@@ -1260,27 +1260,37 @@ fn scan_ident(s: &ScanPlan) -> (usize, u32, u32, Option<String>) {
 }
 
 impl Builder<'_, '_> {
-    /// The scans of a join group's other tree (`JoinMeta::par_alt`) named as
-    /// the same relations' scans in the group's plan `main`.
+    /// The relations of a join group's other tree (`JoinMeta::par_alt`) named as the same
+    /// ones in the group's plan `main`: its scans, and the items over several (an appended
+    /// relation goes by a name of its own, which a grouping's keys and an order are told by).
     fn alt_refnames(&mut self, main: &Plan, alt: &Plan) {
-        fn scans<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
-            if let Plan::Scan(_) = p {
-                out.push(p);
+        type Ident = (u8, (usize, u32, u32, Option<String>));
+        fn first_scan(p: &Plan) -> Option<&ScanPlan> {
+            match p {
+                Plan::Scan(s) => Some(s),
+                _ => plan_inputs(p).into_iter().find_map(|c| first_scan(c)),
             }
+        }
+        fn rels<'p>(p: &'p Plan, out: &mut Vec<(Ident, &'p Plan)>) {
+            let by_rti = |r: &crate::sql::plan::Rti| (r.0 != 0).then_some((r.0, 0, 0, None));
+            let ident = match p {
+                Plan::Scan(s) => Some((0, scan_ident(s))),
+                Plan::Append { .. } => first_scan(p).map(|s| (1, scan_ident(s))),
+                Plan::Barrier { rti, .. } => by_rti(rti).map(|r| (2, r)),
+                Plan::FunctionScan { rti, .. } => by_rti(rti).map(|r| (3, r)),
+                Plan::Values { rti, .. } => by_rti(rti).map(|r| (4, r)),
+                _ => None,
+            };
+            out.extend(ident.map(|i| (i, p)));
             for c in plan_inputs(p) {
-                scans(c, out);
+                rels(c, out);
             }
         }
         let (mut ms, mut alts) = (Vec::new(), Vec::new());
-        scans(main, &mut ms);
-        scans(alt, &mut alts);
-        for a in alts {
-            let Plan::Scan(sa) = a else { continue };
-            let id = scan_ident(sa);
-            let name = ms.iter().find_map(|m| match m {
-                Plan::Scan(sm) if scan_ident(sm) == id => self.refnames.get(&addr(m)).cloned(),
-                _ => None,
-            });
+        rels(main, &mut ms);
+        rels(alt, &mut alts);
+        for (id, a) in alts {
+            let name = ms.iter().filter(|m| m.0 == id).find_map(|m| self.refnames.get(&addr(m.1)).cloned());
             if let Some(n) = name {
                 self.refnames.insert(addr(a), n);
             }
@@ -1353,9 +1363,9 @@ impl Builder<'_, '_> {
         let a = self.node(&alt);
         self.agg_input = saved_input;
         self.pending = saved;
-        let same_names = a.exported.len() == main.exported.len()
-            && a.exported.iter().zip(&main.exported).all(|(x, y)| x.full == y.full);
-        (same_names && !a.node.order.is_empty()).then_some(a.node)
+        // (Named otherwise where it differs, a removed self-join's columns: the tree a run takes
+        // is chosen without names, and EXPLAIN shows that one.)
+        (a.exported.len() == main.exported.len() && !a.node.order.is_empty()).then_some(a.node)
     }
 }
 
@@ -1461,10 +1471,17 @@ fn swapped(
         alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>,
     ) -> bool {
         if let Plan::Join { meta, .. } = p {
-            for alt in alts(meta) {
+            // (The trees share the plans of items planned apart (a subquery's): a node of both
+            // says nothing of which one is shown.)
+            let mut own = Vec::new();
+            let alts = alts(meta);
+            if !alts.is_empty() {
+                keys(p, &mut own);
+            }
+            for alt in alts {
                 let mut ks = Vec::new();
                 keys(&alt, &mut ks);
-                if ks.iter().any(|k| shown.contains(k)) {
+                if ks.iter().any(|k| shown.contains(k) && !own.contains(k)) {
                     *p = (*alt).clone();
                     return true;
                 }

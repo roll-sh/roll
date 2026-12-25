@@ -79,6 +79,8 @@ fn load(s: &mut Session) {
 struct Gen<'a> {
     r: &'a mut Rng,
     n: usize,
+    /// Its items that are a table with a key, by alias.
+    keyed: Vec<(String, &'static str)>,
 }
 
 impl Gen<'_> {
@@ -109,7 +111,12 @@ impl Gen<'_> {
             1 => format!("(SELECT id, k, max(u) u, min(v) v, sum(w)::int w FROM {t} GROUP BY id, k) {a}"),
             2 => format!("(SELECT id, k, u, v, w FROM {t} UNION ALL SELECT id, k, u, v, w FROM t3) {a}"),
             3 => format!("(VALUES (1, 2, 3, 'x', 4), (11, 1, 11, 'y', 110), (NULL, NULL, 5, 'z', 6)) {a} (id, k, u, v, w)"),
-            _ => format!("{t} {a}"),
+            _ => {
+                if t != "n0" && t != "vw" {
+                    self.keyed.push((a.clone(), t));
+                }
+                format!("{t} {a}")
+            }
         };
         (item, a)
     }
@@ -152,7 +159,27 @@ impl Gen<'_> {
             la.push(a.clone());
             return (format!("{l} {kind} LATERAL ({q}) {a} ON true"), la);
         }
-        let (r, ra) = self.tree(m - i);
+        // (A table joined to itself on its key: elimination leaves one of the two.)
+        if m - i == 1 && self.r.chance(14) {
+            let of: Vec<_> = self.keyed.iter().filter(|(a, _)| la.contains(a)).cloned().collect();
+            if !of.is_empty() {
+                let (o, t) = of[self.r.below(of.len())].clone();
+                let a = format!("r{}", self.n);
+                self.n += 1;
+                self.keyed.push((a.clone(), t));
+                la.push(a.clone());
+                return (format!("{l} JOIN {t} {a} ON {a}.id ~= {o}.id"), la);
+            }
+        }
+        // (The same as a side of its own, below whatever outer join takes it.)
+        let (r, ra) = if m - i == 2 && self.r.chance(40) {
+            let (t, a, b) = (self.r.pick(&["t0", "t1", "t2", "t4"]), format!("r{}", self.n), format!("r{}", self.n + 1));
+            self.n += 2;
+            self.keyed.extend([(a.clone(), t), (b.clone(), t)]);
+            (format!("{t} {a} JOIN {t} {b} ON {b}.id ~= {a}.id"), vec![a, b])
+        } else {
+            self.tree(m - i)
+        };
         let r = if m - i > 1 { format!("({r})") } else { r };
         let on = self.on(&la, &ra, kind == "FULL JOIN");
         la.extend(ra);
@@ -170,7 +197,7 @@ impl Gen<'_> {
             let not = self.r.pick(&["", "NOT "]);
             w.push(format!("{}.{} IS {not}NULL", self.of(&a), self.r.pick(&["id", "v", "w"])));
         }
-        if self.r.chance(15) {
+        if self.r.chance(25) {
             let (o, k, k2, t) = (self.of(&a), self.key(), self.key(), self.r.pick(&["t0", "t1", "t2", "t3", "t4"]));
             w.push(match self.r.below(4) {
                 0 => format!("EXISTS (SELECT 1 FROM {t} x WHERE x.{k2} ~= {o}.{k})"),
@@ -178,6 +205,16 @@ impl Gen<'_> {
                 2 => format!("{o}.{k} IN (SELECT x.{k2} FROM {t} x)"),
                 _ => format!("EXISTS (SELECT 1 FROM {t} x JOIN t1 y ON x.u ~= y.id WHERE x.{k2} ~= {o}.{k})"),
             });
+        }
+        // (Of a table and its self-join both: what elimination makes a clause of one relation.)
+        let pair = self.keyed.iter().rev().find_map(|(x, t)| {
+            let o = self.keyed.iter().find(|(y, u)| y != x && u == t)?;
+            Some((x.clone(), o.0.clone()))
+        });
+        if let Some((x, y)) = pair
+            && self.r.chance(35)
+        {
+            w.push(format!("({x}.k IS NULL OR {y}.w > {})", 10 * self.constant()));
         }
         let rest = if w.is_empty() { from } else { format!("{from} WHERE {}", w.join(" AND ")) };
         let (c, d) = (self.col(&a), self.col(&a));
@@ -238,7 +275,7 @@ fn random_joins_agree_whatever_plan_runs_them() {
                     let mut rng = Rng(seed);
                     let mut found = 0;
                     for i in 0..QUERIES {
-                        let q = Gen { r: &mut rng, n: 0 }.query();
+                        let q = Gen { r: &mut rng, n: 0, keyed: Vec::new() }.query();
                         let (sql, plain) = (q.replace("~=", "="), q.replace("~=", "+ 0 ="));
                         let want = rows(&mut s, PLAIN, &plain);
                         found += usize::from(!want.is_empty());

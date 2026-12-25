@@ -78,7 +78,7 @@ fn subst_frame(e: Expr, frame: &[Expr]) -> Expr {
     }
     e.transform(&mut |x| {
         Ok(match x {
-            Expr::Outer(1, k, t) => frame.get(k).cloned().unwrap_or(Expr::Outer(1, k, t)),
+            Expr::Outer(1, k, t) => Expr::passed(frame, k, &t).unwrap_or(Expr::Outer(1, k, t)),
             x => x,
         })
     })
@@ -192,7 +192,7 @@ fn walk(
         meta,
         ..
     } = p
-        && (params.is_empty() || matches!(kind, JoinKind::Inner | JoinKind::Left))
+        && (params.is_empty() || matches!(kind, JoinKind::Inner | JoinKind::Left) || *kind == JoinKind::Semi && super::one_row_any(right))
         && *kind != JoinKind::Full
         && leaves.len() < 32
         // (A function called in FROM: one relation, its Function Scan.)
@@ -830,6 +830,19 @@ impl Search<'_, '_, '_> {
             .collect()
     }
 
+    /// Whether an outer join in the nullable side of outer join `t` nulls leaf `bit`.
+    fn nulled_within(&self, t: usize, bit: u32) -> bool {
+        let side = self.sjs[t].syn_r;
+        self.sjs.iter().enumerate().any(|(j, s)| {
+            let nulls = match s.kind {
+                JoinKind::Left => s.syn_r,
+                JoinKind::Full => s.syn_l | s.syn_r,
+                _ => 0,
+            };
+            j != t && nulls & bit != 0 && (s.syn_l | s.syn_r) & !side == 0
+        })
+    }
+
     /// A clause can parameterize a scan of leaf `l` (join_clause_is_movable_to): not an
     /// outer join's condition moved to its outer side, nor a clause that must see nulls
     /// the leaf would be on the nullable side of.
@@ -849,7 +862,9 @@ impl Search<'_, '_, '_> {
             // movable to its left side too, which a unique-ified right side then
             // parameterizes.)
             Some(t) if self.sjs[t].kind == JoinKind::Semi => cl.nullable & bit == 0,
-            Some(t) => self.sjs[t].syn_r & bit != 0,
+            // (Nor below an outer join inside the clause's own that nulls the leaf: its rows
+            // without a match there would pass the clause unseen.)
+            Some(t) => self.sjs[t].syn_r & bit != 0 && !self.nulled_within(t, bit),
             None => cl.nullable & bit == 0 && cl.req == cl.leaves,
         }
     }

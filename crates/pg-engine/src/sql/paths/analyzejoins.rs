@@ -714,10 +714,11 @@ impl Planner<'_, '_> {
                     })
                 })
                 .unwrap();
+            // (A volatile one or a sub-select's too: left a clause of the group it would be
+            // checked at the top, over the rows an outer join above nulled.)
             let cs = e.columns();
             if !cs.is_empty()
                 && cs.iter().all(|&c| c >= ko && c < ko + n)
-                && !e.is_volatile()
                 && m.is_none_or(|m| m.0.is_none() && m.1 & !(1 << r | 1 << k) == 0 && m.2 == 0)
                 && (m.is_some() || !on)
             {

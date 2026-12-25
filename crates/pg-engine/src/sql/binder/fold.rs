@@ -267,6 +267,11 @@ impl Cx<'_, '_> {
         if matches!(p, Plan::With { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_)) {
             return self.plan(p);
         }
+        if let Plan::Join { left, right, params, .. } = p
+            && !params.is_empty()
+        {
+            return self.quals(left).or_else(|| self.under(params).quals(right)).or_else(|| self.exprs_of(&exprs(p)));
+        }
         crate::sql::explain::plan_inputs(p)
             .into_iter()
             .find_map(|c| self.quals(c))
@@ -275,18 +280,20 @@ impl Cx<'_, '_> {
 }
 
 impl Cx<'_, '_> {
+    /// Below where `params` are passed in (a sub-select's, a LATERAL join's): the constants
+    /// they are in place of the values read there.
+    fn under(&self, params: &[Expr]) -> Self {
+        let known = |p: &Expr| match p {
+            Expr::Const(..) => Some(p.clone()),
+            Expr::Outer(1, i, _) => self.outer.get(*i).cloned().flatten(),
+            _ => None,
+        };
+        Cx { ctx: self.ctx, pending: self.pending, outer: params.iter().map(known).collect() }
+    }
+
     /// Plan a sub-select, its parameters' constants in place of its outer references.
     fn sub(&self, s: &Subquery, exists: bool) -> Option<Error> {
-        let outer = s
-            .params
-            .iter()
-            .map(|p| match p {
-                Expr::Const(..) => Some(p.clone()),
-                Expr::Outer(1, i, _) => self.outer.get(*i).cloned().flatten(),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let cx = Cx { ctx: self.ctx, pending: self.pending, outer };
+        let cx = self.under(&s.params);
         crate::stack::grow(|| if exists { cx.exists_plan(&s.plan) } else { cx.plan(&s.plan) })
     }
 

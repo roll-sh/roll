@@ -1989,7 +1989,7 @@ impl Binder<'_, '_> {
             let pred = if self.deparse {
                 Some(pred)
             } else {
-                let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs);
+                let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs, false);
                 plan = p;
                 // (The WHERE's join clauses' columns, a sublink's outer values too, then
                 // the semi / anti joins its pulled-up sublinks became: those wrap the FROM
@@ -7003,7 +7003,7 @@ impl Binder<'_, '_> {
                 let pulled = (!subs.is_empty())
                     .then(|| {
                         let j = optimize::join(&self.cat, kind, lp.clone(), rp.clone(), stay_cond, Vec::new(), nleft, nright);
-                        let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, j, Expr::And(subs), &self.unplanned_subs);
+                        let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, j, Expr::And(subs), &self.unplanned_subs, true);
                         rest.is_none().then_some(p)
                     })
                     .flatten();
@@ -7256,7 +7256,7 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         e.transform(&mut |x| {
             Ok(match x {
                 Expr::Col(i, t) => Expr::Col(na + i, t),
-                Expr::Outer(1, k, t) => params.get(k).cloned().unwrap_or(Expr::Outer(1, k, t)),
+                Expr::Outer(1, k, t) => Expr::passed(&params, k, &t).unwrap_or(Expr::Outer(1, k, t)),
                 x => x,
             })
         })

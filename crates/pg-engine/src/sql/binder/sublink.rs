@@ -21,12 +21,14 @@ fn and_all(mut items: Vec<Expr>) -> Option<Expr> {
 
 /// `pred` (the WHERE clause over `plan`'s rows) with its top-level EXISTS / NOT EXISTS / ANY
 /// conjuncts turned into semi / anti joins over `plan`, in order; the rest of the clause.
+/// (`nested`: `pull_up_parts`.)
 pub(super) fn pull_up(
     cat: &Catalog,
     ctx: &crate::exec::ExecCtx,
     plan: Plan,
     pred: Expr,
     unplanned: &Unplanned,
+    nested: bool,
 ) -> (Plan, Option<Expr>) {
     let mut parts = Vec::new();
     conjuncts(pred, &mut parts);
@@ -68,23 +70,24 @@ pub(super) fn pull_up(
         }
         Some(f) => {
             // (Kept above the joins.)
-            let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound);
+            let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
             let mut r: Vec<Expr> = rest.into_iter().collect();
             r.push(f);
             return (p, and_all(r));
         }
         None => plan,
     };
-    let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound);
+    let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
     plan = p;
     (plan, rest)
 }
 
-/// The EXISTS / IN conjuncts of `pred` turned into joins over `plan`; the rest.
+/// The EXISTS / IN conjuncts of `pred`, an outer join's ON condition, turned into joins over its
+/// side `plan`; the rest.
 pub(super) fn pull_up_only(cat: &Catalog, plan: Plan, pred: Expr) -> (Plan, Option<Expr>) {
     let mut parts = Vec::new();
     conjuncts(pred, &mut parts);
-    pull_up_parts(cat, plan, parts, &Unplanned::new(), &[])
+    pull_up_parts(cat, plan, parts, &Unplanned::new(), &[], true)
 }
 
 /// IN / ANY sub-selects' plans as bound, before their levels were planned, by subquery id
@@ -92,12 +95,17 @@ pub(super) fn pull_up_only(cat: &Catalog, plan: Plan, pred: Expr) -> (Plan, Opti
 pub(super) type Unplanned = std::collections::HashMap<usize, Arc<Plan>>;
 
 /// The sublinks `parts` turned into joins over `plan`, in order; the ones that weren't.
+/// `nested`: `plan` is a side of a join above, whose columns come after its own. The joins stay
+/// semi joins then: one made an inner join has its right side's columns in its row, which
+/// everything after it in the row above would be read as. (The join search makes them inner
+/// joins, their columns apart: `reduce_unique_semijoins`.)
 fn pull_up_parts(
     cat: &Catalog,
     plan: Plan,
     parts: Vec<Expr>,
     unplanned: &Unplanned,
     bound: &[crate::sql::paths::BoundTree],
+    nested: bool,
 ) -> (Plan, Option<Expr>) {
     let mut plan = plan;
     let mut rest = Vec::new();
@@ -116,12 +124,23 @@ fn pull_up_parts(
                 continue;
             }
         };
+        let w = width(&plan);
         let joined = match sub.kind {
             SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound),
             SubqueryKind::Any if !anti => any_join(cat, &plan, sub, unplanned),
             _ => None,
         }
-        .map(|j| reduce_unique(cat, j));
+        .map(|mut j| match nested {
+            false => reduce_unique(cat, j),
+            true => {
+                if width(&j) > w
+                    && let Plan::Join { kind: kind @ JoinKind::Inner, .. } = &mut j
+                {
+                    *kind = JoinKind::Semi;
+                }
+                j
+            }
+        });
         match joined {
             Some(j) => plan = j,
             None => rest.push(p),
@@ -709,7 +728,7 @@ fn unparameterized(p: &Plan) -> Option<Plan> {
             .shift_cols((nleft + roff) as isize)
             .transform(&mut |x| {
                 Ok(match x {
-                    Expr::Outer(1, k, _) if k < params.len() => params[k].clone(),
+                    Expr::Outer(1, k, t) => Expr::passed(params, k, &t).unwrap_or(Expr::Outer(1, k, t)),
                     Expr::Outer(d, k, t) if d > 1 => Expr::Outer(d - 1, k, t),
                     x => x,
                 })
@@ -1572,25 +1591,16 @@ fn params_in_place(p: &Plan, params: &[Expr]) -> Option<Plan> {
             if s.sample.is_some() || s.current_of.is_some() {
                 return None;
             }
-            let mut s = s.clone();
-            if let Some((_, b)) = &mut s.index {
-                b.eq = b.eq.iter().map(fix).collect::<Option<_>>()?;
-                if let Some(a) = &b.any {
-                    b.any = Some(fix(a)?);
-                }
-                for bound in [&mut b.lower, &mut b.upper] {
-                    if let Some((e, inc)) = bound {
-                        *bound = Some((fix(e)?, *inc));
-                    }
-                }
+            // (Every condition of it: the path planned over them has its own, `Access`.)
+            let (mut scan, mut ok) = (Plan::Scan(s.clone()), true);
+            crate::sql::paths::sublinkcopy::node_exprs_mut(&mut scan, &mut |e| match fix(e) {
+                Some(x) => *e = x,
+                None => ok = false,
+            });
+            if !ok {
+                return None;
             }
-            s.filter = match &s.filter {
-                Some(f) => Some(fix(f)?),
-                None => None,
-            };
-            s.written = s.written.iter().map(fix).collect::<Option<_>>()?;
-            s.phv_quals = s.phv_quals.iter().map(fix).collect::<Option<_>>()?;
-            Plan::Scan(s)
+            scan
         }
         Plan::Filter { input, pred } => Plan::Filter {
             input: Arc::new(params_in_place(input, params)?),

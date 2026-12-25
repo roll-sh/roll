@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Random schemas and queries on PostgreSQL 18.6 and an engine: the same answers, or it says which not.
+
+    tools/random-queries.py <roll-engine binary> [--seconds <n>] [--seed <first>] [--areas <a,b,..>] [--cpus <list>] [--keep <file>]
+
+The second generator beside tools/random-joins.py, written without it: tables of every common type, with
+partitions, children, views, domains, enums and collations, statistics fresh, old or never made; joins with
+USING, LATERAL and sub-selects everywhere, grouping sets, windows, set operations, recursive CTEs, and changes
+by UPDATE, DELETE, INSERT and MERGE (areas `classes`, `constructs`, `dml`). A query runs on 18.6 once and on the
+engine three ways or more: as written, under other planner settings, prepared, by the extended protocol, through a
+cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py is unchanged.
+
+One shard an area, side by side, for --seconds (55). What counts as different: other rows, another order where the
+query asks for one, a lost connection and an internal error (XX000: in a checked build the engine's own
+assertions). An error only one side gives and a query past 2.5 s are listed after, as `also`. Exit status 1 when
+something is different. --keep: every difference as JSON, for random-queries/shrink.py.
+"""
+import collections, json, os, subprocess as sp, sys, tempfile, time
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+PG = "postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873"
+DEBIAN = "debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad"
+
+
+def sh(*args):
+    return sp.run(args, capture_output=True, text=True)
+
+
+def main():
+    args = sys.argv[1:]
+    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "classes,constructs,dml,classes,constructs", "--cpus": "0-5,18-23", "--keep": ""}
+    for o in opts:
+        if o in args:
+            i = args.index(o)
+            opts[o] = args[i + 1]
+            del args[i:i + 2]
+    if len(args) != 1 or not os.access(args[0], os.X_OK):
+        sys.exit(__doc__)
+    ports = sh(TOOLS + "/ports.sh", "take", str(os.getpid()), "2").stdout.strip().split(",")
+    names = [f"random-queries-{p}" for p in ports]
+    base = ["docker", "run", "-d", "--network", "host", "--cpuset-cpus", opts["--cpus"]]
+    with tempfile.TemporaryDirectory(prefix="random-queries-", ignore_cleanup_errors=True) as d:
+        os.chmod(d, 0o777)
+        data = d + "/data"
+        os.mkdir(data)
+        os.chmod(data, 0o777)
+        try:
+            # (Both on 127.0.0.1 only, for this run: no password.)
+            for name, cmd in zip(names, (
+                    ["--memory", "4g", "--shm-size", "1g", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8", PG,
+                     "-c", f"port={ports[0]}", "-c", "listen_addresses=127.0.0.1", "-c", "autovacuum=off", "-c", "fsync=off"],
+                    ["--memory", "8g", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{os.path.realpath(args[0])}:/roll-engine:ro", "-v", f"{data}:/data",
+                     "-v", "/usr/share/zoneinfo:/usr/share/zoneinfo:ro", "-e", "TMPDIR=/data", DEBIAN, "/roll-engine", "--data", "/data", "--listen", f"127.0.0.1:{ports[1]}", "--no-sync", "-c", "autovacuum=off"])):
+                r = sh(*base, "--name", name, *cmd)
+                if r.returncode:
+                    sys.exit(r.stderr)
+            os.environ["RANDOM_QUERIES_PG"], os.environ["PYTHONDONTWRITEBYTECODE"] = ports[0], "1"
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, TOOLS + "/random-queries")
+            from pgc import Conn
+            for name, port in zip(names, ports):
+                for _ in range(200):
+                    try:
+                        Conn(int(port)).close()
+                        break
+                    except Exception:
+                        time.sleep(0.3)
+                else:
+                    sys.exit(f"{name} doesn't answer: " + sh("docker", "logs", name).stderr[-2000:])
+            time.sleep(1)  # (The image's first server stops once its setup is done.)
+            areas = opts["--areas"].split(",")
+            seeds = [int(opts["--seed"]) + 100 * k for k in range(len(areas))]
+            shards = [sp.Popen([sys.executable, TOOLS + "/random-queries/run.py", ports[1], a, str(s), opts["--seconds"], f"{d}/{k}.jsonl"],
+                               stdout=open(f"{d}/{k}.out", "w"), stderr=sp.STDOUT) for k, (a, s) in enumerate(zip(areas, seeds))]
+            for p in shards:
+                p.wait()
+            counts, found, broken = collections.Counter(), [], []
+            for k, a in enumerate(areas):
+                out = open(f"{d}/{k}.out").read()
+                try:
+                    counts.update(json.loads(out.splitlines()[-1])["counts"])
+                except (ValueError, IndexError):
+                    broken.append(f"shard {a}-{seeds[k]} ended early: {out[-600:]}")
+                if os.path.exists(f"{d}/{k}.jsonl"):
+                    found += [json.loads(l) for l in open(f"{d}/{k}.jsonl")]
+        finally:
+            for name in names:
+                sh("docker", "rm", "-f", "-v", name)
+            for p in ports:
+                sh(TOOLS + "/ports.sh", "release", p)
+    if opts["--keep"]:
+        with open(opts["--keep"], "w") as f:
+            f.writelines(json.dumps(x) + "\n" for x in found)
+    wrong = [x for x in found if x["bucket"] in ("rows", "order", "crash", "ddl") or x["bucket"] == "error" and x["got"][0] == "XX000"]
+    also = [x for x in found if x not in wrong and x["bucket"] in ("error", "slow")]
+    print(f"seed {opts['--seed']}: {counts['queries']} queries, {counts['with-rows']} with rows, {counts['runs']} runs, {counts['slow']} slow, {len(wrong)} different", flush=True)
+    for x, what in [(x, "") for x in wrong] + [(x, "also ") for x in also]:
+        print(f"-- {what}{x['bucket']} {x['area']}-{x['seed']} query {x.get('i')} ({x.get('mode')})\n{x.get('settings', '')};\n{x['sql']};" + (f"\n{x['dml']};" if x.get("dml") else ""))
+        print(f"--   18.6   {str(x['want'])[:300]}\n--   engine {str(x['got'])[:300]}")
+    print("\n".join(broken))
+    sys.exit(1 if wrong or broken else 0)
+
+
+main()

@@ -1242,7 +1242,9 @@ impl Binder<'_, '_> {
             };
             // (A JOIN USING alias's columns are all merged ones, its row theirs.)
             let using_alias = !r.anonymous && !r.cols.is_empty() && r.cols.iter().all(|c| c.merged);
-            let shown = |c: &&super::ScopeCol| !c.hidden && (using_alias || !c.merged);
+            // (A column a JOIN USING merges is one of its relation's row all the same; a
+            // recursive self-reference's SEARCH and CYCLE columns aren't.)
+            let shown = |c: &&super::ScopeCol| !c.hidden && (using_alias || !c.merged || c.attnum != super::AUX_ATTNUM);
             let used: Vec<(u32, i16)> = r
                 .cols
                 .iter()

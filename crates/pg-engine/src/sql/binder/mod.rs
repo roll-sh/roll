@@ -2611,6 +2611,11 @@ impl<'b, 'a> Binder<'b, 'a> {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
+                // (Its output's, noted when it isn't the type's own; the values passed into it
+                // say nothing of it. A function's call is its arguments'.)
+                if s.func.is_none() && s.call.is_none() && s.ty.collatable() {
+                    return Ok(Coll::Implicit(s.ty.default_collation().unwrap_or_default().to_string()));
+                }
                 None
             }
             Expr::Col(i, _) => depth.checked_sub(1).map(|l| (l, *i)),

@@ -498,15 +498,23 @@ impl Session {
     fn lit_values(&mut self, l: &LitStmt, stmt: &Node) -> Option<Values> {
         let Some(NodeEnum::SelectStmt(s)) = &stmt.node else { return None };
         // (A LIMIT's or OFFSET's literal stays a constant: `push_limit` decides by it.)
-        let mut limit_locs = Vec::new();
+        let mut kept_locs = Vec::new();
         for n in [s.limit_count.as_deref(), s.limit_offset.as_deref()].into_iter().flatten() {
             crate::sql::nodewalk::node(&mut n.clone(), &mut |x| {
                 if let Some(NodeEnum::AConst(c)) = &x.node {
-                    limit_locs.push(c.location);
+                    kept_locs.push(c.location);
                 }
             });
         }
+        // (So does the 1 of an ORDER BY 1, at any level: it names a column.)
         let mut generic = stmt.clone();
+        crate::sql::nodewalk::node(&mut generic, &mut |x| {
+            if let Some(NodeEnum::SortBy(o)) = &x.node
+                && let Some(NodeEnum::AConst(c)) = o.node.as_deref().and_then(|n| n.node.as_ref())
+            {
+                kept_locs.push(c.location);
+            }
+        });
         let (mut j, mut ok) = (0, true);
         let mut params: Vec<(u32, bool, DataType)> = Vec::new();
         let mut kept_const = vec![false; l.scan.lits.len()];
@@ -516,7 +524,7 @@ impl Session {
                 let slot = l.tpl.consts.get(j).copied().flatten();
                 j += 1;
                 let Some((k, neg)) = slot else { return };
-                let value = (!limit_locs.contains(&c.location)).then(|| l.value(k, neg)).flatten();
+                let value = (!kept_locs.contains(&c.location)).then(|| l.value(k, neg)).flatten();
                 let Some((_, ty)) = value else {
                     kept_const[k as usize] = true;
                     return;

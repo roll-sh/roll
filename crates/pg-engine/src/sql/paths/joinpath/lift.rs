@@ -1099,6 +1099,8 @@ fn lift(
             // (A subquery right below this join: its outputs in this join's own clause are
             // read before any join nulls them, no PlaceHolderVars there, as
             // pullup_replace_vars has it for Vars without varnullingrels.)
+            // (Not of a FULL JOIN a value of no columns: its clause must equate its two sides to
+            // be merged or hashed (REPLACE_WRAP_VARFREE).)
             let direct = |e: Expr, side: &Plan, off: usize| -> Expr {
                 if std::ptr::eq(side, &l2) && lmerged || std::ptr::eq(side, &r2) && rmerged {
                     return e;
@@ -1108,7 +1110,7 @@ fn lift(
                     Plan::Filter { input, .. } if crate::sql::plan::phv_projection(input).is_some() => &**input,
                     s => s,
                 };
-                let inline: Vec<Option<Expr>> = match crate::sql::plan::phv_projection(side) {
+                let mut inline: Vec<Option<Expr>> = match crate::sql::plan::phv_projection(side) {
                     Some((_, pe, n)) => (0..n).map(|_| None).chain(pe.iter().cloned().map(Some)).collect(),
                     // (A subquery over one table: an output it computes, when it reads only
                     // columns the subquery returns.)
@@ -1143,6 +1145,9 @@ fn lift(
                         _ => Vec::new(),
                     },
                 };
+                if wk == JoinKind::Full {
+                    inline.iter_mut().for_each(|x| *x = x.take().filter(|y| !y.columns().is_empty()));
+                }
                 if inline.iter().all(Option::is_none) {
                     return e;
                 }
@@ -1176,7 +1181,7 @@ fn lift(
             // there either, so pullup_replace_vars_callback puts the constant itself, no
             // PlaceHolderVar: `t1.f1 = '***'::text` over `b1 left join (...)`.)
             let deep = |e: Expr, side: &Plan, off: usize, merged: bool| -> Expr {
-                if merged {
+                if merged || wk == JoinKind::Full {
                     return e;
                 }
                 let w = crate::sql::binder::plan_width(side);

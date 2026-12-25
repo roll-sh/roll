@@ -67,7 +67,7 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
     #[cfg(debug_assertions)]
     {
-        node = super::widths::Width::wrap(node, plan);
+        node = super::widths::Width::wrap(node, plan, need, ctx);
     }
     if let Some(part) = ctx.worker_parts.borrow().iter().find(|p| p.key == Arc::as_ptr(plan) as usize) {
         node = super::parallel_part::WorkerPart::wrap(node, part.initplans.clone(), part.alone);
@@ -787,10 +787,20 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 }));
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
+            let mut presorted = super::pghash::presorted_keys(plan, ctx).min(keys.len());
+            let sorted = presorted > 0 && comes_sorted(input, ctx);
+            if sorted {
+                super::widths::expect(input, "an Incremental Sort's input", keys[..presorted].to_vec(), &[], ctx);
+            }
+            let node = open_need(input, need.clone(), ctx)?;
+            // (As `sorted_for`: all of it sorted, not each run of what isn't in runs.)
+            if presorted > 0 && !sorted && !comes_by(&node, &keys[..presorted], ctx) {
+                presorted = 0;
+            }
             SortNode::boxed(SortNode {
-                presorted: super::pghash::presorted_keys(plan, ctx).min(keys.len()),
+                presorted,
                 key: Arc::as_ptr(plan) as usize,
-                input: Some(open_need(input, need.clone(), ctx)?),
+                input: Some(node),
                 keys: keys.clone(),
                 out: Default::default(),
                 types: crate::sql::paths::analyzejoins::col_types(input),
@@ -938,9 +948,28 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             } else if let Some((lk, rk)) = hash
                 && params.is_empty()
             {
+                if meta.method == Some(crate::sql::plan::JoinMethod::Merge) {
+                    let keys = merge_sort_keys(rk, right, &meta.merge_dirs);
+                    let (lnorm, rnorm) = super::pipe::norms(lk, rk);
+                    let lkeys = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
+                    // (An order only the planner's word gives isn't counted on: `sorted_for`,
+                    // `merge_passed`, `in_merge_order`.)
+                    if comes_sorted(left, ctx) {
+                        super::widths::expect(left, "a merge join's outer side", lkeys, &lnorm, ctx);
+                    }
+                    if comes_sorted(right, ctx) {
+                        super::widths::expect(right, "a merge join's inner side", keys, &rnorm, ctx);
+                    }
+                }
+                let mut outer = open_need(left, nd::join_left(need, *nleft, lk, cond.as_ref()), ctx)?;
+                if meta.method == Some(crate::sql::plan::JoinMethod::Merge) && !matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    let keys = merge_sort_keys(rk, right, &meta.merge_dirs);
+                    let lkeys: Vec<SortKey> = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
+                    outer = sorted_for(outer, left, lkeys, ctx);
+                }
                 let mut join = HashJoinNode::new(
                     *kind,
-                    open_need(left, nd::join_left(need, *nleft, lk, cond.as_ref()), ctx)?,
+                    outer,
                     left.clone(),
                     right.clone(),
                     lk.clone(),
@@ -1009,6 +1038,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             // what another writes.
             let mut dml = Vec::new();
             for (id, p) in ctes {
+                ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.writes() {
                     let st = Rc::new(RefCell::new(CteState {
                         node: None,
@@ -8305,6 +8335,14 @@ fn rescan_snapshot(plan: &Arc<Plan>, instr: &super::Instr, enclosing: bool) -> H
 }
 
 impl NestLoopNode {
+    /// Where joined column `c` is in the rows it makes (`pick`).
+    fn at(&self, c: usize) -> Option<usize> {
+        match &self.pick {
+            Some(p) => p.iter().position(|&x| x as usize == c),
+            None => Some(c),
+        }
+    }
+
     /// A whole joined row as a projection above takes it (`pick`), its picked values moved.
     fn picked(&self, mut r: Row) -> Row {
         match &self.pick {
@@ -9064,7 +9102,12 @@ impl Node for NestLoopNode {
     /// come last: none).
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         match self.kind {
-            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti if self.cur.is_none() => self.left.key_order(),
+            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti if self.cur.is_none() => {
+                // (Of rows made of the columns a projection above takes, by their places in them.)
+                let order = self.left.key_order()?;
+                let order: Vec<_> = order.into_iter().map_while(|(c, desc, nf)| Some((self.at(c)?, desc, nf))).collect();
+                (!order.is_empty()).then_some(order)
+            }
             _ => None,
         }
     }
@@ -9078,7 +9121,7 @@ impl Node for NestLoopNode {
         crate::sql::explain::param_equalities(&self.right_plan)
             .into_iter()
             .filter_map(|(j, k)| match self.params.get(k) {
-                Some(Expr::Col(i, _)) if j < self.nright => Some((*i, self.nleft + j)),
+                Some(Expr::Col(i, _)) if j < self.nright => Some((self.at(*i)?, self.at(self.nleft + j)?)),
                 _ => None,
             })
             .collect()
@@ -9639,6 +9682,78 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
     Some(Arc::new(Plan::Scan(Box::new(crate::sql::plan::ScanPlan { index: None, reverse: false, access: Access::Seq, ..(**sp).clone() }))))
 }
 
+/// Whether `p`'s rows come sorted because a Sort or an index scan makes them, not because an
+/// estimate says so (a grouping, a set operation or a CTE run another way than planned).
+fn comes_sorted(p: &Plan, ctx: &ExecCtx) -> bool {
+    match p {
+        Plan::Sort { .. } => true,
+        Plan::Scan(s) => matches!(s.access, crate::sql::plan::Access::Index { ordered: true, .. }),
+        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => comes_sorted(input, ctx),
+        Plan::SysScan { path, .. } => path.as_ref().is_some_and(|p| p.ordered),
+        Plan::Join { left, .. } => comes_sorted(left, ctx),
+        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().is_some_and(|c| comes_sorted(c.plan(), ctx)),
+        _ => false,
+    }
+}
+
+/// `node`, opened for `plan`, its rows sorted by `keys` where nothing but the planner's estimate
+/// says they come so: a grouping, a set operation or a window below may run another way than it
+/// was planned. (The rows of a merge join come in its outer side's order, which the nodes above
+/// count on.)
+fn sorted_for(node: BoxNode, plan: &Arc<Plan>, keys: Vec<SortKey>, ctx: &ExecCtx) -> BoxNode {
+    if comes_sorted(plan, ctx) || comes_by(&node, &keys, ctx) {
+        return node;
+    }
+    sort_presorted_node(node, &keys, crate::sql::paths::analyzejoins::col_types(plan), None, 0, None)
+}
+
+/// Whether `node` itself says its rows come by `keys`, each a column.
+fn comes_by(node: &BoxNode, keys: &[SortKey], ctx: &ExecCtx) -> bool {
+    node.output_order(ctx).is_some_and(|o| {
+        keys.len() <= o.len()
+            && keys.iter().zip(&o).all(|(k, &(c, desc, nf))| {
+                k.using.is_none() && matches!(k.expr, Expr::Col(i, _) if i == c) && k.desc == desc && k.nulls_first == nf
+            })
+    })
+}
+
+/// `rows` and their merge keys in the merge's order: as they come when they do, else sorted.
+fn in_merge_order(rows: Vec<Row>, keys: Vec<Vec<Value>>, cmp: &dyn Fn(&[Value], &[Value]) -> Result<Ordering>) -> Result<(Vec<Row>, Vec<Vec<Value>>)> {
+    let mut sorted = true;
+    for w in keys.windows(2) {
+        sorted &= cmp(&w[0], &w[1])? != Ordering::Greater;
+    }
+    if sorted {
+        return Ok((rows, keys));
+    }
+    let mut failed = None;
+    let mut both: Vec<(Row, Vec<Value>)> = rows.into_iter().zip(keys).collect();
+    both.sort_by(|a, b| {
+        cmp(&a.1, &b.1).unwrap_or_else(|e| {
+            failed.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(both.into_iter().unzip()),
+    }
+}
+
+/// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort (else
+/// ascending).
+fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool)]) -> Vec<SortKey> {
+    let key = |(i, k): (usize, &Expr)| {
+        let found = match (right, dirs.get(i)) {
+            (_, Some(&(desc, nulls_first))) => Some(SortKey { expr: k.clone(), desc, nulls_first, using: None }),
+            (Plan::Sort { keys, .. }, None) => keys.iter().find(|s| s.expr.same_as(k)).cloned(),
+            _ => None,
+        };
+        found.unwrap_or(SortKey { expr: k.clone(), desc: false, nulls_first: false, using: None })
+    };
+    rkeys.iter().enumerate().map(key).collect()
+}
+
 /// Whether `keep` reads none of a joined row's columns. The rows of a hash join that are only
 /// counted are then of no columns, not a NULL for each, made and dropped again: a chain of nine
 /// joins' top join made 21 for each of its 294,738 rows.
@@ -9875,7 +9990,13 @@ impl HashJoinNode {
     /// ends it having read that row: a null first key sorting last (MJEVAL_ENDOFJOIN), or
     /// keys past every inner row that can match (the inner side runs out, MJ_ENDINNER).
     /// The outer rows after it are never read.
+    /// (Only where the inputs are sorted for sure, `comes_sorted`: one whose order is only the
+    /// planner's word is read to its end, which costs its rows and loses none. Under EXPLAIN
+    /// ANALYZE the walk is PostgreSQL's, for its figures.)
     fn merge_passed(&mut self, k: &[Value], ctx: &ExecCtx) -> Result<bool> {
+        if self.merge_end.is_none() && !ctx.instrumented() && !(comes_sorted(&self.left_plan, ctx) && comes_sorted(&self.right_plan, ctx)) {
+            self.merge_end = Some(None);
+        }
         if self.merge_end.is_none() {
             let keys = self.merge_keys();
             let t = self.table.as_ref().unwrap();
@@ -9959,31 +10080,8 @@ impl HashJoinNode {
         Ok(())
     }
 
-    /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort
-    /// (else ascending).
     fn merge_keys(&self) -> Vec<SortKey> {
-        self.rkeys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                let found = match (&*self.right_plan, self.merge_dirs.get(i)) {
-                    (_, Some(&(desc, nulls_first))) => Some(SortKey {
-                        expr: k.clone(),
-                        desc,
-                        nulls_first,
-                        using: None,
-                    }),
-                    (Plan::Sort { keys, .. }, None) => keys.iter().find(|s| s.expr.same_as(k)).cloned(),
-                    _ => None,
-                };
-                found.unwrap_or(SortKey {
-                    expr: k.clone(),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                })
-            })
-            .collect()
+        merge_sort_keys(&self.rkeys, &self.right_plan, &self.merge_dirs)
     }
 
     /// A Merge Right / Full Join (nodeMergejoin.c): both inputs sorted on the keys, walked
@@ -10013,6 +10111,9 @@ impl HashJoinNode {
             }
             Ok(Ordering::Equal)
         };
+        // (The walk below needs both sides sorted: one that isn't is, `comes_sorted`.)
+        let (outer, okeys) = in_merge_order(outer, okeys, &cmp)?;
+        let (inner, ikeys) = in_merge_order(inner, ikeys, &cmp)?;
         let null = |k: &[Value]| k.iter().any(Value::is_null);
         let fill_outer = self.kind == JoinKind::Full;
         let mut matched = vec![false; inner.len()];

@@ -444,8 +444,8 @@ fn bind(e: &Expr, params: &[Expr], nleft: usize, cols: bool) -> Option<Expr> {
                     ok = false;
                     Expr::Col(i, t)
                 }
-                Expr::Outer(1, k, t) => match params.get(k) {
-                    Some(p) => p.clone(),
+                Expr::Outer(1, k, t) => match Expr::passed(params, k, &t) {
+                    Some(p) => p,
                     None => {
                         ok = false;
                         Expr::Outer(1, k, t)

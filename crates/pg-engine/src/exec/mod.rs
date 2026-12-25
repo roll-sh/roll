@@ -38,7 +38,7 @@ pub mod toast;
 pub mod trigger;
 pub mod tuplestore;
 pub mod vector;
-#[cfg(debug_assertions)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod widths;
 pub mod window;
 mod winstream;
@@ -702,6 +702,13 @@ pub struct ExecCtx<'a> {
     /// made by the first one: a statement without one sets one pointer, not two maps.
     subplans: SubplansBox,
     pub ctes: RefCell<HashMap<usize, Rc<RefCell<nodes::CteState>>>>,
+    /// The plans of the running WITHs' CTEs by id, with what the planner makes of a CTE Scan
+    /// of each, for the estimates a run makes (`explain::cte_estimate`).
+    pub cte_plans: RefCell<HashMap<usize, Rc<crate::sql::explain::CtePlan>>>,
+    /// The orders readers count on, by plan node (`widths::expect`): checked builds.
+    pub expected: RefCell<HashMap<usize, widths::Order>>,
+    /// Checked builds: the plans whose values of the row outside were checked (by address).
+    pub named: RefCell<HashMap<usize, ()>>,
     pub work: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// Shared with child contexts: a COMMIT inside a procedure starts a new transaction time.
     txn_time: Rc<Cell<i64>>,
@@ -1334,6 +1341,9 @@ impl<'a> ExecCtx<'a> {
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
+            cte_plans: RefCell::default(),
+            expected: RefCell::default(),
+            named: RefCell::default(),
             work: RefCell::new(HashMap::default()),
             txn_time: Rc::new(Cell::new(txn_time)),
             stmt_time,
@@ -1475,6 +1485,9 @@ impl<'a> ExecCtx<'a> {
             enclosing_cache: RefCell::new(HashMap::default()),
             subplans: SubplansBox(RefCell::new(None)),
             ctes: RefCell::new(HashMap::default()),
+            cte_plans: RefCell::default(),
+            expected: RefCell::default(),
+            named: RefCell::default(),
             work: RefCell::new(HashMap::default()),
             txn_time: self.txn_time.clone(),
             stmt_time: self.stmt_time,
@@ -2101,6 +2114,7 @@ impl<'a> ExecCtx<'a> {
         if s.params.is_empty() {
             return collect(&s.plan, self, limit);
         }
+        widths::passed_as_named(&s.plan, &s.params, self);
         let mut params = Vec::with_capacity(s.params.len());
         for p in &s.params {
             params.push(eval(p, row, self)?);

@@ -448,6 +448,23 @@ pub struct XmlExpr {
 }
 
 impl Expr {
+    /// The expression a value of the row outside stands for: `Outer(1, k)` of type `ty` under a
+    /// join (or in a sub-select) that passes `params`. (Of another type in a checked build, it is
+    /// a clause's that was moved a level in and reads another relation's column:
+    /// `exec::widths::passed_as_named` checks the plans.)
+    #[track_caller]
+    pub fn passed(params: &[Expr], k: usize, ty: &DataType) -> Option<Expr> {
+        let p = params.get(k)?;
+        debug_assert!(Expr::stands_for(p, ty), "value {k} ({ty:?}) of the row outside is {p:?} of {params:?}");
+        Some(p.clone())
+    }
+
+    /// Whether `p`, passed in, may be a value named as of type `ty` (columns of a semi join's
+    /// pulled-up side are of no type).
+    pub(crate) fn stands_for(p: &Expr, ty: &DataType) -> bool {
+        matches!((&p.ty(), ty), (DataType::Unknown, _) | (_, DataType::Unknown)) || p.ty().same_base(ty)
+    }
+
     pub fn ty(&self) -> DataType {
         match self {
             Expr::Const(_, t)
