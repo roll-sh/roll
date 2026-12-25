@@ -15,6 +15,9 @@
 //! serialization failure, which is what the transaction got before. So does a merge of changes
 //! that don't go together although no value was changed twice (`check_tables`): an index on a
 //! column the other side dropped, a CHECK naming one it renamed.
+//!
+//! While the transaction runs, its catalog moves on with the committed one at each statement and
+//! each lock (`advance`), as every backend's does (AcceptInvalidationMessages).
 
 use crate::catalog::{Catalog, Table, persist};
 use crate::error::{Error, Result, code};
@@ -71,7 +74,6 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
     // are merged, as JSON. (Every racing commit serialized and parsed again every record it
     // changed, and every record the commits since its base did: 0.5 ms a commit under the
     // commit lock, which `pg_restore -j`'s workers took turns at.)
-    let internal = |e: serde_json::Error| crate::error::internal(e.to_string());
     let mut moved = Vec::new();
     let mut commented = Vec::new();
     // The relations whose name index entries may change (tables, indexes, views, sequences).
@@ -105,23 +107,7 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
         if persist::STATS_TAGS.contains(&tag) {
             continue;
         }
-        let j = |c: &Catalog| persist::record_json(c, tag, oid);
-        let sequence = tag == persist::SEQUENCE_TAG || tag == persist::FILENODE_TAG && mine.sequences.contains_key(&oid);
-        // (CREATE OR REPLACE sets every field, those it doesn't name to their defaults: field by
-        // field, a function kept the SET clauses it was replaced without.)
-        // (Functions, triggers, languages, transforms, rules, views.)
-        let replaced = matches!(tag, 13 | 16 | 29 | 33 | 47) || tag == 4 && mine.views.get(&oid).is_none_or(|v| !v.materialized);
-        if replaced {
-            return Err(conflict());
-        }
-        let (b, m, c) = (j(base)?, j(mine)?, j(cur)?);
-        let v = match sequence {
-            true => merge_later(b.as_ref(), m.as_ref(), c.as_ref())?,
-            false => merge_opt(b.as_ref(), m.as_ref(), c.as_ref(), At { tag, path: "" })?,
-        }
-            .map(|m| serde_json::to_vec(&m).map(Bytes::from).map_err(internal))
-            .transpose()?;
-        persist::apply_record(&mut out, tag, oid, v.as_deref()).map_err(|_| conflict())?;
+        merge_record(base, mine, cur, &mut out, tag, oid)?;
     }
     // What is kept beside a relation goes with one this transaction dropped: its new file, its
     // statistics (both changed those: the current ones stayed).
@@ -146,10 +132,18 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
     // check that no two took one name: `cur`'s were whole. Rebuilding them over the whole
     // catalog, under the commit lock, made every racing DDL commit O(catalog).)
     out.reindex_rels(cur, &rels)?;
-    // (Checked against the full rebuild in debug builds, over catalogs small enough not to
-    // hide what the merge itself costs: tests/ddl_scaling.rs times it.)
+    check_names(&out);
+    Ok(out)
+}
+
+/// The name index of a merged catalog, checked against the full rebuild in debug builds, over
+/// catalogs small enough not to hide what the merge itself costs: tests/ddl_scaling.rs times it.
+fn check_names(_out: &Catalog) {
     #[cfg(debug_assertions)]
-    if out.tables.len() + out.indexes.len() < 500 {
+    if _out.tables.len() + _out.indexes.len() < 500 {
+        // (A detach view's left-out partitions are none of the merge's.)
+        let mut out = _out.clone();
+        out.unview();
         let mut full = out.clone();
         full.reindex();
         debug_assert!(full.names_eq(&out), "a merged catalog's name index");
@@ -157,16 +151,97 @@ pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
             panic!("a merged catalog with a name taken twice");
         }
     }
+}
+
+/// Record (`tag`, `oid`), which both changed since `base`, merged into `out`.
+fn merge_record(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &mut Catalog, tag: u8, oid: u32) -> Result<()> {
+    // (Functions, triggers, languages, transforms, rules, views: CREATE OR REPLACE sets every field,
+    // those it doesn't name to their defaults. Field by field, a function kept the SET clauses it was
+    // replaced without.)
+    if matches!(tag, 13 | 16 | 29 | 33 | 47) || tag == 4 && mine.views.get(&oid).is_none_or(|v| !v.materialized) {
+        return Err(conflict());
+    }
+    let j = |c: &Catalog| persist::record_json(c, tag, oid);
+    let sequence = tag == persist::SEQUENCE_TAG || tag == persist::FILENODE_TAG && mine.sequences.contains_key(&oid);
+    let (b, m, theirs) = (j(base)?, j(mine)?, j(cur)?);
+    let v = match sequence {
+        true => merge_later(b.as_ref(), m.as_ref(), theirs.as_ref())?,
+        false => merge_opt(b.as_ref(), m.as_ref(), theirs.as_ref(), At { tag, path: "" })?,
+    };
+    if v == theirs {
+        // (Their entry itself: entries compare by pointer.)
+        persist::copy_record(cur, out, tag, oid);
+        return Ok(());
+    }
+    let v = v
+        .map(|m| serde_json::to_vec(&m).map(Bytes::from).map_err(|e| crate::error::internal(e.to_string())))
+        .transpose()?;
+    persist::apply_record(out, tag, oid, v.as_deref()).map_err(|_| conflict())
+}
+
+/// `own`, a running transaction's catalog made from `base`, moved on to be one made from `cur`,
+/// which others committed since: what they changed is put into it, as `merge` would have it. What
+/// is left between `cur` and the result is the transaction's own changes, which its commit merges
+/// as before. The cost follows what the others changed, not what the transaction did (`merge` at
+/// each of its statements would take longer with every table it makes). An error leaves the caller
+/// what it had: `own` isn't touched.
+pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    let mut out = own.clone();
+    let mut head = Map::new();
+    for k in persist::header_changed(base, cur) {
+        let field = |c: &Catalog| persist::header_field(c, k);
+        let v = match k {
+            "version" | "catalog_format" => continue,
+            "next_oid" | "class_tick" | "comment_tick" => Some(max_num(field(own)?.as_ref(), field(cur)?.as_ref())),
+            "shared_stamp" => newer_stamp(field(own)?.as_ref(), field(cur)?.as_ref()),
+            _ => merge_opt(field(base)?.as_ref(), field(own)?.as_ref(), field(cur)?.as_ref(), At { tag: 0, path: k })?,
+        };
+        if let Some(v) = v {
+            head.insert(k.to_string(), v);
+        }
+    }
+    persist::set_header(&mut out, &head)?;
+    let mut commented = Vec::new();
+    let mut rels = BTreeSet::new();
+    let theirs = persist::changed_record_keys(base, cur);
+    if theirs.iter().any(|(tag, _)| named(*tag)) {
+        same_names(base, own, cur, &persist::changed_record_keys(base, own))?;
+    }
+    for (tag, oid) in theirs {
+        if matches!(tag, 2..=5) {
+            rels.insert(oid);
+        }
+        if persist::same_record(base, own, tag, oid) || persist::STATS_TAGS.contains(&tag) {
+            persist::copy_record(cur, &mut out, tag, oid);
+        } else if tag == persist::COMMENTS_TAG {
+            persist::copy_record(cur, &mut out, tag, oid);
+            commented.push(oid);
+        } else if tag != persist::CLASS_ORDER_TAG {
+            // (Of a pg_class row both wrote, the place is where this transaction put it, unless
+            // that's the very tick they gave it.)
+            merge_record(base, own, cur, &mut out, tag, oid)?;
+        }
+    }
+    merge_comments(base, own, &commented, &mut out);
+    // (Tables both changed something of, under no lock that kept the other off.)
+    for &oid in rels.iter().filter(|&&oid| base.index_table(oid).is_some() && !persist::same_record(base, own, 2, oid)) {
+        whole(oid, [own, cur], &out)?;
+    }
+    out.reindex_rels(own, &rels)?;
+    check_names(&out);
     Ok(out)
+}
+
+/// The records `same_names` compares: 6, 7, 11, 12, 27 types, 13 functions, 16 triggers, 17 policies,
+/// 19 extended statistics, 20 operators, 37 publications, 47 rules.
+fn named(tag: u8) -> bool {
+    matches!(tag, 6 | 7 | 11..=13 | 16 | 17 | 19 | 20 | 37 | 47)
 }
 
 /// Objects other than relations (whose names `reindex_rels` checks) that both sides made under one
 /// name, and one that both dropped where a side made it again (ALTER COLUMN TYPE makes extended
 /// statistics anew): the other's DROP would be lost.
 fn same_names(base: &Catalog, mine: &Catalog, cur: &Catalog, changed: &[(u8, u32)]) -> Result<()> {
-    // (6, 7, 11, 12, 27 types, 13 functions, 16 triggers, 17 policies, 19 extended statistics,
-    // 20 operators, 37 publications, 47 rules.)
-    let named = |tag: u8| matches!(tag, 6 | 7 | 11..=13 | 16 | 17 | 19 | 20 | 37 | 47);
     if !changed.iter().any(|(t, _)| named(*t)) {
         return Ok(());
     }
@@ -678,56 +753,6 @@ fn referrers(c: &Catalog, rel: u32) -> Vec<(u32, u32)> {
     c.referencing_fks(rel).into_iter().map(|(t, k)| (t.oid, k.oid)).collect()
 }
 
-/// Whether a statement planned over `base` would write table `rel` wrongly now that the catalog is
-/// `now`: the table itself (`outdated`), and what isn't in its own record: an index that became
-/// ready, a partition made beside it or under it (a row went to the DEFAULT one), a foreign key that
-/// refers to it, its triggers, policies and rules.
-pub fn unwritable(base: &Catalog, now: &Catalog, rel: u32) -> bool {
-    let Some(was) = base.tables.get(&rel) else { return false };
-    let Some(is) = now.tables.get(&rel) else { return true };
-    if !std::sync::Arc::ptr_eq(was, is)
-        && (outdated(was, is) || was.partbound != is.partbound || was.inherits != is.inherits || (was.rls, was.rls_force, was.owner) != (is.rls, is.rls_force, is.owner))
-    {
-        return true;
-    }
-    // (A constraint of a domain is one of its columns'.)
-    let domains = |c: &Catalog| -> Vec<usize> {
-        let mut out = Vec::new();
-        for col in &is.columns {
-            let mut at = col.domain.and_then(|o| c.domain_type(o)).map(|(d, _)| d.oid);
-            while let Some(d) = at.and_then(|o| c.domains.get(&o)) {
-                out.push(std::sync::Arc::as_ptr(d) as usize);
-                at = d.parent;
-            }
-        }
-        out
-    };
-    if domains(base) != domains(now) {
-        return true;
-    }
-    let ready = |c: &Catalog, i: &u32| c.indexes.get(i).map(|i| (i.valid, i.not_ready));
-    if is.indexes.iter().chain(&is.pkey_index).any(|i| ready(base, i) != ready(now, i)) || base.children(rel) != now.children(rel) || referrers(base, rel) != referrers(now, rel) {
-        return true;
-    }
-    let mut t = is;
-    while t.partbound.is_some()
-        && let Some(p) = t.inherits.first()
-    {
-        if base.children(*p) != now.children(*p) {
-            return true;
-        }
-        let Some(up) = now.tables.get(p) else { break };
-        t = up;
-    }
-    let of = |c: &Catalog| -> Vec<(u32, usize)> {
-        (c.triggers.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
-            .chain(c.policies.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
-            .chain(c.rules.values().filter(|x| x.table == rel).map(|x| (x.oid, std::sync::Arc::as_ptr(x) as usize)))
-            .collect()
-    };
-    of(base) != of(now)
-}
-
 fn alike<T: serde::Serialize>(a: &T, b: &T) -> bool {
     matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -907,6 +932,9 @@ mod tests {
         assert_eq!(out.relstats.get(&70_000).map(|s| s.tuples), Some(20.0));
         assert_eq!(out.relstats.get(&70_001).map(|s| s.tuples), Some(5.0));
         assert_eq!(out.frozen_xids.get(&70_000), Some(&9));
+        // (So while the transaction runs.)
+        let moved = advance(&base, &mine, &cur).unwrap();
+        assert_eq!([70_000, 70_001].map(|o| moved.relstats.get(&o).map(|s| s.tuples)), [Some(20.0), Some(5.0)]);
     }
 
     /// Lists both changed: columns by position, keyed ones item by item, others not at all.
@@ -934,5 +962,198 @@ mod tests {
         assert_eq!(merge(2, "options", r#"["a=1","b=1"]"#, r#"["a=2","b=1"]"#, r#"["a=1"]"#).as_deref(), Some(r#"["a=2"]"#));
         assert_eq!(merge(6, "labels", r#"["a"]"#, r#"["a","b"]"#, r#"["a","c"]"#), None);
         assert_eq!(merge(2, "indexes", "[1,2]", "[1,2,4]", "[2,3]").as_deref(), Some("[2,3,4]"));
+    }
+
+    /// Changes of one table that merge, each where the other changed nothing, but don't go together: a
+    /// key or a NOT NULL of a column the other dropped, one name given twice. As they come in
+    /// (`advance`) and at the commit (`merge`) alike.
+    #[test]
+    fn a_table_that_no_longer_holds_together_is_a_conflict() {
+        use crate::catalog::{Constraint, ConstraintKind, Table};
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        s.query("CREATE TABLE t(a int, b text)").unwrap();
+        let base = (*s.state.db.catalog()).clone();
+        let oid = base.tables.values().find(|t| t.name == "t").unwrap().oid;
+        let with = |f: &dyn Fn(&mut Table)| {
+            let mut c = base.clone();
+            let mut t = (*c.tables[&oid]).clone();
+            c.remove_name(t.schema, &t.name);
+            f(&mut t);
+            c.put_table(t);
+            c
+        };
+        let not_null = |name: &str, column| Constraint::new(40_000 + column as u32, name.into(), ConstraintKind::NotNull { column }, true);
+        let drop_b = with(&|t| t.columns[1].dropped = true);
+        let mut cases = vec![(with(&|t| t.constraints.push(not_null("n", 1))), &drop_b, false)];
+        cases.push((with(&|t| t.constraints.push(not_null("n", 0))), &drop_b, true));
+        let named = with(&|t| t.constraints.push(not_null("n", 0)));
+        cases.push((with(&|t| t.constraints.push(not_null("n", 1))), &named, false));
+        for (i, (own, cur, fits)) in cases.iter().enumerate() {
+            assert_eq!([advance(&base, own, cur).is_ok(), merge(&base, own, cur).is_ok()], [*fits; 2], "case {i}");
+        }
+        drop(s);
+        eng.shutdown();
+    }
+
+    /// One name both sides gave an object that isn't a relation: refused as it comes in, not at the commit.
+    #[test]
+    fn a_name_both_sides_made_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        for (make, drop) in [
+            ("CREATE TYPE nm AS ENUM ('a')", "DROP TYPE nm"),
+            ("CREATE FUNCTION nm() RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION nm"),
+            ("CREATE PUBLICATION nm", "DROP PUBLICATION nm"),
+        ] {
+            let base = s.state.db.catalog();
+            s.query(make).unwrap();
+            let own = s.state.db.catalog();
+            s.query(drop).unwrap();
+            s.query(make).unwrap();
+            let cur = s.state.db.catalog();
+            assert_eq!([advance(&base, &own, &cur).is_ok(), merge(&base, &own, &cur).is_ok()], [false; 2], "{make}");
+            assert!(advance(&base, &base, &cur).is_ok() && advance(&base, &own, &base).is_ok(), "{make}");
+            s.query(drop).unwrap();
+        }
+        drop(s);
+        eng.shutdown();
+    }
+
+    /// A transaction's catalog that took in others' commits as they came (`advance`), then
+    /// committed, is what one commit merge of all of theirs gives: over random DDL of both, on
+    /// objects of their own and on one relation, comment lists, statistics and header lists they
+    /// share.
+    #[test]
+    fn moving_on_as_others_commit_ends_as_one_merge() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u32) -> u32 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((self.0 >> 33) % n as u64) as u32
+            }
+        }
+        const SHARED: u32 = 20_100;
+        // One change of `side`'s (0: the transaction, 1: the others), its `k`th.
+        fn change(c: &mut Catalog, side: u32, k: u32, rng: &mut Rng, template: &crate::catalog::Table) {
+            let mut mine: Vec<u32> = c.tables.keys().copied().filter(|o| *o != SHARED && *o >= 20_000 && o % 2 == side).collect();
+            mine.sort();
+            let one = mine.get(rng.below(mine.len().max(1) as u32) as usize).copied();
+            let edit = |c: &mut Catalog, oid: u32, f: &dyn Fn(&mut crate::catalog::Table)| {
+                let mut t = (*c.tables[&oid]).clone();
+                c.remove_name(t.schema, &t.name);
+                f(&mut t);
+                c.put_table(t);
+            };
+            match (rng.below(9), one) {
+                (0 | 1, _) => {
+                    let oid = 30_000 + 2 * k + side;
+                    let name = format!("n{side}_{k}");
+                    c.put_table(crate::catalog::Table { oid, name, rowtype: oid + 50_000, rowarray: oid + 100_000, ..template.clone() });
+                    c.next_oid = c.next_oid.max(oid + 1);
+                }
+                (2, Some(o)) => edit(c, o, &|t| t.name = format!("r{side}_{k}")),
+                (3, Some(o)) => {
+                    c.drop_table(o);
+                }
+                (4, _) => c.set_comment(SHARED, side as i32, format!("{side} {k}")),
+                (5, Some(o)) => c.set_comment(o, 0, format!("{side} {k}")),
+                (6, Some(o)) => {
+                    c.relstats.insert(o, RelStats { pages: k as i32, tuples: k as f64, allvisible: 0, allfrozen: 0 });
+                }
+                (7, _) => c.class_comments.push((SHARED, side, k as i32, "c".into())),
+                _ if side == 0 => edit(c, SHARED, &|t| t.owner = 10 + k),
+                _ => edit(c, SHARED, &|t| t.name = format!("shared{k}")),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        s.query("CREATE TABLE template(a int, b text)").unwrap();
+        let mut start = (*s.state.db.catalog()).clone();
+        let template = start.tables.values().find(|t| t.name == "template").map(|t| (**t).clone()).unwrap();
+        for oid in (20_000..20_012).chain([SHARED]) {
+            let name = format!("t{oid}");
+            start.put_table(crate::catalog::Table { oid, name, rowtype: oid + 50_000, rowarray: oid + 100_000, ..template.clone() });
+        }
+        for seed in 0..300u64 {
+            let mut rng = Rng(seed * 7919 + 1);
+            let (mut cur, mut plain) = (start.clone(), start.clone());
+            let (mut base, mut own) = (start.clone(), start.clone());
+            for k in 0..40 {
+                match rng.below(3) {
+                    0 => change(&mut cur, 1, k, &mut rng, &template),
+                    1 => {
+                        // (The same change of both, whatever else they hold.)
+                        let mut again = Rng(rng.0);
+                        change(&mut own, 0, k, &mut rng, &template);
+                        change(&mut plain, 0, k, &mut again, &template);
+                    }
+                    _ => {
+                        own = advance(&base, &own, &cur).unwrap_or_else(|e| panic!("seed {seed}, change {k}: {}", e.message));
+                        base = cur.clone();
+                        // Nothing of theirs is left between the two.
+                        for (tag, oid) in persist::changed_record_keys(&base, &own) {
+                            assert!(oid == SHARED || oid % 2 == 0, "seed {seed}, change {k}: record {tag} of {oid}");
+                        }
+                    }
+                }
+            }
+            let (moved, once) = (merge(&base, &own, &cur).unwrap(), merge(&start, &plain, &cur).unwrap());
+            for (tag, oid) in persist::changed_record_keys(&once, &moved) {
+                if ![persist::COMMENTS_TAG, persist::CLASS_ORDER_TAG].contains(&tag) {
+                    let j = |c: &Catalog| persist::record_json(c, tag, oid).unwrap();
+                    assert_eq!(j(&moved), j(&once), "seed {seed}: record {tag} of {oid}");
+                }
+            }
+            let comments = |c: &Catalog| {
+                let mut all: Vec<_> = c.comments_in_order().iter().map(|x| format!("{x:?}")).collect();
+                all.sort();
+                all
+            };
+            assert_eq!(comments(&moved), comments(&once), "seed {seed}");
+            let order = |c: &Catalog| {
+                // (SHARED's row both moved: `advance` says where it is.)
+                let mut all: Vec<u32> = c.tables.keys().copied().filter(|o| *o != SHARED).collect();
+                all.sort_by_key(|o| c.class_scan_key(*o));
+                all
+            };
+            assert_eq!(order(&moved), order(&once), "seed {seed}");
+            assert_eq!((moved.next_oid, &moved.class_comments), (once.next_oid, &once.class_comments), "seed {seed}");
+            assert!(moved.names_eq(&once), "seed {seed}");
+        }
+    }
+
+    /// What both changed differently is an error, and leaves the transaction what it had.
+    #[test]
+    fn moving_on_over_a_conflict_fails() {
+        let base = Catalog::bootstrap("postgres");
+        let (mut own, mut cur) = (base.clone(), base.clone());
+        let role = |c: &mut Catalog, n: &str| c.roles.values_mut().next().unwrap().name = n.into();
+        role(&mut own, "ours");
+        role(&mut cur, "theirs");
+        assert_eq!(advance(&base, &own, &cur).unwrap_err().code, code::SERIALIZATION_FAILURE);
+        // One name both made, of objects whose names nothing reserves.
+        let (mut own, mut cur) = (base.clone(), base.clone());
+        for (c, oid, name) in [(&mut own, 70_000, "p"), (&mut cur, 70_001, "p")] {
+            let p = crate::catalog::pubsub::Publication {
+                oid,
+                name: name.into(),
+                owner: 10,
+                all_tables: false,
+                insert: true,
+                update: true,
+                delete: true,
+                truncate: true,
+                via_root: false,
+                gencols: 'n',
+                rels: Vec::new(),
+                schemas: Vec::new(),
+            };
+            c.publications.insert(oid, std::sync::Arc::new(p));
+        }
+        assert_eq!(advance(&base, &own, &cur).unwrap_err().code, code::SERIALIZATION_FAILURE);
     }
 }
