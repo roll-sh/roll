@@ -2855,7 +2855,9 @@ An alert names the principal, the address or the count, the environment and a li
 activity: never a value. Each is also an audit row (`secrets.alert`, by `roll:alerts`), told or
 not: the environment's Activity has an Alerts filter, and audit sinks carry them to a SIEM. The sweep walks the audit log after a cursor; advancing the cursor,
 recording the addresses seen and queueing the notices are one write, so two nodes never both
-alert, and history from before the first sweep isn't alerted on.
+alert, and history from before the first sweep isn't alerted on. The cursor follows at least 30
+seconds behind the newest row, so a row that commits after a later one is still looked at; a row
+looked at again tells nothing twice.
 
 **Weak values** (1Password Watchtower). A key whose name says it's a credential (`PASSWORD`,
 `SECRET`, `TOKEN`, `API_KEY`, `PRIVATE_KEY`…, but not `…_URL`, `…_HOST`, `…_ID` and the like) is
